@@ -36921,15 +36921,18 @@ work_packages:
   - A conversion is not idempotent across a process crash.
   - The running server gains a reader for the previous format.
 - id: WP-957
-  name: Compiler-sealed idempotency binding and one shared client outcome recovery
+  name: Input-bound outcome recovery and reaction re-execution for uncertain commands
   tier: guarantee
   depends_on: []
-  objective: Implement ADR-0382. The generated operations catalog V7 declares
-    each command's idempotency input, the driver host and the generated Python
-    module hand that binding to one recovery routine in the Rust client, and
-    the symbolic and generated Rust APIs and the Go, TypeScript, and Python
-    bindings return a stored outcome after an uncertain submission.
-  requirements: [DRV-001, DRV-003, DRV-012, PYD-002, PYD-012]
+  objective: Implement ADR-0382. Add CommandService.RecoverOutcome, which takes
+    the exact submitted command request, derives the key and canonical input
+    hash on the server, and answers only for that request, audited as its own
+    operation (tag 63). One routine in the Rust client offers an uncertain
+    command to it for the symbolic and generated APIs, batch re-entry, the
+    generated CLI, and the driver host and Python bindings; contextual
+    reactions are re-executed with the same causation token instead, and the
+    server replays a stored reaction outcome before lease validation.
+  requirements: [DRV-001, DRV-003, DRV-012, PYD-002, PYD-012, CTX-004, CTX-005, CTX-007]
   required_adrs: [ADR-0382, ADR-0198]
   allowed_paths:
   - SPEC.md
@@ -36948,11 +36951,11 @@ work_packages:
   - scripts/**
   - proto/**
   deliverables:
-  - Catalog V7 with the declared idempotency input, the typed V6 refusal, and every regenerated catalog, lock, and Python module.
-  - One recovery routine in riffdb-client-rust used by the symbolic and generated command forms, with the required binding on ApplicationCommand.
-  - Driver host and in-process Python request that take the binding from the compiler, never from the local caller.
-  - Boundary tests for both Rust surfaces, the catalog, and the in-process path; handbook, SPEC DRV-001 and DRV-003, and release notes.
-  - A conformance-runner surface that injects an uncertain submission for Go, TypeScript, and Python.
+  - RecoverOutcome in the public protocol, the RecoverCommandOutcome service operation (tag 63) with its registry declaration, and server answers bound to the submitted request's canonical input hash.
+  - One recovery routine in riffdb-client-rust for every command surface, with no caller-supplied recovery argument and sagas never offered to recovery.
+  - Contextual reaction re-execution under the same causation token in the Rust reaction paths, and replay-first reaction execution on the server for a lease that is no longer live.
+  - Driver host and in-process Python request that accept no caller binding; catalog V7 binding checks and the typed V6 refusal.
+  - Real-daemon and service boundary tests, the conformance stored-outcome mode for every language runner, handbook and release notes; the final DRV-001, DRV-003, and CTX-005 text quoted in ADR-0382 for the acceptance commit.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-957
   - ./scripts/check-adr-obligations
@@ -36961,20 +36964,23 @@ work_packages:
   - ./scripts/check-sdk-runtimes
   - ./scripts/ci-all
   exit_gate: After an injected uncertain submission every surface returns the
-    stored outcome when one exists and OutcomeUnknown when none does, with one
-    served lookup and no resubmission, and a V6 catalog is refused with the
-    regeneration error.
+    stored outcome of the same request when one exists, reports key reuse when
+    the key holds a different request, and reports OutcomeUnknown otherwise,
+    with at most one served recovery call, three dispatches, and no
+    resubmission; an uncertain reaction is re-executed and replays its stored
+    outcome with no second commit, also after its lease moved on.
   standing_design_tests:
-    interface_safety: A caller cannot build a command without stating how its
-      uncertainty resolves, cannot supply the host a binding the compiler did
-      not emit, and cannot cause a resubmission through recovery.
-    scale: At most one served lookup and three dispatches per uncertain command.
+    interface_safety: A caller cannot name the key recovery uses, receive an
+      outcome stored for a different request or another principal, opt a
+      command out of recovery, supply the host an idempotency binding, or
+      cause an execution through recovery or a stale reaction token.
+    scale: At most one served recovery call and three dispatches per uncertain command, or three reaction dispatches, within one request deadline.
   human_review_triggers:
-  - A command entry omits its idempotency input or a reader infers it.
-  - The driver host accepts an idempotency input named by its local caller.
-  - Recovery resubmits a command or repeats a lookup that was sent.
+  - SDK recovery uses the key-only GetOutcome lookup, or RecoverOutcome answers for anything but the exact submitted request.
+  - The driver host accepts an idempotency binding from its local caller.
+  - Recovery resubmits a command or repeats a call that was sent.
+  - A reaction whose lease is not live admits a new command.
   - A V6 catalog is read or a predecessor reader is added.
-
 - id: WP-958
   name: Service-layer write park gate and the primary cutover proposal
   tier: guarantee

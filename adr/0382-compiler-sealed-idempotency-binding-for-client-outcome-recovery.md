@@ -9,13 +9,26 @@ acceptance: null
 requires: [ADR-0179, ADR-0198]
 amends: []
 supersedes: []
-requirements: [DRV-001, DRV-003, DRV-012, PYD-002, PYD-012, CTX-004, CTX-007]
+requirements: [DRV-001, DRV-003, DRV-012, PYD-002, PYD-012, CTX-004, CTX-005, CTX-007]
 packages: [WP-957]
 obligations:
   - id: server-answers-only-for-the-request
     description: RecoverOutcome returns a stored outcome only when its canonical input hash equals the submitted request's, reports idempotency-key reuse for a key that holds different input, and never admits or executes.
     package: WP-957
     proof: uncertain_command_recovery_is_equal_across_language_runners
+    boundary_proof: recovery_of_a_different_request_under_a_used_key_reports_key_reuse_and_discloses_nothing
+  - id: recovery-admits-nothing
+    description: RecoverOutcome of a request with no stored record answers NotFound and reserves or admits nothing, so the same request then commits as a first commit.
+    package: WP-957
+    proof: recovery_of_an_unstored_request_is_not_found_and_admits_nothing
+  - id: recovery-answers-pending-by-input
+    description: A pending admission of the same request is OutcomeUnknown and a pending admission of a different request under the key is IdempotencyKeyReuse, on the real service code.
+    package: WP-957
+    proof: recovery_of_a_pending_admission_is_unknown_for_its_request_and_key_reuse_for_another
+  - id: recovery-is-owner-scoped
+    description: A stored record that names another principal or tenant is never released by RecoverOutcome, and a caller without the command permission is denied before any key probe.
+    package: WP-957
+    proof: recovery_never_releases_an_outcome_owned_by_another_principal_or_tenant
   - id: symbolic-recovery-returns-stored-outcome
     description: The symbolic Rust API returns the stored outcome after an uncertain submission through one RecoverOutcome call, without resubmitting.
     package: WP-957
@@ -53,6 +66,14 @@ obligations:
     description: A contextual reaction whose reply is lost after commit is re-executed with the same causation token, never offered to RecoverOutcome; a real daemon replays the stored outcome with no second commit, and the commit carries the reaction's provenance.
     package: WP-957
     proof: a_lost_reaction_reply_is_reexecuted_and_replays_its_stored_outcome
+  - id: stale-lease-reaction-replays-first
+    description: A reaction that committed, lost its reply, and whose lease was redelivered before re-execution returns its stored outcome replayed rather than authorization_denied; another principal presenting the token receives no outcome.
+    package: WP-957
+    proof: a_reaction_whose_lease_moved_on_after_a_lost_reply_replays_its_stored_outcome
+  - id: in-process-saga-not-recovered
+    description: An uncertain saga operation from the Python in-process path reports OutcomeUnknown and is never offered to RecoverOutcome.
+    package: WP-957
+    proof: an_uncertain_in_process_saga_operation_is_never_offered_to_recovery
   - id: host-accepts-no-caller-binding
     description: The driver host and the Python in-process path accept no idempotency binding from their local caller.
     package: WP-957
@@ -61,11 +82,15 @@ obligations:
     description: Only a recovery call the transport's typed error marks as never dispatched is issued again.
     package: WP-957
     proof: a_request_offered_to_a_closed_connection_failed_before_dispatch
-    boundary_exempt_reason: The classification reads a transport error type that arises only from a connection-teardown race no public-boundary test can force.
+    boundary_exempt_reason: Internal-type invariant. The classification is a pure function of the transport's typed error (hyper's canceled kind, never message text), and the test constructs that type directly; the connection-teardown race that yields it in production cannot be forced at a public boundary.
   - id: catalog-declares-idempotency-input
     description: Generated operations catalog V7 states every command entry's compiler-declared idempotency input, and the driver host refuses an unstated or foreign binding.
     package: WP-957
     proof: every_command_states_its_compiler_declared_idempotency_input
+  - id: catalog-binding-is-string-or-uuid
+    description: The driver host refuses a catalog whose stated binding's input schema is not a JSON string (a direct string or UUID).
+    package: WP-957
+    proof: a_binding_whose_input_is_not_a_string_or_uuid_is_refused
   - id: v6-catalog-refused-with-regeneration
     description: A V6 catalog is refused with a typed error that names the regeneration command.
     package: WP-957
@@ -76,6 +101,8 @@ review_triggers:
   - Recovery resubmits a command, repeats a call that was sent, exceeds three dispatches, or outlives one request deadline.
   - The driver host accepts an idempotency binding from its local caller.
   - An uncertain contextual reaction is offered to RecoverOutcome, re-executed under a different causation token, or re-executed beyond three dispatches or one request deadline.
+  - A contextual reaction whose lease is not live admits a new command, or a stored reaction outcome is released without the token's principal and the stored owner, tenant, and partition checks.
+  - A saga operation on any binding is offered to RecoverOutcome.
   - RecoverCommandOutcome changes tag, shares another operation's registry declaration, or is exposed on MCP or REST.
   - An acceptance stamp is written by anyone other than the maintainer.
 ---
@@ -90,105 +117,165 @@ reported `OutcomeUnknown`. `DRV-012` and `PYD-012` require equal recovery
 across languages, and the maintainer decided on 2026-11-21 that recovery
 belongs in the shared path.
 
-A key-only lookup cannot be safe there. It needs the name of the idempotency
-input, which only the compiled plan knew, and it returns whatever outcome the
-key holds, including the outcome of a different request that reused the key.
-The first revision of this record sealed the input name into the catalog and
-the Python module. Review found that the stored-outcome mode could then
-return another request's outcome, so the key and the comparison moved to the
-server.
+A key-only lookup cannot be safe there: it needs the idempotency input's
+name, which only the compiled plan knew, and returns whatever outcome the key
+holds, including a different request's. The first revision sealed the input
+name into the catalog and Python module; review found it could return another
+request's outcome, so the key and the comparison moved to the server.
 
 ## Decision
 
 1. `CommandService.RecoverOutcome(ExecuteCommandRequest) returns
    (GetOutcomeResponse)` is added. The request is the exact submitted
    command request.
-2. The server prepares the active command as execution does, extracts the key
-   from the request, and authorizes before any key probe, exactly as
-   executing the command would be authorized. It selects the stored plan as
-   execution does, normalizes the input, and derives the canonical input hash
-   with the same function execution uses. A stored outcome with an equal
-   hash is returned; a record the key holds for a different hash is reported
-   as `IdempotencyKeyReuse`; an absent record is `NotFound`; a pending one is
-   `OutcomeUnknown`. Recovery never admits, reserves, or executes. On a
-   replicated primary a found outcome waits for commit quorum and requires a
-   valid primary lease.
+2. The server prepares the active command as execution does and extracts the
+   key from the request. Before any key probe it requires `InvokeCommand` on
+   the lineage and command; after it, it releases an answer only when the
+   stored owner, tenant, and partition match the caller (the outcome lookup's
+   checks), so a caller who could not execute the command learns nothing. It
+   selects the stored plan, normalizes the input, and derives the canonical
+   input hash with the function admission uses. Its answers, compared before
+   the record's state is read: an equal hash with a stored outcome is
+   `Found`; an equal hash with a stored deterministic failure is
+   `CommandExecutionFailed`; a different hash is `IdempotencyKeyReuse`,
+   pending or terminal; an absent record is `NotFound`; an equal hash that is
+   still pending is `OutcomeUnknown`. Recovery never admits, reserves, or
+   executes. On a replicated primary a found outcome waits for commit quorum
+   and requires a valid primary lease.
 3. RecoverOutcome is its own durable service operation,
-   `ServiceOperationV1::RecoverCommandOutcome` (tag 63), with its own
-   registry declaration (`ExecuteCommandRequest` to `GetOutcomeResponse`,
-   command exchange bounds, `InvokeCommand`, read-only, gRPC and in-process
-   ingress only). It is not exposed on MCP or REST. It is authorized with the
-   same permission and stored-fact checks as an outcome lookup and audited
-   under its own tag; a succeeded record links the stored command. ADR-0179
-   is unchanged. The new tag is written into service-audit record V2.
+   `ServiceOperationV1::RecoverCommandOutcome` (tag 63, written into
+   service-audit record V2), with its own registry declaration (command
+   exchange bounds, `InvokeCommand`, read-only, gRPC and in-process ingress
+   only), authorized as decision 2 states, never on MCP or REST. A succeeded
+   audit record links the stored command. ADR-0179 is unchanged: the key-only
+   lookup, and `GeneratedCommand::outcome_request` which builds it, is the
+   operator and diagnostic call, documented as not recovery.
 4. One routine in the Rust client recovers for every surface: symbolic and
    generated commands, batch items that re-enter individually after an
    uncertain batch, the generated CLI (`command run`), and the driver host for
    Go, TypeScript, and Python. After an uncertain submission it offers the
-   exact request once to RecoverOutcome and returns a found outcome as the
-   command's response; otherwise it reports `OutcomeUnknown`.
+   exact request once to RecoverOutcome. A found outcome is the command's
+   response; `IdempotencyKeyReuse`, `CommandExecutionFailed`, and the upgrade
+   refusal of decision 7 are returned as themselves; every other answer,
+   `NotFound` and `OutcomeUnknown` included, reports `OutcomeUnknown`.
 5. A contextual reaction is not recovered by RecoverOutcome (maintainer
-   decision, option A). The server replaces a reaction command's idempotency
-   value with one derived from the causation token (`CTX-004`), so the
-   submitted request derives a different key. An uncertain reaction is
-   re-executed instead: the symbolic and generated Rust reaction paths, and
-   through them the driver host for Go, TypeScript, and Python and the Python
-   in-process path, send the same reaction, selection, causation token, and
-   command again under a fresh request ID. The server derives the same key
-   and replays the stored outcome (`CTX-007`); a reaction never admitted is
-   executed once. Only an uncertain result is re-executed, at most three
-   dispatches in all, and the re-executions are bounded by one request
-   deadline; a reaction still uncertain reports `OutcomeUnknown`. No other
-   SDK has its own reaction path.
-6. The whole recovery is bounded by one request deadline. A call the
+   decision, option A): its key is derived from the causation token
+   (`CTX-004`), not the submitted request. The Rust reaction paths, used by
+   the driver host and the Python in-process path, re-execute an uncertain
+   reaction with the same reaction, selection, token, and command under a
+   fresh request ID, at most three dispatches within one request deadline.
+   A server answer is returned as it is; any other failure reports
+   `OutcomeUnknown`. No other SDK has its own reaction path.
+6. The server replays first (maintainer decision). Only a live lease under an
+   unexpired token admits a new reaction command. Any other lease state runs
+   the reaction replay-only: a stored outcome under the token-bound key for
+   the same principal and command is returned after the stored owner, tenant,
+   and partition checks; with none, the reaction is refused as unauthorized.
+   The token's claims still bind database, incarnation, operation, consumer,
+   principal, and capability revision, so another principal learns nothing.
+   A committed reaction whose reply was lost resolves to its outcome after
+   its lease moved on (`CTX-005`, `CTX-007`).
+7. The whole recovery is bounded by one request deadline. A call the
    transport's typed error marks as never dispatched is issued again on a
    fresh connection, at most three dispatches. A call that was sent is never
-   repeated, and recovery never resubmits the command.
-7. A server that answers `Unimplemented` is reported as
+   repeated, and recovery never resubmits the command. A server that answers
+   `Unimplemented` is reported as
    `ProtocolFailureKind::OutcomeRecoveryUnsupported` (driver code
    `RDB-DRIVER-0102`, Python `OutcomeRecoveryUnsupported`), which names the
    server upgrade.
 8. Kernel saga operations store no command outcome and are never offered to
-   recovery. Loss of the local driver socket after the host accepted an
-   invocation is reported as `OutcomeUnknown` with
+   recovery on any binding: the client treats a submission naming a reserved
+   `__saga_` operation or carrying the reserved `__saga_op` field as one, as
+   the server's dispatch does, which covers generated Python saga methods. A
+   lost local driver socket after acceptance is `OutcomeUnknown` with
    `resolve_with_same_idempotency_key`.
 9. The driver host and the Python in-process path accept no idempotency
-   binding from their local caller. The in-process request field
-   `idempotency_input` and its `RegenerationRequired` refusal are retired; a
-   request that names a binding is invalid input.
-10. Generated operations catalog V7 and its `idempotency_input` are retained
-    (maintainer decision). Recovery does not read the field. It is the
-    catalog's statement of each command's compiler-declared idempotency
-    input: the driver host checks it against the command's input schema when
-    it loads a catalog, so a catalog whose binding is unstated, absent from
-    the input, or of an unsupported type is refused before any invocation,
-    and a V6 catalog is refused with `CatalogError::RegenerationRequired`.
-    Generated bindings and tools read the binding from one sealed place
-    rather than re-deriving it. The Python in-process request field of the
-    same name is retired (point 9); the catalog field is not.
-11. `DRV-001` as amended by this record reads, for reactions: "A contextual
-    reaction's idempotency value is bound by the server from its causation
-    token, so an uncertain reaction MUST NOT be offered to `RecoverOutcome`:
-    the client MUST re-execute the same reaction with the same causation
-    token, selection, and command, at most three dispatches within one
-    request deadline, and the server MUST replay the outcome stored under the
-    token-bound key without a second commit; a reaction still uncertain after
-    that reports `OutcomeUnknown`." "Contextual reactions" is removed from
-    its list of surfaces offered to `RecoverOutcome`. The front matter's
-    `amends` lists records, not requirements, so it stays empty; the text is
-    in `SPEC.md`.
+   binding from their local caller; the in-process field `idempotency_input`
+   and its `RegenerationRequired` refusal are retired (invalid input now).
+10. Catalog V7 and its `idempotency_input` are retained (maintainer
+    decision); recovery does not read the field. Loading a catalog, the host
+    requires every command entry to state it, as the declared input or
+    `null`, and refuses a binding that is not one of the command's inputs or
+    whose schema is not a JSON string (a direct string or UUID). V6 is
+    refused with `CatalogError::RegenerationRequired`. `null` is accepted: the
+    catalog carries no execution class to tell a read-only command or saga
+    entry from a mutating one, and nothing reads the binding.
+11. Requirement text. The acceptance commit replaces `DRV-001` and `DRV-003`
+    as they stand on main (the first revision's wording) and `CTX-005` with
+    the text below, verbatim. `amends` lists records, so it stays empty.
+
+> - `DRV-001`: The first-party Rust application client MUST remain the sole owner
+>   of remote endpoint/TLS trust, connection pooling, credential/database
+>   handshake, public-status validation, retry, replay, uncertainty recovery,
+>   cancellation, read-after-commit, and reactive cursor resumption.
+>   After an uncertain contract command submission the Rust client MUST offer
+>   the exact submitted request once to the server's input-bound
+>   `RecoverOutcome` call before reporting `OutcomeUnknown`, for every calling
+>   surface: symbolic and generated commands, command batch items that re-enter
+>   individually, the generated CLI, and driver-hosted Go, TypeScript, and
+>   Python. SDK recovery MUST NOT use the key-only `GetOutcome` lookup. The
+>   server MUST answer only for that request: a stored outcome whose canonical
+>   input hash equals the request's MUST be returned as the command result, a
+>   stored deterministic failure of that request MUST be returned as
+>   `CommandExecutionFailed`, a record the same key holds for different input
+>   MUST be reported as idempotency-key reuse, a pending or absent record MUST
+>   leave the outcome unknown, and recovery MUST NOT admit, reserve, or
+>   execute. `RecoverOutcome` MUST require the permission to invoke the
+>   command, MUST release an answer only when the stored owner, tenant, and
+>   partition match the caller, and MUST reveal nothing to a caller who could
+>   not execute the command. A recovery call that provably never left the
+>   process MAY be issued again on a fresh connection, at most three
+>   dispatches; a call that was sent MUST NOT be repeated, recovery MUST NOT
+>   resubmit the command, and the whole recovery MUST be bounded by one
+>   request deadline. A server without the call MUST be reported as a typed
+>   refusal that names the server upgrade. Kernel saga operations store no
+>   command outcome and are keyed by their saga identity, so an uncertain saga
+>   operation MUST NOT be offered to `RecoverOutcome` on any binding; it
+>   reports `OutcomeUnknown` and is resolved by reading or repeating it under
+>   that identity. A contextual reaction's idempotency value is bound by the
+>   server from its causation token, so an uncertain reaction MUST NOT be
+>   offered to `RecoverOutcome`: the client MUST re-execute the same reaction
+>   with the same causation token, selection, and command, at most three
+>   dispatches within one request deadline, and the server MUST replay the
+>   outcome stored under the token-bound key without a second commit, also
+>   after the reaction's lease expired or was redelivered (`CTX-005`); a
+>   reaction still uncertain after that reports `OutcomeUnknown`. The loss of
+>   a local driver socket after the host accepted an invocation is reported to
+>   the binding as `OutcomeUnknown` with `resolve_with_same_idempotency_key`;
+>   the binding's same-key resubmission is deduplicated by the server.
+>   Same-key failover resubmission to a standby after recovery on the primary
+>   reported `OutcomeUnknown` is the bounded attempt policy, not recovery, and
+>   each peer runs the same input-bound recovery (ADR-0382).
+> - `DRV-003`: The driver host MUST load one exact application lock, generated
+>   operation catalog, database selector, and protected role credentials and
+>   expose only named application operations present in that catalog.
+>   The generated operation catalog MUST state every command entry's
+>   idempotency input, as the input its contract names in the
+>   `idempotency_key` clause or `null` for an entry without one. The driver
+>   host MUST refuse a catalog that omits it, names an input the command does
+>   not have, or names an input that is not a direct string or UUID, and MUST
+>   refuse a V6 catalog with a typed error that names regeneration. The driver
+>   host MUST NOT accept an idempotency binding from its local caller; outcome
+>   recovery derives the key on the server from the submitted request
+>   (ADR-0382).
+>
+> `CTX-005` Before a new reaction commit, the service MUST validate causation
+> token, live lease, history incarnation, database, partition, principal, and
+> target command. A reaction whose lease is no longer live, or whose token has
+> expired, MUST run replay-only: the exact prior outcome stored under its
+> token-bound key for the same principal and command MAY be returned, subject
+> to the ordinary stored-fact checks, and a new command MUST NOT be admitted.
 
 ## Options considered
 
-1. **Server-derived key and comparison (chosen):** the server already owns
-   the key, the plan, and the hash, so no client can name a wrong input or
-   receive another request's outcome.
-2. **Catalog-sealed input name with a client lookup (first revision):**
-   rejected. A key-only lookup returns another request's outcome under a
-   reused key, and the binding must be carried by every surface.
-3. **Reuse `ResolveCommandOutcome` as the operation (ADR-0179):** rejected.
-   Recovery takes a different request and authorization path, so it gets its
-   own declaration and tag.
+1. **Server-derived key and comparison (chosen):** no client can name a wrong
+   input or receive another request's outcome.
+2. **Catalog-sealed input name with a client key lookup (first revision):**
+   rejected; a key-only lookup returns another request's outcome.
+3. **Reuse `ResolveCommandOutcome` (ADR-0179):** rejected; recovery takes a
+   different request and authorization path.
+4. **Client maps a lease refusal on re-execution to `OutcomeUnknown`:**
+   rejected; the caller would never learn a committed reaction's outcome.
 
 ## Consequences
 
@@ -199,33 +286,23 @@ server.
   `DurableCodecErrorKind::CorruptData`, exactly as it refuses tags
   `0x28`–`0x39` written by later binaries. Before 1.0 an older binary is not
   supported on a newer store; the store's format markers refuse it first.
-- An uncertain reaction costs at most two more reaction dispatches within one
-  deadline. A re-execution after the lease or token has expired can still
-  resolve the exact prior outcome (`CTX-005`) but admits no new command.
-- Catalog V7 stays the command-bearing catalog identity; nothing is
-  regenerated by this record beyond the retired Python request field.
+- An uncertain reaction costs at most two more dispatches in one deadline; a
+  stale token with no stored outcome is still refused and admits nothing.
+- Main's unreleased first revision stays unsafe under key reuse until this
+  record is accepted and merged.
 
 ## Standing design tests
 
-- **Interface safety:** a caller cannot name the key recovery uses, cannot
-  receive an outcome stored for a different request, and cannot cause a
-  resubmission or an execution through recovery.
+- **Interface safety:** a caller cannot name the recovery key, receive an
+  outcome stored for another request or principal, opt a command out of
+  recovery, or cause an execution through recovery or a stale token.
 - **Scale:** recovery adds at most one served call and three dispatches per
   uncertain command within one deadline, independent of data size.
 
 ## Checks
 
-- `tests/grpc/standby_failover_uncertainty.rs` proves both Rust surfaces,
-  batch re-entry, key reuse, pending outcomes, failover, and the upgrade
-  refusal against a peer that loses the connection.
-- `tests/drivers/recovery_parity.py` runs every language runner and the CLI
-  against a real server behind a severing proxy, stored and unknown.
-- `tests/public_guarantees/uncertainty_and_restart_recovery.rs` proves the
-  real server refuses a different request under a used key.
-- `tests/public_guarantees/reaction_uncertainty_reexecution.rs` severs a
-  reaction's reply from a real `riffdbd` after commit and proves the
-  re-executed reaction replays the stored outcome, a further re-execution
-  under another caller value replays it again, one commit exists, and its
-  provenance names the reaction's command, request, plan, and agent.
-- `crates/riffdb-proto/tests/generated_operation_validation.rs` holds the
-  registry declaration; the storage-API codec tests hold tag 63.
+- `tests/service/service_audit_orchestration.rs`: the server's answers.
+- `tests/grpc/standby_failover_uncertainty.rs` and
+  `tests/drivers/recovery_parity.py`: every client surface and runner.
+- `tests/public_guarantees/`: key reuse and both reaction scenarios on a real
+  `riffdbd`; `crates/riffdb-driver-host/tests/`: sagas, bindings, catalog.

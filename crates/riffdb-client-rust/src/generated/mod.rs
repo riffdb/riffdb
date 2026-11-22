@@ -79,10 +79,16 @@ pub trait GeneratedCommand {
     /// Constructs the immutable generic transport command.
     fn idempotent_command(&self) -> Result<IdempotentCommand, GeneratedCommandError>;
 
-    /// Constructs same-key outcome recovery from this typed command input.
+    /// Constructs the key-only `GetOutcome` lookup (ADR-0179) for this
+    /// command's idempotency key, for operator and diagnostic use.
     ///
-    /// The generated implementation owns the schema binding between the
-    /// command input's idempotency field and this recovery request.
+    /// This is not outcome recovery: the lookup returns whatever outcome the
+    /// key holds, including one stored for a different request under a
+    /// reused key. The client never uses it to resolve an uncertain
+    /// submission; it offers the submitted request to the input-bound
+    /// `RecoverOutcome` call instead (ADR-0382). The generated implementation
+    /// owns the schema binding between the input's idempotency field and the
+    /// lookup key.
     fn outcome_request(
         &self,
         request_id: RequestId,

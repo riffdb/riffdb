@@ -252,17 +252,22 @@ are not part of the `v0.2.5` artifacts.
     causation token, selection, and command, at most three dispatches
     within one request deadline, and the server replays the stored outcome
     with no second commit. This holds for the Rust reaction APIs and, through
-    the driver host, for Go, TypeScript, and Python.
+    the driver host, for Go, TypeScript, and Python. A reaction whose lease
+    has expired or was redelivered now runs replay-only: an outcome already
+    stored for it is returned (previously `authorization_denied`), and one
+    with no stored outcome is still refused.
   - Catalog V7's `idempotency_input` stays. Recovery does not read it; the
-    driver host checks it against each command's input schema when it loads
-    a catalog. The Python in-process request field of that name is retired,
+    driver host checks it when it loads a catalog, refusing a binding that
+    is not one of the command's inputs or whose input is not a direct string
+    or UUID. The Python in-process request field of that name is retired,
     and a request that names its own binding is refused as invalid input.
 
   **Upgrade step:** upgrade `riffdbd`, then regenerate every application and
   adapter with the new CLI (`riffdb application lock --write`) and redeploy
-  the generated files with the new binaries. Nothing stored changes: contract
-  bundles, plan hashes, and database files are untouched, and no data
-  conversion is involved. Regeneration changes the application lock's
+  the generated files with the new binaries. No data conversion is
+  involved: contract bundles and plan hashes are unchanged and existing
+  database records are read as before; the server only begins writing the
+  new audit tag 63 for recovery calls. Regeneration changes the application lock's
   identity, as any regeneration does, so finish an in-flight installation or
   reimport campaign before regenerating; a campaign resumes only under the
   exact package it started with. See `docs/sdks/RUST.md`.
