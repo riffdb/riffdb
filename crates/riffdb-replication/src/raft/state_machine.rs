@@ -37,7 +37,9 @@ fn stored_membership(
     ))
 }
 
-fn snapshot_meta(snapshot: &ControlSnapshotV1) -> io::Result<SnapshotMetaOf<ControlConfig>> {
+pub(crate) fn snapshot_meta(
+    snapshot: &ControlSnapshotV1,
+) -> io::Result<SnapshotMetaOf<ControlConfig>> {
     Ok(SnapshotMeta {
         last_log_id: snapshot.last_log_id.map(log_id_from_record),
         last_membership: stored_membership(&snapshot.state)?,

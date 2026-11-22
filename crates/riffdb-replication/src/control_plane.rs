@@ -14,6 +14,10 @@ use riffdb_storage_api::control_store::{
 use riffdb_types::LeadershipEpochV1;
 
 use crate::raft::Binding;
+use crate::rpc::{
+    ControlFrontierReport, ControlFrontierSource, ControlPeerTransport, ControlRpcRefusal,
+    ControlRpcReply, ControlRpcRequest, ControlTransportError, NoControlPeers,
+};
 
 /// Lowest accepted `max_clock_rate_error_ppm` (decision 7).
 pub const MIN_CLOCK_RATE_ERROR_PPM: u32 = 1_000;
@@ -104,6 +108,13 @@ pub enum ControlPlaneError {
     /// The admission authority cell already has its writer; a control plane
     /// takes a fresh cell.
     AuthorityClaimed,
+    /// The proposed membership or transfer target is refused: a new voter
+    /// that is not yet a member, a stale membership precondition, or a target
+    /// that is not another voter.
+    InvalidMembership,
+    /// An earlier membership change, or the leader's first entry of its
+    /// term, has not committed yet; the change may be retried.
+    MembershipInProgress,
 }
 
 impl std::fmt::Display for ControlPlaneError {
@@ -118,6 +129,8 @@ impl std::fmt::Display for ControlPlaneError {
             Self::Refused(_) => "control entry was refused",
             Self::Stopped => "control plane stopped",
             Self::AuthorityClaimed => "admission authority cell already has a writer",
+            Self::InvalidMembership => "control membership change is refused",
+            Self::MembershipInProgress => "a control membership change is in progress",
         })
     }
 }
@@ -224,10 +237,74 @@ impl ControlPlane {
         config: ControlPlaneConfig,
         cells: ControlPlaneCells,
     ) -> Result<Self, ControlPlaneError> {
+        Self::start_with_peers(store, config, cells, Arc::new(NoControlPeers)).await
+    }
+
+    /// Starts the control plane like [`ControlPlane::start`], reaching the
+    /// other members through `transport`.
+    pub async fn start_with_peers(
+        store: Arc<dyn ControlStorePort>,
+        config: ControlPlaneConfig,
+        cells: ControlPlaneCells,
+        transport: Arc<dyn ControlPeerTransport>,
+    ) -> Result<Self, ControlPlaneError> {
         Ok(Self {
-            binding: Binding::start(store, &config, cells.authority, cells.vote, cells.clock)
-                .await?,
+            binding: Binding::start(
+                store,
+                &config,
+                cells.authority,
+                cells.vote,
+                cells.clock,
+                transport,
+            )
+            .await?,
         })
+    }
+
+    /// Serves one inbound control RPC. The caller has already authenticated
+    /// the peer's TLS identity and its administrative replication
+    /// permission; this binds the request to the recorded membership and
+    /// refuses a foreign cluster, another target, or a sender that is not a
+    /// member, before anything reaches the consensus core.
+    pub async fn handle(
+        &self,
+        request: ControlRpcRequest,
+    ) -> Result<ControlRpcReply, ControlRpcRefusal> {
+        self.binding.handle(request).await
+    }
+
+    /// Attaches the source frontier reports read this node's durable
+    /// received frontier from. Until then, reports are refused as
+    /// unavailable.
+    pub fn attach_frontier_source(&self, source: Arc<dyn ControlFrontierSource>) {
+        self.binding.attach_frontier(source);
+    }
+
+    /// Appends `proposed` as the next membership, on the leader only. A new
+    /// voter must already be a member (learner first); the caller walks the
+    /// learner, joint and final phases of decision 8.
+    pub async fn propose_membership(
+        &self,
+        proposed: ControlMembershipV1,
+    ) -> Result<(), ControlPlaneError> {
+        self.binding.propose_membership(proposed).await
+    }
+
+    /// Asks voter `to` to take leadership over from this leader.
+    pub async fn transfer_leadership(&self, to: ControlNodeIdV1) -> Result<(), ControlPlaneError> {
+        self.binding.transfer_leadership(to).await
+    }
+
+    /// Collects the frontier report of every voter, this node's included,
+    /// each bounded by `timeout` (at most L).
+    pub async fn collect_frontier_reports(
+        &self,
+        timeout: Duration,
+    ) -> Result<
+        BTreeMap<ControlNodeIdV1, Result<ControlFrontierReport, ControlTransportError>>,
+        ControlPlaneError,
+    > {
+        self.binding.collect_frontier_reports(timeout).await
     }
 
     /// This node's id.

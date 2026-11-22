@@ -3,6 +3,7 @@
 //! (ADR-0387 decision 2; `scripts/check-consensus-confinement`).
 
 mod authority;
+mod inbound;
 mod log_store;
 mod network;
 mod shared;
@@ -11,29 +12,37 @@ mod types;
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use openraft::type_config::async_runtime::WatchReceiver as _;
-use openraft::{Config, Raft, ServerState, SnapshotPolicy};
+use openraft::{Config, Precondition, Raft, ServerState, SnapshotPolicy};
 use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::control_store::{
-    ControlApplyOutcomeV1, ControlClusterInitV1, ControlDesignatePrimaryV1, ControlEntryPayloadV1,
-    ControlLogEntryV1, ControlLogIdV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
-    ControlStateMachineV1, ControlStorePort, ControlVoteV1,
+    ControlApplyOutcomeV1, ControlClusterIdV1, ControlClusterInitV1, ControlDesignatePrimaryV1,
+    ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberV1, ControlMembershipV1,
+    ControlNodeIdV1, ControlStateMachineV1, ControlStorePort, ControlVoteV1,
 };
 use riffdb_types::LeadershipEpochV1;
+use tokio::sync::Semaphore;
 
 use crate::control_plane::{
     ControlDesignationRequest, ControlMembershipView, ControlPlaneConfig, ControlPlaneError,
 };
+use crate::rpc::{
+    ControlFrontierReport, ControlFrontierSource, ControlPeerTransport, ControlRpc,
+    ControlRpcHeader, ControlRpcReply, ControlRpcRequest, ControlTransportError,
+    MAX_CONTROL_APPEND_ENTRIES,
+};
 use authority::WriterSlot;
 use log_store::LogStore;
-use network::NoPeers;
+use network::PeerNetwork;
 use shared::Shared;
 use state_machine::StateMachine;
-use types::{ControlCommand, ControlConfig, membership_to_record};
+use types::{ControlCommand, ControlConfig, membership_from_record, membership_to_record};
 use worker::StoreWorker;
+
+type FrontierSlot = Arc<RwLock<Option<Arc<dyn ControlFrontierSource>>>>;
 
 pub(crate) type ControlRaft = Raft<ControlConfig, StateMachine>;
 
@@ -44,6 +53,11 @@ pub(crate) struct Binding {
     raft: ControlRaft,
     shared: Arc<Shared>,
     me: ControlNodeIdV1,
+    cluster_id: ControlClusterIdV1,
+    transport: Arc<dyn ControlPeerTransport>,
+    frontier: FrontierSlot,
+    inbound: Arc<Semaphore>,
+    lease_duration: Duration,
     writer: WriterSlot,
     authority: Option<tokio::task::JoinHandle<()>>,
     stopped: bool,
@@ -60,7 +74,8 @@ fn raft_config(config: &ControlPlaneConfig) -> Result<Arc<Config>, ControlPlaneE
         enable_pre_vote: Some(true),
         snapshot_policy: SnapshotPolicy::LogsSinceLast(config.snapshot_after_entries),
         max_in_snapshot_log_to_keep: config.entries_kept_after_snapshot,
-        max_payload_entries: riffdb_storage_api::control_store::MAX_CONTROL_BATCH_ENTRIES_V1 as u64,
+        // Every append batch fits one bounded control RPC.
+        max_payload_entries: MAX_CONTROL_APPEND_ENTRIES as u64,
         ..Config::default()
     }
     .validate()
@@ -123,10 +138,12 @@ impl Binding {
         authority_cell: Arc<AdmissionAuthorityCell>,
         vote_cell: Arc<ControlVoteCell>,
         clock: Arc<dyn ControlLeaseClock>,
+        transport: Arc<dyn ControlPeerTransport>,
     ) -> Result<Self, ControlPlaneError> {
         config.validate()?;
         let raft_config = raft_config(config)?;
-        let me = store.identity().node_id;
+        let identity = store.identity();
+        let me = identity.node_id;
         let state = store.read_state_machine().map_err(storage)?;
         let vote_term = store
             .read_vote()
@@ -143,7 +160,11 @@ impl Binding {
         let raft = Raft::new(
             me,
             raft_config,
-            NoPeers,
+            PeerNetwork {
+                me,
+                cluster_id: identity.cluster_id,
+                transport: Arc::clone(&transport),
+            },
             LogStore {
                 shared: shared.clone(),
             },
@@ -166,6 +187,11 @@ impl Binding {
             raft,
             shared,
             me,
+            cluster_id: identity.cluster_id,
+            transport,
+            frontier: Arc::new(RwLock::new(None)),
+            inbound: inbound::inbound_capacity(),
+            lease_duration: config.lease_duration,
             writer,
             authority: Some(authority),
             stopped: false,
@@ -240,6 +266,168 @@ impl Binding {
             ControlApplyOutcomeV1::Applied => Ok(epoch),
             ControlApplyOutcomeV1::Refused(refusal) => Err(ControlPlaneError::Refused(refusal)),
         }
+    }
+
+    /// Attaches the source of this node's durable received frontier.
+    pub(crate) fn attach_frontier(&self, source: Arc<dyn ControlFrontierSource>) {
+        *self
+            .frontier
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(source);
+    }
+
+    fn frontier_source(&self) -> Option<Arc<dyn ControlFrontierSource>> {
+        self.frontier
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn leader_metrics(&self) -> Result<openraft::RaftMetrics<ControlConfig>, ControlPlaneError> {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.running_state.is_err() {
+            return Err(ControlPlaneError::Stopped);
+        }
+        if metrics.state != ServerState::Leader || metrics.current_leader != Some(self.me) {
+            return Err(ControlPlaneError::NotLeader);
+        }
+        Ok(metrics)
+    }
+
+    /// Appends `proposed` as the next membership (decision 8): only on the
+    /// leader, only after the last membership entry it knows of, and naming as
+    /// a voter only a node the effective membership already records, so every
+    /// new voter joined as a learner first. The binding never uses the
+    /// library's single-step change; the caller walks learner, joint and
+    /// final phases itself.
+    pub(crate) async fn propose_membership(
+        &self,
+        proposed: ControlMembershipV1,
+    ) -> Result<(), ControlPlaneError> {
+        let metrics = self.leader_metrics()?;
+        let effective = metrics.membership_config.membership();
+        let learner_first = proposed
+            .configurations()
+            .iter()
+            .flatten()
+            .all(|voter| effective.get_node(voter).is_some());
+        if !learner_first {
+            return Err(ControlPlaneError::InvalidMembership);
+        }
+        let membership =
+            membership_from_record(&proposed).map_err(|_| ControlPlaneError::InvalidMembership)?;
+        let precondition = Precondition::LastMembershipLogId {
+            last_membership_log_id: *metrics.membership_config.log_id(),
+        };
+        self.raft
+            .append_membership(
+                membership,
+                openraft::entry::RaftPayload::blank(),
+                [precondition],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                use openraft::error::{ChangeMembershipError, ClientWriteError, RaftError};
+                match error {
+                    RaftError::Fatal(_) => ControlPlaneError::Stopped,
+                    RaftError::APIError(
+                        ClientWriteError::ForwardToLeader(_)
+                        | ClientWriteError::LogEntryDiscarded(_),
+                    ) => ControlPlaneError::NotLeader,
+                    RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                        ChangeMembershipError::InProgress(_)
+                        | ChangeMembershipError::UncommittedLeaderLog(_),
+                    )) => ControlPlaneError::MembershipInProgress,
+                    RaftError::APIError(_) => ControlPlaneError::InvalidMembership,
+                }
+            })
+    }
+
+    /// Asks voter `to` to campaign once it holds this leader's log. The
+    /// library sends the transfer over the transport; the outcome is the new
+    /// leader observed in the membership view.
+    pub(crate) async fn transfer_leadership(
+        &self,
+        to: ControlNodeIdV1,
+    ) -> Result<(), ControlPlaneError> {
+        let metrics = self.leader_metrics()?;
+        if to == self.me
+            || !metrics
+                .membership_config
+                .membership()
+                .voter_ids()
+                .any(|voter| voter == to)
+        {
+            return Err(ControlPlaneError::InvalidMembership);
+        }
+        self.raft
+            .trigger()
+            .transfer_leader(to)
+            .await
+            .map_err(|_| ControlPlaneError::Stopped)
+    }
+
+    /// Collects a frontier report from every voter of the effective
+    /// membership (decision 6b), this node's own included, each bounded by
+    /// `timeout` and all sent at once; the fan-out is bounded by the
+    /// membership maximum. A voter that does not answer is reported by its
+    /// transport error.
+    pub(crate) async fn collect_frontier_reports(
+        &self,
+        timeout: Duration,
+    ) -> Result<
+        BTreeMap<ControlNodeIdV1, Result<ControlFrontierReport, ControlTransportError>>,
+        ControlPlaneError,
+    > {
+        let metrics = self.leader_metrics()?;
+        let timeout = timeout.min(self.lease_duration);
+        let membership = metrics.membership_config.membership();
+        let term = metrics.current_term;
+        let calls = membership
+            .voter_ids()
+            .filter(|voter| *voter != self.me)
+            .filter_map(|voter| {
+                membership
+                    .get_node(&voter)
+                    .map(|member| (voter, member.clone()))
+            })
+            .map(|(voter, member)| {
+                let call = self.transport.call(
+                    &member,
+                    ControlRpcRequest {
+                        header: ControlRpcHeader {
+                            cluster_id: self.cluster_id,
+                            sender: self.me,
+                            target: voter,
+                        },
+                        body: ControlRpc::FrontierReport { term },
+                    },
+                    timeout,
+                );
+                async move {
+                    let reply = match tokio::time::timeout(timeout, call).await {
+                        Ok(Ok(ControlRpcReply::FrontierReport(report))) => Ok(report),
+                        Ok(Ok(_)) => Err(ControlTransportError::Corrupt),
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(ControlTransportError::Timeout),
+                    };
+                    (voter, reply)
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut reports = futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        reports.insert(
+            self.me,
+            self.local_frontier_report()
+                .ok_or(ControlTransportError::Refused(
+                    crate::rpc::ControlRpcRefusal::Unavailable,
+                )),
+        );
+        Ok(reports)
     }
 
     /// Closes admission, then stops the library.

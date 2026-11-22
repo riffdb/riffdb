@@ -237,3 +237,244 @@ impl ControlDesignationKindV1 {
         }
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlPeerV1 {
+    #[prost(bytes = "vec", tag = "1")]
+    pub cluster_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub sender_node_id: u64,
+    #[prost(uint64, tag = "3")]
+    pub target_node_id: u64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ControlAppendRequestV1 {
+    #[prost(message, optional, tag = "1")]
+    pub peer: ::core::option::Option<ControlPeerV1>,
+    #[prost(message, optional, tag = "2")]
+    pub vote: ::core::option::Option<ControlVoteV1>,
+    #[prost(message, optional, tag = "3")]
+    pub prev_log_id: ::core::option::Option<ControlLogIdV1>,
+    #[prost(message, repeated, tag = "4")]
+    pub entries: ::prost::alloc::vec::Vec<ControlLogEntryV1>,
+    #[prost(message, optional, tag = "5")]
+    pub leader_commit: ::core::option::Option<ControlLogIdV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlAppendAcceptedV1 {
+    #[prost(message, optional, tag = "1")]
+    pub last_log_id: ::core::option::Option<ControlLogIdV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlAppendResponseV1 {
+    #[prost(oneof = "control_append_response_v1::Result", tags = "1, 2, 3, 4")]
+    pub result: ::core::option::Option<control_append_response_v1::Result>,
+}
+/// Nested message and enum types in `ControlAppendResponseV1`.
+pub mod control_append_response_v1 {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Accepted(super::ControlAppendAcceptedV1),
+        #[prost(message, tag = "2")]
+        Conflict(super::ControlLogIdV1),
+        #[prost(message, tag = "3")]
+        HigherVote(super::ControlVoteV1),
+        #[prost(enumeration = "super::ControlRpcRefusalV1", tag = "4")]
+        Refusal(i32),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlVoteRequestV1 {
+    #[prost(message, optional, tag = "1")]
+    pub peer: ::core::option::Option<ControlPeerV1>,
+    #[prost(message, optional, tag = "2")]
+    pub vote: ::core::option::Option<ControlVoteV1>,
+    #[prost(message, optional, tag = "3")]
+    pub last_log_id: ::core::option::Option<ControlLogIdV1>,
+    #[prost(message, optional, tag = "4")]
+    pub leadership_transfer_from: ::core::option::Option<ControlVoteV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlVoteReplyV1 {
+    #[prost(message, optional, tag = "1")]
+    pub vote: ::core::option::Option<ControlVoteV1>,
+    #[prost(bool, tag = "2")]
+    pub vote_granted: bool,
+    #[prost(message, optional, tag = "3")]
+    pub last_log_id: ::core::option::Option<ControlLogIdV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlVoteResponseV1 {
+    #[prost(oneof = "control_vote_response_v1::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<control_vote_response_v1::Result>,
+}
+/// Nested message and enum types in `ControlVoteResponseV1`.
+pub mod control_vote_response_v1 {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Reply(super::ControlVoteReplyV1),
+        #[prost(enumeration = "super::ControlRpcRefusalV1", tag = "2")]
+        Refusal(i32),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ControlInstallSnapshotRequestV1 {
+    #[prost(message, optional, tag = "1")]
+    pub peer: ::core::option::Option<ControlPeerV1>,
+    #[prost(message, optional, tag = "2")]
+    pub vote: ::core::option::Option<ControlVoteV1>,
+    #[prost(message, optional, tag = "3")]
+    pub snapshot: ::core::option::Option<ControlSnapshotV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlInstallSnapshotResponseV1 {
+    #[prost(oneof = "control_install_snapshot_response_v1::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<control_install_snapshot_response_v1::Result>,
+}
+/// Nested message and enum types in `ControlInstallSnapshotResponseV1`.
+pub mod control_install_snapshot_response_v1 {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Vote(super::ControlVoteV1),
+        #[prost(enumeration = "super::ControlRpcRefusalV1", tag = "2")]
+        Refusal(i32),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlTransferLeaderRequestV1 {
+    #[prost(message, optional, tag = "1")]
+    pub peer: ::core::option::Option<ControlPeerV1>,
+    #[prost(message, optional, tag = "2")]
+    pub from_leader: ::core::option::Option<ControlVoteV1>,
+    #[prost(uint64, tag = "3")]
+    pub to_node_id: u64,
+    #[prost(message, optional, tag = "4")]
+    pub last_log_id: ::core::option::Option<ControlLogIdV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlTransferAcceptedV1 {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlTransferVoteChangedV1 {
+    #[prost(message, optional, tag = "1")]
+    pub expected: ::core::option::Option<ControlVoteV1>,
+    #[prost(message, optional, tag = "2")]
+    pub actual: ::core::option::Option<ControlVoteV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlTransferLogNotFlushedV1 {
+    #[prost(message, optional, tag = "1")]
+    pub expected: ::core::option::Option<ControlLogIdV1>,
+    #[prost(message, optional, tag = "2")]
+    pub actual: ::core::option::Option<ControlLogIdV1>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlTransferLeaderResponseV1 {
+    #[prost(oneof = "control_transfer_leader_response_v1::Result", tags = "1, 2, 3, 4")]
+    pub result: ::core::option::Option<control_transfer_leader_response_v1::Result>,
+}
+/// Nested message and enum types in `ControlTransferLeaderResponseV1`.
+pub mod control_transfer_leader_response_v1 {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Accepted(super::ControlTransferAcceptedV1),
+        #[prost(message, tag = "2")]
+        VoteChanged(super::ControlTransferVoteChangedV1),
+        #[prost(message, tag = "3")]
+        LogNotFlushed(super::ControlTransferLogNotFlushedV1),
+        #[prost(enumeration = "super::ControlRpcRefusalV1", tag = "4")]
+        Refusal(i32),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlFrontierReportRequestV1 {
+    #[prost(message, optional, tag = "1")]
+    pub peer: ::core::option::Option<ControlPeerV1>,
+    #[prost(uint64, tag = "2")]
+    pub term: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlPreparedCutoverRankV1 {
+    #[prost(uint64, tag = "1")]
+    pub attempt: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub cutover_hash: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlFrontierReportV1 {
+    #[prost(uint64, tag = "1")]
+    pub vote_term: u64,
+    #[prost(uint64, tag = "2")]
+    pub leadership_epoch: u64,
+    #[prost(uint64, tag = "3")]
+    pub transaction_sequence: u64,
+    #[prost(uint64, tag = "4")]
+    pub history_incarnation: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub history_hash: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "6")]
+    pub prepared_cutover: ::core::option::Option<ControlPreparedCutoverRankV1>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlFrontierReportResponseV1 {
+    #[prost(oneof = "control_frontier_report_response_v1::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<control_frontier_report_response_v1::Result>,
+}
+/// Nested message and enum types in `ControlFrontierReportResponseV1`.
+pub mod control_frontier_report_response_v1 {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Report(super::ControlFrontierReportV1),
+        #[prost(enumeration = "super::ControlRpcRefusalV1", tag = "2")]
+        Refusal(i32),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ControlRpcRefusalV1 {
+    Unspecified = 0,
+    AuthorizationDenied = 1,
+    ForeignCluster = 2,
+    NotMember = 3,
+    WrongTarget = 4,
+    Unavailable = 5,
+    InvalidRequest = 6,
+    Overloaded = 7,
+}
+impl ControlRpcRefusalV1 {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CONTROL_RPC_REFUSAL_V1_UNSPECIFIED",
+            Self::AuthorizationDenied => "CONTROL_RPC_REFUSAL_V1_AUTHORIZATION_DENIED",
+            Self::ForeignCluster => "CONTROL_RPC_REFUSAL_V1_FOREIGN_CLUSTER",
+            Self::NotMember => "CONTROL_RPC_REFUSAL_V1_NOT_MEMBER",
+            Self::WrongTarget => "CONTROL_RPC_REFUSAL_V1_WRONG_TARGET",
+            Self::Unavailable => "CONTROL_RPC_REFUSAL_V1_UNAVAILABLE",
+            Self::InvalidRequest => "CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST",
+            Self::Overloaded => "CONTROL_RPC_REFUSAL_V1_OVERLOADED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CONTROL_RPC_REFUSAL_V1_UNSPECIFIED" => Some(Self::Unspecified),
+            "CONTROL_RPC_REFUSAL_V1_AUTHORIZATION_DENIED" => {
+                Some(Self::AuthorizationDenied)
+            }
+            "CONTROL_RPC_REFUSAL_V1_FOREIGN_CLUSTER" => Some(Self::ForeignCluster),
+            "CONTROL_RPC_REFUSAL_V1_NOT_MEMBER" => Some(Self::NotMember),
+            "CONTROL_RPC_REFUSAL_V1_WRONG_TARGET" => Some(Self::WrongTarget),
+            "CONTROL_RPC_REFUSAL_V1_UNAVAILABLE" => Some(Self::Unavailable),
+            "CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST" => Some(Self::InvalidRequest),
+            "CONTROL_RPC_REFUSAL_V1_OVERLOADED" => Some(Self::Overloaded),
+            _ => None,
+        }
+    }
+}

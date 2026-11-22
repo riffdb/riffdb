@@ -1,0 +1,176 @@
+syntax = "proto3";
+
+package riffdb.control.v1;
+
+import "riffdb/control/v1/control_plane_v1.proto";
+
+// ADR-0387 decisions 2, 6b and 8: the control-plane RPCs between the members
+// of one database's control group. They travel on the administrative
+// replication listener as the unary methods
+//
+//   /riffdb.control.v1.ControlPlaneService/Append
+//   /riffdb.control.v1.ControlPlaneService/Vote
+//   /riffdb.control.v1.ControlPlaneService/PreVote
+//   /riffdb.control.v1.ControlPlaneService/InstallSnapshot
+//   /riffdb.control.v1.ControlPlaneService/TransferLeader
+//   /riffdb.control.v1.ControlPlaneService/FrontierReport
+//
+// over a verified TLS connection, authenticated by a capability holding the
+// administrative replication permission, never an application role. Every
+// request names the cluster, the sending member and the receiving member; a
+// receiver refuses a foreign cluster, a request addressed to another node and
+// a sender its recorded membership does not name. No message carries a
+// consensus-library type or an opaque library payload: terms, indexes and node
+// ids are plain integers, and entries and snapshots are the closed control
+// records of control_plane_v1.proto. Each method bounds its request size.
+
+// The cluster and the two members of one control RPC.
+message ControlPeerV1 {
+  bytes cluster_id = 1;
+  uint64 sender_node_id = 2;
+  uint64 target_node_id = 3;
+}
+
+// Why a receiver refused a control RPC. Terminal for that request.
+enum ControlRpcRefusalV1 {
+  CONTROL_RPC_REFUSAL_V1_UNSPECIFIED = 0;
+  // The caller's capability lacks the administrative replication permission.
+  CONTROL_RPC_REFUSAL_V1_AUTHORIZATION_DENIED = 1;
+  // The request names another cluster than the receiver's control store.
+  CONTROL_RPC_REFUSAL_V1_FOREIGN_CLUSTER = 2;
+  // The sender is not a member the receiver's control state records.
+  CONTROL_RPC_REFUSAL_V1_NOT_MEMBER = 3;
+  // The request is addressed to another node.
+  CONTROL_RPC_REFUSAL_V1_WRONG_TARGET = 4;
+  // The receiver runs no control plane, or it stopped.
+  CONTROL_RPC_REFUSAL_V1_UNAVAILABLE = 5;
+  // The request is malformed or over its bound.
+  CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST = 6;
+  // The receiver's bounded control RPC capacity is exhausted.
+  CONTROL_RPC_REFUSAL_V1_OVERLOADED = 7;
+}
+
+// Log replication and heartbeat from the leader. At most 64 entries.
+message ControlAppendRequestV1 {
+  ControlPeerV1 peer = 1;
+  ControlVoteV1 vote = 2;
+  ControlLogIdV1 prev_log_id = 3;
+  repeated ControlLogEntryV1 entries = 4;
+  ControlLogIdV1 leader_commit = 5;
+}
+
+// Accepted through `last_log_id`, absent when the log is empty.
+message ControlAppendAcceptedV1 {
+  ControlLogIdV1 last_log_id = 1;
+}
+
+message ControlAppendResponseV1 {
+  oneof result {
+    ControlAppendAcceptedV1 accepted = 1;
+    // The receiver's log does not hold the request's `prev_log_id`.
+    ControlLogIdV1 conflict = 2;
+    // The receiver holds a higher vote than the sender.
+    ControlVoteV1 higher_vote = 3;
+    ControlRpcRefusalV1 refusal = 4;
+  }
+}
+
+// A vote or pre-vote request from a candidate. `leadership_transfer_from` is
+// the vote of the leader that authorised this election as a transfer.
+message ControlVoteRequestV1 {
+  ControlPeerV1 peer = 1;
+  ControlVoteV1 vote = 2;
+  ControlLogIdV1 last_log_id = 3;
+  ControlVoteV1 leadership_transfer_from = 4;
+}
+
+message ControlVoteReplyV1 {
+  ControlVoteV1 vote = 1;
+  bool vote_granted = 2;
+  ControlLogIdV1 last_log_id = 3;
+}
+
+message ControlVoteResponseV1 {
+  oneof result {
+    ControlVoteReplyV1 reply = 1;
+    ControlRpcRefusalV1 refusal = 2;
+  }
+}
+
+// A whole control snapshot: the bounded applied control state.
+message ControlInstallSnapshotRequestV1 {
+  ControlPeerV1 peer = 1;
+  ControlVoteV1 vote = 2;
+  ControlSnapshotV1 snapshot = 3;
+}
+
+message ControlInstallSnapshotResponseV1 {
+  oneof result {
+    ControlVoteV1 vote = 1;
+    ControlRpcRefusalV1 refusal = 2;
+  }
+}
+
+// The leader asks `to_node_id` to campaign once its log holds `last_log_id`.
+message ControlTransferLeaderRequestV1 {
+  ControlPeerV1 peer = 1;
+  ControlVoteV1 from_leader = 2;
+  uint64 to_node_id = 3;
+  ControlLogIdV1 last_log_id = 4;
+}
+
+message ControlTransferAcceptedV1 {}
+
+// The target observed another vote than the transferring leader's.
+message ControlTransferVoteChangedV1 {
+  ControlVoteV1 expected = 1;
+  ControlVoteV1 actual = 2;
+}
+
+// The target has not flushed the leader's last log id yet.
+message ControlTransferLogNotFlushedV1 {
+  ControlLogIdV1 expected = 1;
+  ControlLogIdV1 actual = 2;
+}
+
+message ControlTransferLeaderResponseV1 {
+  oneof result {
+    ControlTransferAcceptedV1 accepted = 1;
+    ControlTransferVoteChangedV1 vote_changed = 2;
+    ControlTransferLogNotFlushedV1 log_not_flushed = 3;
+    ControlRpcRefusalV1 refusal = 4;
+  }
+}
+
+// A leader at `term` asks a voter for its frontier report (decision 6b).
+message ControlFrontierReportRequestV1 {
+  ControlPeerV1 peer = 1;
+  uint64 term = 2;
+}
+
+// ADR-0387 annex 4.2: the prepared-cutover rank, set only by a member holding
+// a prepared-cutover marker whose predecessor is its durable head, or by a
+// primary whose cutover is Proposed or Activating with its tail there.
+message ControlPreparedCutoverRankV1 {
+  uint64 attempt = 1;
+  bytes cutover_hash = 2;
+}
+
+// The epoch, sequence, incarnation and history hash of the member's last
+// durable received frame, the term of its persisted vote, and its optional
+// prepared-cutover rank.
+message ControlFrontierReportV1 {
+  uint64 vote_term = 1;
+  uint64 leadership_epoch = 2;
+  uint64 transaction_sequence = 3;
+  uint64 history_incarnation = 4;
+  bytes history_hash = 5;
+  ControlPreparedCutoverRankV1 prepared_cutover = 6;
+}
+
+message ControlFrontierReportResponseV1 {
+  oneof result {
+    ControlFrontierReportV1 report = 1;
+    ControlRpcRefusalV1 refusal = 2;
+  }
+}

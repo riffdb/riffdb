@@ -9,6 +9,7 @@ mod application_error;
 #[cfg(feature = "client")]
 mod client_codec;
 mod command;
+mod control_rpc;
 pub mod durable;
 mod durable_wire;
 pub mod envelope;
@@ -33,13 +34,16 @@ pub mod app {
     }
 }
 
-/// Checked-in Prost messages for the node-local control store (ADR-0387).
+/// Checked-in Prost messages for the node-local control store and the
+/// control-plane RPCs (ADR-0387).
 pub mod control {
     /// Checked-in Prost messages for the `riffdb.control.v1` package.
     #[allow(missing_docs)]
     pub mod v1 {
         include!("generated/riffdb.control.v1.rs");
     }
+
+    pub use crate::control_rpc::*;
 }
 
 /// Checked-in Prost messages for RiffDB durable packages.

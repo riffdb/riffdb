@@ -62,6 +62,11 @@ impl Shared {
         self.publish_vote();
     }
 
+    /// The term of the newest vote made durable on this node.
+    pub(crate) fn durable_vote_term(&self) -> u64 {
+        self.vote_term.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn state(&self) -> ControlStateMachineV1 {
         self.state
             .read()

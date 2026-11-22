@@ -2348,7 +2348,9 @@ version = "0.2.5"
 dependencies = [
  "futures-util",
  "openraft",
+ "prost",
  "riffdb-commit",
+ "riffdb-proto",
  "riffdb-storage-api",
  "riffdb-storage-redb",
  "riffdb-types",

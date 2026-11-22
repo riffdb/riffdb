@@ -151,6 +151,7 @@ async fn stalled_appends_leave_the_core_serving_other_messages() {
         Arc::new(AdmissionAuthorityCell::closed()),
         Arc::new(ControlVoteCell::new()),
         Arc::new(MonotonicLeaseClock::new()),
+        Arc::new(crate::rpc::NoControlPeers),
     )
     .await
     .unwrap();
