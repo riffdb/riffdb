@@ -1983,6 +1983,21 @@ impl ServiceHarness {
             ))));
     }
 
+    /// The harness command's admission is stored but has not reached a
+    /// durable terminal state.
+    pub(crate) fn set_pending_outcome(&self, result: &JournaledCommandResult) {
+        let journaled = self.outcome_snapshot(
+            result,
+            self.policy.principal().principal_id().clone(),
+            TenantScope::Global,
+            self.database.partition.clone(),
+        );
+        self.ports
+            .set_outcome_response(Ok(Some(AuthoritativeOutcomeSnapshot::Pending(
+                journaled.facts().clone(),
+            ))));
+    }
+
     pub(crate) fn set_outcome_with_wrong_owner(&self, result: &JournaledCommandResult) {
         self.ports
             .set_outcome_response(Ok(Some(self.outcome_snapshot(

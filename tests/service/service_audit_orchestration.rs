@@ -2470,6 +2470,73 @@ fn recovery_of_an_unstored_request_is_not_found_and_admits_nothing() {
     });
 }
 
+// A pending admission of the same request is still in flight: recovery
+// cannot answer for it and reports the outcome unknown. A pending admission of
+// a different request under the key is key reuse, exactly as a terminal one
+// is; the comparison precedes the pending branch.
+// req: OUT-002, DRV-001
+#[test]
+fn recovery_of_a_pending_admission_is_unknown_for_its_request_and_key_reuse_for_another() {
+    run_async(async move {
+        const COMMAND_REQUEST: u8 = 0x7b;
+        let mut harness = ServiceHarness::command();
+        let committed = execute_journaled(&harness, COMMAND_REQUEST).await;
+        harness.set_pending_outcome(&committed);
+        for (seed, request, expected) in [
+            (
+                0x7c,
+                harness.execute_command_request(),
+                PublicErrorKind::OutcomeUnknown,
+            ),
+            (
+                0x7d,
+                harness.execute_command_request_with_different_input(),
+                PublicErrorKind::IdempotencyKeyReuse,
+            ),
+        ] {
+            let (context, _cancellation) = harness.context(seed);
+            let failure = harness
+                .service
+                .recover_command_outcome(context, request)
+                .await
+                .expect_err("a pending admission releases no outcome");
+            assert_eq!(
+                failure.public_error().map(|error| error.kind()),
+                Some(expected)
+            );
+        }
+        harness.stop_coordinator();
+    });
+}
+
+// The lookup is keyed by the calling principal, and the stored owner and
+// tenant must equal the caller's. A record that names another principal or
+// another tenant is never released to the caller: it is an integrity failure
+// with an incident, not an outcome.
+// req: SEC-001, DRV-001
+#[test]
+fn recovery_never_releases_an_outcome_owned_by_another_principal_or_tenant() {
+    run_async(async move {
+        for (owner_seed, recover_seed, wrong_tenant) in [(0x7e, 0x7f, false), (0x80, 0x81, true)] {
+            let mut harness = ServiceHarness::command();
+            let committed = execute_journaled(&harness, owner_seed).await;
+            if wrong_tenant {
+                harness.set_outcome_with_wrong_tenant(&committed);
+            } else {
+                harness.set_outcome_with_wrong_owner(&committed);
+            }
+            let (context, _cancellation) = harness.context(recover_seed);
+            let failure = harness
+                .service
+                .recover_command_outcome(context, harness.execute_command_request())
+                .await
+                .expect_err("another owner's outcome is never recovered");
+            assert_internal_with_incident(&failure);
+            harness.stop_coordinator();
+        }
+    });
+}
+
 #[test]
 fn wrong_stored_owner_and_tenant_are_internal_integrity_failures() {
     run_async(async move {
