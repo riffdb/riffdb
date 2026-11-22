@@ -362,8 +362,8 @@ before the freeze, and the campaign does not run "every declared edge".
      outcome`) for every operation the pre-phase client recorded, which must
      return the identical stored outcome.
    Outbox rows and audit facts have no public read surface. They are not read
-   privately: ADR-0384's `convert-keeps-data` obligation on WP-976, a
-   test-level proof, covers them.
+   privately: ADR-0384's pending requirement CVT-009 on WP-976, a
+   test-level proof, covers them (maintainer, 2026-11-21).
 6. **Hand-over.** The capacity probe runs, the `desk` contract migrates online
    to the campaign contract, `orders` and `wide` are created and seeded, and
    profile A starts with the candidate's clients.
@@ -711,8 +711,8 @@ ADR-0386 does the same for END-025 to END-027 and WP-971.
 | END-025 to END-027 | WP-971 | former ADR-0386 obligations: budget and teardown, slot-only evidence, committed cloud topology |
 
 END-010's single-node receipt is not claimed by this campaign. The outbox
-rows and audit facts of the conversion rest on ADR-0384's `convert-keeps-data`
-obligation on WP-976.
+rows and audit facts of the conversion rest on ADR-0384's pending requirement
+CVT-009 on WP-976 (docs/architecture/CATALOG-V3-PENDING-REQUIREMENTS.md).
 
 Wording added to SPEC in the acceptance commit:
 

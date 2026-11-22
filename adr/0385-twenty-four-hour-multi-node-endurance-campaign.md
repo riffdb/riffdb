@@ -147,7 +147,7 @@ holds the catalog, oracle detail, and budget.
     WP-976's export probe), consumer checkpoints by consumer status, and
     outcomes by the same-key lookup of every recorded pre-phase operation.
     Outbox rows and audit facts have no public surface; ADR-0384's
-    `convert-keeps-data` obligation on WP-976 proves them (maintainer, 2026-11-21).
+    pending requirement CVT-009 on WP-976 proves them (maintainer, 2026-11-21).
 15. **Recovery bounds.** RPO is zero for every quorum-acknowledged write. In
     profile B, lag is induced before the fence; the excused range is derived
     by the oracle from the follower frontier observed before the fence, MUST
