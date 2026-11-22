@@ -28,11 +28,11 @@ obligations:
     package: WP-972
     proof: history_oracle_accepts_a_clean_two_node_history
   - id: conversion-preserves-authoritative-state
-    description: The pre-phase converts a historied 0.2.5 store by the supported procedure and the before-and-after comparison of decision 14 passes; a dropped outbox row or consumer checkpoint fails it.
-    package: WP-974
+    description: The pre-phase converts a historied 0.2.5 store by the supported procedure and the public-surface comparison of decision 14 passes with only the declared deltas; a dropped entity, a moved consumer checkpoint, or a changed stored outcome fails it.
+    package: WP-975
     proof: upgrade_pre_phase_conversion_preserves_authoritative_state
   - id: shake-down-subset-in-battery
-    description: A seeded ten-minute shake-down subset runs every scenario family on local containers in the full battery.
+    description: A seeded ten-minute shake-down subset runs every scenario family on local containers in the full battery, starting from a fresh candidate store until the pre-phase prerequisites close.
     package: WP-974
     proof: multi_node_shake_down_subset_passes_on_local_containers
   - id: release-tag-requires-receipt
@@ -50,15 +50,11 @@ review_triggers:
 
 ## Context
 
-No long campaign has exercised replication: the 72-hour alpha run (END-009)
-drove one daemon at four operations per second, the 24-hour TicketDesk
-rehearsal (ADR-0265) drove one primary and does not qualify, and the only
-replication evidence is the short WP-750 drill. No long run included a
-follower, a failover, an online contract migration, an upgrade, a saga, or
-hosted MCP traffic, and the real-daemon defects found in the week of
-2026-11-16 were all in those combinations. On 2026-11-21 the maintainer decided
-on a 24-hour multi-node campaign gating release 0.3.0. That authorizes this
-draft, not its acceptance.
+No long campaign has run a follower, failover, online migration, upgrade,
+saga, or hosted MCP traffic (END-009, ADR-0265, WP-750), and the real-daemon
+defects found in the week of 2026-11-16 were all in those combinations. On
+2026-11-21 the maintainer decided on a 24-hour multi-node campaign gating
+release 0.3.0. That authorizes this draft, not its acceptance.
 
 This record owns the claims, oracle, classification, and evidence; proposed
 ADR-0386 owns machines, budget, fault mechanisms, and operations. The behaviour
@@ -76,50 +72,48 @@ holds the catalog, oracle detail, and budget.
 3. **Profile A.** A primary and three voters, `commit_acknowledgement =
    "quorum"` with two required followers, `auto_failover = true`, default lease
    and election timeouts, commit profile `standard`, and a non-voter rotating
-   slot (bootstrap target, restore target, read follower). With two voters
-   no follower fault could overlap a primary fault.
+   slot (bootstrap target, restore target, read follower).
 4. **Profile B.** A primary and one follower, local acknowledgement, commit
    profile `hardened`, for direct-fence and accepted-loss promotion and
    retirement without a lease tracker; quorum under `hardened` is shake-down
    only.
 5. **Databases and TLS.** Profile A serves the converted TicketDesk store, a
-   saga application, and a database holding a projection above whatever
-   per-source bound replaces the 65,536-row one (ADR-0384 decision 19(a)).
-   Every listener and link uses auto-issued `direct_tls` leaves at the one-day
-   minimum. One natural renewal per node and about eight retention cycles are
-   sufficient (maintainer, 2026-11-21); nothing is time-compressed.
+   saga application, and a projection above the per-source bound of ADR-0384
+   decision 19(a). Links use auto-issued one-day `direct_tls` leaves; one
+   natural renewal per node and about eight retention cycles are sufficient
+   (maintainer, 2026-11-21); nothing is time-compressed.
 6. **Rates.** Correctness under combined faults, not throughput: profile A
    offers 100 commands/s and 400 reads/s, half the reads on followers, a
    ten-minute 300 commands/s burst each hour, and at most 32 in flight;
-   profile B a quarter of each. The steady rate MUST be at most 25 percent and
-   the burst at most 75 percent of the closed-loop capacity measured on the
-   candidate binary in the attempt itself, before profile A starts.
-7. **Workload.** Profile A clients use the candidate's generated bindings and
-   public named operations only: Rust at the sustained rate; Go, TypeScript,
-   and Python at fixed shares through the driver host with standby and
-   replica endpoints; idempotent appends of unique elements to per-key logs;
-   DSL sagas with compensations and a conservation law; events, the outbox,
-   and two consumers; a 50,000-group projection; a columnar view, vector
-   writes, and ANN queries on followers (WP-973); hosted MCP sessions; and
-   follower reads at every consistency policy.
+   profile B a quarter of each. Each profile's steady rate MUST be at most 25
+   percent and its burst 75 percent of the closed-loop capacity a probe
+   measures on the candidate, in its commit profile, inside the attempt.
+7. **Workload.** Profile A clients use the candidate's bindings and public
+   named operations only, in four languages (Go, TypeScript, and Python
+   through the driver host), with per-key unique appends, DSL sagas with a
+   conservation law, events, the outbox and two consumers, a 50,000-group
+   projection, a columnar view, vectors and ANN queries (WP-973), hosted MCP,
+   and follower reads at every consistency policy.
 8. **Upgrade pre-phase.**
-   - Install the published 0.2.5 artifact, pinned by SHA-256 in the frozen
-     manifest and checked against its published checksums, never built from
-     the tag. Drive it with a Rust client and TicketDesk contract built from
-     the v0.2.5 tag under local acknowledgement until it holds at least one
-     retention prune, one journal recycle, one 0.2.5 promotion, and one
-     retired follower.
-   - Upgrade by the procedure of the accepted record governing 0.2.5 to 0.3.0
-     (today proposed ADR-0384 decision 18): retire followers, stop every node,
-     dry run, convert, start the primary, take a base backup, empty and
-     bootstrap every follower. `--accept-missing-promotion-receipt` is
-     forbidden; its use fails the attempt. No release-pairs edge other than
-     this procedure is exercised, and WP-978 removes the online edge first.
-   - The outage runs from the first refused 0.2.5 write to the first
-     quorum-acknowledged candidate write, against a frozen bound. The campaign
-     contracts then deploy, the TicketDesk one as an online migration.
-   - U2 requires only that the candidate refuses a 0.2.5 peer typed, with no
-     corruption and no service (WP-970).
+   - The published 0.2.5 artifact (pinned SHA-256 and its published checksums,
+     never built from the tag) runs under local acknowledgement, driven by a
+     Rust client and TicketDesk contract built from the v0.2.5 tag, in the
+     manifest's fixed order: a promotion, re-bootstrap of the fenced node, a
+     retirement, then the online prune and journal recycle last, with no
+     follower restart after the prune (ADR-0383's probe found restart,
+     promotion, and bootstrap fail after a replicated prune).
+   - Then the procedure of the accepted record governing 0.2.5 to 0.3.0 (today
+     proposed ADR-0384 decision 18): retire followers; take a verified backup
+     of the primary with the 0.2.5 binary; pause writers and take the before
+     export, its frontier bound to the cut receipt; stop every node; dry run;
+     convert; start the primary; take a base backup; empty and bootstrap every
+     follower. `--accept-missing-promotion-receipt` is forbidden. An operator
+     acceptance the projection-successor record requires on the converted
+     store is a declared manifest step, never an override.
+   - U1, U3, and all of profile A require the projection successor (ADR-0384
+     decision 19(a)), because followers bootstrap from a pruned store. WP-978
+     removes the online edge first. U2 requires only the candidate's typed
+     refusal of a 0.2.5 peer (WP-970).
 9. **Catalog, witnesses, prerequisites.** The scenarios are a frozen catalog
    fixture with an ID, family, slot, prerequisite packages, and a witness
    each: a recorded observation proving the fault reached its path. An ID
@@ -128,19 +122,18 @@ holds the catalog, oracle detail, and budget.
    source revision makes the receipt `partial`. Edges no public observation
    can place (ADR-0380's prepare edges) are recorded as edge-hit counts and
    claim recovery only.
-10. **Release binary only.** The qualifying run uses the release artifact;
-    failpoints exist only in `test-fixtures` builds. Fault controls belong to
-    the orchestrator (ADR-0386).
+10. **Release binary only.** No `test-fixtures` build or in-product fault hook;
+    fault controls belong to the orchestrator (ADR-0386).
 11. **Schedule.** Four six-hour laps rotate variants so each scenario runs at
     least twice, except those the catalog marks once-only; saga, client, and
     MCP scenarios have explicit slots inside other families; a seeded random
-    kill lands about every 30 minutes; the last 90 minutes are fault-free.
+    kill lands about every 30 minutes. Lap 4 ends its fault families at minute
+    270; the last 90 minutes are fault-free, kill track included.
 12. **History oracle.** Each operation records invoke and return on one
     monotonic clock, worker, language, node, database, key, idempotency key,
     input digest, result class, and the commit sequence, incarnation,
-    contract version, and token returned. Leadership epoch is not in public
-    responses and is not recorded. A typed error is `failed` or `unknown` by
-    a table derived from SPEC's commit-state semantics. A per-key read returns
+    contract version, and token returned (leadership epoch is not public). A
+    typed error is `failed` or `unknown` by a table derived from SPEC. A per-key read returns
     a bounded tail window and length at one snapshot sequence; full logs are
     compared from exports at checkpoints. The checker requires: every `ok`
     write present on every node and in every later default primary read and
@@ -167,73 +160,77 @@ holds the catalog, oracle detail, and budget.
       rows equal committed intents at checkpoints.
     - Every saga ends terminal or abandoned with its uncompensated steps
       recorded, and the conservation law holds.
-    - No follower inside its hold budget is answered `history_pruned`, and no
-      projection is invalidated by a prune.
-    - ANN results stay inside the caller's organization and policy and meet
-      the declared recall against exact recomputation; with no public cache
-      gauge, the ANN cache limit is a term of each node's memory model.
-14. **Conversion oracle.** Around the pre-phase conversion, the authoritative
-    export digest, consumer checkpoints, outbox rows, outcomes and idempotency
-    records, and audit rows are equal before and after.
+    - No follower inside its hold budget is answered `history_pruned`; no
+      projection is invalidated by a prune; ANN results stay in scope and meet
+      the declared recall against exact recomputation.
+14. **Conversion oracle.** Every pre-conversion row is present and unchanged
+    except declared deltas: the added `V2ToV3`, completion, and
+    promotion-retirement facts, removed `Retired` registrations, and deleted
+    below-anchor history. Public surfaces only: entities by export page
+    hashes normalised only for declared manifest fields (conditional on
+    WP-976's export probe), consumer checkpoints by consumer status, and
+    outcomes by the same-key lookup of every recorded pre-phase operation.
+    Outbox rows and audit facts have no public surface; ADR-0384's
+    `convert-keeps-data` obligation on WP-976 proves them.
 15. **Recovery bounds.** RPO is zero for every quorum-acknowledged write. In
     profile B, lag is induced before the fence; the excused range is derived
     by the oracle from the follower frontier observed before the fence, MUST
     be non-zero, and MUST equal the promotion receipt's. RTO is gated at
     ceilings for this machine shape, not service levels: 60 s automatic
     failover, including promotion validation on the long-running store; 30 s
-    switchover pause; 120 s restart; 480 s restore into an empty replacement.
-16. **Measurement.** Five-minute windows report p50, p95, p99, p99.9, and the
-    exact maximum from a histogram spanning 1 microsecond to 120 s; a sample
-    outside it fails the window. Fault-free windows must sustain the offered
-    rates with p99 under 1 s, a liveness guard only. An operation has at most
-    three retries, each inside an observed fault window (injection to
-    recovered witness) plus 60 s. Resource growth stays inside the declared
-    model. Every error is typed and in the closed table.
+    switchover pause; 120 s restart; 480 s restore into an empty replacement;
+    45 minutes of upgrade outage, from the writer pause to the first
+    quorum-acknowledged candidate write.
+16. **Measurement.** Windows report exact maxima from a 1 microsecond to 120 s
+    histogram with no overflow bucket; fault-free windows sustain the rates
+    with p99 under 1 s; at most three retries per operation, each inside an
+    observed fault window plus 60 s; resources stay inside the declared model
+    (including the ANN cache limit); every error is typed and in the table.
 17. **Classification.** The validator alone derives `qualifying`,
     `shake_down`, `partial`, `failed`, `invalid_host`, `interrupted`, or
     `over_budget`. Any oracle violation is `failed` whatever the host validity
     and is repeated only after a product change or a maintainer decision. Every
     attempt is registered in the evidence ledger before its machines exist and
-    is counted. `invalid_host`, `interrupted`, and `over_budget` share one
-    limit: at most two repeats per release candidate without a product change;
-    a third needs maintainer approval. The receipt records the attempt number.
-18. **Receipt and evidence.** A versioned receipt binds the clean source
-    revision, lock digest, release and 0.2.5 artifact and binary digests, the
-    manifest, schedule, and catalog digests, per-machine host validity and
-    provider records (ADR-0386), observation, action-result, history, and
-    conversion digests, the checker identity, and the hardened shake-down
-    receipt. It lives under `release/evidence/multi-node-endurance/` with
-    bounded summaries only. A failed run keeps its receipt with the first
-    violated invariant and a bounded history excerpt.
+    is counted. `invalid_host`, `interrupted`, `over_budget`, and a `partial`
+    caused by anything but an unclosed prerequisite share one limit: at most
+    two repeats per release candidate without a product change; a third needs
+    maintainer approval. The receipt records the attempt number.
+18. **Receipt and evidence.** A versioned receipt under
+    `release/evidence/multi-node-endurance/` binds the clean revision, lock,
+    artifact, binary, manifest, catalog, schedule, host-validity, provider,
+    observation, action, history, and conversion digests, the checker, and
+    the hardened shake-down receipt, with bounded summaries only. A failed
+    run keeps its first violated invariant and a bounded history excerpt.
 19. **Shake-down and freeze.** A 45-minute local profile runs every scenario
-    once under both commit profiles; its receipt is always `shake_down`, and a
-    seeded ten-minute subset runs in the full battery. Workload, catalog,
+    once under both commit profiles, on a fresh candidate store until the
+    pre-phase prerequisites close; its receipt is always `shake_down`, and a
+    seeded ten-minute subset runs in the full battery. The full-catalog
+    shake-down runs the pre-phase at full history size and refuses the
+    freeze if it does not fit ADR-0386's pre-measurement deadline. Workload, catalog,
     schedule, thresholds, error table, resource model, and hardware inventory
     are frozen by digest before the qualifying run; an unmet threshold blocks
     the release and is not lowered.
-20. **Requirements.** Pending END-012 to END-018 (design page) join SPEC in
-    the acceptance commit: END-012 WP-975, END-013 WP-971, END-014 WP-974,
-    END-015/016 WP-972, END-017 WP-972 and WP-975, END-018 WP-971.
+20. **Requirements.** The acceptance commit adds END-012 to END-018 to SPEC
+    with the design page wording at the accepted revision and, in the same
+    commit, to this record's `requirements` and to the packages: END-012
+    WP-975, END-013 WP-971, END-014 WP-974, END-015/016 WP-972, END-017
+    WP-972 and WP-975, END-018 WP-971.
 
 ## Options considered
 
-1. **Upgrade inside the 24-hour run:** rejected; it converts an almost empty
-   store and needs 0.2.5-deployable campaign contracts and recorders.
-2. **Extend the alpha harness, or use the simulator:** rejected; both assume
-   one daemon or no network.
-3. **Leadership epoch in command responses:** rejected; a product change for
+1. **Upgrade inside the 24-hour run:** rejected; it converts an empty store.
+2. **Leadership epoch in command responses:** rejected; a product change for
    a check that incarnation plus the probe writer already covers.
 
 ## Consequences
 
 - Replication, failover, migration, conversion, sagas, and MCP are qualified
   together for the first time, by a client-side history.
-- Given up for cost: latency and RTO as service-level claims, and long
-  profile B coverage.
-- Buildable now: WP-971, WP-972, most of WP-973, and the scenarios the catalog
-  marks "now"; WP-975 waits on WP-950 to WP-960, WP-965 to WP-970, WP-976 to
-  WP-979, and the ADR-0384 decision 19(a) projection packages.
-- Out of scope: throughput qualification and product behaviour changes.
+- Given up for cost: latency and RTO as service levels, long profile B.
+- Buildable now: WP-971, WP-972, most of WP-973, and the "now" scenarios on a
+  fresh candidate store; the pre-phase waits on WP-970, WP-976, and WP-977,
+  and WP-975 on WP-950 to WP-960, WP-965 to WP-970, WP-976 to WP-979, and the
+  ADR-0384 decision 19(a) projection packages.
 
 ## Standing design tests
 

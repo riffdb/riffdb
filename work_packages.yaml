@@ -37537,8 +37537,10 @@ work_packages:
     profile A and profile B clusters, obtains the published 0.2.5 artifact and
     checks it against the pinned digest and its published checksums, registers
     each attempt in the evidence ledger before creating machines, enforces the
-    ADR-0386 phase deadlines with automatic teardown, binds provider records,
-    owns the per-link relay, device-mapper storage stall, clock step with time
+    ADR-0386 cumulative pre-measurement deadline and phase deadlines with
+    automatic teardown, binds provider records, rejects a committed cloud
+    topology (a `.gitignore` pattern plus a validator check),
+    owns the per-link relay, device-mapper stall of the separate data disk, clock step with time
     synchronisation disabled, and signals, and validates the versioned
     manifest, catalog, schedule, action results, and receipt. Estimated 6,000
     to 8,000 lines.
@@ -37707,10 +37709,12 @@ work_packages:
   - ./scripts/acceptance --wp WP-974
   - ./scripts/check-adr-obligations
   - ./scripts/ci-all
-  exit_gate: A local shake-down runs every scenario marked "now" with its
-    witness and a clean oracle verdict under both commit profiles, lists every
-    other scenario as skipped with its prerequisite, and the receipt is
-    partial; the full catalog with none skipped is WP-975's.
+  exit_gate: A local shake-down, starting on a fresh candidate store while
+    WP-970, WP-976, WP-977, WP-953, WP-958, and WP-959 are open, runs every
+    scenario marked "now" with its witness and a clean oracle verdict under
+    both commit profiles, lists every other scenario as skipped with its
+    prerequisite, and the receipt is partial; the pre-phase, its conversion
+    test, and the full catalog with none skipped are WP-975's.
   standing_design_tests:
     interface_safety: Scenarios act only through operator commands, signals, relays, and files a deployment exposes; no stopped-store edit or synthetic observation satisfies one.
     scale: Each scenario has a bounded duration and a bounded recovery wait; the schedule validator rejects overlap that would hide a failure.
@@ -37722,7 +37726,10 @@ work_packages:
   tier: guarantee
   depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-956, WP-957, WP-958, WP-959, WP-960, WP-965, WP-966, WP-967, WP-968, WP-969, WP-970, WP-976, WP-977, WP-978, WP-979]
   objective: Implement ADR-0385 decisions 1 and 19 and ADR-0386 decision 5. Run
-    the calibration, run a shake-down of the full catalog with none skipped,
+    the calibration, prove the pre-phase conversion by the public-surface
+    comparison of ADR-0385 decision 14, run a shake-down of the full catalog
+    with none skipped and the pre-phase at full history size (refusing the
+    freeze if it does not fit the 3.0-hour pre-measurement deadline),
     freeze the manifest, catalog, schedule, thresholds, error table, and
     hardware inventory, then run the exact frozen attempt (pre-phase, profile
     A for 24 uninterrupted hours, profile B for three) on the release

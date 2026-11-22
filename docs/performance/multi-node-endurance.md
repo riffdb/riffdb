@@ -125,7 +125,7 @@ accepted as sufficient (maintainer, 2026-11-21); nothing is time-compressed.
 
 | Role | Count | Shape | Why this much |
 |---|---:|---|---|
-| Replica | 4 | 4 vCPU, 16 GiB, 250 GiB durable SSD | One core for the single writer or applier, one for storage sync and the journal, two for the request runtime, projections, columnar maintenance, and backup. Below this, CPU starvation expires the 3-second lease and elections become harness noise. Memory covers three databases and a restore; the disk covers the retained-history model at the rates below with headroom. |
+| Replica | 4 | 4 vCPU, 16 GiB, system disk plus one separate 250 GiB durable SSD data disk mapped through device-mapper | One core for the single writer or applier, one for storage sync and the journal, two for the request runtime, projections, columnar maintenance, and backup. Below this, CPU starvation expires the 3-second lease and elections become harness noise. Memory covers three databases and a restore; the data disk covers the retained-history model at the rates below with headroom, and is the only device the storage stall suspends, so the orchestrator's agent and logs on the system disk keep running. |
 | Load | 1 | 8 vCPU, 32 GiB, system disk plus one independent 250 GiB durable SSD | Four driver-host pools, workers, relays, recorder, continuous checker, controller, and the rotating slot on the second disk. |
 
 Same zone, private network. The load machine's monotonic clock timestamps
@@ -148,7 +148,10 @@ names are never committed, because on most platforms an instance name is
 also its hostname: evidence uses slot names (a1 to a5) only. The cloud
 topology file, which maps slots to resources and carries the zone and
 addresses, is operator-local and is never committed. The local container
-topology is the only topology description committed as a fixture.
+topology is the only topology description committed as a fixture. WP-971
+adds a `.gitignore` pattern for the operator-local file name and a validator
+check, run in the full battery, that rejects any committed topology of the
+cloud kind or one carrying a zone, address, or resource name.
 
 ### Budget and teardown
 
@@ -157,23 +160,28 @@ machine count times wall-clock hours; no prices are recorded here.
 
 | Phase | Machines | Hours | Machine-hours |
 |---|---|---:|---:|
-| Create from the prepared image, preflight host validity, install 0.2.5 | 5 | 0.5 | 2.5 |
-| 0.2.5 history: seed, prune, journal recycle, promotion, retirement | 5 | 1.5 | 7.5 |
-| Conversion, base backup, follower bootstraps, conversion oracle, capacity probe, contract deployment | 5 | 1.0 | 5.0 |
+| Pre-measurement, one cumulative deadline (planning split: create and preflight 0.5 h, 0.2.5 history 1.25 h, upgrade procedure and conversion oracle 0.75 h, capacity probe, contract deployment, and seeding 0.5 h) | 5 | 3.0 | 15.0 |
 | Profile A, measured | 5 | 24.0 | 120.0 |
 | Replicas a3 and a4: postflight, copy-out, delete | 2 | 0.25 | 0.5 |
-| Profile A close-out and profile B setup on a1, a2, load | 3 | 0.5 | 1.5 |
+| Profile A close-out, profile B setup and hardened capacity probe on a1, a2, load | 3 | 0.5 | 1.5 |
 | Profile B, measured | 3 | 3.0 | 9.0 |
 | Profile B close-out, delete | 3 | 0.25 | 0.75 |
 | **Attempt** | | | **146.75** |
 
 The 1.25 machine-hours left are reserve for deletion latency. The complete
 history check of about 46 million operations runs off the machines after
-copy-out; only the continuous checker runs on the load machine.
+copy-out; only the continuous checker runs on the load machine. The data
+disks add disk cost for about 31 hours per attempt, not machine-hours.
+
+The pre-measurement work has one cumulative 3.0-hour deadline rather than one
+deadline per step, so a slow conversion can borrow from a fast history phase.
+The full-catalog shake-down (WP-975) runs the pre-phase at full history size
+on a workstation and refuses the freeze unless its measured pre-measurement
+time, multiplied by a frozen factor of 1.5, fits the deadline.
 
 Enforcement:
 
-- Each phase has a deadline. A phase that misses it ends the attempt as
+- Each deadline in the table is enforced; a phase that misses it ends the attempt as
   `over_budget`; teardown starts no later than the point where projected
   machine-hours plus deletion time reach the ceiling, so the ceiling is never
   crossed by a slow phase.
@@ -310,35 +318,66 @@ before the freeze, and the campaign does not run "every declared edge".
    refuses on any mismatch. The 0.2.5 installer verifies no signature
    (signature verification arrived later), so a detached signature is
    verified only if one is published for 0.2.5; the receipt records which.
-2. **0.2.5 history.** a1 to a4 run 0.2.5 under local acknowledgement and
-   manual promotion, driven by a Rust client and the TicketDesk contract
-   built from the v0.2.5 tag (a client, not the server artifact). Before
-   conversion the store must hold at least one online retention prune, one
-   journal recycle, one 0.2.5 promotion (fence, then promote), and one
-   retired follower; the receipt records each as pre-phase evidence.
-3. **Conversion.** Retire every follower registration on the running
-   primary, stop every node, install the candidate everywhere, run the
-   conversion's dry run and then the conversion on the primary, start the
-   primary, take a new base backup, empty every follower's and every fenced
-   node's data directory, and bootstrap them. The flag
-   `--accept-missing-promotion-receipt` is forbidden; its use fails the
-   attempt.
-4. **Outage.** From the first refused 0.2.5 write to the first
-   quorum-acknowledged candidate write, measured against a bound frozen from
-   calibration; it includes the follower bootstraps.
-5. **Conversion oracle.** Exports taken before the stop and after the
-   conversion are compared: authoritative export digest, consumer
-   checkpoints, outbox rows, outcomes and idempotency records, and audit rows
-   are equal (ADR-0384 decision 14's kept set).
+2. **0.2.5 history, in a fixed order.** a1 to a4 run 0.2.5 under local
+   acknowledgement and manual promotion, driven by a Rust client and the
+   TicketDesk contract built from the v0.2.5 tag (a client, not the server
+   artifact). The manifest fixes the order: (a) seed and run the workload;
+   (b) a promotion (fence, then promote); (c) re-bootstrap the fenced node;
+   (d) retire one follower; (e) last, the online retention prune and a
+   journal recycle; no follower restart, promotion, or bootstrap follows the
+   prune. The order is forced by a known defect: ADR-0383's probe found that
+   after a replicated prune, follower restart, promotion, and fresh bootstrap
+   all fail, and the same checkpoint code exists at the v0.2.5 tag, so any
+   other order would fail the pre-phase for a 0.2.5 defect the campaign
+   cannot fix. The receipt records each step as pre-phase evidence.
+3. **Upgrade procedure.** (a) Retire every follower registration on the
+   running primary. (b) Take a verified backup of the primary with the 0.2.5
+   binary, the only recovery if a conversion fails after its marker floor.
+   (c) Pause every 0.2.5 writer (the outage starts here) and take the before
+   snapshot through the public surfaces of step 5; its frontier is recorded
+   and must equal the frontier the cut receipt names. (d) Stop every node and
+   install the candidate everywhere. (e) Run the conversion's dry run, then
+   the conversion, on the primary. (f) Start the primary and take a new base
+   backup. (g) Empty every follower's and every fenced node's data directory
+   and bootstrap it. The flag `--accept-missing-promotion-receipt` is
+   forbidden; its use fails the attempt. If the accepted projection-successor
+   record requires an operator acceptance on the converted store (for a
+   projection over a pruned range), it is a declared manifest step executed
+   by the documented command and witnessed, never an override flag; if it
+   requires none, none occurs.
+4. **Outage.** From the writer pause in step 3(c) to the first
+   quorum-acknowledged candidate write, under a numeric ceiling of 45
+   minutes; it includes the conversion and the follower bootstraps.
+5. **Conversion oracle.** Every pre-conversion row is present and unchanged
+   after conversion, except the declared deltas: the added `V2ToV3`,
+   completion, and promotion-retirement facts, the removed `Retired`
+   registrations, and the deleted below-anchor history. The comparison uses
+   public surfaces only:
+   - entities: `riffdb export` pages, compared by page hash after
+     normalising only the manifest fields the export format declares as
+     run-specific (operation identity, frontier, timestamps); conditional on
+     WP-976's probe that export works on a converted store;
+   - consumer checkpoints: `riffdb event status` for every consumer;
+   - outcomes and idempotency: the same-key outcome lookup (`riffdb command
+     outcome`) for every operation the pre-phase client recorded, which must
+     return the identical stored outcome.
+   Outbox rows and audit facts have no public read surface. They are not read
+   privately: ADR-0384's `convert-keeps-data` obligation on WP-976, a
+   test-level proof, covers them.
 6. **Hand-over.** The capacity probe runs, the `desk` contract migrates online
-   to the campaign contract, `orders` and `wide` are created, and profile A
-   starts with the candidate's clients.
+   to the campaign contract, `orders` and `wide` are created and seeded, and
+   profile A starts with the candidate's clients.
+
+U1, U3, and every profile A scenario also require the projection successor
+(the ADR-0384 decision 19(a) packages): after conversion the followers
+bootstrap from a store that has pruned, which is the capability R3 and B3
+wait for.
 
 | Id | Scenario | Witness | Requires |
 |---|---|---|---|
-| U1 | The pre-phase procedure on the historied store, within its outage bound | the cut completion reported by the conversion and the first quorum-acknowledged write | WP-956, WP-965 to WP-970, WP-976 to WP-979 |
+| U1 | The pre-phase procedure on the historied store, within its outage bound | the cut completion reported by the conversion and the first quorum-acknowledged write | WP-956, WP-965 to WP-970, WP-976 to WP-979, projection successor |
 | U2 | A 0.2.5 node pointed at the converted primary is refused typed; no corruption on either side and no service to the 0.2.5 node | the typed refusal recorded on the candidate | WP-970 |
-| U3 | The converted store includes the 0.2.5 promotion and retired follower and passes the conversion oracle without the override flag | equal before-and-after digests | WP-956, WP-965 to WP-970, WP-976 to WP-979 |
+| U3 | The converted store includes the 0.2.5 promotion and retired follower and passes the conversion oracle without the override flag | the conversion oracle with only declared deltas | WP-956, WP-965 to WP-970, WP-976 to WP-979, projection successor |
 
 ## Schedule
 
@@ -349,9 +388,10 @@ those the catalog marks once-only (U1 to U3 in the pre-phase, P2 and the
 profile B variants, T1 to T3). Three things run across everything else and
 produce combinations: the saga, client, and MCP scenarios at the slots in
 their tables; a seeded random process kill on some node about every 30
-minutes; and family variants defined as sequences, not single actions. The
-last 90 minutes of lap 4 are fault-free. A quiescent checkpoint closes each
-lap.
+minutes; and family variants defined as sequences, not single actions. A
+quiescent checkpoint closes each lap. Lap 4 compresses its families into
+minutes 0 to 270 (second table); minutes 270 to 360 are fault-free, with the
+random-kill track paused, and end in the final checkpoint.
 
 | Minute of lap | Family |
 |---|---|
@@ -362,6 +402,17 @@ lap.
 | 240 to 300 | Network, disk, clock |
 | 300 to 330 | Certificates (lap 3), otherwise repeat of the lap's failed-over state checks |
 | 330 to 360 | Quiescent checkpoint and digests |
+
+| Minute of lap 4 | Family |
+|---|---|
+| 0 to 45 | Retention |
+| 45 to 120 | Contract migration |
+| 120 to 160 | Promotion, switchover, retirement |
+| 160 to 195 | Backup and restore |
+| 195 to 245 | Network, disk, clock |
+| 245 to 270 | Failed-over state checks |
+| 270 to 330 | Fault-free, no kills |
+| 330 to 360 | Final quiescent checkpoint and digests |
 
 ## Scenario catalog
 
@@ -549,9 +600,9 @@ harness, and a misclassified error is an injected-defect test.
    holds, so no compensation ran twice or was skipped.
 10. **Retention.** No registered follower inside its hold budget receives
     `history_pruned`; no projection becomes invalid because of a prune.
-11. **Conversion.** Before and after the pre-phase conversion, the
-    authoritative export digest, consumer checkpoints, outbox rows, outcomes
-    and idempotency records, and audit rows are equal.
+11. **Conversion.** Every pre-conversion row read through the public surfaces
+    of the pre-phase is present and unchanged after conversion, except the
+    declared deltas (see Upgrade pre-phase, step 5).
 12. **RPO and RTO.** RPO is zero for every quorum-acknowledged write. RTO is
     measured per event from fault injection to the first acknowledged write
     and gated at ceilings for the chosen machine shape: 60 seconds for
@@ -559,7 +610,7 @@ harness, and a misclassified error is an injected-defect test.
     campaign store and not only on a fresh one, 30 seconds of write pause for
     a switchover, 120 seconds for a restart, 480 seconds for a restore into an
     empty replacement. These are not product service levels. The upgrade
-    outage has its own frozen bound.
+    outage has a ceiling of 45 minutes from the writer pause.
 13. **Latency and throughput.** Five-minute windows report p50, p95, p99,
     p99.9, and the exact maximum from a histogram that covers 1 microsecond to
     120 seconds; a sample outside it fails the window instead of landing in an
@@ -597,14 +648,15 @@ shake-down receipt that covers quorum under `hardened`.
 |---|---|---|
 | `qualifying` | every rule met | none needed |
 | `shake_down` | local or calibration profile | never qualifies |
-| `partial` | a catalog ID missing, unwitnessed, or skipped for a prerequisite | rerun when the prerequisite lands |
+| `partial` | a catalog ID skipped because a prerequisite is not closed | rerun when the prerequisite lands |
+| `partial` | a catalog ID missing or unwitnessed for any other reason | shared limit |
 | `failed` | any oracle violation, whatever the host validity | only after a product change or a maintainer decision |
 | `invalid_host` | host validity broken and no oracle violation | shared limit |
 | `interrupted` | harness or infrastructure stop, or a failing capacity probe | shared limit |
 | `over_budget` | a phase missed its deadline, or the ceiling or teardown rule broken | shared limit |
 
-The shared limit: `invalid_host`, `interrupted`, and `over_budget` attempts
-may be repeated without a product change at most twice per release candidate
+The shared limit: `invalid_host`, `interrupted`, `over_budget`, and
+`partial` attempts not caused by an unclosed prerequisite may be repeated without a product change at most twice per release candidate
 in total; a third repeat needs explicit maintainer approval, recorded in the
 ledger. Every attempt is registered in the ledger before its machines are
 created and counts. A failed or interrupted run keeps its receipt, with the
@@ -630,8 +682,12 @@ check that refuses 0.3.0 without a qualifying receipt for the exact artifact.
 ## Requirements
 
 END-012 to END-018 are pending: they are not in `SPEC.md` while ADR-0385 is
-proposed, and are added to SPEC in the acceptance commit with the wording
-below. Once added, they are claimed by the packages: END-012 by WP-975, END-013 by WP-971,
+proposed. The acceptance commit of ADR-0385 does three things together: it
+adds them to SPEC section 24.5.10, after END-011, with the wording below as
+it stands at the accepted revision; it adds them to ADR-0385's
+`requirements`; and it adds each to the named package's `requirements`, so
+requirement coverage holds in that same commit. ADR-0386 adds no
+requirement. The package mapping: END-012 by WP-975, END-013 by WP-971,
 END-014 by WP-974, END-015 and END-016 by WP-972, END-017 by WP-972 and
 WP-975, and END-018 by WP-971. END-010's single-node receipt is not claimed by
 this campaign.
@@ -666,9 +722,9 @@ Wording added to SPEC in the acceptance commit:
   versions that never regress, equal replica digests and projections equal to
   recomputation at quiescent checkpoints every live node reaches, conservation
   of committed events through the outbox and consumers, and an offline
-  conversion that preserves the authoritative export, consumer checkpoints,
-  outbox rows, and outcomes. Acceptance: every injected defect class is
-  detected.
+  conversion after which every pre-conversion row read through public
+  surfaces is present and unchanged except declared deltas. Acceptance: every
+  injected defect class is detected.
 - `END-017`: RPO MUST be zero for quorum-acknowledged writes; a
   local-acknowledgement promotion's loss MUST be non-zero and equal to the
   range derived from the follower frontier observed before the fence; every
@@ -688,8 +744,11 @@ and profile B, on one workstation, with no cloud time. The orchestration takes
 a topology description as data (slots, placement, disks, links), so the
 shake-down and the qualifying run execute the same code with a different
 description: here every node is a container, every link passes through the
-relay, and partitions and delay are injected there. The pre-phase runs on a
-small 0.2.5 history. Rates are a tenth of the campaign's. This is sound for
+relay, and partitions and delay are injected there. Until WP-970, WP-976,
+WP-977, and the migration packages WP-953, WP-958, and WP-959 close, the
+shake-down skips the pre-phase and starts on a fresh candidate store, listing
+U1 to U3 as skipped; afterwards it runs the pre-phase on a small 0.2.5
+history, and WP-975's full-catalog run uses the full history size. Rates are a tenth of the campaign's. This is sound for
 logic and ordering and weak for storage: the containers share one device, so
 stall scenarios use a process stop and prove little about sync behavior, and
 no latency or RTO figure means anything. The clock scenario is skipped and

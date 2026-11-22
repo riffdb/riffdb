@@ -23,6 +23,10 @@ obligations:
     description: The validator rejects committed evidence carrying a cloud resource name, hostname, address, zone, project, or account, and accepts slot names and specifications.
     package: WP-971
     proof: multi_node_endurance_evidence_names_slots_only
+  - id: committed-cloud-topology-rejected
+    description: A committed topology description of the cloud kind, or one carrying a zone, address, or resource name, fails the full battery.
+    package: WP-971
+    proof: multi_node_endurance_rejects_a_committed_cloud_topology
 review_triggers:
   - The topology, a machine shape, the 148 machine-hour ceiling, or a phase budget changes.
   - Preemptible capacity serves a qualifying attempt, or machines survive between attempts.
@@ -38,34 +42,35 @@ maintainer chose the lean separated topology and a ceiling of 148
 machine-hours per attempt, with teardown between attempts. This record fixes
 the machines, the budget and how it is enforced, the fault mechanisms, and
 the operating rules, so that ADR-0385 can stay a record of claims and oracle.
-It carries pending END-013 and END-018 with ADR-0385; they are added to SPEC
-in the acceptance commit.
+It adds no requirement of its own; END-013 and END-018, which it serves, join
+SPEC through ADR-0385's acceptance commit.
 
 ## Decision
 
-1. **Machines, the only topology.** Four replica machines of 4 vCPU, 16 GiB,
-   and 250 GiB durable SSD, one replica each, and one load machine of 8 vCPU
-   and 32 GiB with a second independent 250 GiB durable SSD for the rotating
-   slot; same zone, private network. The load machine's monotonic clock
+1. **Machines, the only topology.** Four replica machines of 4 vCPU and 16
+   GiB, one replica each, and one load machine of 8 vCPU and 32 GiB; same
+   zone, private network. Every machine has a system disk plus a separate
+   250 GiB durable SSD data disk, mapped through device-mapper at
+   provisioning on replicas and holding the rotating slot on the load
+   machine; data directories live only on the data disk. The load machine's monotonic clock
    timestamps every operation and no clock fault targets it. Preemptible
    capacity never serves a qualifying attempt. ADR-0146 host validity applies
    per machine.
-2. **Budget.** An attempt's ceiling is 148 machine-hours. Phase deadlines:
+2. **Budget.** An attempt's ceiling is 148 machine-hours. Deadlines:
 
    | Phase | Machines | Hours | Machine-hours |
    |---|---:|---:|---:|
-   | Create, preflight host validity | 5 | 0.5 | 2.5 |
-   | 0.2.5 history | 5 | 1.5 | 7.5 |
-   | Conversion, base backup, bootstraps, conversion oracle, capacity probe | 5 | 1.0 | 5.0 |
+   | Pre-measurement, one cumulative deadline: create, preflight, 0.2.5 history, 0.2.5 verified backup, writer pause and before export, conversion, base backup, bootstraps, conversion oracle, capacity probe, contract deployment, seeding | 5 | 3.0 | 15.0 |
    | Profile A, measured | 5 | 24.0 | 120.0 |
    | Two replicas: postflight, copy-out, delete | 2 | 0.25 | 0.5 |
-   | Profile A close-out and profile B setup | 3 | 0.5 | 1.5 |
+   | Profile A close-out, profile B setup and hardened capacity probe | 3 | 0.5 | 1.5 |
    | Profile B, measured | 3 | 3.0 | 9.0 |
    | Profile B close-out, delete | 3 | 0.25 | 0.75 |
    | **Attempt** | | | **146.75** |
 
    The 1.25 machine-hours left are reserve for deletion latency. The complete
-   history check runs off the machines after copy-out.
+   history check runs off the machines after copy-out. Data disks add disk
+   cost, not machine-hours.
 3. **Automatic teardown.** The harness enforces each phase deadline. A phase
    that misses it ends the attempt as `over_budget`, and teardown starts no
    later than the point where projected machine-hours plus deletion time
@@ -91,7 +96,9 @@ in the acceptance commit.
    Resource names are never committed: evidence uses slot names. The cloud
    topology file, which maps slots to resources and carries zone and
    addresses, is operator-local and never committed; only the local
-   container topology is a committed fixture.
+   container topology is a committed fixture. WP-971 adds a `.gitignore`
+   pattern for the operator-local file name and a validator check, run in the
+   full battery, that rejects any committed topology of the cloud kind.
 7. **Fault mechanisms, orchestrator-only.**
    - A per-link TCP relay severs links and adds delay. A one-direction drop
      on one TLS connection stalls both directions, so the asymmetric scenario
