@@ -420,6 +420,7 @@ record with no front matter.
 | [0385](0385-twenty-four-hour-multi-node-endurance-campaign.md) | Twenty Four Hour Multi Node Endurance Campaign | Proposed | guarantee |
 | [0386](0386-multi-node-endurance-machines-budget-and-operations.md) | Multi Node Endurance Machines Budget And Operations | Proposed | surface |
 | [0387](0387-raft-control-plane-for-leadership-membership-and-fencing.md) | Raft Control Plane For Leadership Membership And Fencing | Proposed | guarantee |
+| [0388](0388-operator-aborted-migration-failure-class.md) | Operator Aborted Migration Failure Class | Proposed | surface |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
