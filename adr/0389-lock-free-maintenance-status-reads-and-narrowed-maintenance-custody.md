@@ -11,48 +11,20 @@ amends: [ADR-0373]
 supersedes: []
 requirements: [MIG-018, MIG-024]
 packages: [WP-988, WP-989]
+# Only obligations whose proofs exist remain. Each other planned proof is a
+# pending requirement MSC-001..MSC-009 owned by the package that was to
+# deliver it, worded in
+# docs/architecture/MAINTENANCE-OPERATIONS-PENDING-REQUIREMENTS.md and added
+# to SPEC.md, this record and the packages by the acceptance commit.
 obligations:
-  - id: status-read-during-online-backup
-    package: WP-988
-    proof: maintenance_status_reads_answer_during_an_online_backup
-    says: While a real daemon's online backup is held at a test barrier inside its artifact build, GetOfflineMaintenanceOperation for that backup returns its current durable phase, and GetContractMigrationOperation for an earlier migration returns Found. Neither returns StorageUnavailable.
-  - id: status-read-during-promotion-cutover
-    package: WP-988
-    proof: migration_status_reads_answer_during_the_promotion_cutover
-    says: A real daemon's promotion is held at a test barrier inside its cutover, after it takes maintenance custody and the slot and before startup reconciliation returns. Meanwhile GetContractMigrationOperation on that node returns Found, not StorageUnavailable.
-  - id: reads-take-no-slot-lock
-    package: WP-988
-    proof: maintenance_status_reads_answer_while_the_slot_is_held_and_awaited
-    says: With the maintenance slot write lock held and a second writer waiting for it, GetOfflineMaintenanceOperation, GetContractMigrationOperation, and the installation migration receipt reader all complete, and none of them waits for either writer.
-  - id: reads-never-go-backward
-    package: WP-988
-    proof: migration_status_reads_never_go_backward_across_phase_transitions
-    says: Status reads polled while an online migration's receipt changes phase each return a whole published receipt. No read reports an earlier phase than a read that completed before it started.
-  - id: observation-cache-removed
-    package: WP-988
-    proof: offline_maintenance_observation_reports_the_published_receipt_not_a_cache
-    says: A GetOfflineMaintenanceOperation issued after a receipt transition is published reports the new phase even while the maintenance slot is held. No observation cache remains on MaintenanceController.
-  - id: abort-during-backup
-    package: WP-989
-    proof: abort_during_an_online_backup_is_honoured_or_refused_busy_never_unavailable
-    says: While a real daemon's online backup is held inside its artifact build, Pause, Resume, and Abort of an earlier migration return what they return for its terminal state, and Abort of an unknown operation returns not_found. None returns StorageUnavailable.
-  - id: start-during-backup-busy
-    package: WP-989
-    proof: a_second_maintenance_start_during_an_online_backup_is_refused_busy_naming_the_backup
-    says: While an online backup is held inside its artifact build, CreateOfflineBackup, StartOfflineStorageScrub, and ApplyContractMigration under new operation IDs each return disposition BUSY, naming holder ONLINE_BACKUP and the backup's operation ID. A repeat of the backup's own start returns ALREADY_ACCEPTED.
   - id: pending-control-busy
     package: WP-989
     proof: abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_receipt_is_terminal
     says: An Abort, late Pause, or late Resume that the online worker has not yet honoured returns busy, naming holder CONTRACT_MIGRATION and that migration's operation ID, instead of StorageUnavailable. The abort is still honoured once the worker observes it.
-  - id: demotion-behind-backup
+  - id: follower-runs-no-maintenance
     package: WP-989
-    proof: demotion_waits_for_an_online_backup_artifact_and_never_interleaves
-    says: On a real primary whose online backup is held inside its artifact build, a switchover's demotion is not applied until the backup's receipt is terminal. The published backup manifest names the pre-demotion lineage and frontier, and the demotion then completes.
-  - id: promotion-behind-custody
-    package: WP-989
-    proof: promotion_cutover_waits_for_custody_held_by_an_online_backup
-    boundary_proof: a_follower_refuses_every_maintenance_start_as_follower_mode_until_promoted
-    says: Under every explored schedule of a backup holding custody against a promotion acquiring it, the promotion's cutover begins only after the backup releases custody. No slot write is held across the backup's artifact phase. At the public boundary the two never meet. On a real follower, CreateOfflineBackup, RestoreOfflineBackup, RestoreArchivedBackup, RetireOfflineBackup, StartOfflineStorageScrub and ApplyContractMigration each return FollowerMode and write no receipt. After the follower is promoted, CreateOfflineBackup is ACCEPTED.
+    proof: a_follower_refuses_every_maintenance_start_as_follower_mode_until_promoted
+    says: At the public boundary a promotion and a maintenance task never meet. On a real follower, CreateOfflineBackup, RestoreOfflineBackup, RestoreArchivedBackup, RetireOfflineBackup, StartOfflineStorageScrub and ApplyContractMigration each return FollowerMode and write no receipt. After the follower is promoted, CreateOfflineBackup is ACCEPTED.
 review_triggers:
   - A read-only status call acquires the maintenance slot, maintenance custody, the online receipt lock, or any lock a maintenance writer holds.
   - A status, control, or start call blocks a BlockingPortDriver worker on anything other than bounded file I/O or a slot hold bounded by one receipt write.
@@ -117,6 +89,7 @@ A multi-database supervisor tick (daemon.rs 2349) used `try_read` and silently s
    - `PublicErrorKind` is unchanged, so application clients, MCP and the SDKs are unaffected. The maintainer chose this response-level shape over a new error kind on 2026-11-22.
 10. **A follower runs no maintenance.** On a follower, the six maintenance starts are refused with the existing typed `FollowerMode` error before any receipt, custody or slot is touched: CreateOfflineBackup, RestoreOfflineBackup, RestoreArchivedBackup, RetireOfflineBackup, StartOfflineStorageScrub and ApplyContractMigration. The refusal holds until a promotion has completed and the promoted graph is routed. All six already behave this way; this was verified on 2026-11-22 by `a_follower_refuses_every_maintenance_start_as_follower_mode_until_promoted` against a real attached follower. `ApplyContractMigration` is refused by `requires_primary` in `crates/riffdb-service/src/follower_admission.rs`. The five offline starts are refused by `spawn_tracked_maintenance_operation` in `crates/riffdb-service/src/service.rs`, which returns the `FollowerMode` from `ServiceExecutors::writer()` before the operation future runs, so before authorization and before any receipt. That test shows no receipt for any of the five after promotion, and that the promoted node then accepts a backup. WP-989 keeps this behaviour and its test; it adds no new check.
 11. **Compatibility.** This is a breaking change for operators, allowed before 1.0. Calls that returned `StorageUnavailable` for these conflicts now return a busy response, and an older CLI or operator client receives an unknown enum value or oneof case. A follower's maintenance starts already return `FollowerMode` and do not change. The release notes state the busy change. `docs/contracts/MIGRATIONS.md` (the pending-abort and pause paragraphs) and `docs/backup-restore.md` change. No durable byte changes, so the offline upgrade path is the existing database.
+12. **Requirements and acceptance.** This record keeps as obligations only the two proofs that already exist: `pending-control-busy`, and `follower-runs-no-maintenance`, the public-boundary half of the promotion ordering. Every other planned proof is a pending requirement owned by the package that builds it: `MSC-001` to `MSC-005` by WP-988 and `MSC-006` to `MSC-009` by WP-989, `MSC-009` being the explored-schedule half of the promotion ordering. Their wording and planned proof names are in `docs/architecture/MAINTENANCE-OPERATIONS-PENDING-REQUIREMENTS.md`, whose ADR-0389 section at the accepted revision is part of this record. The acceptance commit follows that annex's mechanics: it registers `MSC-*` in SPEC Appendix E and adds the identifiers to `SPEC.md` section 4.8 with that wording, to `requirements` here and to each owning package's `requirements`; until then none of them appears in any of those files. A package cannot close without a `req:` tag for each identifier it owns.
 
 ### Why role changes stay serialised behind a backup
 
@@ -168,8 +141,8 @@ A promotion never meets a backup on the same node. A promotion runs only on a fo
 
 ## Checks
 
-- Real-daemon tests under `tests/storage_recovery/` for each obligation with a boundary proof, using barrier-file fixtures and no sleeps.
-- A real-follower test that every maintenance start returns `FollowerMode` until promotion, the boundary proof for the promotion ordering.
-- An explored-schedule test over `MaintenanceCustody` for the promotion ordering, using Shuttle as `riffdb-conflict` already does, as AGENTS.md requires for a concurrency primitive.
+- Real-daemon tests under `tests/storage_recovery/` for `MSC-001` to `MSC-008` and `pending-control-busy`, using barrier-file fixtures and no sleeps.
+- A real-follower test that every maintenance start returns `FollowerMode` until promotion (`follower-runs-no-maintenance`), the boundary proof for the promotion ordering.
+- An explored-schedule test over `MaintenanceCustody` for the promotion ordering (`MSC-009`), using Shuttle as `riffdb-conflict` already does, as AGENTS.md requires for a concurrency primitive.
 - Regenerated `proto` artifacts and compatibility fixtures, and the CLI checkpoint for `maintenance_busy`.
-- `./scripts/acceptance --wp WP-988` and `--wp WP-989`, `./scripts/check-generated`, `./scripts/check-adr-obligations` and `./scripts/handbook check`.
+- `./scripts/acceptance --wp WP-988` and `--wp WP-989`, `./scripts/check-generated`, `./scripts/check-adr-obligations`, `./scripts/check-requirement-coverage` and `./scripts/handbook check`.
