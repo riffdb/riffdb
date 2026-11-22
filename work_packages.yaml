@@ -37828,7 +37828,7 @@ work_packages:
   name: Below-anchor deletion owner and the catalog-cut completion fact
   tier: guarantee
   depends_on: [WP-976]
-  objective: Implement ADR-0384 decisions 10 (vii) and (viii), the deletion of decision 12 and the completion fact of decision 13. A new owner, separate from source reclamation and run only when no journal file exists, deletes history rows below the anchor in bounded resumable steps and verifies that none, no stub and no journal file remains; then validation at and above the anchor and the completion fact under StorageFormatMigration. Deletion steps carry no Changelog receipt. Process cuts during deletion and before the completion fact are refused by both pinned binaries and completed by a rerun.
+  objective: Implement ADR-0384 decisions 10 (vii) and (viii), the deletion of decision 12 and the completion fact of decision 13. A new owner, separate from source reclamation and run only when no journal file exists, deletes history rows below the anchor in bounded resumable steps and verifies that none, no stub and no journal file remains; then removes the maintenance store's promised-epoch.v1 (ADR-0387 decision 14); then validation at and above the anchor and the completion fact under StorageFormatMigration. Deletion steps carry no Changelog receipt. Process cuts during deletion and before the completion fact are refused by both pinned binaries and completed by a rerun.
   requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:

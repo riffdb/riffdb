@@ -127,7 +127,8 @@ leg until WP-970 (ADR-0384 decision 6).
   original markers in reverse order; the saved file MUST be written
   atomically and be gone after the cut and before the completion fact.
 - `CVT-011` (WP-977): After conversion no history row below the cut anchor, no
-  stub and no journal file MAY remain; a process cut during deletion or before
+  stub, no journal file and no epoch-promise file in the maintenance store MAY
+  remain, and the promise MUST survive any refusal or failure before the cut; a process cut during deletion or before
   the completion fact MUST be refused by both pinned earlier binaries and
   completed by a rerun; the completion fact MUST be written last.
 - `CVT-012` (WP-970): The release daemon MUST refuse every marker inventory
