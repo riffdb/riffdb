@@ -20,7 +20,7 @@ review_triggers:
   - An OpenRaft type, error or feature flag is named outside the private modules of riffdb-replication, or the pin, feature set or leader-id mode changes beyond a 0.10.x patch.
   - An application command, outcome, event, changelog frame, registration or hold is written to the Raft log, or a Raft write joins the commit hot path.
   - A write is admitted or a result released without leadership, the node's own applied designation, a persisted vote still at its epoch and an unexpired data lease, or a lease is credited from anything but a quorum-acknowledged heartbeat send time.
-  - A node applies or acknowledges a frame of an epoch lower than its persisted vote, or a designation is committed without sealed frontier reports from a majority of every voter configuration, or reports are ranked other than by (last-frame epoch, sequence).
+  - A node applies a newly received frame, or acknowledges a frame, of an epoch lower than its persisted vote, or a designation is committed without sealed frontier reports from a majority of every voter configuration, or reports are ranked other than by (epoch, sequence) of the last durable received frame with only annex 4.2's prepared-cutover tie-break.
   - A configuration dropping a voter is appended before the new configuration alone covers the barrier target, a release during the barrier counts one configuration, or OpenRaft's single-step change_membership is used.
   - The acknowledgement mode or count is taken from node configuration rather than replicated control state, or an automatic Fork or truncation discards an epoch not designated under quorum.
   - A voter starts without its control store, is restored, wiped or rewound while a member, or a suffix is truncated that the never-quorum-acknowledged proof does not cover, or without its durable receipt.
@@ -96,21 +96,24 @@ annex sections 4 and 5 are normative parts of this record.
    `OutcomeUnknown`. A new designation opens a new admission generation [U3:
    WP-983; else the switchover role transition is reused].
 6. **Frontier-respecting designation.** (a) The vote cell is set in
-   `save_vote` before the vote reply. A member stops applying frames of epoch e
-   once its vote maps above e and acknowledges a durable frame only under the
-   lock under which reports read (vote, durable received frontier); the
-   primary's own report reads its durable head under the same lock. The primary
-   counts acknowledgements from voters naming its epoch, per configuration.
-   (b) A new leader at term t collects reports (epoch, sequence, incarnation,
-   hash of the last durable received frame) from a majority of every voter
-   configuration with votes of term t or later. (c) Reports rank by (epoch,
-   sequence); one off the latest designated lineage is never ahead; equal pairs
-   with different hashes fail closed. If one is ahead, the leader waits for its
-   control log to match, transfers to it and stops; otherwise it drains and
-   designates itself at its durable received head. A failure re-collects in a
-   new term. (d) The designee holds every quorum-acknowledged commit (annex
-   section 5). (e) Later commits were never quorum-acknowledged; the
-   designation and any receipt record every report.
+   `save_vote` before the vote reply. Once its vote maps above e a member
+   applies no newly received frame of epoch e, but frames already durably
+   received may drain, and a designee drains them, with ADR-0380's prepared
+   cutover, before appending its designation [U11: WP-983]. A member
+   acknowledges a durable frame only under the lock under which reports read
+   (vote, durable received frontier); the primary's own report reads its head
+   under it. The primary counts acknowledgements from voters naming its epoch,
+   per configuration. (b) A new leader at term t collects reports (epoch,
+   sequence, incarnation, hash of the last durable received frame, optional
+   prepared-cutover rank) from a majority of every voter configuration with
+   votes of term t or later. (c) Reports rank by (epoch, sequence), then the
+   rank only between equal hashes (annex 4.2); one off the latest designated
+   lineage is never ahead; equal pairs with different hashes fail closed. If
+   one is ahead, the leader waits for its control log to match, transfers to
+   it and stops; otherwise it drains and designates at its head. A failure
+   re-collects in a new term. (d) The designee holds every quorum-acknowledged
+   commit (annex section 5). (e) Later commits were never quorum-acknowledged;
+   designation and receipts record every report.
 7. **Lease and confirmation.** L is `lease_duration_ms`, set as OpenRaft's
    `election_timeout_max`; heartbeats are at most L/4 apart; pre-vote is
    `Some(true)`. The data lease ends at t_s + L(1 − ρ)/(1 + ρ) − L/100, t_s
@@ -180,18 +183,15 @@ annex sections 4 and 5 are normative parts of this record.
     every report and the RPO. No command names an epoch, term, vote or
     designation, forces membership or unfences. Non-control deployments keep
     their commands; certificate, epoch vote, voter exclusion, lease tracker go.
-13. **No control plane, no cost.** Without `[server.replication.control_plane]`
-    there is no control store, Raft task or lease check; PERF-008 holds.
-14. **Migration.** Offline; ADR-0384 is accepted first. After its decision 18,
-    `cluster init`, bootstrap and `member add`; configured `voters` is refused
-    with a remedy; ADR-0384 step (vii) deletes `promised-epoch.v1` (3f8b4cf96).
-15. **Supersession and SPEC.** Supersedes ADR-0358 and ADR-0366. Amends ADR-0337
-    (decision 1 kept, 2 and 3 replaced), ADR-0353 decision 3, ADR-0374 decision
-    5, ADR-0375 decision 6 (removed), ADR-0376's retirement gating, ADR-0178
-    option 2 and ADR-0093 section 8. The acceptance commit follows annex
-    "Acceptance-commit mechanics": superseded front matter on ADR-0358 and
-    ADR-0366, ADR-0337's OBL-0337-2 and OBL-0337-3 retired with their tuples
-    preserved in the annex, section 2 applied to SPEC verbatim, CPC-* added.
+13. **No control plane, no cost:** no control store, Raft task or lease check.
+14. **Migration.** Offline, after ADR-0384 (accepted first) and its decision 18:
+    `cluster init`, bootstrap, `member add`; `voters` is refused with a remedy.
+15. **Supersession and SPEC.** Supersedes ADR-0358 and ADR-0366; amends ADR-0337
+    (decision 1 kept), ADR-0353 decision 3, ADR-0374 decision 5, ADR-0375
+    decision 6, ADR-0376's retirement gating, ADR-0178 option 2 and ADR-0093
+    section 8. The acceptance commit follows the annex's mechanics, retiring
+    OBL-0337-2 and OBL-0337-3 and applying section 2 to SPEC verbatim. ADR-0380
+    builds on this record without amending it (annex 4.10).
 
 ## Options considered
 

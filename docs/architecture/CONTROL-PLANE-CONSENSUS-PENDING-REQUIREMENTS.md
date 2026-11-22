@@ -13,7 +13,9 @@ requirement tags"). The prefix `CPC` occurs nowhere in `SPEC.md`.
 ## Acceptance-commit mechanics
 
 ADR-0384 is accepted before ADR-0387: decision 14 relies on ADR-0384 step
-(vii) deleting `promised-epoch.v1` (3f8b4cf96). The ADR-0387 acceptance commit
+(vii) deleting `promised-epoch.v1` (3f8b4cf96). Without
+`[server.replication.control_plane]` a deployment runs none of this record
+(decision 13, CPC-014). The ADR-0387 acceptance commit
 touches only `adr/**`, `work_packages.yaml` and `SPEC.md`, and does all of the
 following together:
 
@@ -72,9 +74,12 @@ A later commit marks this page superseded by `SPEC.md`.
   clock-rate error within the bound, at most one node MUST admit writes per
   epoch, no two nodes MUST admit writes at overlapping real times, every
   designee MUST hold every quorum-acknowledged commit, a report off the latest
-  designated lineage MUST never outrank one on it, and no truncation MUST
-  remove a quorum-acknowledged commit; the last two properties MUST also hold
-  under any clock-rate error.
+  designated lineage MUST never outrank one on it, a prepared-cutover rank
+  MUST order only reports of equal epoch, sequence and history hash, and no
+  truncation MUST remove a quorum-acknowledged commit; the last three
+  properties MUST also hold under any clock-rate error. Designation, the
+  transfer choice and the `cluster promote --target` designee check MUST use
+  this one comparison.
 - `CPC-005` (WP-983): A primary MUST admit an authoritative write and release a
   locally durable result or a linearizable read only while it is the Raft
   leader, has applied its own designation at the current epoch, its persisted
@@ -83,8 +88,11 @@ A later commit marks this page superseded by `SPEC.md`.
   MUST close write and read admission before it sends a leadership transfer or
   a vote request; a release whose check fails MUST return `OutcomeUnknown` and
   keep same-key recovery.
-- `CPC-006` (WP-983): A member MUST NOT apply a changelog frame of an epoch
-  lower than its persisted vote; it MUST acknowledge a durable frame only
+- `CPC-006` (WP-983): A member MUST NOT apply a newly received changelog frame
+  of an epoch lower than its persisted vote, but MAY drain frames durably
+  received before that vote, and a designee MUST drain them, including a
+  prepared cutover its report ranked, before its designation entry is
+  appended; it MUST acknowledge a durable frame only
   under the lock under which frontier reports read the vote and the durable
   received frontier, with the vote published before the vote reply; a
   primary's own report MUST read its durable head under the same lock; a
@@ -362,6 +370,41 @@ control log matches its own (a lagging target ignores it); a failed transfer
 is abandoned and reports are collected again in a new term. A designee drains
 its received frames and designates at its durable received head.
 
+*Prepared-cutover rank (ADR-0380 decision 9).* A report may carry an optional
+rank (attempt, C hash), set by a member holding a prepared-cutover marker
+whose predecessor P is its durable head, and by a primary whose cutover is
+`Proposed` or `Activating` with its tail at P; the marker is written and read
+under the 4.1 report lock with the vote still at the marker's epoch, so it is
+part of the frozen frontier. The rank is compared only between reports whose
+epoch, sequence and history hash are all equal: prepared for attempt n ranks
+above unprepared and above any lower attempt, and equal attempts with
+different C hashes fail closed. Since (epoch, sequence) is compared first, no
+rank lifts a report to or above one at P + 1. Designation, the transfer
+choice and the `cluster promote --target` designee check use this one
+comparison, and the designation's reports digest covers the rank.
+
+Why H1 and section 5 still hold: reports with equal epoch, sequence and hash
+have the same history up to that frame, so they hold the same commits and the
+same lineage membership; breaking a tie among them can neither pick a node
+lacking a quorum-acknowledged commit nor put an off-lineage report ahead.
+Section 5 needs only that the designee ranks at or above a holder h, which
+the extended order still gives, since it refines (epoch, sequence) without
+reordering unequal pairs. Ranks are frozen with the frontier once a member
+votes, so a chain of transfers still moves strictly forward in the extended
+order and ends.
+
+*Drain (decision 6a).* The ban on applying lower-epoch frames covers frames
+received after the vote. Frames already durably received are inside the
+member's reported frontier, so applying them changes no report; a designee
+applies them before appending its `DesignatePrimary`. A designee whose report
+ranked prepared commits its cutover C from its marker as part of that drain:
+C is inside the frontier its report carried, so this is a drain, not the
+application of a lower-epoch frame. It then designates at C. The order
+assumes the binding runs the drain between winning leadership and appending
+the designation, and that every member applies control entries in log order,
+so none acts on the designation before it commits [U11: WP-980 pins
+OpenRaft's apply order; WP-983 proves the drain-then-append order].
+
 ### 4.3 Clock domain and assumptions (decision 7)
 
 OpenRaft instants are tokio's monotonic clock. The binding samples the offset
@@ -576,6 +619,17 @@ not assumed. Writes under quorum acknowledgement and
 confirms at once. The lease-only alternative (zero cost) stays open to the
 maintainer only by reinstating U4 as a safety assumption.
 
+### 4.10 ADR-0380 rulings (decisions 4, 8 and 12)
+
+ADR-0380 (contract cutover at follower quorum) builds on this record and does
+not amend it. Two of its rulings are consistent with this record and are not
+events for its review triggers: a membership command withdraws an open
+`Proposed` cutover, and waits for an `Activating` one to be
+quorum-acknowledged, before it appends a voter configuration or starts a
+barrier; and a `Continue` re-designation of the proposing primary carries its
+proposal forward. The prepared-cutover rank and the drain above are the
+only changes it needs here, and they are part of this record.
+
 ## 5. Proof of decision 6(d)
 
 Let c be a commit of epoch e, released under quorum acknowledgement: it was
@@ -608,6 +662,7 @@ designee ranks at or above h, so the designee's history contains c.
 | U8 | Steady-state heartbeats write nothing to the control store | WP-980 |
 | U9 | V3 receipts carry enough to invert a suffix in place | WP-984 |
 | U10 | The primary read paths promising current state are enumerable and gateable | WP-983 |
+| U11 | A new leader can drain, including a prepared cutover, before appending its designation, and members apply control entries in log order | WP-980, WP-983 |
 | A1 | No out-of-band rollback of a member's data directory (4.3); detection is follow-up WP-987 | assumption |
 
 A premise that proves false stops its package, which reports to the

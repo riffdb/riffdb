@@ -38048,6 +38048,7 @@ work_packages:
   - Control RPC messages with generated fixtures; no message carries an OpenRaft type or an opaque library payload.
   - Peer authentication tests refusing an unauthenticated caller, an application-role credential, and a non-member identity.
   - Bounded request sizes, concurrency and timeouts for every control RPC and the frontier report.
+  - "The frontier report message carries, from its first revision, the optional prepared-cutover rank (attempt, C hash) of ADR-0387 annex 4.2, with generated fixtures for a report with and without it."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-982
   - ./scripts/check-generated
