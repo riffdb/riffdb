@@ -261,6 +261,14 @@ are not part of the `v0.2.5` artifacts.
     replayed outcome, `command_execution_failed`, or `idempotency_key_reuse`;
     any other answer, such as `follower_mode` or `authorization_denied`,
     reports `outcome_unknown`.
+  - Fixed: resuming a stored pending admission stopped the server. Such rows
+    remain in stores written by an earlier admission path and are carried
+    forward by the offline conversion. Its resuming request's `Started`
+    audit record had never been written, and a resume that arrived just
+    after another commit could not be evaluated. The resuming command now
+    writes `Started` with its terminal record, success or
+    `command_execution_failed`, in one transaction, and is evaluated behind
+    an unpublished commit like a fresh command, so it completes exactly once.
   - The compiler refuses, as `RDB-C002`, a command that shares a saga's name,
     a command named with the reserved `__saga_` prefix, and an input named
     `__saga_op`: the server dispatches each as a saga. A contract using one

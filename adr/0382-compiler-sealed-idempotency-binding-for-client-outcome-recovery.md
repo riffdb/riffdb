@@ -74,7 +74,19 @@ obligations:
     description: Coordinator admission of a reaction whose lease is not live never resumes a durable pending admission (OutcomeUnknown, nothing written) and admits nothing for a vacant key; the same pending admission under a live lease resumes once.
     package: WP-957
     proof: replay_only_admission_never_resumes_a_pending_admission_or_admits_a_vacant_one
-    boundary_exempt_reason: Admission of a vacant key is non-durable until the terminal commit, so no public-boundary action can leave a pending admission for the reaction key; a stored pending admission exists only in a store written by an earlier admission path.
+    boundary_proof: a_stale_reaction_token_never_resumes_a_stored_pending_admission_and_a_live_redelivery_completes_it_once
+  - id: resumed-pending-fuses-its-start
+    description: A stored pending admission resumed by a later request whose Started record was never written commits Started and the terminal record in one transaction, so a real daemon completes it once and keeps serving instead of refusing a terminal-only audit transition.
+    package: WP-957
+    proof: a_stale_reaction_token_never_resumes_a_stored_pending_admission_and_a_live_redelivery_completes_it_once
+  - id: resumed-pending-failure-fuses-its-start
+    description: A resumed pending admission whose re-execution fails deterministically is terminalized once as CommandExecutionFailed with its Started record in the same transaction; the failure replays, writes no application commit, and the daemon keeps serving.
+    package: WP-957
+    proof: a_resumed_pending_admission_whose_reexecution_fails_records_one_execution_failure
+  - id: resumed-pending-evaluates-on-the-writer-private-frontier
+    description: A pending admission resumed behind a commit the writer has not yet published is evaluated on the writer-private frontier and admitted by the same-transaction candidate recheck, committing exactly once.
+    package: WP-957
+    proof: a_resumed_pending_admission_behind_an_unpublished_commit_completes_once
   - id: reaction-reexecution-answer-is-definite-or-unknown
     description: A reaction committed on a node that lost the reply is the replayed outcome or OutcomeUnknown after re-execution, never the re-execution's FollowerMode or AuthorizationDenied refusal.
     package: WP-957
@@ -119,6 +131,8 @@ review_triggers:
   - The client returns a reaction re-execution's answer as itself when it is not a replayed outcome, CommandExecutionFailed, or IdempotencyKeyReuse.
   - A contract command can share a saga's name, carry the `__saga_` name prefix, or declare a `__saga_op` input.
   - A saga operation on any binding is offered to RecoverOutcome.
+  - A terminal audit transition is written terminal-only for a request whose Started record is not durable, or fusing is decided by whether the key was vacant or held a pending admission.
+  - Evaluation-frontier eligibility changes, or an attempt is evaluated on the writer-private or transaction-local path without the same-transaction candidate recheck, or with read or conflict validation that differs from a fresh terminal attempt's on that frontier.
   - RecoverCommandOutcome changes tag, shares another operation's registry declaration, or is exposed on MCP or REST.
   - An acceptance stamp is written by anyone other than the maintainer.
 ---
@@ -126,30 +140,22 @@ review_triggers:
 
 ## Context
 
-After an uncertain command submission only the generated Rust binding looked
-the outcome up, by the key-only `GetOutcome` call. The symbolic Rust API, and
-through it the driver host and the Go, TypeScript, and Python bindings,
-reported `OutcomeUnknown`. `DRV-012` and `PYD-012` require equal recovery
-across languages, and the maintainer decided on 2026-11-21 that recovery
-belongs in the shared path.
-
-A key-only lookup is unsafe there: it needs the input name only the plan
-knew and returns whatever the key holds, including a different request's
-outcome (the first revision's flaw), so the key and comparison move to the
-server.
+After an uncertain submission only the generated Rust binding looked the
+outcome up (key-only `GetOutcome`); every other surface reported
+`OutcomeUnknown`. `DRV-012` and `PYD-012` require equal recovery across
+languages, in the shared path (maintainer decision, 2026-11-21). A key-only
+lookup returns whatever the key holds, even another request's outcome.
 
 ## Decision
 
 1. `CommandService.RecoverOutcome(ExecuteCommandRequest) returns
-   (GetOutcomeResponse)` is added. The request is the exact submitted
-   command request.
+   (GetOutcomeResponse)` takes the exact submitted command request.
 2. The server prepares the active command as execution does and extracts the
-   key from the request. Before any key probe it requires `InvokeCommand` on
-   the lineage and command; after it, it releases an answer only when the
-   stored owner, tenant, and partition match the caller (the outcome lookup's
-   checks), so a caller who could not execute the command learns nothing. It
-   selects the stored plan, normalizes the input, and derives the canonical
-   input hash with the function admission uses. Its answers, compared before
+   key from the request. Before any key probe it requires `InvokeCommand`;
+   after it, it answers only when the stored owner, tenant, and partition
+   match the caller, so a caller who could not execute the command learns
+   nothing. It derives the canonical input hash from the stored plan and
+   normalized input with admission's function. Its answers, compared before
    the record's state is read: an equal hash with a stored outcome is
    `Found`; an equal hash with a stored deterministic failure is
    `CommandExecutionFailed`; a different hash is `IdempotencyKeyReuse`,
@@ -162,8 +168,8 @@ server.
    service-audit record V2), with its own registry declaration (command
    exchange bounds, `InvokeCommand`, read-only, gRPC and in-process ingress
    only), authorized as decision 2 states, never on MCP or REST. A succeeded
-   audit record links the stored command. ADR-0179's key-only lookup (and
-   `GeneratedCommand::outcome_request`) stays the operator call, not recovery.
+   audit record links the stored command. ADR-0179's key-only lookup stays
+   the operator call, not recovery.
 4. One routine in the Rust client recovers for every surface: symbolic and
    generated commands, batch items that re-enter individually after an
    uncertain batch, the generated CLI (`command run`), and the driver host for
@@ -184,43 +190,56 @@ server.
    and `FollowerMode` included, reports `OutcomeUnknown`. No other SDK has its
    own reaction path.
 6. The server replays first (maintainer decision). Only a live lease under an
-   unexpired token admits or resumes a reaction command. Any other lease
-   state is admitted replay-only by the coordinator: a stored outcome under
-   the token-bound key for the same principal and command is returned after
-   the stored owner, tenant, and partition checks; a pending admission is
-   never resumed and reports `OutcomeUnknown`; with no record, the reaction
-   is refused as unauthorized. The key is attempt-independent (`CTX-004`), so
-   a redelivered event with a live lease resumes a pending admission once.
-   The token's claims still bind database, incarnation, operation, consumer,
-   principal, and capability revision, so another principal learns nothing.
-   A committed reaction whose reply was lost resolves to its outcome after
-   its lease moved on (`CTX-005`, `CTX-007`).
-7. The whole recovery is bounded by one request deadline. A call the
-   transport's typed error marks as never dispatched is issued again on a
-   fresh connection, at most three dispatches. A call that was sent is never
-   repeated, and recovery never resubmits the command. `Unimplemented` is
+   unexpired token admits or resumes a reaction command; any other lease
+   state is admitted replay-only: a stored outcome under the token-bound key
+   for the same principal and command is returned after the stored owner,
+   tenant, and partition checks, a pending admission is never resumed and
+   reports `OutcomeUnknown`, and no record is refused as unauthorized. The
+   key is attempt-independent (`CTX-004`), so a live redelivery resumes a
+   pending admission once; the token's claims bind database, incarnation,
+   operation, consumer, principal, and capability revision (`CTX-005`,
+   `CTX-007`).
+7. Recovery is bounded by one request deadline. A call the transport's typed
+   error marks as never dispatched is reissued on a fresh connection, at most
+   three dispatches; a sent call is never repeated, nor the command
+   resubmitted. `Unimplemented` is
    `ProtocolFailureKind::OutcomeRecoveryUnsupported` (`RDB-DRIVER-0102`,
    Python `OutcomeRecoveryUnsupported`), which names the server upgrade.
 8. Kernel saga operations store no command outcome and are never offered to
    recovery on any binding: the client treats a submission naming a reserved
-   `__saga_` operation or carrying the reserved `__saga_op` field as one, as
-   the server's dispatch does, which covers generated Python saga methods.
+   `__saga_` operation or carrying `__saga_op` as one, as the server does.
    The compiler refuses, as `RDB-C002` with a saga-dispatch cause, a command
    sharing a saga's name, a command named with the `__saga_` prefix, and an
-   input named `__saga_op`, so no contract command carries either. A
-   lost local driver socket after acceptance is `OutcomeUnknown` with
-   `resolve_with_same_idempotency_key`.
-9. The driver host and the Python in-process path accept no idempotency
-   binding from their local caller; the in-process field `idempotency_input`
-   and its `RegenerationRequired` refusal are retired (invalid input now).
-10. Catalog V7 and its `idempotency_input` are retained (maintainer
+   input named `__saga_op`. A lost local driver socket after acceptance is
+   `OutcomeUnknown` with `resolve_with_same_idempotency_key`.
+9. A stored Pending (an earlier admission path's, or carried by ADR-0384's
+   offline conversion) is resumed by a later request (maintainer decision).
+   (a) A terminal audit transition, success or execution failure, is
+   terminal-only only when that request's own `Started` record is already
+   durable, as its audited lifecycle states; otherwise `Started` and the
+   terminal record commit in one transaction. Whether the key was vacant or
+   held a Pending never decides it.
+   (b) A resumed Pending is evaluated on the frontier the writer selects,
+   including the writer-private frontier behind an unpublished predecessor
+   (no public-snapshot fallback). It is admitted there only because the
+   writer transaction's candidate recheck is authoritative and runs in the
+   transaction that mutates: the stored Pending must still equal the
+   attempt's, else an equal stored outcome or failure is replayed, else
+   Integrity. Its conflict keys are acquired, and its reads taken through
+   that transaction and validated against the unpublished predecessor,
+   exactly as a fresh terminal attempt's; only the admission expectation
+   differs, so no private-frontier read goes unvalidated.
+10. The driver host and the Python in-process path accept no idempotency
+    binding from their local caller; the in-process field `idempotency_input`
+    and its `RegenerationRequired` refusal are retired (invalid input now).
+11. Catalog V7 and its `idempotency_input` are retained (maintainer
     decision); recovery does not read the field. Loading a catalog, the host
     requires every command entry to state it, as the declared input or
     `null`, and refuses a binding that is not one of the command's inputs or
     whose schema is not a JSON string (a direct string or UUID). V6 is
     refused with `CatalogError::RegenerationRequired`. `null` is accepted, as
     the catalog cannot tell a read-only command or saga from a mutating one.
-11. Requirement text. The acceptance commit replaces `DRV-001` and `DRV-003`
+12. Requirement text. The acceptance commit replaces `DRV-001` and `DRV-003`
     as they stand on main (the first revision's wording) and `CTX-005` with
     the text below, verbatim. `amends` lists records, so it stays empty.
 
@@ -288,37 +307,32 @@ server.
 
 ## Options considered
 
-1. **Server-derived key and comparison (chosen):** no client can name a wrong
-   input or receive another request's outcome.
-2. **Catalog-sealed input name with a client key lookup (first revision):**
-   rejected; a key-only lookup returns another request's outcome.
-3. **Reuse `ResolveCommandOutcome` (ADR-0179):** rejected; recovery takes a
-   different request and authorization path.
-4. **Client-only mapping of a stale-lease refusal to `OutcomeUnknown`,
-   without server replay:** rejected; the caller would never learn a
-   committed reaction's outcome.
+1. **Server-derived key and comparison (chosen).**
+2. **Catalog-sealed input name with a client key lookup:** rejected; a
+   key-only lookup returns another request's outcome.
+3. **Reuse `ResolveCommandOutcome` (ADR-0179):** rejected; a different
+   request and authorization path.
+4. **Client-only mapping of a stale-lease refusal to `OutcomeUnknown`:**
+   rejected; the caller never learns a committed reaction's outcome.
 
 ## Consequences
 
 - Breaking: a server without RecoverOutcome refuses recovery by naming the
   upgrade; an old server still serves the command itself.
-- A new durable audit operation tag with no new audit record version. A
-  binary built before tag 63 that reads such a record refuses it with
-  `DurableCodecErrorKind::CorruptData`, exactly as it refuses tags
-  `0x28`–`0x39` written by later binaries. Before 1.0 an older binary is not
-  supported on a newer store; the store's format markers refuse it first.
-- An uncertain reaction costs at most two more dispatches in one deadline; a
-  stale token with no stored outcome is still refused and admits nothing.
+- A new durable audit operation tag with no new audit record version; a
+  binary built before tag 63 refuses such a record with
+  `DurableCodecErrorKind::CorruptData`, and the store's format markers refuse
+  an older binary first.
 
 ## Standing design tests
 
 - **Interface safety:** a caller cannot name the recovery key, receive an
   outcome stored for another request or principal, opt a command out of
   recovery, or cause an execution through recovery or a stale token.
-- **Scale:** recovery adds at most one served call and three dispatches per
-  uncertain command within one deadline, independent of data size.
+- **Scale:** at most one served call and three dispatches per uncertain
+  command within one deadline, independent of data size.
 
 ## Checks
 
 The obligation proofs above; `tests/drivers/recovery_parity.py` runs every
-language runner, and `tests/public_guarantees/` a real `riffdbd`.
+language runner, `tests/public_guarantees/` a real `riffdbd`.
