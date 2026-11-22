@@ -11001,6 +11001,13 @@ behavior:
   crash state, and fail startup on missing published artifacts unless one exact
   valid terminal retirement receipt proves their removal. External filesystem
   deletion, receipt deletion, or absence-tolerant reconciliation is forbidden.
+- `END-025`: The validator MUST reject as non-qualifying an attempt whose
+  provider-recorded machine-hours exceed 148, a created machine without a
+  deletion record, an unregistered attempt, and a phase past its deadline.
+  Proof: `multi_node_endurance_validator_enforces_attempt_budget_and_teardown`.
+- `END-026`: A committed topology description of the cloud kind, or one carrying
+  a zone, address, or resource name, MUST fail the full battery. Proof:
+  `multi_node_endurance_rejects_a_committed_cloud_topology`.
 
 - `PERF-018`: The alpha performance comparator MUST freeze the safe-application
   PostgreSQL obligations, backend isolation, durability, transport/client

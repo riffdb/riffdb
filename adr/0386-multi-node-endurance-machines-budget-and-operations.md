@@ -1,15 +1,15 @@
 ---
 adr: "0386"
 title: Multi Node Endurance Machines Budget And Operations
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0146, ADR-0265]
 amends: []
 supersedes: []
-requirements: []
+requirements: [END-025, END-026]
 packages: [WP-971, WP-975]
 # One entry per deferred obligation. `proof` is a test function name or a
 # scripts/<name>; ./scripts/check-adr-obligations requires it to exist as a
