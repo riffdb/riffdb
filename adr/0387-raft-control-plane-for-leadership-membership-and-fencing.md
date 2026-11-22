@@ -193,6 +193,57 @@ annex sections 4 and 5 are normative parts of this record.
     mechanics, retiring OBL-0337-2 and OBL-0337-3 and applying section 2 to
     SPEC verbatim. ADR-0380 builds on this record without amending it (4.10).
 
+Amendment 1 (completed by WP-980 on 2026-11-22): U1, U8 and the decision 1
+pins. Probes in `crates/riffdb-replication/tests/` [P]. *U1:* the API cannot
+seed the vote. `Raft::initialize` refuses any stored vote of non-zero term
+(`InitializeError::NotAllowed`), writes a committed vote at term 0 and the
+membership at log id (0,0), and its first leader is term 1. A store seeded
+directly with a committed vote and an initial membership entry at term T
+elects its first leader at T+1, opening with a blank entry. That path depends
+on start-up restore, not API, so decision 4 stands: the base is the store's
+epoch, and `ClusterInit` seeds the control store, not `initialize`. *U8:*
+true; over fifty heartbeat intervals no node saves a vote, appends, truncates,
+purges or saves the committed id. *Pins, all true:* lease = `election_timeout_max`
+from the send time of a quorum-acknowledged heartbeat, exposed as
+`last_quorum_acked`, expired at the boundary; a follower refuses votes for the
+lease, boundary included; an authorised transfer disables every receiver's
+lease; a lagging target ignores a transfer and sends no vote, a matching one
+leads at term + 1; pre-vote defaults to `None` and `Some(true)` keeps the term
+on a loss; `change_membership` writes a one-voter change as one entry; a
+membership entry takes effect on append; explicit learner, joint and new
+`append_membership` phases replace a dead voter; a self-quorum lease holds
+until a transfer starts; the standard leader id admits one leader per term;
+ReadIndex answers only on a round sent after the call; terms open with a blank
+entry and apply is in log order, never ahead of commit. *Findings the binding
+must honour:* (a) the heartbeat RPC timeout is `heartbeat_interval`, so a
+reply slower than it credits no lease although every node is healthy; (b) a
+lagging transfer target first waits up to `election_timeout_min` for its log
+(`raft/api/protocol.rs`) and takes the transfer if it catches up meanwhile;
+(c) `append_membership` accepts a never-learner voter in a joint
+configuration, so decision 8's learner-first order is the binding's check;
+(d) `RaftNetworkV2`'s default `pre_vote` grants unconditionally and default
+`transfer_leader` reports Unreachable, so the binding implements both.
+
+Amendment 2 (completed by WP-980 on 2026-11-22): the U2 inventory. Non-test
+sites assuming the epoch grows by exactly one [R]: `LeadershipEpochV1::checked_next`
+(`riffdb-types/src/replication.rs`); `ReplicationEpochVoteRequestV1::new` and
+`QuorumFenceCertificateV1` validation (`replication_quorum.rs`, with its doc);
+the auto-failover candidate epoch and vote-exclusion check
+(`riffdb-server/src/replication_follower_receiver.rs`); the promotion's
+proposed epoch (`daemon_promotion.rs`); the demotion's new-epoch check
+(`daemon_demotion.rs`); `successor_lineage` and `switchover_lineage`
+(`riffdb-storage-api/src/replication_promotion.rs`); the Promotion inheritance
+check (`source_inheritance.rs`); the demotion cutover `admits`
+(`riffdb-storage-redb/src/maintenance/demotion_cutover_store.rs`); the
+generated promote-response and demote request and response validation
+(`riffdb-proto/src/generated/public_validation.rs`, from
+`scripts/generate-operation-adapters` and
+`crates/riffdb-proto/fixtures/public-validation-v1.rs.in`); and the documented
+`+ 1` in `replication_primary_fence_evidence.rs`, `riffdb-service/src/demotion_operations.rs`
+and `riffdb-cli/src/follower_switchover.rs`. Other `checked_next` and
+`checked_add(1)` sites count administration sequences, index epochs or the
+source-continuation epoch, not leadership.
+
 ## Options considered
 
 1. **Control-plane Raft through OpenRaft (chosen):** proven election, lease and
