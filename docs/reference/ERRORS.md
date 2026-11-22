@@ -23,6 +23,23 @@ non-retryable `InvalidValue` validation error (`RequestConflict` internally)
 without failing innocent peers batched in the same commit group or stopping the
 commit coordinator.
 
+A structurally invalid `riffdb.v1` request returns one fixed validation error.
+This covers a body that fails the server's strict wire decoding and a request
+that decodes but cannot be converted, such as undecodable migration bundles,
+an unspecified capability create mode, or a malformed `grpc-timeout` header.
+The response is `INVALID_ARGUMENT` with `grpc-message` "request validation
+failed" and checked `riffdb.v1.PublicError` details of kind `Validation`
+(`validation_failed`, `correct_request` recovery), carrying exactly one
+`InvalidValue` issue with an empty path. The content is fixed: the details are
+the same bytes for every such rejection on every RPC, and never name the field,
+field number, offset, length, count, or reason, or echo any request byte. The
+Rust client reports it as `ClientError::Public` with kind `Validation`, and no
+retry helper retries it. Authentication, database selection, and readiness
+admission run first, so an unauthenticated caller still receives
+`UNAUTHENTICATED` without learning whether its body was valid. Symbolic
+`riffdb.app.v1` RPCs keep their `InvalidRequest` (`RDB-APP-0001`) application
+error envelope instead.
+
 `RDB-REP-0101` is the registered follower-mode refusal (`follower_mode` on the
 legacy envelope), with `FAILED_PRECONDITION` transport status and
 `correct_request` recovery. Follower commands and operations requiring local

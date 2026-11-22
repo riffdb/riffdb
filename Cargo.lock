@@ -2559,6 +2559,7 @@ name = "riffdb-testkit-server"
 version = "0.2.5"
 dependencies = [
  "base64",
+ "prost",
  "riffdb-api-mcp",
  "riffdb-application",
  "riffdb-auth",

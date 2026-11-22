@@ -44,6 +44,7 @@ riffdb-query-compiler = { path = "../riffdb-query-compiler", version = "0.2.5", 
 riffdb-query-executor = { path = "../riffdb-query-executor", version = "0.2.5", default-features = false }
 riffdb-riffql-syntax = { path = "../riffdb-riffql-syntax", version = "0.2.5", default-features = false }
 riffdb-server = { path = "../riffdb-server", version = "0.2.5", default-features = false, features = ["test-fixtures"] }
+prost = { version = "=0.14.4", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 tonic = { version = "=0.14.9", default-features = false, features = ["channel", "tls-ring"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
@@ -107,6 +108,11 @@ path = "../../tests/reactive_ticketdesk_acceptance.rs"
 [[test]]
 name = "remote_ingress"
 path = "../../tests/remote_ingress.rs"
+harness = false
+
+[[test]]
+name = "structural_validation"
+path = "../../tests/grpc/structural_validation.rs"
 harness = false
 
 [[test]]

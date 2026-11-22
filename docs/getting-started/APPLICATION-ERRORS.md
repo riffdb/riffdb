@@ -103,9 +103,16 @@ therefore report `RDB-AUTH-0214`. The kernel encoding does not retain the
 application-only revoked code. Clients still reject absent or malformed error
 details rather than infer a refusal from the status message.
 
-The sole exception is emergency internal containment when the server cannot
-obtain a real incident ID. That response remains the accepted details-free
-internal error; RiffDB never invents a trace or incident identity.
+A structurally invalid kernel or administrative request, one whose body fails
+strict decoding or cannot be converted, carries a typed `PublicError` too: the
+one fixed `Validation` error with a single root `InvalidValue` issue, described
+in [Errors and Outcomes](../reference/ERRORS.md). Symbolic application RPCs
+report the same condition as `InvalidRequest` (`RDB-APP-0001`).
+
+After authentication, the sole exception is emergency internal containment
+when the server cannot obtain a real incident ID. That response remains the
+accepted details-free internal error; RiffDB never invents a trace or incident
+identity.
 
 ## Retry behavior
 

@@ -1,21 +1,19 @@
-//! Strict bounded codec used by every generated RiffDB RPC.
-#![cfg_attr(not(feature = "server"), allow(dead_code))]
+//! Strict bounded codec used by every generated RiffDB server RPC.
 
 use std::marker::PhantomData;
 
-#[cfg(feature = "server")]
 use riffdb_errors::{ApplicationError, ApplicationErrorCode, ApplicationErrorContext};
-#[cfg(feature = "server")]
-use riffdb_proto::encode_application_error;
-use riffdb_proto::{PublicMessage, decode_public_message, validate_public_message_encoded_len};
+use riffdb_proto::{
+    PublicMessage, decode_public_message, encode_application_error,
+    validate_public_message_encoded_len,
+};
 use tonic::Status;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-#[cfg(feature = "server")]
 use tonic::codegen::Bytes;
 use tonic_prost::prost::Message;
 use tonic_prost::prost::bytes::{Buf, BufMut};
 
-const INVALID_MESSAGE: &str = "invalid protobuf message";
+use crate::error::structural_validation_status;
 
 pub(crate) struct StrictProstCodec<Encode, Decode> {
     marker: PhantomData<(Encode, Decode)>,
@@ -68,7 +66,6 @@ where
         item: Self::Item,
         destination: &mut EncodeBuf<'_>,
     ) -> Result<(), Self::Error> {
-        #[cfg(feature = "server")]
         if let Some(encoded_bytes) = crate::server::try_take_cached_wire_response(&item) {
             if destination.remaining_mut() < encoded_bytes.len() {
                 return Err(Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE));
@@ -113,9 +110,10 @@ where
     }
 }
 
+/// Rejects a body that fails strict decoding: `riffdb.app.v1` RPCs keep their
+/// `InvalidRequest` envelope, and every `riffdb.v1` RPC returns the one fixed
+/// validation error (ADR-0391).
 fn invalid_message_status<MessageType: PublicMessage>() -> Status {
-    let _ = MessageType::APPLICATION_OPERATION;
-    #[cfg(feature = "server")]
     if let Some(operation) = MessageType::APPLICATION_OPERATION {
         let error = ApplicationError::new(
             ApplicationErrorCode::InvalidRequest,
@@ -129,15 +127,16 @@ fn invalid_message_status<MessageType: PublicMessage>() -> Status {
             Bytes::from(encode_application_error(&error)),
         );
     }
-    Status::invalid_argument(INVALID_MESSAGE)
+    structural_validation_status()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riffdb_proto::v1;
-    #[cfg(feature = "server")]
-    use riffdb_proto::{app::v1 as app_v1, decode_application_error};
+    use riffdb_errors::{
+        PublicError, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
+    };
+    use riffdb_proto::{app::v1 as app_v1, decode_application_error, decode_public_error, v1};
 
     const _: () = {
         assert!(v1::ExecuteCommandRequest::MAX_ENCODED_BYTES > 0);
@@ -150,8 +149,6 @@ mod tests {
         assert!(decode_public_message::<v1::ValidateContractRequest>(&bytes).is_err());
     }
 
-    // The application error envelope exists only under the server feature.
-    #[cfg(feature = "server")]
     #[test]
     fn application_codec_rejection_uses_the_application_envelope() {
         let status = invalid_message_status::<app_v1::ExecuteQueryRequest>();
@@ -163,6 +160,20 @@ mod tests {
             riffdb_errors::ApplicationOperation::ExecuteQuery
         );
         assert_eq!(error.context().trace_id(), None);
+    }
+
+    #[test]
+    fn public_codec_rejection_is_the_fixed_validation_error() {
+        let expected = PublicError::validation(ValidationIssues::one(ValidationIssue::new(
+            ValidationCode::InvalidValue,
+            ValidationPath::root(),
+        )));
+        let execute = invalid_message_status::<v1::ExecuteCommandRequest>();
+        let health = invalid_message_status::<v1::HealthRequest>();
+        assert_eq!(execute.code(), tonic::Code::InvalidArgument);
+        assert_eq!(execute.message(), expected.safe_message());
+        assert_eq!(decode_public_error(execute.details()), Ok(expected));
+        assert_eq!(execute.details(), health.details());
     }
 
     /// R3a: the kept client/server inbound decode walk rejects structurally

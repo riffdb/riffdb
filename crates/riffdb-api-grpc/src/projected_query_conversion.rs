@@ -24,7 +24,7 @@ use riffdb_types::{
 use tonic::Status;
 
 use crate::conversion::{
-    INVALID_REQUEST_MESSAGE, request_id_from_bytes, symbolic_contract_selector_from_proto,
+    invalid_request, request_id_from_bytes, symbolic_contract_selector_from_proto,
 };
 
 /// Parses one projected-query request from the public wire shape.
@@ -622,10 +622,6 @@ fn degraded_reason_to_proto(reason: ProjectedDegradedReason) -> app_v1::Projecte
             app_v1::ProjectedDegradedReason::PartialInventory
         }
     }
-}
-
-fn invalid_request() -> Status {
-    Status::invalid_argument(INVALID_REQUEST_MESSAGE)
 }
 
 fn internal_defect() -> Status {

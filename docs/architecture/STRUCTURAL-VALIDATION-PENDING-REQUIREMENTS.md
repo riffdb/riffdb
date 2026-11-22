@@ -1,5 +1,10 @@
 # Structural validation pending requirements
 
+> **Superseded by `SPEC.md`.** ADR-0391 was accepted and `SVE-001` to
+> `SVE-006` are in SPEC section 11.3, "Structural validation errors
+> (ADR-0391)". WP-990 implements them. This page remains the record's annex as
+> accepted.
+
 Annex to proposed ADR-0391. The text of this page at the revision the
 maintainer accepts is part of that record. Until then the `SVE` identifiers
 below are pending: they are not in `SPEC.md`, in the record's `requirements`

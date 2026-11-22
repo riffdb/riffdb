@@ -109,9 +109,6 @@ use riffdb_types::{
 };
 use tonic::Status;
 
-/// Static message for a structurally invalid public request.
-pub const INVALID_REQUEST_MESSAGE: &str = "request failed structural validation";
-
 /// Parses one exact network-order UUIDv7 request identifier.
 pub fn request_id_from_bytes(bytes: &[u8]) -> Result<RequestId, Status> {
     let bytes: [u8; 16] = bytes.try_into().map_err(|_| invalid_request())?;
@@ -6314,10 +6311,10 @@ pub fn optional_sequence(value: Option<u64>) -> Result<Option<CommitSequence>, S
         .transpose()
 }
 
-/// Constructs the one static invalid-request status used by conversion failures.
+/// Constructs the one fixed validation status used by conversion failures (ADR-0391).
 #[must_use]
 pub fn invalid_request() -> Status {
-    Status::invalid_argument(INVALID_REQUEST_MESSAGE)
+    crate::error::structural_validation_status()
 }
 
 /// Constructs the one static internal status used for impossible service output.
@@ -7823,10 +7820,23 @@ mod tests {
         let operation_id =
             OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1, [9; 10])
                 .expect("valid maintenance operation ID");
+        // Generic and closed: every rejection is the one fixed validation
+        // error, whose details name no field and carry no request byte.
+        let expected = riffdb_errors::PublicError::validation(
+            riffdb_errors::ValidationIssues::one(riffdb_errors::ValidationIssue::new(
+                riffdb_errors::ValidationCode::InvalidValue,
+                riffdb_errors::ValidationPath::root(),
+            )),
+        );
+        let fixed_details = crate::error::structural_validation_status().details().to_vec();
         let assert_invalid = |status: Status| {
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            assert_eq!(status.message(), INVALID_REQUEST_MESSAGE);
-            assert!(status.details().is_empty());
+            assert_eq!(status.message(), expected.safe_message());
+            assert_eq!(status.details(), fixed_details.as_slice());
+            assert_eq!(
+                riffdb_proto::decode_public_error(status.details()),
+                Ok(expected.clone())
+            );
         };
 
         assert_invalid(

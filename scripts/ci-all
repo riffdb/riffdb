@@ -105,6 +105,8 @@ trap - EXIT INT TERM
 ./scripts/check-online-retention-interference
 ./scripts/check-online-retention-interference --summary release/evidence/wp-811/online-retention-interference.json --minimum-keep-up 0.00292
 ./scripts/check-generated
+./scripts/check-structural-validation-vectors
+./scripts/check-structural-validation-vectors --self-test
 ./scripts/check-helm-render
 ./scripts/check-helm-operator-package
 ./scripts/check-helm-upgrade-rehearsal

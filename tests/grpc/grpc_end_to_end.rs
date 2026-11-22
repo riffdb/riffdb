@@ -3122,6 +3122,17 @@ fn raw_execute_request_with_field_value(ordinal: u8, field_value: &[u8]) -> Vec<
     request
 }
 
+/// A strict-decode rejection is the one fixed validation error (ADR-0391).
+fn assert_structural_validation(status: &Status) {
+    let expected = PublicError::validation(ValidationIssues::one(ValidationIssue::new(
+        ValidationCode::InvalidValue,
+        ValidationPath::root(),
+    )));
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), expected.safe_message());
+    assert_eq!(decode_public_error(status.details()), Ok(expected));
+}
+
 async fn raw_execute(
     channel: Channel,
     bytes: Vec<u8>,
@@ -3197,9 +3208,7 @@ async fn execute_command_raw_vector_preflight_is_exact_before_prost_allocation()
         )
         .await
         .expect_err("4,097 components must be refused");
-        assert_eq!(status.code(), Code::InvalidArgument);
-        assert_eq!(status.message(), "invalid protobuf message");
-        assert!(status.details().is_empty());
+        assert_structural_validation(&status);
     }
 
     let malformed_vector = raw_length_delimited(15, &raw_length_delimited(1, &[0, 0, 0]));
@@ -3209,7 +3218,7 @@ async fn execute_command_raw_vector_preflight_is_exact_before_prost_allocation()
     )
     .await
     .expect_err("malformed packed float length");
-    assert_eq!(malformed.code(), Code::InvalidArgument);
+    assert_structural_validation(&malformed);
 
     let mut duplicate_oneof = raw_vector_value(1, true);
     duplicate_oneof.extend_from_slice(&[0x08, 0x00]);
@@ -3219,7 +3228,7 @@ async fn execute_command_raw_vector_preflight_is_exact_before_prost_allocation()
     )
     .await
     .expect_err("duplicate Value oneof branches");
-    assert_eq!(duplicate.code(), Code::InvalidArgument);
+    assert_structural_validation(&duplicate);
 
     let mut later_unknown = vec![0x08, 0x00];
     later_unknown.extend(raw_length_delimited(16, &[0xff; 4]));

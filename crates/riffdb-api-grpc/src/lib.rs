@@ -12,7 +12,7 @@ pub use riffdb_proto::DATABASE_METADATA_KEY;
 
 #[cfg(feature = "server")]
 mod authentication;
-#[cfg(any(feature = "client", feature = "server"))]
+#[cfg(feature = "server")]
 mod codec;
 #[cfg(feature = "server")]
 mod conversion;

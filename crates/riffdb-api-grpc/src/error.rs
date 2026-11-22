@@ -2,7 +2,7 @@
 
 use riffdb_errors::{
     ApplicationError, ApplicationErrorCode, ErrorClass, MAX_APPLICATION_ERROR_BYTES, PublicError,
-    PublicErrorStatusCode,
+    PublicErrorStatusCode, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
 };
 use riffdb_proto::{MAX_PUBLIC_ERROR_BYTES, application_error_to_proto, public_error_to_proto};
 use riffdb_service::{ApplicationErrorContextBuilder, ServiceFailure};
@@ -44,6 +44,21 @@ pub fn status_from_public_error(error: &PublicError) -> Status {
         error.safe_message(),
         Bytes::from(details),
     )
+}
+
+/// Returns the one fixed status for a structurally invalid `riffdb.v1` request.
+///
+/// Both the strict decoder and request conversion use it (ADR-0391). The error
+/// is always `Validation` with exactly one `InvalidValue` issue at the root
+/// path, so its details are one constant byte string: they never name a field,
+/// field number, offset, length, count, or the reason the request failed, and
+/// carry no request byte. `riffdb.app.v1` RPCs reclassify the
+/// `INVALID_ARGUMENT` code into their own `InvalidRequest` envelope.
+#[must_use]
+pub fn structural_validation_status() -> Status {
+    status_from_public_error(&PublicError::validation(ValidationIssues::one(
+        ValidationIssue::new(ValidationCode::InvalidValue, ValidationPath::root()),
+    )))
 }
 
 /// Encodes one checked application error as the complete app-v1 details payload.

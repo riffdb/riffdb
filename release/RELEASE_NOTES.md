@@ -295,6 +295,22 @@ are not part of the `v0.2.5` artifacts.
   the upgrade; revoke it and issue a replacement under another name. The
   daemon does not refuse to start and nothing is migrated. See
   `docs/security.md`.
+- **Breaking for raw gRPC callers: a structurally invalid `riffdb.v1` request
+  returns a typed validation error.** A body that fails strict decoding, or a
+  request that fails conversion (for example undecodable migration bundles, an
+  unspecified capability create mode, or a malformed `grpc-timeout`), now
+  returns `INVALID_ARGUMENT` with `grpc-message` "request validation failed"
+  and checked `riffdb.v1.PublicError` details: kind `Validation`, one
+  `InvalidValue` issue at the root path. The old messages "invalid protobuf
+  message" and "request failed structural validation" with empty details are
+  gone; a caller that matched them must match the typed error instead. The
+  details are the same fixed bytes for every such rejection and never name the
+  field or carry request bytes. The Rust client now reports these as
+  `ClientError::Public` with kind `Validation` instead of
+  `Protocol(MissingPublicErrorDetails)`. `riffdb.app.v1` RPCs are unchanged,
+  and authentication, database selection, and readiness still run first. No
+  proto, stored byte, or registry value changes (ADR-0391). See
+  `docs/reference/ERRORS.md`.
 
 ## Product Binaries
 

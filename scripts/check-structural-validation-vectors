@@ -1,0 +1,79 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# req: SVE-005
+#
+# Second-language proof of ADR-0391. Decodes the validation details bytes that
+# tests/grpc/structural_validation.rs captured from a real riffdbd, using
+# `protoc --decode` against proto/riffdb/v1, a decoder that shares no code with
+# riffdb-proto. Checks the kind, the single root InvalidValue issue, the static
+# message, and that no sentinel request byte appears in the bytes or the text.
+
+require "open3"
+require "pathname"
+
+root = Pathname.new(__dir__).parent
+vectors = root.join("fixtures/proto/structural-validation-vectors-v1.txt")
+header = "# riffdb.structural-validation-vectors/v1"
+
+# The complete protoc text form of the one fixed error. An issue path, a field
+# number, a length, a count, or a reason would add lines and fail the match.
+expected_text = <<~TEXT
+  kind: PUBLIC_ERROR_KIND_VALIDATION
+  code: "validation_failed"
+  safe_message: "request validation failed"
+  recovery_action: RECOVERY_ACTION_CORRECT_REQUEST
+  validation {
+    issues {
+      code: VALIDATION_CODE_INVALID_VALUE
+    }
+  }
+TEXT
+
+def hex_bytes(name, value)
+  abort "#{name} is not lowercase even-length hex" unless value.match?(/\A(?:[0-9a-f]{2})+\z/)
+  [value].pack("H*")
+end
+
+def decode(root, bytes)
+  stdout, stderr, status = Open3.capture3(
+    "protoc", "-I", root.join("proto").to_s, "--decode=riffdb.v1.PublicError",
+    root.join("proto/riffdb/v1/error.proto").to_s,
+    stdin_data: bytes, binmode: true
+  )
+  abort "protoc could not decode the details bytes: #{stderr.strip}" unless status.success?
+  stdout
+end
+
+if ARGV.include?("--self-test")
+  # The check must refuse a details payload that carries a path segment.
+  with_path = ["0801121176616c69646174696f6e5f6661696c65641a19726571756573742076616c69646174696f6e206661696c656420012a080a060803120208" \
+               "07"].pack("H*")
+  abort "self-test: protoc accepted a path-bearing error as the fixed text" if decode(root, with_path) == expected_text
+  puts "structural validation vectors self-test passed"
+  exit 0
+end
+
+abort "missing #{vectors.relative_path_from(root)}" unless vectors.file?
+lines = File.readlines(vectors, chomp: true, encoding: "UTF-8")
+abort "unexpected vectors header" unless lines.first == header
+fields = {}
+lines.reject { |line| line.start_with?("#") || line.empty? }.each do |line|
+  name, value, extra = line.split("\t")
+  abort "malformed vector line: #{line}" if value.nil? || !extra.nil? || fields.key?(name)
+  fields[name] = value
+end
+abort "expected exactly sentinel and validation_details" unless fields.keys.sort == %w[sentinel validation_details]
+
+sentinel = hex_bytes("sentinel", fields.fetch("sentinel"))
+details = hex_bytes("validation_details", fields.fetch("validation_details"))
+abort "the sentinel is too short to be meaningful" if sentinel.bytesize < 8
+
+text = decode(root, details)
+unless text == expected_text
+  abort "decoded details are not the one fixed validation error:\n#{text}"
+end
+abort "the details bytes carry the sentinel" if details.b.include?(sentinel.b)
+abort "the decoded details carry the sentinel" if text.b.include?(sentinel.b)
+
+puts "structural validation vectors: #{details.bytesize}-byte details decode to the fixed root InvalidValue error"
