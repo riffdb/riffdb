@@ -1,15 +1,15 @@
 ---
 adr: "0389"
 title: Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0373, ADR-0352]
 amends: [ADR-0373]
 supersedes: []
-requirements: [MIG-018, MIG-024]
+requirements: [MIG-018, MIG-024, MSC-001, MSC-002, MSC-003, MSC-004, MSC-005, MSC-006, MSC-007, MSC-008, MSC-009]
 packages: [WP-988, WP-989]
 # Only obligations whose proofs exist remain. Each other planned proof is a
 # pending requirement MSC-001..MSC-009 owned by the package that was to

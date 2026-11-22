@@ -38363,7 +38363,7 @@ work_packages:
     taking the maintenance slot, custody, or the online receipt lock, and remove
     the ADR-0373 decision 6 observation cache. It claims pending MSC-001 to
     MSC-005 once ADR-0389's acceptance commit adds them to SPEC.
-  requirements: [MIG-018]
+  requirements: [MIG-018, MSC-001, MSC-002, MSC-003, MSC-004, MSC-005]
   required_adrs: [ADR-0389, ADR-0373, ADR-0352]
   allowed_paths:
   - SPEC.md
@@ -38410,7 +38410,7 @@ work_packages:
     MaintenanceBusy response for the conflicts decision 8 defines. It claims
     pending MSC-006 to MSC-009 once ADR-0389's acceptance commit adds them to
     SPEC.
-  requirements: [MIG-024]
+  requirements: [MIG-024, MSC-006, MSC-007, MSC-008, MSC-009]
   required_adrs: [ADR-0389, ADR-0373, ADR-0352]
   allowed_paths:
   - SPEC.md

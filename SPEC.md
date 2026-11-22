@@ -1238,6 +1238,45 @@ other outcome reports, and its receipt MUST name the retained
   migration receipt encoders MUST refuse `OperatorAborted`, so no durable byte
   changes.
 
+### Lock-free maintenance status reads and maintenance custody (ADR-0389)
+
+- `MSC-001`: While a real daemon's online backup is held at a test barrier
+  inside its artifact build, `GetOfflineMaintenanceOperation` for that backup
+  MUST return its current durable phase, and `GetContractMigrationOperation` for
+  an earlier migration MUST return `Found`; neither MAY return
+  `StorageUnavailable`.
+- `MSC-002`: While a real daemon's promotion is held at a test barrier inside
+  its cutover, after it takes maintenance custody and the slot and before
+  startup reconciliation returns, `GetContractMigrationOperation` on that node
+  MUST return `Found`, not `StorageUnavailable`.
+- `MSC-003`: With the maintenance slot write lock held and a second writer
+  waiting for it, `GetOfflineMaintenanceOperation`,
+  `GetContractMigrationOperation` and the installation migration receipt reader
+  MUST all complete without waiting for either writer.
+- `MSC-004`: Status reads polled while an online migration's receipt changes
+  phase MUST each return a whole published receipt, and no read MAY report an
+  earlier phase than a read that completed before it started.
+- `MSC-005`: A `GetOfflineMaintenanceOperation` issued after a receipt
+  transition is published MUST report the new phase even while the maintenance
+  slot is held, and no observation cache MAY remain on `MaintenanceController`.
+- `MSC-006`: While a real daemon's online backup is held inside its artifact
+  build, Pause, Resume and Abort of an earlier migration MUST return what they
+  return for its terminal state, and Abort of an unknown operation MUST return
+  `not_found`; none MAY return `StorageUnavailable`.
+- `MSC-007`: While an online backup is held inside its artifact build,
+  `CreateOfflineBackup`, `StartOfflineStorageScrub` and `ApplyContractMigration`
+  under new operation IDs MUST each return disposition `BUSY`, naming holder
+  `ONLINE_BACKUP` and the backup's operation ID, and a repeat of the backup's
+  own start MUST return `ALREADY_ACCEPTED`.
+- `MSC-008`: On a real primary whose online backup is held inside its artifact
+  build, a switchover's demotion MUST NOT be applied until the backup's receipt
+  is terminal; the published backup manifest MUST name the pre-demotion lineage
+  and frontier, and the demotion MUST then complete.
+- `MSC-009`: Under every explored schedule of a backup holding custody against a
+  promotion acquiring it, the promotion's cutover MUST begin only after the
+  backup releases custody, and no slot write MAY be held across the backup's
+  artifact phase.
+
 ## 4.9 Reactive applications and event-based queries
 
 `EVT-001` A domain event MUST remain the immutable authoritative event already
@@ -11611,6 +11650,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `MIG-*` | Deterministic online and offline contract-data migration, cutover, recovery, and administration |
 | `CQA-*` | Contract cutover activation at follower quorum |
 | `OAB-*` | Operator-aborted contract migration failure class and retained backup |
+| `MSC-*` | Lock-free maintenance status reads, narrowed maintenance custody and the busy response |
 | `EVT-*` | Partitioned typed domain-event catalog, routing, replay, and presentation |
 | `CON-*` | Durable bounded event-consumer delivery and recovery |
 | `LIVE-*` | Race-free live named RiffQL snapshots, updates, and resumption |
