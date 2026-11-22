@@ -6,7 +6,7 @@ tier: guarantee
 date: 2026-11-21
 accepted: null
 acceptance: null
-requires: [ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
+requires: [ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375, ADR-0386]
 amends: []
 supersedes: []
 requirements: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011]
@@ -79,11 +79,12 @@ holds the catalog, oracle detail, and budget.
      follower restart after the prune (ADR-0383's probe found restart,
      promotion, and bootstrap fail after a replicated prune).
    - Then the procedure of the accepted record governing 0.2.5 to 0.3.0 (today
-     proposed ADR-0384 decision 18): retire followers; take a verified backup
-     of the primary with the 0.2.5 binary; pause writers and take the before
-     export, its frontier bound to the cut receipt; stop every node; dry run;
-     convert; start the primary; take a base backup; empty and bootstrap every
-     follower. `--accept-missing-promotion-receipt` is forbidden. An operator
+     proposed ADR-0384 decision 18): retire followers; pause every 0.2.5
+     writer, consumers included (the outage starts); take a verified backup of
+     the primary with the 0.2.5 binary; take the before export, its frontier
+     bound to the cut receipt, with no commit between it and the stop; stop
+     every node; dry run; convert; start the primary; take a base backup; empty
+     and bootstrap every follower. `--accept-missing-promotion-receipt` is forbidden. An operator
      acceptance the projection-successor record requires on the converted
      store is a declared manifest step, never an override.
    - U1, U3, and all of profile A require the projection successor (ADR-0384
@@ -141,13 +142,17 @@ holds the catalog, oracle detail, and budget.
       the declared recall against exact recomputation.
 14. **Conversion oracle.** Every pre-conversion row is present and unchanged
     except declared deltas: the added `V2ToV3`, completion, and
-    promotion-retirement facts, removed `Retired` registrations, and deleted
-    below-anchor history. Public surfaces only: entities by export page
-    hashes normalised only for declared manifest fields (conditional on
-    WP-976's export probe), consumer checkpoints by consumer status, and
-    outcomes by the same-key lookup of every recorded pre-phase operation.
-    Outbox rows and audit facts have no public surface; ADR-0384's
-    pending requirement CVT-009 on WP-976 proves them (maintainer, 2026-11-21).
+    promotion-retirement facts, removed `Retired` registrations, converted
+    saga rows, and deleted below-anchor history. Public surfaces only:
+    entities, events, and public audit by export page hashes (`--events`,
+    `--public-audit`) normalised only for declared manifest fields
+    (conditional on WP-976's export probe); consumer checkpoints by consumer
+    status; and outcomes, for every recorded pre-phase operation, by the
+    candidate SDK's same-key lookup after the outage, against the 0.2.5
+    client's recorded response. The manifest fixes the pre-phase operation
+    count so the pre-phase fits its deadline. Outbox rows and non-public
+    audit facts have no public surface; ADR-0384's pending CVT-009 on WP-976
+    proves them (maintainer, 2026-11-21).
 15. **Recovery bounds.** RPO is zero for every quorum-acknowledged write. In
     profile B, lag is induced before the fence; the excused range is derived
     by the oracle from the follower frontier observed before the fence, MUST
@@ -155,8 +160,8 @@ holds the catalog, oracle detail, and budget.
     ceilings for this machine shape, not service levels: 60 s automatic
     failover, including promotion validation on the long-running store; 30 s
     switchover pause; 120 s restart; 480 s restore into an empty replacement;
-    45 minutes of upgrade outage (maintainer, 2026-11-21), from the writer pause to the first
-    quorum-acknowledged candidate write.
+    45 minutes of upgrade outage (maintainer, 2026-11-21), from the writer
+    pause to the first quorum-acknowledged candidate write.
 16. **Measurement.** Windows report exact maxima from a 1 microsecond to 120 s
     histogram with no overflow bucket; fault-free windows sustain the rates
     with p99 under 1 s; at most three retries per operation, each inside an
@@ -178,36 +183,33 @@ holds the catalog, oracle detail, and budget.
     the hardened shake-down receipt, with bounded summaries only. A failed
     run keeps its first violated invariant and a bounded history excerpt.
 19. **Shake-down and freeze.** A 45-minute local profile runs every scenario
-    once under both commit profiles, on a fresh candidate store until the
-    pre-phase prerequisites close; its receipt is always `shake_down`, and a
-    seeded ten-minute subset runs in the full battery. The full-catalog
-    shake-down runs the pre-phase at full history size and refuses the
-    freeze unless its time times 1.5 (maintainer, 2026-11-21) fits ADR-0386's pre-measurement deadline. Workload, catalog,
-    schedule, thresholds, error table, resource model, and hardware inventory
-    are frozen by digest before the qualifying run; an unmet threshold blocks
-    the release and is not lowered.
-20. **Requirements.** This record is accepted before building and keeps no
-    deferred obligation: each proof that lands in a later package is a
-    pending requirement owned by it (END-019 to END-024). One acceptance
-    commit adds END-012 to END-024, worded on the design page at the accepted
-    revision, to SPEC, to this record's `requirements`, and to each owning
-    package's `requirements`, using the page's mapping.
+    once under both commit profiles, on a fresh candidate store until every
+    U1 prerequisite closes, the projection successor included; its receipt is
+    always `shake_down`, and a seeded ten-minute subset runs in the full
+    battery. The full-catalog shake-down runs the pre-phase at campaign rates
+    and the manifest's operation count; the freeze is refused unless 1.5
+    (maintainer, 2026-11-21) times its measured history, upgrade, oracle,
+    deployment, and seeding time, plus 0.5 h for creation and preflight and
+    the 10-minute probe, is at most 3.0 h, and while any catalog prerequisite
+    is not a registered package ID. Workload, catalog, schedule, thresholds,
+    error table, resource model, and hardware inventory are frozen by digest
+    before the qualifying run; an unmet threshold blocks the release.
+20. **Requirements.** This record is accepted before building, with or after
+    ADR-0386, and keeps no deferred obligation: each proof that lands in a
+    later package is a pending requirement owned by it (END-019 to END-024).
+    One acceptance commit adds END-012 to END-024, worded on the design page
+    at the accepted revision, to SPEC, to this record's `requirements`, and to
+    each owning package's `requirements`, bumps the SPEC version with a
+    revision-history row, and sets `spec_version` to match. A package cannot
+    close without a `req:` tag, on the named proof, in a public-boundary test
+    or a CI-run script, for each identifier it owns.
 
 ## Options considered
 
 1. **Upgrade inside the 24-hour run:** rejected; it converts an empty store.
 2. **Leadership epoch in command responses:** rejected; a product change for
    a check that incarnation plus the probe writer already covers.
-
-## Consequences
-
-- Replication, failover, migration, conversion, sagas, and MCP are qualified
-  together for the first time, by a client-side history.
-- Given up for cost: latency and RTO as service levels, long profile B.
-- Buildable now: WP-971, WP-972, most of WP-973, and the "now" scenarios on a
-  fresh candidate store; the pre-phase waits on WP-970, WP-976, and WP-977,
-  and WP-975 on WP-950 to WP-960, WP-965 to WP-970, WP-976 to WP-979, and the
-  ADR-0384 decision 19(a) projection packages.
+3. **Latency and RTO service levels, or a long profile B:** given up for cost.
 
 ## Standing design tests
 

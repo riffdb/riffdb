@@ -37546,8 +37546,8 @@ work_packages:
     synchronisation disabled, and signals, and validates the versioned
     manifest, catalog, schedule, action results, and receipt. Estimated 6,000
     to 8,000 lines.
-    It claims pending END-013, END-018, and END-019 (ADR-0385) and END-025 to
-    END-027 (ADR-0386) once their acceptance commits add them to SPEC.
+    It claims pending END-013, END-018, and END-019 (ADR-0385) and END-025 and
+    END-026 (ADR-0386) once their acceptance commits add them to SPEC.
   requirements: [END-005, END-007]
   required_adrs: [ADR-0385, ADR-0386, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0366, ADR-0375]
   allowed_paths:
@@ -37616,7 +37616,7 @@ work_packages:
   deliverables:
   - History record format and recorders for Rust, Go, TypeScript, and Python workers.
   - Linear-time checker for the per-key append model, the idempotency rule, the primary rule, and the version rule, with a bounded minimal counterexample on failure.
-  - Injected-defect tests proving the checker reports a lost acknowledged write, a visible failed write, a duplicate effect, a non-prefix or stale read, a causal read missing its token's writes, two primaries, a version regression, a misclassified error, a non-conserved consumer effect, a conversion that drops a row, a profile B range that differs from the derived one, an overflowed latency sample, and an unexplained retry.
+  - Injected-defect tests proving the checker reports a lost acknowledged write, a visible failed write, a duplicate effect, a non-prefix or stale read, a causal read missing its token's writes, two primaries, a version regression, a misclassified error, a non-conserved consumer effect, a saga conservation break, an ANN result out of scope or below recall, `history_pruned` sent to a follower inside its hold budget, a projection invalidated by a prune, a conversion that drops a row, a profile B range that differs from the derived one, an overflowed latency sample, and an unexplained retry.
   - Latency histogram with exact maximum and no overflow bucket, shared by the four languages.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-972
@@ -37682,9 +37682,10 @@ work_packages:
   name: Multi-node endurance scenario set and shake-down profile
   tier: guarantee
   depends_on: [WP-971, WP-972, WP-973]
-  objective: Implement ADR-0385 decisions 8, 9, 11, 14, and 19, the frozen
+  objective: Implement ADR-0385 decisions 9, 11, and 19, the frozen
     56-scenario catalog of the design page as scheduled action sequences with
-    their witnesses, the upgrade pre-phase, and the 45-minute shake-down. Built incrementally. The 25 scenarios marked "now"
+    their witnesses, and the 45-minute shake-down; the upgrade pre-phase and
+    conversion oracle of decisions 8 and 14 are completed under WP-975. Built incrementally. The 25 scenarios marked "now"
     come first; each remaining scenario is enabled when the package it names
     is complete (WP-950 to WP-960, the catalog foundation WP-965 to WP-970, and
     WP-976 to WP-979, and the ADR-0384 decision 19(a) projection packages),
@@ -37715,7 +37716,8 @@ work_packages:
   - ./scripts/check-adr-obligations
   - ./scripts/ci-all
   exit_gate: A local shake-down, starting on a fresh candidate store while
-    WP-970, WP-976, WP-977, WP-953, WP-958, and WP-959 are open, runs every
+    any U1 prerequisite (WP-956, WP-965 to WP-970, WP-976 to WP-979, and the
+    projection successor) is open, runs every
     scenario marked "now" with its witness and a clean oracle verdict under
     both commit profiles, lists every other scenario as skipped with its
     prerequisite, and the receipt is partial; the pre-phase, its conversion
@@ -37730,18 +37732,22 @@ work_packages:
   name: Twenty-four-hour multi-node qualification for release 0.3.0
   tier: guarantee
   depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-956, WP-957, WP-958, WP-959, WP-960, WP-965, WP-966, WP-967, WP-968, WP-969, WP-970, WP-976, WP-977, WP-978, WP-979]
-  objective: Implement ADR-0385 decisions 1 and 19 and ADR-0386 decision 5. Run
-    the calibration, prove the pre-phase conversion by the public-surface
-    comparison of ADR-0385 decision 14, run a shake-down of the full catalog
-    with none skipped and the pre-phase at full history size (refusing the
-    freeze if it does not fit the 3.0-hour pre-measurement deadline),
+  objective: Implement ADR-0385 decisions 1, 8, 14, and 19 and ADR-0386
+    decision 5. Run the calibration, complete the upgrade pre-phase and prove
+    its conversion by the public-surface comparison of ADR-0385 decision 14,
+    enable the scenarios whose prerequisites close after WP-974, run a
+    shake-down of the full catalog with none skipped and the pre-phase at
+    campaign rates and the manifest's operation count (refusing the freeze
+    unless the decision 19 freeze-fit sum is at most 3.0 hours, or while any
+    catalog prerequisite is not a registered package ID),
     freeze the manifest, catalog, schedule, thresholds, error table, and
     hardware inventory, then run the exact frozen attempt (pre-phase, profile
     A for 24 uninterrupted hours, profile B for three) on the release
     candidate inside the 148 machine-hour budget, preserve every attempt, and
     wire release-receipt verification into the release-tag check. The
     projection dependencies are the ADR-0384 decision 19(a) packages once
-    registered. Under 1,000 lines plus the run.
+    registered, added to `depends_on` as each is registered. Estimated 2,000
+    to 3,500 lines plus the run.
     It claims pending END-012, END-017, END-022, and END-024 once ADR-0385's
     acceptance commit adds them to SPEC.
   requirements: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011]
@@ -37754,6 +37760,10 @@ work_packages:
   - release/evidence/multi-node-endurance/**
   - release/RELEASE_NOTES.md
   - scripts/**
+  - tests/**
+  - crates/riffdb-testkit-server/**
+  - fixtures/endurance/**
+  - examples/**
   - docs/**
   deliverables:
   - Frozen manifest and schedule digests and the calibration receipt that justifies the rates and proves the WP-971 harness on separate machines.

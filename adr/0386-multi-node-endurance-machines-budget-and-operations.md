@@ -30,10 +30,14 @@ maintainer chose the lean separated topology and a ceiling of 148
 machine-hours per attempt, with teardown between attempts. This record fixes
 the machines, the budget and how it is enforced, the fault mechanisms, and
 the operating rules, so that ADR-0385 can stay a record of claims and oracle.
-It keeps no deferred obligation: its three proofs land in WP-971 and are
-pending END-025 to END-027, which its acceptance commit adds to SPEC, to
-its `requirements`, and to WP-971's `requirements` in one commit, with the
-wording on the design page; END-013 and END-018 join through ADR-0385's.
+It keeps no deferred obligation: its proofs land in WP-971 and are pending
+END-025 and END-026. It is accepted before or together with ADR-0385, which
+requires it. Its acceptance commit adds them, worded on the design page, to
+SPEC, to its `requirements`, and to WP-971's `requirements`, bumps the SPEC
+version with a revision-history row, and sets `spec_version` to match;
+END-013 and END-018 join through ADR-0385's. A package cannot close without
+a `req:` tag, on the named proof, in a public-boundary test or a CI-run
+script, for each identifier it owns.
 
 ## Decision
 
@@ -50,7 +54,7 @@ wording on the design page; END-013 and END-018 join through ADR-0385's.
 
    | Phase | Machines | Hours | Machine-hours |
    |---|---:|---:|---:|
-   | Pre-measurement, one cumulative deadline: create, preflight, 0.2.5 history, 0.2.5 verified backup, writer pause and before export, conversion, base backup, bootstraps, conversion oracle, capacity probe, contract deployment, seeding | 5 | 3.0 | 15.0 |
+   | Pre-measurement, one cumulative deadline: create, preflight, 0.2.5 history, writer pause (consumers included), 0.2.5 verified backup, before export, conversion, base backup, bootstraps, conversion oracle, capacity probe, contract deployment, seeding | 5 | 3.0 | 15.0 |
    | Profile A, measured | 5 | 24.0 | 120.0 |
    | Two replicas: postflight, copy-out, delete | 2 | 0.25 | 0.5 |
    | Profile A close-out, profile B setup and hardened capacity probe | 3 | 0.5 | 1.5 |
@@ -106,7 +110,8 @@ wording on the design page; END-013 and END-018 join through ADR-0385's.
    (slots, placement, disks, links). The local shake-down runs every node as
    a container with every link through the relay; storage stalls there are a
    process stop and prove little, clock steps are skipped and listed, and no
-   timing figure counts.
+   timing figure counts except the pre-phase duration used by ADR-0385
+   decision 19's freeze-fit check.
 
 ## Standing design tests
 

@@ -175,9 +175,13 @@ disks add disk cost for about 31 hours per attempt, not machine-hours.
 
 The pre-measurement work has one cumulative 3.0-hour deadline rather than one
 deadline per step, so a slow conversion can borrow from a fast history phase.
-The full-catalog shake-down (WP-975) runs the pre-phase at full history size
-on a workstation and refuses the freeze unless its measured pre-measurement
-time, multiplied by a frozen factor of 1.5, fits the deadline.
+The manifest fixes the 0.2.5 history size as a pre-phase operation count. The
+full-catalog shake-down (WP-975) runs the pre-phase on a workstation at
+campaign rates and that operation count, and the freeze is refused unless
+1.5 (maintainer, 2026-11-21) times its measured history, upgrade, oracle,
+contract deployment, and seeding time, plus 0.5 hours for machine creation and
+preflight and the 10-minute capacity probe, which a workstation cannot
+measure, is at most 3.0 hours.
 
 Enforcement:
 
@@ -227,8 +231,9 @@ What these machine sizes change in the claims:
   for this machine shape and are not product service levels.
 - Latency and throughput are records, not claims. The only latency gate is a
   liveness guard in fault-free windows.
-- The workstation shake-down claims no timing at all, and its storage-stall
-  scenarios are weak because containers share one device.
+- The workstation shake-down claims no timing, except the pre-phase duration
+  the freeze-fit check uses, and its storage-stall scenarios are weak because
+  containers share one device.
 
 ## Workload
 
@@ -331,12 +336,15 @@ before the freeze, and the campaign does not run "every declared edge".
    other order would fail the pre-phase for a 0.2.5 defect the campaign
    cannot fix. The receipt records each step as pre-phase evidence.
 3. **Upgrade procedure.** (a) Retire every follower registration on the
-   running primary. (b) Take a verified backup of the primary with the 0.2.5
-   binary, the only recovery if a conversion fails after its marker floor.
-   (c) Pause every 0.2.5 writer (the outage starts here) and take the before
-   snapshot through the public surfaces of step 5; its frontier is recorded
-   and must equal the frontier the cut receipt names. (d) Stop every node and
-   install the candidate everywhere. (e) Run the conversion's dry run, then
+   running primary. (b) Pause every 0.2.5 writer, the TicketDesk reactive
+   module and both consumers included (the outage starts here); writes stop
+   before the backup because a write acknowledged after it would be lost if
+   the conversion failed. (c) Take a verified backup of the primary with the
+   0.2.5 binary, the only recovery if a conversion fails after its marker
+   floor, then the before snapshot through the export surfaces of step 5; its
+   frontier is recorded and must equal the frontier the cut receipt names, so
+   no commit may land between the before export and the stop. (d) Stop every
+   node and install the candidate everywhere. (e) Run the conversion's dry run, then
    the conversion, on the primary. (f) Start the primary and take a new base
    backup. (g) Empty every follower's and every fenced node's data directory
    and bootstrap it. The flag `--accept-missing-promotion-receipt` is
@@ -345,25 +353,31 @@ before the freeze, and the campaign does not run "every declared edge".
    projection over a pruned range), it is a declared manifest step executed
    by the documented command and witnessed, never an override flag; if it
    requires none, none occurs.
-4. **Outage.** From the writer pause in step 3(c) to the first
+4. **Outage.** From the writer pause in step 3(b) to the first
    quorum-acknowledged candidate write, under a numeric ceiling of 45
    minutes; it includes the conversion and the follower bootstraps.
 5. **Conversion oracle.** Every pre-conversion row is present and unchanged
    after conversion, except the declared deltas: the added `V2ToV3`,
    completion, and promotion-retirement facts, the removed `Retired`
-   registrations, and the deleted below-anchor history. The comparison uses
-   public surfaces only:
-   - entities: `riffdb export` pages, compared by page hash after
-     normalising only the manifest fields the export format declares as
-     run-specific (operation identity, frontier, timestamps); conditional on
-     WP-976's probe that export works on a converted store;
+   registrations, the converted saga rows (none at 0.2.5, which has no
+   sagas), and the deleted below-anchor history. The comparison uses public
+   surfaces only:
+   - entities, events, and public audit: `riffdb export` pages, with
+     `--events` and `--public-audit` (both exist at v0.2.5), compared by page
+     hash after normalising only the manifest fields the export format
+     declares as run-specific (operation identity, frontier, timestamps);
+     conditional on WP-976's probe that export works on a converted store;
    - consumer checkpoints: `riffdb event status` for every consumer;
-   - outcomes and idempotency: the same-key outcome lookup (`riffdb command
-     outcome`) for every operation the pre-phase client recorded, which must
-     return the identical stored outcome.
-   Outbox rows and audit facts have no public read surface. They are not read
-   privately: ADR-0384's pending requirement CVT-009 on WP-976, a
-   test-level proof, covers them (maintainer, 2026-11-21).
+   - outcomes and idempotency: for every operation the pre-phase client
+     recorded, the candidate SDK's same-key outcome lookup, run after the
+     outage ends, must return the stored outcome equal to the response the
+     0.2.5 client recorded. No per-operation lookup runs inside the outage,
+     and the manifest's operation count keeps the lookups inside the
+     pre-measurement deadline.
+   Outbox rows and audit facts outside the public audit export have no public
+   read surface. They are not read privately: ADR-0384's pending requirement
+   CVT-009 on WP-976, a test-level proof, covers them (maintainer,
+   2026-11-21).
 6. **Hand-over.** The capacity probe runs, the `desk` contract migrates online
    to the campaign contract, `orders` and `wide` are created and seeded, and
    profile A starts with the candidate's clients.
@@ -422,7 +436,9 @@ proving the fault reached its path; it comes from public status, typed
 responses, client histories, or action results. A catalog ID absent from the
 run, run without its witness, or skipped because a prerequisite package is not
 closed in `work_packages.yaml` at the receipt's source revision makes the
-receipt `partial`.
+receipt `partial`. The freeze is refused while any catalog prerequisite is
+not a registered package ID; WP-975 adds each projection-successor package to
+its `depends_on` when it is registered.
 
 "Requires" names what must have landed before a scenario can pass. "now" means
 it can be built and pass on the current tree. "Projection successor" means the
@@ -685,15 +701,21 @@ Both records are accepted before any building, so no code merges ahead of
 acceptance, and neither keeps a deferred obligation: every proof that lands
 in a later package is registered as a requirement owned by that package
 (docs/CONTRIBUTING.md, "Obligations and requirement tags"), and the package
-cannot close without a tagged test proving it. END-012 to END-027 are
+cannot close without a `req:` tag, on the named proof, in a public-boundary
+test or a CI-run script, for each identifier it owns. END-012 to END-026 are
 pending: none is in `SPEC.md` while the records are proposed.
 
-The acceptance commit of ADR-0385 does three things together: it adds
-END-012 to END-024 to SPEC section 24.5.10, after END-011, with the wording
-below as it stands at the accepted revision; it adds them to ADR-0385's
-`requirements`; and it adds each to its owning package's `requirements`, so
-requirement coverage holds in that same commit. The acceptance commit of
-ADR-0386 does the same for END-025 to END-027 and WP-971.
+ADR-0386 is accepted first or in the same commit as ADR-0385, which lists it
+in `requires`. The acceptance commit of ADR-0385 does these things together:
+it adds END-012 to END-024 to SPEC section 24.5.10, after END-011, with the
+wording below as it stands at the accepted revision; it adds them to
+ADR-0385's `requirements`; it adds each to its owning package's
+`requirements`, so requirement coverage holds in that same commit; and it
+bumps the SPEC version, adds the revision-history row, and sets
+`spec_version` in `work_packages.yaml` to match. The acceptance commit of
+ADR-0386 does the same for END-025 and END-026 and WP-971. An acceptance
+commit touches only `adr/**`, `work_packages.yaml`, and `SPEC.md`, so a
+follow-up commit then rewrites this section to point at the SPEC entries.
 
 | Pending ID | Owner | Origin |
 |---|---|---|
@@ -702,13 +724,13 @@ ADR-0386 does the same for END-025 to END-027 and WP-971.
 | END-014 | WP-974 | catalog and witnesses |
 | END-015, END-016 | WP-972 | client history, cluster invariants |
 | END-017 | WP-972, WP-975 | recovery and measurement |
-| END-018 | WP-971 | evidence redaction |
+| END-018 | WP-971 | evidence redaction and slot-only naming (absorbs ADR-0386's former slot-naming obligation) |
 | END-019 | WP-971 | former ADR-0385 obligation: validator rejects every failure class |
 | END-020, END-021 | WP-972 | former ADR-0385 obligations: oracle defects, clean real history |
 | END-022 | WP-975 | former ADR-0385 obligation: conversion preserves state |
 | END-023 | WP-974 | former ADR-0385 obligation: shake-down subset in the battery |
 | END-024 | WP-975 | former ADR-0385 obligation: release-tag check |
-| END-025 to END-027 | WP-971 | former ADR-0386 obligations: budget and teardown, slot-only evidence, committed cloud topology |
+| END-025, END-026 | WP-971 | former ADR-0386 obligations: budget and teardown, committed cloud topology |
 
 END-010's single-node receipt is not claimed by this campaign. The outbox
 rows and audit facts of the conversion rest on ADR-0384's pending requirement
@@ -750,14 +772,15 @@ Wording added to SPEC in the acceptance commit:
 - `END-017`: RPO MUST be zero for quorum-acknowledged writes; a
   local-acknowledgement promotion's loss MUST be non-zero and equal to the
   range derived from the follower frontier observed before the fence; every
-  failover, restart, restore, and the upgrade outage MUST stay within frozen
-  bounds; latency MUST be reported with exact maxima and no overflow bucket.
+  failover, switchover pause, restart, restore, and the upgrade outage MUST
+  stay within the ceilings of ADR-0385 decision 15; latency MUST be reported with exact maxima and no overflow bucket.
   Acceptance: the validator rejects each of those violations.
 - `END-018`: Committed campaign evidence MUST describe machines by
   specification and slot only and MUST NOT contain addresses, hostnames,
-  cloud resource names, accounts, credentials or their digests, process
-  arguments, or raw logs. Acceptance: the validator rejects each disclosure
-  class.
+  cloud resource names, zones, projects, accounts, credentials or their
+  digests, process arguments, or raw logs. Acceptance: the validator rejects
+  each disclosure class and accepts slot names and specifications. Proof:
+  `multi_node_endurance_evidence_names_slots_only`.
 - `END-019`: The multi-node endurance validator self-test MUST reject every
   failure class ADR-0385 decisions 9, 17, and 18 name, including a missing
   catalog ID, an unwitnessed scenario, an oracle violation inside a
@@ -765,7 +788,10 @@ Wording added to SPEC in the acceptance commit:
   `multi_node_endurance_validator_rejects_every_failure_class`.
 - `END-020`: The history oracle MUST detect every injected defect class of
   ADR-0385 decisions 12 and 13 from a recorded history, including a
-  misclassified error and a non-conserved consumer effect. Proof:
+  misclassified error, a non-conserved consumer effect, a saga conservation
+  break, an ANN result out of scope or below recall, `history_pruned` sent to
+  a follower inside its hold budget, and a projection invalidated by a
+  prune. Proof:
   `history_oracle_detects_every_injected_defect_class`.
 - `END-021`: A clean history recorded from real daemons MUST pass the oracle
   in its continuous and complete modes. Proof:
@@ -777,7 +803,8 @@ Wording added to SPEC in the acceptance commit:
   `upgrade_pre_phase_conversion_preserves_authoritative_state`.
 - `END-023`: A seeded ten-minute shake-down subset MUST run every scenario
   family on local containers in the full battery, starting from a fresh
-  candidate store until the pre-phase prerequisites close. Proof:
+  candidate store until every U1 prerequisite closes, the projection
+  successor included. Proof:
   `multi_node_shake_down_subset_passes_on_local_containers`.
 - `END-024`: The release-tag check MUST refuse 0.3.0 without a qualifying
   multi-node endurance receipt bound to the exact release artifact. Proof:
@@ -786,11 +813,7 @@ Wording added to SPEC in the acceptance commit:
   provider-recorded machine-hours exceed 148, a created machine without a
   deletion record, an unregistered attempt, and a phase past its deadline.
   Proof: `multi_node_endurance_validator_enforces_attempt_budget_and_teardown`.
-- `END-026`: The validator MUST reject committed evidence carrying a cloud
-  resource name, hostname, address, zone, project, or account, and accept
-  slot names and specifications. Proof:
-  `multi_node_endurance_evidence_names_slots_only`.
-- `END-027`: A committed topology description of the cloud kind, or one
+- `END-026`: A committed topology description of the cloud kind, or one
   carrying a zone, address, or resource name, MUST fail the full battery.
   Proof: `multi_node_endurance_rejects_a_committed_cloud_topology`.
 
@@ -801,14 +824,17 @@ and profile B, on one workstation, with no cloud time. The orchestration takes
 a topology description as data (slots, placement, disks, links), so the
 shake-down and the qualifying run execute the same code with a different
 description: here every node is a container, every link passes through the
-relay, and partitions and delay are injected there. Until WP-970, WP-976,
-WP-977, and the migration packages WP-953, WP-958, and WP-959 close, the
-shake-down skips the pre-phase and starts on a fresh candidate store, listing
-U1 to U3 as skipped; afterwards it runs the pre-phase on a small 0.2.5
-history, and WP-975's full-catalog run uses the full history size. Rates are a tenth of the campaign's. This is sound for
-logic and ordering and weak for storage: the containers share one device, so
-stall scenarios use a process stop and prove little about sync behavior, and
-no latency or RTO figure means anything. The clock scenario is skipped and
+relay, and partitions and delay are injected there. Until every U1
+prerequisite closes (WP-956, WP-965 to WP-970, WP-976 to WP-979, and the
+projection successor), the shake-down skips the pre-phase and starts on a
+fresh candidate store, listing U1 to U3 as skipped; afterwards it runs the
+pre-phase on a small 0.2.5 history. Rates are a tenth of the campaign's,
+except in WP-975's full-catalog run, whose pre-phase runs at campaign rates
+and the manifest's operation count for the freeze-fit check. This is sound
+for logic and ordering and weak for storage: the containers share one
+device, so stall scenarios use a process stop and prove little about sync
+behavior, and no latency or RTO figure means anything except that pre-phase
+duration. The clock scenario is skipped and
 listed, because containers cannot have their own wall clock. Its receipt is
 always `shake_down`. It is what a developer runs before asking for machines,
 and a seeded ten-minute subset is small enough for the full battery.
