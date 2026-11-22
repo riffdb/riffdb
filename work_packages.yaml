@@ -38453,7 +38453,9 @@ work_packages:
   objective: Implement ADR-0391. Replace the details-free INVALID_ARGUMENT that
     the strict decoder and request conversion return on riffdb.v1 RPCs with one
     fixed PublicError Validation (InvalidValue, root path), and prove it over a
-    real daemon in Rust and with an independent protoc decoder.
+    real daemon in Rust and with an independent protoc decoder. It claims
+    pending SVE-001 to SVE-006 once ADR-0391's acceptance commit adds them to
+    SPEC.
   requirements: [API-001]
   required_adrs: [ADR-0391, ADR-0006, ADR-0028]
   allowed_paths:
@@ -38478,12 +38480,13 @@ work_packages:
   - structural_validation_status() in crates/riffdb-api-grpc/src/error.rs, called by the strict decoder's non-application branch, invalid_request(), and the server.rs structural sites, with the server-side INVALID_MESSAGE and INVALID_REQUEST_MESSAGE statuses removed.
   - The frozen conversion fixture and its regenerated output, with offline_maintenance_structural_invalidity_is_generic_and_closed asserting the fixed validation error, and the refreshed freeze hash.
   - The strict-decode cases in tests/grpc/grpc_end_to_end.rs changed to the validation status.
-  - The six ADR-0391 obligation proofs, including the golden details-bytes fixture under fixtures/proto/ and scripts/check-structural-validation-vectors wired into ./scripts/ci-all.
+  - The tests and script proving SVE-001 to SVE-006, including the golden details-bytes fixture under fixtures/proto/ and scripts/check-structural-validation-vectors wired into ./scripts/ci-all.
   - docs/reference/ERRORS.md and docs/getting-started/APPLICATION-ERRORS.md updated, and a release-notes entry for the changed grpc-message and new details.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-990
   - ./scripts/check-generated
   - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
   - ./scripts/check-structural-validation-vectors
   - ./scripts/handbook check
   - ./scripts/ci-all

@@ -11,32 +11,11 @@ amends: []
 supersedes: []
 requirements: [API-001]
 packages: [WP-990]
-obligations:
-  - id: decoder-rejection-is-typed-validation
-    package: WP-990
-    proof: a_body_the_strict_decoder_rejects_gets_a_typed_validation_error
-    says: Over a real daemon with an authenticated raw-bytes call, a body that fails strict wire decoding on Health, GetCommit, CreateOfflineBackup and Execute returns INVALID_ARGUMENT with checked PublicError details of kind Validation, exactly one issue, code InvalidValue, and an empty path. The next valid call on the same connection succeeds.
-  - id: conversion-rejection-is-typed-validation
-    package: WP-990
-    proof: a_request_that_fails_conversion_gets_a_typed_validation_error
-    says: Over a real daemon, a body that decodes but fails conversion (ApplyContractMigration with undecodable bundles, CreateCapability with an unspecified mode, a malformed grpc-timeout on WatchNamedQuery) returns the same status and details as the decoder rejection.
-  - id: rust-client-reports-validation
-    package: WP-990
-    proof: the_rust_client_reports_a_rejected_migration_bundle_as_validation
-    says: The stable Rust client returns ClientError::Public with kind Validation for ApplyContractMigration with undecodable bundles, not Protocol(MissingPublicErrorDetails).
-  - id: structural-errors-echo-nothing
-    package: WP-990
-    proof: structural_validation_errors_echo_no_request_bytes
-    says: For rejected requests whose fields carry a fixed sentinel byte string, neither grpc-message nor the details bytes contain the sentinel, a field number, a length, or a count, and every rejection's details bytes are identical.
-  - id: independent-decoder-agrees
-    package: WP-990
-    proof: scripts/check-structural-validation-vectors
-    boundary_proof: scripts/check-structural-validation-vectors
-    says: A CI-wired script decodes the golden details bytes captured from a real daemon with protoc against proto/riffdb/v1, a decoder that shares no code with riffdb-proto, and checks kind, the single root InvalidValue issue, the static message, and the absence of the sentinel.
-  - id: application-rpcs-unchanged
-    package: WP-990
-    proof: application_rpc_structural_rejection_keeps_the_application_envelope
-    says: An app.v1 RPC rejected by the decoder or by conversion still returns its ApplicationError InvalidRequest envelope, byte for byte as before.
+# No deferred obligation: no proof exists before building. Each planned proof
+# is a pending requirement SVE-001..SVE-006 owned by WP-990, worded in
+# docs/architecture/STRUCTURAL-VALIDATION-PENDING-REQUIREMENTS.md and added
+# to SPEC.md, this record and the package by the acceptance commit.
+obligations: []
 review_triggers:
   - A structural rejection carries a field path, field number, length, count, offset, or any request byte.
   - A structural rejection is returned before authentication, database selection, or readiness admission, or changes their order.
@@ -74,6 +53,8 @@ Authentication, database selection and readiness admission run before either lay
 - `crates/riffdb-api-grpc/src/codec.rs` gains a unit case for the non-application branch next to `application_codec_rejection_uses_the_application_envelope`, which does not change.
 - These do not change: the `UNAUTHENTICATED` corrupt-frame cases in `tests/grpc/grpc_end_to_end.rs`; the deadline, cancellation and response-too-large statuses; and `impossible_service_conversion_uses_only_emergency_internal_framing`.
 
+10. **Requirements and acceptance.** This record keeps no deferred obligation, because no proof exists at acceptance. Each planned proof is a pending requirement owned by WP-990, `SVE-001` to `SVE-006`, with wording and planned proof names in `docs/architecture/STRUCTURAL-VALIDATION-PENDING-REQUIREMENTS.md`, whose text at the accepted revision is part of this record. The acceptance commit follows that annex's mechanics: it registers `SVE-*` in SPEC Appendix E and adds the identifiers to `SPEC.md` section 11.3 with that wording, to `requirements` here and to WP-990's `requirements`; until then none of them appears in any of those files. WP-990 cannot close without a `req:` tag for each on a public-boundary test or, for `SVE-005`, on the script `./scripts/ci-all` runs.
+
 ## Standing design tests
 
 - **Interface safety (AGENTS.md boundary 11):** the change adds no request field and no way to opt out. A caller can't choose or suppress the error. Redaction is the main risk, and decision 3 closes it: the details are one constant byte string carrying no request byte and nothing about where or why decoding failed, so they can't be used to probe the wire validator field by field. Because authentication and admission come first (decision 4), an unauthenticated caller can't use the error to test bodies. Logging, metrics and MCP text are untouched; MCP keeps its own JSON Pointer diagnostics.
@@ -81,6 +62,6 @@ Authentication, database selection and readiness admission run before either lay
 
 ## Checks
 
-- The real-daemon proofs in the front matter, run with an authenticated raw-bytes `tonic::client::Grpc` codec over TLS. The generated stubs in `riffdb_api_grpc` validate outbound messages and would refuse these bodies before sending them.
-- `scripts/check-structural-validation-vectors`, the second-language proof. The Rust proof writes the captured details bytes as a golden fixture under `fixtures/proto/`. The script, in Ruby like the other generators, decodes them with `protoc --decode=riffdb.v1.PublicError` and asserts kind, the issue, an empty path, and that the sentinel is absent. It is wired into `./scripts/ci-all`.
-- `./scripts/check-generated`, `./scripts/check-adr-obligations`, `./scripts/handbook check`.
+- The real-daemon proofs of `SVE-001` to `SVE-004` and `SVE-006`, run with an authenticated raw-bytes `tonic::client::Grpc` codec over TLS. The generated stubs in `riffdb_api_grpc` validate outbound messages and would refuse these bodies before sending them.
+- `scripts/check-structural-validation-vectors`, the second-language proof of `SVE-005`. The Rust proof writes the captured details bytes as a golden fixture under `fixtures/proto/`. The script, in Ruby like the other generators, decodes them with `protoc --decode=riffdb.v1.PublicError` and asserts kind, the issue, an empty path, and that the sentinel is absent. It is wired into `./scripts/ci-all`.
+- `./scripts/check-generated`, `./scripts/check-adr-obligations`, `./scripts/check-requirement-coverage`, `./scripts/handbook check`.
