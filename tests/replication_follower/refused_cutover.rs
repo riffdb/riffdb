@@ -1,13 +1,21 @@
 //! A refused operator cutover leaves the store exactly as it found it. Every
 //! precondition of a promotion or demotion cutover is decided before the store
-//! is opened for writing, so a refusal writes no byte of the `.redb` file, its
-//! format marker or any sibling.
+//! is opened for writing, so a refusal on a cleanly closed store writes no byte
+//! of the `.redb` file, its format marker or any sibling. A crashed store has
+//! only its engine allocator state repaired, exactly as any engine open would.
 // req: AFC-003
 use super::{
+    oracle, primary_fence,
     promoted_restart::{CutoverPending, cutover_pending_follower},
+    proxy,
     refused_start::{assert_refused, assert_unchanged, snapshot, stopped_populated_primary},
     support::*,
+    workload,
 };
+use riffdb_client_rust::{BearerCredential, CallMetadata, v1};
+use riffdb_storage_api::*;
+use riffdb_storage_redb::RedbMaintenanceStorage;
+use riffdb_types::*;
 use serde::Serialize;
 use std::fs;
 use std::io::Write as _;
@@ -46,12 +54,475 @@ async fn retried_promotion_cutover_is_refused_without_rewriting_the_promoted_sto
 async fn refused_demotion_at_startup_leaves_the_primary_store_byte_identical() {
     let fixture = Fixture::new();
     let (lineage, replication) = stopped_populated_primary(&fixture).await;
+    forge_interrupted_demotion(
+        &fixture,
+        lineage,
+        &replication,
+        &ForgedDemotion {
+            fence_operation_id: "018f0000-0000-7000-8000-0000000000f1".to_owned(),
+            registration_generation: 1,
+            expected_handoff_sequence: 1,
+            // Valid hex, not an encoded promotion receipt.
+            receipt_hex: "00".to_owned(),
+        },
+    );
+    let before = snapshot(fixture.root());
+    assert_refused(&fixture, "primary", None);
+    assert_unchanged(&before, &snapshot(fixture.root()));
+}
+
+// The same start-up demotion with a canonical lossless switchover receipt for
+// this store, refused by the store's state: the recorded handoff lies beyond
+// the store's history tail. The receipt passes every check made from its bytes,
+// so the refusal is decided on the inspected store, a cleanly stopped Standard
+// primary with its journal beside it. It must leave every byte unchanged.
+// req: AFC-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demotion_refused_by_store_state_at_startup_leaves_the_primary_store_byte_identical() {
+    let fixture = Fixture::new();
+    let fenced = fenced_primary(&fixture, Some(End::Stop), End::Stop).await;
+    assert!(
+        fixture.root().join("primary.redb.riffjournal").exists(),
+        "a Standard primary keeps its journal beside the store"
+    );
+    let anchor = lossless_anchor(&fixture, &fenced);
+    forge_interrupted_demotion(
+        &fixture,
+        fenced.lineage,
+        &fenced.replication,
+        &ForgedDemotion {
+            fence_operation_id: uuid(fenced.request.fence_operation_id().as_bytes()),
+            registration_generation: fenced.request.generation().get(),
+            expected_handoff_sequence: anchor.handoff.sequence().get() + 1_000,
+            receipt_hex: hex(&anchor.receipt),
+        },
+    );
+    let before = snapshot(fixture.root());
+    assert_refused(&fixture, "primary", None);
+    assert_unchanged(&before, &snapshot(fixture.root()));
+}
+
+// An attached follower that never applied the source fence cannot advance to
+// the switchover anchor: the handoff lies beyond its tail. The canonical
+// receipt passes every byte check, so the refusal is decided on the inspected
+// follower store, which must be left byte-identical.
+// req: AFC-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anchor_advance_refused_by_follower_state_leaves_the_store_byte_identical() {
+    let fixture = Fixture::new();
+    let fenced = fenced_primary(&fixture, Some(End::Stop), End::Stop).await;
+    let anchor = lossless_anchor(&fixture, &fenced);
+    let mut owner = follower_owner(&fixture);
+    let before = snapshot(fixture.root());
+    assert!(
+        owner
+            .advance_attached_follower_to_switchover_anchor(anchor.published, &anchor.receipt)
+            .is_err(),
+        "a follower behind the handoff cannot take the anchor"
+    );
+    assert_unchanged(&before, &snapshot(fixture.root()));
+    drop(owner);
+}
+
+// The same refused advance on a follower killed mid-stream. The store needs
+// engine repair before any engine can read it, and the refusal may perform
+// that repair and nothing else: the result is exactly the crashed bytes after
+// a bare engine open, so committed rows, the marker and every sibling are
+// unchanged.
+// req: AFC-003, REC-001
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crashed_follower_anchor_advance_refusal_only_repairs_the_engine() {
+    use std::os::unix::fs::MetadataExt as _;
+    let fixture = Fixture::new();
+    let fenced = fenced_primary(&fixture, Some(End::Kill), End::Stop).await;
+    let anchor = lossless_anchor(&fixture, &fenced);
+    let store = fixture.database("follower");
+    assert!(
+        matches!(
+            redb::ReadOnlyDatabase::open(&store),
+            Err(redb::DatabaseError::RepairAborted)
+        ),
+        "a killed follower must leave its store needing engine repair"
+    );
+    let mut owner = follower_owner(&fixture);
+    let oracle = tempfile::tempdir().unwrap();
+    let repaired = oracle.path().join("repaired.redb");
+    fs::copy(&store, &repaired).unwrap();
+    drop(redb::Database::open(&repaired).unwrap());
+    let repaired = fs::read(&repaired).unwrap();
+    let inode = fs::metadata(&store).unwrap().ino();
+    let mut expected = snapshot(fixture.root());
+    for (path, bytes) in &mut expected {
+        // The store and any hard link to it (a receiver candidate) share bytes.
+        if bytes.is_some() && fs::metadata(fixture.root().join(path)).unwrap().ino() == inode {
+            *bytes = Some(repaired.clone());
+        }
+    }
+    assert!(
+        owner
+            .advance_attached_follower_to_switchover_anchor(anchor.published, &anchor.receipt)
+            .is_err()
+    );
+    assert_unchanged(&expected, &snapshot(fixture.root()));
+    drop(owner);
+}
+
+// A Standard primary killed after the source fence holds receipts committed
+// after the fence in its journal only: its engine tables end at the fence. The
+// lossless handoff is the source's journal tail, past the engine's. Demoting
+// the store replays that suffix before deciding; without the replay the
+// handoff would lie beyond the inspected tail and the demotion would be
+// refused. Every commit survives on the attached follower it becomes.
+// req: AFC-003, REC-001, REP-011
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demotion_of_a_killed_standard_primary_replays_its_journal_suffix() {
+    let fixture = Fixture::new();
+    let fenced = fenced_primary(&fixture, Some(End::Stop), End::Kill).await;
+    demote_primary(&fixture, &fenced, true);
+}
+
+// A cleanly stopped primary's journal sits at the engine's frontier, so its
+// demotion decides without any replay and still keeps every commit.
+// req: AFC-003, REP-011
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn demotion_of_a_cleanly_stopped_primary_skips_the_journal_replay() {
+    let fixture = Fixture::new();
+    let fenced = fenced_primary(&fixture, Some(End::Stop), End::Stop).await;
+    demote_primary(&fixture, &fenced, false);
+}
+
+#[cfg(feature = "test-fixtures")]
+fn demote_primary(fixture: &Fixture, fenced: &Fenced, expect_replay: bool) {
+    let anchor = lossless_anchor(fixture, fenced);
+    let mut owner = RedbMaintenanceStorage::acquire_for_startup_recovery(
+        fixture.database("primary"),
+        fixture.root().join("primary-backups"),
+    )
+    .unwrap();
+    assert!(
+        anchor.fence.sequence() < anchor.handoff.sequence(),
+        "the source committed receipts after its fence"
+    );
+    let replays = RedbMaintenanceStorage::demotion_journal_replays_for_test();
+    let point = owner
+        .apply_demotion_to_attached_follower(
+            anchor.handoff,
+            anchor.published,
+            ReplicationSourceHoldIdV1::new([1; 16]).unwrap(),
+            &anchor.receipt,
+        )
+        .unwrap();
+    assert_eq!(
+        RedbMaintenanceStorage::demotion_journal_replays_for_test() - replays,
+        u64::from(expect_replay),
+        "the journal replay branch"
+    );
+    let history = owner
+        .read_attached_follower_history_state()
+        .unwrap()
+        .expect("the demoted store is an attached follower");
+    assert_eq!(history.lineage(), anchor.published);
+    assert_eq!(history.tail(), point);
+    assert_eq!(
+        history.tail().frontier().application(),
+        CommitSequence::new(fenced.last_commit),
+        "every commit acknowledged before the fence survives"
+    );
+    drop(owner);
+    // The demoted store opens and validates as a follower.
+    drop(oracle::follower(&fixture.database("primary")));
+}
+
+enum End {
+    Stop,
+    Kill,
+}
+
+fn end(child: &mut riffdb_testkit_server::process::ChildProcessController, how: &End) {
+    match how {
+        End::Stop => stop(child),
+        End::Kill => {
+            let exit = child.kill(std::time::Duration::from_secs(30)).unwrap();
+            assert!(!exit.status.success());
+        }
+    }
+}
+
+/// A source fenced for a lossless switchover, its follower (when present)
+/// attached before the fence, both ended as requested.
+struct Fenced {
+    lineage: ChangelogLineageV3,
+    replication: String,
+    request: ReplicationPromotionRequestV1,
+    last_commit: u64,
+    fence_administration: u64,
+}
+
+async fn fenced_primary(fixture: &Fixture, follower: Option<End>, primary_end: End) -> Fenced {
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    workload::deploy(&mut client, &admin).await;
+    assert!(workload::run(fixture, &mut client, &admin).await > 0);
+    let fence_token =
+        primary_fence::create_fence_capability_with_seed(&mut client, &admin, 9).await;
+    let target = ReplicationFollowerAuditTargetV1::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        ReplicationSourceHoldIdV1::new([1; 16]).unwrap(),
+    )
+    .unwrap();
+    let wire_target = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let Some(v1::register_follower_response::Result::Receipt(registered)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: request_id(150),
+                target: Some(wire_target.clone()),
+                hold_budget_sequences: 100,
+                expires_at_application_sequence: None,
+            },
+            &admin,
+        )
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("registered source hold");
+    };
+    let relay = match follower {
+        Some(how) => {
+            let relay = proxy::Proxy::start(fixture.channel("primary").await).await;
+            let attached = relay.observe_attached_frame();
+            fixture.configure_follower_via(lineage, &replication, relay.endpoint());
+            let mut follower = fixture.start("follower", Some("follower"));
+            tokio::time::timeout(std::time::Duration::from_secs(30), attached)
+                .await
+                .unwrap()
+                .unwrap();
+            end(&mut follower, &how);
+            Some(relay)
+        }
+        None => None,
+    };
+    let last_commit = client
+        .stats(
+            v1::StatsRequest {
+                request_id: request_id(151),
+            },
+            &admin,
+        )
+        .await
+        .unwrap()
+        .last_commit_sequence
+        .unwrap();
+    let fence_operation =
+        ReplicationFenceOperationId::from_bytes(request_id(152).try_into().unwrap()).unwrap();
+    let generation = ChangelogTransactionSequence::new(registered.registration_generation).unwrap();
+    let fenced = client
+        .fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: request_id(153),
+                operation_id: fence_operation.as_bytes().to_vec(),
+                target: Some(wire_target),
+                registration_generation: generation.get(),
+            },
+            &CallMetadata::authenticated(BearerCredential::new(&fence_token).unwrap()),
+        )
+        .await
+        .unwrap();
+    let Some(v1::fence_replication_primary_response::Result::Receipt(fence_receipt)) =
+        fenced.result
+    else {
+        panic!("the source fence commits");
+    };
+    drop(client);
+    end(&mut primary, &primary_end);
+    if let Some(relay) = relay {
+        relay.shutdown().await;
+    }
+    Fenced {
+        lineage,
+        replication,
+        request: ReplicationPromotionRequestV1::new_with_mode(
+            ReplicationPromotionOperationId::from_bytes(request_id(154).try_into().unwrap())
+                .unwrap(),
+            fence_operation,
+            target,
+            generation,
+            true,
+        ),
+        last_commit,
+        fence_administration: fence_receipt.administration_sequence,
+    }
+}
+
+/// A canonical lossless switchover anchor receipt for the fenced source.
+struct Anchor {
+    published: ChangelogLineageV3,
+    receipt: Vec<u8>,
+    handoff: ChangelogHistoryPointV3,
+    fence: ChangelogHistoryPointV3,
+}
+
+/// Builds the anchor receipt a lossless promotion of a follower caught up to
+/// the fenced source's tail would publish. The source evidence is read from a
+/// copy of the source store, so the store under test is never opened here.
+fn lossless_anchor(fixture: &Fixture, fenced: &Fenced) -> Anchor {
+    let copy = tempfile::tempdir().unwrap();
+    for entry in fs::read_dir(fixture.root()).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("primary.redb")
+        {
+            fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+        }
+    }
+    let ports = open_primary(&copy.path().join("primary.redb"));
+    let snapshot = ports.published_changelog_snapshot_v3().unwrap();
+    // Opening the copy appends one lifecycle receipt of its own, so the
+    // handoff is the receipt before the copy's tail: the source's own tail,
+    // which a lossless successor applies through. It lies past the fence.
+    let history = snapshot.authoritative_state_v3().unwrap().history();
+    let mut receipts = snapshot
+        .changelog_receipts_v3(fenced.lineage, history.minimum_resume())
+        .unwrap();
+    let (mut handoff, mut fence) = (None, None);
+    for _ in 0..8192 {
+        let Some(receipt) = receipts.next_receipt().unwrap() else {
+            break;
+        };
+        let point = ChangelogHistoryPointV3::from_receipt(&receipt).unwrap();
+        if point.frontier().administration().map(|s| s.get()) == Some(fenced.fence_administration) {
+            fence = Some(point);
+        }
+        if point.sequence() < history.tail().sequence() {
+            handoff = Some(point);
+        }
+    }
+    let handoff = handoff.expect("the source tail is retained");
+    let fence = fence.expect("the fence receipt is retained");
+    assert!(fence.sequence() <= handoff.sequence());
+    assert_eq!(
+        handoff.sequence().get() + 1,
+        history.tail().sequence().get()
+    );
+    let request = fenced.request;
+    let evidence = snapshot
+        .primary_fence_source_evidence_v1(
+            PrimaryFenceRequestV1::new(
+                RequestId::from_bytes(request_id(155).try_into().unwrap()).unwrap(),
+                request.fence_operation_id(),
+                request.target(),
+                request.generation(),
+            ),
+            handoff,
+        )
+        .unwrap()
+        .expect("the fenced source proves its fence");
+    let selection = ReplicationPromotionSelectionV1::new(
+        request,
+        ReplicationFollowerStateV3::attached(fenced.lineage, handoff, None).unwrap(),
+        evidence,
+    )
+    .unwrap();
+    let published = selection.published_lineage();
+    let mut attempt = ReplicationPromotionReceiptV1::attempted(
+        request,
+        RequestId::from_bytes(request_id(156).try_into().unwrap()).unwrap(),
+        AuditPrincipalV1::new(
+            ActorId::new("offline-switchover-fixture").unwrap(),
+            ActorKind::Human,
+            capability_id(1),
+            std::num::NonZeroU64::MIN,
+        ),
+        None,
+        now(),
+    );
+    for phase in [
+        ReplicationPromotionPhaseV1::Draining,
+        ReplicationPromotionPhaseV1::Offline,
+    ] {
+        attempt
+            .advance(ReplicationPromotionStepV1::Phase(phase))
+            .unwrap();
+    }
+    attempt.record_selection(selection).unwrap();
+    attempt
+        .advance(ReplicationPromotionStepV1::Phase(
+            ReplicationPromotionPhaseV1::CutoverPending,
+        ))
+        .unwrap();
+    let record =
+        StoredPromotionAdministrationV1::new(attempt, now(), ServiceIngressKindV1::Grpc).unwrap();
+    let (_, receipt) =
+        riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record).unwrap();
+    Anchor {
+        published,
+        receipt,
+        handoff,
+        fence,
+    }
+}
+
+fn follower_owner(fixture: &Fixture) -> RedbMaintenanceStorage {
+    RedbMaintenanceStorage::acquire_for_startup_recovery(
+        fixture.database("follower"),
+        fixture.root().join("follower-backups"),
+    )
+    .unwrap()
+}
+
+fn uuid(bytes: &[u8; 16]) -> String {
+    let hex = hex(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// What an interrupted demotion recorded before the daemon stopped.
+struct ForgedDemotion {
+    fence_operation_id: String,
+    registration_generation: u64,
+    expected_handoff_sequence: u64,
+    receipt_hex: String,
+}
+
+/// Writes the role file and attachment intent a demotion leaves when the
+/// daemon stops between persisting its intent and converting the store.
+fn forge_interrupted_demotion(
+    fixture: &Fixture,
+    lineage: ChangelogLineageV3,
+    replication: &str,
+    forged: &ForgedDemotion,
+) {
     let root = fixture.root();
     let credential = root.join("successor.token");
     write_private(&credential, replication.as_bytes());
     let database_id = lineage.database_id().to_string();
     let epoch = lineage.leadership_epoch().get();
-    let fence_operation_id = "018f0000-0000-7000-8000-0000000000f1".to_owned();
     let hold_id = "01010101010101010101010101010101".to_owned();
     let point_hash = "11".repeat(32);
     let target_role = Role::AttachedFollower {
@@ -65,15 +536,15 @@ async fn refused_demotion_at_startup_leaves_the_primary_store_byte_identical() {
         leadership_epoch: epoch + 1,
         hold_id: hold_id.clone(),
         demoted_from: Some(Box::new(Evidence {
-            fence_operation_id: fence_operation_id.clone(),
+            fence_operation_id: forged.fence_operation_id.clone(),
             previous_leadership_epoch: epoch,
             target_hold_id: hold_id.clone(),
-            registration_generation: 1,
-            handoff_sequence: 1,
+            registration_generation: forged.registration_generation,
+            handoff_sequence: forged.expected_handoff_sequence,
             handoff_history_hash: point_hash.clone(),
             handoff_application_sequence: None,
             handoff_administration_sequence: None,
-            anchor_sequence: 2,
+            anchor_sequence: forged.expected_handoff_sequence + 1,
             anchor_history_hash: point_hash.clone(),
             anchor_application_sequence: None,
             anchor_administration_sequence: None,
@@ -87,10 +558,10 @@ async fn refused_demotion_at_startup_leaves_the_primary_store_byte_identical() {
             database_id,
             history_incarnation: lineage.history_incarnation(),
             leadership_epoch: epoch,
-            fence_operation_id,
+            fence_operation_id: forged.fence_operation_id.clone(),
             target_hold_id: hold_id,
-            registration_generation: 1,
-            handoff_sequence: 1,
+            registration_generation: forged.registration_generation,
+            handoff_sequence: forged.expected_handoff_sequence,
             handoff_history_hash: point_hash.clone(),
         },
     );
@@ -100,21 +571,17 @@ async fn refused_demotion_at_startup_leaves_the_primary_store_byte_identical() {
         "intent",
         &Intent {
             target_role,
-            expected_handoff_sequence: 1,
+            expected_handoff_sequence: forged.expected_handoff_sequence,
             expected_handoff_history_hash: point_hash.clone(),
             expected_handoff_application_sequence: None,
             expected_handoff_administration_sequence: None,
-            expected_anchor_sequence: 2,
+            expected_anchor_sequence: forged.expected_handoff_sequence + 1,
             expected_anchor_history_hash: point_hash,
             expected_anchor_application_sequence: None,
             expected_anchor_administration_sequence: None,
-            // Valid hex, not an encoded promotion receipt.
-            handoff_promotion_receipt_hex: "00".to_owned(),
+            handoff_promotion_receipt_hex: forged.receipt_hex.clone(),
         },
     );
-    let before = snapshot(root);
-    assert_refused(&fixture, "primary", None);
-    assert_unchanged(&before, &snapshot(root));
 }
 
 // The daemon's persisted demotion records, field for field in declaration

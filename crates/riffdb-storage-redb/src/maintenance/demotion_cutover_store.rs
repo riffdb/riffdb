@@ -1,11 +1,14 @@
 //! Closed offline conversion of a drained primary database into an attached
 //! follower at the lossless switchover handoff anchor (`ADR-0353` Decision 3).
 //!
-//! Every refusal is decided before any byte of the store is written. The
-//! anchor receipt is checked first, from its bytes alone; the store is then
-//! inspected on an [`InspectionEngine`] (read-only for a cleanly closed file);
-//! only an operation that will proceed opens it writable, and the write
-//! transaction binds itself to the inspected history roots.
+//! Every refusal is decided before the store is opened for writing, so a
+//! refusal writes no byte of a cleanly closed store. A crashed store
+//! (`RepairAborted`) has its engine allocator state repaired before inspection,
+//! and a journal suffix the engine lacks is replayed first; neither changes
+//! committed content. The anchor receipt is checked first, from its bytes
+//! alone; the store is then inspected on an [`InspectionEngine`]; only an
+//! operation that will proceed opens it writable, and the write transaction
+//! binds itself to the inspected history roots.
 
 use super::*;
 use crate::{
@@ -55,11 +58,14 @@ impl RedbMaintenanceStorage {
             crate::journal::journal_path(&self.database_file),
             crate::journal::checkpoint_journal_path(&self.database_file),
             crate::journal::spare_journal_path(&self.database_file),
+            crate::journal::sealing_journal_path(&self.database_file),
         ]
         .iter()
         .any(|p| p.exists());
         if has_journal_sidecar && !inspection.journal_at_engine_frontier(&self.database_file)? {
             drop(inspection);
+            #[cfg(any(test, feature = "test-fixtures"))]
+            DEMOTION_JOURNAL_REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let store = crate::RedbStore::open_with_commit_profile(
                 &self.database_file,
                 crate::RedbCommitProfile::Hardened,
@@ -84,8 +90,11 @@ impl RedbMaintenanceStorage {
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|_| invariant())?;
-        // The exclusive owner and the pinned file admit no other writer, so the
-        // inspected state is this transaction's state; bind it by its roots.
+        // This owner holds the maintenance `owner.lock`, which riffdbd and every
+        // other maintenance owner take before writing the store, so no writer
+        // runs between inspection and this transaction. The pin does not
+        // exclude writers. Bind the inspected state by its roots: a writer that
+        // bypassed the lock and advanced the history is refused here.
         if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
             != Some(plan.before)
         {
@@ -306,8 +315,11 @@ impl RedbMaintenanceStorage {
         transaction
             .set_durability(Durability::Immediate)
             .map_err(|_| invariant())?;
-        // The exclusive owner and the pinned file admit no other writer, so the
-        // inspected state is this transaction's state; bind it by its roots.
+        // This owner holds the maintenance `owner.lock`, which riffdbd and every
+        // other maintenance owner take before writing the store, so no writer
+        // runs between inspection and this transaction. The pin does not
+        // exclude writers. Bind the inspected state by its roots: a writer that
+        // bypassed the lock and advanced the history is refused here.
         if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
             != Some(plan.before)
         {
@@ -371,6 +383,15 @@ impl RedbMaintenanceStorage {
         Ok(anchor.point)
     }
 
+    /// How many demotions in this process replayed a journal before deciding
+    /// their refusals. Test evidence only.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn demotion_journal_replays_for_test() -> u64 {
+        DEMOTION_JOURNAL_REPLAYS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Pins the store file and its admissible format marker under custody.
     fn pin_admissible_store(&self) -> Result<(File, File), StorageError> {
         let name = self.database_file.file_name().ok_or_else(invariant)?;
@@ -408,6 +429,10 @@ impl RedbMaintenanceStorage {
         Ok(engine)
     }
 }
+
+#[cfg(any(test, feature = "test-fixtures"))]
+static DEMOTION_JOURNAL_REPLAYS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// A lossless switchover `Promotion` anchor receipt, checked from its bytes
 /// alone: no store state is needed to refuse a malformed or non-canonical one.
@@ -623,7 +648,9 @@ fn plan_demotion(
     new_lineage: ChangelogLineageV3,
     anchor: &SwitchoverAnchor,
 ) -> Result<Plan, StorageError> {
-    let before = crate::changelog_v3_roots::validate_retained_history(read)?.ok_or_else(corrupt)?;
+    let before =
+        crate::changelog_v3_roots::validate_retained_history_for_registry_completion(read)?
+            .ok_or_else(corrupt)?;
     if before.tail().sequence() < expected_handoff.sequence() {
         return Err(corrupt());
     }
@@ -740,7 +767,8 @@ fn plan_anchor_advance(
     if !crate::follower_lifecycle::is_attached(read)? {
         return Err(corrupt());
     }
-    let before = crate::changelog_v3_roots::read_checkpoint_roots(read)?.ok_or_else(corrupt)?;
+    let before = crate::changelog_v3_roots::read_checkpoint_roots_for_registry_completion(read)?
+        .ok_or_else(corrupt)?;
     anchor.admits(before, new_lineage)?;
     let tables = table_inventory(read)?;
     let handoff = anchor.handoff;

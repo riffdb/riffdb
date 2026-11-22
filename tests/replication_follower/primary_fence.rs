@@ -14,12 +14,22 @@ pub(super) async fn create_fence_capability(
     client: &mut riffdb_client_rust::RiffDbClient,
     metadata: &CallMetadata,
 ) -> String {
+    create_fence_capability_with_seed(client, metadata, 3).await
+}
+
+/// A fence capability whose request and capability identifiers derive from
+/// `seed`, for fixtures that already used the default seed.
+pub(super) async fn create_fence_capability_with_seed(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    metadata: &CallMetadata,
+    seed: u8,
+) -> String {
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
-                request_id: request_id(3),
+                request_id: request_id(seed),
                 mode: v1::CapabilityCreateMode::Normal as i32,
-                capability_id: capability_id(3).as_bytes().to_vec(),
+                capability_id: capability_id(seed).as_bytes().to_vec(),
                 principal_id: "replication-test-fence-operator".into(),
                 actor_kind: v1::ActorKind::Service as i32,
                 requested_lifetime_seconds: 3600,

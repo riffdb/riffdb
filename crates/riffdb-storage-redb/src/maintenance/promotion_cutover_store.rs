@@ -63,9 +63,10 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
-        // Every refusal is decided before any byte of the store is written:
-        // a cleanly closed store is inspected read-only, and only a store
-        // needing engine repair is opened writable (allocator state only).
+        // Every refusal is decided before the store is opened for writing: a
+        // cleanly closed store is inspected read-only and a refusal writes no
+        // byte of it; only a store needing engine repair is opened writable
+        // first, and that repair rebuilds allocator state only.
         let inspection = InspectionEngine::open(&file)?;
         if !self
             .database_parent_guard
@@ -83,9 +84,11 @@ impl RedbMaintenanceStorage {
             .set_durability(Durability::Immediate)
             .map_err(|_| invariant())?;
         edge("opened");
-        // The exclusive owner and the pinned file admit no other writer, so the
-        // inspected state is this transaction's state. Bind it by its roots
-        // rather than repeating the full history, audit and segment scans.
+        // This owner holds the maintenance `owner.lock`, which riffdbd and every
+        // other maintenance owner take before writing the store, so no writer
+        // runs between inspection and this transaction. The pin does not
+        // exclude writers. Bind the inspected state by its roots rather than
+        // repeating the full history, audit and segment scans.
         if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
             != Some(inspected)
         {
@@ -214,7 +217,8 @@ fn inspect_cutover(
     engine.validate_follower_open(path)?;
     let transaction = engine.begin_read()?;
     let before =
-        crate::changelog_v3_roots::validate_retained_history(&transaction)?.ok_or_else(corrupt)?;
+        crate::changelog_v3_roots::validate_retained_history_for_registry_completion(&transaction)?
+            .ok_or_else(corrupt)?;
     let selected = record.attempt().selection().ok_or_else(corrupt)?;
     if before.lineage() != selected.evidence().source_history().lineage()
         || before.tail() != selected.applied()

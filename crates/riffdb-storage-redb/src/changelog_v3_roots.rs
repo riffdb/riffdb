@@ -215,6 +215,19 @@ pub(crate) fn validate_retained_history(
     validate_retained_history_with_admission(transaction, CheckpointRegistryAdmissionV1::current())
 }
 
+/// The complete validation of [`validate_retained_history_for_write`], from a
+/// read transaction under the same registry admission. Operation owners that
+/// decide refusals before opening a write transaction use it, so inspection
+/// admits exactly the stores the write would have admitted.
+pub(crate) fn validate_retained_history_for_registry_completion(
+    transaction: &ReadTransaction,
+) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
+    validate_retained_history_with_admission(
+        transaction,
+        CheckpointRegistryAdmissionV1::RegistryCompletion,
+    )
+}
+
 #[cfg(unix)]
 pub(crate) fn validate_retained_history_owned_backup_v1(
     owner: &crate::backup::OwnedBackupReadOnlyV1,

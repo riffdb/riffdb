@@ -34,7 +34,7 @@ fn descriptor_path(_: &File, _: &[&str]) -> Result<std::path::PathBuf, StorageEr
 }
 
 /// An engine opened only to decide refusals. A cleanly closed file is opened
-/// read-only, so an inspection that ends in a refusal writes no byte of it.
+/// read-only, so an inspection of it that ends in a refusal writes no byte.
 /// Only a file the engine reports as needing repair (`RepairAborted`: no saved
 /// allocator state, as after any crash) is opened read-write. That repair
 /// rebuilds allocator state only, keeps every committed row, and is what any
@@ -92,10 +92,14 @@ impl InspectionEngine {
 
     /// Whether the recovery journal beside `path` provably holds nothing the
     /// engine lacks: one active extent whose checkpoint and tail equal the
-    /// engine's committed frontiers, with no frame after them and no checkpoint
-    /// or spare extent. A journal replay of such a store materialises nothing.
-    /// Any failure to prove it answers `false`, which keeps the replay.
+    /// engine's committed frontiers, with no frame after them and no checkpoint,
+    /// spare or sealing extent. A journal replay of such a store materialises
+    /// nothing. Any failure to prove it answers `false`, which keeps the replay.
     pub(super) fn journal_at_engine_frontier(&self, path: &Path) -> Result<bool, StorageError> {
+        // A sealing extent left by an interrupted seal is finished by recovery.
+        if crate::journal::sealing_journal_path(path).exists() {
+            return Ok(false);
+        }
         let read = self.begin_read()?;
         // The commit tail of a Standard store may be a history stub whose
         // segment lives in a sealed journal extent beside the store.
