@@ -2342,18 +2342,9 @@ async fn run_multi_database_server(
                             &mut graphs,
                             &mut monitors,
                             &event_sender,
+                            *recovery,
                         )
                         .await;
-                    for graph in &graphs {
-                        if let Some(maintenance) = graph.maintenance.as_ref()
-                            && let Ok(slot) = maintenance.storage().try_read()
-                            && let Ok(ordinary) = slot.ordinary_ref()
-                        {
-                            graph.maintenance_lifecycle.set_online_execution_enabled(
-                                !recovery.is_armed() && !ordinary.has_test_controller(),
-                            );
-                        }
-                    }
                     has_hibernatable = graphs
                         .iter()
                         .any(|graph| !graph.deprovisioned && graph.idle_hibernate.is_some());

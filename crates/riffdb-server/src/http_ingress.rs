@@ -2592,6 +2592,7 @@ extent_profile = "compact"
             &config.databases()[0],
             started_at,
             &migration_exclusion,
+            crate::maintenance_recovery_controller::MaintenanceRecoveryController::disabled(),
         )
         .expect("build provisioned database graph");
 

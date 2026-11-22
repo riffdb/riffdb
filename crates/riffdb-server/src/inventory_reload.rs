@@ -25,6 +25,7 @@ use crate::maintenance_adapter::{
     shared_maintenance_storage,
 };
 use crate::maintenance_lifecycle::MaintenanceLifecycle;
+use crate::maintenance_recovery_controller::MaintenanceRecoveryController;
 use crate::process_graph::ProductionGraphBuilder;
 use crate::runtime_support::RuntimeRoutingState;
 use crate::startup::open_redb_startup_with_extent_profile;
@@ -113,6 +114,7 @@ impl ReloadableDatabaseInventory {
         graphs: &mut Vec<MultiDatabaseGraph>,
         monitors: &mut Vec<TokioJoinHandle<()>>,
         event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
+        recovery: MaintenanceRecoveryController,
     ) {
         let Ok(observed) = transport_file_identity(&self.config_path, false) else {
             if !self.unavailable_reported {
@@ -159,6 +161,7 @@ impl ReloadableDatabaseInventory {
             graphs,
             monitors,
             event_sender,
+            recovery,
         )
         .await
         {
@@ -199,6 +202,7 @@ pub(crate) async fn reconcile_multi_database_inventory(
     graphs: &mut Vec<MultiDatabaseGraph>,
     monitors: &mut Vec<TokioJoinHandle<()>>,
     event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
+    recovery: MaintenanceRecoveryController,
 ) -> Result<InventoryReconciliationSummary, InventoryReloadError> {
     validate_reload_compatibility(current_config, &candidate_config, graphs)?;
 
@@ -243,6 +247,7 @@ pub(crate) async fn reconcile_multi_database_inventory(
                 &database_clone,
                 started_at,
                 &migration_exclusion_clone,
+                recovery,
             )
         })
         .await;
@@ -436,6 +441,7 @@ pub(crate) fn build_provisioned_database_graph(
     database: &DatabaseConfig,
     started_at: Timestamp,
     migration_exclusion: &Arc<MigrationProcessExclusion>,
+    recovery: MaintenanceRecoveryController,
 ) -> Result<MultiDatabaseGraph, DaemonError> {
     let prepared = GenerationInputs::load(config)?;
     let replication_roles::PreparedMaintenanceStartup {
@@ -478,6 +484,13 @@ pub(crate) fn build_provisioned_database_graph(
 
     let (maintenance_triggers, maintenance_receiver) = maintenance_trigger_channel();
     let maintenance_lifecycle = Arc::new(MaintenanceLifecycle::ready());
+    // Granted here, from the owner this function still holds and before any
+    // route of the graph is installed, exactly as startup grants it: an online
+    // migration admitted on a newly provisioned database must never run as an
+    // offline one because the grant came late or was skipped.
+    maintenance_lifecycle.set_online_execution_enabled(
+        !recovery.is_armed() && !maintenance_storage.has_test_controller(),
+    );
     let maintenance = MaintenanceController::new_with_migration_exclusion(
         shared_maintenance_storage(maintenance_storage),
         Arc::clone(&maintenance_lifecycle),
@@ -877,9 +890,14 @@ extent_profile = "compact"
         let mut http_entries = Vec::with_capacity(config.databases().len());
 
         for database in config.databases() {
-            let graph =
-                build_provisioned_database_graph(config, database, started_at, migration_exclusion)
-                    .expect("build initial database graph");
+            let graph = build_provisioned_database_graph(
+                config,
+                database,
+                started_at,
+                migration_exclusion,
+                MaintenanceRecoveryController::disabled(),
+            )
+            .expect("build initial database graph");
             let route: Arc<dyn GrpcLifecycleRoute> = graph.grpc_route();
             route_entries.push((database.alias().clone(), route));
             mcp_entries.push((
@@ -1050,6 +1068,7 @@ extent_profile = "compact"
             &mut graphs,
             &mut monitors,
             &event_sender,
+            MaintenanceRecoveryController::disabled(),
         )
         .await
         .expect("reconcile multi-database inventory");
@@ -1073,6 +1092,13 @@ extent_profile = "compact"
         assert!(graphs[1].graph.is_none());
         assert!(!graphs[2].deprovisioned);
         assert!(graphs[2].graph.is_some());
+        // A database provisioned online is granted online maintenance before
+        // its routes are installed, as startup grants it, so an online
+        // migration on it is never admitted and run as an offline one.
+        assert!(
+            graphs[2].maintenance_lifecycle.online_execution_enabled(),
+            "a provisioned database must have online maintenance enabled when it is routed"
+        );
 
         // Verify that deprovisioned `beta` released its redb lock and wrote CleanCloseState::Clean.
         let prepared = GenerationInputs::load(&current_config).expect("load generation inputs");
@@ -1115,6 +1141,7 @@ extent_profile = "compact"
             &mut graphs,
             &mut monitors,
             &event_sender,
+            MaintenanceRecoveryController::disabled(),
         )
         .await
         .expect("re-provision beta online");
@@ -1176,6 +1203,7 @@ extent_profile = "compact"
                 &mut graphs,
                 &mut monitors,
                 &event_sender,
+                MaintenanceRecoveryController::disabled(),
             )
             .await
             .unwrap_err(),
@@ -1204,6 +1232,7 @@ extent_profile = "compact"
                 &mut graphs,
                 &mut monitors,
                 &event_sender,
+                MaintenanceRecoveryController::disabled(),
             )
             .await
             .unwrap_err(),
@@ -1233,6 +1262,7 @@ extent_profile = "compact"
                 &mut graphs,
                 &mut monitors,
                 &event_sender,
+                MaintenanceRecoveryController::disabled(),
             )
             .await
             .unwrap_err(),
