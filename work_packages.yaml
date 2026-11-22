@@ -37120,6 +37120,11 @@ work_packages:
   - A format mutation precedes the in-flight refusal, or a published format 1 cutover is stranded.
 
 - id: WP-961
+  closure:
+    status: superseded
+    evidence: adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+    decision: ADR-0383 was withdrawn by the maintainer on 2026-11-22 and replaced by
+      ADR-0392 on catalog V3; its work moves to WP-991 to WP-994.
   name: Production source worker, seeded generations, and the source prune fence
   tier: guarantee
   depends_on: []
@@ -37164,6 +37169,11 @@ work_packages:
   - A validation window remains in which a pinned tail can be pruned.
 
 - id: WP-962
+  closure:
+    status: superseded
+    evidence: adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+    decision: ADR-0383 was withdrawn by the maintainer on 2026-11-22 and replaced by
+      ADR-0392 on catalog V3; its work moves to WP-991 to WP-994.
   name: Sidecar store binding and first open of a primary that already pruned
   tier: guarantee
   depends_on: [WP-961]
@@ -37206,6 +37216,11 @@ work_packages:
   - A proposed ADR-0324 amendment is built before the maintainer accepts it.
 
 - id: WP-963
+  closure:
+    status: superseded
+    evidence: adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+    decision: ADR-0383 was withdrawn by the maintainer on 2026-11-22 and replaced by
+      ADR-0392 on catalog V3; its work moves to WP-991 to WP-994.
   name: Follower generations in a sidecar, rollover before prune apply, and real start-up validation
   tier: guarantee
   depends_on: [WP-962]
@@ -37252,6 +37267,11 @@ work_packages:
   - The bootstrap cursor does not already carry the source namespaces.
 
 - id: WP-964
+  closure:
+    status: superseded
+    evidence: adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+    decision: ADR-0383 was withdrawn by the maintainer on 2026-11-22 and replaced by
+      ADR-0392 on catalog V3; its work moves to WP-991 to WP-994.
   name: Promotion over inherited sources, activation refusal, and columnar and vector coverage
   tier: guarantee
   depends_on: [WP-963, WP-984]
@@ -38464,3 +38484,189 @@ work_packages:
   - A structural rejection carries a field path, field number, length, count, offset, or any request byte.
   - A structural rejection is returned before authentication, database selection, or readiness admission.
   - An application RPC's InvalidRequest envelope changes.
+
+- id: WP-991
+  name: Production source worker, incremental evaluation, seeded generations and the source prune fence
+  tier: guarantee
+  depends_on: [WP-970]
+  objective: Implement ADR-0392 decisions 1 to 6 on catalog V3.
+    Run one source worker on the designated primary under the pacing owner,
+    evaluate sources from a prior source plus the retained tail, remove the
+    per-object row cap with paged steps, seed and validate generations, fence
+    retention on source closure, measure publication interference, and delete
+    the cache-copy checkpoint. Verify first, ADR-0392 Consequences, WP-991 list.
+  requirements: [REC-003, PRJ-003, PRJ-004]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - A source worker in riffdb-server whose maintenance turn waits rather than refuses.
+  - Incremental evaluation from a prior source plus the retained tail, and capture over a covered non-zero watermark.
+  - Removal of the per-object row cap with paged evaluation, copy, seed and validation within 64 MiB.
+  - Seeder, Source factory, MetadataReader, generation and source pins, and the ProjectionSourceClosure hold.
+  - Removal of derived/checkpoint.rs, read_projection_recovery_checkpoint, and the Deferred and re-read paths.
+  - scripts/check-source-publication-interference with bench evidence recorded in ADR-0392.
+  - Boundary and process-kill tests for every WP-991 obligation under both commit profiles; SPEC and handbook.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-991
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: ADR-0392 is accepted by the maintainer, retention is held without
+    source closure, a projection is rebuilt from its source after commit 1 is
+    pruned, and an incremental source equals a full evaluation.
+  standing_design_tests:
+    interface_safety: No public operation reaches a source, and no configuration prunes without source closure or raises a bound.
+    scale: Every ADR-0324 budget and step bound is enforced with a typed refusal, and no step's memory depends on source size.
+  human_review_triggers:
+  - Any ADR-0324 review trigger.
+  - A cached row, frontier or marker hash seeds, validates or certifies anything.
+  - Source evaluation reads a changelog history row.
+  - Any verify-first item in ADR-0392 Consequences proves false.
+
+- id: WP-992
+  name: Sidecar binding, converted-store first open, and stores pruned before sources
+  tier: guarantee
+  depends_on: [WP-991]
+  objective: Implement ADR-0392 decisions 7 to 9. Bind the sidecar to
+    its store, bind and keep a converted store's sidecar until its first
+    rollover, publish sources for converted stores, count zero-event pruned
+    ranges as read, and report every other unsourced projection as
+    SourceUnavailable with retention held.
+  requirements: [REC-003, PRJ-003, PRJ-004]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - The sidecar binding record with its fixture, discard rules, and binding rewrite after a Fork, restore or Fork anchor.
+  - First open of an ADR-0384 converted store: binding, inherited-generation exemption, source publication and rollover.
+  - The zero-event tombstone rule and the per-identity SourceUnavailable finding, status and retention hold.
+  - Converted-store fixtures from the pinned v0.2.5 and previous-main binaries; docs/upgrade-removal.md updated.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-992
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A foreign sidecar is discarded, a converted store binds its sidecar
+    and rolls every generation over to a seeded one, and an unsourced
+    projection is reported with retention held.
+  standing_design_tests:
+    interface_safety: No operation accepts a retained-point origin or serves an unsourced projection under a later origin.
+    scale: One binding record per sidecar, one finding per unsourced identity, and no scan beyond the retained tail.
+  human_review_triggers:
+  - A converted sidecar seeds or certifies a source.
+  - An inherited generation keeps the refusal exemption after its first rollover.
+  - Any verify-first item in ADR-0392 Consequences proves false.
+
+- id: WP-993
+  name: Follower generations in a sidecar, rollover before prune apply, validation and acknowledgement
+  tier: guarantee
+  depends_on: [WP-992]
+  objective: Implement ADR-0392 decisions 10 to 13 and 15 to 16. Move a
+    follower's generations and controls to its sidecar, roll over before a
+    closure-breaking prune frame, validate after catch-up without gating
+    replication, acknowledge independently of projection replay except at the
+    ADR-0380 generation swap, carry sources through bootstrap, and apply the
+    SPEC wording.
+  requirements: [REC-003, PRJ-003, PRJ-004, REP-002]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Follower sidecar generations and local controls; projection rows removed from the follower's authoritative file.
+  - Rollover or D20 before a closure-breaking prune frame, with a kill at each edge.
+  - Follower start-up validation to Clean, with the discarded call removed.
+  - Acknowledgement on authoritative durability; projection replay before acknowledging C at the generation swap.
+  - Bootstrap, backup, archive and point-in-time replay seeding from sources; preserved error kinds; SPEC text of decision 16.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-993
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A follower restarts after several replicated prunes, a fresh follower
+    bootstraps from a pruned primary, and a stalled projection never delays an
+    acknowledgement outside the generation swap.
+  standing_design_tests:
+    interface_safety: No follower projection state refuses a prune frame, stalls replication, or delays a quorum release.
+    scale: Two generations per identity per follower and bounded replication queues; no unbounded tail is buffered.
+  human_review_triggers:
+  - A prune frame is refused or replication stalls because of follower projection state.
+  - A validation verdict is discarded or a recovery error is collapsed into corruption.
+  - Any verify-first item in ADR-0392 Consequences proves false.
+
+- id: WP-994
+  name: Promotion over inherited sources, re-attachment under ADR-0387, and columnar and vector coverage
+  tier: guarantee
+  depends_on: [WP-993, WP-984]
+  objective: Implement ADR-0392 decision 14 and its columnar and vector
+    check. A designee runs the source worker over inherited sources under Fork
+    and Continue, a former primary re-attached by switchover, prefix resume or
+    truncation stops it and rebinds its sidecar, and columnar and vector
+    followers are shown to survive a prune.
+  requirements: [REC-003, PRJ-003, PRJ-004, REP-005, REP-006]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0392-projection-sources-on-catalog-v3-across-retention-pruning.md
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/**
+  deliverables:
+  - Promotion and promoted-restart tests after a replicated prune by Fork and Continue, including a follower of the promoted store.
+  - Former-primary re-attachment after a replicated prune by switchover, prefix resume and suffix truncation.
+  - Columnar and vector follower restart after a replicated prune, with any defect reported rather than assumed away.
+  - Replication and upgrade handbook pages and release notes.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-994
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A follower promoted after a prune serves correct projection rows,
+    prunes under its own sources and seeds a new follower, and a former
+    primary re-attaches after a prune without a re-bootstrap.
+  standing_design_tests:
+    interface_safety: No promotion rewrites a source id, and no role change leaves a projection without a way to be built.
+    scale: Promotion adds one allocator install and no per-row work.
+  human_review_triggers:
+  - A source id is rewritten or rebound at promotion or re-attachment.
+  - A columnar or vector projection is found to share the removed cache copy.

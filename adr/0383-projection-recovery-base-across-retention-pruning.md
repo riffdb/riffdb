@@ -1,7 +1,8 @@
 ---
 adr: "0383"
 title: Projection Recovery Base Across Retention Pruning
-status: proposed
+status: withdrawn
+withdrawn: "2026-11-22, maintainer: built on in-place stores and an unusable source driver; replaced on catalog V3 by ADR-0392 (ADR-0384 decision 19(a))."
 tier: guarantee
 date: 2026-11-21
 accepted: null

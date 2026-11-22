@@ -415,7 +415,7 @@ record with no front matter.
 | [0380](0380-contract-cutover-activates-at-follower-quorum.md) | Contract Cutover Activates At Follower Quorum | Proposed | guarantee |
 | [0381](0381-saga-compensation-runs-under-the-recorded-saga-delegation.md) | Saga Compensation Runs Under The Recorded Saga Delegation | Proposed | guarantee |
 | [0382](0382-compiler-sealed-idempotency-binding-for-client-outcome-recovery.md) | Compiler Sealed Idempotency Binding For Client Outcome Recovery | Proposed | guarantee |
-| [0383](0383-projection-recovery-base-across-retention-pruning.md) | Projection Recovery Base Across Retention Pruning | Proposed | guarantee |
+| [0383](0383-projection-recovery-base-across-retention-pruning.md) | Projection Recovery Base Across Retention Pruning | Withdrawn | guarantee |
 | [0384](0384-catalog-v3-production-foundation-and-offline-catalog-cut.md) | Catalog V3 Production Foundation And Offline Catalog Cut | Proposed | guarantee |
 | [0385](0385-twenty-four-hour-multi-node-endurance-campaign.md) | Twenty Four Hour Multi Node Endurance Campaign | Proposed | guarantee |
 | [0386](0386-multi-node-endurance-machines-budget-and-operations.md) | Multi Node Endurance Machines Budget And Operations | Proposed | surface |
@@ -424,6 +424,7 @@ record with no front matter.
 | [0389](0389-lock-free-maintenance-status-reads-and-narrowed-maintenance-custody.md) | Lock-Free Maintenance Status Reads and Narrowed Maintenance Custody | Proposed | guarantee |
 | [0390](0390-query-deadline-propagation-and-routed-replica-budget.md) | Query Deadline Propagation And Routed Replica Budget | Proposed | surface |
 | [0391](0391-typed-validation-errors-for-structurally-invalid-requests.md) | Typed Validation Errors for Structurally Invalid Requests | Proposed | surface |
+| [0392](0392-projection-sources-on-catalog-v3-across-retention-pruning.md) | Projection Sources On Catalog V3 Across Retention Pruning | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
