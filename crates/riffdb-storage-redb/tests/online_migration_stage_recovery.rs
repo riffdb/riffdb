@@ -2344,3 +2344,63 @@ fn an_in_progress_migration_keeps_its_prepare_across_a_primary_restart() {
         "an owned Prepare is left untouched"
     );
 }
+
+// A status read of an online migration receipt races the worker's atomic
+// replacement of that receipt. The reader must return the receipt it opened
+// (or the replacement), never a failure because the file it measured was
+// replaced by a longer one before it read the bytes.
+// req: MIG-007
+#[test]
+fn online_receipt_read_returns_a_whole_receipt_while_it_is_replaced() {
+    use std::rc::Rc;
+    let root = TestRoot::new("receipt-read-replace");
+    let database = root.join("database.redb");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let ports = open_operational_standard(&database, primary_database_id());
+    let history = ports
+        .shared_ports()
+        .read_current_history_state_v3()
+        .expect("read history");
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, root.join("backups")).expect("open maintenance");
+    let maintenance = Rc::new(maintenance);
+    let op = operation_id(0x31);
+    let accepted = build_online_receipt(primary_database_id(), op);
+    let f = fixtures();
+    maintenance
+        .accept_online_contract_migration(&accepted, &f.candidate_bytes, &f.migration_bytes)
+        .expect("accept online migration");
+    let anchored = accepted
+        .clone()
+        .with_pinned_anchor(Some(history.lineage()), Some(history.tail()))
+        .expect("anchored receipt");
+    assert_ne!(
+        anchored.encode_canonical().expect("encode").len(),
+        accepted.encode_canonical().expect("encode").len(),
+        "the replacement must change the receipt length"
+    );
+    let writer = Rc::clone(&maintenance);
+    let replacement = anchored.clone();
+    let expected = accepted.clone();
+    RedbMaintenanceStorage::on_next_online_receipt_read_for_test(move || {
+        writer
+            .replace_online_contract_migration_receipt(&replacement, &expected)
+            .expect("replace the receipt mid-read");
+    });
+    let observed = maintenance
+        .read_online_contract_migration_receipt(op)
+        .expect("a receipt read never fails because the receipt was replaced")
+        .expect("the receipt exists");
+    assert!(
+        observed == accepted || observed == anchored,
+        "the read returns one whole receipt"
+    );
+    assert_eq!(
+        maintenance
+            .read_online_contract_migration_receipt(op)
+            .expect("read after replacement")
+            .expect("the receipt exists"),
+        anchored
+    );
+    drop(ports);
+}

@@ -14,7 +14,30 @@ const MAX_ONLINE_MIGRATION_RECEIPT_BYTES: u64 = 16 * 1024;
 /// Default bounded I/O chunk size when materializing an online migration stage.
 pub const DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES: usize = 256 * 1024;
 
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static RECEIPT_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the hook installed for the next receipt read on this thread, once.
+#[cfg(feature = "test-fixtures")]
+fn run_receipt_read_hook() {
+    if let Some(hook) = RECEIPT_READ_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
 impl RedbMaintenanceStorage {
+    /// Runs `hook` once, inside the next online migration receipt read on this
+    /// thread, after the reader has chosen the receipt it will return. Test
+    /// evidence for a receipt replaced while it is read.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn on_next_online_receipt_read_for_test(hook: impl FnOnce() + 'static) {
+        RECEIPT_READ_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    }
+
     /// Durably accepts an online catch-up contract migration operation and its
     /// canonical candidate/migration bundle artifacts while enforcing `MIG-007`
     /// (at most one active migration or maintenance operation per database).
@@ -661,16 +684,55 @@ impl RedbMaintenanceStorage {
 fn read_online_migration_receipt_file(
     path: &Path,
 ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
-    let metadata = fs::symlink_metadata(path).map_err(io_unavailable)?;
+    // The receipt is replaced by an atomic rename while readers observe it
+    // without the receipt lock. Measure and read one opened file, so a reader
+    // returns the whole receipt it opened, never a length taken from one file
+    // checked against the bytes of its replacement.
+    let file = open_receipt_no_follow(path)?;
+    let metadata = file.metadata().map_err(io_unavailable)?;
     if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
         || metadata.len() == 0
         || metadata.len() > MAX_ONLINE_MIGRATION_RECEIPT_BYTES
     {
         return Err(corrupt());
     }
-    let bytes = read_bounded_file(path, metadata.len())?;
+    #[cfg(feature = "test-fixtures")]
+    run_receipt_read_hook();
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut &file)
+        .take(metadata.len() + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_unavailable)?;
+    if u64::try_from(bytes.len()).map_err(|_| corrupt())? != metadata.len() {
+        return Err(corrupt());
+    }
     OnlineContractMigrationReceiptV1::decode_canonical(&bytes).map_err(|_| corrupt())
+}
+
+/// Opens the receipt itself, refusing a symbolic link at its name.
+#[cfg(unix)]
+fn open_receipt_no_follow(path: &Path) -> Result<File, StorageError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(path)
+    {
+        Ok(file) => Ok(file),
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            Err(corrupt())
+        }
+        Err(error) => Err(io_unavailable(error)),
+    }
+}
+
+#[cfg(not(unix))]
+fn open_receipt_no_follow(path: &Path) -> Result<File, StorageError> {
+    let metadata = fs::symlink_metadata(path).map_err(io_unavailable)?;
+    if metadata.file_type().is_symlink() {
+        return Err(corrupt());
+    }
+    File::open(path).map_err(io_unavailable)
 }
 
 fn online_migration_receipt_extends(
