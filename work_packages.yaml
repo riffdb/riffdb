@@ -36745,7 +36745,7 @@ work_packages:
     requirements are proven at the storage boundary, not on real daemons. It
     claims pending CQA-001 and CQA-002 once ADR-0380's acceptance commit adds
     them to SPEC.
-  requirements: [MIG-022, MIG-023, REP-005]
+  requirements: [MIG-022, MIG-023, REP-005, CQA-001, CQA-002]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
@@ -36842,7 +36842,7 @@ work_packages:
     cutover in every counting set, and specify how a follower receives an offline
     cutover. It claims pending CQA-017 once ADR-0380's acceptance commit adds
     it to SPEC.
-  requirements: [MIG-022, MIG-023, REP-006]
+  requirements: [MIG-022, MIG-023, REP-006, CQA-017]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0387]
   allowed_paths:
   - SPEC.md
@@ -36999,7 +36999,7 @@ work_packages:
     stage convergence with a rebuilt projection (RDB-M111), owned elsewhere.
     It claims pending CQA-003 to CQA-009 once ADR-0380's acceptance commit adds
     them to SPEC.
-  requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
+  requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010, CQA-003, CQA-004, CQA-005, CQA-006, CQA-007, CQA-008, CQA-009]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
@@ -37054,7 +37054,7 @@ work_packages:
     fence evidence V2 and the named accepted-loss flag without a control plane.
     Verify first, ADR-0380 Consequences, WP-959 list. It claims pending
     CQA-010 to CQA-015 once ADR-0380's acceptance commit adds them to SPEC.
-  requirements: [MIG-023, REP-003, REP-004, REP-005, REP-006]
+  requirements: [MIG-023, REP-003, REP-004, REP-005, REP-006, CQA-010, CQA-011, CQA-012, CQA-013, CQA-014, CQA-015]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
@@ -37104,7 +37104,7 @@ work_packages:
     mixed-version or mixed-order upgrade is supported. Verify first that the
     refusal precedes any format mutation and ADR-0384's conversion. It claims
     pending CQA-016 once ADR-0380's acceptance commit adds it to SPEC.
-  requirements: [REP-003, REP-010, MIG-024]
+  requirements: [REP-003, REP-010, MIG-024, CQA-016]
   required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml

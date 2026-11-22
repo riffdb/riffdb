@@ -1080,23 +1080,142 @@ post-images and advancing successor indexes, constraints, invariants, and
 projections—until `live_seq - stage_seq <= 32`. Any base or delta constraint or
 transform failure MUST abort cleanly to `FailedClosed`, releasing the V3 hold
 and removing the stage with zero disruption to live `v1`. Final `CuttingOver`
-MUST park incoming requests behind a bounded `CutoverHoldGate` (`<= 4,096`
-waiters, `<= 3s` ceiling before retryable `StorageUnavailable`), drain in-flight
-`v1` commits, apply the final `<= 32` delta frames, record one
-`ContractMigrationCutover` administration entry, atomically swap the generation,
-and release parked requests into `v2`.
+MUST hold writes while reads continue on `v1`, behind the bounded
+`CutoverHoldGate` (at most 4,096 waiters, the park ceiling before retryable
+`StorageUnavailable`), propose one `ContractMigrationCutover`, and swap the
+generation only after the followers required by `MIG-023` have durably prepared
+it; a proposal that is not prepared in time MUST be withdrawn with every stage
+retained and proposed again; and the primary MUST release parked requests into
+the generation that survives.
 
 `MIG-023` Primary `Changelog V3` MUST emit `OnlineMigrationPrepareV1` (binding
-`MigrationBundleV1` and `anchor_seq`), `ContractMigrationCutoverV1` (at
-`final_seq`), and `OnlineMigrationAbortV1` so attached followers stage the
-deterministic migration in parallel and cut over atomically at `final_seq`
-without manual follower rebuilds.
+`MigrationBundleV1` and `anchor_seq`), `ContractMigrationCutoverV1`, and
+`OnlineMigrationAbortV1` so attached followers stage the deterministic
+migration in parallel without manual follower rebuilds. A follower whose stage
+has replayed every receipt through its acknowledged position MUST report
+readiness, and readiness MUST NOT count as holding a cutover. Under quorum
+acknowledgement the primary MUST propose the cutover bound to the exact
+predecessor tail P only when enough followers are ready; a caught-up follower
+MUST trial-apply it and durably write a prepared marker before reporting it
+prepared, and a marker is not an acknowledgement. The cutover is held when,
+in every counting set, the lesser of K + 1 and the set's size have prepared or
+applied it, each reporting under the primary's epoch; a node at the cutover
+that becomes primary knows it is held once the lesser of K and the set's size
+have prepared or applied it under its own epoch; K is the acknowledgement
+count of the primary's epoch, and the counting sets are, under an ADR-0387
+control plane, each voter configuration in effect without the primary and
+excluding learners, and otherwise the registered followers. The primary MUST
+activate the cutover only once it is held, and then notify its followers; a
+prepared follower MUST commit the cutover from its marker on that notice only
+while its persisted vote maps to the marker's epoch, and otherwise only in its
+own drain as designee (`REP-005`) or as a frame streamed by a later designee.
+A node MUST NOT answer an application request under the successor before it
+knows the cutover is held. A proposal not held by its deadline, or refused,
+paused or aborted, MUST, while its primary still admits under the proposing
+epoch, be withdrawn by a replicated record committed before the receipt
+leaves the proposed phase and before parked requests are released (on the
+live path, the primary's next transaction after P); a designation that ends
+that primary's admission ends the attempt without withdrawal. Every stage MUST
+be kept, and a follower MUST delete its marker when it applies any transaction
+after P other than the cutover. Under local acknowledgement or without
+replication the cutover is held at once.
 
 `MIG-024` The CLI and operator service MUST default `migrate up` to online mode
 with live progress observation, provide `migrate status | pause | resume | abort`
 and explicit `--offline`, and unify `push --migrate` and `application deploy` so
 one invocation completes online contract cutover and deploys updated
 `QueryModule`s, `ReactiveModule`s, and role bindings.
+
+### Contract cutover at follower quorum (ADR-0380)
+
+- `CQA-001`: At the storage boundary, composing a cutover any number of times
+  MUST leave the stage logically unchanged and ready, and commit MUST clear the
+  journal row and apply the composed bytes in one transaction on a source stage
+  and on a follower stage, reaching the same history position.
+- `CQA-002`: Receipt format 2 with its proposal sidecar and audit intents, the
+  prepared marker, the stage format sidecar, sync event format 2 and the
+  held-cutover fence evidence MUST decode their frozen vectors and refuse the
+  previous revisions where ADR-0380 states.
+- `CQA-003`: Under quorum acknowledgement a request to the primary or to any
+  follower (active contract, contract version, command, resource and MCP
+  discovery, application catalog, any read or write) MUST NOT be answered under
+  the successor before the activation threshold of followers has durably
+  prepared the cutover.
+- `CQA-004`: Continuous reads, read-only commands, idempotency inspection and
+  audited administrative reads MUST see zero failed requests from before Prepare
+  to after activation; continuous Group-durability quorum writes and
+  event-consumer acknowledgements MUST park and complete on the generation that
+  survives, failing only on a client deadline or the waiter cap; and the saga,
+  outbox, retention and columnar workers MUST be held and resume without a
+  restart.
+- `CQA-005`: A proposal not prepared by its deadline MUST be withdrawn with zero
+  failed requests and every stage kept without a new snapshot; the withdrawal
+  MUST be a replicated record committed before the receipt leaves the proposed
+  phase and before the gate releases; every marker MUST be removed by the first
+  replicated transaction after P whatever its kind; a primary killed while
+  proposed MUST restart past P with control-only transactions and still
+  withdraw; the operation MUST return to catching up and a later proposal MUST
+  cut over at a later position; an operator abort MUST discard; and pause and
+  abort MUST report success only when the quorum holds them.
+- `CQA-006`: An audited operation whose answer waits for the quorum today MUST
+  NOT be answered during the freeze; every stream-open and stream-terminal audit
+  admitted during it MUST be synced before the answer and MUST appear exactly
+  once in the changelog after the freeze, on either generation and after a kill
+  in Proposed or Activating; an audit MUST NOT reach the coordinator during the
+  freeze, and authoritative readiness MUST never fail because of it.
+- `CQA-007`: While a proposal waits, status MUST report the attempt and the
+  ready and prepared counts, and pause, resume, abort and primary fence MUST
+  answer without parking.
+- `CQA-008`: A primary killed before the proposal, while proposed, after the
+  durable activating phase and before its rename, and after the rename MUST
+  converge to withdrawn-on-predecessor with the stage kept, or to the activated
+  successor.
+- `CQA-009`: The readiness lag bounds, the swap budget and the resulting
+  proposal deadline MUST be the values measured on both bench profiles and
+  recorded with their evidence in ADR-0380 before the owning package closes.
+- `CQA-010`: A follower killed before the marker, after the marker, after the
+  held notice and before the stage commit, after the stage commit and before its
+  rename, and after the rename MUST keep a valid stage and reach prepared or
+  swapped; a follower whose stage cannot apply the composed bytes MUST refuse
+  with a typed finding, leave readiness and degrade health, and MUST NOT cause
+  repeated withdrawals.
+- `CQA-011`: A ready follower that dies on an idle database MUST stop counting
+  within the stated lifetime, a learner or a report under another epoch MUST
+  never count, and a marker for a withdrawn, paused or aborted proposal MUST
+  never outrank the withdrawal in a designation once the withdrawal is
+  quorum-held.
+- `CQA-012`: Designation after a primary failure under an ADR-0387 control
+  plane, lossless switchover and deposed-primary re-attachment at each phase
+  MUST yield exactly the acknowledged state; a node at the cutover MUST answer
+  nothing until the cutover is known held, including after a kill between its
+  rename and its promotion; a node elected while prepared MUST promote with its
+  tail at the cutover and serve as soon as its own epoch holds it, which after a
+  single failure needs no follower backfill; a node left at an unheld cutover
+  the cluster abandoned MUST report a typed finding and be re-bootstrapped; and
+  a double failover MUST lose nothing a client observed.
+- `CQA-013`: An accepted-loss promotion that would drop a quorum-held cutover
+  MUST be refused without the flag naming that operation, and with it the
+  receipt, audit record and log MUST report the dropped cutover.
+- `CQA-014`: A voter add, removal or replacement and a designation (failover,
+  `Continue` re-designation, transfer) issued at each proposal phase MUST
+  neither activate an unheld cutover nor lose a held one; a membership command
+  MUST withdraw a proposed attempt or wait for an activating one; and a policy
+  change MUST leave the attempt's K unchanged.
+- `CQA-015`: Without a control plane under quorum acknowledgement the same
+  activation rule MUST hold against direct-fence promotion and lossless
+  switchover; with local acknowledgement or no replication the cutover MUST have
+  no proposal wait.
+- `CQA-016`: A binary on either side of the ADR-0380 replication protocol
+  revision MUST refuse the other at the stream handshake with a typed outcome
+  and no stall; the new binary MUST refuse a store with an old-format receipt in
+  an in-flight phase before any format mutation, with a typed error and an
+  offline abort that the new binary performs, MUST discard an old follower stage
+  and MUST complete an old published cutover; and an offline upgrade (every node
+  stopped, no migration in flight, binaries replaced, nodes started) MUST
+  preserve data and contract.
+- `CQA-017`: An offline apply under quorum acknowledgement MUST admit no
+  application request under the successor until the required followers hold the
+  cutover.
 
 ## 4.9 Reactive applications and event-based queries
 
@@ -1296,27 +1415,42 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   fail-closed. Replication lag MUST be measured in sequences, never wall-clock
   time, and MUST be exported as one typed health component and statistics on
   both nodes.
-- `REP-005`: Promotion MUST be an audited administrative operation that
-  requires proof the old primary is fenced: direct primary fence evidence
+- `REP-005`: Promotion MUST be an audited administrative operation that requires
+  proof the old primary is fenced: direct primary fence evidence
   `PrimaryFenceSourceEvidenceV1`, or, under an ADR-0387 control plane, a
   committed designation of the promoted node at a higher leadership epoch. It
   drains the received prefix, mints a new history incarnation at the applied
-  head through the ADR-0072 stamp path unless it is a lossless switchover or
-  the previous primary's own re-designation, and moves the leadership epoch so
-  every old-lineage frontier, token, cursor, and stream fails closed. The
-  promotion receipt MUST record the applied sequence and the RPO as the exact
-  sequence delta at fencing or, under a control plane, every frontier report
-  and the delta to the most advanced reporter as a lower bound. When
-  `auto_failover = true` is configured it MUST run over an ADR-0387 control
-  plane whose replicated policy is `commit_acknowledgement = "quorum"`; the
-  primary MUST stop admitting writes when its data lease ends, which under
-  decision 7's clock assumptions is before any voter can vote for a higher
-  term, and MUST NOT release a result once its
-  persisted vote leaves its epoch; a linearizable read or
-  local-acknowledgement release MUST wait for a fresh quorum heartbeat
-  confirmation; the designee MUST hold every quorum-acknowledged commit;
-  and a promotion or history truncation that can discard an epoch designated
-  without quorum acknowledgement MUST be explicit and record accepted loss.
+  head through the ADR-0072 stamp path unless it is a lossless switchover or the
+  previous primary's own re-designation, and moves the leadership epoch so every
+  old-lineage frontier, token, cursor, and stream fails closed. The promotion
+  receipt MUST record the applied sequence and the RPO as the exact sequence
+  delta at fencing or, under a control plane, every frontier report and the
+  delta to the most advanced reporter as a lower bound. When `auto_failover =
+  true` is configured it MUST run over an ADR-0387 control plane whose
+  replicated policy is `commit_acknowledgement = "quorum"`; the primary MUST
+  stop admitting writes when its data lease ends, which under decision 7's clock
+  assumptions is before any voter can vote for a higher term, and MUST NOT
+  release a result once its persisted vote leaves its epoch; a linearizable read
+  or local-acknowledgement release MUST wait for a fresh quorum heartbeat
+  confirmation; the designee MUST hold every quorum-acknowledged commit; and a
+  promotion or history truncation that can discard an epoch designated without
+  quorum acknowledgement MUST be explicit and record accepted loss. A node whose
+  store contains a contract cutover it does not know to be held MUST answer no
+  application request until it learns that the cutover is held. Under an
+  ADR-0387 control plane a designee whose frontier report ranks prepared for a
+  cutover MUST commit it from its marker or, for the proposing primary, its
+  proposal sidecar before its designation is appended, and, in a quorum epoch, a
+  node whose store holds a cutover still marked prepared (its marker, or the
+  proposing primary's `Proposed` or `Activating` receipt) that the designee's
+  lineage lacks MUST report `unheld_cutover_abandoned` and MUST NOT serve until
+  ADR-0387 decision 10's truncation re-attaches it. Direct primary fence
+  evidence is `PrimaryFenceSourceEvidenceV2`, which replaces
+  `PrimaryFenceSourceEvidenceV1` above and adds the fenced primary's latest held
+  cutover. Without a control plane, a promotion whose target has neither applied
+  nor prepared that cutover MUST be refused with
+  `HELD_CUTOVER_LOSS_NOT_ACCEPTED` unless the request names that operation as
+  accepted loss, and the promotion receipt, audit record and log MUST then
+  record the dropped cutover.
 - `REP-006`: A registered follower's acknowledged frontier MUST join the
   retention fencing set as an additive input so offline prune never passes it.
   Each registration MUST carry a hold budget in sequences; exhausting it MUST
@@ -1329,7 +1463,10 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   members acknowledging under the primary's epoch, in each configuration of a
   joint membership and, from the start of a voter-removal barrier, in both the
   current and the new configuration, and the acknowledgement mode and count MUST
-  be the cluster's replicated policy.
+  be the cluster's replicated policy. Under quorum acknowledgement a contract
+  cutover MUST NOT be activated until it is held under `MIG-023`; prepared
+  markers count toward that threshold and are not acknowledgements under this
+  rule.
 - `REP-007`: A first-party archive consumer MUST persist every validated
   changelog frame with checksum and sequence range to a configured archive sink
   beside periodic offline full backups, without changing acknowledgement, the
@@ -1357,7 +1494,10 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
 - `REP-010`: Replication stream handshakes MUST bind catalog V3 as a constant of
   each binary, a peer offering any other catalog version MUST receive the typed
   catalog refusal, and no catalog version is negotiated; a mixed-version cluster
-  across a durable-format change is unsupported before 1.0.
+  across a durable-format change is unsupported before 1.0. A release that
+  changes the replication protocol revision MUST be refused at the stream
+  handshake by both sides with a typed outcome until both run it, and a contract
+  migration MUST NOT be in flight across it.
 - `REP-011`: Planned cluster switchover (`DemotePrimaryToFollower` and `follower
   switchover`) MUST drain in-flight primary commits behind `CutoverHoldGate` to
   `S_handoff`, transition the former primary cleanly to
@@ -11370,6 +11510,7 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `HBK-*` | Public handbook, generated references, publication, and documentation maintenance |
 | `OWN-*` | Repository ownership, open-source notices, and release attribution |
 | `MIG-*` | Deterministic online and offline contract-data migration, cutover, recovery, and administration |
+| `CQA-*` | Contract cutover activation at follower quorum |
 | `EVT-*` | Partitioned typed domain-event catalog, routing, replay, and presentation |
 | `CON-*` | Durable bounded event-consumer delivery and recovery |
 | `LIVE-*` | Race-free live named RiffQL snapshots, updates, and resumption |

@@ -1,15 +1,15 @@
 ---
 adr: "0380"
 title: Contract Cutover Activates At Follower Quorum
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-21
-accepted: null
-acceptance: null
+accepted: 2026-11-22
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
 requires: [ADR-0352, ADR-0337, ADR-0353, ADR-0387]
 amends: [ADR-0352, ADR-0353]
 supersedes: []
-requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010]
+requirements: [MIG-022, MIG-023, MIG-024, REP-003, REP-004, REP-005, REP-006, REP-010, CQA-001, CQA-002, CQA-003, CQA-004, CQA-005, CQA-006, CQA-007, CQA-008, CQA-009, CQA-010, CQA-011, CQA-012, CQA-013, CQA-014, CQA-015, CQA-016, CQA-017]
 packages: [WP-953, WP-958, WP-959, WP-960, WP-955]
 # No deferred obligation: no proof exists before building. Each planned proof
 # is a pending requirement CQA-001..CQA-017 owned by the package that was to
