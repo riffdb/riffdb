@@ -42,8 +42,8 @@ check. On an authenticated RPC, an unauthenticated caller receives
 `UNAUTHENTICATED`: the server verifies the bearer credential before it reads
 the `grpc-timeout` header or decodes the body, so a caller without a valid
 credential cannot use this error to test whether a body or header is valid.
-This covers the application session, replication, and `CreateCapability`
-with a bearer credential. The limits are these:
+This covers the application session and `CreateCapability` with a bearer
+credential. The limits are these:
 
 - `Health` without a `request_id` is the unauthenticated liveness probe. It
   decodes its body without a credential, so a corrupt `Health` body gets this
@@ -58,6 +58,9 @@ with a bearer credential. The limits are these:
   and input hash in the body: a ready database, an admitted restore retry, and
   recovery mode each verify differently. A request that presents a credential
   is therefore validated before that credential is verified.
+- `StreamChangelog` and `RequestReplicationEpochVote` require a credential to
+  be present, then check the request's wire bounds and shape before verifying
+  it or touching the changelog source.
 
 `RDB-REP-0101` is the registered follower-mode refusal (`follower_mode` on the
 legacy envelope), with `FAILED_PRECONDITION` transport status and

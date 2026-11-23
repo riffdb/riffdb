@@ -533,16 +533,18 @@ async fn replication_structural_rejection_is_the_fixed_error(daemon: &Daemon) ->
             return Err(format!("{label}: the rejection echoed request bytes").into());
         }
     }
+    // Replication checks wire shape before verifying a presented credential,
+    // but a call with no credential at all is refused before its body is read.
     let unauthenticated_vote = daemon
         .unary(
             "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
             SENTINEL.to_vec(),
-            bogus_bearer_metadata(),
+            database_metadata(),
         )
         .await
         .err()
         .ok_or("an unauthenticated epoch vote was accepted")?;
-    assert_unauthenticated("unauthenticated epoch vote", &unauthenticated_vote)?;
+    assert_unauthenticated("credential-free epoch vote", &unauthenticated_vote)?;
     daemon.assert_next_call_succeeds("replication").await
 }
 

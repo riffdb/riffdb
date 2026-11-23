@@ -316,7 +316,8 @@ are not part of the `v0.2.5` artifacts.
   parsing `grpc-timeout`, where it previously parsed the header first.
   `CreateCapability` with a bearer credential now verifies it before decoding
   the body. The unauthenticated `Health` probe, bootstrap `CreateCapability`,
-  and the restore RPCs still examine the body before verifying a credential,
+  the restore RPCs, and the replication RPCs still examine the body before
+  verifying a presented credential,
   as `docs/reference/ERRORS.md` describes. No proto, stored byte, or registry
   value changes (ADR-0391). See `docs/reference/ERRORS.md`.
 

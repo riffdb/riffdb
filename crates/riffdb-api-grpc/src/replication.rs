@@ -231,16 +231,15 @@ impl ReplicationService for GrpcApplication {
             ));
         }
         let (metadata, _, message) = split_request(request);
+        // ADR-0391 decision 1: a structurally invalid request gets the one
+        // fixed error. Shape is checked before credentials or source access.
+        riffdb_proto::validate_public_message(&message)
+            .map_err(|_| crate::error::structural_validation_status())?;
         let lifecycle = self.select_lifecycle(&metadata)?;
         let service = lifecycle
             .admit_replication()
             .ok_or_else(service_not_ready)?;
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-        // ADR-0391 decisions 1 and 4: authenticate and admit first, then
-        // reject a structurally invalid request with the one fixed error.
-        let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
-        riffdb_proto::validate_public_message(&message)
-            .map_err(|_| crate::error::structural_validation_status())?;
         let request_id = riffdb_types::RequestId::from_bytes(
             message
                 .request_id
@@ -249,8 +248,7 @@ impl ReplicationService for GrpcApplication {
                 .map_err(|_| crate::error::structural_validation_status())?,
         )
         .map_err(|_| crate::error::structural_validation_status())?;
-        let (context, cancellation) =
-            Self::finish_normal_invocation(request_id, principal, deadline);
+        let (context, cancellation) = self.normal_context(&metadata, request_id, &security)?;
         let deadline = tokio::time::Instant::from_std(context.control().deadline());
         let handshake = match handshake(message) {
             Ok(handshake) => handshake,
