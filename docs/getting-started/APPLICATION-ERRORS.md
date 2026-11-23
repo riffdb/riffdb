@@ -109,9 +109,9 @@ one fixed `Validation` error with a single root `InvalidValue` issue, described
 in [Errors and Outcomes](../reference/ERRORS.md). Symbolic application RPCs
 report the same condition as `InvalidRequest` (`RDB-APP-0001`). On an
 authenticated RPC, an unauthenticated caller receives `UNAUTHENTICATED`
-before its header or body is examined. That page names the unauthenticated
-`Health` probe, the one permanent exception, and the restore RPCs, which are
-temporarily outside this ordering in this release.
+before its header or body is examined. That page names the two permanent
+exceptions: the unauthenticated `Health` probe and the operator-only restore
+RPCs (ADR-0394).
 
 After authentication, the sole exception is emergency internal containment
 when the server cannot obtain a real incident ID. That response remains the

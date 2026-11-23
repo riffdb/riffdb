@@ -38891,8 +38891,9 @@ work_packages:
       credential is verified before grpc-timeout is parsed or the body decoded, including
       replication and bootstrap CreateCapability (whose authentication is the loopback peer
       and canonical token form, both before decoding, per the maintainer's 2026-11-23
-      ruling). The unauthenticated Health probe is the one permanent exception, and the two
-      restore RPCs are a known limitation, as docs/reference/ERRORS.md states. riffdb.app.v1 RPCs keep
+      ruling), with readiness admission before authentication on every such RPC. The two
+      permanent named exceptions are the unauthenticated Health probe and the two restore
+      RPCs (ADR-0394, SVE-007), as docs/reference/ERRORS.md states. riffdb.app.v1 RPCs keep
       their InvalidRequest envelope byte for byte.
     decisions_taken:
     - The maintainer approved on 2026-11-22 widening WP-990's allowed_paths by exactly one
@@ -38937,14 +38938,20 @@ work_packages:
       the same pre-admission path; a succeeding WatchNamedQuery control would need a live
       query module, which no budget fixture defines.
     hazards:
-    - Known limitation (maintainer ruling 2026-11-23), the restore RPCs. They refuse a
-      missing credential before decoding, but the operation id, input hash and backup name in
-      the body select which authenticator applies. A retry authenticator is scoped to the
-      exact interrupted input, and recovery mode must not authenticate against current state.
-      So a presented credential is verified after the body is validated. Follow-up is the
-      restore-selector package, ADR pending, which matches a restore-selector metadata
-      entry before decoding and depends on WP-990. The docs name the restore RPCs as
-      temporarily outside decision 4.
+    - Re-review (2026-11-23) found readiness admission after decoding on StreamChangelog,
+      RequestReplicationEpochVote, bearer CreateCapability, PromoteFollower and
+      DemotePrimaryToFollower. Pre-admission now checks admission first (pure availability
+      checks; handlers admit again so a cutover in between is observed), normal_admission
+      for bearer CreateCapability, and bootstrap_available before the loopback token check.
+      RED then GREEN in the unit case replication_admission_precedes_authentication_and_structural_validation
+      and epoch_vote_admits_then_authenticates_then_validates, and the real-daemon admission
+      group (authenticated corrupt epoch vote and PromoteFollower, and a corrupt bootstrap
+      after bootstrap, all now StorageUnavailable).
+    - ADR-0394, accepted 2026-11-23, makes RestoreOfflineBackup and RestoreArchivedBackup a
+      permanent named exception to decision 4. Both refuse a missing credential before
+      decoding (SVE-007, tagged on authentication_precedes_structural_validation); a
+      presented credential is verified on the path the body selects. The docs and release
+      notes cite ADR-0394.
     - Raw gRPC callers that matched the old messages "invalid protobuf message" or "request
       failed structural validation" break; the release notes state this.
 

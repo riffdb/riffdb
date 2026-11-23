@@ -317,12 +317,14 @@ are not part of the `v0.2.5` artifacts.
   `CreateCapability` with a bearer credential now verifies it before decoding
   the body, and the replication RPCs verify the credential before reading the
   body. Bootstrap `CreateCapability` checks the loopback peer and the token's
-  canonical form before decoding. The unauthenticated `Health` probe is the
-  one permanent exception. Known limitation: `RestoreOfflineBackup` and
-  `RestoreArchivedBackup` refuse a missing credential before decoding but
-  still validate the body before verifying a presented credential, because
-  the body selects how it is verified, as `docs/reference/ERRORS.md`
-  describes. No proto, stored byte, or registry
+  canonical form before decoding. Readiness admission runs before authentication on
+  every such RPC, so an unadmitted route answers `StorageUnavailable` without
+  reading the body. There are two permanent, named exceptions: the
+  unauthenticated `Health` probe, and `RestoreOfflineBackup` and
+  `RestoreArchivedBackup` (ADR-0394), which refuse a missing credential before
+  decoding but validate the body before verifying a presented credential,
+  because the body selects how it is verified. See
+  `docs/reference/ERRORS.md`. No proto, stored byte, or registry
   value changes (ADR-0391). See `docs/reference/ERRORS.md`.
 
 ## Product Binaries

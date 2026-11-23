@@ -57,6 +57,8 @@ const IDEMPOTENCY_KEYS: &[u8] = b"riffdb-idempotency-digest-keys-v1\n1:202122232
 const BUDGET_CONTRACT: &str = include_str!("../../contracts/examples/budget.riff");
 /// The fixed request bytes every sentinel-bearing rejection carries.
 const SENTINEL: &[u8] = b"RIFFDB-SVE-SENTINEL-c0ffee";
+/// The fixed public message of every authentication refusal.
+const UNAUTHENTICATED_MESSAGE: &str = "authentication failed";
 /// The static public message of every validation error.
 const VALIDATION_MESSAGE: &str = "request validation failed";
 /// Golden vectors decoded independently by `scripts/check-structural-validation-vectors`.
@@ -307,8 +309,9 @@ async fn a_request_that_fails_conversion_gets_a_typed_validation_error(
 }
 
 // ADR-0391 decision 4: on an authenticated RPC, credential checks run before
-// the `grpc-timeout` header or the body is examined.
-// req: SVE-002
+// the `grpc-timeout` header or the body is examined. The restore case covers
+// ADR-0394's named exception: a missing credential is still refused first.
+// req: SVE-002, SVE-007
 async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestResult<()> {
     let get_commit = || -> TestResult<Vec<u8>> {
         Ok(prost_bytes(&v1::GetCommitRequest {
@@ -367,8 +370,9 @@ async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestR
                 .ok_or_else(|| format!("{path} ({label}): the call was accepted"))?;
             assert_unauthenticated(&format!("{path} ({label}, grpc-timeout 1X)"), &status)?;
         }
-        // The restore RPCs refuse a missing credential before decoding; a
-        // presented credential is verified after the body selects the path.
+        // ADR-0394: the restore RPCs refuse a missing credential before
+        // decoding; a presented credential is verified after the body selects
+        // the path, so only the credential-free case is checked here.
         if label == "no credential" {
             for path in [
                 "/riffdb.v1.AdminService/RestoreOfflineBackup",
@@ -814,6 +818,9 @@ fn assert_unauthenticated(label: &str, status: &Status) -> TestResult<()> {
     }
     if !status.details().is_empty() {
         return Err(format!("{label}: UNAUTHENTICATED carries details").into());
+    }
+    if status.message() != UNAUTHENTICATED_MESSAGE {
+        return Err(format!("{label}: unexpected grpc-message {:?}", status.message()).into());
     }
     Ok(())
 }
