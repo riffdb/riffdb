@@ -71,14 +71,20 @@ by `SPEC.md`.
   member CA, does not match the target's recorded identity under the same
   rule with serverAuth in place of clientAuth, or is valid for another
   recorded member's identity. Binding MUST read the later by log id of the
-  applied and the pulled membership. A node that records no membership MUST
-  pull one from the endpoint and identity supplied at join, verifying the
-  server leaf under that rule, MUST record it only if it carries the supplied
-  cluster id and the node's own node id and identity, and MUST serve no
-  control RPC before recording it; `cluster init` MUST record its own
-  single-voter membership and pull nothing; a node whose control store
-  records membership MUST NOT pull and MUST refuse control RPCs as retryable
-  `UNAVAILABLE` until that store is loaded. `riffdb-config` MUST sign every
+  applied and the durable pulled membership. A node whose applied or durably
+  recorded membership is empty MUST pull, even if its log holds entries, by
+  sending `MembershipPull`, which only the leader MUST answer, to the endpoint
+  and identity supplied at join, verifying the server leaf under that rule. It
+  MUST accept the membership only if it carries the supplied cluster id,
+  records the leader and the node itself exactly as configured, has only https
+  endpoints, and does not make the leader's leaf valid for any other member it
+  records; it MUST write the accepted membership durably as
+  `ControlPulledMembershipV1` before serving any control RPC, and MUST
+  otherwise refuse with a typed outcome and serve nothing. After a restart
+  binding MUST read that record. `cluster init` MUST commit its own
+  single-voter entries and pull nothing. A node whose applied or durably
+  recorded membership is non-empty MUST NOT pull and MUST refuse control RPCs
+  as retryable `UNAVAILABLE` until its store is loaded. `riffdb-config` MUST sign every
   certificate it issues with `ring`, MUST NOT read entropy itself, and MUST be
   able to issue a member CA apart from the application CA and member leaves
   with exactly one subject alternative name, the given identity, serverAuth
@@ -109,11 +115,13 @@ by `SPEC.md`.
   the node's identity, each with a typed remedy. A reload whose new member CA
   bundle does not verify the node's own leaf MUST be refused and the last
   snapshot kept; otherwise reload MUST follow `NET-007` for inbound and
-  outbound connections. Removing a member MUST record its identity and removal
-  time in replicated control state. `cluster init`, `member add` and `member
-  replace` MUST refuse an identity that is not a canonical DNS name or IP
-  literal, that another member records, or that a removed member held until
-  90 days have passed since its removal. `riffdb tls issue` MUST issue a
+  outbound connections. Removing a member MUST add a
+  `ControlRetiredIdentityV1` (identity, removal time) to the membership
+  record, kept 90 days and at most 1024; a removal MUST be refused only when
+  1024 are held within that window, with rotating the member CA as the typed
+  remedy. `cluster init`, `member add` and `member replace` MUST refuse an
+  identity that is not a canonical DNS name or IP literal, that another
+  member records, or that a retired entry holds. `riffdb tls issue` MUST issue a
   member CA and member leaves through `CPC-023`'s issuance.
 - `CPC-026` (WP-984; `member_rotation_keeps_writes_and_removal_revokes_member_authority`):
   In real daemons with three voters and a learner, two rotations MUST each keep
