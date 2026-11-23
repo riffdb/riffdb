@@ -39033,3 +39033,63 @@ work_packages:
   human_review_triggers:
   - A source id is rewritten or rebound at promotion or re-attachment.
   - A columnar or vector projection is found to share the removed cache copy.
+
+- id: WP-995
+  name: Restore selector metadata, and restore authentication before the body is decoded
+  tier: surface
+  depends_on: [WP-990]
+  objective: Implement ADR-0394. Add the riffdb-restore-selector-bin entry and
+    RestoreSelectorV1, admit and verify RestoreOfflineBackup and
+    RestoreArchivedBackup from it in the ingress layer before the body is
+    decoded (ready, retry, recovery), require the decoded body to equal it, and
+    send it from the Rust client and so the CLI. It claims pending RSL-001 to
+    RSL-006 once ADR-0394's acceptance commit adds them to SPEC.
+  requirements: [API-001]
+  required_adrs: [ADR-0394, ADR-0391, ADR-0050, ADR-0203, ADR-0389]
+  allowed_paths:
+  - SPEC.md
+  - work_packages.yaml
+  - adr/README.md
+  - adr/0394-restore-selector-metadata-for-authentication-before-decoding.md
+  - crates/riffdb-proto/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-service/**
+  - crates/riffdb-server/**
+  - crates/riffdb-client-rust/**
+  - crates/riffdb-cli/**
+  - crates/riffdb-testkit-server/**
+  - fixtures/compatibility/operation-adapters-v1/riffdb-client-rust/client.rs.in
+  - fixtures/compatibility/public-adapter-freeze-v1.tsv
+  - fixtures/proto/**
+  - scripts/generate-operation-adapters
+  - tests/**
+  - docs/**
+  - release/**
+  deliverables:
+  - RestoreSelectorV1 and RESTORE_SELECTOR_METADATA_KEY in riffdb-proto, with the canonical V1 encoder, decoder, request derivation and golden vectors under fixtures/proto/.
+  - Restore pre-admission in crates/riffdb-api-grpc/src/server.rs running ADR-0394 decisions 2 to 4 before the body is decoded, with the handler taking the pre-admitted state and checking body-selector equality.
+  - RecoveryOfflineMaintenanceApplication::verify_restore_credential, RecoveryRestoreCredentialProof, and the daemon's read-only recovery verification per decision 5.
+  - The Rust client's two restore methods attaching the selector through scripts/generate-operation-adapters, the changed frozen client.rs.in, its refreshed freeze hash, and an unchanged CLI app.rs.
+  - The changed tests listed in ADR-0394 decision 9 and the real-daemon RED-then-GREEN tests proving RSL-001 to RSL-006.
+  - docs/reference/ERRORS.md, docs/backup-restore.md and a breaking release-notes entry, with WP-990's restore known-limitation text removed.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-995
+  - ./scripts/check-generated
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/handbook check
+  - ./scripts/ci-all
+  exit_gate: Over a real daemon in ready, retry and recovery mode, both restore
+    RPCs verify the credential on the path the selector selects before the body
+    is decoded, refuse every malformed selector identically before
+    authentication, refuse a body that differs from its selector, and the Rust
+    client and CLI restore end to end.
+  standing_design_tests:
+    interface_safety: The selector cannot skip or choose authentication or widen admission; the lifecycle picks the mode, the body must equal the selector, malformed selectors are refused identically in every mode, and a missing backup and a refused credential are indistinguishable. No client API lets a caller set or omit the selector.
+    scale: The selector is at most 180 bytes and parsed once; recovery verification opens at most the two read-only authorization snapshots the driver opens today, under the existing permits and recovery custody.
+  human_review_triggers:
+  - A restore RPC decodes its body, parses grpc-timeout, or returns a structural validation error before the credential is verified on the path the selector selects.
+  - A restore is admitted or authenticated for an operation id or input hash other than the one an admitted retry or recovery input names.
+  - Recovery mode fetches the current-database security context or calls the current-database authenticator.
+  - A selector refusal differs by lifecycle mode, database state, backup existence, or selector content.
+  - The selector value or any of its fields reaches a log, trace, metric, public error, or MCP text.
