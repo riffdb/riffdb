@@ -5249,6 +5249,9 @@ fields are frozen by WP-127 before WP-130 implements them.
 - `SVE-006`: An `app.v1` RPC rejected by the decoder or by conversion MUST still
   return its `ApplicationError` `InvalidRequest` envelope, byte for byte as
   before.
+- `SVE-007`: Over a real daemon, `RestoreOfflineBackup` and
+  `RestoreArchivedBackup` with no credential and a structurally invalid body
+  MUST return `UNAUTHENTICATED` with the fixed message and no details.
 
 ## 11.4 Limits
 

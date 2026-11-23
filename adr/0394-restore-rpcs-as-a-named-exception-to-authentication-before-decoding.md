@@ -1,15 +1,15 @@
 ---
 adr: "0394"
 title: Restore RPCs as a Named Exception to Authentication Before Decoding
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-23
-accepted: null
-acceptance: null
+accepted: 2026-11-23
+acceptance: 'maintainer, in session, 2026-11-23: exact text accepted as it stands at b5ec2b485'
 requires: [ADR-0391, ADR-0050, ADR-0203]
 amends: [ADR-0391]
 supersedes: []
-requirements: [API-001]
+requirements: [API-001, SVE-007]
 packages: [WP-990]
 # No deferred obligation. The one planned proof is pending requirement
 # SVE-007, owned by WP-990 and worded in decision 4; the acceptance commit
