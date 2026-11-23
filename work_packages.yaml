@@ -38434,6 +38434,61 @@ work_packages:
   human_review_triggers:
   - A control RPC becomes reachable without the replication permission or from a non-member.
   - A proto field change breaks a frozen fixture.
+  closure:
+    status: complete
+    completed_at: '2026-11-22'
+    requirements_satisfied: [REP-003]
+    evidence: ./scripts/acceptance --wp WP-982 (all pass but the two known environment
+      failures, zero_downtime_evolution without the TypeScript install and the
+      query-client step of check-generated under Node 26); tests/replication_control_plane.rs
+      (three daemons over verified TLS, REP-003 tagged); crates/riffdb-replication/tests/
+      control_transport.rs, slow_store_lease.rs and control_rpc_wire.rs;
+      fixtures/replication/control-rpc-v1.hex
+    decision: The Raft RPCs and the frontier report travel as riffdb.control.v1 messages
+      on the administrative replication listener, authenticated by verified TLS and the
+      replication permission and bound to the recorded membership; the binding implements
+      pre_vote and transfer_leader itself.
+    decisions_taken:
+    - The method table and size bounds live in riffdb-proto (ControlRpcMethodV1), so
+      riffdb-api-grpc does not depend on riffdb-replication (ADR-0387 decision 2); the
+      service is routed by hand with an opaque bounded codec and the server decodes each
+      request strictly, refusing bytes that do not re-encode identically.
+    - Bounds are 64 entries per append, 64 KiB per record, 1 KiB for every other request
+      and every response, and 4 x the membership maximum concurrent inbound requests at
+      both the endpoint and the binding; every outbound call is bounded by OpenRaft's
+      hard TTL and the frontier fan-out by the lease duration.
+    - api-grpc answers an unauthenticated caller UNAUTHENTICATED; every later refusal is
+      an in-band typed ControlRpcRefusalV1 (AUTHORIZATION_DENIED, FOREIGN_CLUSTER,
+      NOT_MEMBER, WRONG_TARGET, UNAVAILABLE, INVALID_REQUEST, OVERLOADED).
+    - Vote, pre-vote and transfer need a voter whose vote names the sender; append and
+      snapshot are refused from a learner; a frontier report needs a voter. Until the
+      binding's metrics load the membership reads empty and requests are refused as
+      NOT_MEMBER (fail closed).
+    - The control-plane endpoint is admitted whatever the node's data role, installed on
+      the graph first built in the process; a process configures at most one control
+      plane and a second database is refused at startup.
+    - Until WP-984 adds the configuration surface, only the riffdbd-control-plane-fixture
+      binary configures a control plane, from its environment; every other daemon opens
+      no control store and the endpoint refuses as not ready.
+    known_limitations:
+    - "Slow-store probe: a follower's vote was answered in about 280 ms because the vote
+      write queued behind a lagging 300 ms append on the store thread; under
+      election_timeout_min (400 ms) in the probe, but the vote path is not isolated from
+      append latency."
+    - Append conflict hints are not carried on the wire; a conflict costs OpenRaft its
+      backward probe.
+    - The peer's TLS client certificate is not bound to its member identity; membership
+      binding rests on the sender id plus the replication credential.
+    - Control RPCs are not audited.
+    - The frontier report never carries the prepared-cutover rank yet (prepared_cutover
+      is None); the field, its codec and fixtures exist.
+    - The plane's admission authority and vote cells are its own and are not yet read by
+      the commit coordinator.
+    follow_ups:
+    - WP-983 reads the prepared-cutover rank under the report lock and the close latch,
+      and binds the plane's cells to write admission.
+    - WP-984 adds the configuration, Helm and handbook surface and the control store's
+      lifetime across role transitions.
 
 - id: WP-983
   name: Bind write admission, frame fencing, designation and the lease to the control plane

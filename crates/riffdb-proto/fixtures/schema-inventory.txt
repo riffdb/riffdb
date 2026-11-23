@@ -5,6 +5,8 @@ files
     import riffdb/v1/value.proto
     import riffdb/v1/common.proto
   riffdb/control/v1/control_plane_v1.proto
+  riffdb/control/v1/control_rpc_v1.proto
+    import riffdb/control/v1/control_plane_v1.proto
   riffdb/storage/v1/application.proto
     import riffdb/storage/v1/common.proto
   riffdb/storage/v1/audit.proto
@@ -586,6 +588,19 @@ messages
     2 stale_count optional uint64
     3 stale_entity_count_threshold optional uint64
     4 slo_breached optional bool
+  riffdb.control.v1.ControlAppendAcceptedV1 fields=1
+    1 last_log_id optional .riffdb.control.v1.ControlLogIdV1
+  riffdb.control.v1.ControlAppendRequestV1 fields=5
+    1 peer optional .riffdb.control.v1.ControlPeerV1
+    2 vote optional .riffdb.control.v1.ControlVoteV1
+    3 prev_log_id optional .riffdb.control.v1.ControlLogIdV1
+    4 entries repeated .riffdb.control.v1.ControlLogEntryV1
+    5 leader_commit optional .riffdb.control.v1.ControlLogIdV1
+  riffdb.control.v1.ControlAppendResponseV1 fields=4
+    1 accepted optional .riffdb.control.v1.ControlAppendAcceptedV1 oneof=result
+    2 conflict optional .riffdb.control.v1.ControlLogIdV1 oneof=result
+    3 higher_vote optional .riffdb.control.v1.ControlVoteV1 oneof=result
+    4 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
   riffdb.control.v1.ControlBlankV1 fields=0
   riffdb.control.v1.ControlClusterInitV1 fields=4
     1 database_id optional bytes
@@ -605,9 +620,29 @@ messages
     2 transaction_sequence optional uint64
     3 history_incarnation optional uint64
     4 history_hash optional bytes
+  riffdb.control.v1.ControlFrontierReportRequestV1 fields=2
+    1 peer optional .riffdb.control.v1.ControlPeerV1
+    2 term optional uint64
+  riffdb.control.v1.ControlFrontierReportResponseV1 fields=2
+    1 report optional .riffdb.control.v1.ControlFrontierReportV1 oneof=result
+    2 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
+  riffdb.control.v1.ControlFrontierReportV1 fields=6
+    1 vote_term optional uint64
+    2 leadership_epoch optional uint64
+    3 transaction_sequence optional uint64
+    4 history_incarnation optional uint64
+    5 history_hash optional bytes
+    6 prepared_cutover optional .riffdb.control.v1.ControlPreparedCutoverRankV1
   riffdb.control.v1.ControlIdentityV1 fields=2
     1 node_id optional uint64
     2 cluster_id optional bytes
+  riffdb.control.v1.ControlInstallSnapshotRequestV1 fields=3
+    1 peer optional .riffdb.control.v1.ControlPeerV1
+    2 vote optional .riffdb.control.v1.ControlVoteV1
+    3 snapshot optional .riffdb.control.v1.ControlSnapshotV1
+  riffdb.control.v1.ControlInstallSnapshotResponseV1 fields=2
+    1 vote optional .riffdb.control.v1.ControlVoteV1 oneof=result
+    2 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
   riffdb.control.v1.ControlLogEntryV1 fields=7
     1 term optional uint64
     2 index optional uint64
@@ -628,6 +663,13 @@ messages
   riffdb.control.v1.ControlMembershipV1 fields=2
     1 configurations repeated .riffdb.control.v1.ControlVoterConfigurationV1
     2 members repeated .riffdb.control.v1.ControlMemberV1
+  riffdb.control.v1.ControlPeerV1 fields=3
+    1 cluster_id optional bytes
+    2 sender_node_id optional uint64
+    3 target_node_id optional uint64
+  riffdb.control.v1.ControlPreparedCutoverRankV1 fields=2
+    1 attempt optional uint64
+    2 cutover_hash optional bytes
   riffdb.control.v1.ControlReplicationPolicyV1 fields=3
     1 mode optional .riffdb.control.v1.ControlAcknowledgementModeV1
     2 acknowledgement_count optional uint32
@@ -645,6 +687,35 @@ messages
     6 designation_log_id optional .riffdb.control.v1.ControlLogIdV1
     7 designation optional .riffdb.control.v1.ControlDesignatePrimaryV1
     8 refused_entries optional uint64
+  riffdb.control.v1.ControlTransferAcceptedV1 fields=0
+  riffdb.control.v1.ControlTransferLeaderRequestV1 fields=4
+    1 peer optional .riffdb.control.v1.ControlPeerV1
+    2 from_leader optional .riffdb.control.v1.ControlVoteV1
+    3 to_node_id optional uint64
+    4 last_log_id optional .riffdb.control.v1.ControlLogIdV1
+  riffdb.control.v1.ControlTransferLeaderResponseV1 fields=4
+    1 accepted optional .riffdb.control.v1.ControlTransferAcceptedV1 oneof=result
+    2 vote_changed optional .riffdb.control.v1.ControlTransferVoteChangedV1 oneof=result
+    3 log_not_flushed optional .riffdb.control.v1.ControlTransferLogNotFlushedV1 oneof=result
+    4 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
+  riffdb.control.v1.ControlTransferLogNotFlushedV1 fields=2
+    1 expected optional .riffdb.control.v1.ControlLogIdV1
+    2 actual optional .riffdb.control.v1.ControlLogIdV1
+  riffdb.control.v1.ControlTransferVoteChangedV1 fields=2
+    1 expected optional .riffdb.control.v1.ControlVoteV1
+    2 actual optional .riffdb.control.v1.ControlVoteV1
+  riffdb.control.v1.ControlVoteReplyV1 fields=3
+    1 vote optional .riffdb.control.v1.ControlVoteV1
+    2 vote_granted optional bool
+    3 last_log_id optional .riffdb.control.v1.ControlLogIdV1
+  riffdb.control.v1.ControlVoteRequestV1 fields=4
+    1 peer optional .riffdb.control.v1.ControlPeerV1
+    2 vote optional .riffdb.control.v1.ControlVoteV1
+    3 last_log_id optional .riffdb.control.v1.ControlLogIdV1
+    4 leadership_transfer_from optional .riffdb.control.v1.ControlVoteV1
+  riffdb.control.v1.ControlVoteResponseV1 fields=2
+    1 reply optional .riffdb.control.v1.ControlVoteReplyV1 oneof=result
+    2 refusal optional .riffdb.control.v1.ControlRpcRefusalV1 oneof=result
   riffdb.control.v1.ControlVoteV1 fields=3
     1 term optional uint64
     2 node_id optional uint64
@@ -3746,6 +3817,15 @@ enums
     0 CONTROL_MEMBER_ROLE_V1_UNSPECIFIED
     1 CONTROL_MEMBER_ROLE_V1_VOTER
     2 CONTROL_MEMBER_ROLE_V1_LEARNER
+  riffdb.control.v1.ControlRpcRefusalV1 values=8
+    0 CONTROL_RPC_REFUSAL_V1_UNSPECIFIED
+    1 CONTROL_RPC_REFUSAL_V1_AUTHORIZATION_DENIED
+    2 CONTROL_RPC_REFUSAL_V1_FOREIGN_CLUSTER
+    3 CONTROL_RPC_REFUSAL_V1_NOT_MEMBER
+    4 CONTROL_RPC_REFUSAL_V1_WRONG_TARGET
+    5 CONTROL_RPC_REFUSAL_V1_UNAVAILABLE
+    6 CONTROL_RPC_REFUSAL_V1_INVALID_REQUEST
+    7 CONTROL_RPC_REFUSAL_V1_OVERLOADED
   riffdb.storage.v1.ActorKindV1 values=4
     0 ACTOR_KIND_UNSPECIFIED
     1 ACTOR_KIND_HUMAN
