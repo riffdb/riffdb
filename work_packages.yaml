@@ -38869,10 +38869,30 @@ work_packages:
       passed; after the change all pass. SVE-005 is ./scripts/check-structural-validation-vectors
       and --self-test, wired into ./scripts/ci-all, decoding
       fixtures/proto/structural-validation-vectors-v1.txt with protoc. check-requirement-coverage
-      and check-adr-obligations pass.
-    decision: Every structural rejection on a riffdb.v1 RPC returns the one fixed Validation
-      error (one InvalidValue issue, root path) from structural_validation_status(), after
-      authentication, database selection and readiness admission; riffdb.app.v1 RPCs keep
+      and check-adr-obligations pass. Review fixes (NEEDS CHANGES, maintainer ruling
+      2026-11-22 to comply with ADR-0391 as written) are RED then GREEN in the same target.
+      On the pre-fix code the ordering group failed (GetCommit with no credential and
+      grpc-timeout 1X returned INVALID_ARGUMENT "request validation failed"), the session
+      group failed (an Open stream with no first message returned the details-free
+      INVALID_ARGUMENT), and the replication group failed (grpc-message "invalid epoch vote
+      request"); after the fix all eight groups pass. The new cases cover unauthenticated and
+      bogus-bearer calls with grpc-timeout 1X on GetCommit, Execute, ApplyContractMigration,
+      CreateCapability, WatchNamedQuery, StreamEventConsumer and session Open (all
+      UNAUTHENTICATED); CreateCapability with a bogus bearer and modes 99 and 0
+      (UNAUTHENTICATED); an authenticated Health rejected with 1X and served with 5S;
+      StreamEventConsumer with maximum_wait_nanos 0; five session establishment and three
+      in-session cases; and malformed epoch-vote and changelog requests. After the review
+      fixes ./scripts/acceptance --wp WP-990 --base f26f5c2e3 passes 17 of 20 steps, the same
+      three environment-only failures; nextest runs 7184 tests and 7182 pass, the second
+      failure being online_migration_cutover_matrix
+      promotion_mid_backfill::a_promoted_primary_runs_an_online_migration_online_and_keeps_serving
+      under full-suite load, which passed in the preceding full run and four isolated reruns.
+    decision: Every structural rejection on a riffdb.v1 RPC, including the application
+      session and replication RPCs, returns the one fixed Validation error (one InvalidValue
+      issue, root path) from structural_validation_status(). On an authenticated RPC the
+      credential is verified before grpc-timeout is parsed or the body decoded; the
+      unauthenticated Health probe, bootstrap CreateCapability, the two restore RPCs and the
+      two replication RPCs examine the body before verifying a presented credential, as docs/reference/ERRORS.md states. riffdb.app.v1 RPCs keep
       their InvalidRequest envelope byte for byte.
     decisions_taken:
     - The maintainer approved on 2026-11-22 widening WP-990's allowed_paths by exactly one
@@ -38893,11 +38913,33 @@ work_packages:
     - docs/architecture/STRUCTURAL-VALIDATION-PENDING-REQUIREMENTS.md is marked superseded by
       SPEC.md, as its acceptance-commit mechanics anticipate; its requirement text is
       unchanged.
+    - Pre-admission reads the transport peer for the bootstrap check by cloning the HTTP
+      request extensions into a probe tonic::Request (http_peer), so bootstrap
+      CreateCapability can check the loopback peer and token form before decoding.
+    - StreamChangelog and RequestReplicationEpochVote keep their shape-before-credentials
+      order, which crates/riffdb-server replication_tls_rejects_bad_credentials_and_preserves_typed_terminal_refusals
+      pins (zero authentications for malformed and oversized requests). Pre-admission checks
+      only credential presence and no longer parses grpc-timeout; the handlers parse it after
+      authentication.
+    - The unauthenticated Health probe no longer parses grpc-timeout, which it never used;
+      authenticated Health parses it after authentication.
+    - The WatchNamedQuery grpc-timeout case is discriminated by the Health 1X/5S control on
+      the same pre-admission path; a succeeding WatchNamedQuery control would need a live
+      query module, which no budget fixture defines.
     hazards:
-    - The real-daemon test cannot show that the malformed grpc-timeout, rather than the
-      service, caused the WatchNamedQuery rejection, because the service answers an unknown
-      reactive module with the same root InvalidValue validation error; the parser has its
-      own unit test (grpc_timeout_parser_is_exact_and_bounded).
+    - ADR-0391 decision 4 is not met for RestoreOfflineBackup and RestoreArchivedBackup with
+      a presented but invalid credential. They choose how to verify the credential (ready
+      database, admitted restore retry, or recovery mode with no current-database security
+      context) from the operation id and input hash in the body, so conversion runs before
+      verification, as it did before WP-990. Changing that needs a human decision.
+    - ADR-0391 decision 4 is likewise not met for StreamChangelog and
+      RequestReplicationEpochVote with a presented but invalid credential. An existing
+      riffdb-server test requires wire bounds and shape to be checked before credentials or
+      source access; authenticating first (tried, then reverted) fails it. Which order wins
+      needs a human decision.
+    - Bootstrap CreateCapability verifies the bootstrap token against the stored digest only
+      when the request commits; before decoding, pre-admission checks the loopback peer and
+      the token's canonical form, so a well-formed wrong token reaches body validation.
     - Raw gRPC callers that matched the old messages "invalid protobuf message" or "request
       failed structural validation" break; the release notes state this.
 
