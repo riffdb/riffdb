@@ -589,6 +589,10 @@ impl riffdb_replication::rpc::ControlPeerIdentity for Either {
             .into_iter()
             .any(|id| Identity::of(id).0 == tls_identity)
     }
+
+    fn subject_name_accepts(&self, tls_identity: &str) -> bool {
+        self.is_valid_for(tls_identity)
+    }
 }
 
 /// ADR-0393 decision 5: a node with neither an applied nor an initial

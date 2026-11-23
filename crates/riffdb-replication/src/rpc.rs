@@ -307,8 +307,16 @@ pub trait ControlPeerTransport: Send + Sync + 'static {
 /// only when this identity is valid for the TLS identity recorded for the
 /// member it claims to come from.
 pub trait ControlPeerIdentity: Send + Sync {
-    /// Whether the caller's verified certificate is valid for `tls_identity`.
+    /// Whether the caller's verified certificate names exactly
+    /// `tls_identity`, the identity recorded for the member it claims to be.
     fn is_valid_for(&self, tls_identity: &str) -> bool;
+
+    /// Whether the library's subject-name check accepts the caller's
+    /// verified certificate for `tls_identity`, another recorded member's
+    /// identity, a wildcard entry included. A caller it accepts for another
+    /// member binds to nobody (ADR-0393 decision 3). An identity the check
+    /// cannot read counts as accepted.
+    fn subject_name_accepts(&self, tls_identity: &str) -> bool;
 }
 
 /// The node's durable received frontier, read for a frontier report.

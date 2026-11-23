@@ -9,9 +9,13 @@
 //! joiner hears only its initial voters' appends until it applies a
 //! membership recording it, a restart before then replaces its initial
 //! membership, and after then it is never read again. A node whose own leaf
-//! lasts more than 90 days does not start. Member certificates are issued
-//! when the test runs. Every wait reads the daemons' own observation lines or
-//! typed answers within a deadline, never a timer.
+//! lasts more than 90 days, or that the subject-name check accepts for another
+//! member, does not start. A request past its deadline is refused before
+//! authentication, a leaf that expires after its handshake is refused, and
+//! the application listener does not serve the control service. Member
+//! certificates are issued when the test runs. Every wait reads the daemons'
+//! own observation lines, typed answers or the clock within a deadline, never
+//! a timer.
 // req: REP-003, CPC-021, CPC-022, CPC-023
 
 #[allow(dead_code)]
@@ -69,6 +73,12 @@ struct Leaf {
 /// all issued now.
 struct Certificates {
     ca: PathBuf,
+    /// The member CA's certificate and key, to issue a leaf mid-test.
+    authority: IssuedTlsIdentityPem,
+    /// Node 2's own name and `*.example.com`, which covers every member.
+    own_and_wildcard: Leaf,
+    /// Node 3's own name and `*.example.com`.
+    own_and_wildcard_3: Leaf,
     nodes: [Leaf; 3],
     wildcard: Leaf,
     common_name_only: Leaf,
@@ -116,8 +126,20 @@ fn issue(fixture: &Fixture) -> Certificates {
         .unwrap()
     };
     let ca_path = fixture.write_protected("member-ca.crt", ca.certificate_pem().as_bytes());
+    let own_and_wildcard = |id| {
+        shaped(
+            &identity(id),
+            vec![
+                MemberLeafName::Dns(identity(id)),
+                MemberLeafName::Dns("*.example.com".to_owned()),
+            ],
+            now + 86_400,
+        )
+    };
     Certificates {
         ca: ca_path,
+        own_and_wildcard: write(fixture, "own-and-wildcard-2", &own_and_wildcard(2)),
+        own_and_wildcard_3: write(fixture, "own-and-wildcard-3", &own_and_wildcard(3)),
         nodes: [1, 2, 3].map(|id| write(fixture, &format!("node-{id}"), &member(id))),
         wildcard: write(
             fixture,
@@ -178,6 +200,7 @@ fn issue(fixture: &Fixture) -> Certificates {
                 now + 180 * 86_400,
             ),
         ),
+        authority: ca,
     }
 }
 
@@ -278,17 +301,14 @@ enum Outcome {
     Refused,
 }
 
-/// One frontier report request to node `called`'s cluster listener at port
-/// `cluster` from member `sender`, presenting `leaf` and `token` when given.
-async fn frontier_report(
+/// A channel to node `called`'s cluster listener at port `cluster`,
+/// presenting `leaf` when given, or `None` when the listener refused it.
+async fn connect(
     certificates: &Certificates,
     called: u64,
     cluster: u16,
     leaf: Option<&Leaf>,
-    token: Option<&str>,
-    sender: u64,
-    target: u64,
-) -> Outcome {
+) -> Option<tonic::transport::Channel> {
     use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
     let mut tls = ClientTlsConfig::new()
         .domain_name(identity(called))
@@ -301,7 +321,7 @@ async fn frontier_report(
             std::fs::read(&leaf.key).unwrap(),
         ));
     }
-    let Ok(channel) = Endpoint::from_shared(format!("https://127.0.0.1:{cluster}"))
+    Endpoint::from_shared(format!("https://127.0.0.1:{cluster}"))
         .unwrap()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -309,21 +329,33 @@ async fn frontier_report(
         .unwrap()
         .connect()
         .await
-    else {
-        return Outcome::Refused;
-    };
-    let mut grpc = tonic::client::Grpc::new(channel);
-    if grpc.ready().await.is_err() {
-        return Outcome::Refused;
-    }
-    let mut request = tonic::Request::new(ControlFrontierReportRequestV1 {
+        .ok()
+}
+
+fn report_request(sender: u64, target: u64) -> ControlFrontierReportRequestV1 {
+    ControlFrontierReportRequestV1 {
         peer: Some(ControlPeerV1 {
             cluster_id: CLUSTER.to_vec(),
             sender_node_id: sender,
             target_node_id: target,
         }),
         term: 0,
-    });
+    }
+}
+
+/// One frontier report request on `channel` from member `sender`,
+/// presenting `token` when given.
+async fn report_on(
+    channel: tonic::transport::Channel,
+    token: Option<&str>,
+    sender: u64,
+    target: u64,
+) -> Outcome {
+    let mut grpc = tonic::client::Grpc::new(channel);
+    if grpc.ready().await.is_err() {
+        return Outcome::Refused;
+    }
+    let mut request = tonic::Request::new(report_request(sender, target));
     request.metadata_mut().insert(
         riffdb_proto::DATABASE_METADATA_KEY,
         "default".parse().unwrap(),
@@ -360,28 +392,147 @@ async fn frontier_report(
     }
 }
 
+/// One frontier report request to node `called`'s cluster listener at port
+/// `cluster` from member `sender`, presenting `leaf` and `token` when given.
+async fn frontier_report(
+    certificates: &Certificates,
+    called: u64,
+    cluster: u16,
+    leaf: Option<&Leaf>,
+    token: Option<&str>,
+    sender: u64,
+    target: u64,
+) -> Outcome {
+    match connect(certificates, called, cluster, leaf).await {
+        Some(channel) => report_on(channel, token, sender, target).await,
+        None => Outcome::Refused,
+    }
+}
+
+/// The gRPC status of one frontier report request sent with `grpc-timeout:
+/// 0n` and no credential to node `called`'s cluster listener, under `leaf`.
+/// Sent over plain HTTP/2: a tonic client enforces the same timeout locally
+/// and would never let the request reach the server.
+async fn status_past_deadline(
+    certificates: &Certificates,
+    called: u64,
+    cluster: u16,
+    leaf: &Leaf,
+) -> tonic::Code {
+    use http_body_util::BodyExt as _;
+    use rustls_pki_types::pem::PemObject as _;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use tokio_rustls::rustls;
+    use tonic_prost::prost::Message as _;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(&certificates.ca).unwrap())
+        .unwrap();
+    let chain = CertificateDer::pem_file_iter(&leaf.certificate)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(&leaf.key).unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(chain, key)
+    .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", cluster))
+        .await
+        .unwrap();
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+        .connect(ServerName::try_from(identity(called)).unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(tls),
+    )
+    .await
+    .unwrap();
+    let driver = tokio::spawn(connection);
+    let message = report_request(2, called).encode_to_vec();
+    let mut frame = vec![0_u8];
+    frame.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&message);
+    let request = tonic::codegen::http::Request::post(format!(
+        "https://{}{}",
+        identity(called),
+        ControlRpcMethodV1::FrontierReport.path()
+    ))
+    .header("content-type", "application/grpc")
+    .header("te", "trailers")
+    .header("grpc-timeout", "0n")
+    .header(riffdb_proto::DATABASE_METADATA_KEY, "default")
+    .body(http_body_util::Full::new(tonic::codegen::Bytes::from(
+        frame,
+    )))
+    .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(10), sender.send_request(request))
+        .await
+        .expect("an answer within the fixture budget")
+        .unwrap();
+    let headers = response.headers().clone();
+    let trailers = tokio::time::timeout(Duration::from_secs(10), response.into_body().collect())
+        .await
+        .expect("a complete answer within the fixture budget")
+        .unwrap()
+        .trailers()
+        .cloned()
+        .unwrap_or_default();
+    driver.abort();
+    let status = headers
+        .get("grpc-status")
+        .or_else(|| trailers.get("grpc-status"))
+        .expect("a gRPC status")
+        .to_str()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    tonic::Code::from_i32(status)
+}
+
+/// The status a control-plane request gets on node `name`'s application
+/// listener, which does not serve the control service.
+async fn status_on_application_listener(fixture: &Fixture, name: &str) -> tonic::Code {
+    let mut grpc = tonic::client::Grpc::new(fixture.channel(name).await);
+    grpc.ready().await.unwrap();
+    let response: Result<tonic::Response<ControlFrontierReportResponseV1>, _> = grpc
+        .unary(
+            tonic::Request::new(report_request(2, 1)),
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                ControlRpcMethodV1::FrontierReport.path(),
+            ),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await;
+    response
+        .expect_err("the application listener serves no control RPC")
+        .code()
+}
+
 fn refused_as(refusal: ControlRpcRefusalV1) -> Outcome {
     Outcome::Answered(control_frontier_report_response_v1::Result::Refusal(
         refusal as i32,
     ))
 }
 
-/// Waits for `process`'s closed `failed` observation: its plane never ran.
-fn expect_failed(process: &ChildProcessController, deadline: Instant) {
+/// Whether `process`'s control plane started: true at its `started`
+/// observation, false at its closed `failed` one.
+fn plane_started(process: &ChildProcessController, deadline: Instant) -> bool {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            !remaining.is_zero(),
-            "timed out waiting for a refused start"
-        );
+        assert!(!remaining.is_zero(), "the plane neither started nor failed");
         match process.wait_for_readiness("riffdb", remaining) {
-            Ok(line) if line == format!("{OBSERVED}\tfailed") => return,
-            Ok(line) => assert!(
-                !line.starts_with(&format!("{OBSERVED}\tstarted")),
-                "a plane started: {line}"
-            ),
-            Err(ChildProcessError::UnexpectedReadiness) => {}
-            Err(error) => panic!("waiting for a refused start: {error:?}"),
+            Ok(line) if line == format!("{OBSERVED}\tfailed") => return false,
+            Ok(line) if line.starts_with(&format!("{OBSERVED}\tstarted")) => return true,
+            Ok(_) | Err(ChildProcessError::UnexpectedReadiness) => {}
+            Err(error) => panic!("waiting for the plane: {error:?}"),
         }
     }
 }
@@ -488,8 +639,29 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         None,
         Some(&added),
     );
-    expect_failed(&long_lived, deadline);
+    assert!(
+        !plane_started(&long_lived, deadline),
+        "a node whose own leaf lasts 180 days started its plane"
+    );
     stop(&mut long_lived);
+    // Nor one whose own leaf the subject-name check accepts for another
+    // member: `*.example.com` covers every member's identity.
+    let mut covering = spawn(
+        &fixture,
+        &certificates,
+        &certificates.own_and_wildcard_3,
+        "second",
+        3,
+        cluster(3),
+        Some("follower"),
+        None,
+        Some(&added),
+    );
+    assert!(
+        !plane_started(&covering, deadline),
+        "a node whose own leaf a wildcard makes valid for other members started its plane"
+    );
+    stop(&mut covering);
 
     let mut follower = spawn(
         &fixture,
@@ -673,10 +845,63 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         call!(node_2, Some("not-a-token"), 2, 1).await,
         Outcome::Status(tonic::Code::Unauthenticated)
     );
+    // Authorisation comes before member binding: an application credential
+    // is refused whatever leaf it arrives under.
+    for (leaf, what) in [
+        (node(2), "the sender's leaf"),
+        (node(3), "another member's leaf"),
+        (&certificates.wildcard, "a wildcard leaf"),
+    ] {
+        assert_eq!(
+            call!(Some(leaf), Some(&application), 2, 1).await,
+            refused_as(ControlRpcRefusalV1::AuthorizationDenied),
+            "an application credential under {what}"
+        );
+    }
+    // The deadline comes before authentication: a request already past it is
+    // refused as DEADLINE_EXCEEDED, although it carries no credential.
     assert_eq!(
-        call!(node_2, Some(&application), 2, 1).await,
-        refused_as(ControlRpcRefusalV1::AuthorizationDenied),
-        "an application credential is not a replication credential"
+        status_past_deadline(&certificates, 1, cluster(1), node(2)).await,
+        tonic::Code::DeadlineExceeded
+    );
+    // The application listener does not serve the control service.
+    assert_eq!(
+        status_on_application_listener(&fixture, "primary").await,
+        tonic::Code::Unimplemented
+    );
+    // A leaf valid at its connection's handshake but expired by the time of
+    // a later request on that connection is refused as unauthenticated.
+    let short_lived = {
+        let not_after = now() + 5;
+        let issued = issue_member_leaf(
+            &SystemRandom::new(),
+            &certificates.authority,
+            &TlsServerIdentity::parse(&identity(2)).unwrap(),
+            now() - 60,
+            not_after,
+        )
+        .unwrap();
+        (write(&fixture, "short-lived", &issued), not_after)
+    };
+    let channel = connect(&certificates, 1, cluster(1), Some(&short_lived.0))
+        .await
+        .expect("a handshake while the leaf is valid");
+    assert!(matches!(
+        report_on(channel.clone(), Some(&replication), 2, 1).await,
+        Outcome::Answered(control_frontier_report_response_v1::Result::Report(_))
+    ));
+    // Wait on the clock, not a timer: until the leaf's notAfter has passed.
+    let mut clock = tokio::time::interval(Duration::from_millis(100));
+    while now() <= short_lived.1 {
+        assert!(
+            Instant::now() < deadline,
+            "the short-lived leaf never expired"
+        );
+        clock.tick().await;
+    }
+    assert_eq!(
+        report_on(channel, Some(&replication), 2, 1).await,
+        Outcome::Status(tonic::Code::Unauthenticated)
     );
     // A leaf names only the member its one exact name records; a leaf
     // valid for more than 90 days names nobody.
@@ -685,6 +910,11 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
         (&certificates.wildcard, 2, "a wildcard leaf"),
         (&certificates.common_name_only, 2, "a common-name-only leaf"),
         (&certificates.two_members, 2, "a leaf naming two members"),
+        (
+            &certificates.own_and_wildcard,
+            2,
+            "a leaf naming the sender and a wildcard covering the others",
+        ),
         (&certificates.long_lived, 3, "a leaf valid for 180 days"),
     ] {
         assert_eq!(

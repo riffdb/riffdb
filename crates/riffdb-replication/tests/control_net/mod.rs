@@ -77,6 +77,10 @@ impl riffdb_replication::rpc::ControlPeerIdentity for Identity {
     fn is_valid_for(&self, tls_identity: &str) -> bool {
         self.0 == tls_identity
     }
+
+    fn subject_name_accepts(&self, tls_identity: &str) -> bool {
+        self.0 == tls_identity
+    }
 }
 
 pub(crate) fn designation() -> ControlDesignationRequest {

@@ -2291,14 +2291,15 @@ impl GrpcApplication {
                     ..PreAdmittedState::default()
                 });
             }
-            _ if riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some() => {
-                if !self.replication_confidential {
-                    return Err(Status::permission_denied(
-                        "replication requires a confidential connection",
-                    ));
-                }
-                let _ = self.limits.deadline(&metadata)?;
-                let _ = retain_normal_request_credential(&metadata)?;
+            // ADR-0393 decision 4: the control service itself checks the
+            // verified leaf, then the deadline, then the credential, so none
+            // of them is checked here out of that order.
+            _ if !self.replication_confidential
+                && riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some() =>
+            {
+                return Err(Status::permission_denied(
+                    "replication requires a confidential connection",
+                ));
             }
             _ => {}
         }

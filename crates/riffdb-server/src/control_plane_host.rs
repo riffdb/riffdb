@@ -305,6 +305,10 @@ impl ControlPeerIdentity for PeerCertificate {
     fn is_valid_for(&self, tls_identity: &str) -> bool {
         member_tls::names_exactly(self.0.der(), tls_identity)
     }
+
+    fn subject_name_accepts(&self, tls_identity: &str) -> bool {
+        member_tls::subject_name_accepts(self.0.der(), tls_identity)
+    }
 }
 
 impl ControlPlaneRpcHandler for ControlPlaneEndpoint {

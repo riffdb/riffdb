@@ -195,34 +195,42 @@ where
                 Ok(response)
             });
         };
-        struct ControlSvc(GrpcApplication, ControlRpcMethodV1);
+        struct ControlSvc(GrpcApplication, ControlRpcMethodV1, Instant);
         impl tonic::server::UnaryService<Vec<u8>> for ControlSvc {
             type Response = Vec<u8>;
             type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
 
             fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
-                let (app, method) = (self.0.clone(), self.1);
-                Box::pin(async move { app.handle_control_rpc(method, request).await })
+                let (app, method, deadline) = (self.0.clone(), self.1, self.2);
+                Box::pin(async move { app.handle_control_rpc(method, deadline, request).await })
             }
         }
         let app = self.application.clone();
+        // (a) and (b) run on the request head, before its body is read, so a
+        // request already past its deadline is answered without any work.
+        let checked = app.control_preflight(&req);
         Box::pin(async move {
+            let deadline = match checked {
+                Ok(deadline) => deadline,
+                Err(status) => return Ok(status.into_http()),
+            };
             let request_limit = method.max_request_bytes();
             let response_limit = method.max_response_bytes();
             let mut grpc =
                 tonic::server::Grpc::new(BoundedBytesCodec::new(request_limit, response_limit))
                     .apply_max_message_size_config(Some(request_limit), Some(response_limit));
-            Ok(grpc.unary(ControlSvc(app, method), req).await)
+            Ok(grpc.unary(ControlSvc(app, method, deadline), req).await)
         })
     }
 }
 
 impl GrpcApplication {
-    async fn handle_control_rpc(
+    /// Checks (a) and (b) of ADR-0393 decision 4 on a request head and
+    /// returns its deadline.
+    fn control_preflight<B>(
         &self,
-        method: ControlRpcMethodV1,
-        request: Request<Vec<u8>>,
-    ) -> Result<Response<Vec<u8>>, Status> {
+        request: &tonic::codegen::http::Request<B>,
+    ) -> Result<Instant, Status> {
         if !self.replication_confidential {
             return Err(Status::permission_denied(
                 "replication requires a confidential connection",
@@ -231,14 +239,37 @@ impl GrpcApplication {
         // (a) A control RPC is bound to a member's certificate, never to a
         // credential alone: a connection without a verified leaf is refused
         // before anything else is read.
+        if request
+            .extensions()
+            .get::<VerifiedPeerCertificate>()
+            .is_none()
+        {
+            return Err(unauthenticated());
+        }
+        // (b) The deadline: the earlier of the caller's and the server's
+        // bound (the bound alone if none is sent). A request already past it
+        // is refused before any lookup or authentication.
+        let deadline = self
+            .limits
+            .deadline(&MetadataMap::from_headers(request.headers().clone()))?;
+        if deadline <= Instant::now() {
+            return Err(control_deadline_exceeded());
+        }
+        Ok(deadline)
+    }
+
+    async fn handle_control_rpc(
+        &self,
+        method: ControlRpcMethodV1,
+        deadline: Instant,
+        request: Request<Vec<u8>>,
+    ) -> Result<Response<Vec<u8>>, Status> {
         let peer = request
             .extensions()
             .get::<VerifiedPeerCertificate>()
             .cloned()
             .ok_or_else(unauthenticated)?;
         let (metadata, _, message) = split_request(request);
-        // (b) The deadline.
-        let deadline = self.limits.deadline(&metadata)?;
         let lifecycle = self.select_lifecycle(&metadata)?;
         let handler = lifecycle
             .admit_control_plane()
@@ -258,9 +289,13 @@ impl GrpcApplication {
             handler.handle_control_rpc(principal, peer, method, message),
         )
         .await
-        .map_err(|_| status_from_public_error(&PublicError::storage_unavailable()))?;
+        .map_err(|_| control_deadline_exceeded())?;
         Ok(Response::new(response))
     }
+}
+
+fn control_deadline_exceeded() -> Status {
+    Status::deadline_exceeded(crate::error::DEADLINE_EXCEEDED_MESSAGE)
 }
 
 /// Wire-only control-plane client. Construction does not certify transport

@@ -421,31 +421,83 @@ fn cryptography_is_nameable_only_by_reviewed_transport_manifests_and_server_sour
     }
     // ADR-0393 decision 11: riffdb-config issues certificates, so it names
     // ring for signatures, key-identifier digests and the caller's random
-    // source, and nothing else of the TLS stack.
+    // source, by these paths only, and nothing else of the TLS stack.
     let config_root = workspace.join("crates").join("riffdb-config");
     let manifest = std::fs::read_to_string(config_root.join("Cargo.toml"))
         .expect("read riffdb-config manifest");
-    let dependencies = manifest
-        .split_once("[dependencies]")
-        .and_then(|(_, rest)| rest.split_once("\n[").map(|(dependencies, _)| dependencies))
-        .expect("riffdb-config dependencies");
-    for forbidden in ["rustls", "tls-ring", "webpki"] {
-        assert!(
-            !dependencies.contains(forbidden),
-            "riffdb-config named TLS dependency `{forbidden}`"
-        );
-    }
-    assert!(dependencies.contains("ring = { version = \"=0.17.14\", default-features = false }"));
-    for (path, source) in rust_sources(&config_root.join("src")) {
+    let mut section = "";
+    let mut ring_declared = 0_usize;
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            section = trimmed;
+            continue;
+        }
+        // Tests may verify issued chains with the TLS stack's own verifier,
+        // and tool metadata only names those test dependencies.
+        if trimmed.starts_with('#')
+            || section.ends_with("dev-dependencies]")
+            || section.starts_with("[package.metadata.")
+        {
+            continue;
+        }
         for forbidden in [
-            "rustls::",
-            "tokio_rustls::",
-            "ring::aead",
-            "ring::agreement",
+            "rustls",
+            "tls-ring",
+            "webpki",
+            "openssl",
+            "aws-lc",
+            "native-tls",
         ] {
+            assert!(
+                !trimmed.contains(forbidden),
+                "riffdb-config manifest {section} names `{forbidden}`"
+            );
+        }
+        if trimmed.starts_with("ring") {
+            assert_eq!(
+                (section, trimmed),
+                (
+                    "[dependencies]",
+                    "ring = { version = \"=0.17.14\", default-features = false }"
+                ),
+                "riffdb-config declares ring only as its reviewed dependency"
+            );
+            ring_declared += 1;
+        }
+    }
+    assert_eq!(ring_declared, 1);
+    const RING_PATHS: [&str; 7] = [
+        "ring::rand::SystemRandom",
+        "ring::rand::SecureRandom",
+        "ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING",
+        "ring::signature::EcdsaKeyPair",
+        "ring::signature::KeyPair",
+        "ring::digest::digest",
+        "ring::digest::SHA256",
+    ];
+    let path_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b':';
+    for (path, source) in rust_sources(&config_root.join("src")) {
+        for forbidden in ["rustls::", "tokio_rustls::", "webpki::"] {
             assert!(
                 !source.contains(forbidden),
                 "riffdb-config source {} named `{forbidden}`",
+                path.display()
+            );
+        }
+        let bytes = source.as_bytes();
+        for (at, _) in source.match_indices("ring::") {
+            if at > 0 && path_byte(bytes[at - 1]) {
+                continue;
+            }
+            let end = bytes[at..]
+                .iter()
+                .position(|byte| !path_byte(*byte))
+                .map_or(bytes.len(), |length| at + length);
+            let named = &source[at..end];
+            assert!(
+                RING_PATHS.contains(&named),
+                "riffdb-config source {} names `{named}`; only {RING_PATHS:?} are reviewed",
                 path.display()
             );
         }

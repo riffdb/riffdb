@@ -1,7 +1,8 @@
 //! Member identity over TLS (ADR-0393 decisions 3 and 6): a certificate
 //! names a member only by an exact subject-alternative-name match with the
-//! TLS identity recorded for it, and binds to a member only when it names no
-//! other recorded member.
+//! TLS identity recorded for it, and binds to a member only when
+//! rustls-webpki's subject-name check accepts it for no other recorded
+//! member's identity, a wildcard entry included.
 //!
 //! Both directions apply the same rule: inbound, the caller's verified client
 //! leaf must name the member its request claims to come from; outbound, the
@@ -111,10 +112,27 @@ pub(super) fn names_exactly(der: &[u8], tls_identity: &str) -> bool {
     }
 }
 
-/// Whether `der` names exactly `tls_identity` and none of `others`, the
-/// identities every other recorded member holds.
+/// Whether rustls-webpki's subject-name check accepts the DER leaf `der` for
+/// `tls_identity`, another recorded member's identity, as recorded: a
+/// wildcard entry counts, and no exactness, canonical-form or validity
+/// filter applies. An identity or leaf the check cannot read counts as
+/// accepted, so it never lets a leaf bind.
+pub(super) fn subject_name_accepts(der: &[u8], tls_identity: &str) -> bool {
+    let Ok(name) = ServerName::try_from(tls_identity) else {
+        return true;
+    };
+    let der = CertificateDer::from(der);
+    let Ok(leaf) = webpki::EndEntityCert::try_from(&der) else {
+        return true;
+    };
+    leaf.verify_is_valid_for_subject_name(&name).is_ok()
+}
+
+/// Whether `der` names exactly `tls_identity` and the subject-name check
+/// accepts it for none of `others`, the identities every other recorded
+/// member holds.
 pub(super) fn names_only(der: &[u8], tls_identity: &str, others: &[String]) -> bool {
-    names_exactly(der, tls_identity) && !others.iter().any(|other| names_exactly(der, other))
+    names_exactly(der, tls_identity) && !others.iter().any(|other| subject_name_accepts(der, other))
 }
 
 /// Verifies a member's server chain with the library verifier, then that its
@@ -345,7 +363,9 @@ mod tests {
     use rustls_pki_types::CertificateDer;
     use rustls_pki_types::pem::PemObject as _;
 
-    use super::{MAX_MEMBER_LEAF_NAMES, MemberTls, names_exactly, names_only};
+    use super::{
+        MAX_MEMBER_LEAF_NAMES, MemberTls, names_exactly, names_only, subject_name_accepts,
+    };
 
     fn leaf(issued: &IssuedTlsIdentityPem) -> Vec<u8> {
         CertificateDer::from_pem_slice(issued.certificate_pem().as_bytes())
@@ -417,6 +437,29 @@ mod tests {
         assert!(names_exactly(&both, "node-2.example.com"));
         assert!(!names_only(&both, "node-2.example.com", &others));
         assert!(names_only(&node, "node-2.example.com", &others));
+        // A leaf naming its member exactly binds to nobody when a wildcard
+        // entry also covers another member: the other-member test is the
+        // library's subject-name check, wildcards included.
+        let covering = shaped(
+            &rng,
+            &ca,
+            "node-2.example.com",
+            vec![
+                MemberLeafName::Dns("node-2.example.com".to_owned()),
+                MemberLeafName::Dns("*.example.com".to_owned()),
+            ],
+        );
+        assert!(names_exactly(&covering, "node-2.example.com"));
+        assert!(!names_exactly(&covering, "node-3.example.com"));
+        assert!(subject_name_accepts(&covering, "node-3.example.com"));
+        assert!(!names_only(&covering, "node-2.example.com", &others));
+        // An identity the check cannot read never lets a leaf bind.
+        assert!(subject_name_accepts(&node, "not a name"));
+        assert!(!names_only(
+            &node,
+            "node-2.example.com",
+            &["not a name".to_owned()]
+        ));
         // The library accepts a wildcard leaf for any one-label name under
         // it; no wildcard names a member.
         let wildcard = shaped(
@@ -552,6 +595,26 @@ mod tests {
         assert!(
             !tls(&long_lived).own_leaf_valid("node-2.example.com", &[]),
             "a node refuses to start on its own leaf valid for more than 90 days"
+        );
+        let covering = issue_member_test_leaf(
+            &rng,
+            &ca,
+            &MemberLeafShape {
+                common_name: "node-2.example.com".to_owned(),
+                alt_names: vec![
+                    MemberLeafName::Dns("node-2.example.com".to_owned()),
+                    MemberLeafName::Dns("*.example.com".to_owned()),
+                ],
+            },
+            now - 60,
+            now + 3_600,
+        )
+        .unwrap();
+        assert!(tls(&covering).own_leaf_valid("node-2.example.com", &[]));
+        assert!(
+            !tls(&covering)
+                .own_leaf_valid("node-2.example.com", &["node-3.example.com".to_owned()]),
+            "a node refuses to start on its own leaf a wildcard makes valid for another member"
         );
     }
 }

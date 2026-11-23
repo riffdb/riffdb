@@ -146,10 +146,27 @@ fn frozen_snapshot() -> ControlSnapshotV1 {
     }
 }
 
+/// A `member add` output: the seed the only voter, the joiner a learner,
+/// each recorded by a canonical DNS or IP identity.
 fn frozen_initial_membership() -> ControlInitialMembershipV1 {
+    let member = |endpoint: &str, tls_identity: &str| ControlMemberV1 {
+        endpoint: endpoint.to_owned(),
+        tls_identity: tls_identity.to_owned(),
+        registration_hold: None,
+    };
     ControlInitialMembershipV1 {
         cluster_id: ControlClusterIdV1::new([0x22; 16]).unwrap(),
-        membership: membership(),
+        membership: ControlMembershipV1::new(
+            vec![BTreeSet::from([node(1)])],
+            BTreeMap::from([
+                (
+                    node(1),
+                    member("https://node-1.example.com:7002", "node-1.example.com"),
+                ),
+                (node(2), member("https://192.0.2.2:7002", "192.0.2.2")),
+            ]),
+        )
+        .unwrap(),
     }
 }
 

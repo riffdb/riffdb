@@ -88,8 +88,9 @@ impl Binding {
             BindingMembership::Joining(membership) => (Phase::Joining, membership),
             BindingMembership::Applied(membership) => (Phase::Member, membership),
         };
-        // The caller's certificate must be valid for the identity recorded
-        // for the member it claims to be, and for no other member's; a
+        // The caller's certificate must name exactly the identity recorded
+        // for the member it claims to be, and the library's subject-name
+        // check must accept it for no other member's, a wildcard included; a
         // credential alone names no member.
         let Some(member) = membership.members().get(&sender) else {
             return Err(ControlRpcRefusal::NotMember);
@@ -97,7 +98,7 @@ impl Binding {
         let speaks_for_another = membership
             .members()
             .iter()
-            .any(|(id, other)| *id != sender && peer.is_valid_for(&other.tls_identity));
+            .any(|(id, other)| *id != sender && peer.subject_name_accepts(&other.tls_identity));
         if !peer.is_valid_for(&member.tls_identity) || speaks_for_another {
             return Err(ControlRpcRefusal::NotMember);
         }
