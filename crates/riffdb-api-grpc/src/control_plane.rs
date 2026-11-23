@@ -1,0 +1,309 @@
+//! Transport-only framing of the control-plane RPCs (ADR-0387 decisions 2, 6b
+//! and 8) on the administrative replication listener.
+//!
+//! Each `riffdb.control.v1.ControlPlaneService` method is unary and carries
+//! its request and response as opaque bytes bounded by the method's own
+//! limit; the server composition decodes them strictly, binds them to the
+//! recorded membership and answers every refusal in band. This adapter owns
+//! only the confidentiality gate, the deadline and the authentication of the
+//! caller's credential: an unauthenticated caller is refused with the
+//! `UNAUTHENTICATED` status before the handler is reached.
+
+use super::*;
+use riffdb_proto::control::{CONTROL_PLANE_SERVICE_V1, ControlRpcMethodV1};
+
+/// Server-owned control-plane endpoint of one database (`ADR-0387`).
+pub trait ControlPlaneRpcHandler: Send + Sync {
+    /// Serves one control RPC from an authenticated caller and returns the
+    /// encoded response, a typed in-band refusal included. The handler checks
+    /// the administrative replication permission of `principal`.
+    fn handle_control_rpc(
+        &self,
+        principal: AuthenticatedPrincipal,
+        method: ControlRpcMethodV1,
+        request: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send + '_>>;
+}
+
+/// Tonic unary service adapter for `riffdb.control.v1.ControlPlaneService`.
+#[derive(Clone)]
+pub struct ControlPlaneServiceServer {
+    application: GrpcApplication,
+}
+
+impl std::fmt::Debug for ControlPlaneServiceServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlPlaneServiceServer([redacted])")
+    }
+}
+
+impl GrpcApplication {
+    /// Builds the confidential control-plane service (`ADR-0387`).
+    #[must_use]
+    pub fn control_plane_server(&self) -> GrpcInboundService<ControlPlaneServiceServer> {
+        GrpcInboundService::new(
+            self.clone(),
+            ControlPlaneServiceServer {
+                application: self.clone(),
+            },
+        )
+    }
+}
+
+/// Opaque bytes bounded by one method's request and response limits.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundedBytesCodec {
+    decode_limit: usize,
+    encode_limit: usize,
+}
+
+impl BoundedBytesCodec {
+    pub(crate) const fn new(decode_limit: usize, encode_limit: usize) -> Self {
+        Self {
+            decode_limit,
+            encode_limit,
+        }
+    }
+}
+
+pub(crate) struct BoundedBytesEncoder(usize);
+
+impl tonic::codec::Encoder for BoundedBytesEncoder {
+    type Item = Vec<u8>;
+    type Error = Status;
+
+    fn encode(
+        &mut self,
+        item: Self::Item,
+        dst: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), Self::Error> {
+        use tonic_prost::prost::bytes::BufMut as _;
+        if item.len() > self.0 || dst.remaining_mut() < item.len() {
+            return Err(Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE));
+        }
+        dst.put_slice(&item);
+        Ok(())
+    }
+}
+
+pub(crate) struct BoundedBytesDecoder(usize);
+
+impl tonic::codec::Decoder for BoundedBytesDecoder {
+    type Item = Vec<u8>;
+    type Error = Status;
+
+    fn decode(
+        &mut self,
+        src: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<Self::Item>, Self::Error> {
+        use tonic_prost::prost::bytes::Buf as _;
+        let remaining = src.remaining();
+        if remaining > self.0 {
+            src.advance(remaining);
+            return Err(Status::invalid_argument("invalid control request"));
+        }
+        let mut bytes = vec![0_u8; remaining];
+        src.copy_to_slice(&mut bytes);
+        Ok(Some(bytes))
+    }
+}
+
+impl tonic::codec::Codec for BoundedBytesCodec {
+    type Encode = Vec<u8>;
+    type Decode = Vec<u8>;
+    type Encoder = BoundedBytesEncoder;
+    type Decoder = BoundedBytesDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        BoundedBytesEncoder(self.encode_limit)
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        BoundedBytesDecoder(self.decode_limit)
+    }
+}
+
+impl tonic::server::NamedService for ControlPlaneServiceServer {
+    const NAME: &'static str = CONTROL_PLANE_SERVICE_V1;
+}
+
+impl<B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for ControlPlaneServiceServer
+where
+    B: tonic::codegen::Body + Send + 'static,
+    B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+{
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: tonic::codegen::http::Request<B>) -> Self::Future {
+        let Some(method) = ControlRpcMethodV1::from_path(req.uri().path()) else {
+            return Box::pin(async move {
+                let mut response =
+                    tonic::codegen::http::Response::new(tonic::body::Body::default());
+                let headers = response.headers_mut();
+                headers.insert(
+                    tonic::Status::GRPC_STATUS,
+                    (tonic::Code::Unimplemented as i32).into(),
+                );
+                headers.insert(
+                    tonic::codegen::http::header::CONTENT_TYPE,
+                    tonic::metadata::GRPC_CONTENT_TYPE,
+                );
+                Ok(response)
+            });
+        };
+        struct ControlSvc(GrpcApplication, ControlRpcMethodV1);
+        impl tonic::server::UnaryService<Vec<u8>> for ControlSvc {
+            type Response = Vec<u8>;
+            type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+            fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
+                let (app, method) = (self.0.clone(), self.1);
+                Box::pin(async move { app.handle_control_rpc(method, request).await })
+            }
+        }
+        let app = self.application.clone();
+        Box::pin(async move {
+            let request_limit = method.max_request_bytes();
+            let response_limit = method.max_response_bytes();
+            let mut grpc =
+                tonic::server::Grpc::new(BoundedBytesCodec::new(request_limit, response_limit))
+                    .apply_max_message_size_config(Some(request_limit), Some(response_limit));
+            Ok(grpc.unary(ControlSvc(app, method), req).await)
+        })
+    }
+}
+
+impl GrpcApplication {
+    async fn handle_control_rpc(
+        &self,
+        method: ControlRpcMethodV1,
+        request: Request<Vec<u8>>,
+    ) -> Result<Response<Vec<u8>>, Status> {
+        if !self.replication_confidential {
+            return Err(Status::permission_denied(
+                "replication requires a confidential connection",
+            ));
+        }
+        let (metadata, _, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let handler = lifecycle
+            .admit_control_plane()
+            .ok_or_else(service_not_ready)?;
+        let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
+        let deadline = self.limits.deadline(&metadata)?;
+        let principal = authenticate_normal_request(
+            &metadata,
+            security.authenticator.as_ref(),
+            &security.authentication,
+        )?;
+        let response = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            handler.handle_control_rpc(principal, method, message),
+        )
+        .await
+        .map_err(|_| status_from_public_error(&PublicError::storage_unavailable()))?;
+        Ok(Response::new(response))
+    }
+}
+
+/// Wire-only control-plane client. Construction does not certify transport
+/// trust or grant data authority; the server composition owns the channel's
+/// verified TLS identity and the credential it presents.
+#[cfg(feature = "client")]
+#[derive(Clone)]
+pub struct ControlPlaneWireClient {
+    channel: tonic::transport::Channel,
+}
+
+#[cfg(feature = "client")]
+impl std::fmt::Debug for ControlPlaneWireClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlPlaneWireClient([redacted])")
+    }
+}
+
+/// Why a control RPC produced no response bytes.
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlPlaneWireError {
+    /// The peer could not be reached or failed in transport.
+    Unreachable,
+    /// No response before the deadline.
+    Timeout,
+    /// The peer did not authenticate the credential.
+    Unauthenticated,
+    /// The peer refused at the transport: not confidential, not ready, or
+    /// another status.
+    Refused,
+}
+
+#[cfg(feature = "client")]
+impl ControlPlaneWireClient {
+    /// Wraps a composition-owned channel.
+    #[must_use]
+    pub const fn new(channel: tonic::transport::Channel) -> Self {
+        Self { channel }
+    }
+
+    /// Sends one encoded control request and returns the encoded response,
+    /// each bounded by the method's limits. Raw remote status text is
+    /// discarded.
+    pub async fn call(
+        &self,
+        method: ControlRpcMethodV1,
+        request: Vec<u8>,
+        mut authorization: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+        database: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, ControlPlaneWireError> {
+        let request_limit = method.max_request_bytes();
+        let response_limit = method.max_response_bytes();
+        if request.len() > request_limit {
+            return Err(ControlPlaneWireError::Refused);
+        }
+        let mut grpc = tonic::client::Grpc::new(self.channel.clone())
+            .max_encoding_message_size(request_limit)
+            .max_decoding_message_size(response_limit);
+        grpc.ready()
+            .await
+            .map_err(|_| ControlPlaneWireError::Unreachable)?;
+        let mut call = tonic::Request::new(request);
+        authorization.set_sensitive(true);
+        call.metadata_mut().insert("authorization", authorization);
+        call.metadata_mut().insert(
+            riffdb_proto::DATABASE_METADATA_KEY,
+            database
+                .parse()
+                .map_err(|_| ControlPlaneWireError::Refused)?,
+        );
+        call.set_timeout(timeout);
+        let path = method.path();
+        call.extensions_mut().insert(tonic::GrpcMethod::new(
+            CONTROL_PLANE_SERVICE_V1,
+            path.rsplit('/').next().unwrap_or_default(),
+        ));
+        let path = tonic::codegen::http::uri::PathAndQuery::from_static(path);
+        let response = grpc
+            .unary(
+                call,
+                path,
+                BoundedBytesCodec::new(response_limit, request_limit),
+            )
+            .await
+            .map_err(|status| match status.code() {
+                tonic::Code::Unauthenticated => ControlPlaneWireError::Unauthenticated,
+                tonic::Code::DeadlineExceeded => ControlPlaneWireError::Timeout,
+                tonic::Code::Unavailable | tonic::Code::Unknown => {
+                    ControlPlaneWireError::Unreachable
+                }
+                _ => ControlPlaneWireError::Refused,
+            })?;
+        Ok(response.into_inner())
+    }
+}

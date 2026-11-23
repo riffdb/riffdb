@@ -846,6 +846,8 @@ async fn run_server(
     maintenance_lifecycle.set_online_execution_enabled(
         !recovery.is_armed() && !maintenance_storage.has_test_controller(),
     );
+    crate::control_plane_host::open_store(&maintenance_storage)
+        .map_err(|_| DaemonError::MaintenanceDriver)?;
     let (maintenance_triggers, mut maintenance_receiver) = maintenance_trigger_channel();
     let maintenance = MaintenanceController::new(
         shared_maintenance_storage(maintenance_storage),
@@ -1615,6 +1617,10 @@ async fn run_multi_database_server(
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(DaemonError::MaintenanceDriver);
             }
+            if crate::control_plane_host::open_store(&maintenance_storage).is_err() {
+                shutdown_multi_before_ready(&mut transport, graphs).await?;
+                return Err(DaemonError::MaintenanceDriver);
+            }
             let (maintenance_triggers, maintenance_receiver) = maintenance_trigger_channel();
             let maintenance = MaintenanceController::new_with_migration_exclusion(
                 shared_maintenance_storage(maintenance_storage),
@@ -1713,6 +1719,10 @@ async fn run_multi_database_server(
         pending.maintenance_lifecycle.set_online_execution_enabled(
             !recovery.is_armed() && !maintenance_storage.has_test_controller(),
         );
+        if crate::control_plane_host::open_store(&maintenance_storage).is_err() {
+            shutdown_multi_before_ready(&mut transport, graphs).await?;
+            return Err(DaemonError::MaintenanceDriver);
+        }
         let (maintenance_triggers, mut maintenance_receiver) = maintenance_trigger_channel();
         let maintenance = MaintenanceController::new_with_migration_exclusion(
             shared_maintenance_storage(maintenance_storage),
@@ -5954,7 +5964,8 @@ fn application_router(
         .add_service(application.event_server())
         .add_service(application.admin_server())
         .add_service(application.replication_server())
-        .add_service(application.replication_vote_server());
+        .add_service(application.replication_vote_server())
+        .add_service(application.control_plane_server());
     let routes = routes
         .into_axum_router()
         .layer(axum::middleware::from_fn(crate::telemetry_ingress::grpc));

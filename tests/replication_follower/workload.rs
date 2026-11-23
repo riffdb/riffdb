@@ -37,6 +37,17 @@ pub(super) async fn authority_with_seed(
     metadata: &CallMetadata,
     seed: u8,
 ) -> CallMetadata {
+    let token = authority_token_with_seed(client, metadata, seed).await;
+    CallMetadata::authenticated(BearerCredential::new(&token).unwrap())
+}
+
+/// The bearer token of a fresh application capability that may invoke every
+/// TicketDesk command and nothing else.
+pub(super) async fn authority_token_with_seed(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    seed: u8,
+) -> String {
     let bundle = riffdb_contract_compiler::compile_contract_source(CONTRACT).unwrap();
     let grant = v1::CapabilityGrant {
         tenant_scope: Some(v1::TenantScope {
@@ -98,7 +109,7 @@ pub(super) async fn authority_with_seed(
     let Some(v1::normal_create_capability_result::Result::Created(result)) = result.result else {
         panic!("fresh workload capability expected")
     };
-    CallMetadata::authenticated(BearerCredential::new(&result.token).unwrap())
+    result.token
 }
 
 pub(super) async fn run(

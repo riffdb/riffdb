@@ -78,6 +78,11 @@ mod replication;
 pub use replication::{
     ReplicationEpochVoteHandler, ReplicationResponseStream, ReplicationVoteServiceServer,
 };
+#[path = "control_plane.rs"]
+mod control_plane;
+pub use control_plane::{ControlPlaneRpcHandler, ControlPlaneServiceServer};
+#[cfg(feature = "client")]
+pub use control_plane::{ControlPlaneWireClient, ControlPlaneWireError};
 const APPLICATION_SESSION_PROTOCOL_V1: u32 = 1;
 const MAX_APPLICATION_SESSION_IN_FLIGHT: usize = 128;
 const MAX_APPLICATION_SESSION_WORK: u64 = 1_048_576;
@@ -108,6 +113,11 @@ pub trait GrpcLifecycleRoute: Send + Sync {
 
     /// Admits the administrative voter epoch-vote handler on active follower routes (`ADR-0337`).
     fn admit_replication_epoch_vote(&self) -> Option<Arc<dyn ReplicationEpochVoteHandler>> {
+        None
+    }
+
+    /// Admits the database's control-plane endpoint once it runs (`ADR-0387`).
+    fn admit_control_plane(&self) -> Option<Arc<dyn ControlPlaneRpcHandler>> {
         None
     }
 
@@ -2278,6 +2288,15 @@ impl GrpcApplication {
                     security: Some((principal, deadline, authn_elapsed)),
                     ..PreAdmittedState::default()
                 });
+            }
+            _ if riffdb_proto::control::ControlRpcMethodV1::from_path(path).is_some() => {
+                if !self.replication_confidential {
+                    return Err(Status::permission_denied(
+                        "replication requires a confidential connection",
+                    ));
+                }
+                let _ = self.limits.deadline(&metadata)?;
+                let _ = retain_normal_request_credential(&metadata)?;
             }
             _ => {}
         }

@@ -456,6 +456,7 @@ impl ProductionGraphBuilder {
         // This actual engine owner has no SharedRedb/worker backreference.
         let archive_engine_custody = operational_ports.archive_job_engine_custody_v1();
         let replication_observations = replication_publications.clone();
+        let control_publications = replication_publications.clone();
         let replication_source = replication_publications
             .map(|publications| {
                 let repository = operational_ports
@@ -684,6 +685,7 @@ impl ProductionGraphBuilder {
             trusted_audiences,
             authorization_telemetry,
         ));
+        let control_policy = Arc::clone(&policy);
         let token_issuer: Arc<dyn CapabilityTokenIssuer> = Arc::new(
             ServerCapabilityTokenIssuer::new(Arc::clone(&capability_keys)),
         );
@@ -1205,6 +1207,16 @@ impl ProductionGraphBuilder {
             );
             return Err(ProductionGraphBuildError::Activation { source, cleanup });
         }
+        // The control plane reports the newest published durable history.
+        crate::control_plane_host::attach(
+            &lifecycle,
+            control_policy,
+            Arc::new(move || {
+                let mut publications = control_publications.clone()?;
+                let snapshot = publications.latest().ok()??;
+                Some(snapshot.replication_source_progress_v3().ok()?.history())
+            }),
+        );
         let lifecycle_for_hosted: Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute> = lifecycle.clone();
         let hosted_service: Arc<dyn ApplicationService> =
             Arc::new(LifecycleApplicationService::new(lifecycle_for_hosted));

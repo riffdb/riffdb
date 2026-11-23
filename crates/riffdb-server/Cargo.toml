@@ -27,6 +27,11 @@ path = "tests/fixtures/promotion_recovery_daemon.rs"
 required-features = ["test-fixtures"]
 
 [[bin]]
+name = "riffdbd-control-plane-fixture"
+path = "tests/fixtures/control_plane_daemon.rs"
+required-features = ["test-fixtures"]
+
+[[bin]]
 name = "riffdbd-causal-wait-fixture"
 path = "tests/fixtures/causal_wait_daemon.rs"
 required-features = ["test-fixtures"]
@@ -78,6 +83,8 @@ riffdb-projection = { version = "0.2.5", path = "../riffdb-projection", default-
 riffdb-query-executor = { version = "0.2.5", path = "../riffdb-query-executor", default-features = false }
 riffdb-query-ir = { version = "0.2.5", path = "../riffdb-query-ir", default-features = false }
 riffdb-query-module = { version = "0.2.5", path = "../riffdb-query-module", default-features = false }
+# ADR-0387 decision 2: the control plane is hosted only by the server.
+riffdb-replication = { version = "0.2.5", path = "../riffdb-replication", default-features = false }
 riffdb-service = { version = "0.2.5", path = "../riffdb-service", default-features = false }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false }
 riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false }
@@ -107,6 +114,8 @@ riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compi
 riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false, features = ["test-fixtures"] }
 riffdb-testkit = { version = "0.2.5", path = "../riffdb-testkit", default-features = false }
 riffdb-testkit-server = { version = "0.2.5", path = "../riffdb-testkit-server", default-features = false }
+# Test-only: speaks the control-plane protocol as an unauthorised caller.
+tonic-prost = { version = "=0.14.9", default-features = false }
 # Test-only: classifies a crashed store and builds its engine-repaired oracle.
 redb = { version = "=4.4.0", default-features = false }
 tempfile = { workspace = true }
@@ -175,6 +184,11 @@ chunks_exact_to_as_chunks = "allow"
 [[bin]]
 name = "riffdbd-archive-fixture"
 path = "tests/fixtures/archive_daemon.rs"
+required-features = ["test-fixtures"]
+
+[[test]]
+name = "replication_control_plane"
+path = "../../tests/replication_control_plane.rs"
 required-features = ["test-fixtures"]
 
 [[test]]

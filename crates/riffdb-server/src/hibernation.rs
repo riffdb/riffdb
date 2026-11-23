@@ -356,6 +356,10 @@ impl GrpcLifecycleRoute for HibernatableDatabaseRoute {
             .admit_replication_epoch_vote()
     }
 
+    fn admit_control_plane(&self) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
+        self.ensure_active()?.lifecycle.admit_control_plane()
+    }
+
     fn admit_authenticated(
         &self,
         operation: ServiceOperationV1,

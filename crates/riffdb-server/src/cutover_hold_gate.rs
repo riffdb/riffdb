@@ -462,6 +462,10 @@ impl GrpcLifecycleRoute for CutoverHoldRoute {
             .admit_replication_epoch_vote()
     }
 
+    fn admit_control_plane(&self) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
+        self.current_active()?.lifecycle.admit_control_plane()
+    }
+
     fn admit_authenticated(
         &self,
         operation: ServiceOperationV1,

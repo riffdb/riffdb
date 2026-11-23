@@ -27,6 +27,7 @@ mod config;
 mod connection_auth;
 mod consumer_adapter;
 mod consumer_token;
+mod control_plane_host;
 mod cursor;
 pub mod cutover_hold_gate;
 mod daemon;
@@ -122,6 +123,13 @@ pub mod test_fixtures {
         ProjectionCheckpointRead, ProjectionProbeRetentionStep, ProjectionValidationEvent,
         install_projection_checkpoint_read_probe, install_projection_validation_probe,
     };
+
+    /// Configures the fixture daemon's control plane from its environment
+    /// (`ADR-0387`); `observe` receives its observation lines. Returns false
+    /// when one is configured but malformed.
+    pub fn install_control_plane_from_environment(observe: fn(&str)) -> bool {
+        crate::control_plane_host::fixture::install_from_environment(observe)
+    }
 
     use std::process::ExitCode;
 

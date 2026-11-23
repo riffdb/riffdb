@@ -31,6 +31,7 @@ pub(crate) struct ProductionLifecycleRoute {
     activated: OnceLock<Arc<dyn ApplicationService>>,
     replication: OnceLock<Arc<dyn riffdb_service::ReplicationApplication>>,
     replication_epoch_vote: OnceLock<Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>>,
+    control_plane: OnceLock<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>>,
     promotion: OnceLock<Arc<dyn riffdb_service::FollowerPromotionApplication>>,
     demotion: OnceLock<Arc<dyn riffdb_service::PrimaryDemotionApplication>>,
     migration: OnceLock<Arc<dyn ContractMigrationApplication>>,
@@ -77,6 +78,7 @@ impl ProductionLifecycleRoute {
             activated: OnceLock::new(),
             replication: OnceLock::new(),
             replication_epoch_vote: OnceLock::new(),
+            control_plane: OnceLock::new(),
             promotion: OnceLock::new(),
             demotion: OnceLock::new(),
             migration: OnceLock::new(),
@@ -180,6 +182,16 @@ impl ProductionLifecycleRoute {
         handler: Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>,
     ) -> Result<(), LifecycleInstallError> {
         self.replication_epoch_vote
+            .set(handler)
+            .map_err(|_| LifecycleInstallError::AlreadyInstalled)
+    }
+
+    /// Installs the database's control-plane endpoint (`ADR-0387`).
+    pub(crate) fn install_control_plane(
+        &self,
+        handler: Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>,
+    ) -> Result<(), LifecycleInstallError> {
+        self.control_plane
             .set(handler)
             .map_err(|_| LifecycleInstallError::AlreadyInstalled)
     }
@@ -452,6 +464,15 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
             ))
         .then(|| self.replication_epoch_vote.get().cloned())
         .flatten()
+    }
+
+    fn admit_control_plane(&self) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
+        // A control plane serves its peers whatever this node's data role;
+        // it stops with the process, never with a role transition.
+        self.maintenance
+            .ordinary_admission_available()
+            .then(|| self.control_plane.get().cloned())
+            .flatten()
     }
 
     fn admit_authenticated(

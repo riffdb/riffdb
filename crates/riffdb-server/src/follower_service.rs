@@ -454,6 +454,15 @@ impl RunningFollowerService {
                 .map_err(ProductionGraphBuildError::TrustedAudience)?,
             observability.clone(),
         ));
+        {
+            // The control plane reports the newest completed follower prefix.
+            let reads = reads.clone();
+            crate::control_plane_host::attach(
+                &lifecycle,
+                policy.clone(),
+                Arc::new(move || reads.latest().ok().map(|view| view.history())),
+            );
+        }
         if let Some(controller) = promotion {
             lifecycle
                 .install_promotion(Arc::new(riffdb_service::FollowerPromotionService::new(
