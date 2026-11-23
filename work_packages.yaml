@@ -38446,7 +38446,8 @@ work_packages:
       covering wildcard refused NOT_MEMBER, an application credential refused
       AUTHORIZATION_DENIED under any leaf, grpc-timeout 0n without a credential refused
       DEADLINE_EXCEEDED, a leaf expired after its handshake refused UNAUTHENTICATED, and
-      the application listener answering UNIMPLEMENTED; REP-003 and CPC-021..023 tagged;
+      the application listener answering UNIMPLEMENTED, a body over the method limit
+      without a credential refused UNAUTHENTICATED; REP-003 and CPC-021..023 tagged;
       RED evidence per rule, each failing at its symptom assertion); crates/riffdb-replication/tests/control_transport.rs,
       control_store_crash.rs, slow_store_lease.rs and control_rpc_wire.rs;
       crates/riffdb-storage-redb/tests/control_store.rs; crates/riffdb-config/tests/issuance.rs;
@@ -38486,11 +38487,15 @@ work_packages:
       other recorded member's identity, a wildcard entry included (an identity it cannot
       read counts as accepted); the node refuses to start its plane when its own leaf
       fails the same test for both usages (adversarial review H1)."
-    - "ADR-0393 decision 4: the control service checks the verified leaf, then the
-      deadline (the earlier of the caller's and the server's bound) on the request head
-      before its body is read, then the credential; a request past its deadline, or one
-      whose handler outlives it, is refused DEADLINE_EXCEEDED. HTTP pre-admission no
-      longer checks a control request's credential out of that order (review M1)."
+    - "ADR-0393 decision 4: on the request head, before its body is read, the control
+      service checks the verified leaf, the deadline (the earlier of the caller's and the
+      server's bound), then admission as the replication stream does (StorageUnavailable
+      when not admitted), then the credential and the leaf's validity now; the handler
+      uses that result and authenticates nothing again. A request past its deadline, or
+      one whose handler outlives it, is refused DEADLINE_EXCEEDED, and one without a
+      credential is refused UNAUTHENTICATED whatever its body. HTTP pre-admission no
+      longer checks a control request's credential out of that order (review M1 and the
+      re-review)."
     - "ADR-0393: MembershipPull is removed. A joiner stores ControlInitialMembershipV1
       (versioned codec, frozen vector) at the join step only when its cluster id and own
       record match; a restart with other output replaces it; the store deletes it in the
@@ -38502,8 +38507,10 @@ work_packages:
       P-256, the seeded issuers and the /dev/urandom read are removed. Keys in the removed
       encoder's PKCS#8 layout still load and renew; a source check keeps P-256 arithmetic
       and entropy reads out of the crate. The architecture test lets riffdb-config's
-      manifest, dev-dependencies aside, declare only ring, and its source name only the
-      reviewed ring paths (review L3)."
+      manifest, dev-dependencies aside, declare only ring (no rename, table or other
+      section), and its source name only the reviewed ring paths (no leading-:: path, no
+      alias, no grouped import), each bypass proven refused (review L3 and the
+      re-review)."
     - The control-plane endpoint is installed on the graph first built in the process and
       admitted only while ordinary admission is available; a process configures at most
       one control plane and a second database is refused at startup.
