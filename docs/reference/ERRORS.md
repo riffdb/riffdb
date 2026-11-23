@@ -58,7 +58,7 @@ corrupt `Health` body gets this error whether or not the caller is
 authenticated, and the probe ignores `grpc-timeout`.
 
 `RestoreOfflineBackup` and `RestoreArchivedBackup` are the other permanent
-exception (ADR-0394). These operator-only maintenance RPCs refuse a request
+exception. These operator-only maintenance RPCs refuse a request
 with no credential with `UNAUTHENTICATED` before decoding. The body then
 selects how a presented credential is verified: a ready database, a restore
 retry admitted only for its exact interrupted input, or recovery mode, which

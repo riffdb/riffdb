@@ -38882,9 +38882,10 @@ work_packages:
       (UNAUTHENTICATED); an authenticated Health rejected with 1X and served with 5S;
       StreamEventConsumer with maximum_wait_nanos 0; five session establishment and three
       in-session cases; and malformed epoch-vote and changelog requests. After the review
-      fixes and the maintainer's 2026-11-22 replication ruling, ./scripts/acceptance --wp WP-990
-      --base f26f5c2e3 passes 17 of 20 steps with the same three environment-only failures;
-      nextest runs 7184 tests and 7183 pass, the failure being zero_downtime_evolution.
+      fixes, the admission-order fix and the rebase onto ADR-0394's acceptance, ./scripts/acceptance
+      --wp WP-990 --base 257a03f17 (the widening commit after the rebase) passes 17 of 20 steps
+      with three environment-only failures (TypeScript npm install and Node 26); nextest runs
+      7186 tests and 7185 pass, the failure being zero_downtime_evolution.
     decision: Every structural rejection on a riffdb.v1 RPC, including the application
       session and replication RPCs, returns the one fixed Validation error (one InvalidValue
       issue, root path) from structural_validation_status(). On an authenticated RPC the
@@ -38950,8 +38951,9 @@ work_packages:
     - ADR-0394, accepted 2026-11-23, makes RestoreOfflineBackup and RestoreArchivedBackup a
       permanent named exception to decision 4. Both refuse a missing credential before
       decoding (SVE-007, tagged on authentication_precedes_structural_validation); a
-      presented credential is verified on the path the body selects. The docs and release
-      notes cite ADR-0394.
+      presented credential is verified on the path the body selects. The release notes cite
+      ADR-0394; the handbook pages name the exception without the record id, which
+      check-handbook-audience forbids on public pages.
     - Raw gRPC callers that matched the old messages "invalid protobuf message" or "request
       failed structural validation" break; the release notes state this.
 
