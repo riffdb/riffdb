@@ -427,6 +427,7 @@ record with no front matter.
 | [0392](0392-projection-sources-on-catalog-v3-across-retention-pruning.md) | Projection Sources On Catalog V3 Across Retention Pruning | Proposed | guarantee |
 | [0393](0393-member-certificate-binding-for-the-raft-control-plane.md) | Member Certificate Binding For The Raft Control Plane | Accepted | guarantee |
 | [0394](0394-restore-rpcs-as-a-named-exception-to-authentication-before-decoding.md) | Restore RPCs as a Named Exception to Authentication Before Decoding | Accepted | surface |
+| [0395](0395-catalog-v3-lossless-switchover-writes-no-inheritance-fact.md) | Catalog V3 Lossless Switchover Writes No Inheritance Fact | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
