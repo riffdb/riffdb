@@ -334,7 +334,13 @@ fn validate_administration_tail(
     let native_origin = physical_bytes
         .as_deref()
         .and_then(|encoded| riffdb_proto::envelope::inspect_readable_record_role_v1(encoded).ok())
-        .is_some_and(|role| role == "riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1");
+        .is_some_and(|role| {
+            matches!(
+                role,
+                "riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
+                    | "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1"
+            )
+        });
     if native_origin {
         // Canonical bytes were fully validated by this actual engine's Empty
         // owner. The ordinary append checks exact immutable evidence only;

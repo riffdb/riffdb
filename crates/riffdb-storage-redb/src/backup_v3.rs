@@ -6,13 +6,17 @@ use crate::{
     error::{codec_error, precommit_storage_error, storage_error, table_error},
     layout::{META, META_HISTORY_INCARNATION},
 };
-use redb::{ReadableTable, WriteTransaction};
+use redb::{ReadableTable, ReadableTableMetadata, WriteTransaction};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3,
-    ChangelogAttributionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-    ChangelogTransactionAllocator, ReplicationAuthorityClassV1, ReplicationFollowerStateV3,
-    ReplicationTransferV1, StorageError, StorageErrorKind, proto_codec::*,
+    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeStateCatalogV3,
+    AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
+    ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
+    ChangelogTransactionAllocator, NativeTransitionEnvelopeBytesV1, ReplicationAuthorityClassV1,
+    ReplicationFollowerStateV3, ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
+    SourceInheritanceAdministrationV1, SourceInheritanceCauseV1,
+    SourceInheritancePredecessorScalarsV1, StorageError, StorageErrorKind, proto_codec::*,
 };
+use riffdb_types::ProjectionSourceWorkingBudgetV1;
 
 pub(super) struct PreparedRestoreAnchor {
     predecessor: ChangelogHistoryStateV3,
@@ -22,6 +26,9 @@ pub(super) struct PreparedRestoreAnchor {
     follower: CanonicalStoredEnvelopeV1,
     admission: Option<CanonicalStoredEnvelopeV1>,
     receipt: Vec<u8>,
+    /// Catalog V3 only: the anchor transaction whose mutations carry the
+    /// inheritance fact and every changed stamp (ADR-0326 decision 14).
+    native: Option<AuthoritativeTransactionV3>,
 }
 
 impl PreparedRestoreAnchor {
@@ -80,7 +87,13 @@ impl PreparedRestoreAnchor {
         if incarnation == predecessor.lineage().history_incarnation() {
             return Ok(None);
         }
-        Self::at_frontier(predecessor, predecessor.tail().frontier(), incarnation).map(Some)
+        Self::at_frontier(
+            transaction,
+            predecessor,
+            predecessor.tail().frontier(),
+            incarnation,
+        )
+        .map(Some)
     }
 
     pub(super) fn prepare_private(
@@ -95,10 +108,16 @@ impl PreparedRestoreAnchor {
         if incarnation <= binding.predecessor().lineage().history_incarnation() {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        Self::at_frontier(binding.predecessor(), binding.frontier(), incarnation)
+        Self::at_frontier(
+            transaction,
+            binding.predecessor(),
+            binding.frontier(),
+            incarnation,
+        )
     }
 
     fn at_frontier(
+        transaction: &WriteTransaction,
         predecessor: ChangelogHistoryStateV3,
         frontier: riffdb_types::DualFrontier,
         incarnation: u64,
@@ -111,6 +130,9 @@ impl PreparedRestoreAnchor {
             predecessor.lineage().catalog_digest(),
         )
         .map_err(|_| corrupt())?;
+        if lineage.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
+            return Self::native_at_frontier(transaction, predecessor, frontier, lineage);
+        }
         let (sequence, allocator) = ChangelogTransactionAllocator::initial()
             .allocate_one()
             .map_err(|_| storage_error(StorageErrorKind::SequenceExhausted))?;
@@ -153,12 +175,179 @@ impl PreparedRestoreAnchor {
                 None
             },
             receipt: receipt.encode().map_err(|_| corrupt())?,
+            native: None,
         })
+    }
+
+    /// Catalog V3 RestoreAnchor (ADR-0326 decision 14, ADR-0384 decision 5):
+    /// one transaction inserts the inheritance fact at the next administration
+    /// sequence, installs the new-incarnation source allocator at `Next(1)`,
+    /// attributes every changed stamp and writes Active admission revision 2.
+    /// The witness list is empty until sources publish; a predecessor holding
+    /// any published source root refuses before any write.
+    fn native_at_frontier(
+        transaction: &WriteTransaction,
+        predecessor: ChangelogHistoryStateV3,
+        frontier: riffdb_types::DualFrontier,
+        lineage: ChangelogLineageV3,
+    ) -> Result<Self, StorageError> {
+        use crate::native_source_fresh::inheritance as recipe;
+        let corrupt = || storage_error(StorageErrorKind::CorruptData);
+        let budget = ProjectionSourceWorkingBudgetV1::new();
+        let (source_allocator, incarnation, registry, watermark) = {
+            let meta = transaction.open_table(META).map_err(table_error)?;
+            let read = |key: &str| -> Result<Option<Box<[u8]>>, StorageError> {
+                Ok(meta
+                    .get(key)
+                    .map_err(precommit_storage_error)?
+                    .map(|value| Box::<[u8]>::from(value.value())))
+            };
+            (
+                read("projection_checkpoint_ordinal/v1")?.ok_or_else(corrupt)?,
+                read(META_HISTORY_INCARNATION)?.ok_or_else(corrupt)?,
+                read(crate::layout::META_RECORD_REGISTRY)?.ok_or_else(corrupt)?,
+                read(crate::layout::META_RETENTION_WATERMARK)?,
+            )
+        };
+        {
+            let roots = transaction
+                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                    AuthoritativeNamespaceV3::ProjectionSourceRoots.table(),
+                ))
+                .map_err(table_error)?;
+            if !roots.is_empty().map_err(precommit_storage_error)? {
+                // ADR-0326 decision 12: never silently drop a valid base.
+                return Err(storage_error(StorageErrorKind::Unavailable));
+            }
+        }
+        let original_origin = {
+            let audit = transaction
+                .open_table(crate::layout::AUDIT)
+                .map_err(table_error)?;
+            match recipe::read_anchor_control(&audit, predecessor.anchor(), &budget)? {
+                recipe::AnchorControlV1::Origin(reference) => reference,
+                recipe::AnchorControlV1::Inheritance {
+                    original_origin,
+                    successor_lineage,
+                } => {
+                    if successor_lineage != predecessor.lineage() {
+                        return Err(corrupt());
+                    }
+                    original_origin
+                }
+            }
+        };
+        let first = match frontier.administration() {
+            Some(previous) => previous
+                .checked_next()
+                .ok_or_else(|| storage_error(StorageErrorKind::SequenceExhausted))?,
+            None => riffdb_types::AdministrationSequence::first(),
+        };
+        let (sequence, allocator) = ChangelogTransactionAllocator::initial()
+            .allocate_one()
+            .map_err(|_| storage_error(StorageErrorKind::SequenceExhausted))?;
+        let fact = SourceInheritanceAdministrationV1::new(SourceInheritanceAdministrationPartsV1 {
+            administration_sequence: first,
+            cause: SourceInheritanceCauseV1::Restore,
+            predecessor_history: predecessor,
+            successor_lineage: lineage,
+            anchor_binding: AuthoritativeTransactionBindingV3 {
+                database_id: lineage.database_id(),
+                history_incarnation: lineage.history_incarnation(),
+                predecessor: None,
+                sequence,
+                predecessor_frontier: frontier,
+                covered_frontier: riffdb_types::DualFrontier::new(
+                    frontier.application(),
+                    Some(first),
+                ),
+                prior_history_hash: [0; 32],
+            },
+            original_origin,
+            authorized_selection: recipe::restore_selection_commitment(
+                predecessor,
+                frontier,
+                lineage.history_incarnation(),
+            )?,
+            witnesses: Box::new([]),
+            predecessor_scalars: SourceInheritancePredecessorScalarsV1 {
+                source_allocator: Some(
+                    NativeTransitionEnvelopeBytesV1::new(source_allocator)
+                        .map_err(|_| corrupt())?,
+                ),
+                incarnation: Some(
+                    NativeTransitionEnvelopeBytesV1::new(incarnation).map_err(|_| corrupt())?,
+                ),
+                registry: Some(
+                    NativeTransitionEnvelopeBytesV1::new(registry).map_err(|_| corrupt())?,
+                ),
+                watermark: watermark
+                    .map(NativeTransitionEnvelopeBytesV1::new)
+                    .transpose()
+                    .map_err(|_| corrupt())?,
+            },
+        })
+        .map_err(|_| corrupt())?;
+        let fact = budget
+            .reserve(recipe::inheritance_work_bound()?)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+            .settle_owned_value(fact)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let encoded = encode_source_inheritance_admitted_v1(&fact, &budget)
+            .map_err(recipe::source_decode_error)?;
+        let receipt = recipe::restore_anchor_receipt(&fact, encoded.as_bytes())?;
+        drop(encoded);
+        drop(fact);
+        let point = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt())?;
+        let successor =
+            ChangelogHistoryStateV3::new(lineage, point, point, point).map_err(|_| corrupt())?;
+        Ok(Self {
+            predecessor,
+            successor,
+            history: encode_changelog_history_state_v3(successor).map_err(codec_error)?,
+            allocator: encode_changelog_transaction_allocator_v3(allocator).map_err(codec_error)?,
+            follower: encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached())
+                .map_err(codec_error)?,
+            admission: Some(
+                encode_replication_primary_admission(
+                    &riffdb_storage_api::ReplicationPrimaryAdmissionV1::active_catalog_bound(
+                        lineage,
+                    )
+                    .map_err(|_| corrupt())?,
+                )
+                .map_err(codec_error)?,
+            ),
+            receipt: receipt.encode().map_err(|_| corrupt())?,
+            native: Some(receipt),
+        })
+    }
+
+    /// Catalog V3 attributes the incarnation and watermark stamps in its own
+    /// anchor mutations, so the shared ADR-0072 metadata stamp must not run.
+    pub(super) fn stamps_incarnation(&self) -> bool {
+        self.native.is_some()
     }
 
     pub(super) fn stage(self, transaction: &WriteTransaction) -> Result<(), StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
-        {
+        if let Some(native) = &self.native {
+            // Exact preimages: a stamp changed since preparation refuses.
+            for mutation in native.mutations() {
+                crate::changelog_v3_write::check_predecessor(transaction, mutation)?;
+            }
+            let meta = transaction.open_table(META).map_err(table_error)?;
+            let old_history = meta
+                .get(key(N::ChangelogHistoryState)?)
+                .map_err(precommit_storage_error)?
+                .ok_or_else(corrupt)?;
+            if *decode_changelog_history_state_v3(old_history.value())
+                .map_err(codec_error)?
+                .value()
+                != self.predecessor
+            {
+                return Err(corrupt());
+            }
+        } else {
             let meta = transaction.open_table(META).map_err(table_error)?;
             let incarnation = meta
                 .get(META_HISTORY_INCARNATION)
@@ -209,6 +398,11 @@ impl PreparedRestoreAnchor {
                     .map_err(precommit_storage_error)?;
             }
         }
+        if let Some(native) = &self.native {
+            for mutation in native.mutations() {
+                crate::changelog_v3_write::apply_mutation(transaction, mutation)?;
+            }
+        }
         edge("local-reset");
         {
             let mut meta = transaction.open_table(META).map_err(table_error)?;
@@ -236,6 +430,18 @@ impl PreparedRestoreAnchor {
         edge("anchor");
         Ok(())
     }
+}
+
+/// The dual frontier a restore anchor covers for a selected stop. A catalog V3
+/// anchor carries its inheritance fact at the next administration sequence
+/// (ADR-0326 decision 14), so it covers one more administration item than the
+/// stop; earlier catalogs keep their empty anchor at the stop itself.
+pub(crate) fn restore_anchor_frontier(
+    catalog: [u8; 32],
+    stop: riffdb_types::DualFrontier,
+) -> Result<riffdb_types::DualFrontier, StorageError> {
+    riffdb_storage_api::restore_anchor_frontier_v1(catalog, stop)
+        .map_err(|_| storage_error(StorageErrorKind::SequenceExhausted))
 }
 
 fn key(namespace: N) -> Result<&'static str, StorageError> {
@@ -314,7 +520,7 @@ pub(super) fn prepare_watermark_receipt(
 }
 
 pub(super) fn edge(_name: &str) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     if std::env::var("RIFFDB_WP772_RESTORE_CRASH").as_deref() == Ok(_name) {
         std::process::exit(93);
     }

@@ -103,7 +103,12 @@ impl RedbMaintenanceStorage {
             return Ok(None);
         };
         let selection = receipt.selection().ok_or_else(corrupt)?;
-        let frontier = receipt.restored_frontier().ok_or_else(corrupt)?;
+        // The published anchor covers the selected stop, plus the inheritance
+        // fact on catalog V3 (ADR-0326 decision 14).
+        let frontier = crate::backup::restore_anchor_frontier(
+            selection.lineage().catalog_digest(),
+            receipt.restored_frontier().ok_or_else(corrupt)?,
+        )?;
         if incarnation <= selection.lineage().history_incarnation() {
             return Err(corrupt());
         }

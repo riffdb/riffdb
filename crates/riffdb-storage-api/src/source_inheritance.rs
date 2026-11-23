@@ -13,6 +13,29 @@ use riffdb_types::{
 /// Maximum number of distinct required source identities in one transition.
 pub const MAX_SOURCE_INHERITANCE_WITNESSES_V1: usize = 128;
 
+/// The dual frontier a restore anchor covers when a store of `catalog` is
+/// restored at `stop`. A catalog V3 anchor carries its inheritance fact at the
+/// next administration sequence (ADR-0326 decision 14), so it covers one more
+/// administration item than the stop; earlier catalogs anchor at the stop.
+pub fn restore_anchor_frontier_v1(
+    catalog: [u8; 32],
+    stop: riffdb_types::DualFrontier,
+) -> Result<riffdb_types::DualFrontier, StorageValueError> {
+    if catalog != AuthoritativeStateCatalogV3.digest() {
+        return Ok(stop);
+    }
+    let fact = match stop.administration() {
+        Some(previous) => previous
+            .checked_next()
+            .ok_or(StorageValueError::SizeOverflow)?,
+        None => AdministrationSequence::first(),
+    };
+    Ok(riffdb_types::DualFrontier::new(
+        stop.application(),
+        Some(fact),
+    ))
+}
+
 /// Closed new-incarnation recipe; it does not select an operator operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceInheritanceCauseV1 {
@@ -169,6 +192,19 @@ impl SourceInheritanceAdministrationV1 {
         let after = parts.successor_lineage;
         let binding = parts.anchor_binding;
         let catalog = AuthoritativeStateCatalogV3.digest();
+        let tail = before.tail().frontier();
+        let stop = binding.predecessor_frontier;
+        // Promotion anchors at the exact drained predecessor tail. A restore
+        // anchors at its selected stop, which an archive point-in-time stop
+        // may place inside the receipt after the exact predecessor tail; it is
+        // never before that tail.
+        let stop_admitted = match parts.cause {
+            SourceInheritanceCauseV1::Promotion => stop == tail,
+            SourceInheritanceCauseV1::Restore => {
+                stop.application() >= tail.application()
+                    && stop.administration() >= tail.administration()
+            }
+        };
         if prior.catalog_digest() != catalog
             || after.catalog_digest() != catalog
             || prior.database_id() != after.database_id()
@@ -178,12 +214,12 @@ impl SourceInheritanceAdministrationV1 {
             || binding.predecessor.is_some()
             || binding.sequence.get() != 1
             || binding.prior_history_hash != [0; 32]
-            || binding.predecessor_frontier != before.tail().frontier()
-            || binding.covered_frontier.application() != before.tail().frontier().application()
+            || !stop_admitted
+            || binding.covered_frontier.application() != stop.application()
         {
             return Err(StorageValueError::IdentityMismatch);
         }
-        let first = match before.tail().frontier().administration() {
+        let first = match stop.administration() {
             Some(previous) => previous
                 .checked_next()
                 .ok_or(StorageValueError::SizeOverflow)?,

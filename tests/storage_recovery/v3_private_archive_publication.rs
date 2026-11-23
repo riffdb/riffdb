@@ -1,5 +1,5 @@
 //! Receipt-authorized publication of an interior logical stop.
-// req: REP-007, REC-001, AFC-007
+// req: REP-007, REC-001, AFC-007, CVT-004
 use super::*;
 use riffdb_types::*;
 
@@ -160,7 +160,8 @@ fn publish_candidate(
         .unwrap()
         .value();
     assert_eq!(history.lineage().history_incarnation(), 2);
-    assert_eq!(history.tail().frontier(), frontier);
+    let anchor_frontier = restored_anchor_frontier(history.lineage(), frontier);
+    assert_eq!(history.tail().frontier(), anchor_frontier);
     assert_eq!(history.tail().sequence().get(), 1);
     let rows = read
         .open_table(TableDefinition::<&[u8], &[u8]>::new(
@@ -171,11 +172,67 @@ fn publish_candidate(
     let row = rows.iter().unwrap().next().unwrap().unwrap();
     let anchor = AuthoritativeTransactionV3::decode(row.1.value()).unwrap();
     assert_eq!(anchor.attribution(), ChangelogAttributionV3::RestoreAnchor);
-    assert!(anchor.mutations().is_empty());
+    assert_restore_anchor_inheritance(&anchor, history.lineage(), frontier);
     assert_eq!(anchor.binding().predecessor, None);
     assert_eq!(anchor.binding().prior_history_hash, [0; 32]);
-    assert_eq!(anchor.binding().covered_frontier, frontier);
+    assert_eq!(anchor.binding().covered_frontier, anchor_frontier);
     assert_ne!(history.lineage(), selection.lineage());
+}
+
+/// The frontier a restore anchor covers: the stop itself on catalog V2, and on
+/// catalog V3 one more administration item, its inheritance fact.
+pub(super) fn restored_anchor_frontier(
+    lineage: ChangelogLineageV3,
+    stop: DualFrontier,
+) -> DualFrontier {
+    if lineage.catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+        return stop;
+    }
+    DualFrontier::new(
+        stop.application(),
+        Some(
+            stop.administration()
+                .map_or(AdministrationSequence::first(), |sequence| {
+                    sequence.checked_next().unwrap()
+                }),
+        ),
+    )
+}
+
+/// ADR-0326 decision 14 on catalog V3: the anchor's one Audit mutation is the
+/// restore inheritance fact at the next administration sequence, binding the
+/// exact anchor and successor lineage with an empty witness list. A catalog V2
+/// anchor stays empty.
+pub(super) fn assert_restore_anchor_inheritance(
+    anchor: &AuthoritativeTransactionV3,
+    successor: ChangelogLineageV3,
+    stop: DualFrontier,
+) {
+    if successor.catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+        assert!(anchor.mutations().is_empty());
+        return;
+    }
+    let audit: AuthoritativeNamespaceV3 = N::Audit.into();
+    let facts = anchor
+        .mutations()
+        .iter()
+        .filter(|mutation| mutation.namespace() == audit)
+        .collect::<Vec<_>>();
+    assert_eq!(facts.len(), 1);
+    let budget = ProjectionSourceWorkingBudgetV1::new();
+    let decoded =
+        proto_codec::decode_source_inheritance_admitted_v1(facts[0].value().unwrap(), &budget)
+            .unwrap();
+    let parts = decoded.value().parts();
+    assert_eq!(parts.cause, SourceInheritanceCauseV1::Restore);
+    assert_eq!(parts.successor_lineage, successor);
+    assert_eq!(parts.anchor_binding, anchor.binding());
+    assert_eq!(parts.anchor_binding.predecessor_frontier, stop);
+    assert!(parts.witnesses.is_empty());
+    assert_eq!(
+        Some(parts.administration_sequence),
+        restored_anchor_frontier(successor, stop).administration()
+    );
 }
 
 #[cfg(feature = "test-fixtures")]

@@ -58,7 +58,11 @@ impl SourceOriginObservationV1 {
                 .get(key.as_slice())
                 .map_err(precommit_storage_error)?
                 .ok_or_else(|| value_error(()))?;
-            if value.value().is_empty() || value.value().len() > 2048 {
+            let maximum = owner
+                .native_origin_context()
+                .anchor_maximum()
+                .ok_or_else(|| storage_error(StorageErrorKind::Unavailable))?;
+            if value.value().is_empty() || value.value().len() > maximum {
                 return Err(value_error(()));
             }
             let (reference, lineage) = owner.native_origin_context().checked_observed_origin(

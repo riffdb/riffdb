@@ -72,6 +72,7 @@ pub(crate) use owned_history::{
 };
 #[path = "backup_v3.rs"]
 mod v3_restore;
+pub(crate) use v3_restore::restore_anchor_frontier;
 const STORAGE_ENGINE_DATA_TAG: u8 = 1;
 
 /// Reads the durable history incarnation from a closed database file.
@@ -211,7 +212,12 @@ fn stamp_incarnation_with_validated_history(
     // These operation-local proofs cannot survive into the known successor.
     drop(validated);
     v3_restore::edge("preflight");
-    stamp_incarnation_metadata(&transaction, incarnation)?;
+    if !anchor
+        .as_ref()
+        .is_some_and(v3_restore::PreparedRestoreAnchor::stamps_incarnation)
+    {
+        stamp_incarnation_metadata(&transaction, incarnation)?;
+    }
     v3_restore::edge("incarnation");
     if let Some(anchor) = anchor {
         anchor.stage(&transaction)?;

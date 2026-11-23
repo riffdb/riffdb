@@ -211,8 +211,11 @@ fn decode_selection(input: &mut Decoder<'_>) -> Result<ArchiveRestoreSelectionV3
     let incarnation = input.u64()?;
     let epoch = LeadershipEpochV1::new(input.u64()?).ok_or_else(corrupt)?;
     let catalog = input.array::<32>()?;
+    // Each closed catalog keeps its exact digest; catalog V3 archives are
+    // selected and restored natively (ADR-0384 decision 5).
     if catalog != AuthoritativeStateCatalogV1.digest()
         && catalog != riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+        && catalog != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
     {
         return Err(incompatible());
     }
@@ -249,6 +252,7 @@ mod tests {
         for catalog in [
             AuthoritativeStateCatalogV1.digest(),
             riffdb_storage_api::AuthoritativeStateCatalogV2.digest(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
         ] {
             let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x78; 10])
                 .unwrap();

@@ -104,6 +104,7 @@ async fn terminal(
     operation
 }
 
+// req: CVT-004
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archived_suffix_restore_recovers_to_last_archived_sequence() {
     scenario(
@@ -115,6 +116,7 @@ async fn archived_suffix_restore_recovers_to_last_archived_sequence() {
     )
     .await;
 }
+// req: CVT-004
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archived_suffix_restore_stops_at_an_earlier_application_sequence() {
     scenario(

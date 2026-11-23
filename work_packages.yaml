@@ -37591,6 +37591,37 @@ work_packages:
   - A restore anchor is written without its inheritance fact.
   - Cold-origin validation accepts a store whose origin chain it did not follow.
   - A cache or derived row is consulted by restore validation.
+  closure:
+    status: complete
+    completed_at: '2026-11-23'
+    requirements_satisfied:
+    - AFC-013
+    - CVT-004
+    - PRJ-004
+    - REC-001
+    - REC-004
+    - REP-002
+    - REP-003
+    - REP-005
+    - STO-012
+    decisions_taken:
+    - A catalog V3 restore stamp writes a closed RestoreAnchor recipe (`native_source_fresh/inheritance.rs`). Its mutations are the administration allocator advanced past the fact, the history incarnation, a fresh projection checkpoint ordinal allocator, the retention watermark rebind when one exists, and the inheritance fact as one Audit put at the stop's next administration sequence. Cause is Restore, the witness list is empty and the anchor binding is sequence 1. The registry stamp is unchanged, so it is not attributed. The same transaction writes Active admission revision 2, bound to the successor lineage, and installs the source allocator at Next(1).
+    - The restore selection commitment is SHA-256 over the domain `riffdb/source-inheritance-selection/v1`, the Restore cause byte, the length-framed encoded predecessor history, the selected application and administration frontier (0 when absent) and the successor incarnation.
+    - '`SourceInheritanceAdministrationV1::new` admits a Restore whose stop is at or past the predecessor tail in both components, because an archive point-in-time stop lies inside the receipts after that tail. Promotion still requires the exact tail. The covered application frontier equals the stop, and the fact sits at the stop''s administration sequence plus one.'
+    - '`restore_anchor_frontier_v1` in riffdb-storage-api is the one rule for the frontier a restore anchor covers: the stop on catalog V2, and the stop plus the fact on catalog V3. The archive publication journal header, archive reconciliation and the server''s fresh archive validation all use it. The receipt''s selected stop is unchanged.'
+    - A V3 restore refuses with Unavailable while the ProjectionSourceRoots table is non-empty. ADR-0384 decision 5 fixes an empty witness list, so a store with published source roots cannot be restored without one; this fails closed and is never silent.
+    - Cold-origin validation reconstructs the anchor from the fact through the same recipe, after its receipt is pruned. It verifies the original FreshV3 origin envelope digest by direct reference, and reconstructs the predecessor anchor either from that origin or from the previous inheritance fact (same original origin and database, lower incarnation). There is no walk. Catalog facts below the anchor head are checked against that head by `check_historical_control`. The materialized compare covers the anchor administration row, and the size limit for control rows is the 16 KiB inheritance cap.
+    - A quarantined private archive prefix has no anchor until it is stamped, so its cold-origin proof follows the exact predecessor history that its validation binding checks against the prefix roots.
+    - A Promotion-cause fact and a V2ToV3 original origin return Unavailable on the cold path. WP-968 and WP-976 own them.
+    - The archive receipt selection codec accepts the catalog V3 digest.
+    - The restore-edge crash hook (`RIFFDB_WP772_RESTORE_CRASH`) is compiled under `test-fixtures` as well as unit tests, the same pattern as the private-prefix edge, so `crates/riffdb-storage-redb/tests/catalog_v3_restore.rs` can cut a real process at each edge.
+    - The reviewed raw-recipe digest of `native_source_fresh.rs` was renewed. The change adds no write transaction, table open or raw recipe helper; the new branch is a read-side check on the caller's existing read that returns before any table open.
+    - 'ADR-0384 decision 6: 123 pending tests now pass and were removed: 121 from WP-967, `native_transfer_reconciliation_resumes_owned_partial_transfer_without_copy_proof` from WP-966 and `native_publication_promotion_discovery_cannot_open_or_change_the_unconsumed_target` from WP-968. Three restore tests whose failing step is V3 follower bootstrap materialization (`install_roots`, a WP-966 deliverable) moved to the WP-966 section: the two `staged_authorization` tests and `saga_journal_state_replicates_and_survives_physical_backup_restore`.'
+    - Tests written for catalog V2 became catalog-aware rather than compiled out. These are the archive frame fixture (it carries the predecessor administration frontier), the private-root validation fixture (cut past a V3 origin), the V2-source replay test (it asserts the source catalog) and the private archive publication test (it asserts the anchor frontier and inheritance fact).
+    evidence: ./scripts/acceptance --wp WP-967 passes 6 of 8 steps. nextest runs 6553 tests and 6551 pass. The two failures are zero_downtime_evolution (tsc missing, environment) and writer_fail_fast, which passes on a quiet rerun. check-generated fails only its query-client step under Node 26. check-adr-obligations reports 342 of 342 proven. On the V3 leg (RUSTFLAGS --cfg riffdb_catalog_v3_leg, whole workspace without the scenario binaries) 8373 tests pass. Every failure is on the pending list except `replication_control_plane three_daemons_form_a_control_group_over_verified_tls`, which fails identically without this change. Its follower-mode daemon needs V3 bootstrap (WP-966), and WP-982 added it after the baseline froze, so it cannot be listed. It passes in the default leg. The public_guarantees `rolling_client_rollout` scenario passes on the leg. `catalog_v3_restore` (CVT-004) passes in both legs. On the leg it cuts the stamp at preflight, incarnation, local-reset, anchor and committed across incarnations 2 and 3. Each cut leaves the whole predecessor (byte-identical tables) or the whole successor with its inheritance fact and revision-2 admission, and each retry is idempotent and reopens through full startup validation. RED evidence is the frozen leg baseline, where every removed restore and archive test failed before this change.
+    follow_ups:
+    - WP-966 owns V3 bootstrap materialization. Three restore tests moved to its section, and `three_daemons_form_a_control_group_over_verified_tls` fails on the leg until it lands.
+    - A V3 restore of a store with published projection source roots is refused while the witness list is empty. If published roots exist on V3 sources before the switch, witness selection needs a decision record.
 
 - id: WP-968
   name: Catalog V3 promotion with inheritance and retirement

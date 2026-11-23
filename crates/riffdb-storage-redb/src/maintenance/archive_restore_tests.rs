@@ -153,9 +153,18 @@ fn archive_restore_replays_current_v2_source_without_transferring_primary_admiss
     assert_eq!(applier.durable_history().unwrap(), original);
     let replayed = stage.replay(applier, &AtomicBool::new(false)).unwrap();
     assert_eq!(replayed.history().tail(), last);
+    // Replay keeps the current source catalog: V2 by default, V3 on the leg.
     assert_eq!(
         replayed.history().lineage().catalog_digest(),
-        AuthoritativeStateCatalogV2.digest()
+        original.lineage().catalog_digest()
+    );
+    assert_eq!(
+        replayed.history().lineage().catalog_digest(),
+        if crate::CATALOG_V3_LEG {
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+        } else {
+            AuthoritativeStateCatalogV2.digest()
+        }
     );
     crate::startup::RedbOfflineIntegrityScrub::from_inputs(&path, inputs())
         .run_follower()

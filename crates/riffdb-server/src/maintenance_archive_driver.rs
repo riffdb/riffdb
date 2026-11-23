@@ -370,9 +370,19 @@ fn complete_post_publication_validation(
     )
     .map_err(|_| DriverFault::Validation)?;
     let metadata = startup.retained_metadata();
-    let frontier = receipt
-        .restored_frontier()
-        .ok_or(DriverFault::ReceiptIntegrity)?;
+    // The published allocators follow the restore anchor, which on catalog V3
+    // also covers its inheritance fact (ADR-0326 decision 14).
+    let frontier = riffdb_storage_api::restore_anchor_frontier_v1(
+        receipt
+            .selection()
+            .ok_or(DriverFault::ReceiptIntegrity)?
+            .lineage()
+            .catalog_digest(),
+        receipt
+            .restored_frontier()
+            .ok_or(DriverFault::ReceiptIntegrity)?,
+    )
+    .map_err(|_| DriverFault::ReceiptIntegrity)?;
     use riffdb_storage_api::{
         AdministrationSequenceAllocator as Admin, ApplicationSequenceAllocator as App,
     };

@@ -3,6 +3,8 @@
 use super::*;
 use crate::{gate::ExclusiveLease, store::SharedRedb};
 use redb::ReadableDatabase;
+use riffdb_types::ProjectionSourceWorkingBudgetV1;
+use sha2::Digest;
 
 #[path = "cold/materialized.rs"]
 mod materialized;
@@ -118,9 +120,27 @@ pub(crate) fn validate_bounded_cold_origin<'engine, 'lease>(
     }
     // These existing exact roots and the following fact share the actual native
     // owner's retained read. No caller selects an alternate owner or resolver.
-    let history = crate::changelog_v3_roots::read_checkpoint_roots(transaction)?
-        .ok_or_else(|| value_error(()))?;
+    let history = match shared.private_restore_binding() {
+        // A quarantined archive prefix has no history rows of its own until it
+        // is stamped. Its exact predecessor history, which the binding checks
+        // against these roots, names the anchor control fact it inherits.
+        Some(binding) => {
+            binding.validate(transaction)?;
+            binding.predecessor()
+        }
+        None => crate::changelog_v3_roots::read_checkpoint_roots(transaction)?
+            .ok_or_else(|| value_error(()))?,
+    };
     let lineage = history.lineage();
+    if lineage.catalog_digest() == AuthoritativeStateCatalogV3.digest()
+        && anchor_names_inheritance(transaction, history)?
+    {
+        let prepared = inheritance_cold_origin(owner, transaction, history)?;
+        return Ok(ValidatedColdOriginV1 {
+            prepared: Some(prepared),
+            _lease: lease,
+        });
+    }
     if lineage.catalog_digest() != AuthoritativeStateCatalogV3.digest()
         || lineage.history_incarnation() != 1
         || lineage.leadership_epoch() != LeadershipEpochV1::initial()
@@ -221,13 +241,203 @@ pub(crate) fn validate_bounded_cold_origin<'engine, 'lease>(
     })
 }
 
-fn source_decode_error(error: ProjectionSourceRecordDecodeErrorV1) -> StorageError {
-    match error {
-        ProjectionSourceRecordDecodeErrorV1::AdmissionUnavailable => {
-            storage_error(StorageErrorKind::Unavailable)
-        }
-        ProjectionSourceRecordDecodeErrorV1::Codec(error) => codec_error(error),
+use super::inheritance::source_decode_error;
+
+/// Whether the current anchor's administration frontier names an inheritance
+/// fact. Only the role is inspected; the fact is validated by its cold owner.
+fn anchor_names_inheritance(
+    transaction: &redb::ReadTransaction,
+    history: ChangelogHistoryStateV3,
+) -> Result<bool, StorageError> {
+    let Some(administration) = history.anchor().frontier().administration() else {
+        return Ok(false);
+    };
+    let key = crate::keys::encode_audit_key(administration);
+    let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+    let Some(encoded) = audit.get(key.as_slice()).map_err(precommit_storage_error)? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        riffdb_proto::envelope::inspect_readable_record_role_v1(encoded.value()),
+        Ok("riffdb.storage.v1.StoredSourceInheritanceAdministrationV1")
+    ))
+}
+
+/// The closed FreshV3 anchor point reconstructed from its exact origin fact.
+fn fresh_anchor_point(
+    origin: &NativeCatalogTransitionV1,
+    encoded: &[u8],
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<ChangelogHistoryPointV3, StorageError> {
+    let _work = budget.reserve(work_bound()?).map_err(unavailable)?;
+    let metadata = fresh_initial_metadata(origin)?;
+    let receipt = fresh_activation_receipt(origin, &metadata, encoded)?;
+    ChangelogHistoryPointV3::from_receipt(&receipt).map_err(value_error)
+}
+
+/// Decodes the restore inheritance fact at `key` and reconstructs its anchor
+/// point through the sole restore recipe.
+fn inheritance_anchor_point(
+    encoded: &[u8],
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<
+    (
+        ChangelogHistoryPointV3,
+        NativeCatalogOriginReferenceV1,
+        ChangelogLineageV3,
+        ChangelogHistoryStateV3,
+        AdministrationSequence,
+    ),
+    StorageError,
+> {
+    if encoded.is_empty() || encoded.len() > inheritance::INHERITANCE_CAP {
+        return Err(value_error(()));
     }
+    let decoded =
+        decode_source_inheritance_admitted_v1(encoded, budget).map_err(source_decode_error)?;
+    let fact = decoded.value();
+    let parts = fact.parts();
+    if parts.cause != SourceInheritanceCauseV1::Restore {
+        // Promotion inheritance has its own closed owner (ADR-0326 decision 15).
+        return Err(storage_error(StorageErrorKind::Unavailable));
+    }
+    let receipt = inheritance::restore_anchor_receipt(fact, encoded)?;
+    let point = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(value_error)?;
+    Ok((
+        point,
+        parts.original_origin,
+        parts.successor_lineage,
+        parts.predecessor_history,
+        parts.administration_sequence,
+    ))
+}
+
+/// Cold-origin validation across incarnations (ADR-0326 decision 16): the
+/// current anchor is reconstructed from its exact inheritance fact, the
+/// original catalog-origin fact is checked by its exact digest, and the
+/// predecessor anchor is reconstructed from the fact its own frontier names,
+/// either that original origin or the previous inheritance fact. The walk is
+/// bounded to three Audit rows; no unbounded discovery is performed.
+fn inheritance_cold_origin<'engine>(
+    owner: &'engine crate::engine_owner::EngineOwner<Database>,
+    transaction: &redb::ReadTransaction,
+    history: ChangelogHistoryStateV3,
+) -> Result<PreparedOriginContextV1<'engine, Database>, StorageError> {
+    let lineage = history.lineage();
+    let budget = owner.source_working_budget();
+    let administration = history
+        .anchor()
+        .frontier()
+        .administration()
+        .ok_or_else(|| value_error(()))?;
+    let key = crate::keys::encode_audit_key(administration);
+    let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+    let read = |sequence: AdministrationSequence| -> Result<Vec<u8>, StorageError> {
+        let row = audit
+            .get(crate::keys::encode_audit_key(sequence).as_slice())
+            .map_err(precommit_storage_error)?
+            .ok_or_else(|| value_error(()))?;
+        if row.value().len() > inheritance::INHERITANCE_CAP {
+            return Err(value_error(()));
+        }
+        Ok(row.value().to_vec())
+    };
+    let encoded = read(administration)?;
+    let (anchor, original, successor, predecessor, sequence) =
+        inheritance_anchor_point(&encoded, budget)?;
+    if sequence != administration || successor != lineage || anchor != history.anchor() {
+        return Err(value_error(()));
+    }
+    // The original catalog origin, by its exact canonical digest.
+    let origin_bytes = read(original.administration_sequence())?;
+    let origin_decoded = decode_native_catalog_transition_admitted_v1(&origin_bytes, budget)
+        .map_err(source_decode_error)?;
+    if NativeCatalogOriginEnvelopeDigestV1::from_bytes(sha2::Sha256::digest(&origin_bytes).into())
+        != original.digest()
+    {
+        return Err(value_error(()));
+    }
+    let origin = origin_decoded.value();
+    if !matches!(
+        &origin.parts().origin,
+        NativeCatalogTransitionOriginV1::FreshV3
+    ) {
+        // A converted store's cut origin has its own cold owner (WP-976).
+        return Err(storage_error(StorageErrorKind::Unavailable));
+    }
+    if origin.parts().database_id != lineage.database_id()
+        || origin.parts().administration_sequence != original.administration_sequence()
+    {
+        return Err(value_error(()));
+    }
+    // The predecessor anchor, reconstructed from the fact its frontier names.
+    let predecessor_administration = predecessor
+        .anchor()
+        .frontier()
+        .administration()
+        .ok_or_else(|| value_error(()))?;
+    let predecessor_anchor = if predecessor_administration == original.administration_sequence() {
+        fresh_anchor_point(origin, &origin_bytes, budget)?
+    } else {
+        let previous = read(predecessor_administration)?;
+        let (point, previous_original, previous_successor, _, previous_sequence) =
+            inheritance_anchor_point(&previous, budget)?;
+        if previous_original != original
+            || previous_successor != predecessor.lineage()
+            || previous_sequence != predecessor_administration
+        {
+            return Err(value_error(()));
+        }
+        point
+    };
+    if predecessor_anchor != predecessor.anchor() {
+        return Err(value_error(()));
+    }
+    drop(origin_decoded);
+    let meta = transaction.open_table(META).map_err(table_error)?;
+    let allocator_bytes = meta
+        .get("projection_checkpoint_ordinal/v1")
+        .map_err(precommit_storage_error)?
+        .ok_or_else(|| value_error(()))?;
+    let allocator =
+        decode_projection_checkpoint_ordinal_allocator_inline_v1(allocator_bytes.value())
+            .map_err(value_error)?;
+    if allocator.value().allocation_history_incarnation() != lineage.history_incarnation() {
+        return Err(value_error(()));
+    }
+    let catalog = meta
+        .get(metadata_key(
+            AuthoritativeNamespaceV1::AuthoritativeStateCatalog,
+        )?)
+        .map_err(precommit_storage_error)?
+        .ok_or_else(|| value_error(()))?;
+    let incarnation = meta
+        .get(META_HISTORY_INCARNATION)
+        .map_err(precommit_storage_error)?
+        .ok_or_else(|| value_error(()))?;
+    let leadership = meta
+        .get(metadata_key(AuthoritativeNamespaceV1::LeadershipEpoch)?)
+        .map_err(precommit_storage_error)?
+        .ok_or_else(|| value_error(()))?;
+    let stamps = LineageStampsV1::from_checked_postimages(
+        catalog.value(),
+        incarnation.value(),
+        leadership.value(),
+    )?;
+    context::prepare(
+        owner,
+        CheckedOriginPostimagesV1 {
+            lineage,
+            original_origin: original,
+            anchor: history.anchor(),
+            predecessor_cut: None,
+            stamps,
+            administration,
+            key,
+            role: ControlRoleV1::SourceInheritance,
+            encoded: &encoded,
+        },
+    )
 }
 
 #[cfg(test)]

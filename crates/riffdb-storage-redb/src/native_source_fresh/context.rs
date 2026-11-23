@@ -12,7 +12,20 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum ControlRoleV1 {
+    /// The anchor names the catalog-origin fact itself (FreshV3).
     CatalogOrigin,
+    /// The anchor names a restore inheritance fact, which references the
+    /// original catalog-origin fact (ADR-0326 decisions 10, 11 and 14).
+    SourceInheritance,
+}
+impl ControlRoleV1 {
+    // Complete canonical envelope maxima (ADR-0326 decision 2).
+    pub(super) const fn maximum(self) -> usize {
+        match self {
+            Self::CatalogOrigin => 2048,
+            Self::SourceInheritance => 16 * 1024,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -86,6 +99,12 @@ impl OriginContextCellV1 {
     pub(crate) fn anchor_key(&self) -> Option<[u8; 9]> {
         self.0.get().map(|context| context.value.head.key)
     }
+    /// Maximum complete envelope of the installed anchor control row.
+    pub(crate) fn anchor_maximum(&self) -> Option<usize> {
+        self.0
+            .get()
+            .map(|context| context.value.head.role.maximum())
+    }
 
     pub(super) fn install<T>(
         &self,
@@ -108,9 +127,7 @@ impl OriginContextCellV1 {
         leadership: &[u8],
     ) -> Result<AdministrationSequence, StorageError> {
         let context = self.0.get().ok_or_else(corrupt)?;
-        let maximum = match context.value.head.role {
-            ControlRoleV1::CatalogOrigin => 2048,
-        };
+        let maximum = context.value.head.role.maximum();
         // Preserve the existing borrowed size refusal before any content hash.
         if encoded.is_empty() || encoded.len() > maximum {
             return Err(corrupt());
@@ -129,8 +146,17 @@ impl OriginContextCellV1 {
     ) -> Result<AdministrationSequence, StorageError> {
         let context = self.0.get().ok_or_else(corrupt)?;
         let value = context.value;
-        let maximum = match value.head.role {
-            ControlRoleV1::CatalogOrigin => 2048,
+        let maximum = value.head.role.maximum();
+        // The origin head is the original fact itself; an inheritance head is
+        // a later fact that references an earlier original origin.
+        let origin_binding = match value.head.role {
+            ControlRoleV1::CatalogOrigin => {
+                value.original_origin.administration_sequence() == value.head.administration
+                    && value.original_origin.digest().as_bytes() == &value.head.canonical_artifact
+            }
+            ControlRoleV1::SourceInheritance => {
+                value.original_origin.administration_sequence() < value.head.administration
+            }
         };
         if key != value.head.key
             || encoded_len == 0
@@ -139,8 +165,7 @@ impl OriginContextCellV1 {
             || stamps != value.stamps
             || value.lineage.catalog_digest()
                 != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-            || value.original_origin.administration_sequence() != value.head.administration
-            || value.original_origin.digest().as_bytes() != &value.head.canonical_artifact
+            || !origin_binding
             || value.original_publication_point.frontier().administration()
                 != Some(value.head.administration)
             || value.predecessor_cut.is_some()
@@ -148,6 +173,56 @@ impl OriginContextCellV1 {
             return Err(corrupt());
         }
         Ok(value.head.administration)
+    }
+    /// Checks a catalog fact retained below the installed head. The original
+    /// origin must equal its referenced digest exactly; an earlier inheritance
+    /// fact must decode canonically, sit below the head and name an earlier
+    /// incarnation of this database with the same original origin. Neither
+    /// grants authority; a store without an installed head refuses.
+    pub(crate) fn check_historical_control(
+        &self,
+        key: &[u8],
+        encoded: &[u8],
+        budget: &riffdb_types::ProjectionSourceWorkingBudgetV1,
+    ) -> Result<(), StorageError> {
+        use riffdb_storage_api::proto_codec::decode_source_inheritance_admitted_v1;
+        let context = self.0.get().ok_or_else(corrupt)?;
+        let value = context.value;
+        let sequence = crate::keys::decode_audit_key(key).map_err(|_| corrupt())?;
+        if sequence >= value.head.administration || encoded.is_empty() {
+            return Err(corrupt());
+        }
+        if sequence == value.original_origin.administration_sequence() {
+            if encoded.len() > ControlRoleV1::CatalogOrigin.maximum()
+                || &digest(encoded) != value.original_origin.digest().as_bytes()
+            {
+                return Err(corrupt());
+            }
+            return Ok(());
+        }
+        if encoded.len() > ControlRoleV1::SourceInheritance.maximum() {
+            return Err(corrupt());
+        }
+        let decoded =
+            decode_source_inheritance_admitted_v1(encoded, budget).map_err(
+                |error| {
+                    match error {
+                riffdb_storage_api::ProjectionSourceRecordDecodeErrorV1::AdmissionUnavailable => {
+                    unavailable()
+                }
+                riffdb_storage_api::ProjectionSourceRecordDecodeErrorV1::Codec(_) => corrupt(),
+            }
+                },
+            )?;
+        let parts = decoded.value().parts();
+        if parts.administration_sequence != sequence
+            || parts.original_origin != value.original_origin
+            || parts.successor_lineage.database_id() != value.lineage.database_id()
+            || parts.successor_lineage.history_incarnation() >= value.lineage.history_incarnation()
+        {
+            return Err(corrupt());
+        }
+        Ok(())
     }
     pub(super) fn checked_observed_origin(
         &self,
@@ -212,9 +287,7 @@ pub(super) fn prepare<'engine, T>(
         role,
         encoded,
     } = postimages;
-    let maximum = match role {
-        ControlRoleV1::CatalogOrigin => 2048,
-    };
+    let maximum = role.maximum();
     if encoded.is_empty()
         || encoded.len() > maximum
         || anchor.frontier().administration() != Some(administration)

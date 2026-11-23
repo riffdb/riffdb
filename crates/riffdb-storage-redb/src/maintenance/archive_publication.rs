@@ -197,7 +197,10 @@ impl RedbSealedArchiveRestore {
         edge("restore-incarnation-stamped");
         // The replay follower has no source journal. The new RestoreAnchor owns
         // a fresh empty extent at the actual dual frontier, never the old backup head.
-        let frontier = self.restored_frontier();
+        let frontier = crate::backup::restore_anchor_frontier(
+            self.lineage.catalog_digest(),
+            self.restored_frontier(),
+        )?;
         let header = crate::journal::JournalFileHeader::with_frontiers(
             self.lineage.database_id(),
             frontier.application(),

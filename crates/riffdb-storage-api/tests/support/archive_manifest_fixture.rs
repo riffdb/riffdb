@@ -30,7 +30,11 @@ pub(crate) fn frame(
             sequence: before.sequence().checked_next().unwrap(),
             predecessor_frontier: before.frontier(),
             prior_history_hash: before.history_hash(),
-            covered_frontier: DualFrontier::new(CommitSequence::new(application), None),
+            // The predecessor's administration frontier is carried unchanged.
+            covered_frontier: DualFrontier::new(
+                CommitSequence::new(application),
+                before.frontier().administration(),
+            ),
         },
         ChangelogAttributionV3::JournaledApplicationGroup,
         vec![

@@ -77,21 +77,33 @@ fn compare_bounded_preimages(
         MAX_PROJECTION_SOURCE_CONTROL_BYTES,
     )?;
     // The currently supported closed cold recipe is FreshV3 at administration1.
-    // Cut/inheritance still require their actual independent cold owners.
-    let key = crate::keys::encode_audit_key(AdministrationSequence::first());
+    // A restored store's anchor names its inheritance fact (ADR-0326 decision
+    // 14); compare that control row too. A cut origin keeps its own cold owner.
     let actual_audit = actual.open_table(AUDIT).map_err(table_error)?;
     let retained_audit = retained.open_table(AUDIT).map_err(table_error)?;
-    let a = actual_audit
-        .get(key.as_slice())
-        .map_err(precommit_storage_error)?;
-    let b = retained_audit
-        .get(key.as_slice())
-        .map_err(precommit_storage_error)?;
-    compare_value(
-        a.as_ref().map(|value| value.value()),
-        b.as_ref().map(|value| value.value()),
-        ORIGIN_CAP,
-    )
+    let mut keys = vec![crate::keys::encode_audit_key(
+        AdministrationSequence::first(),
+    )];
+    if let Some(history) = crate::changelog_v3_roots::read_checkpoint_roots(actual)?
+        && let Some(anchor) = history.anchor().frontier().administration()
+        && anchor != AdministrationSequence::first()
+    {
+        keys.push(crate::keys::encode_audit_key(anchor));
+    }
+    for key in keys {
+        let a = actual_audit
+            .get(key.as_slice())
+            .map_err(precommit_storage_error)?;
+        let b = retained_audit
+            .get(key.as_slice())
+            .map_err(precommit_storage_error)?;
+        compare_value(
+            a.as_ref().map(|value| value.value()),
+            b.as_ref().map(|value| value.value()),
+            inheritance::INHERITANCE_CAP,
+        )?;
+    }
+    Ok(())
 }
 
 fn compare_value(a: Option<&[u8]>, b: Option<&[u8]>, maximum: usize) -> Result<(), StorageError> {

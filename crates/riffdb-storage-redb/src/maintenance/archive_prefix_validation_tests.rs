@@ -35,12 +35,18 @@ fn private_root_fixture(
         .unwrap()
         .unwrap();
     drop(read);
+    // The cut lies one application and one administration item past the
+    // predecessor tail; a catalog V3 tail already covers its origin fact.
+    let cut = history
+        .tail()
+        .frontier()
+        .administration()
+        .map_or(AdministrationSequence::first(), |sequence| {
+            sequence.checked_next().unwrap()
+        });
     let binding = PrivateArchiveValidationBinding::new(
         history,
-        DualFrontier::new(
-            Some(CommitSequence::first()),
-            Some(AdministrationSequence::first()),
-        ),
+        DualFrontier::new(Some(CommitSequence::first()), Some(cut)),
     );
     let write = store.shared.database.begin_write().unwrap();
     write
@@ -66,7 +72,7 @@ fn private_root_fixture(
         meta.insert(
             crate::layout::META_ADMINISTRATION_SEQUENCE,
             encode_administration_sequence_allocator_v1(AdministrationSequenceAllocator::Next(
-                AdministrationSequence::new(2).unwrap(),
+                cut.checked_next().unwrap(),
             ))
             .unwrap()
             .as_bytes(),
@@ -83,6 +89,12 @@ fn private_archive_roots_bind_exact_catalog_and_exclude_primary_admission() {
     for v2 in [false, true] {
         let (_scope, store, binding) = private_root_fixture(v2);
         let id = binding.predecessor().lineage().database_id();
+        let catalog_key = N::AuthoritativeStateCatalog.metadata_key().unwrap();
+        let exact = {
+            let read = store.shared.database.begin_read().unwrap();
+            let meta = read.open_table(crate::layout::META).unwrap();
+            meta.get(catalog_key).unwrap().unwrap().value().to_vec()
+        };
         let write = store.shared.database.begin_write().unwrap();
         let wrong = if v2 {
             encode_authoritative_state_catalog_v1(AuthoritativeStateCatalogV1).unwrap()
@@ -100,18 +112,9 @@ fn private_archive_roots_bind_exact_catalog_and_exclude_primary_admission() {
         write.commit().unwrap();
         assert_validation(&store, binding, false);
         let write = store.shared.database.begin_write().unwrap();
-        let exact = if v2 {
-            encode_authoritative_state_catalog_v2(AuthoritativeStateCatalogV2).unwrap()
-        } else {
-            encode_authoritative_state_catalog_v1(AuthoritativeStateCatalogV1).unwrap()
-        };
         {
             let mut meta = write.open_table(crate::layout::META).unwrap();
-            meta.insert(
-                N::AuthoritativeStateCatalog.metadata_key().unwrap(),
-                exact.as_bytes(),
-            )
-            .unwrap();
+            meta.insert(catalog_key, exact.as_slice()).unwrap();
             let admission = ReplicationPrimaryAdmissionV1::active(
                 ChangelogLineageV3::new_with_catalog(
                     id,

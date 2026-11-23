@@ -14,6 +14,7 @@ use std::mem::{align_of, size_of};
 
 mod cold;
 mod context;
+pub(crate) mod inheritance;
 mod source_observation;
 pub(crate) use cold::{
     StartupOriginReadV1, install_actual_origin_complement, validate_bounded_cold_origin,
@@ -457,6 +458,16 @@ pub(crate) fn checked_origin_row(
     if !checked_origin_role(encoded)? {
         return Ok(false);
     }
+    let context = owner.native_origin_context();
+    if context
+        .anchor_key()
+        .is_some_and(|head| head.as_slice() != key)
+    {
+        // A catalog fact below the current anchor head: the original origin
+        // or an earlier incarnation's inheritance fact (ADR-0326 decision 16).
+        context.check_historical_control(key, encoded, owner.source_working_budget())?;
+        return Ok(true);
+    }
     let meta = transaction.open_table(META).map_err(table_error)?;
     let catalog = meta
         .get(metadata_key(
@@ -540,13 +551,13 @@ fn checked_origin_role(encoded: &[u8]) -> Result<bool, StorageError> {
     let Ok(role) = riffdb_proto::envelope::inspect_readable_record_role_v1(encoded) else {
         return Ok(false);
     };
-    if role == "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1" {
-        return Err(storage_error(StorageErrorKind::Unavailable));
-    }
-    if role != "riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1" {
-        return Ok(false);
-    }
-    Ok(true)
+    // Both closed control roles are checked against the installed anchor
+    // head; neither is a principal's act (ADR-0384 decision 3).
+    Ok(matches!(
+        role,
+        "riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
+            | "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1"
+    ))
 }
 fn checked_origin_controls(
     owner: &crate::engine_owner::EngineOwner<Database>,
