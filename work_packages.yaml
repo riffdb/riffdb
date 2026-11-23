@@ -38436,18 +38436,21 @@ work_packages:
   - A proto field change breaks a frozen fixture.
   closure:
     status: complete
-    completed_at: '2026-11-22'
-    requirements_satisfied: [REP-003]
-    evidence: ./scripts/acceptance --wp WP-982 (all pass but the two known environment
-      failures, zero_downtime_evolution without the TypeScript install and the
-      query-client step of check-generated under Node 26); tests/replication_control_plane.rs
-      (three daemons over verified TLS, REP-003 tagged); crates/riffdb-replication/tests/
-      control_transport.rs, slow_store_lease.rs and control_rpc_wire.rs;
-      fixtures/replication/control-rpc-v1.hex
+    completed_at: '2026-11-23'
+    requirements_satisfied: [REP-003, CPC-021, CPC-022, CPC-023]
+    evidence: ./scripts/acceptance --wp WP-982; tests/replication_control_plane.rs
+      (three daemons on their cluster listeners over member mTLS, each joiner started
+      with its initial membership, restart before apply, deletion on apply, refusal of
+      non-voters and non-append RPCs while joining, a 180-day own leaf refused at start;
+      REP-003 and CPC-021..023 tagged); crates/riffdb-replication/tests/control_transport.rs,
+      control_store_crash.rs, slow_store_lease.rs and control_rpc_wire.rs;
+      crates/riffdb-storage-redb/tests/control_store.rs; crates/riffdb-config/tests/issuance.rs;
+      fixtures/replication/control-rpc-v1.hex and control-plane-v1.hex
     decision: The Raft RPCs and the frontier report travel as riffdb.control.v1 messages
-      on the administrative replication listener, authenticated by verified TLS and the
-      replication permission and bound to the recorded membership; the binding implements
-      pre_vote and transfer_leader itself.
+      on a dedicated cluster listener that requires a member leaf of the member CA,
+      authenticated by the replication permission and bound to the recorded membership by
+      an exact subject alternative name; a joiner binds against its durable initial
+      membership until it applies one recording it; every certificate is signed by ring.
     decisions_taken:
     - The method table and size bounds live in riffdb-proto (ControlRpcMethodV1), so
       riffdb-api-grpc does not depend on riffdb-replication (ADR-0387 decision 2); the
@@ -38471,6 +38474,22 @@ work_packages:
       most 64 entries of at most one record each, and each entry and each snapshot at most
       2 configurations and the membership maximum of members and voters, counted across
       merged occurrences (review M4).
+    - "ADR-0393: a caller's verified client leaf must be valid now under the member CA and
+      name the sender's recorded TLS identity by an exact subject alternative name (no
+      wildcard, no common name, at most 64 DNS names, no other member's name), with a
+      validity period of at most 90 days read through webpki; the node refuses to start
+      its plane when its own leaf fails the same test for both usages."
+    - "ADR-0393: MembershipPull is removed. A joiner stores ControlInitialMembershipV1
+      (versioned codec, frozen vector) at the join step only when its cluster id and own
+      record match; a restart with other output replaces it; the store deletes it in the
+      transaction that first applies a membership recording the node, and refuses to store
+      one afterwards. While it exists the binding serves only Append and InstallSnapshot
+      from its voters; after it never reads it."
+    - "ADR-0393 decision 11: riffdb-config signs every certificate with ring 0.17.14
+      ECDSA_P256_SHA256_ASN1_SIGNING over a caller-supplied SystemRandom; the hand-written
+      P-256, the seeded issuers and the /dev/urandom read are removed. Keys in the removed
+      encoder's PKCS#8 layout still load and renew; a source check keeps P-256 arithmetic
+      and entropy reads out of the crate."
     - The control-plane endpoint is installed on the graph first built in the process and
       admitted only while ordinary admission is available; a process configures at most
       one control plane and a second database is refused at startup.
@@ -38484,8 +38503,8 @@ work_packages:
       append latency. WP-983 owns the fix (review F1)."
     - Append conflict hints are not carried on the wire; a conflict costs OpenRaft its
       backward probe.
-    - The peer's TLS client certificate is not bound to its member identity; membership
-      binding rests on the sender id plus the replication credential.
+    - A node whose own leaf fails the start check does not run its plane, but the daemon
+      itself keeps serving; WP-984's configuration surface decides whether that is fatal.
     - Control RPCs are not audited, and their refusals emit no telemetry yet; WP-984
       records the audit decision and adds the telemetry (review F3).
     - The endpoint lives with the graph first built in the process and is not admitted
@@ -38498,9 +38517,9 @@ work_packages:
     follow_ups:
     - WP-983 reads the prepared-cutover rank under the report lock and the close latch,
       and binds the plane's cells to write admission.
-    - WP-984 adds the configuration, Helm and handbook surface and the control store's
-      lifetime across role transitions.
-
+    - WP-984 adds the configuration, Helm and handbook surface, the CRL, member add
+      output, member replace, cluster status and the join marker (CPC-018), and the
+      control store's lifetime across role transitions.
 - id: WP-983
   name: Bind write admission, frame fencing, designation and the lease to the control plane
   tier: guarantee
