@@ -73,14 +73,17 @@ by `SPEC.md`.
   target's recorded identity under the same rule with serverAuth in place of
   clientAuth, or for which that check accepts another recorded member's
   identity. A joiner MUST store the initial membership it is started with
-  durably as `ControlInitialMembershipV1` on first start, only if its cluster
+  durably as `ControlInitialMembershipV1` on first start (ADR-0387 annex 4.5's
+  join step, followed by the join marker), only if its cluster
   id and the joiner's own record match the joiner's configuration. Until it
   has applied a membership that records it, the joiner MUST serve only appends
   and snapshot installs from a voter of that initial membership whose leaf is
   valid for that voter's identity under `CPC-021`'s rule, and MUST refuse
-  every other control RPC as `NOT_MEMBER`; a restart with a newer initial
+  every other control RPC as `NOT_MEMBER`; a restart with a different initial
   membership carrying the same cluster id and own record MUST replace the
-  stored one. After that, binding MUST read only the applied membership. A
+  stored one. The node MUST delete that record in the same store transaction
+  in which it first applies a membership that records it, and MUST NOT read it
+  afterwards. After that, binding MUST read only the applied membership. A
   node with neither an applied nor an initial membership MUST refuse every
   control RPC as `NOT_MEMBER`; a node whose store records an applied
   membership MUST refuse control RPCs as retryable `UNAVAILABLE` until that
@@ -119,8 +122,10 @@ by `SPEC.md`.
   optional member CA revocation list MUST follow `NET-007` for inbound and
   outbound connections. When a revocation list is configured, the cluster
   listener and the control-plane and follower clients MUST refuse a member
-  leaf it revokes. `member add` MUST output the current membership (cluster id
-  and every member's node id, endpoint and identity) and MUST refuse an
+  leaf it revokes. `member add` MUST take the node id the joiner's control store
+  minted and MUST output the current membership (cluster id and every member's
+  node id, endpoint and identity), and `cluster status` MUST output it in the
+  same form, and `member add` MUST refuse an
   identity that is not a canonical DNS name or IP literal or that another
   member records; `member replace` MUST refuse the replaced member's identity.
   `riffdb tls issue` MUST issue a member CA and member leaves through

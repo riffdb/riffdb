@@ -97,17 +97,20 @@ short-lived certificates and an optional CRL.
    membership decision 5 names and for no other member's, or `NOT_MEMBER`;
    WP-982's role checks follow. No refusal names an identity or leaf name.
 5. **Joining.** `cluster init` commits its own single-voter entries. `member
-   add` records the new node as a learner (ADR-0387 decision 8) and outputs
+   add` takes the node id the joiner minted when it created its control
+   store, records the node as a learner (ADR-0387 decision 8), and outputs
    the current membership: the cluster id and every member's node id,
    endpoint and identity, the new one's included. The operator starts the
    joiner with that output as its initial membership; on first start the
    joiner checks the cluster id and its own record against its configuration
-   and stores it durably as `ControlInitialMembershipV1`. Until it has applied
-   a membership that records it, the joiner serves only appends and snapshot
-   installs from a voter of its initial membership whose leaf is valid by
-   decision 3 for that voter's identity and no other member's, and refuses
-   everything else as `NOT_MEMBER`; afterwards binding reads only the applied
-   membership. Until then a restart with newer `member add` or `cluster
+   and stores it durably as `ControlInitialMembershipV1` (ADR-0387 annex
+   4.5's join step, which then writes the join marker). While that record
+   exists, the joiner serves only appends and snapshot installs from a voter
+   of it whose leaf is valid by decision 3 for that voter's identity and no
+   other member's, and refuses everything else as `NOT_MEMBER`. The node
+   deletes the record in the store transaction in which it first applies a
+   membership that records it; binding then reads only the applied
+   membership. Until then a restart with different `member add` or `cluster
    status` output, with the same cluster id and own record, replaces the
    stored one, which recovers a joiner whose leader it does not list. A node
    with neither an applied nor an initial membership refuses every control
