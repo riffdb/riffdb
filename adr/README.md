@@ -425,6 +425,7 @@ record with no front matter.
 | [0390](0390-query-deadline-propagation-and-routed-replica-budget.md) | Query Deadline Propagation And Routed Replica Budget | Accepted | surface |
 | [0391](0391-typed-validation-errors-for-structurally-invalid-requests.md) | Typed Validation Errors for Structurally Invalid Requests | Accepted | surface |
 | [0392](0392-projection-sources-on-catalog-v3-across-retention-pruning.md) | Projection Sources On Catalog V3 Across Retention Pruning | Proposed | guarantee |
+| [0393](0393-member-certificate-binding-for-the-raft-control-plane.md) | Member Certificate Binding For The Raft Control Plane | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
