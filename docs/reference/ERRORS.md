@@ -45,8 +45,10 @@ credential cannot use this error to test whether a body or header is valid.
 This covers the application session, replication, and `CreateCapability`.
 Bootstrap `CreateCapability` authenticates by checking the loopback peer and
 the canonical form of the bootstrap token, and both checks run before the body
-is decoded. A bootstrap whose token does not match an earlier completed
-bootstrap still receives the typed bootstrap-conflict result.
+is decoded. While bootstrap is still open, a bootstrap whose token does not
+match the completed bootstrap receives the typed bootstrap-conflict result;
+once a contract is active, any bootstrap request receives `StorageUnavailable`
+before its body is decoded.
 
 A database route that has not admitted the operation answers
 `StorageUnavailable` before authenticating or reading the body, so an
