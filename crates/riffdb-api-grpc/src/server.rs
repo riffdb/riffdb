@@ -2171,6 +2171,17 @@ impl GrpcApplication {
             "/riffdb.v1.AdminService/PromoteFollower"
             | "/riffdb.v1.AdminService/DemotePrimaryToFollower" => {
                 let lifecycle = self.select_lifecycle(&metadata)?;
+                // ADR-0391 decision 4: readiness admission, then authentication,
+                // then the body. Admission is a pure check here; the handler
+                // admits again so a cutover in between is observed.
+                let admitted = if path == "/riffdb.v1.AdminService/PromoteFollower" {
+                    lifecycle.admit_follower_promotion().is_some()
+                } else {
+                    lifecycle.admit_primary_demotion().is_some()
+                };
+                if !admitted {
+                    return Err(service_not_ready());
+                }
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
                 let authn_started = Instant::now();
                 let principal = authenticate_normal_request(
@@ -2207,8 +2218,13 @@ impl GrpcApplication {
                     return Err(unauthenticated());
                 }
                 let lifecycle = self.select_lifecycle(&metadata)?;
-                let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
                 if metadata.contains_key(AUTHORIZATION_METADATA_KEY) {
+                    // Readiness admission precedes authentication, as on every
+                    // normal riffdb.v1 operation.
+                    let (_, security) = self.normal_admission(
+                        lifecycle.as_ref(),
+                        ServiceOperationV1::CreateCapability,
+                    )?;
                     let authn_started = Instant::now();
                     let principal = authenticate_normal_request(
                         &metadata,
@@ -2223,6 +2239,7 @@ impl GrpcApplication {
                         ..PreAdmittedState::default()
                     });
                 }
+                let security = self.bootstrap_security(lifecycle.as_ref())?;
                 let _ = prepare_loopback_bootstrap_token(
                     &metadata,
                     http_peer(extensions),
@@ -2236,8 +2253,17 @@ impl GrpcApplication {
                         "replication requires a confidential connection",
                     ));
                 }
-                // Authenticate before the strict decoder reads the body.
+                // Admit, then authenticate, before the strict decoder reads the
+                // body. Admission is a pure check; the handler admits again.
                 let lifecycle = self.select_lifecycle(&metadata)?;
+                let admitted = if path == "/riffdb.v1.ReplicationService/StreamChangelog" {
+                    lifecycle.admit_replication().is_some()
+                } else {
+                    lifecycle.admit_replication_epoch_vote().is_some()
+                };
+                if !admitted {
+                    return Err(service_not_ready());
+                }
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
                 let authn_started = Instant::now();
                 let principal = authenticate_normal_request(

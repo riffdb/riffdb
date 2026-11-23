@@ -259,12 +259,41 @@ struct Route {
     service: Arc<dyn ReplicationApplication>,
     security: CheckedGrpcSecurityContext,
     ready: AtomicBool,
+    vote_ready: AtomicBool,
+}
+/// An epoch-vote handler the structural tests never reach.
+struct UnreachedVote;
+impl riffdb_api_grpc::ReplicationEpochVoteHandler for UnreachedVote {
+    fn request_epoch_vote(
+        &self,
+        _: AuthenticatedPrincipal,
+        _: riffdb_types::ReplicationEpochVoteRequestV1,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        riffdb_types::ReplicationEpochVoteV1,
+                        riffdb_errors::PublicError,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable()) })
+    }
 }
 impl GrpcLifecycleRoute for Route {
     fn admit_replication(&self) -> Option<Arc<dyn ReplicationApplication>> {
         self.ready
             .load(Ordering::Acquire)
             .then(|| self.service.clone())
+    }
+    fn admit_replication_epoch_vote(
+        &self,
+    ) -> Option<Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>> {
+        self.vote_ready.load(Ordering::Acquire).then(|| {
+            Arc::new(UnreachedVote) as Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>
+        })
     }
     fn admit_authenticated(&self, _: ServiceOperationV1) -> Option<Arc<dyn ApplicationService>> {
         None
@@ -356,6 +385,7 @@ impl Harness {
                 authority.keys.clone(),
             ),
             ready: AtomicBool::new(true),
+            vote_ready: AtomicBool::new(false),
         });
         let application = GrpcApplication::new(
             route.clone(),
@@ -659,6 +689,101 @@ async fn replication_tls_binds_handshake_and_withholds_bytes_after_revocation_or
         drop(client);
         bounded(transport.drain_after_signal()).await.unwrap();
     }
+}
+
+/// Sends a changelog request's bytes to the epoch-vote method, whose raw
+/// decoder cannot parse them: a structurally invalid epoch vote.
+async fn corrupt_epoch_vote(
+    channel: Channel,
+    authorization: String,
+) -> Result<tonic::Response<v1::StreamChangelogResponse>, tonic::Status> {
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.unwrap();
+    let mut corrupt = request();
+    corrupt
+        .metadata_mut()
+        .insert("authorization", authorization.parse().unwrap());
+    client
+        .unary(
+            corrupt,
+            tonic::codegen::http::uri::PathAndQuery::from_static(
+                "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
+            ),
+            UncheckedRequestCodec,
+        )
+        .await
+}
+
+// ADR-0391 decisions 1 and 4 for the epoch vote: an unadmitted route answers
+// StorageUnavailable before authenticating; an admitted route authenticates,
+// refuses a wrong credential, and gives an authenticated corrupt body the one
+// fixed validation error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epoch_vote_admits_then_authenticates_then_validates() {
+    let harness = Harness::new();
+    let (_scope, mut transport, channel) = tls(&harness.application).await;
+    let bearer = format!("Bearer {TOKEN}");
+    let wrong = format!("Bearer {}", "A".repeat(TOKEN.len()));
+
+    let unadmitted = bounded(corrupt_epoch_vote(channel.clone(), bearer.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(unadmitted.code(), Code::Unavailable);
+    assert_eq!(harness.authority.authentications.load(Ordering::Acquire), 0);
+
+    harness.route.vote_ready.store(true, Ordering::Release);
+    let refused = bounded(corrupt_epoch_vote(channel.clone(), wrong))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::Unauthenticated);
+    let invalid = bounded(corrupt_epoch_vote(channel.clone(), bearer))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code(), Code::InvalidArgument);
+    assert_eq!(invalid.message(), "request validation failed");
+    assert_eq!(
+        riffdb_proto::decode_public_error(invalid.details())
+            .expect("checked validation details")
+            .kind(),
+        riffdb_errors::PublicErrorKind::Validation
+    );
+    drop(channel);
+    bounded(transport.drain_after_signal()).await.unwrap();
+}
+
+// ADR-0391 decision 4: readiness admission precedes authentication and the
+// body, so an unadmitted replication route answers StorageUnavailable even to
+// an authenticated caller with a corrupt request, and never authenticates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_admission_precedes_authentication_and_structural_validation() {
+    let harness = Harness::new();
+    harness.route.ready.store(false, Ordering::Release);
+    let (_scope, mut transport, channel) = tls(&harness.application).await;
+    let mut raw = tonic::client::Grpc::new(channel);
+    let mut malformed = request();
+    malformed
+        .get_mut()
+        .after
+        .as_mut()
+        .unwrap()
+        .history_hash
+        .pop();
+    let status = bounded(raw_request(&mut raw, malformed)).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        riffdb_proto::decode_public_error(status.details())
+            .expect("checked StorageUnavailable details")
+            .kind(),
+        riffdb_errors::PublicErrorKind::StorageUnavailable
+    );
+    assert_eq!(
+        harness.authority.authentications.load(Ordering::Acquire),
+        0,
+        "an unadmitted route rejects before authentication"
+    );
+    assert!(harness.source.requests.lock().unwrap().is_empty());
+    drop(raw);
+    bounded(transport.drain_after_signal()).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

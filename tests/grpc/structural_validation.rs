@@ -136,6 +136,10 @@ fn structural_validation_real_daemon() -> TestResult<()> {
                 "replication",
                 replication_structural_rejection_is_the_fixed_error(&daemon).await,
             ),
+            (
+                "admission",
+                admission_precedes_structural_validation(&daemon).await,
+            ),
         ] {
             match result {
                 Ok(()) => eprintln!("structural-validation {label} ok"),
@@ -327,10 +331,6 @@ async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestR
             (
                 "/riffdb.v1.AdminService/CreateCapability",
                 malformed_body(1),
-            ),
-            (
-                "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
-                SENTINEL.to_vec(),
             ),
         ] {
             let status = daemon
@@ -527,16 +527,6 @@ async fn every_riffdb_v1_structural_rejection_is_the_fixed_error(
 // the same fixed error after authentication.
 // req: SVE-002
 async fn replication_structural_rejection_is_the_fixed_error(daemon: &Daemon) -> TestResult<()> {
-    let vote = daemon
-        .unary(
-            "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
-            SENTINEL.to_vec(),
-            daemon.authenticated_metadata(),
-        )
-        .await
-        .err()
-        .ok_or("a malformed epoch vote was accepted")?;
-    assert_structural_validation("RequestReplicationEpochVote", &vote)?;
     let mut changelog = raw_length_delimited(1, &SENTINEL[..3]);
     changelog.extend(raw_length_delimited(2, &[0; 16]));
     let changelog = daemon
@@ -549,25 +539,82 @@ async fn replication_structural_rejection_is_the_fixed_error(daemon: &Daemon) ->
         .err()
         .ok_or("a malformed changelog request was accepted")?;
     assert_structural_validation("StreamChangelog", &changelog)?;
-    for (label, status) in [("epoch vote", &vote), ("changelog", &changelog)] {
-        if contains(status.message().as_bytes(), SENTINEL)
-            || contains(status.details(), &SENTINEL[..3])
-        {
-            return Err(format!("{label}: the rejection echoed request bytes").into());
-        }
+    if contains(changelog.message().as_bytes(), SENTINEL)
+        || contains(changelog.details(), &SENTINEL[..3])
+    {
+        return Err("changelog: the rejection echoed request bytes".into());
     }
     // A wrong credential learns nothing about its malformed body.
-    let unauthenticated_vote = daemon
-        .unary(
-            "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
-            SENTINEL.to_vec(),
+    let unauthenticated = daemon
+        .server_streaming(
+            "/riffdb.v1.ReplicationService/StreamChangelog",
+            malformed_body(1),
             bogus_bearer_metadata(),
         )
         .await
         .err()
-        .ok_or("an unauthenticated epoch vote was accepted")?;
-    assert_unauthenticated("bogus-bearer epoch vote", &unauthenticated_vote)?;
+        .ok_or("an unauthenticated changelog request was accepted")?;
+    assert_unauthenticated("bogus-bearer changelog", &unauthenticated)?;
     daemon.assert_next_call_succeeds("replication").await
+}
+
+// ADR-0391 decision 4: readiness admission runs before authentication and the
+// body. On this standalone primary the epoch vote (a follower RPC), follower
+// promotion, and bootstrap are not admitted, so even an authenticated caller
+// with a corrupt body receives StorageUnavailable, not the validation error.
+// req: SVE-002
+async fn admission_precedes_structural_validation(daemon: &Daemon) -> TestResult<()> {
+    let vote = daemon
+        .unary(
+            "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
+            SENTINEL.to_vec(),
+            daemon.authenticated_metadata(),
+        )
+        .await
+        .err()
+        .ok_or("an unadmitted epoch vote was accepted")?;
+    let mut failures = Vec::new();
+    if let Err(error) = assert_storage_unavailable("authenticated corrupt epoch vote", &vote) {
+        failures.push(error.to_string());
+    }
+    let promote = daemon
+        .unary(
+            "/riffdb.v1.AdminService/PromoteFollower",
+            malformed_body(1),
+            daemon.authenticated_metadata(),
+        )
+        .await
+        .err()
+        .ok_or("an unadmitted follower promotion was accepted")?;
+    if let Err(error) =
+        assert_storage_unavailable("authenticated corrupt PromoteFollower", &promote)
+    {
+        failures.push(error.to_string());
+    }
+    let credential = generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
+    let mut bootstrap = database_metadata();
+    bootstrap.insert_bin(
+        "riffdb-bootstrap-token-bin",
+        tonic::metadata::MetadataValue::from_bytes(credential.token().expose_secret()),
+    );
+    let capability = daemon
+        .unary(
+            "/riffdb.v1.AdminService/CreateCapability",
+            malformed_body(1),
+            bootstrap,
+        )
+        .await
+        .err()
+        .ok_or("a bootstrap after bootstrap was accepted")?;
+    if let Err(error) =
+        assert_storage_unavailable("corrupt bootstrap CreateCapability", &capability)
+    {
+        failures.push(error.to_string());
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; ").into());
+    }
+    daemon.assert_next_call_succeeds("admission").await
 }
 
 // req: SVE-003
@@ -767,6 +814,27 @@ fn assert_unauthenticated(label: &str, status: &Status) -> TestResult<()> {
     }
     if !status.details().is_empty() {
         return Err(format!("{label}: UNAUTHENTICATED carries details").into());
+    }
+    Ok(())
+}
+
+fn assert_storage_unavailable(label: &str, status: &Status) -> TestResult<()> {
+    if status.code() != Code::Unavailable {
+        return Err(format!(
+            "{label}: expected UNAVAILABLE, got {:?} {:?}",
+            status.code(),
+            status.message()
+        )
+        .into());
+    }
+    let error = riffdb_proto::decode_public_error(status.details())
+        .map_err(|_| format!("{label}: UNAVAILABLE carries no checked PublicError"))?;
+    if error.kind() != PublicErrorKind::StorageUnavailable {
+        return Err(format!(
+            "{label}: expected StorageUnavailable, got {:?}",
+            error.kind()
+        )
+        .into());
     }
     Ok(())
 }

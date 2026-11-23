@@ -47,6 +47,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
             authority.keys.clone(),
         ),
         ready: AtomicBool::new(true),
+        vote_ready: AtomicBool::new(false),
     });
     let application = GrpcApplication::new(
         route,
