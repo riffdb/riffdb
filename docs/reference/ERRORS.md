@@ -42,9 +42,8 @@ check. On an authenticated RPC, an unauthenticated caller receives
 `UNAUTHENTICATED`: the server verifies the bearer credential before it reads
 the `grpc-timeout` header or decodes the body, so a caller without a valid
 credential cannot use this error to test whether a body or header is valid.
-This covers the application session, replication, the restore RPCs on a ready
-database or an admitted restore retry, and `CreateCapability` with a bearer
-credential. The limits are these:
+This covers the application session, replication, and `CreateCapability` with
+a bearer credential. The limits are these:
 
 - `Health` without a `request_id` is the unauthenticated liveness probe. It
   decodes its body without a credential, so a corrupt `Health` body gets this
@@ -53,9 +52,12 @@ credential. The limits are these:
 - Bootstrap `CreateCapability` has no earlier credential to verify: its
   loopback token becomes the first capability's credential. Before decoding
   the body, the server checks the loopback peer and the token's form.
-- In recovery mode, `RestoreOfflineBackup` and `RestoreArchivedBackup` have no
-  current-database authenticator. They require a credential to be present
-  before decoding, and verify it against the backup the body selects.
+- `RestoreOfflineBackup` and `RestoreArchivedBackup` require a credential to
+  be present before decoding, then verify it on the path the body selects: a
+  ready database, a restore retry admitted only for its exact interrupted
+  input, or recovery mode, which never authenticates against current state.
+  A request that presents a credential is therefore validated before that
+  credential is verified.
 
 `RDB-REP-0101` is the registered follower-mode refusal (`follower_mode` on the
 legacy envelope), with `FAILED_PRECONDITION` transport status and

@@ -329,14 +329,6 @@ async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestR
                 malformed_body(1),
             ),
             (
-                "/riffdb.v1.AdminService/RestoreOfflineBackup",
-                malformed_body(3),
-            ),
-            (
-                "/riffdb.v1.AdminService/RestoreArchivedBackup",
-                malformed_body(3),
-            ),
-            (
                 "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
                 SENTINEL.to_vec(),
             ),
@@ -374,6 +366,21 @@ async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestR
                 .err()
                 .ok_or_else(|| format!("{path} ({label}): the call was accepted"))?;
             assert_unauthenticated(&format!("{path} ({label}, grpc-timeout 1X)"), &status)?;
+        }
+        // The restore RPCs refuse a missing credential before decoding; a
+        // presented credential is verified after the body selects the path.
+        if label == "no credential" {
+            for path in [
+                "/riffdb.v1.AdminService/RestoreOfflineBackup",
+                "/riffdb.v1.AdminService/RestoreArchivedBackup",
+            ] {
+                let status = daemon
+                    .unary(path, malformed_body(3), metadata.clone())
+                    .await
+                    .err()
+                    .ok_or_else(|| format!("{path} ({label}): the call was accepted"))?;
+                assert_unauthenticated(&format!("{path} ({label}, grpc-timeout 1X)"), &status)?;
+            }
         }
         let (_, session) = daemon
             .bidi_streaming(

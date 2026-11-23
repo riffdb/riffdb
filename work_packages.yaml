@@ -38890,9 +38890,9 @@ work_packages:
     decision: Every structural rejection on a riffdb.v1 RPC, including the application
       session and replication RPCs, returns the one fixed Validation error (one InvalidValue
       issue, root path) from structural_validation_status(). On an authenticated RPC the
-      credential is verified before grpc-timeout is parsed or the body decoded; the
-      unauthenticated Health probe, bootstrap CreateCapability, the two restore RPCs and the
-      two replication RPCs examine the body before verifying a presented credential, as docs/reference/ERRORS.md states. riffdb.app.v1 RPCs keep
+      credential is verified before grpc-timeout is parsed or the body decoded, including
+      replication; the unauthenticated Health probe, bootstrap CreateCapability and the two
+      restore RPCs examine the body first, as docs/reference/ERRORS.md states. riffdb.app.v1 RPCs keep
       their InvalidRequest envelope byte for byte.
     decisions_taken:
     - The maintainer approved on 2026-11-22 widening WP-990's allowed_paths by exactly one
@@ -38916,30 +38916,35 @@ work_packages:
     - Pre-admission reads the transport peer for the bootstrap check by cloning the HTTP
       request extensions into a probe tonic::Request (http_peer), so bootstrap
       CreateCapability can check the loopback peer and token form before decoding.
-    - StreamChangelog and RequestReplicationEpochVote keep their shape-before-credentials
-      order, which crates/riffdb-server replication_tls_rejects_bad_credentials_and_preserves_typed_terminal_refusals
-      pins (zero authentications for malformed and oversized requests). Pre-admission checks
-      only credential presence and no longer parses grpc-timeout; the handlers parse it after
-      authentication.
+    - Maintainer ruling 2026-11-22, decision 4 everywhere. StreamChangelog and
+      RequestReplicationEpochVote authenticate fully in pre-admission and validate shape
+      after. The riffdb-server unit test that pinned shape-before-credentials now cites
+      ADR-0391 decision 4, expects two authentications for the two well-credentialed
+      rejections, and requires a wrong credential with a malformed body to get
+      UNAUTHENTICATED (RED, zero authentications on the prior order). The 1 KiB decoding
+      bound reads the body's gRPC frame prefix, so it cannot precede pre-admission.
+    - Restore pre-admission authentication by lifecycle state was tried (RED then GREEN at
+      the real daemon) and reverted. It broke three accepted invariants in
+      tests/grpc/archive_restore_retry.rs and grpc_end_to_end.rs. A restore retry
+      authenticates only for its exact interrupted input (5 calls instead of 0). Recovery
+      mode never authenticates against current state (1 instead of 0). A ready restore
+      authenticates exactly once (3 instead of 2).
     - The unauthenticated Health probe no longer parses grpc-timeout, which it never used;
       authenticated Health parses it after authentication.
     - The WatchNamedQuery grpc-timeout case is discriminated by the Health 1X/5S control on
       the same pre-admission path; a succeeding WatchNamedQuery control would need a live
       query module, which no budget fixture defines.
     hazards:
-    - ADR-0391 decision 4 is not met for RestoreOfflineBackup and RestoreArchivedBackup with
-      a presented but invalid credential. They choose how to verify the credential (ready
-      database, admitted restore retry, or recovery mode with no current-database security
-      context) from the operation id and input hash in the body, so conversion runs before
-      verification, as it did before WP-990. Changing that needs a human decision.
-    - ADR-0391 decision 4 is likewise not met for StreamChangelog and
-      RequestReplicationEpochVote with a presented but invalid credential. An existing
-      riffdb-server test requires wire bounds and shape to be checked before credentials or
-      source access; authenticating first (tried, then reverted) fails it. Which order wins
-      needs a human decision.
-    - Bootstrap CreateCapability verifies the bootstrap token against the stored digest only
-      when the request commits; before decoding, pre-admission checks the loopback peer and
-      the token's canonical form, so a well-formed wrong token reaches body validation.
+    - Open, awaiting the maintainer, the restore RPCs. Which authenticator applies, and
+      whether any may run, depends on the operation id and input hash in the body. A retry
+      authenticator is scoped to the exact interrupted input, and recovery mode must not
+      authenticate against current state. Verifying before decoding needs those values
+      outside the body, a public-surface change.
+    - Open, awaiting the maintainer, bootstrap CreateCapability. There is no stored digest
+      before bootstrap; the loopback token becomes the first capability's credential, and its
+      pre-decode checks are the loopback peer and canonical form. After a bootstrap commits,
+      a mismatched token is answered at commit with the typed BootstrapConflict replay
+      outcome, not UNAUTHENTICATED.
     - Raw gRPC callers that matched the old messages "invalid protobuf message" or "request
       failed structural validation" break; the release notes state this.
 

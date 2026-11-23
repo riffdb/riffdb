@@ -2194,26 +2194,11 @@ impl GrpcApplication {
             "/riffdb.v1.AdminService/RestoreOfflineBackup"
             | "/riffdb.v1.AdminService/RestoreArchivedBackup" => {
                 let _ = retain_normal_request_credential(&metadata)?;
-                // The lifecycle, not the body, decides which current-database
-                // authenticator applies: ordinary admission, then an admitted
-                // restore retry. The handler authenticates again on the path
-                // the body selects. Recovery mode has no current-database
-                // authenticator; its credential is verified against the
-                // selected backup after the body is decoded.
-                let lifecycle = self.select_lifecycle(&metadata)?;
-                if let Some(security) = lifecycle.security_context() {
-                    let _ = authenticate_normal_request(
-                        &metadata,
-                        security.authenticator.as_ref(),
-                        &security.authentication,
-                    )?;
-                } else if let Some(security) = lifecycle.restore_retry_security_context() {
-                    let _ = authenticate_normal_request(
-                        &metadata,
-                        security.authenticator.as_ref(),
-                        &security.authentication,
-                    )?;
-                }
+                // The restore paths admit, and choose their authenticator, from
+                // the exact operation id and input hash in the body: a restore
+                // retry authenticates only for its exact interrupted input and
+                // recovery mode never authenticates against current state. The
+                // handler verifies the credential after decoding.
             }
             "/riffdb.v1.AdminService/CreateCapability" => {
                 // The create mode lives in the body, so verify whichever
