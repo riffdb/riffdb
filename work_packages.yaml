@@ -38409,6 +38409,9 @@ work_packages:
   - crates/riffdb-replication/**
   - crates/riffdb-server/**
   - crates/riffdb-config/**
+  - crates/riffdb-storage-api/**
+  - crates/riffdb-storage-redb/**
+  - crates/riffdb-cli/**
   deliverables:
   - Control RPC messages with generated fixtures; no message carries an OpenRaft type or an opaque library payload.
   - Peer authentication tests refusing an unauthenticated caller, an application-role credential, and a non-member identity.
