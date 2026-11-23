@@ -38441,8 +38441,13 @@ work_packages:
     evidence: ./scripts/acceptance --wp WP-982; tests/replication_control_plane.rs
       (three daemons on their cluster listeners over member mTLS, each joiner started
       with its initial membership, restart before apply, deletion on apply, refusal of
-      non-voters and non-append RPCs while joining, a 180-day own leaf refused at start;
-      REP-003 and CPC-021..023 tagged); crates/riffdb-replication/tests/control_transport.rs,
+      non-voters and non-append RPCs while joining, a 180-day own leaf and an own leaf with
+      a wildcard covering other members refused at start, a leaf naming its member and a
+      covering wildcard refused NOT_MEMBER, an application credential refused
+      AUTHORIZATION_DENIED under any leaf, grpc-timeout 0n without a credential refused
+      DEADLINE_EXCEEDED, a leaf expired after its handshake refused UNAUTHENTICATED, and
+      the application listener answering UNIMPLEMENTED; REP-003 and CPC-021..023 tagged;
+      RED evidence per rule, each failing at its symptom assertion); crates/riffdb-replication/tests/control_transport.rs,
       control_store_crash.rs, slow_store_lease.rs and control_rpc_wire.rs;
       crates/riffdb-storage-redb/tests/control_store.rs; crates/riffdb-config/tests/issuance.rs;
       fixtures/replication/control-rpc-v1.hex and control-plane-v1.hex
@@ -38476,9 +38481,16 @@ work_packages:
       merged occurrences (review M4).
     - "ADR-0393: a caller's verified client leaf must be valid now under the member CA and
       name the sender's recorded TLS identity by an exact subject alternative name (no
-      wildcard, no common name, at most 64 DNS names, no other member's name), with a
-      validity period of at most 90 days read through webpki; the node refuses to start
-      its plane when its own leaf fails the same test for both usages."
+      wildcard, no common name, at most 64 DNS names), with a validity period of at most
+      90 days read through webpki, and webpki's subject-name check must accept it for no
+      other recorded member's identity, a wildcard entry included (an identity it cannot
+      read counts as accepted); the node refuses to start its plane when its own leaf
+      fails the same test for both usages (adversarial review H1)."
+    - "ADR-0393 decision 4: the control service checks the verified leaf, then the
+      deadline (the earlier of the caller's and the server's bound) on the request head
+      before its body is read, then the credential; a request past its deadline, or one
+      whose handler outlives it, is refused DEADLINE_EXCEEDED. HTTP pre-admission no
+      longer checks a control request's credential out of that order (review M1)."
     - "ADR-0393: MembershipPull is removed. A joiner stores ControlInitialMembershipV1
       (versioned codec, frozen vector) at the join step only when its cluster id and own
       record match; a restart with other output replaces it; the store deletes it in the
@@ -38489,7 +38501,9 @@ work_packages:
       ECDSA_P256_SHA256_ASN1_SIGNING over a caller-supplied SystemRandom; the hand-written
       P-256, the seeded issuers and the /dev/urandom read are removed. Keys in the removed
       encoder's PKCS#8 layout still load and renew; a source check keeps P-256 arithmetic
-      and entropy reads out of the crate."
+      and entropy reads out of the crate. The architecture test lets riffdb-config's
+      manifest, dev-dependencies aside, declare only ring, and its source name only the
+      reviewed ring paths (review L3)."
     - The control-plane endpoint is installed on the graph first built in the process and
       admitted only while ordinary admission is available; a process configures at most
       one control plane and a second database is refused at startup.
@@ -38504,7 +38518,8 @@ work_packages:
     - Append conflict hints are not carried on the wire; a conflict costs OpenRaft its
       backward probe.
     - A node whose own leaf fails the start check does not run its plane, but the daemon
-      itself keeps serving; WP-984's configuration surface decides whether that is fatal.
+      itself keeps serving; the adversarial review recommends a synchronous start failure,
+      which WP-984 owns with the configuration surface (review L4).
     - Control RPCs are not audited, and their refusals emit no telemetry yet; WP-984
       records the audit decision and adds the telemetry (review F3).
     - The endpoint lives with the graph first built in the process and is not admitted
