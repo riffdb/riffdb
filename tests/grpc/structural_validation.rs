@@ -328,6 +328,18 @@ async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestR
                 "/riffdb.v1.AdminService/CreateCapability",
                 malformed_body(1),
             ),
+            (
+                "/riffdb.v1.AdminService/RestoreOfflineBackup",
+                malformed_body(3),
+            ),
+            (
+                "/riffdb.v1.AdminService/RestoreArchivedBackup",
+                malformed_body(3),
+            ),
+            (
+                "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
+                SENTINEL.to_vec(),
+            ),
         ] {
             let status = daemon
                 .unary(path, body, metadata.clone())
@@ -350,6 +362,10 @@ async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestR
             (
                 "/riffdb.v1.EventService/StreamEventConsumer",
                 prost_bytes(&consume_event_stream_request(0)?),
+            ),
+            (
+                "/riffdb.v1.ReplicationService/StreamChangelog",
+                malformed_body(1),
             ),
         ] {
             let status = daemon
@@ -533,18 +549,17 @@ async fn replication_structural_rejection_is_the_fixed_error(daemon: &Daemon) ->
             return Err(format!("{label}: the rejection echoed request bytes").into());
         }
     }
-    // Replication checks wire shape before verifying a presented credential,
-    // but a call with no credential at all is refused before its body is read.
+    // A wrong credential learns nothing about its malformed body.
     let unauthenticated_vote = daemon
         .unary(
             "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
             SENTINEL.to_vec(),
-            database_metadata(),
+            bogus_bearer_metadata(),
         )
         .await
         .err()
         .ok_or("an unauthenticated epoch vote was accepted")?;
-    assert_unauthenticated("credential-free epoch vote", &unauthenticated_vote)?;
+    assert_unauthenticated("bogus-bearer epoch vote", &unauthenticated_vote)?;
     daemon.assert_next_call_succeeds("replication").await
 }
 

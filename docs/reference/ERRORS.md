@@ -42,25 +42,20 @@ check. On an authenticated RPC, an unauthenticated caller receives
 `UNAUTHENTICATED`: the server verifies the bearer credential before it reads
 the `grpc-timeout` header or decodes the body, so a caller without a valid
 credential cannot use this error to test whether a body or header is valid.
-This covers the application session and `CreateCapability` with a bearer
+This covers the application session, replication, the restore RPCs on a ready
+database or an admitted restore retry, and `CreateCapability` with a bearer
 credential. The limits are these:
 
 - `Health` without a `request_id` is the unauthenticated liveness probe. It
   decodes its body without a credential, so a corrupt `Health` body gets this
   error whether or not the caller is authenticated, and the probe ignores
   `grpc-timeout`.
-- Bootstrap `CreateCapability` checks the loopback peer and the form of the
-  bootstrap token before decoding the body. The token itself is verified
-  against the stored bootstrap digest when the request commits, so the body
-  is validated first.
-- `RestoreOfflineBackup` and `RestoreArchivedBackup` require a credential to
-  be present before decoding, but choose how to verify it from the operation
-  and input hash in the body: a ready database, an admitted restore retry, and
-  recovery mode each verify differently. A request that presents a credential
-  is therefore validated before that credential is verified.
-- `StreamChangelog` and `RequestReplicationEpochVote` require a credential to
-  be present, then check the request's wire bounds and shape before verifying
-  it or touching the changelog source.
+- Bootstrap `CreateCapability` has no earlier credential to verify: its
+  loopback token becomes the first capability's credential. Before decoding
+  the body, the server checks the loopback peer and the token's form.
+- In recovery mode, `RestoreOfflineBackup` and `RestoreArchivedBackup` have no
+  current-database authenticator. They require a credential to be present
+  before decoding, and verify it against the backup the body selects.
 
 `RDB-REP-0101` is the registered follower-mode refusal (`follower_mode` on the
 legacy envelope), with `FAILED_PRECONDITION` transport status and

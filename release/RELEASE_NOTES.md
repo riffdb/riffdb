@@ -315,9 +315,11 @@ are not part of the `v0.2.5` artifacts.
   `UNAUTHENTICATED`: the server now verifies the bearer credential before
   parsing `grpc-timeout`, where it previously parsed the header first.
   `CreateCapability` with a bearer credential now verifies it before decoding
-  the body. The unauthenticated `Health` probe, bootstrap `CreateCapability`,
-  the restore RPCs, and the replication RPCs still examine the body before
-  verifying a presented credential,
+  the body, and the replication RPCs and the restore RPCs on a ready database
+  or admitted restore retry verify the credential before reading the body.
+  The unauthenticated `Health` probe, bootstrap `CreateCapability` (whose
+  token has no earlier credential to verify), and recovery-mode restores still
+  examine the body before verifying a presented credential,
   as `docs/reference/ERRORS.md` describes. No proto, stored byte, or registry
   value changes (ADR-0391). See `docs/reference/ERRORS.md`.
 

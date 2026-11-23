@@ -2194,6 +2194,26 @@ impl GrpcApplication {
             "/riffdb.v1.AdminService/RestoreOfflineBackup"
             | "/riffdb.v1.AdminService/RestoreArchivedBackup" => {
                 let _ = retain_normal_request_credential(&metadata)?;
+                // The lifecycle, not the body, decides which current-database
+                // authenticator applies: ordinary admission, then an admitted
+                // restore retry. The handler authenticates again on the path
+                // the body selects. Recovery mode has no current-database
+                // authenticator; its credential is verified against the
+                // selected backup after the body is decoded.
+                let lifecycle = self.select_lifecycle(&metadata)?;
+                if let Some(security) = lifecycle.security_context() {
+                    let _ = authenticate_normal_request(
+                        &metadata,
+                        security.authenticator.as_ref(),
+                        &security.authentication,
+                    )?;
+                } else if let Some(security) = lifecycle.restore_retry_security_context() {
+                    let _ = authenticate_normal_request(
+                        &metadata,
+                        security.authenticator.as_ref(),
+                        &security.authentication,
+                    )?;
+                }
             }
             "/riffdb.v1.AdminService/CreateCapability" => {
                 // The create mode lives in the body, so verify whichever
@@ -2231,11 +2251,22 @@ impl GrpcApplication {
                         "replication requires a confidential connection",
                     ));
                 }
-                // Replication checks wire bounds and shape before credentials
-                // or source access (replication_transport_tests), so only the
-                // credential's presence is checked here; the handler
-                // authenticates, then parses `grpc-timeout`.
-                let _ = retain_normal_request_credential(&metadata)?;
+                // Authenticate before the strict decoder reads the body.
+                let lifecycle = self.select_lifecycle(&metadata)?;
+                let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
+                let authn_started = Instant::now();
+                let principal = authenticate_normal_request(
+                    &metadata,
+                    security.authenticator.as_ref(),
+                    &security.authentication,
+                )?;
+                let authn_elapsed = authn_elapsed_or(authn_started);
+                let deadline = self.limits.deadline(&metadata)?;
+                return Ok(PreAdmittedState {
+                    started_at: Some(started_at),
+                    security: Some((principal, deadline, authn_elapsed)),
+                    ..PreAdmittedState::default()
+                });
             }
             _ => {}
         }

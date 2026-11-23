@@ -691,10 +691,37 @@ async fn replication_tls_rejects_bad_credentials_and_preserves_typed_terminal_re
             .code(),
         Code::OutOfRange
     );
+    // ADR-0391 decision 4: the credential is verified before the body is read,
+    // so both well-credentialed rejections above authenticated first. The
+    // 1 KiB decoding bound reads the frame's length prefix from the body, so it
+    // also follows authentication; neither reached the changelog source.
     assert_eq!(
         harness.authority.authentications.load(Ordering::Acquire),
-        0,
-        "wire bounds and shape are checked before credentials or source access"
+        2,
+        "credentials are verified before wire bounds and shape"
+    );
+    assert!(harness.source.requests.lock().unwrap().is_empty());
+    let mut wrong_and_malformed = request();
+    wrong_and_malformed
+        .get_mut()
+        .after
+        .as_mut()
+        .unwrap()
+        .history_hash
+        .pop();
+    wrong_and_malformed.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", "A".repeat(TOKEN.len()))
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        bounded(raw_request(&mut raw, wrong_and_malformed))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unauthenticated,
+        "a wrong credential learns nothing about its malformed body"
     );
     let mut missing = request();
     missing.metadata_mut().remove("authorization");
