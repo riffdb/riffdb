@@ -90,9 +90,10 @@ dedicated cluster listener with its own member CA.
 5. **Applied membership only.** Binding reads the receiver's applied membership
    on every request. A receiver with no recorded membership refuses every
    control RPC as `NOT_MEMBER`, ending WP-982's acceptance of such appends,
-   until it has recorded the membership current at its join. WP-984's join
-   step pulls that membership from the leader over the cluster listener,
-   verifying the leader's server leaf for the leader's recorded identity.
+   until it has recorded the membership current at its join. It pulls that
+   membership from the leader by a control RPC over the cluster listener,
+   verifying the leader's server leaf exactly by decision 3, and serves only
+   after recording it.
 6. **Presentation.** The control-plane client presents the member leaf and
    requires the target's server leaf to match the target's recorded identity
    by decision 3, with serverAuth in place of clientAuth, so a wildcard leaf
@@ -103,11 +104,12 @@ dedicated cluster listener with its own member CA.
    if any, and nothing binds it (ADR-0387 decision 13). The epoch-vote client
    gains nothing: WP-983 removes it (ADR-0387 decision 12) before WP-984 adds
    any configuration it could present.
-7. **Learners being staged.** A node becomes a member, as a learner, when
-   `member add` records its identity and endpoint; only then may it pull the
-   membership, stream from the cluster listener and receive control RPCs. A
-   node not yet added has no member access, and its bootstrap stream is a
-   learner's member stream once it is added.
+7. **Learners being staged.** Under ADR-0387 decision 8's learner-first order,
+   `member add` records a node as a learner, with its identity and endpoint,
+   before it catches up. From that moment its bootstrap stream is a member
+   stream on the cluster listener, bound by decision 8, and it may pull the
+   membership and receive control RPCs. Nothing catches up before it is
+   recorded, and a node not yet recorded has no member access.
 8. **Data path binds.** The frontier report is a control RPC, and member
    streams use the cluster listener, so both run under decision 4. The primary
    serves a `StreamChangelog` request whose follower hold is a member's
@@ -144,21 +146,26 @@ dedicated cluster listener with its own member CA.
     once every leaf issued for it to the removed node has expired or its key
     is destroyed. `cluster init`, `member add` and `member replace` refuse an
     identity that is not canonical or that another member records.
-11. **Packages.** WP-982 enforces decisions 3 to 6 on whichever listener hosts
-    its control RPCs, with the member leaf and member CA held in internal
-    settings, and refuses to start a control plane whose hosting listener does
-    not require client certificates against that CA. Its fixture daemons use a
-    member CA, and its tests refuse an absent, expired, wildcard-only,
-    common-name-only or other member's leaf, a leaf from another CA, an
-    application credential with a member's leaf, and a receiver with no
-    membership. WP-984 adds the cluster listener and its configuration under
-    `[server.replication.control_plane]` (listen address, member leaf and key,
-    member CA, bounds, reload, the start refusals of decision 1), Helm values,
-    decisions 7 and 8, the join step, decision 10's identity checks and the
-    handbook's issuance, rotation and revocation guidance. `riffdb tls issue`
-    gains member issuance: a member CA kept apart from the application CA, and
-    member leaves whose only SAN is the given identity, from the existing seed
-    path, so it adds no entropy owner (ADR-0018, ADR-0009).
+11. **Packages.** No package hosts control RPCs on the application listener,
+    even temporarily.
+    - WP-982 builds the cluster listener, configured only through internal or
+      test settings, and decisions 1 to 6 on it, including decision 5's
+      membership pull and the empty-node refusal. In `riffdb-config` it adds
+      member issuance: a member CA kept apart from the application CA, and
+      member leaves whose only SAN is the given identity, with clientAuth and
+      serverAuth, from the existing seed path, so it adds no entropy owner
+      (ADR-0018, ADR-0009). Its tests mint member certificates at run time, so
+      no private key is committed. They refuse an absent, expired,
+      wildcard-only, common-name-only or other member's leaf, a leaf from
+      another CA, an application credential with a member's leaf, and a
+      receiver with no membership.
+    - WP-984 adds the public `[server.replication.control_plane]`
+      configuration (listen address, member leaf and key, member CA, bounds,
+      the start refusals of decision 1), NET-007 reload, the `riffdb tls
+      issue` member commands, decisions 7 and 8, and decision 10's identity
+      checks. It also adds Helm values, a Service exposing the cluster port and
+      a NetworkPolicy limiting it to members, and the handbook's issuance,
+      rotation and revocation guidance.
 12. **Requirements.** No deferred obligation. Each proof is a pending
     requirement, `CPC-021` to `CPC-026`, worded in
     `docs/architecture/CONTROL-PLANE-MEMBER-AUTHENTICATION-PENDING-REQUIREMENTS.md`,

@@ -58,18 +58,24 @@ by `SPEC.md`.
   evaluated. A credential without the administrative replication permission
   MUST be refused as `AUTHORIZATION_DENIED` whatever leaf it presents. No
   refusal MUST carry an identity or a name from the leaf.
-- `CPC-023` (WP-982; `control_plane_refuses_to_start_without_member_client_auth_and_presents_its_member_leaf`):
-  A node MUST refuse to start a control plane unless the listener hosting its
-  control RPCs is direct TLS requiring client certificates verified against
-  the member CA, and its own member leaf is valid, under `CPC-021`'s rule, for
-  its recorded or joining identity. Its control-plane client MUST present that
-  leaf on every connection, and MUST refuse a target whose server leaf does not
-  chain to the member CA or does not match the target's recorded identity
-  under the same rule, with serverAuth in place of clientAuth.
+- `CPC-023` (WP-982; `cluster_listener_requires_member_leaves_and_an_empty_node_pulls_membership_first`):
+  A control plane MUST serve control RPCs only on a dedicated cluster
+  listener, never on the application listener, and that listener MUST refuse
+  a handshake without a client leaf chaining to the member CA. A node MUST
+  refuse to start a control plane unless its own member leaf is valid, under
+  `CPC-021`'s rule, for its recorded or joining identity. Its control-plane
+  client MUST present that leaf on every connection, and MUST refuse a target
+  whose server leaf does not chain to the member CA or does not match the
+  target's recorded identity under the same rule, with serverAuth in place of
+  clientAuth. A node that records no membership MUST pull the membership
+  current at its join from the leader by a control RPC, verifying the leader's
+  server leaf under that rule, and MUST serve no control RPC before recording
+  it. `riffdb-config` MUST be able to issue a member CA apart from the
+  application CA, and member leaves whose only subject alternative name is the
+  given identity, with serverAuth and clientAuth.
 - `CPC-024` (WP-984; `member_stream_is_bound_on_the_cluster_listener_and_only_bound_acknowledgements_count`):
-  Under a control plane, control RPCs and member streams MUST be served only on
-  the cluster listener, which MUST refuse a handshake without a client leaf
-  chaining to the member CA. A member follower MUST stream from that listener
+  A member follower, including a learner from the moment `member add` records
+  it and before it catches up, MUST stream from the cluster listener
   presenting its member leaf. The primary MUST serve a `StreamChangelog`
   request whose follower hold is a recorded member's registration hold only on
   the cluster listener and only when the leaf is valid for that member's
@@ -81,21 +87,16 @@ by `SPEC.md`.
   acknowledgements MUST NOT count. The application listener and its client CA
   behaviour MUST be unchanged.
 - `CPC-025` (WP-984; `member_certificate_configuration_and_identities_are_refused_when_unsafe`):
-  The configuration MUST refuse a control plane without a cluster listener,
-  without a member CA, with a member CA sharing a certificate with any
-  application listener's client CA, without a member certificate and key, or
-  with a member leaf that lacks clientAuth or serverAuth or is not valid for
+  The public configuration MUST refuse a control plane without a cluster
+  listener, without a member CA, with a member CA sharing a certificate with
+  any application listener's client CA, without a member certificate and key,
+  or with a member leaf that lacks clientAuth or serverAuth or is not valid for
   the node's identity, each with a typed remedy. `cluster init`, `member add`
   and `member replace` MUST refuse an identity that is not a canonical DNS
-  name or IP literal, or that another member records. A node MUST gain member
-  access only once `member add` records it, and a joining node MUST record the
-  membership current at its join, pulled from the leader over the cluster
-  listener with the leader's server leaf verified, before it serves a control
-  RPC. Reloading a member certificate or the member CA MUST follow `NET-007`
-  for both inbound and outbound connections. `riffdb tls issue` MUST be able to
-  issue a member CA apart from the application CA, and member leaves whose
-  only subject alternative name is the given identity, with serverAuth and
-  clientAuth.
+  name or IP literal, or that another member records. Reloading a member
+  certificate or the member CA MUST follow `NET-007` for both inbound and
+  outbound connections. `riffdb tls issue` MUST issue a member CA and member
+  leaves through `CPC-023`'s issuance.
 - `CPC-026` (WP-984; `member_rotation_keeps_writes_and_removal_revokes_member_authority`):
   In real daemons with three voters and a learner, two rotations MUST each keep
   a primary admitting writes throughout, with no acknowledged write lost:
