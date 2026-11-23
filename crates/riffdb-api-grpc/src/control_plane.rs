@@ -195,23 +195,28 @@ where
                 Ok(response)
             });
         };
-        struct ControlSvc(GrpcApplication, ControlRpcMethodV1, Instant);
+        struct ControlSvc(ControlRpcMethodV1, Option<ControlAdmission>);
         impl tonic::server::UnaryService<Vec<u8>> for ControlSvc {
             type Response = Vec<u8>;
             type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
 
             fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
-                let (app, method, deadline) = (self.0.clone(), self.1, self.2);
-                Box::pin(async move { app.handle_control_rpc(method, deadline, request).await })
+                let (method, admission) = (self.0, self.1.take());
+                Box::pin(async move {
+                    // A unary service is called once per request.
+                    let admission = admission
+                        .ok_or_else(|| Status::internal(crate::EMERGENCY_INTERNAL_MESSAGE))?;
+                    admission.serve(method, request).await
+                })
             }
         }
-        let app = self.application.clone();
-        // (a) and (b) run on the request head, before its body is read, so a
-        // request already past its deadline is answered without any work.
-        let checked = app.control_preflight(&req);
+        // Every check of ADR-0393 decision 4 up to the member binding runs
+        // on the request head, before its body is read: a request past its
+        // deadline, or without a valid credential, costs no decoding.
+        let admitted = self.application.control_preflight(&req);
         Box::pin(async move {
-            let deadline = match checked {
-                Ok(deadline) => deadline,
+            let admission = match admitted {
+                Ok(admission) => admission,
                 Err(status) => return Ok(status.into_http()),
             };
             let request_limit = method.max_request_bytes();
@@ -219,18 +224,49 @@ where
             let mut grpc =
                 tonic::server::Grpc::new(BoundedBytesCodec::new(request_limit, response_limit))
                     .apply_max_message_size_config(Some(request_limit), Some(response_limit));
-            Ok(grpc.unary(ControlSvc(app, method, deadline), req).await)
+            Ok(grpc.unary(ControlSvc(method, Some(admission)), req).await)
         })
     }
 }
 
+/// A control request that passed (a) to (d) of ADR-0393 decision 4 on its
+/// head: its deadline, the admitted handler, and the authenticated caller and
+/// leaf the handler binds to a member.
+struct ControlAdmission {
+    deadline: Instant,
+    handler: Arc<dyn ControlPlaneRpcHandler>,
+    principal: AuthenticatedPrincipal,
+    peer: VerifiedPeerCertificate,
+}
+
+impl ControlAdmission {
+    async fn serve(
+        self,
+        method: ControlRpcMethodV1,
+        request: Request<Vec<u8>>,
+    ) -> Result<Response<Vec<u8>>, Status> {
+        let message = request.into_inner();
+        let response = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(self.deadline),
+            self.handler
+                .handle_control_rpc(self.principal, self.peer, method, message),
+        )
+        .await
+        .map_err(|_| control_deadline_exceeded())?;
+        Ok(Response::new(response))
+    }
+}
+
 impl GrpcApplication {
-    /// Checks (a) and (b) of ADR-0393 decision 4 on a request head and
-    /// returns its deadline.
+    /// Checks ADR-0393 decision 4 on a request head, in order: (a) a
+    /// confidential connection with a verified leaf, (b) the deadline, then
+    /// admission, mirroring the replication stream (StorageUnavailable when
+    /// not admitted), and (c) the bearer credential and the leaf within its
+    /// validity period now. The handler checks (d) and (e).
     fn control_preflight<B>(
         &self,
         request: &tonic::codegen::http::Request<B>,
-    ) -> Result<Instant, Status> {
+    ) -> Result<ControlAdmission, Status> {
         if !self.replication_confidential {
             return Err(Status::permission_denied(
                 "replication requires a confidential connection",
@@ -239,37 +275,19 @@ impl GrpcApplication {
         // (a) A control RPC is bound to a member's certificate, never to a
         // credential alone: a connection without a verified leaf is refused
         // before anything else is read.
-        if request
-            .extensions()
-            .get::<VerifiedPeerCertificate>()
-            .is_none()
-        {
-            return Err(unauthenticated());
-        }
-        // (b) The deadline: the earlier of the caller's and the server's
-        // bound (the bound alone if none is sent). A request already past it
-        // is refused before any lookup or authentication.
-        let deadline = self
-            .limits
-            .deadline(&MetadataMap::from_headers(request.headers().clone()))?;
-        if deadline <= Instant::now() {
-            return Err(control_deadline_exceeded());
-        }
-        Ok(deadline)
-    }
-
-    async fn handle_control_rpc(
-        &self,
-        method: ControlRpcMethodV1,
-        deadline: Instant,
-        request: Request<Vec<u8>>,
-    ) -> Result<Response<Vec<u8>>, Status> {
         let peer = request
             .extensions()
             .get::<VerifiedPeerCertificate>()
             .cloned()
             .ok_or_else(unauthenticated)?;
-        let (metadata, _, message) = split_request(request);
+        // (b) The deadline: the earlier of the caller's and the server's
+        // bound (the bound alone if none is sent). A request already past it
+        // is refused before any lookup or authentication.
+        let metadata = MetadataMap::from_headers(request.headers().clone());
+        let deadline = self.limits.deadline(&metadata)?;
+        if deadline <= Instant::now() {
+            return Err(control_deadline_exceeded());
+        }
         let lifecycle = self.select_lifecycle(&metadata)?;
         let handler = lifecycle
             .admit_control_plane()
@@ -284,13 +302,12 @@ impl GrpcApplication {
         if !handler.peer_valid_now(&peer) {
             return Err(unauthenticated());
         }
-        let response = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            handler.handle_control_rpc(principal, peer, method, message),
-        )
-        .await
-        .map_err(|_| control_deadline_exceeded())?;
-        Ok(Response::new(response))
+        Ok(ControlAdmission {
+            deadline,
+            handler,
+            principal,
+            peer,
+        })
     }
 }
 

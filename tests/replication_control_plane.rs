@@ -39,6 +39,7 @@ use riffdb_testkit_server::process::{ChildProcessController, ChildProcessError, 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use support::*;
+use tonic_prost::prost::Message as _;
 
 /// The observation prefix of the fixture daemon's control plane.
 const OBSERVED: &str = "riffdb-control-plane-fixture-v1";
@@ -409,21 +410,22 @@ async fn frontier_report(
     }
 }
 
-/// The gRPC status of one frontier report request sent with `grpc-timeout:
-/// 0n` and no credential to node `called`'s cluster listener, under `leaf`.
-/// Sent over plain HTTP/2: a tonic client enforces the same timeout locally
-/// and would never let the request reach the server.
-async fn status_past_deadline(
+/// The gRPC status of one frontier report request without a credential to
+/// node `called`'s cluster listener, under `leaf`, carrying `message` and
+/// `grpc_timeout` when given. Sent over plain HTTP/2: a tonic client enforces
+/// a zero timeout locally, and encodes only a well-formed message.
+async fn status_without_credential(
     certificates: &Certificates,
     called: u64,
     cluster: u16,
     leaf: &Leaf,
+    grpc_timeout: Option<&str>,
+    message: Vec<u8>,
 ) -> tonic::Code {
     use http_body_util::BodyExt as _;
     use rustls_pki_types::pem::PemObject as _;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
     use tokio_rustls::rustls;
-    use tonic_prost::prost::Message as _;
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_file(&certificates.ca).unwrap())
@@ -456,23 +458,25 @@ async fn status_past_deadline(
     .await
     .unwrap();
     let driver = tokio::spawn(connection);
-    let message = report_request(2, called).encode_to_vec();
     let mut frame = vec![0_u8];
     frame.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
     frame.extend_from_slice(&message);
-    let request = tonic::codegen::http::Request::post(format!(
+    let mut request = tonic::codegen::http::Request::post(format!(
         "https://{}{}",
         identity(called),
         ControlRpcMethodV1::FrontierReport.path()
     ))
     .header("content-type", "application/grpc")
     .header("te", "trailers")
-    .header("grpc-timeout", "0n")
-    .header(riffdb_proto::DATABASE_METADATA_KEY, "default")
-    .body(http_body_util::Full::new(tonic::codegen::Bytes::from(
-        frame,
-    )))
-    .unwrap();
+    .header(riffdb_proto::DATABASE_METADATA_KEY, "default");
+    if let Some(timeout) = grpc_timeout {
+        request = request.header("grpc-timeout", timeout);
+    }
+    let request = request
+        .body(http_body_util::Full::new(tonic::codegen::Bytes::from(
+            frame,
+        )))
+        .unwrap();
     let response = tokio::time::timeout(Duration::from_secs(10), sender.send_request(request))
         .await
         .expect("an answer within the fixture budget")
@@ -861,8 +865,31 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
     // The deadline comes before authentication: a request already past it is
     // refused as DEADLINE_EXCEEDED, although it carries no credential.
     assert_eq!(
-        status_past_deadline(&certificates, 1, cluster(1), node(2)).await,
+        status_without_credential(
+            &certificates,
+            1,
+            cluster(1),
+            node(2),
+            Some("0n"),
+            report_request(2, 1).encode_to_vec(),
+        )
+        .await,
         tonic::Code::DeadlineExceeded
+    );
+    // Authentication comes before the body is read: a request without a
+    // credential is refused as unauthenticated whatever its body, one over
+    // the method's limit included.
+    assert_eq!(
+        status_without_credential(
+            &certificates,
+            1,
+            cluster(1),
+            node(2),
+            None,
+            vec![0x0a; 4 * ControlRpcMethodV1::FrontierReport.max_request_bytes()],
+        )
+        .await,
+        tonic::Code::Unauthenticated
     );
     // The application listener does not serve the control service.
     assert_eq!(
