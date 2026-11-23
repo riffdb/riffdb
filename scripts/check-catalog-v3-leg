@@ -66,6 +66,7 @@ WITNESS_BINARIES = %w[
   riffdbd-online-cutover-fixture
   riffdbd-projection-checkpoint-fixture
   riffdbd-promotion-recovery-fixture
+  riffdbd-storage-conversion-fixture
 ].freeze
 REQUIRED_WITNESS_BINARIES = %w[riffdb riffdbd].freeze
 # Harnessless binaries checked per scenario: the variable that selects one

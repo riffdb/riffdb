@@ -412,6 +412,18 @@ impl ServerConfig {
         )
     }
 
+    /// Resolves the given start arguments against the process environment and
+    /// working directory exactly as [`Self::from_process_args`] resolves the
+    /// process's own. The storage conversion host uses this for the arguments
+    /// that follow its alias.
+    pub(crate) fn from_explicit_process_args(
+        arguments: Vec<OsString>,
+    ) -> Result<Self, ServerConfigError> {
+        let current_directory =
+            std::env::current_dir().map_err(|_| ServerConfigError::InvalidPath)?;
+        Self::resolve(arguments, &ProcessEnvironment, &current_directory)
+    }
+
     #[cfg(test)]
     pub(crate) fn parse(
         arguments: impl IntoIterator<Item = OsString>,

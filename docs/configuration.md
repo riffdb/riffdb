@@ -9,7 +9,10 @@ no insecure remote mode.
 See [Remote and Local Application Ingress](operations/REMOTE-INGRESS.md).
 
 Run `riffdbd --help` or `riffdbd -h` to print daemon options without loading a
-configuration. CLI saga operations accept the shared client configuration and TLS flags.
+configuration. `riffdbd --convert-storage <ALIAS>` followed by the ordinary
+start arguments resolves this configuration as a start does and runs the
+stopped-node storage conversion host; see its section in
+[Upgrade and Removal](upgrade-removal.md). CLI saga operations accept the shared client configuration and TLS flags.
 
 ## Project `riffdb.toml`
 

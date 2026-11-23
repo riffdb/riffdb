@@ -140,6 +140,19 @@ pub mod test_fixtures {
     pub fn riffdbd_main_with_maintenance_abort(point: MaintenanceRecoveryTestPoint) -> ExitCode {
         crate::daemon::riffdbd_test_fixture_main(point)
     }
+
+    /// Observes the storage conversion host's phase edges in the fixture
+    /// binary only (`PRT-008`).
+    pub fn install_storage_conversion_probe(probe: fn(&'static str)) -> bool {
+        crate::daemon::storage_conversion::install_probe(probe)
+    }
+
+    /// Runs `riffdbd` with the conversion host's test-fixtures registry. The
+    /// normal `riffdbd` entrypoint registers no conversion.
+    #[must_use]
+    pub fn riffdbd_main_with_conversion_fixture() -> ExitCode {
+        crate::daemon::riffdbd_conversion_fixture_main()
+    }
 }
 
 /// Verified administrative source connection used by follower composition.

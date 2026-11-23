@@ -219,6 +219,52 @@ tokens remain uninterrupted:
 4. Upgrade the former primary's binary and restart it; it opens in under one second via
    `OnlineCompatibleAdvance` as an attached follower and catches up any delta commits.
 
+### Stopped-Node Storage Conversion (`riffdbd --convert-storage`)
+
+`riffdbd --convert-storage <ALIAS> [start arguments]` is the daemon binary's
+host for in-place storage conversions of a stopped node. `<ALIAS>` names a
+database of the server configuration (`default` for a single-database
+configuration); the start arguments that follow are the ones `riffdbd` would
+start with, resolved the same way (flags, then `RIFFDB_*` environment, then
+the configuration document), so the host reaches exactly the database, backup
+root and digest key files a start of that database would use:
+
+```bash
+riffdbd --convert-storage default --config /etc/riffdb/server.toml
+```
+
+The host takes the database's exclusive maintenance owner, which a running
+`riffdbd` holds for its whole life, so it refuses a live store. It reads the
+durable-format marker inventory without opening the engine and decides every
+refusal before it changes any byte. A conversion prepares under the markers as
+found, the marker changes only after every registered conversion has prepared,
+and conversions commit only under the changed marker. Every step is
+idempotent: after an interruption, run the same command again.
+
+**This release registers no conversion.** On a store of this binary's format
+the host prints one line and changes nothing:
+
+```text
+{"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"none","conversions":[]}
+```
+
+Any other store is refused. A refusal prints one
+`riffdbd storage conversion refused ... step=<step> reason=<reason>: <remedy>; the store was not changed`
+line to standard error and exits with status 1:
+
+| `reason` | Meaning |
+| --- | --- |
+| `invalid_database_alias`, `unknown_database_alias` | The alias is not a valid alias of the configuration. |
+| `digest_keys`, `digest_key_inventory`, `clock` | The start-up validation inputs could not be built as a start builds them. |
+| `store_in_use` | A running `riffdbd` or another maintenance owner holds the database. |
+| `no_store` | The configured database does not exist. |
+| `foreign_format`, `format_unavailable` | The format marker inventory is unknown, ambiguous, corrupt or unreadable. |
+| `no_conversion` | The store is not of this binary's format and no registered conversion accepts it. |
+
+Configuration errors print the usual `RDB-CONFIG-0001` line. An invalid
+invocation (`--convert-storage` without an alias, or given twice) exits with
+status 2.
+
 ### Offline Backup-Bound Upgrade Procedure
 
 When `riffdb storage preflight` or `riffdb server upgrade-check` reports `offline_in_place`:
