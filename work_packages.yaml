@@ -38851,6 +38851,55 @@ work_packages:
   - A structural rejection carries a field path, field number, length, count, offset, or any request byte.
   - A structural rejection is returned before authentication, database selection, or readiness admission.
   - An application RPC's InvalidRequest envelope changes.
+  closure:
+    status: complete
+    completed_at: '2026-11-22'
+    requirements_satisfied: [API-001, SVE-001, SVE-002, SVE-003, SVE-004, SVE-005, SVE-006]
+    evidence: ./scripts/acceptance --wp WP-990 --base f26f5c2e3 (the widening commit) passes 11 of 14 steps;
+      the three failures are environment-only. nextest runs 7184 tests and 7183 pass, the
+      failure being zero_downtime_evolution, which needs the TypeScript runtime npm install
+      (tsc missing under clients/typescript/runtime/node_modules); check-generated fails only
+      its query-client step under Node 26 (TypeScript `as const` syntax), with the proto
+      package assets current; handbook check fails only the TypeScript recipe for the same
+      missing npm install. RED then GREEN at the public boundary in
+      tests/grpc/structural_validation.rs (riffdb-testkit-server, harness = false), a real
+      riffdbd over verified TLS driven by an authenticated raw-bytes tonic client. On the
+      unpatched code SVE-001, SVE-002 and SVE-004 failed with grpc-message "invalid protobuf
+      message" and SVE-003 with Protocol(MissingPublicErrorDetails), while SVE-006 already
+      passed; after the change all pass. SVE-005 is ./scripts/check-structural-validation-vectors
+      and --self-test, wired into ./scripts/ci-all, decoding
+      fixtures/proto/structural-validation-vectors-v1.txt with protoc. check-requirement-coverage
+      and check-adr-obligations pass.
+    decision: Every structural rejection on a riffdb.v1 RPC returns the one fixed Validation
+      error (one InvalidValue issue, root path) from structural_validation_status(), after
+      authentication, database selection and readiness admission; riffdb.app.v1 RPCs keep
+      their InvalidRequest envelope byte for byte.
+    decisions_taken:
+    - The maintainer approved on 2026-11-22 widening WP-990's allowed_paths by exactly one
+      file, crates/riffdb-proto/fixtures/structural-validation-vectors-v1.txt, because
+      ./scripts/generate-proto-package-assets mirrors fixtures/proto into the riffdb-proto
+      package assets; the widening is its own commit (Governance-Tier internal) before the
+      package commits, and scope is checked from it.
+    - The server codec module (crates/riffdb-api-grpc/src/codec.rs) is compiled only under
+      the server feature; under client alone it was dead code, since the generated client
+      comes from riffdb-proto.
+    - projected_query_conversion reuses conversion::invalid_request instead of a private copy;
+      the application boundary still reclassifies it by gRPC code into InvalidRequest.
+    - The real-daemon proof lives in riffdb-testkit-server as a harness = false target that
+      runs riffdbd in child mode, as remote_ingress does, and adds prost as a dev-dependency
+      at the workspace's existing exact pin =0.14.4.
+    - The golden file is hex text (sentinel and validation_details lines) rather than a .bin,
+      so the protoc script and the review diff read the same bytes.
+    - docs/architecture/STRUCTURAL-VALIDATION-PENDING-REQUIREMENTS.md is marked superseded by
+      SPEC.md, as its acceptance-commit mechanics anticipate; its requirement text is
+      unchanged.
+    hazards:
+    - The real-daemon test cannot show that the malformed grpc-timeout, rather than the
+      service, caused the WatchNamedQuery rejection, because the service answers an unknown
+      reactive module with the same root InvalidValue validation error; the parser has its
+      own unit test (grpc_timeout_parser_is_exact_and_bounded).
+    - Raw gRPC callers that matched the old messages "invalid protobuf message" or "request
+      failed structural validation" break; the release notes state this.
 
 - id: WP-991
   name: Production source worker, incremental evaluation, seeded generations and the source prune fence
