@@ -103,12 +103,12 @@ impl tonic::codec::Decoder for RawEpochVoteDecoder {
         }
         if remaining > 512 {
             src.advance(remaining);
-            return Err(Status::invalid_argument("invalid epoch vote request"));
+            return Err(crate::error::structural_validation_status());
         }
         let mut bytes = vec![0_u8; remaining];
         src.copy_to_slice(&mut bytes);
         let decoded = ReplicationEpochVoteRequestV1::decode_v1(&bytes)
-            .map_err(|_| Status::invalid_argument("invalid epoch vote request"))?;
+            .map_err(|_| crate::error::structural_validation_status())?;
         Ok(Some(decoded))
     }
 }
@@ -231,22 +231,26 @@ impl ReplicationService for GrpcApplication {
             ));
         }
         let (metadata, _, message) = split_request(request);
-        riffdb_proto::validate_public_message(&message)
-            .map_err(|_| Status::invalid_argument("invalid replication request"))?;
         let lifecycle = self.select_lifecycle(&metadata)?;
         let service = lifecycle
             .admit_replication()
             .ok_or_else(service_not_ready)?;
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
+        // ADR-0391 decisions 1 and 4: authenticate and admit first, then
+        // reject a structurally invalid request with the one fixed error.
+        let (principal, deadline) = self.pre_authenticate_security(&metadata, &security)?;
+        riffdb_proto::validate_public_message(&message)
+            .map_err(|_| crate::error::structural_validation_status())?;
         let request_id = riffdb_types::RequestId::from_bytes(
             message
                 .request_id
                 .as_slice()
                 .try_into()
-                .map_err(|_| Status::invalid_argument("invalid replication request"))?,
+                .map_err(|_| crate::error::structural_validation_status())?,
         )
-        .map_err(|_| Status::invalid_argument("invalid replication request"))?;
-        let (context, cancellation) = self.normal_context(&metadata, request_id, &security)?;
+        .map_err(|_| crate::error::structural_validation_status())?;
+        let (context, cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
         let deadline = tokio::time::Instant::from_std(context.control().deadline());
         let handshake = match handshake(message) {
             Ok(handshake) => handshake,

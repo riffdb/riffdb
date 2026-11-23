@@ -34,11 +34,30 @@ failed" and checked `riffdb.v1.PublicError` details of kind `Validation`
 the same bytes for every such rejection on every RPC, and never name the field,
 field number, offset, length, count, or reason, or echo any request byte. The
 Rust client reports it as `ClientError::Public` with kind `Validation`, and no
-retry helper retries it. Authentication, database selection, and readiness
-admission run first, so an unauthenticated caller still receives
-`UNAUTHENTICATED` without learning whether its body was valid. Symbolic
-`riffdb.app.v1` RPCs keep their `InvalidRequest` (`RDB-APP-0001`) application
-error envelope instead.
+retry helper retries it. Symbolic `riffdb.app.v1` RPCs keep their
+`InvalidRequest` (`RDB-APP-0001`) application error envelope instead.
+
+Database selection, authentication, and readiness admission run before this
+check. On an authenticated RPC, an unauthenticated caller receives
+`UNAUTHENTICATED`: the server verifies the bearer credential before it reads
+the `grpc-timeout` header or decodes the body, so a caller without a valid
+credential cannot use this error to test whether a body or header is valid.
+This covers the application session, replication, and `CreateCapability`
+with a bearer credential. The limits are these:
+
+- `Health` without a `request_id` is the unauthenticated liveness probe. It
+  decodes its body without a credential, so a corrupt `Health` body gets this
+  error whether or not the caller is authenticated, and the probe ignores
+  `grpc-timeout`.
+- Bootstrap `CreateCapability` checks the loopback peer and the form of the
+  bootstrap token before decoding the body. The token itself is verified
+  against the stored bootstrap digest when the request commits, so the body
+  is validated first.
+- `RestoreOfflineBackup` and `RestoreArchivedBackup` require a credential to
+  be present before decoding, but choose how to verify it from the operation
+  and input hash in the body: a ready database, an admitted restore retry, and
+  recovery mode each verify differently. A request that presents a credential
+  is therefore validated before that credential is verified.
 
 `RDB-REP-0101` is the registered follower-mode refusal (`follower_mode` on the
 legacy envelope), with `FAILED_PRECONDITION` transport status and

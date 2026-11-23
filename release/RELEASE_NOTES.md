@@ -307,10 +307,18 @@ are not part of the `v0.2.5` artifacts.
   details are the same fixed bytes for every such rejection and never name the
   field or carry request bytes. The Rust client now reports these as
   `ClientError::Public` with kind `Validation` instead of
-  `Protocol(MissingPublicErrorDetails)`. `riffdb.app.v1` RPCs are unchanged,
-  and authentication, database selection, and readiness still run first. No
-  proto, stored byte, or registry value changes (ADR-0391). See
-  `docs/reference/ERRORS.md`.
+  `Protocol(MissingPublicErrorDetails)`. The application session stream and
+  the replication changelog and epoch-vote RPCs return the same error in place
+  of their former details-free `INVALID_ARGUMENT` statuses; RiffDB's own
+  session and follower clients handle it unchanged. `riffdb.app.v1` RPCs are
+  unchanged. On an authenticated RPC, an unauthenticated caller receives
+  `UNAUTHENTICATED`: the server now verifies the bearer credential before
+  parsing `grpc-timeout`, where it previously parsed the header first.
+  `CreateCapability` with a bearer credential now verifies it before decoding
+  the body. The unauthenticated `Health` probe, bootstrap `CreateCapability`,
+  and the restore RPCs still examine the body before verifying a credential,
+  as `docs/reference/ERRORS.md` describes. No proto, stored byte, or registry
+  value changes (ADR-0391). See `docs/reference/ERRORS.md`.
 
 ## Product Binaries
 

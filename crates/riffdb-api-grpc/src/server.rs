@@ -53,6 +53,7 @@ use crate::conversion::*;
 use crate::error::{
     RESPONSE_TOO_LARGE_MESSAGE, status_from_application_boundary, status_from_application_error,
     status_from_application_failure, status_from_public_error, status_from_service_failure,
+    structural_validation_status,
 };
 use crate::generated::admin_service_server::{AdminService, AdminServiceServer};
 use crate::generated::application_session_service_server::{
@@ -859,14 +860,16 @@ impl GrpcApplication {
             if let Some((principal, deadline, authn_elapsed)) = take_pre_admitted_security() {
                 (principal, deadline, authn_elapsed)
             } else {
-                let deadline = self.limits.deadline(metadata)?;
                 let authn_started = Instant::now();
                 let principal = authenticate_normal_request(
                     metadata,
                     security.authenticator.as_ref(),
                     &security.authentication,
                 )?;
-                (principal, deadline, authn_started.elapsed())
+                let authn_elapsed = authn_started.elapsed();
+                // ADR-0391 decision 4: authenticate before parsing `grpc-timeout`.
+                let deadline = self.limits.deadline(metadata)?;
+                (principal, deadline, authn_elapsed)
             };
         if let Some(telemetry) = telemetry {
             telemetry.record(ServiceTelemetryEvent::ReadPipelineStageCompleted {
@@ -913,7 +916,6 @@ impl GrpcApplication {
         }
         let admission_started = Instant::now();
         let (service, security) = self.normal_admission(lifecycle, operation)?;
-        let deadline = self.limits.deadline(metadata)?;
         let authn_started = Instant::now();
         let principal = authenticate_normal_request(
             metadata,
@@ -921,6 +923,7 @@ impl GrpcApplication {
             &security.authentication,
         )?;
         let authn_elapsed = authn_started.elapsed();
+        let deadline = self.limits.deadline(metadata)?;
         if let Some(telemetry) = telemetry.as_ref() {
             telemetry.record(ServiceTelemetryEvent::ReadPipelineStageCompleted {
                 stage: ReadPipelineStage::Authn,
@@ -1114,12 +1117,12 @@ impl GrpcApplication {
         ),
         Status,
     > {
-        let deadline = self.limits.deadline(metadata)?;
         let (principal, credential) = authenticate_and_retain_normal_request(
             metadata,
             security.authenticator.as_ref(),
             &security.authentication,
         )?;
+        let deadline = self.limits.deadline(metadata)?;
         let (control, cancellation) = RequestControl::new(deadline);
         Ok((
             RequestContext::from_authenticated_grpc(request_id, principal, control, None),
@@ -1141,12 +1144,12 @@ impl GrpcApplication {
         ),
         Status,
     > {
-        let deadline = self.limits.deadline(metadata)?;
         let (principal, credential) = authenticate_and_retain_normal_request(
             metadata,
             security.authenticator.as_ref(),
             &security.authentication,
         )?;
+        let deadline = self.limits.deadline(metadata)?;
         let (control, cancellation) = RequestControl::new(deadline);
         Ok((
             RequestContext::from_authenticated_grpc(request_id, principal, control, None),
@@ -1161,8 +1164,8 @@ impl GrpcApplication {
         request_id: RequestId,
         request: riffdb_service::RestoreOfflineBackupRequest,
     ) -> Result<(RecoveryRestoreOfflineBackupInvocation, CancellationGuard), Status> {
-        let deadline = self.limits.deadline(metadata)?;
         let credential = retain_normal_request_credential(metadata)?;
+        let deadline = self.limits.deadline(metadata)?;
         let (control, cancellation) = RequestControl::new(deadline);
         Ok((
             RecoveryRestoreOfflineBackupInvocation::from_restricted_grpc(
@@ -1179,8 +1182,8 @@ impl GrpcApplication {
         request_id: RequestId,
         security: &CheckedGrpcSecurityContext,
     ) -> Result<(BootstrapRequestContext, CancellationGuard), Status> {
-        let deadline = self.limits.deadline(metadata)?;
         let digests = prepare_loopback_bootstrap_token(metadata, peer, &security.bootstrap_keys)?;
+        let deadline = self.limits.deadline(metadata)?;
         let (control, cancellation) = RequestControl::new(deadline);
         Ok((
             BootstrapRequestContext::from_loopback_grpc(request_id, control, digests),
@@ -1630,11 +1633,14 @@ where
                                 return Ok(status.into_http());
                             }
                         };
-                        let pre_admitted =
-                            match app.pre_admit_http_request(req.uri().path(), req.headers()) {
-                                Ok(state) => state,
-                                Err(status) => return Ok(status.into_http()),
-                            };
+                        let pre_admitted = match app.pre_admit_http_request(
+                            req.uri().path(),
+                            req.headers(),
+                            req.extensions(),
+                        ) {
+                            Ok(state) => state,
+                            Err(status) => return Ok(status.into_http()),
+                        };
                         let _ = std::future::poll_fn(|cx| inner.poll_ready(cx)).await;
                         let inner_future = inner.call(req);
                         PRE_ADMITTED_STATE
@@ -1648,10 +1654,11 @@ where
             }
         };
 
-        let pre_admitted = match self
-            .application
-            .pre_admit_http_request(req.uri().path(), req.headers())
-        {
+        let pre_admitted = match self.application.pre_admit_http_request(
+            req.uri().path(),
+            req.headers(),
+            req.extensions(),
+        ) {
             Ok(state) => state,
             Err(status) => {
                 drop(immediate_cutover_guard);
@@ -1977,12 +1984,12 @@ impl GrpcApplication {
         if let Some((principal, deadline, _)) = take_pre_admitted_security() {
             return Ok((principal, deadline));
         }
-        let deadline = self.limits.deadline(metadata)?;
         let principal = authenticate_normal_request(
             metadata,
             security.authenticator.as_ref(),
             &security.authentication,
         )?;
+        let deadline = self.limits.deadline(metadata)?;
         Ok((principal, deadline))
     }
 
@@ -1990,6 +1997,7 @@ impl GrpcApplication {
         &self,
         path: &str,
         headers: &tonic::codegen::http::HeaderMap,
+        extensions: &tonic::codegen::http::Extensions,
     ) -> Result<PreAdmittedState, Status> {
         let started_at = Instant::now();
         let metadata = MetadataMap::from_headers(headers.clone());
@@ -2008,7 +2016,6 @@ impl GrpcApplication {
             }
             let admission_started = Instant::now();
             let (service, security) = self.normal_admission(lifecycle.as_ref(), operation)?;
-            let deadline = self.limits.deadline(&metadata)?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
                 &metadata,
@@ -2016,6 +2023,7 @@ impl GrpcApplication {
                 &security.authentication,
             )?;
             let authn_elapsed = authn_started.elapsed();
+            let deadline = self.limits.deadline(&metadata)?;
             let admission_elapsed = admission_started.elapsed().saturating_sub(authn_elapsed);
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
@@ -2036,7 +2044,6 @@ impl GrpcApplication {
                 let lifecycle = self.select_lifecycle(&metadata)?;
                 let admission_started = Instant::now();
                 let (service, security) = self.normal_admission(lifecycle.as_ref(), operation)?;
-                let deadline = self.limits.deadline(&metadata)?;
                 let authn_started = Instant::now();
                 let principal = authenticate_normal_request(
                     &metadata,
@@ -2044,6 +2051,7 @@ impl GrpcApplication {
                     &security.authentication,
                 )?;
                 let authn_elapsed = authn_started.elapsed();
+                let deadline = self.limits.deadline(&metadata)?;
                 let admission_elapsed = admission_started.elapsed().saturating_sub(authn_elapsed);
                 Ok(PreAdmittedInvocation {
                     operation,
@@ -2077,7 +2085,6 @@ impl GrpcApplication {
                 .admit_offline_maintenance(maintenance_op)
                 .ok_or_else(service_not_ready)?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let deadline = self.limits.deadline(&metadata)?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
                 &metadata,
@@ -2085,6 +2092,7 @@ impl GrpcApplication {
                 &security.authentication,
             )?;
             let authn_elapsed = authn_started.elapsed();
+            let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
                 maintenance: Some((maintenance_op, service, security)),
@@ -2099,7 +2107,6 @@ impl GrpcApplication {
                 .admit_contract_migration(migration_op)
                 .ok_or_else(service_not_ready)?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let deadline = self.limits.deadline(&metadata)?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
                 &metadata,
@@ -2107,6 +2114,7 @@ impl GrpcApplication {
                 &security.authentication,
             )?;
             let authn_elapsed = authn_started.elapsed();
+            let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
                 migration: Some((migration_op, service, security)),
@@ -2121,7 +2129,6 @@ impl GrpcApplication {
                 .admit_application_export(export_op)
                 .ok_or_else(service_not_ready)?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let deadline = self.limits.deadline(&metadata)?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
                 &metadata,
@@ -2129,6 +2136,7 @@ impl GrpcApplication {
                 &security.authentication,
             )?;
             let authn_elapsed = authn_started.elapsed();
+            let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
                 export: Some((export_op, service, security)),
@@ -2143,7 +2151,6 @@ impl GrpcApplication {
                 .admit_application_reimport(reimport_op)
                 .ok_or_else(service_not_ready)?;
             let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-            let deadline = self.limits.deadline(&metadata)?;
             let authn_started = Instant::now();
             let principal = authenticate_normal_request(
                 &metadata,
@@ -2151,6 +2158,7 @@ impl GrpcApplication {
                 &security.authentication,
             )?;
             let authn_elapsed = authn_started.elapsed();
+            let deadline = self.limits.deadline(&metadata)?;
             return Ok(PreAdmittedState {
                 started_at: Some(started_at),
                 reimport: Some((reimport_op, service, security)),
@@ -2163,7 +2171,6 @@ impl GrpcApplication {
             "/riffdb.v1.AdminService/PromoteFollower"
             | "/riffdb.v1.AdminService/DemotePrimaryToFollower" => {
                 let lifecycle = self.select_lifecycle(&metadata)?;
-                let deadline = self.limits.deadline(&metadata)?;
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
                 let authn_started = Instant::now();
                 let principal = authenticate_normal_request(
@@ -2171,25 +2178,51 @@ impl GrpcApplication {
                     security.authenticator.as_ref(),
                     &security.authentication,
                 )?;
+                let authn_elapsed = authn_elapsed_or(authn_started);
+                let deadline = self.limits.deadline(&metadata)?;
                 return Ok(PreAdmittedState {
                     started_at: Some(started_at),
-                    security: Some((principal, deadline, authn_elapsed_or(authn_started))),
+                    security: Some((principal, deadline, authn_elapsed)),
                     ..PreAdmittedState::default()
                 });
             }
+            // ADR-0391 decision 4: no branch below parses `grpc-timeout`
+            // before its credential is checked. A branch that does not
+            // authenticate here leaves the parse to its handler, which
+            // authenticates first. Health keeps its unauthenticated liveness
+            // mode, so its handler alone decides.
             "/riffdb.v1.AdminService/RestoreOfflineBackup"
             | "/riffdb.v1.AdminService/RestoreArchivedBackup" => {
-                let _ = self.limits.deadline(&metadata)?;
                 let _ = retain_normal_request_credential(&metadata)?;
             }
             "/riffdb.v1.AdminService/CreateCapability" => {
-                let _ = self.limits.deadline(&metadata)?;
+                // The create mode lives in the body, so verify whichever
+                // credential is presented before the body is decoded.
                 if !has_normal_or_bootstrap_credentials(&metadata) {
                     return Err(unauthenticated());
                 }
-            }
-            "/riffdb.v1.AdminService/Health" => {
-                let _ = self.limits.deadline(&metadata)?;
+                let lifecycle = self.select_lifecycle(&metadata)?;
+                let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
+                if metadata.contains_key(AUTHORIZATION_METADATA_KEY) {
+                    let authn_started = Instant::now();
+                    let principal = authenticate_normal_request(
+                        &metadata,
+                        security.authenticator.as_ref(),
+                        &security.authentication,
+                    )?;
+                    let authn_elapsed = authn_elapsed_or(authn_started);
+                    let deadline = self.limits.deadline(&metadata)?;
+                    return Ok(PreAdmittedState {
+                        started_at: Some(started_at),
+                        security: Some((principal, deadline, authn_elapsed)),
+                        ..PreAdmittedState::default()
+                    });
+                }
+                let _ = prepare_loopback_bootstrap_token(
+                    &metadata,
+                    http_peer(extensions),
+                    &security.bootstrap_keys,
+                )?;
             }
             "/riffdb.v1.ReplicationService/StreamChangelog"
             | "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote" => {
@@ -2198,8 +2231,22 @@ impl GrpcApplication {
                         "replication requires a confidential connection",
                     ));
                 }
-                let _ = self.limits.deadline(&metadata)?;
-                let _ = retain_normal_request_credential(&metadata)?;
+                // Authenticate before the strict decoder reads the body.
+                let lifecycle = self.select_lifecycle(&metadata)?;
+                let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
+                let authn_started = Instant::now();
+                let principal = authenticate_normal_request(
+                    &metadata,
+                    security.authenticator.as_ref(),
+                    &security.authentication,
+                )?;
+                let authn_elapsed = authn_elapsed_or(authn_started);
+                let deadline = self.limits.deadline(&metadata)?;
+                return Ok(PreAdmittedState {
+                    started_at: Some(started_at),
+                    security: Some((principal, deadline, authn_elapsed)),
+                    ..PreAdmittedState::default()
+                });
             }
             _ => {}
         }
@@ -2209,6 +2256,13 @@ impl GrpcApplication {
             ..PreAdmittedState::default()
         })
     }
+}
+
+/// The transport peer of one HTTP request, read the way `Request::remote_addr` does.
+fn http_peer(extensions: &tonic::codegen::http::Extensions) -> Option<SocketAddr> {
+    let mut probe = tonic::codegen::http::Request::new(());
+    *probe.extensions_mut() = extensions.clone();
+    Request::from_http(probe).remote_addr()
 }
 
 fn authn_elapsed_or(started: Instant) -> Duration {
@@ -2392,7 +2446,7 @@ fn application_session_request_matches(
         }
         v1::application_session_request::Request::Open(_)
         | v1::application_session_request::Request::Cancel(_) => {
-            Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))
+            Err(structural_validation_status())
         }
     }
 }
@@ -2455,7 +2509,7 @@ fn application_session_operation(
             }
             v1::application_session_request::Request::Open(_)
             | v1::application_session_request::Request::Cancel(_) => {
-                Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))
+                Err(structural_validation_status())
             }
         };
         result.unwrap_or_else(|status| application_session_failure(correlation_id, kind, status))
@@ -2491,7 +2545,7 @@ fn advance_application_session_correlation(
     correlation_id: u64,
 ) -> Result<(), Status> {
     if correlation_id == 0 || correlation_id <= *last_correlation_id {
-        return Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE));
+        return Err(structural_validation_status());
     }
     *last_correlation_id = correlation_id;
     Ok(())
@@ -2543,11 +2597,11 @@ async fn run_application_session(
                 )
                 .is_err()
                 {
-                    let _ = send_application_session_output(&output, Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))).await;
+                    let _ = send_application_session_output(&output, Err(structural_validation_status())).await;
                     break;
                 }
                 let Some(request) = message.request else {
-                    let _ = send_application_session_output(&output, Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))).await;
+                    let _ = send_application_session_output(&output, Err(structural_validation_status())).await;
                     break;
                 };
                 match request {
@@ -2599,7 +2653,7 @@ async fn run_application_session(
                         }
                     }
                     v1::application_session_request::Request::Open(_) => {
-                        let _ = send_application_session_output(&output, Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))).await;
+                        let _ = send_application_session_output(&output, Err(structural_validation_status())).await;
                         break;
                     }
                     operation => {
@@ -2628,7 +2682,7 @@ async fn run_application_session(
                                     }
                                     v1::application_session_request::Request::Open(_)
                                     | v1::application_session_request::Request::Cancel(_) => {
-                                        let _ = send_application_session_output(&output, Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))).await;
+                                        let _ = send_application_session_output(&output, Err(structural_validation_status())).await;
                                         break;
                                     }
                                 };
@@ -3325,7 +3379,6 @@ impl ApplicationSessionService for GrpcApplication {
         request: Request<tonic::Streaming<v1::ApplicationSessionRequest>>,
     ) -> Result<Response<Self::OpenStream>, Status> {
         let (metadata, _peer, mut inbound) = split_request(request);
-        let deadline = self.limits.deadline(&metadata)?;
         if !has_pre_admitted_invocation(ServiceOperationV1::DescribeContract) {
             let boundary = ApplicationErrorContextBuilder::without_trace(
                 ApplicationOperation::DescribeContract,
@@ -3345,24 +3398,26 @@ impl ApplicationSessionService for GrpcApplication {
             .map_err(|status| status_from_application_boundary(status, &boundary))?;
             let _ = (service, principal, authn_started);
         }
+        // ADR-0391 decision 4: `grpc-timeout` is parsed only after authentication.
+        let deadline = self.limits.deadline(&metadata)?;
         let first =
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), inbound.message())
                 .await
                 .map_err(|_| Status::deadline_exceeded(EMERGENCY_INTERNAL_MESSAGE))??
-                .ok_or_else(|| Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))?;
+                .ok_or_else(structural_validation_status)?;
         let Some(v1::application_session_request::Request::Open(open)) = first.request else {
-            return Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE));
+            return Err(structural_validation_status());
         };
         if open.protocol_version != APPLICATION_SESSION_PROTOCOL_V1
             || open.requested_max_in_flight == 0
             || open.requested_max_in_flight as usize > MAX_APPLICATION_SESSION_IN_FLIGHT
         {
-            return Err(Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE));
+            return Err(structural_validation_status());
         }
         let contract = open
             .contract
             .clone()
-            .ok_or_else(|| Status::invalid_argument(EMERGENCY_INTERNAL_MESSAGE))?;
+            .ok_or_else(structural_validation_status)?;
 
         // Establishment proves the exact contract and every selected query
         // module under the same authenticated, authorized catalog boundary
@@ -5098,8 +5153,8 @@ impl AdminService for GrpcApplication {
                 )?
             }
             (None, None, Some(service)) => {
-                let deadline = self.limits.deadline(&metadata)?;
                 let credential = retain_normal_request_credential(&metadata)?;
+                let deadline = self.limits.deadline(&metadata)?;
                 let (control, cancellation) = RequestControl::new(deadline);
                 let _cancellation = CancellationGuard(cancellation);
                 map_service(service.restore_archived_backup(

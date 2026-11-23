@@ -107,7 +107,10 @@ A structurally invalid kernel or administrative request, one whose body fails
 strict decoding or cannot be converted, carries a typed `PublicError` too: the
 one fixed `Validation` error with a single root `InvalidValue` issue, described
 in [Errors and Outcomes](../reference/ERRORS.md). Symbolic application RPCs
-report the same condition as `InvalidRequest` (`RDB-APP-0001`).
+report the same condition as `InvalidRequest` (`RDB-APP-0001`). On an
+authenticated RPC, an unauthenticated caller receives `UNAUTHENTICATED`
+before its header or body is examined; that page lists the few RPCs, such as
+the unauthenticated `Health` probe, that examine the body first.
 
 After authentication, the sole exception is emergency internal containment
 when the server cannot obtain a real incident ID. That response remains the

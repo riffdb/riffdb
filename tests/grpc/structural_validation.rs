@@ -124,6 +124,18 @@ fn structural_validation_real_daemon() -> TestResult<()> {
                 "SVE-006",
                 application_rpc_structural_rejection_keeps_the_application_envelope(&daemon).await,
             ),
+            (
+                "ordering",
+                authentication_precedes_structural_validation(&daemon).await,
+            ),
+            (
+                "session",
+                every_riffdb_v1_structural_rejection_is_the_fixed_error(&daemon).await,
+            ),
+            (
+                "replication",
+                replication_structural_rejection_is_the_fixed_error(&daemon).await,
+            ),
         ] {
             match result {
                 Ok(()) => eprintln!("structural-validation {label} ok"),
@@ -241,7 +253,297 @@ async fn a_request_that_fails_conversion_gets_a_typed_validation_error(
         }
         daemon.assert_next_call_succeeds(label).await?;
     }
-    Ok(())
+
+    // Discriminating control for the malformed header: the same authenticated
+    // Health request is rejected with `1X` and served with `5S`, so the header
+    // alone causes the rejection on the pre-admission path WatchNamedQuery uses.
+    let health = || -> TestResult<Vec<u8>> {
+        Ok(prost_bytes(&v1::HealthRequest {
+            request_id: Some(fresh_request_id()?),
+        }))
+    };
+    let mut malformed = daemon.authenticated_metadata();
+    malformed.insert("grpc-timeout", MetadataValue::from_static("1X"));
+    let rejected = daemon
+        .unary("/riffdb.v1.AdminService/Health", health()?, malformed)
+        .await
+        .err()
+        .ok_or("Health with a malformed grpc-timeout was accepted")?;
+    assert_structural_validation("Health grpc-timeout 1X", &rejected)?;
+    let mut wellformed = daemon.authenticated_metadata();
+    wellformed.insert("grpc-timeout", MetadataValue::from_static("5S"));
+    let served = daemon
+        .unary("/riffdb.v1.AdminService/Health", health()?, wellformed)
+        .await
+        .map_err(|status| format!("Health with grpc-timeout 5S failed: {status:?}"))?;
+    if <v1::HealthResponse as prost::Message>::decode(served.as_slice())?
+        .result
+        .is_none()
+    {
+        return Err("Health with grpc-timeout 5S returned no health".into());
+    }
+
+    // StreamEventConsumer rejects a zero maximum wait with the same error.
+    let zero_wait = daemon
+        .server_streaming(
+            "/riffdb.v1.EventService/StreamEventConsumer",
+            prost_bytes(&consume_event_stream_request(0)?),
+            daemon.authenticated_metadata(),
+        )
+        .await
+        .err()
+        .ok_or("StreamEventConsumer with a zero maximum wait was accepted")?;
+    assert_structural_validation("StreamEventConsumer zero wait", &zero_wait)?;
+    if zero_wait.details() != decoder.details() {
+        return Err("StreamEventConsumer zero wait differs from the decoder".into());
+    }
+    daemon
+        .assert_next_call_succeeds("StreamEventConsumer zero wait")
+        .await
+}
+
+// ADR-0391 decision 4: on an authenticated RPC, credential checks run before
+// the `grpc-timeout` header or the body is examined.
+// req: SVE-002
+async fn authentication_precedes_structural_validation(daemon: &Daemon) -> TestResult<()> {
+    let get_commit = || -> TestResult<Vec<u8>> {
+        Ok(prost_bytes(&v1::GetCommitRequest {
+            request_id: fresh_request_id()?,
+            ..v1::GetCommitRequest::default()
+        }))
+    };
+    for (label, mut metadata) in [
+        ("no credential", database_metadata()),
+        ("bogus bearer", bogus_bearer_metadata()),
+    ] {
+        metadata.insert("grpc-timeout", MetadataValue::from_static("1X"));
+        for (path, body) in [
+            ("/riffdb.v1.CommitService/GetCommit", get_commit()?),
+            ("/riffdb.v1.CommandService/Execute", malformed_body(2)),
+            (
+                "/riffdb.v1.AdminService/ApplyContractMigration",
+                undecodable_migration_request()?,
+            ),
+            (
+                "/riffdb.v1.AdminService/CreateCapability",
+                malformed_body(1),
+            ),
+        ] {
+            let status = daemon
+                .unary(path, body, metadata.clone())
+                .await
+                .err()
+                .ok_or_else(|| format!("{path} ({label}): the call was accepted"))?;
+            assert_unauthenticated(&format!("{path} ({label}, grpc-timeout 1X)"), &status)?;
+        }
+        for (path, body) in [
+            (
+                "/riffdb.v1.QueryService/WatchNamedQuery",
+                prost_bytes(&v1::WatchNamedQueryRequest {
+                    request_id: fresh_request_id()?,
+                    reactive_module_hash: vec![0x5a; 32],
+                    operation_name: "Watched".to_owned(),
+                    parameters: Vec::new(),
+                    cursor: None,
+                }),
+            ),
+            (
+                "/riffdb.v1.EventService/StreamEventConsumer",
+                prost_bytes(&consume_event_stream_request(0)?),
+            ),
+        ] {
+            let status = daemon
+                .server_streaming(path, body, metadata.clone())
+                .await
+                .err()
+                .ok_or_else(|| format!("{path} ({label}): the call was accepted"))?;
+            assert_unauthenticated(&format!("{path} ({label}, grpc-timeout 1X)"), &status)?;
+        }
+        let (_, session) = daemon
+            .bidi_streaming(
+                "/riffdb.v1.ApplicationSessionService/Open",
+                vec![prost_bytes(&v1::ApplicationSessionRequest {
+                    correlation_id: 1,
+                    request: None,
+                })],
+                metadata.clone(),
+            )
+            .await;
+        let session = session.ok_or_else(|| format!("session Open ({label}) was accepted"))?;
+        assert_unauthenticated(
+            &format!("session Open ({label}, grpc-timeout 1X)"),
+            &session,
+        )?;
+    }
+
+    // CreateCapability verifies the presented bearer before the create mode.
+    for mode in [99, v1::CapabilityCreateMode::Unspecified as i32] {
+        let status = daemon
+            .unary(
+                "/riffdb.v1.AdminService/CreateCapability",
+                prost_bytes(&v1::CreateCapabilityRequest {
+                    request_id: fresh_request_id()?,
+                    mode,
+                    ..v1::CreateCapabilityRequest::default()
+                }),
+                bogus_bearer_metadata(),
+            )
+            .await
+            .err()
+            .ok_or("CreateCapability with a bogus bearer was accepted")?;
+        assert_unauthenticated(
+            &format!("CreateCapability bogus bearer mode {mode}"),
+            &status,
+        )?;
+    }
+    daemon.assert_next_call_succeeds("ordering").await
+}
+
+// ADR-0391 decision 1: every riffdb.v1 structural rejection, including each
+// application session establishment and in-session site, is the one fixed error.
+// req: SVE-002
+async fn every_riffdb_v1_structural_rejection_is_the_fixed_error(
+    daemon: &Daemon,
+) -> TestResult<()> {
+    const OPEN: &str = "/riffdb.v1.ApplicationSessionService/Open";
+    let open = |protocol_version: u32, contract: Option<app_v1::ContractSelector>| {
+        Ok::<_, Box<dyn Error + Send + Sync>>(prost_bytes(&v1::ApplicationSessionRequest {
+            correlation_id: 1,
+            request: Some(v1::application_session_request::Request::Open(
+                v1::ApplicationSessionOpen {
+                    protocol_version,
+                    contract,
+                    query_module_hashes: Vec::new(),
+                    application_lock_hash: vec![0x10; 32],
+                    requested_max_in_flight: 4,
+                    request_id: fresh_request_id()?,
+                },
+            )),
+        }))
+    };
+    let cancel = prost_bytes(&v1::ApplicationSessionRequest {
+        correlation_id: 2,
+        request: Some(v1::application_session_request::Request::Cancel(
+            v1::ApplicationSessionCancel {
+                target_correlation_id: 1,
+            },
+        )),
+    });
+    let missing_request = prost_bytes(&v1::ApplicationSessionRequest {
+        correlation_id: 2,
+        request: None,
+    });
+    // Wire-valid on its own, so only the session's monotonic check rejects it.
+    let reused_correlation = prost_bytes(&v1::ApplicationSessionRequest {
+        correlation_id: 1,
+        request: Some(v1::application_session_request::Request::Cancel(
+            v1::ApplicationSessionCancel {
+                target_correlation_id: 7,
+            },
+        )),
+    });
+    let second_open = {
+        let mut message = <v1::ApplicationSessionRequest as prost::Message>::decode(
+            open(1, Some(daemon.contract.clone()))?.as_slice(),
+        )?;
+        message.correlation_id = 2;
+        prost_bytes(&message)
+    };
+    let cases: Vec<(&str, Vec<Vec<u8>>, usize)> = vec![
+        ("session with no first message", Vec::new(), 0),
+        (
+            "session first message without a request",
+            vec![prost_bytes(&v1::ApplicationSessionRequest {
+                correlation_id: 1,
+                request: None,
+            })],
+            0,
+        ),
+        ("session opened by a cancel", vec![cancel.clone()], 0),
+        (
+            "session with an unknown protocol",
+            vec![open(99, Some(daemon.contract.clone()))?],
+            0,
+        ),
+        ("session without a contract", vec![open(1, None)?], 0),
+        (
+            "established session message without a request",
+            vec![open(1, Some(daemon.contract.clone()))?, missing_request],
+            1,
+        ),
+        (
+            "established session reusing a correlation",
+            vec![open(1, Some(daemon.contract.clone()))?, reused_correlation],
+            1,
+        ),
+        (
+            "established session opened twice",
+            vec![open(1, Some(daemon.contract.clone()))?, second_open],
+            1,
+        ),
+    ];
+    for (label, messages, expected_responses) in cases {
+        let (responses, status) = daemon
+            .bidi_streaming(OPEN, messages, daemon.authenticated_metadata())
+            .await;
+        let status = status.ok_or_else(|| format!("{label}: the session was not rejected"))?;
+        assert_structural_validation(label, &status)?;
+        if responses.len() != expected_responses {
+            return Err(format!(
+                "{label}: expected {expected_responses} responses before the rejection, got {}",
+                responses.len()
+            )
+            .into());
+        }
+        daemon.assert_next_call_succeeds(label).await?;
+    }
+    daemon.assert_next_call_succeeds("session").await
+}
+
+// Replication: an authenticated malformed epoch vote and changelog request get
+// the same fixed error after authentication.
+// req: SVE-002
+async fn replication_structural_rejection_is_the_fixed_error(daemon: &Daemon) -> TestResult<()> {
+    let vote = daemon
+        .unary(
+            "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
+            SENTINEL.to_vec(),
+            daemon.authenticated_metadata(),
+        )
+        .await
+        .err()
+        .ok_or("a malformed epoch vote was accepted")?;
+    assert_structural_validation("RequestReplicationEpochVote", &vote)?;
+    let mut changelog = raw_length_delimited(1, &SENTINEL[..3]);
+    changelog.extend(raw_length_delimited(2, &[0; 16]));
+    let changelog = daemon
+        .server_streaming(
+            "/riffdb.v1.ReplicationService/StreamChangelog",
+            changelog,
+            daemon.authenticated_metadata(),
+        )
+        .await
+        .err()
+        .ok_or("a malformed changelog request was accepted")?;
+    assert_structural_validation("StreamChangelog", &changelog)?;
+    for (label, status) in [("epoch vote", &vote), ("changelog", &changelog)] {
+        if contains(status.message().as_bytes(), SENTINEL)
+            || contains(status.details(), &SENTINEL[..3])
+        {
+            return Err(format!("{label}: the rejection echoed request bytes").into());
+        }
+    }
+    let unauthenticated_vote = daemon
+        .unary(
+            "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
+            SENTINEL.to_vec(),
+            bogus_bearer_metadata(),
+        )
+        .await
+        .err()
+        .ok_or("an unauthenticated epoch vote was accepted")?;
+    assert_unauthenticated("unauthenticated epoch vote", &unauthenticated_vote)?;
+    daemon.assert_next_call_succeeds("replication").await
 }
 
 // req: SVE-003
@@ -430,6 +732,60 @@ fn assert_application_invalid_request(
     Ok(())
 }
 
+fn assert_unauthenticated(label: &str, status: &Status) -> TestResult<()> {
+    if status.code() != Code::Unauthenticated {
+        return Err(format!(
+            "{label}: expected UNAUTHENTICATED, got {:?} {:?}",
+            status.code(),
+            status.message()
+        )
+        .into());
+    }
+    if !status.details().is_empty() {
+        return Err(format!("{label}: UNAUTHENTICATED carries details").into());
+    }
+    Ok(())
+}
+
+fn database_metadata() -> tonic::metadata::MetadataMap {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert(
+        riffdb_proto::DATABASE_METADATA_KEY,
+        MetadataValue::from_static("default"),
+    );
+    metadata
+}
+
+/// A syntactically plausible bearer that no capability was issued for.
+fn bogus_bearer_metadata() -> tonic::metadata::MetadataMap {
+    let mut metadata = database_metadata();
+    let mut authorization: MetadataValue<_> = format!("Bearer {}", "A".repeat(43))
+        .parse()
+        .expect("ASCII bearer header");
+    authorization.set_sensitive(true);
+    metadata.insert("authorization", authorization);
+    metadata
+}
+
+fn consume_event_stream_request(
+    maximum_wait_nanos: u64,
+) -> TestResult<v1::ConsumeEventStreamRequest> {
+    Ok(v1::ConsumeEventStreamRequest {
+        request_id: fresh_request_id()?,
+        selection: Some(v1::EventConsumerSelection {
+            reactive_module_hash: vec![0x5a; 32],
+            operation_name: "Watched".to_owned(),
+            parameters: Vec::new(),
+            consumer_name: "structural-validation".to_owned(),
+        }),
+        batch_limit: 4,
+        in_flight_limit: 4,
+        lease_seconds: 30,
+        maximum_wait_nanos,
+        progress_cursor: Vec::new(),
+    })
+}
+
 fn structural_validation_error() -> PublicError {
     PublicError::validation(ValidationIssues::one(ValidationIssue::new(
         ValidationCode::InvalidValue,
@@ -469,6 +825,7 @@ fn record_or_check_golden(details: &[u8]) -> TestResult<()> {
 struct Daemon {
     channel: Channel,
     bearer: String,
+    contract: app_v1::ContractSelector,
 }
 
 impl Daemon {
@@ -493,13 +850,15 @@ impl Daemon {
             RPC_TIMEOUT,
             client.create_bootstrap_capability(bootstrap_request(&credential)?, &bootstrap),
         )
-        .await??;
-        let daemon = Self {
+        .await?
+        .map_err(|error| format!("bootstrap capability: {error:?}"))?;
+        let mut daemon = Self {
             channel,
             bearer: token,
+            contract: app_v1::ContractSelector::default(),
         };
         let mut client = daemon.client();
-        tokio::time::timeout(
+        let deployed = tokio::time::timeout(
             RPC_TIMEOUT,
             client.deploy_contract(
                 v1::DeployContractRequest {
@@ -513,7 +872,16 @@ impl Daemon {
                 &daemon.call_metadata(),
             ),
         )
-        .await??;
+        .await?
+        .map_err(|error| format!("contract deployment: {error:?}"))?;
+        let Some(v1::deploy_contract_response::Result::Activated(active)) = deployed.result else {
+            return Err("the budget contract was not activated".into());
+        };
+        daemon.contract = app_v1::ContractSelector {
+            lineage: active.contract_lineage,
+            version: active.contract_version,
+            bundle_hash: active.bundle_hash,
+        };
         Ok(daemon)
     }
 
@@ -582,6 +950,49 @@ impl Daemon {
         }
     }
 
+    /// Sends `messages` and half-closes, then collects responses until the
+    /// stream ends or fails.
+    async fn bidi_streaming(
+        &self,
+        path: &'static str,
+        messages: Vec<Vec<u8>>,
+        metadata: tonic::metadata::MetadataMap,
+    ) -> (Vec<Vec<u8>>, Option<Status>) {
+        let mut client = Grpc::new(self.channel.clone());
+        if client.ready().await.is_err() {
+            return (
+                Vec::new(),
+                Some(Status::unavailable("raw client not ready")),
+            );
+        }
+        let mut request = Request::new(tonic::codegen::tokio_stream::iter(messages));
+        *request.metadata_mut() = metadata;
+        let exchange = async {
+            let mut responses = Vec::new();
+            let mut stream = match client
+                .streaming(request, PathAndQuery::from_static(path), RawCodec)
+                .await
+            {
+                Ok(response) => response.into_inner(),
+                Err(status) => return (responses, Some(status)),
+            };
+            loop {
+                match stream.message().await {
+                    Ok(Some(message)) => responses.push(message),
+                    Ok(None) => return (responses, None),
+                    Err(status) => return (responses, Some(status)),
+                }
+            }
+        };
+        match tokio::time::timeout(RPC_TIMEOUT, exchange).await {
+            Ok(outcome) => outcome,
+            Err(_) => (
+                Vec::new(),
+                Some(Status::deadline_exceeded("raw call timed out")),
+            ),
+        }
+    }
+
     /// The next valid call on the same connection succeeds.
     async fn assert_next_call_succeeds(&self, label: &str) -> TestResult<()> {
         let body = prost_bytes(&v1::HealthRequest {
@@ -623,7 +1034,11 @@ fn bootstrap_request(
             partition_scope: Some(v1::PartitionScope {
                 scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
             }),
+            // Canonical order: ascending permission field number.
             permissions: vec![
+                v1::CapabilityPermission {
+                    permission: Some(Permission::ReadContract(v1::Unit {})),
+                },
                 v1::CapabilityPermission {
                     permission: Some(Permission::DeployContract(v1::Unit {})),
                 },
