@@ -38882,11 +38882,9 @@ work_packages:
       (UNAUTHENTICATED); an authenticated Health rejected with 1X and served with 5S;
       StreamEventConsumer with maximum_wait_nanos 0; five session establishment and three
       in-session cases; and malformed epoch-vote and changelog requests. After the review
-      fixes ./scripts/acceptance --wp WP-990 --base f26f5c2e3 passes 17 of 20 steps, the same
-      three environment-only failures; nextest runs 7184 tests and 7182 pass, the second
-      failure being online_migration_cutover_matrix
-      promotion_mid_backfill::a_promoted_primary_runs_an_online_migration_online_and_keeps_serving
-      under full-suite load, which passed in the preceding full run and four isolated reruns.
+      fixes and the maintainer's 2026-11-22 replication ruling, ./scripts/acceptance --wp WP-990
+      --base f26f5c2e3 passes 17 of 20 steps with the same three environment-only failures;
+      nextest runs 7184 tests and 7183 pass, the failure being zero_downtime_evolution.
     decision: Every structural rejection on a riffdb.v1 RPC, including the application
       session and replication RPCs, returns the one fixed Validation error (one InvalidValue
       issue, root path) from structural_validation_status(). On an authenticated RPC the
