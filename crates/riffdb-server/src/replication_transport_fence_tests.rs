@@ -19,29 +19,49 @@ fn evidence(seed: u8) -> Evidence {
             DualFrontier::new(None, AdministrationSequence::new(admin)),
         )
     };
-    let fence = Fence::new(
-        AdministrationSequence::new(3).unwrap(),
-        timestamp(150),
-        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1, [seed; 10]).unwrap(),
-        request_id(),
-        AuditPrincipalV1::new(
-            ActorId::new("operator").unwrap(),
-            ActorKind::Human,
-            CapabilityId::from_unix_milliseconds_and_random(1, [seed; 10]).unwrap(),
-            NonZeroU64::MIN,
-        ),
-        None,
-        ReplicationFollowerAuditTargetV1::new(
+    // The source's evidence carries the binary's catalog, which the peer
+    // requires (revision 2 on catalog V3, revision 1 otherwise).
+    macro_rules! fence {
+        ($constructor:path $(, $lineage:expr)?) => {
+            $constructor(
+                $($lineage,)?
+                AdministrationSequence::new(3).unwrap(),
+                timestamp(150),
+                ReplicationFenceOperationId::from_unix_milliseconds_and_random(1, [seed; 10])
+                    .unwrap(),
+                request_id(),
+                AuditPrincipalV1::new(
+                    ActorId::new("operator").unwrap(),
+                    ActorKind::Human,
+                    CapabilityId::from_unix_milliseconds_and_random(1, [seed; 10]).unwrap(),
+                    NonZeroU64::MIN,
+                ),
+                None,
+                ReplicationFollowerAuditTargetV1::new(
+                    database_id(),
+                    1,
+                    LeadershipEpochV1::initial(),
+                    ReplicationSourceHoldIdV1::new([seed; 16]).unwrap(),
+                )
+                .unwrap(),
+                Sequence::new(2).unwrap(),
+                point(4, 2),
+            )
+            .unwrap()
+        };
+    }
+    let fence = if riffdb_storage_redb::CATALOG_V3_LEG {
+        let lineage = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
             database_id(),
             1,
             LeadershipEpochV1::initial(),
-            ReplicationSourceHoldIdV1::new([seed; 16]).unwrap(),
+            riffdb_storage_redb::replication_catalog_digest(),
         )
-        .unwrap(),
-        Sequence::new(2).unwrap(),
-        point(4, 2),
-    )
-    .unwrap();
+        .unwrap();
+        fence!(Fence::new_catalog_bound, lineage)
+    } else {
+        fence!(Fence::new)
+    };
     let history = History::new(fence.lineage(), point(1, 0), point(5, 3), point(1, 0)).unwrap();
     Evidence::new(fence, point(3, 1), history).unwrap()
 }

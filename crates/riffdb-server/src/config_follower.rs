@@ -82,7 +82,7 @@ impl FollowerSourceDocument {
             database_id,
             self.history_incarnation,
             LeadershipEpochV1::new(self.leadership_epoch).ok_or_else(invalid)?,
-            riffdb_storage_api::AuthoritativeStateCatalogV2.digest(),
+            riffdb_storage_redb::replication_catalog_digest(),
         )
         .map_err(|_| invalid())?;
         let hold =
@@ -251,7 +251,7 @@ hold_id = "71717171717171717171717171717171"
         assert_eq!(config.lineage.history_incarnation(), 1);
         assert_eq!(
             config.lineage.catalog_digest(),
-            riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+            riffdb_storage_redb::replication_catalog_digest()
         );
         assert_eq!(config.hold.as_bytes(), &[0x71; 16]);
         assert!(!format!("{config:?}").contains("primary.example"));

@@ -58,6 +58,70 @@ pub(crate) fn lookup(
     }))
 }
 
+/// The canonical catalog root of exactly one declared catalog.
+pub(crate) fn encode_catalog_root(
+    catalog: [u8; 32],
+) -> Result<riffdb_storage_api::CanonicalStoredEnvelopeV1, StorageError> {
+    use riffdb_storage_api::proto_codec::{
+        encode_authoritative_state_catalog_v1, encode_authoritative_state_catalog_v2,
+        encode_authoritative_state_catalog_v3,
+    };
+    if catalog == AuthoritativeStateCatalogV1.digest() {
+        encode_authoritative_state_catalog_v1(AuthoritativeStateCatalogV1)
+    } else if catalog == AuthoritativeStateCatalogV2.digest() {
+        encode_authoritative_state_catalog_v2(AuthoritativeStateCatalogV2)
+    } else if catalog == AuthoritativeStateCatalogV3.digest() {
+        encode_authoritative_state_catalog_v3(AuthoritativeStateCatalogV3)
+    } else {
+        return Err(crate::error::storage_error(StorageErrorKind::CorruptData));
+    }
+    .map_err(crate::error::codec_error)
+}
+
+/// The four replay-source tables that only catalog V3 declares (ADR-0324
+/// decision 5). Creation and bootstrap open them for a V3 lineage, empty or
+/// not, so the physical inventory equals the declared catalog.
+const V3_SOURCE_NAMESPACES: [N; 4] = [
+    N::ProjectionSourceRows,
+    N::ProjectionSourceObjects,
+    N::ProjectionSourceRoots,
+    N::ProjectionSourceMaintenance,
+];
+
+/// Opens exactly the catalog's source tables; nothing for V1 or V2.
+pub(crate) fn open_source_tables(
+    transaction: &redb::WriteTransaction,
+    catalog: [u8; 32],
+) -> Result<(), StorageError> {
+    if catalog != AuthoritativeStateCatalogV3.digest() {
+        drop(namespaces(catalog)?);
+        return Ok(());
+    }
+    for source in V3_SOURCE_NAMESPACES {
+        let definition: redb::TableDefinition<&[u8], &[u8]> =
+            redb::TableDefinition::new(source.table());
+        transaction
+            .open_table(definition)
+            .map_err(crate::error::table_error)?;
+    }
+    Ok(())
+}
+
+/// The authoritative catalog this binary creates and replicates: a constant
+/// of the build, never configured, negotiated or decoded (ADR-0384 decisions
+/// 1 and 4). Catalog V2 until the switch (WP-970); catalog V3 in the V3 test
+/// leg, the catalog `initialize_database` creates there. Follower
+/// configuration, the persisted role, the stream handshake and the fence
+/// request bind exactly this digest.
+#[must_use]
+pub fn replication_catalog_digest() -> [u8; 32] {
+    if crate::CATALOG_V3_LEG {
+        AuthoritativeStateCatalogV3.digest()
+    } else {
+        riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+    }
+}
+
 pub(crate) fn primary_physical_namespace(namespace: N) -> bool {
     // Legacy empty projection tables remain in the old frozen physical layout.
     // The new base domain is exclusively in the derived engine (ADR-0316).

@@ -356,6 +356,7 @@ pub use backup::{
     RedbOfflineBackup, RedbOfflineRestore, read_history_incarnation, stamp_history_incarnation,
     stamp_pre_fence_history_incarnation,
 };
+pub use catalog_dispatch::replication_catalog_digest;
 pub use changelog_v3_cursor::progress::FollowerRetireAssessmentV3;
 #[doc(hidden)]
 pub use consumer::{

@@ -284,7 +284,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 let id = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold_id)
                     .ok_or_else(invalid)?;
                 self.bootstrap
-                    .acknowledge_follower(id, lineage, after)
+                    .acknowledge_follower(id, lineage, after, publications.clone())
                     .await
                     .map_err(bootstrap::storage_failure)?;
             }

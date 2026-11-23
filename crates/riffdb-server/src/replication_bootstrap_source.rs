@@ -163,11 +163,15 @@ impl BootstrapSourceJobs {
 
     /// Advances only a registered follower hold after the receiver persisted its
     /// acknowledgement. A cancelled waiter retains capacity through real work.
+    /// `source` is the stream's publication reader: once the source is declared
+    /// unavailable (cutover quiesce, demotion, shutdown) a pacing rest before
+    /// submission ends with a refusal instead of outliving the source.
     pub async fn acknowledge_follower(
         &self,
         id: HoldId,
         lineage: riffdb_storage_api::ChangelogLineageV3,
         acknowledged: ChangelogHistoryPointV3,
+        source: crate::replication_publication::ReplicationPublishedSnapshots,
     ) -> Result<(), Refusal> {
         if self
             .is_follower_already_acknowledged(id, lineage, acknowledged)
@@ -185,6 +189,7 @@ impl BootstrapSourceJobs {
                         acknowledged,
                     ),
                     coordinator.clone(),
+                    source,
                 )
                 .await;
             if result.is_ok() {
@@ -219,6 +224,7 @@ impl BootstrapSourceJobs {
         &self,
         request: riffdb_storage_api::ReplicationFollowerAcknowledgementV3,
         coordinator: riffdb_commit::ControlPlaneExecutor,
+        mut source: crate::replication_publication::ReplicationPublishedSnapshots,
     ) -> Result<(), Refusal> {
         let deadline = Instant::now() + LIFETIME;
         let owner = OwnedJob {
@@ -238,11 +244,7 @@ impl BootstrapSourceJobs {
         .await?;
         loop {
             let wait = owner.value.wait_duration()?;
-            if !wait.is_zero() {
-                tokio::time::timeout_at(deadline, tokio::time::sleep(wait))
-                    .await
-                    .map_err(|_| unavailable())?;
-            }
+            rest_before_submission(deadline, wait, &mut source).await?;
 
             let returned = run_step(owner, deadline, |mut preparation| {
                 let complete = preparation.advance()?;
@@ -259,11 +261,7 @@ impl BootstrapSourceJobs {
                 continue;
             }
             let wait = owner.value.wait_duration()?;
-            if !wait.is_zero() {
-                tokio::time::timeout_at(deadline, tokio::time::sleep(wait))
-                    .await
-                    .map_err(|_| unavailable())?;
-            }
+            rest_before_submission(deadline, wait, &mut source).await?;
             let executor = coordinator.clone();
             // The blocking custodian owns the proof request and job capacity
             // until the actual actor reply. Cancelling or timing out the async
@@ -510,6 +508,27 @@ async fn run_step<T: Send + 'static, U: Send + 'static>(
     Ok(result)
 }
 
+/// One pacing rest before an acknowledgement is submitted. Nothing durable is
+/// outstanding, so ending the rest early only revokes non-durable preparation;
+/// it ends with a refusal as soon as the source is declared unavailable, so a
+/// paced follower reconnect never holds a quiescing source's service drain.
+async fn rest_before_submission(
+    deadline: Instant,
+    wait: Duration,
+    source: &mut crate::replication_publication::ReplicationPublishedSnapshots,
+) -> Result<(), Refusal> {
+    if wait.is_zero() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        () = source.unavailable() => Err(unavailable()),
+        rested = tokio::time::timeout_at(deadline, tokio::time::sleep(wait)) => {
+            rested.map_err(|_| unavailable())
+        }
+    }
+}
+
 fn unavailable() -> Refusal {
     StorageError::new(StorageErrorKind::Unavailable, None).into()
 }
@@ -524,6 +543,44 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> std::task::Poll<F::Output> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::Pin::new(future).poll(&mut context)
+    }
+
+    /// A paced follower acknowledgement rest ends with a refusal the moment
+    /// the source is declared unavailable, and otherwise rests exactly its
+    /// pacing wait. Paused time: no wall-clock sleep synchronizes the test.
+    #[tokio::test(start_paused = true)]
+    // req: REP-003, PERF-007
+    async fn ack_pacing_rest_refuses_once_the_source_is_declared_unavailable() {
+        use riffdb_storage_api::ChangelogPublicationPort;
+        let deadline = Instant::now() + LIFETIME;
+        let rest = Duration::from_secs(19);
+
+        let (publisher, mut source) =
+            crate::replication_publication::ReplicationPublication::channel();
+        let mut resting = Box::pin(rest_before_submission(deadline, rest, &mut source));
+        assert!(poll_once(&mut resting).is_pending(), "a paced rest waits");
+        publisher.observe_source_unavailable_v3();
+        let std::task::Poll::Ready(result) = poll_once(&mut resting) else {
+            panic!("source unavailability must end the rest without advancing time");
+        };
+        assert!(result.is_err(), "an interrupted rest refuses submission");
+        drop(resting);
+
+        let (_publisher, mut source) =
+            crate::replication_publication::ReplicationPublication::channel();
+        let started = Instant::now();
+        rest_before_submission(deadline, rest, &mut source)
+            .await
+            .expect("an available source rests its full pacing wait");
+        assert_eq!(started.elapsed(), rest);
+        rest_before_submission(deadline, Duration::ZERO, &mut source)
+            .await
+            .expect("no pacing wait, no rest");
     }
 
     #[tokio::test]

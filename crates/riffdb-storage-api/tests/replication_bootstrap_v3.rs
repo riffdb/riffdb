@@ -410,3 +410,73 @@ fn bootstrap_progress_rejects_impossible_counts_even_with_a_valid_checksum() {
         );
     }
 }
+
+// The frozen catalog V3 bootstrap vector (ADR-0384 decision 4): a V3 fence
+// transfers the catalog's replicated namespaces, the four replay-source
+// namespaces included, and a V1 fence cannot verify the V3 transcript.
+// req: CVT-003, REP-003
+#[test]
+fn frozen_catalog_v3_bootstrap_receipt_and_pages_carry_the_source_namespaces() {
+    fn decode_hex(line: &str) -> Vec<u8> {
+        line.as_bytes()
+            .chunks_exact(2)
+            .map(|digits| u8::from_str_radix(std::str::from_utf8(digits).unwrap(), 16).unwrap())
+            .collect()
+    }
+    let v1 = fence();
+    let lineage = ChangelogLineageV3::new_with_catalog(
+        v1.history().lineage().database_id(),
+        1,
+        LeadershipEpochV1::initial(),
+        AuthoritativeStateCatalogV3.digest(),
+    )
+    .unwrap();
+    let point = v1.history().tail();
+    let v3 = ReplicationBootstrapFenceV3::new(
+        v1.hold_id(),
+        ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
+    );
+    let expected: Vec<AuthoritativeNamespaceV3> = AuthoritativeStateCatalogV3
+        .namespaces()
+        .filter(|n| n.class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative)
+        .collect();
+    for source in [
+        AuthoritativeNamespaceV3::ProjectionSourceRows,
+        AuthoritativeNamespaceV3::ProjectionSourceObjects,
+        AuthoritativeNamespaceV3::ProjectionSourceRoots,
+        AuthoritativeNamespaceV3::ProjectionSourceMaintenance,
+    ] {
+        assert!(expected.contains(&source), "{source:?} is transferred");
+    }
+    let mut transcript = ReplicationBootstrapTranscriptV3::new(v3);
+    let mut observed = Vec::new();
+    let mut pages = Vec::new();
+    for line in include_str!("../../../fixtures/replication/bootstrap-pages-catalog-v3.hex").lines()
+    {
+        let bytes = decode_hex(line);
+        let page = ReplicationBootstrapPageV3::decode(&bytes).unwrap();
+        assert_eq!(page.encode().unwrap(), bytes);
+        transcript.observe(&page).unwrap();
+        observed.push(page.namespace());
+        pages.push(page);
+    }
+    assert_eq!(observed, expected);
+    let bytes = decode_hex(
+        include_str!("../../../fixtures/replication/bootstrap-manifest-catalog-v3.hex").trim(),
+    );
+    let manifest = ReplicationBootstrapManifestV1::decode(&bytes).unwrap();
+    assert_eq!(manifest.encode().unwrap(), bytes);
+    assert_eq!(manifest.fence(), v3);
+    assert_eq!(manifest.page_count() as usize, expected.len());
+    assert_eq!(manifest.row_count() as usize, expected.len());
+    transcript.verify_manifest(manifest).unwrap();
+    // The same pages under the catalog V1 fence do not verify.
+    let mut foreign = ReplicationBootstrapTranscriptV3::new(v1);
+    assert!(
+        pages
+            .iter()
+            .try_for_each(|page| foreign.observe(page))
+            .is_err()
+            || foreign.verify_manifest(manifest).is_err()
+    );
+}

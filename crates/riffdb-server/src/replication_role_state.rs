@@ -15,8 +15,8 @@ use riffdb_config::{
     CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
 };
 use riffdb_storage_api::{
-    AuthoritativeStateCatalogV2, ChangelogHistoryPointV3, ChangelogLineageV3,
-    ChangelogTransactionSequence, LeadershipEpochV1, ReplicationSourceHoldIdV1,
+    ChangelogHistoryPointV3, ChangelogLineageV3, ChangelogTransactionSequence, LeadershipEpochV1,
+    ReplicationSourceHoldIdV1,
 };
 use riffdb_types::{
     AdministrationSequence, CommitSequence, DatabaseAlias, DatabaseId, DualFrontier,
@@ -512,7 +512,7 @@ pub(crate) fn resolve_attached_follower_config(
         database_id,
         *history_incarnation,
         LeadershipEpochV1::new(*leadership_epoch).ok_or_else(invalid)?,
-        AuthoritativeStateCatalogV2.digest(),
+        riffdb_storage_redb::replication_catalog_digest(),
     )
     .map_err(|_| invalid())?;
     let hold = ReplicationSourceHoldIdV1::new(parse_hex16(hold_id_hex).map_err(|_| invalid())?)

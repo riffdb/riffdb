@@ -11,7 +11,7 @@ use riffdb_storage_api::{
     PrimaryFenceSourceEvidenceV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldStateV1,
     ReplicationSourceHoldV1,
     proto_codec::{
-        decode_primary_fence_administration_v1, decode_replication_primary_admission_v1,
+        decode_primary_fence_administration, decode_replication_primary_admission,
         decode_replication_source_hold,
     },
 };
@@ -23,7 +23,7 @@ pub(crate) fn observe(
 ) -> Result<Option<PrimaryFenceSourceEvidenceV1>, ChangelogCursorErrorV3> {
     let history = cursor::history(access)?;
     let lineage = history.lineage();
-    if lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest() {
+    if !admission_governed(lineage)? {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat).into());
     }
     drop(cursor::open(access, lineage, history.tail())?);
@@ -33,7 +33,7 @@ pub(crate) fn observe(
     let bytes = access
         .read_value(JournalTable::Meta, key.as_bytes())?
         .ok_or_else(corrupt)?;
-    let admission = decode_replication_primary_admission_v1(&bytes).map_err(codec_error)?;
+    let admission = decode_replication_primary_admission(&bytes).map_err(codec_error)?;
     let admission = admission.value();
     if admission.lineage() != lineage {
         return Err(corrupt().into());
@@ -47,7 +47,7 @@ pub(crate) fn observe(
             &crate::keys::encode_audit_key(fence.administration_sequence()),
         )?
         .ok_or_else(corrupt)?;
-    let retained = decode_primary_fence_administration_v1(&bytes).map_err(codec_error)?;
+    let retained = decode_primary_fence_administration(&bytes).map_err(codec_error)?;
     admission
         .validate_source_evidence(
             lineage,

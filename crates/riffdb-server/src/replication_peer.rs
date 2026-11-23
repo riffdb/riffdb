@@ -99,7 +99,7 @@ impl VerifiedReplicationPeer {
         applied: riffdb_service::ChangelogHistoryPointV3,
     ) -> Result<AuthenticatedPrimaryFenceProof, Failure> {
         let target = request.target();
-        let catalog = riffdb_storage_api::AuthoritativeStateCatalogV2.digest();
+        let catalog = riffdb_storage_redb::replication_catalog_digest();
         let input = ReplicationRequest {
             database_id: target.database_id(),
             history_incarnation: target.history_incarnation(),

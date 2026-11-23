@@ -14,8 +14,9 @@ mod saga_step_fence;
 
 use super::*;
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeTransactionV3, ChangelogAttributionV3 as A,
-    ChangelogHistoryStateV3, PublishedFrontierAdvancement, proto_codec::*,
+    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3 as N3, AuthoritativeTransactionV3,
+    ChangelogAttributionV3 as A, ChangelogHistoryStateV3, PublishedFrontierAdvancement,
+    proto_codec::*,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
@@ -103,25 +104,42 @@ fn latest(receiver: &mpsc::Receiver<PublishedFrontierAdvancement>) -> PublishedF
         .expect("known-durable publication is synchronous with completion")
 }
 
-type AuthorityRows = BTreeMap<(N, Vec<u8>), Vec<u8>>;
+type AuthorityRows = BTreeMap<(N3, Vec<u8>), Vec<u8>>;
+
+/// The replicated authoritative namespaces of the history's own catalog, in
+/// the cursor's order: the frozen predecessor domains, plus the replay-source
+/// domains on catalog V3.
+fn authority_namespaces(history: ChangelogHistoryStateV3) -> Vec<N3> {
+    use riffdb_storage_api::{
+        AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, ReplicationAuthorityClassV1,
+    };
+    let catalog = history.lineage().catalog_digest();
+    let declared: Vec<N3> = if catalog == AuthoritativeStateCatalogV3.digest() {
+        AuthoritativeStateCatalogV3.namespaces().collect()
+    } else {
+        assert_eq!(catalog, AuthoritativeStateCatalogV2.digest());
+        N::ALL.into_iter().map(N3::from).collect()
+    };
+    declared
+        .into_iter()
+        .filter(|namespace| {
+            namespace.class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative
+        })
+        .collect()
+}
 
 fn authority_state(pin: &PublishedFrontierAdvancement) -> (ChangelogHistoryStateV3, AuthorityRows) {
-    use riffdb_storage_api::{AuthoritativeStateStepV3, ReplicationAuthorityClassV1};
+    use riffdb_storage_api::AuthoritativeStateStepV3;
     let mut cursor = pin.snapshot().authoritative_state_v3().unwrap();
     let history = cursor.history();
-    let mut namespaces = N::ALL.into_iter().filter(|namespace| {
-        namespace.class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative
-    });
+    let mut namespaces = authority_namespaces(history).into_iter();
     let mut namespace = namespaces.next();
     let mut rows = AuthorityRows::new();
     let mut previous = None;
     while let Some(step) = cursor.next_item().unwrap() {
         match step {
             AuthoritativeStateStepV3::Row(row) => {
-                let row_namespace = row
-                    .namespace()
-                    .as_v1()
-                    .expect("frozen predecessor authority row namespace");
+                let row_namespace = row.namespace();
                 assert_eq!(Some(row_namespace), namespace);
                 let key = (row_namespace, row.key().to_vec());
                 assert!(previous.as_ref().is_none_or(|prior| prior < &key));
@@ -130,14 +148,7 @@ fn authority_state(pin: &PublishedFrontierAdvancement) -> (ChangelogHistoryState
                 previous = Some(key);
             }
             AuthoritativeStateStepV3::EndNamespace(ended) => {
-                assert_eq!(
-                    Some(
-                        ended
-                            .as_v1()
-                            .expect("frozen predecessor authority end namespace")
-                    ),
-                    namespace
-                );
+                assert_eq!(Some(ended), namespace);
                 namespace = namespaces.next();
             }
         }
@@ -158,13 +169,7 @@ fn assert_exact_authority_tail(
     let (covered, expected) = authority_state(after);
     for receipt in receipts(after, history) {
         for mutation in receipt.mutations() {
-            let key = (
-                mutation
-                    .namespace()
-                    .as_v1()
-                    .expect("frozen predecessor authority receipt namespace"),
-                mutation.key().to_vec(),
-            );
+            let key = (mutation.namespace(), mutation.key().to_vec());
             assert!(mutation.matches_prior(replayed.get(&key).map(Vec::as_slice)));
             if let Some(value) = mutation.value() {
                 replayed.insert(key, value.to_vec());

@@ -716,10 +716,11 @@ pub(crate) fn encode_administration_audit_record_v1(
             storage::encode_replication_administration_v1(value).map_err(codec_error)
         }
         storage::StoredAdministrationAuditRecordV1::PrimaryFence(value) => {
-            storage::encode_primary_fence_administration_v1(value).map_err(codec_error)
+            // The record's own catalog selects its revision (ADR-0325 decision 2).
+            storage::encode_primary_fence_administration(value).map_err(codec_error)
         }
         storage::StoredAdministrationAuditRecordV1::Promotion(value) => {
-            storage::encode_promotion_administration_v1(value).map_err(codec_error)
+            storage::encode_promotion_administration(value).map_err(codec_error)
         }
         // Native control views retain original framing/charge in their admitted
         // owner. They must not be deep-copied or encoded on an ordinary path.
@@ -807,8 +808,26 @@ pub(crate) fn decode_administration_audit_record_v1(
                 })
                 .map_err(codec_error)
         }
+        "riffdb.storage.v1.StoredPrimaryFenceAdministrationV2" => {
+            decode_audit_variant(encoded, storage::decode_primary_fence_administration_v2)
+                .map(|item| {
+                    map_item(item, |record| {
+                        storage::StoredAdministrationAuditRecordV1::PrimaryFence(Box::new(record))
+                    })
+                })
+                .map_err(codec_error)
+        }
         "riffdb.storage.v1.StoredPromotionAdministrationV1" => {
             decode_audit_variant(encoded, storage::decode_promotion_administration_v1)
+                .map(|item| {
+                    map_item(item, |record| {
+                        storage::StoredAdministrationAuditRecordV1::Promotion(Box::new(record))
+                    })
+                })
+                .map_err(codec_error)
+        }
+        "riffdb.storage.v1.StoredPromotionAdministrationV2" => {
+            decode_audit_variant(encoded, storage::decode_promotion_administration_v2)
                 .map(|item| {
                     map_item(item, |record| {
                         storage::StoredAdministrationAuditRecordV1::Promotion(Box::new(record))

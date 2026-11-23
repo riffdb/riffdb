@@ -84,7 +84,7 @@ impl PrimaryFencePlan {
         // Finish all bounded encoding before any mutation. No arbitrary mutation
         // or post-staging access is exposed by the returned owner.
         let admission =
-            encode_replication_primary_admission_v1(&self.admission).map_err(codec_error)?;
+            encode_replication_primary_admission(&self.admission).map_err(codec_error)?;
         let receipt = self.receipt.encode().map_err(|_| corrupt())?;
         let history = encode_changelog_history_state_v3(self.successor).map_err(codec_error)?;
         let allocator =
@@ -188,7 +188,7 @@ impl PrimaryFencePlan {
         // the fence of the primary it replaced precedes this lineage.
         for row in audit.iter().map_err(precommit_storage_error)? {
             let (key, value) = row.map_err(precommit_storage_error)?;
-            let decoded = match decode_primary_fence_administration_v1(value.value()) {
+            let decoded = match decode_primary_fence_administration(value.value()) {
                 Ok(decoded) => decoded,
                 Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
                     continue;
@@ -277,8 +277,7 @@ pub(super) fn source_metadata(
         ),
         (
             key(N::AuthoritativeStateCatalog)?,
-            encode_authoritative_state_catalog_v2(AuthoritativeStateCatalogV2)
-                .map_err(codec_error)?,
+            crate::catalog_dispatch::encode_catalog_root(lineage.catalog_digest())?,
         ),
         (
             key(N::LeadershipEpoch)?,
@@ -300,7 +299,7 @@ pub(super) fn source_metadata(
         ),
         (
             admission_key()?,
-            encode_replication_primary_admission_v1(admission).map_err(codec_error)?,
+            encode_replication_primary_admission(admission).map_err(codec_error)?,
         ),
     ])
 }

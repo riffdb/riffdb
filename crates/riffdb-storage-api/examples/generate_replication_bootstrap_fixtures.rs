@@ -25,10 +25,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.next().is_some() {
         return Err("unexpected argument".into());
     }
-    let lineage = ChangelogLineageV3::new(
+    // The original vector binds catalog V1; the catalog V3 vector (ADR-0384
+    // decision 4) adds the four replay-source namespaces in catalog order.
+    let v1: Vec<AuthoritativeNamespaceV3> = AuthoritativeNamespaceV1::ALL
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    let v3: Vec<AuthoritativeNamespaceV3> = AuthoritativeStateCatalogV3.namespaces().collect();
+    for (catalog, namespaces, suffix) in [
+        (AuthoritativeStateCatalogV1.digest(), v1, "v1"),
+        (AuthoritativeStateCatalogV3.digest(), v3, "catalog-v3"),
+    ] {
+        write_vectors(check, catalog, namespaces, suffix)?;
+    }
+    println!("Replication bootstrap fixtures are current.");
+    Ok(())
+}
+fn write_vectors(
+    check: bool,
+    catalog: [u8; 32],
+    namespaces: Vec<AuthoritativeNamespaceV3>,
+    suffix: &str,
+) -> Result<(), Box<dyn Error>> {
+    let lineage = ChangelogLineageV3::new_with_catalog(
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x74; 10])?,
         1,
         LeadershipEpochV1::initial(),
+        catalog,
     )?;
     let point = ChangelogHistoryPointV3::new(
         ChangelogTransactionSequence::new(9).ok_or("sequence")?,
@@ -41,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         history,
     );
     let mut items = VecDeque::new();
-    for namespace in AuthoritativeNamespaceV1::ALL
+    for namespace in namespaces
         .into_iter()
         .filter(|n| n.class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative)
     {
@@ -53,7 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .unwrap_or(b"key"),
             b"opaque source bytes",
         )?));
-        items.push_back(AuthoritativeStateStepV3::EndNamespace(namespace.into()));
+        items.push_back(AuthoritativeStateStepV3::EndNamespace(namespace));
     }
     let mut cursor =
         ReplicationBootstrapPageCursorV3::new(fence, Box::new(FixtureCursor { history, items }))?;
@@ -73,11 +96,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/replication");
     for (name, content) in [
-        ("bootstrap-pages-v1.hex", pages),
-        ("bootstrap-manifest-v1.hex", manifest),
-        ("bootstrap-progress-v1.hex", progress),
+        (format!("bootstrap-pages-{suffix}.hex"), pages),
+        (format!("bootstrap-manifest-{suffix}.hex"), manifest),
+        (format!("bootstrap-progress-{suffix}.hex"), progress),
     ] {
-        let path = directory.join(name);
+        let path = directory.join(&name);
         if check {
             if std::fs::read_to_string(path)? != content {
                 return Err(format!("stale bootstrap fixture: {name}").into());
@@ -86,9 +109,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::fs::write(path, content)?;
         }
     }
-    println!("Replication bootstrap fixtures are current.");
     Ok(())
 }
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(bytes.len() * 2 + 1);

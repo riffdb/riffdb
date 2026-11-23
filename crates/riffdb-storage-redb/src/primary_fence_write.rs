@@ -3,12 +3,12 @@
 use crate::error::{codec_error, storage_error};
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, AuditPrincipalV1, AuthoritativeMutationV3,
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV2, AuthoritativeTransactionBindingV3,
-    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryStateV3,
-    FollowerRegistrationPhaseV1, PrimaryFenceRequestV1, ReplicationPrimaryAdmissionV1,
-    ReplicationSourceHoldV2, StorageError, StorageErrorKind, StoredPrimaryFenceAdministrationV1,
+    AuthoritativeNamespaceV1 as N, AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3,
+    ChangelogAttributionV3, ChangelogHistoryStateV3, FollowerRegistrationPhaseV1,
+    PrimaryFenceRequestV1, ReplicationPrimaryAdmissionV1, ReplicationSourceHoldV2, StorageError,
+    StorageErrorKind, StoredPrimaryFenceAdministrationV1,
     proto_codec::{
-        encode_administration_sequence_allocator_v1, encode_primary_fence_administration_v1,
+        encode_administration_sequence_allocator_v1, encode_primary_fence_administration,
     },
 };
 use riffdb_types::{DualFrontier, Timestamp};
@@ -45,7 +45,7 @@ impl PrimaryFencePlan {
     ) -> Result<Self, StorageError> {
         let lineage = history.lineage();
         let target = request.target();
-        if lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest()
+        if !admission_governed(lineage)?
             || admission.lineage() != lineage
             || admission.fence().is_some()
             || registration.hold().lineage() != lineage
@@ -72,18 +72,14 @@ impl PrimaryFencePlan {
         let allocated = allocator.allocate_one().map_err(|_| corrupt())?;
         // The record constructor checks exact administration succession, physical
         // headroom, and the unchanged application head. It cannot repair a root.
-        let record = StoredPrimaryFenceAdministrationV1::new(
+        let record = fence_record(
+            lineage,
             allocated.assigned(),
             timestamp,
-            request.operation_id(),
-            request.request_id(),
+            request,
             principal,
-            None,
-            target,
-            request.generation(),
             history.tail(),
-        )
-        .map_err(|_| corrupt())?;
+        )?;
         let receipt = receipt::reconstruct(&record)?;
         let successor = history.advance(&receipt).map_err(|_| corrupt())?;
         Ok(Self {
@@ -101,6 +97,72 @@ impl PrimaryFencePlan {
 }
 fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)
+}
+
+/// The fence owner serves exactly the admission-governed catalogs. Each writes
+/// its own record revision: catalog V2 revision 1, catalog V3 revision 2
+/// (ADR-0325 decision 2, ADR-0384 decision 3); no caller selects one.
+pub(crate) fn admission_governed(
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+) -> Result<bool, StorageError> {
+    let catalog = lineage.catalog_digest();
+    Ok(
+        catalog != riffdb_storage_api::AuthoritativeStateCatalogV1.digest()
+            && crate::catalog_dispatch::requires_primary_admission(catalog)?,
+    )
+}
+
+/// Both fence record revisions share one compact-type check for Audit scans.
+pub(crate) fn is_fence_record_type(record_type: &str) -> bool {
+    matches!(
+        record_type,
+        "riffdb.storage.v1.StoredPrimaryFenceAdministrationV1"
+            | "riffdb.storage.v1.StoredPrimaryFenceAdministrationV2"
+    )
+}
+
+/// Constructs the fence record bound to the source's exact lineage, catalog
+/// included. The checked constructors refuse any other succession.
+fn fence_record(
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    administration_sequence: riffdb_types::AdministrationSequence,
+    timestamp: Timestamp,
+    request: PrimaryFenceRequestV1,
+    principal: AuditPrincipalV1,
+    observed: riffdb_storage_api::ChangelogHistoryPointV3,
+) -> Result<StoredPrimaryFenceAdministrationV1, StorageError> {
+    let record =
+        if lineage.catalog_digest() == riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
+            StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+                lineage,
+                administration_sequence,
+                timestamp,
+                request.operation_id(),
+                request.request_id(),
+                principal,
+                None,
+                request.target(),
+                request.generation(),
+                observed,
+            )
+        } else {
+            StoredPrimaryFenceAdministrationV1::new(
+                administration_sequence,
+                timestamp,
+                request.operation_id(),
+                request.request_id(),
+                principal,
+                None,
+                request.target(),
+                request.generation(),
+                observed,
+            )
+        }
+        .map_err(|_| corrupt())?;
+    if record.lineage() != lineage {
+        return Err(corrupt());
+    }
+    Ok(record)
 }
 
 #[path = "primary_fence_transaction.rs"]

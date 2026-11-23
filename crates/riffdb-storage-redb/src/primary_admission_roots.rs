@@ -192,7 +192,7 @@ pub(crate) fn validate_with_admission(
             .get(crate::keys::encode_audit_key(fence.administration_sequence()).as_slice())
             .map_err(precommit_storage_error)?
             .ok_or_else(corrupt)?;
-        let retained = decode_primary_fence_administration_v1(row.value()).map_err(codec_error)?;
+        let retained = decode_primary_fence_administration(row.value()).map_err(codec_error)?;
         crate::primary_fence_write::state::validate_fence_receipt_with_admission(
             history,
             retained.value(),

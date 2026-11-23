@@ -7,7 +7,7 @@ use redb::{
     Database, Durability, ReadableDatabase, ReadableTableMetadata, TableDefinition, TableHandle,
 };
 use riffdb_storage_api::{
-    AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV1,
+    AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N,
     ReplicationBootstrapManifestV1 as Manifest, ReplicationBootstrapProgressV1 as Progress,
     ReplicationBootstrapTranscriptV3 as Transcript, ReplicationFollowerStateV3,
     StartupValidationInputs, StorageError, StorageErrorKind, proto_codec::*,
@@ -105,6 +105,15 @@ impl RedbBootstrapMaterializer {
         let mut write = database.begin_write().map_err(unavailable)?;
         immediate(&mut write)?;
         crate::layout::create_all_tables(&write).map_err(invalid)?;
+        crate::catalog_dispatch::open_source_tables(
+            &write,
+            transfer
+                .manifest()
+                .fence()
+                .history()
+                .lineage()
+                .catalog_digest(),
+        )?;
         write
             .open_table(crate::changelog_v3_activation::HISTORY)
             .map_err(invalid)?;
@@ -445,15 +454,11 @@ impl RedbValidatedBootstrapCandidate {
 fn install_roots(write: &redb::WriteTransaction, manifest: Manifest) -> Result<(), StorageError> {
     let history = manifest.fence().history();
     let catalog = history.lineage().catalog_digest();
-    let encoded_catalog = if catalog == AuthoritativeStateCatalogV1.digest() {
-        encode_authoritative_state_catalog_v1(AuthoritativeStateCatalogV1)
-    } else if catalog == riffdb_storage_api::AuthoritativeStateCatalogV2.digest() {
-        encode_authoritative_state_catalog_v2(riffdb_storage_api::AuthoritativeStateCatalogV2)
-    } else {
-        return Err(corrupt());
-    };
+    // The declared catalog root of the source fence, V3 included (ADR-0384
+    // decision 4). Every other authoritative namespace arrives as pages.
+    let encoded_catalog = crate::catalog_dispatch::encode_catalog_root(catalog)?;
     let roots = [
-        (N::AuthoritativeStateCatalog, encoded_catalog),
+        (N::AuthoritativeStateCatalog, Ok(encoded_catalog)),
         (
             N::LeadershipEpoch,
             encode_leadership_epoch_v1(history.lineage().leadership_epoch()),

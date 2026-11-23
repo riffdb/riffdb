@@ -284,10 +284,7 @@ fn fenced_source_audit_process_child() {
 // req: PERF-019, REP-005, STO-012
 #[test]
 fn fenced_v2_clean_reopen_validates_retained_admission_without_repair() {
-    use riffdb_storage_api::{
-        ReplicationPrimaryAdmissionV1, StructuralEvidenceOpen,
-        proto_codec::encode_replication_primary_admission_v1,
-    };
+    use riffdb_storage_api::{ReplicationPrimaryAdmissionV1, StructuralEvidenceOpen};
     for profile in [
         crate::RedbCommitProfile::Standard,
         crate::RedbCommitProfile::Hardened,
@@ -335,10 +332,19 @@ fn fenced_v2_clean_reopen_validates_retained_admission_without_repair() {
                             )
                             .unwrap()
                         };
-                        let active = ReplicationPrimaryAdmissionV1::active(lineage).unwrap();
+                        let active = if lineage.catalog_digest()
+                            == riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+                        {
+                            ReplicationPrimaryAdmissionV1::active_catalog_bound(lineage)
+                        } else {
+                            ReplicationPrimaryAdmissionV1::active(lineage)
+                        }
+                        .unwrap();
                         meta.insert(
                             key,
-                            encode_replication_primary_admission_v1(&active)
+                            riffdb_storage_api::proto_codec::encode_replication_primary_admission(
+                                &active,
+                            )
                                 .unwrap()
                                 .as_bytes(),
                         )
@@ -514,7 +520,7 @@ fn v2_dirty_startup_is_bounded_and_point_validates_its_fence() {
             .unwrap()
             .expect("the admission is never removed");
         let admission =
-            riffdb_storage_api::proto_codec::decode_replication_primary_admission_v1(
+            riffdb_storage_api::proto_codec::decode_replication_primary_admission(
                 admission.value(),
             )
             .unwrap();

@@ -7,7 +7,7 @@ pub(super) fn reconstruct(
     let lineage = record.lineage();
     let allocator = AdministrationSequenceAllocator::next(record.administration_sequence());
     let allocated = allocator.allocate_one().map_err(|_| corrupt())?;
-    let encoded = encode_primary_fence_administration_v1(record).map_err(codec_error)?;
+    let encoded = encode_primary_fence_administration(record).map_err(codec_error)?;
     let before = encode_administration_sequence_allocator_v1(allocator).map_err(codec_error)?;
     let after =
         encode_administration_sequence_allocator_v1(allocated.next()).map_err(codec_error)?;

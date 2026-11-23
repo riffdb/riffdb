@@ -78,6 +78,20 @@ impl ReplicationPublishedSnapshots {
         self.receiver.borrow_and_update().clone().transpose()
     }
 
+    /// Resolves once the source is declared unavailable or its publisher is
+    /// gone. Ordinary publications are skipped; nothing is retained across the
+    /// wait, so dropping this future leaves no capability behind.
+    pub(crate) async fn unavailable(&mut self) {
+        loop {
+            if matches!(&*self.receiver.borrow_and_update(), Some(Err(_))) {
+                return;
+            }
+            if self.receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Waits for a notification after the last observed pin. The owner supplies
     /// its bounded stream deadline/cancellation; dropping this future leaves no
     /// mutex guard, write lease, or non-durable capability behind.
