@@ -145,6 +145,10 @@ EXPECTED_FIXTURE_BINS = {
   "riffdbd-projection-checkpoint-fixture" => {
     "package" => "riffdb-server",
     "required_features" => ["test-fixtures"]
+  },
+  "riffdbd-storage-conversion-fixture" => {
+    "package" => "riffdb-server",
+    "required_features" => ["test-fixtures"]
   }
 }.freeze
 

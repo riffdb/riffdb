@@ -36990,7 +36990,9 @@ work_packages:
     status: complete
     completed_at: '2026-11-23'
     requirements_satisfied: [REC-001, REC-004, STO-012, PRT-008]
-    evidence: ./scripts/acceptance --wp WP-956; tests/storage_recovery/storage_conversion_host.rs
+    evidence: ./scripts/acceptance --wp WP-956 (1104 of 1105 nextest tests pass; the
+      zero_downtime_evolution campaign and the handbook TypeScript step need tsc, absent
+      on the build host); tests/storage_recovery/storage_conversion_host.rs
       (real riffdbd and riffdbd-storage-conversion-fixture processes over a store created
       and seeded by the production daemon and its server.toml - a live store refused
       store_in_use by both binaries; an unknown and an invalid alias, a foreign fixture
