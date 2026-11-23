@@ -38461,12 +38461,19 @@ work_packages:
       an in-band typed ControlRpcRefusalV1 (AUTHORIZATION_DENIED, FOREIGN_CLUSTER,
       NOT_MEMBER, WRONG_TARGET, UNAVAILABLE, INVALID_REQUEST, OVERLOADED).
     - Vote, pre-vote and transfer need a voter whose vote names the sender; append and
-      snapshot are refused from a learner; a frontier report needs a voter. Until the
-      binding's metrics load the membership reads empty and requests are refused as
-      NOT_MEMBER (fail closed).
-    - The control-plane endpoint is admitted whatever the node's data role, installed on
-      the graph first built in the process; a process configures at most one control
-      plane and a second database is refused at startup.
+      snapshot are refused from a learner; a frontier report needs a voter. A store that
+      records a log entry or an applied membership refuses every request UNAVAILABLE
+      until the core publishes that membership (review M2).
+    - Every member endpoint is https; seeding and proposing a membership with any other
+      scheme is refused InvalidMembership, and the transport builds no channel for one
+      (review M3).
+    - Element counts are bounded on the wire bytes before decoding; an append carries at
+      most 64 entries of at most one record each, and each entry and each snapshot at most
+      2 configurations and the membership maximum of members and voters, counted across
+      merged occurrences (review M4).
+    - The control-plane endpoint is installed on the graph first built in the process and
+      admitted only while ordinary admission is available; a process configures at most
+      one control plane and a second database is refused at startup.
     - Until WP-984 adds the configuration surface, only the riffdbd-control-plane-fixture
       binary configures a control plane, from its environment; every other daemon opens
       no control store and the endpoint refuses as not ready.
@@ -38474,12 +38481,16 @@ work_packages:
     - "Slow-store probe: a follower's vote was answered in about 280 ms because the vote
       write queued behind a lagging 300 ms append on the store thread; under
       election_timeout_min (400 ms) in the probe, but the vote path is not isolated from
-      append latency."
+      append latency. WP-983 owns the fix (review F1)."
     - Append conflict hints are not carried on the wire; a conflict costs OpenRaft its
       backward probe.
     - The peer's TLS client certificate is not bound to its member identity; membership
       binding rests on the sender id plus the replication credential.
-    - Control RPCs are not audited.
+    - Control RPCs are not audited, and their refusals emit no telemetry yet; WP-984
+      records the audit decision and adds the telemetry (review F3).
+    - The endpoint lives with the graph first built in the process and is not admitted
+      during a role transition or offline maintenance; WP-984 carries it across them
+      (review F2).
     - The frontier report never carries the prepared-cutover rank yet (prepared_cutover
       is None); the field, its codec and fixtures exist.
     - The plane's admission authority and vote cells are its own and are not yet read by
@@ -38539,6 +38550,7 @@ work_packages:
   - "Heartbeat round trips stay below `heartbeat_interval`, which OpenRaft uses as the heartbeat RPC timeout, so a slower reply credits no lease although every node is healthy (WP-980 closure, finding (a)): the configuration and transport timeouts keep the control RPC round trip below it, with a test that a healthy group under the configured network delay keeps its lease."
   - "Designation by leadership transfer accounts for a lagging target first waiting up to `election_timeout_min` for its log, taking the transfer if it catches up meanwhile (WP-980 closure, finding (b)): admission stays closed for that wait, and a test pins the bound on the time from transfer to the new leader's first admission."
   - "Every site of the U2 inventory recorded in WP-980's closure (sites assuming the leadership epoch grows by exactly one) is moved to base + term or shown by test not to assume a step of one; sites outside this package's allowed paths (riffdb-service, riffdb-cli, scripts/generate-operation-adapters) need a widening commit first."
+  - "A vote is never delayed by append latency (WP-982 review F1): the control store thread group-commits every queued append in one write before it serves a vote, and never reorders a vote ahead of an append queued before it. The WP-982 slow-store probe is rerun with `heartbeat_interval` = L/4 and at least four appends queued behind the lagging one, and asserts the vote round trip stays below `election_timeout_min`."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-983
   - ./scripts/check-consensus-confinement
@@ -38598,6 +38610,9 @@ work_packages:
   - "Handbook: follower administration, configuration and a cluster page reachable from `docs/SUMMARY.md`; `docs/VISION.md`'s replication sentence; the release-note entry."
   - "The binding enforces decision 8's learner-first order itself, because OpenRaft's `append_membership` accepts a never-learner voter in a joint configuration (WP-980 closure, finding (c)), with a test that adding a voter not first staged as a learner is refused with a typed outcome."
   - riffdb-server samples `ControlNodeEntropyV1` and `ControlClusterIdV1` through its ADR-0018 getrandom ownership for `create_control_store` and cluster init, with a test that two creations record distinct node ids.
+  - "The control-plane endpoint survives role transitions and offline maintenance (WP-982 review F2): it is held by the process, not by the graph first built in it, with real-daemon tests that a node keeps answering control RPCs across a promotion, a demotion and an offline maintenance run."
+  - "Control RPCs never wake a hibernated database, or hibernation is refused while a control plane is configured (WP-982 review F3), with a test. Refusals AUTHORIZATION_DENIED and NOT_MEMBER emit bounded, redacted telemetry (a counter per refusal and method, no identities, tokens or certificates), and the decision that control RPCs are not audited is recorded in ADR-0387 with its reason."
+  - "Member client certificates (WP-982 review M1, maintainer decision of 2026-11-22): configuration for each member's own certificate chain and key, valid for its recorded TLS identity with the clientAuth usage, on the node and on its replication source, and the follower streaming client, the epoch-vote client and the control client all present it on member traffic, as ADR-0393 places it."
   acceptance_commands:
   - ./scripts/acceptance --wp WP-984
   - ./scripts/handbook check
