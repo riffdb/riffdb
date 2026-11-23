@@ -1,15 +1,15 @@
 ---
 adr: "0393"
 title: Member Certificate Binding For The Raft Control Plane
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-22
-accepted: null
-acceptance: null
+accepted: 2026-11-23
+acceptance: 'maintainer, in session, 2026-11-23: exact text and annex accepted as they stand at 375786247'
 requires: [ADR-0387, ADR-0331, ADR-0178, ADR-0018]
 amends: [ADR-0387, ADR-0331]
 supersedes: []
-requirements: [REP-003, NET-003, NET-004, NET-007]
+requirements: [REP-003, NET-003, NET-004, NET-007, CPC-021, CPC-022, CPC-023, CPC-024, CPC-025, CPC-026]
 packages: [WP-982, WP-984]
 # No deferred obligation: no proof exists before building. Each proof is a
 # pending requirement CPC-021..CPC-026 owned by WP-982 or WP-984, worded in
