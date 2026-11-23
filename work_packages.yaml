@@ -37666,6 +37666,36 @@ work_packages:
   - A revision-1 admission, fence or promotion record is written on a V3 store.
   - A fenced V3 source is admitted without its fence check.
   - A follower is attached across differing catalog digests.
+  closure:
+    status: complete
+    completed_at: '2026-11-23'
+    requirements_satisfied:
+    - AFC-013
+    - CVT-003
+    - PRJ-004
+    - REC-001
+    - REC-004
+    - REP-002
+    - REP-003
+    - REP-005
+    - STO-012
+    decisions_taken:
+    - The primary fence owner serves catalog V2 and V3 through `admission_governed` (any catalog but V1 whose dispatch requires primary admission). Admission, fence and promotion records are encoded and decoded through the catalog dispatch codecs, so a V3 store writes and reads only revision-2 records; the fence record uses `new_catalog_bound` on V3 and is checked against the source lineage.
+    - '`encode_catalog_root` and `open_source_tables` are shared `catalog_dispatch` helpers. Bootstrap materialization opens exactly the transferred catalog''s source tables (the four replay-source namespaces on V3) and installs its catalog root. The reviewed, hash-pinned native helpers `store.rs`, `store/initialization.rs` and `native_source_fresh.rs` are unchanged.'
+    - '`replication_catalog_digest()` lives in `catalog_dispatch`. It is a constant of the build (catalog V3 in the V3 leg, V2 otherwise until WP-970), never configured, negotiated or decoded. Follower configuration, the persisted role, the fence request and the peer''s fence-evidence check bind exactly it.'
+    - The generic Audit codec decodes fence and promotion administration revision 2.
+    - The catalog V3 bootstrap vectors are `fixtures/replication/bootstrap-{pages,manifest,progress}-catalog-v3.hex`, written by `generate_replication_bootstrap_fixtures` beside the unchanged V1 set and pinned by `frozen_catalog_v3_bootstrap_receipt_and_pages_carry_the_source_namespaces`. Like the V1 vectors they are not in the durable-fixture inventory.
+    - The storage-recovery authority-state test and the TLS fence-proof fixture follow the binary's catalog rather than a fixed catalog V2.
+    - 'Ack pacing fix: a follower reconnect''s paced acknowledgement rest (19 times the charged source work, at most 19 s) held a supervised service job through the online-migration cutover quiesce, so callers parked at the cutover gate timed out at the 3 s hold ceiling. A pacing rest before submission now ends with a refusal once the source is declared unavailable; nothing durable is outstanding there, so only non-durable preparation is revoked. Pacing factor and bounds are unchanged. The race is latent on V2; V3 stream timing exposed it.'
+    - By maintainer ruling (2026-11-23), a V3 lossless switchover keeps its incarnation and writes no inheritance fact; the amending ADR and the V3 promotion receipt, cutover and switchover belong to WP-968. The five `refused_cutover` tests, `auto_failover::a_sole_voter_elects_itself_after_its_primary_dies` and the five `zero_downtime_evolution` campaigns moved from the WP-966 section of the pending list to WP-968's. `native_transfer_reconciliation_resumes_owned_partial_transfer_without_copy_proof` (restore stamp) passes after WP-967 and was removed there. The WP-966 section is empty.
+    - Six entries that pass on V3 after this package left the pending list, as the leg requires: the two `staged_authorization` restore tests and `saga_journal_state_replicates_and_survives_physical_backup_restore` (moved into the WP-966 section by WP-967, their failing step being V3 bootstrap materialization `install_roots`), the promotion-controller auto-failover worker test and the two `promotion_mid_backfill` tests.
+    evidence:
+    - './scripts/check-catalog-v3-leg: ok (203 pending), 8556 tests; no unlisted V3 failure and no passing pending entry.'
+    - 'RED/GREEN for the ack pacing fix: the real-daemon test rebuilt_projection::online_migration_rebuilding_a_projection_converges_under_catch_up_deltas_on_primary_and_follower failed 3 of about 11 full-matrix runs on the V3 leg (default leg 10 of 10 passing) and passed 8 of 8 after the fix; the paused-time unit test ack_pacing_rest_refuses_once_the_source_is_declared_unavailable proves the refusal deterministically.'
+    - './scripts/acceptance --wp WP-966: allowed paths, fmt, clippy, version topology, file-size guard and panic allowances pass; nextest 6551 of 6553 (zero_downtime_evolution fails here for a missing tsc, writer_fail_fast passed 3 of 3 alone); check-generated fails only at the Node 26 query-client step.'
+    - './scripts/check-adr-obligations: 342 of 342 v2 obligations proven.'
+    hazards:
+    - The ack pacing charges time spent holding the mutation gate as source work at 19 times, so a 150 to 200 ms gate hold buys a 3 to 4 s rest. Existing behaviour, unchanged here; worth a later look.
 
 - id: WP-967
   name: Catalog V3 restore, inheritance fact, archive and cross-incarnation reopen
