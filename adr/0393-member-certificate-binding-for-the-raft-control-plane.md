@@ -18,10 +18,12 @@ packages: [WP-982, WP-984]
 obligations: []
 review_triggers:
   - A control RPC, or a stream whose follower hold is a member's, is served on a leaf not checked against the recorded TLS identity of the member it claims, or a wildcard entry, the subject common name or any name form other than dNSName and iPAddress binds a member.
-  - The cluster listener accepts a connection without a client certificate, or verifies one against anything but the member CA, or the member CA shares a certificate with an application client CA.
-  - A control RPC or a member's stream is served on the application listener once the cluster listener exists, or any configuration, flag or fallback disables, relaxes or defers member binding.
-  - A client certificate grants a principal, permission, role or membership, or binding reads anything but the receiver's applied membership.
+  - The cluster listener accepts a connection without a client certificate, or verifies one against anything but the member CA, or the member CA equals, shares a key with, issued or was issued by an application client CA certificate, or an application server chain verifies against it.
+  - A control RPC or a member's stream is served on the application listener once WP-984 has closed, or any configuration, flag or fallback disables, relaxes or defers member binding.
+  - A client certificate grants a principal, permission, role or membership, or binding reads anything but the later of the receiver's applied and pulled membership.
   - The primary counts an acknowledgement toward quorum from a stream not bound to that voter, or a receiver that records no membership serves a control RPC.
+  - The control-plane client or the join pull accepts a server leaf not valid under decision 3 for the target's recorded or operator-supplied identity, or records a pulled membership without checking its cluster id and its own record.
+  - Member issuance signs other than with ring, reads entropy itself, issues a leaf with more than one SAN, without both clientAuth and serverAuth or beyond the maximum validity, or member matching adds a certificate-parsing dependency or parser.
 ---
 # ADR-0393: Member Certificate Binding For The Raft Control Plane
 
@@ -29,144 +31,157 @@ review_triggers:
 
 WP-982's review found that a control RPC (vote, pre-vote, append, snapshot,
 transfer, frontier report) authenticates only by a replication bearer
-credential and a sender node id the caller claims. Every learner and
-asynchronous follower holds such a credential, so any of them can speak as any
-member. ADR-0387 decision 3 records a TLS identity per member; no decision
-binds a caller to it.
+credential and a sender node id the caller claims, so any learner or
+asynchronous follower can speak as any member. ADR-0387 decision 3 records a
+TLS identity per member; no decision binds a caller to it.
 
 The daemon's one gRPC listener serves applications and replication, and
-requires a client certificate from every client only when
-`client_ca_certificate` is set (ADR-0331). The CLI can present one; the
-follower stream client, the epoch-vote client, WP-982's control-plane client
-and the first-party SDKs cannot. `issue_tls_bundle`'s only client leaf, CN
-`riffdb-mtls-client` with no SAN, names no member. On 2026-11-22 the maintainer
-ruled that members present certificates bound to their recorded identity, on a
+requires client certificates only when `client_ca_certificate` is set
+(ADR-0331). The CLI and the Rust SDK can present one, but no SDK is a member;
+the follower stream, epoch-vote and control-plane clients cannot. The only
+client leaf `issue_tls_bundle` issues has CN `riffdb-mtls-client` and no SAN.
+Contrary to ADR-0331, which specifies `ring`, `riffdb-config` signs with a
+hand-written P-256 (a `U256` type, variable-time `scalar_mul`, a hand-rolled
+nonce) and reads `/dev/urandom` itself. On 2026-11-22 the maintainer ruled
+that members present certificates bound to their recorded identity, on a
 dedicated cluster listener with its own member CA.
 
 ## Decision
 
 1. **Cluster listener.** A control plane serves control RPCs and member
    replication streams only on a dedicated cluster listener, direct TLS, that
-   always requires a client certificate verified against the member CA. The
-   member CA is its own trust root: it verifies member client and server
-   leaves, and a control plane refuses to start if it shares a certificate
-   with any application listener's client CA. Each member's recorded endpoint
-   is its cluster listener. The application listener, its optional
-   `client_ca_certificate` and the SDKs are unchanged, and serve no control
-   RPC and no member's stream once a cluster listener exists.
-2. **Member certificate.** Each member's leaf chains to the member CA, carries
-   `id-kp-clientAuth` and `id-kp-serverAuth`, and carries a subject alternative
+   always requires a client certificate verified against the member CA, its
+   own trust root for member client and server leaves. A control plane
+   refuses to start, and refuses a reload, if any member CA certificate
+   equals, shares a subject public key with, issued, or was issued by a
+   certificate in any application listener's client CA bundle, or if any
+   application listener's own server chain verifies against the member CA.
+   Each member's recorded endpoint is its cluster listener. The application
+   listener, its optional client CA and the SDKs are unchanged.
+2. **Member certificate.** A member leaf chains to the member CA, carries
+   `id-kp-clientAuth` and `id-kp-serverAuth`, and has a subject alternative
    name for the member's recorded `tls_identity`: one canonical DNS name
    (lower-case ASCII, no trailing dot, no wildcard) or IP literal, the
-   `TlsServerIdentity` form. The same leaf is the cluster listener's server
-   certificate, so one name identifies the member in both directions.
+   `TlsServerIdentity` form. It is also the cluster listener's server
+   certificate. The identity is a name to verify, not to resolve; it need not
+   equal the recorded endpoint's host, and a replacement node takes a fresh
+   identity. A member leaf's validity period is at most 90 days (a value for
+   the maintainer to confirm: the common public-CA lifetime, long enough for
+   rolling manual renewal, and the wait before an identity is reused).
 3. **Matching.** A leaf is valid for identity I when the handshake verified its
-   chain to the member CA with the required usage, the current time lies
-   within its validity period, and one subject alternative name entry matches
-   I exactly: a dNSName equal to I ignoring ASCII case, or an iPAddress whose
-   4 (IPv4) or 16 (IPv6) octets equal I's; an IPv4-mapped IPv6 entry does not
-   match an IPv4 identity. A wildcard dNSName, the subject common name and
-   other name forms never match; a wildcard would let one key speak for every
-   member under a domain. A bounded first-party DER reader reads at most 64
-   names from the verified leaf (one with more matches nothing), since
-   rustls-webpki 0.103 matches wildcards and lists no names; no dependency is
-   added.
+   chain to the member CA with the required usage, the current time lies in
+   its validity period, and rustls-webpki 0.103's
+   `verify_is_valid_for_subject_name` accepts I. That function compares a DNS
+   identity only with dNSName entries and an IP identity only with iPAddress
+   entries (4 or 16 octets), never the common name. For a DNS identity one
+   entry of `Cert::valid_dns_names()` (at most 64 read; a leaf with more
+   matches nothing) must also equal I ignoring ASCII case and not be a
+   wildcard, with no other normalisation. A leaf is valid for another member
+   when `verify_is_valid_for_subject_name` accepts that member's identity. No
+   parser or dependency is added.
 4. **Order of checks.** The accept path carries the verified end-entity leaf
    from the TLS session to the handler, never a value the client sends. Checks
-   run in order, and each failure ends the request without work:
+   run in order, each failure ending the request without work:
    (a) *confidentiality*: a TLS session whose client chain was verified, or
    `UNAUTHENTICATED`; (b) *deadline*: the earlier of the caller's deadline and
-   the method's bound, and a request already past it is refused as
-   `DEADLINE_EXCEEDED` (a request without a deadline takes the method's
-   bound); (c) *authentication*: a valid bearer credential (NET-004) and a
-   leaf within its validity period now, or `UNAUTHENTICATED` whichever is
-   missing; (d) *authorisation*: the administrative replication permission,
-   or `AUTHORIZATION_DENIED`; (e) *member binding*: after WP-982's capacity,
-   decoding, cluster and target checks name the sender, the leaf is valid for
-   the sender's recorded identity and for no other member's, or `NOT_MEMBER`;
-   WP-982's role checks follow. The cluster listener fails the handshake
-   without a leaf or with an expired one; a leaf that expires mid-connection
-   is refused at (c). No refusal names an identity or the leaf's names.
-5. **Applied membership only.** Binding reads the receiver's applied membership
-   on every request. A receiver with no recorded membership refuses every
-   control RPC as `NOT_MEMBER`, ending WP-982's acceptance of such appends,
-   until it has recorded the membership current at its join. It pulls that
-   membership from the leader by a control RPC over the cluster listener,
-   verifying the leader's server leaf exactly by decision 3, and serves only
-   after recording it.
+   the method's bound (the bound alone if none is sent), and a request past it
+   is refused as `DEADLINE_EXCEEDED`; (c) *authentication*: a valid bearer
+   credential (NET-004) and a leaf in its validity period now, or
+   `UNAUTHENTICATED` whichever is missing; (d) *authorisation*: the
+   administrative replication permission, or `AUTHORIZATION_DENIED`;
+   (e) *member binding*: once WP-982's capacity, decoding, cluster and target
+   checks name the sender, the leaf is valid for the sender's identity and for
+   no other member's, or `NOT_MEMBER`; WP-982's role checks follow. The
+   listener fails the handshake without a leaf or with an expired one. No
+   refusal names an identity or the leaf's names.
+5. **Membership read and join pull.** Binding reads, on every request, the
+   later by log id of the receiver's applied membership and the membership it
+   pulled at join; it never reads an older one. A node with no recorded
+   membership refuses every control RPC as `NOT_MEMBER` until it has pulled
+   one. It pulls from an endpoint and TLS identity, and checks against a
+   cluster id, that the operator supplies at join (the output of `member
+   add`), verifying the server leaf by decision 3 for that identity; a node
+   that is not leader may answer only with the leader's recorded endpoint and
+   identity, verified the same way. The node records the pulled membership
+   only if its cluster id is the one supplied and it records the node's own
+   node id and identity; otherwise it refuses with a typed outcome and keeps
+   none. This is ADR-0387 annex 4.5's join step. `cluster init` records its
+   own single-voter membership and pulls nothing. A node whose control store
+   records membership never pulls, and refuses control RPCs as retryable
+   `UNAVAILABLE` until that store is loaded.
 6. **Presentation.** The control-plane client presents the member leaf and
-   requires the target's server leaf to match the target's recorded identity
-   by decision 3, with serverAuth in place of clientAuth, so a wildcard leaf
-   cannot answer votes for a member. A member follower streams from the
-   primary's cluster listener presenting its member leaf. Without a control
-   plane a follower streams from the application listener as today,
-   presenting the client certificate configured for its replication source,
-   if any, and nothing binds it (ADR-0387 decision 13). The epoch-vote client
-   gains nothing: WP-983 removes it (ADR-0387 decision 12) before WP-984 adds
-   any configuration it could present.
-7. **Learners being staged.** Under ADR-0387 decision 8's learner-first order,
-   `member add` records a node as a learner, with its identity and endpoint,
-   before it catches up. From that moment its bootstrap stream is a member
-   stream on the cluster listener, bound by decision 8, and it may pull the
-   membership and receive control RPCs. Nothing catches up before it is
-   recorded, and a node not yet recorded has no member access.
-8. **Data path binds.** The frontier report is a control RPC, and member
-   streams use the cluster listener, so both run under decision 4. The primary
-   serves a `StreamChangelog` request whose follower hold is a member's
-   registration hold only when the leaf is valid for that member's identity,
-   and only on the cluster listener; elsewhere, or with another leaf, it
-   refuses it with a new typed refusal, `REPLICATION_REFUSAL_NOT_MEMBER`. It
-   counts an acknowledgement toward the quorum only from a stream bound to a
-   voter, in addition to ADR-0387 decision 6a's epoch rule, rechecks the
-   binding against applied membership at each acknowledgement, and closes the
-   stream once the member is no longer recorded. Non-member read-only streams
+   requires the target's server leaf to be valid by decision 3 for the
+   target's recorded identity and for no other member's. A member follower
+   streams from the primary's cluster listener presenting its member leaf.
+   Without a control plane a follower streams from the application listener as
+   today, presenting its replication source's configured client certificate,
+   if any, unbound (ADR-0387 decision 13). The epoch-vote client gains
+   nothing: WP-983 removes it (ADR-0387 decision 12) first.
+7. **Learners.** Under ADR-0387 decision 8, `member add` records a node as a
+   learner before it catches up. From the moment the receiver applies the
+   membership entry that records it, its bootstrap stream is a member stream
+   on the cluster listener, bound by decision 8. Nothing catches up before.
+8. **Data path binds.** The frontier report is a control RPC and member streams
+   use the cluster listener, so both run under decision 4. The primary serves
+   a `StreamChangelog` request whose follower hold is a member's registration
+   hold only on the cluster listener with a leaf valid for that member, and
+   otherwise refuses it as `REPLICATION_REFUSAL_NOT_MEMBER`. It counts an
+   acknowledgement toward the quorum only from a stream bound to a member that
+   the configuration being counted records as a voter, besides ADR-0387
+   decision 6a's epoch rule. At each acknowledgement it rechecks that the leaf
+   is still in its validity period and still bound under applied membership,
+   and closes the stream when either fails. Non-member read-only streams
    (backup, export, tails) stay on the application listener under today's
-   rules, and their acknowledgements never count. Presenting without binding
-   would let a holder of a replication credential who learned a voter's hold
-   acknowledge for it, so the primary would release, as quorum-acknowledged, a
-   commit K voters do not hold, lost at failover: a credential silently opting
-   out of acknowledged durability.
-9. **Rotation.** Binding is to the identity, not the key or serial number, so
-   renewing a leaf for the same identity changes no membership. The cluster
-   listener and outbound member clients reload under NET-007: a complete new
-   pair is validated and published atomically for new connections, and old
-   connections drain within the bound. Members renew one at a time, each
-   reconnected before the next, so a majority is never lost. The member CA
-   rotates by adding the new CA to every member's bundle (at most 64
+   rules; their acknowledgements never count. Without binding, a credential
+   holder who learned a voter's hold could acknowledge for it, releasing as
+   quorum-acknowledged a commit K voters lack, lost at failover.
+9. **Rotation.** Binding is to the identity, so renewing a leaf for the same
+   identity changes no membership. The cluster listener and outbound member
+   clients reload under NET-007: a complete new pair is validated (the node's
+   own leaf must verify against the new member CA bundle and be valid for its
+   identity, or the reload is refused and the last snapshot kept) and
+   published atomically for new connections; old connections drain within the
+   bound. Members renew one at a time, each reconnected before the next. The
+   member CA rotates by adding the new CA to every bundle (at most 64
    certificates), reissuing leaves one member at a time, then removing the old
-   CA. An identity changes only by `member replace`, never in place.
+   CA. An identity changes only by `member replace`.
 10. **Revocation.** Removing a member revokes its member authority on each node
-    at the first request after that node applies the removal: control RPCs are
-    refused as `NOT_MEMBER`, member streams closed and refused, and
-    acknowledgements uncounted. Binding reads applied membership and the
-    removal is a committed Raft configuration, so this suffices for membership.
-    It does not revoke the credential or the leaf, which alone grants nothing
-    (NET-004); no revocation list or OCSP is read. Since only the member CA
-    issues member leaves, a later member MAY reuse a removed member's identity
-    once every leaf issued for it to the removed node has expired or its key
-    is destroyed. `cluster init`, `member add` and `member replace` refuse an
-    identity that is not canonical or that another member records.
-11. **Packages.** No package hosts control RPCs on the application listener,
-    even temporarily.
-    - WP-982 builds the cluster listener, configured only through internal or
-      test settings, and decisions 1 to 6 on it, including decision 5's
-      membership pull and the empty-node refusal. In `riffdb-config` it adds
-      member issuance: a member CA kept apart from the application CA, and
-      member leaves whose only SAN is the given identity, with clientAuth and
-      serverAuth, from the existing seed path, so it adds no entropy owner
-      (ADR-0018, ADR-0009). Its tests mint member certificates at run time, so
-      no private key is committed. They refuse an absent, expired,
-      wildcard-only, common-name-only or other member's leaf, a leaf from
-      another CA, an application credential with a member's leaf, and a
-      receiver with no membership.
-    - WP-984 adds the public `[server.replication.control_plane]`
-      configuration (listen address, member leaf and key, member CA, bounds,
-      the start refusals of decision 1), NET-007 reload, the `riffdb tls
-      issue` member commands, decisions 7 and 8, and decision 10's identity
-      checks. It also adds Helm values, a Service exposing the cluster port and
-      a NetworkPolicy limiting it to members, and the handbook's issuance,
-      rotation and revocation guidance.
-12. **Requirements.** No deferred obligation. Each proof is a pending
+    from the first request after that node applies the removal: control RPCs
+    refused, member streams closed, acknowledgements uncounted. This revokes
+    membership, not keys. A compromised member key is revoked only by `member
+    replace` under a new identity or by rotating the member CA; renewing the
+    leaf does not revoke the old one, and no revocation list is read. The
+    leaf alone grants nothing (NET-004). Removal records the identity and its
+    removal time in replicated control state (at most 64 entries, each kept
+    for the maximum validity; a removal beyond that is refused with a typed
+    remedy). `cluster init`, `member add` and `member replace` refuse an
+    identity that is not canonical, that another member records, or that a
+    removed member held until the maximum validity has passed since removal.
+11. **Issuance.** Member and application issuance in `riffdb-config` sign with
+    `ring` 0.17.14 (`ECDSA_P256_SHA256_ASN1_SIGNING`), as ADR-0331 specifies;
+    the hand-written P-256 is removed. ring's signing accepts only its own
+    `SystemRandom`, which every TLS handshake already uses inside NET-005's
+    closure, so keys, nonces and serials come from a `SystemRandom` the caller
+    passes in. `riffdb-config` no longer reads entropy itself and gains no
+    `getrandom` edge, leaving ADR-0018's owner set unchanged. A member leaf has
+    exactly one SAN and both usages; issuance caps it at the maximum validity,
+    and a node refuses to load its own leaf with a longer period, read with
+    `riffdb-config`'s existing validity reader.
+12. **Packages.** WP-982 builds the cluster listener, configured only through
+    internal or test settings, and decisions 1 to 6 for control RPCs,
+    including decision 5's pull and the empty-node refusal; member streams and
+    decision 1's public start refusals are WP-984's. WP-982 also does decision
+    11: the move to ring, starting from a RED public-boundary test that fails
+    on the hand-written signer, and member issuance. Its tests mint
+    certificates at run time, so no key is committed, and refuse an absent,
+    expired, wildcard-only, common-name-only, other member's or foreign-CA
+    leaf, an application credential with a member's leaf, and an empty
+    receiver. WP-984 adds the public `[server.replication.control_plane]`
+    configuration and start refusals, NET-007 reload, the `riffdb tls issue`
+    member commands, decisions 7, 8 and 10 (it owns `member add` and
+    `replace`), Helm values with a Service for the cluster port and a
+    NetworkPolicy limiting it to members, and the handbook guidance.
+13. **Requirements.** No deferred obligation. Each proof is a pending
     requirement, `CPC-021` to `CPC-026`, worded in
     `docs/architecture/CONTROL-PLANE-MEMBER-AUTHENTICATION-PENDING-REQUIREMENTS.md`,
     whose text at the accepted revision is part of this record; the acceptance
@@ -175,42 +190,37 @@ dedicated cluster listener with its own member CA.
 ## Options considered
 
 1. **Bind member leaves on a dedicated listener with a member CA (chosen,
-   maintainer 2026-11-22):** uses the identity ADR-0387 records, adds no
-   cryptography, and leaves applications untouched.
-2. **Bind on the shared listener and client CA:** forces client certificates
-   on every application client, and any leaf from the application CA naming a
-   member's identity would speak for it. Rejected.
-3. **Member-scoped replication credentials:** a bearer secret is copyable, and
-   the capability model has no node scope. Rejected.
-4. **Per-member message signatures:** new cryptography. Rejected.
-5. **Present on the data path without binding:** leaves acknowledgement
-   forgery open (decision 8). Rejected.
-6. **URI (SPIFFE) identities:** peers verify the identity as a server name,
-   which NET-003 limits to DNS names and IP addresses. Rejected.
+   maintainer 2026-11-22):** uses the identity ADR-0387 records, adds no new
+   cryptographic primitive, and leaves applications untouched.
+2. **Bind on the shared listener and client CA:** forces certificates on
+   every application client, and an application CA leaf naming a member's
+   identity would speak for it. Rejected.
+3. **Member-scoped credentials:** a bearer secret is copyable. Rejected.
+4. **Presenting without binding:** leaves forgery open (decision 8). Rejected.
+5. **URI (SPIFFE) identities:** NET-003 admits only DNS and IP. Rejected.
 
 ## Consequences
 
 - A replication credential no longer lets a learner or asynchronous follower
   speak as another member, and application clients need no certificate.
-- A control-plane node opens a second port; operators run a member CA.
-- Whoever holds a member-CA leaf for an identity speaks for the member that
-  records it; short leaf lifetimes bound that, as no revocation list is read.
+- A control-plane node opens a second port; operators run a member CA and
+  renew member leaves at least every 90 days.
+- A removed member's identity is unusable for the maximum validity.
 - Deferred: in-place identity changes.
 
 ## Standing design tests
 
 - **Interface safety:** No application surface changes; no certificate grants
-  a principal or permission. No configuration, flag or command can open the
-  cluster listener without client certificates, trust an application CA
-  there, accept a wildcard or common-name match, skip binding for a control
-  RPC or a member's stream, or count an unbound acknowledgement. Removal from
-  the membership is enforced by every node without operator action.
-- **Scale:** A connection reads at most 64 names once; a request compares them
-  with at most `MAX_CONTROL_MEMBERS_V1` records; a stream rechecks one member.
+  a principal or permission. Nothing can open the cluster listener without
+  client certificates, trust an application CA there, accept a wildcard or
+  common-name match, skip binding for a control RPC or member stream, or
+  count an unbound acknowledgement. Removal is enforced by every node.
+- **Scale:** A connection reads at most 64 names; a request compares them with
+  at most `MAX_CONTROL_MEMBERS_V1` records; at most 64 removed identities.
 
 ## Checks
 
 Each of `CPC-021` to `CPC-026` is tagged on a public-boundary test over
-verified TLS: decision 11's refusal matrix, the order of checks, refusal to
-start, data-path binding and acknowledgement counting, leaf and CA rotation
-under writes, and revocation by removal.
+verified TLS: decision 12's refusal matrix, the order of checks, the pull,
+issuance through ring, start refusals, data-path binding, rotation under
+writes, and revocation by removal.
