@@ -44,7 +44,7 @@ pub(crate) fn inbound_capacity() -> Arc<Semaphore> {
 enum Sender {
     Voter,
     Learner,
-    /// This node records no membership yet.
+    /// This node's store is empty: it has never recorded a membership.
     Unrecorded,
 }
 
@@ -63,7 +63,13 @@ impl Binding {
         let metrics = self.raft.metrics().borrow_watched().clone();
         let membership = metrics.membership_config.membership();
         if membership.nodes().next().is_none() {
-            return Ok(Sender::Unrecorded);
+            // The core has not published the stored membership yet: a store
+            // that holds one hears nobody until it has.
+            return if self.recorded {
+                Err(ControlRpcRefusal::Unavailable)
+            } else {
+                Ok(Sender::Unrecorded)
+            };
         }
         if membership.get_node(&sender).is_none() {
             return Err(ControlRpcRefusal::NotMember);

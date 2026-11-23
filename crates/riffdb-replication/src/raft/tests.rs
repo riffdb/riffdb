@@ -144,7 +144,11 @@ async fn stalled_appends_leave_the_core_serving_other_messages() {
         epoch_base: 3,
         policy: policy(),
     };
-    Binding::seed(store.as_ref(), init, ControlMemberV1::default()).unwrap();
+    let member = ControlMemberV1 {
+        endpoint: "https://node.example.com:7443".to_owned(),
+        ..ControlMemberV1::default()
+    };
+    Binding::seed(store.as_ref(), init, member).unwrap();
     let binding = Binding::start(
         store.clone(),
         &config,

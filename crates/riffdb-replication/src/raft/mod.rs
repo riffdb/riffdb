@@ -58,9 +58,23 @@ pub(crate) struct Binding {
     frontier: FrontierSlot,
     inbound: Arc<Semaphore>,
     lease_duration: Duration,
+    /// Whether the store held any control state at start: a log entry or
+    /// an applied membership. Only a store without either is empty.
+    recorded: bool,
     writer: WriterSlot,
     authority: Option<tokio::task::JoinHandle<()>>,
     stopped: bool,
+}
+
+/// Whether every member is reached over TLS: its endpoint is `https://`
+/// with a non-empty authority. No other scheme ever carries a credential.
+fn members_use_tls(membership: &ControlMembershipV1) -> bool {
+    membership.members().values().all(|member| {
+        member
+            .endpoint
+            .strip_prefix("https://")
+            .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+    })
 }
 
 fn raft_config(config: &ControlPlaneConfig) -> Result<Arc<Config>, ControlPlaneError> {
@@ -111,6 +125,9 @@ impl Binding {
         let membership =
             ControlMembershipV1::new(vec![BTreeSet::from([me])], BTreeMap::from([(me, member)]))
                 .map_err(|_| ControlPlaneError::InvalidConfig)?;
+        if !members_use_tls(&membership) {
+            return Err(ControlPlaneError::InvalidMembership);
+        }
         store
             .append(&[
                 ControlLogEntryV1 {
@@ -145,6 +162,8 @@ impl Binding {
         let identity = store.identity();
         let me = identity.node_id;
         let state = store.read_state_machine().map_err(storage)?;
+        let recorded =
+            store.log_state().map_err(storage)?.last.is_some() || state.membership_log_id.is_some();
         let vote_term = store
             .read_vote()
             .map_err(storage)?
@@ -192,6 +211,7 @@ impl Binding {
             frontier: Arc::new(RwLock::new(None)),
             inbound: inbound::inbound_capacity(),
             lease_duration: config.lease_duration,
+            recorded,
             writer,
             authority: Some(authority),
             stopped: false,
@@ -311,7 +331,7 @@ impl Binding {
             .iter()
             .flatten()
             .all(|voter| effective.get_node(voter).is_some());
-        if !learner_first {
+        if !learner_first || !members_use_tls(&proposed) {
             return Err(ControlPlaneError::InvalidMembership);
         }
         let membership =

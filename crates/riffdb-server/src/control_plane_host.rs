@@ -291,8 +291,7 @@ impl GrpcControlTransport {
         let tls = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(&self.roots))
             .domain_name(member.tls_identity.as_str());
-        let channel = Endpoint::from_shared(member.endpoint.clone())
-            .ok()?
+        let channel = https_endpoint(&member.endpoint)?
             .connect_timeout(CONNECT_TIMEOUT)
             .tls_config(tls)
             .ok()?
@@ -305,6 +304,14 @@ impl GrpcControlTransport {
         clients.insert(key, client.clone());
         Some(client)
     }
+}
+
+/// The endpoint of a member reached over TLS. tonic connects in plaintext,
+/// credential included, for any scheme but `https`, so no other is accepted.
+fn https_endpoint(endpoint: &str) -> Option<Endpoint> {
+    let endpoint = Endpoint::from_shared(endpoint.to_owned()).ok()?;
+    (endpoint.uri().scheme_str() == Some("https") && endpoint.uri().host().is_some())
+        .then_some(endpoint)
 }
 
 impl ControlPeerTransport for GrpcControlTransport {
@@ -543,6 +550,22 @@ pub(crate) mod fixture {
                 }
                 tick.tick().await;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_member_is_reached_only_over_https() {
+        assert!(super::https_endpoint("https://node-1.example.com:7443").is_some());
+        for endpoint in [
+            "http://node-1.example.com:7443",
+            "node-1.example.com:7443",
+            "unix:///tmp/control.sock",
+            "https://",
+        ] {
+            assert!(super::https_endpoint(endpoint).is_none(), "{endpoint}");
         }
     }
 }

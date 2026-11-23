@@ -257,7 +257,7 @@ fn vote_request(
 }
 
 /// The plane publishes its recorded membership once its core has loaded;
-/// until then it refuses every request as from a non-member.
+/// until then a store that records one refuses every request as unavailable.
 async fn loaded(node: &Node, voters: usize) {
     let plane = node.plane();
     eventually("the recorded membership is loaded", || {
@@ -335,6 +335,92 @@ async fn a_voter_refuses_a_second_candidate_in_a_term_across_a_restart() {
     assert!(granted, "term 6 is a new election");
     assert_eq!((held.term, held.node_id), (6, second));
     voter.stop(&net).await;
+}
+
+/// A member is reached only over TLS: a membership naming any other scheme is
+/// refused, at seeding and when proposed, so no credential is ever sent in
+/// plaintext.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_membership_names_only_https_endpoints() {
+    let net = Net::default();
+    let mut node = Node::create();
+    let id = node.id();
+    let mut plaintext = control_net::member(id);
+    plaintext.endpoint = "http://node.example.com:7443".to_owned();
+    assert_eq!(
+        ControlPlane::seed_cluster(
+            node.store().as_ref(),
+            control_net::init(),
+            plaintext.clone()
+        ),
+        Err(ControlPlaneError::InvalidMembership)
+    );
+    ControlPlane::seed_cluster(
+        node.store().as_ref(),
+        control_net::init(),
+        control_net::member(id),
+    )
+    .unwrap();
+    node.start(&net, config()).await;
+    let plane = node.plane();
+    eventually("the seeded node leads", || plane.is_leader()).await;
+    let learner = ControlNodeIdV1::new(id.get() + 1).unwrap();
+    let mut proposed = membership(&[&[id]], &[id, learner]);
+    let mut members = proposed.members().clone();
+    members.insert(learner, plaintext);
+    proposed = riffdb_storage_api::control_store::ControlMembershipV1::new(
+        proposed.configurations().to_vec(),
+        members,
+    )
+    .unwrap();
+    assert_eq!(
+        propose(plane, proposed).await,
+        Err(ControlPlaneError::InvalidMembership)
+    );
+    node.stop(&net).await;
+}
+
+/// A store that records a membership never hears a non-member, not even in
+/// the window after a restart before the core has published that membership:
+/// the request is refused, never taken as if the store were empty. The
+/// current-thread runtime runs nothing else between the start and the
+/// request, so the request lands inside that window.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restarted_plane_refuses_a_non_member_before_its_membership_loads() {
+    let net = Net::default();
+    let mut node = Node::create();
+    let id = node.id();
+    let peer = ControlNodeIdV1::new(id.get() + 1_000).unwrap();
+    let stranger = ControlNodeIdV1::new(id.get() + 7_000).unwrap();
+    node.store()
+        .append(&[ControlLogEntryV1 {
+            log_id: ControlLogIdV1 { term: 0, index: 0 },
+            payload: ControlEntryPayloadV1::Membership(membership(&[&[id, peer]], &[id, peer])),
+        }])
+        .unwrap();
+    node.start(&net, config()).await;
+    let append = ControlRpcRequest {
+        header: header(stranger, id),
+        body: ControlRpc::Append(ControlAppendRequest {
+            vote: ControlVoteV1 {
+                term: 9,
+                node_id: stranger,
+                committed: true,
+            },
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        }),
+    };
+    let outcome = node.plane().handle(append).await;
+    assert!(
+        matches!(
+            outcome,
+            Err(ControlRpcRefusal::Unavailable | ControlRpcRefusal::NotMember)
+        ),
+        "a non-member's append to a restarted store is refused: {outcome:?}"
+    );
+    node.stop(&net).await;
 }
 
 /// Every request is bound to the receiver's cluster, to the receiver, and to

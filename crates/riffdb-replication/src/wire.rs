@@ -8,6 +8,8 @@
 //! they are checked by the control store codec, so no entry kind the store
 //! would refuse crosses the wire.
 
+mod bounds;
+
 use prost::Message;
 use riffdb_proto::control::v1 as wire;
 use riffdb_storage_api::control_store::{
@@ -356,8 +358,8 @@ pub fn encode_request(
     Ok((method, bytes))
 }
 
-/// Decodes a request of `method`, refusing one over its bound or not in its
-/// canonical encoding.
+/// Decodes a request of `method`, refusing one over its byte or element
+/// bounds or not in its canonical encoding.
 pub fn decode_request(
     method: ControlRpcMethod,
     bytes: &[u8],
@@ -365,6 +367,16 @@ pub fn decode_request(
     if bytes.len() > method.max_request_bytes() {
         return Err(ControlRpcRefusal::InvalidRequest);
     }
+    // Element counts are bounded on the wire bytes, before any decoding.
+    let counted = match method {
+        ControlRpcMethod::Append => bounds::check_append(bytes),
+        ControlRpcMethod::InstallSnapshot => bounds::check_snapshot(bytes),
+        ControlRpcMethod::Vote
+        | ControlRpcMethod::PreVote
+        | ControlRpcMethod::TransferLeader
+        | ControlRpcMethod::FrontierReport => Ok(()),
+    };
+    counted.map_err(|_| ControlRpcRefusal::InvalidRequest)?;
     let request =
         decode_request_body(method, bytes).map_err(|_| ControlRpcRefusal::InvalidRequest)?;
     match encode_request_body(&request) {

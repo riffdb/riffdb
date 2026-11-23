@@ -467,8 +467,10 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
     }
 
     fn admit_control_plane(&self) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
-        // A control plane serves its peers whatever this node's data role;
-        // it stops with the process, never with a role transition.
+        // Only the lifecycle of the graph first built in the process holds a
+        // control plane, and only while ordinary admission is available: a
+        // role transition or offline maintenance stops serving peers until
+        // WP-984 carries the plane across them.
         self.maintenance
             .ordinary_admission_available()
             .then(|| self.control_plane.get().cloned())

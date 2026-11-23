@@ -240,7 +240,7 @@ async fn plane_child(dir: &Path, point: ControlKillPoint) {
     );
     store.arm_kill_point(point);
     let mut progress = Progress(fs::File::create(dir.join("progress")).unwrap());
-    let member = ControlMemberV1::default();
+    let member = https_member();
     ControlPlane::seed_cluster(store.as_ref(), init(), member).unwrap();
     progress.record("seeded");
     let (cells, vote) = cells();
@@ -423,7 +423,7 @@ async fn verify_plane_recovery(dir: &Path, case: &str) {
     if !seeded {
         // Killed inside the seed: the store is unusable for a cluster and is
         // refused as already initialised, or is still empty and seeds again.
-        let fresh = ControlPlane::seed_cluster(store.as_ref(), init(), ControlMemberV1::default());
+        let fresh = ControlPlane::seed_cluster(store.as_ref(), init(), https_member());
         assert!(
             fresh.is_ok() || fresh == Err(ControlPlaneError::AlreadyInitialised),
             "{case}: {fresh:?}"
@@ -580,4 +580,12 @@ fn node_entropy() -> riffdb_storage_api::control_store::ControlNodeEntropyV1 {
     riffdb_storage_api::control_store::ControlNodeEntropyV1::from_bytes(
         NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes(),
     )
+}
+
+/// A member reached over TLS, as every recorded member is.
+fn https_member() -> ControlMemberV1 {
+    ControlMemberV1 {
+        endpoint: "https://node.example.com:7443".to_owned(),
+        ..ControlMemberV1::default()
+    }
 }
