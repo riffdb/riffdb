@@ -29,7 +29,7 @@ The ADR-0393 acceptance commit touches only `adr/**`, `work_packages.yaml` and
    `CPC-026` to WP-984's, and adds ADR-0393 to both packages'
    `required_adrs`.
 
-The record amends no existing SPEC text and no text of ADR-0387.
+The record amends no existing SPEC text and no text of ADR-0387 or ADR-0331.
 `./scripts/check-adr-obligations` passes because the record declares no
 obligation. `./scripts/check-requirement-coverage` passes because an open
 package claims every new identifier. A later commit marks this page superseded
@@ -41,14 +41,16 @@ by `SPEC.md`.
   A control RPC MUST be served only when the verified client leaf of its TLS
   session chains to the member CA and is valid for the recorded TLS identity
   of the sender it names. To be valid, the leaf MUST be within its validity
-  period; for a DNS identity one dNSName entry MUST equal it ignoring ASCII
-  case and MUST NOT be a wildcard, and for an IP identity one iPAddress entry
+  period and that period MUST NOT exceed 90 days; for a DNS identity one
+  dNSName entry MUST equal it ignoring ASCII case and MUST NOT be a wildcard,
+  and for an IP identity one iPAddress entry
   MUST have equal octets; a dNSName MUST NOT match an IP identity, nor an
   iPAddress a DNS identity, and the subject common name and every other name
   form MUST NOT match. Matching MUST use rustls-webpki and add no certificate
   parser. The request MUST be refused as `NOT_MEMBER` when the sender is
-  unrecorded, when the leaf is not valid for the sender's identity, when it is
-  valid for another recorded member's identity, when the recorded identity is
+  unrecorded, when the leaf is not valid for the sender's identity, when
+  rustls-webpki's subject-name check accepts another recorded member's
+  identity for it (a wildcard entry counts), when the recorded identity is
   not a canonical DNS name or IP literal, or when the receiver records no
   membership.
 - `CPC-022` (WP-982; `control_rpc_checks_run_in_order_and_refuse_by_kind`): A
@@ -65,27 +67,31 @@ by `SPEC.md`.
   listener, never on the application listener, and that listener MUST refuse
   a handshake without a client leaf chaining to the member CA. A node MUST
   refuse to start a control plane unless its own member leaf is valid, under
-  `CPC-021`'s rule, for its recorded or joining identity and for no other
-  recorded member's. Its control-plane client MUST present that leaf on every
-  connection, and MUST refuse a target whose server leaf does not chain to the
-  member CA, does not match the target's recorded identity under the same
-  rule with serverAuth in place of clientAuth, or is valid for another
-  recorded member's identity. Binding MUST read the later by log id of the
-  applied and the durable pulled membership. A node whose applied or durably
-  recorded membership is empty MUST pull, even if its log holds entries, by
-  sending `MembershipPull`, which only the leader MUST answer, to the endpoint
-  and identity supplied at join, verifying the server leaf under that rule. It
-  MUST accept the membership only if it carries the supplied cluster id,
-  records the leader and the node itself exactly as configured, has only https
-  endpoints, and does not make the leader's leaf valid for any other member it
-  records; it MUST write the accepted membership durably as
+  `CPC-021`'s rule, for its recorded or joining identity, and unless
+  rustls-webpki's subject-name check accepts no other recorded member's
+  identity for it (a wildcard entry counts). Its control-plane client MUST
+  present that leaf on every connection, and MUST refuse a target whose
+  server leaf does not chain to the member CA, does not match the target's
+  recorded identity under the same rule with serverAuth in place of
+  clientAuth, or for which that check accepts another recorded member's
+  identity. Binding MUST read the later by log id of the applied membership
+  and the `ControlPulledMembershipV1`. A node with neither MUST pull, even if
+  its log holds entries, by sending `MembershipPull` to the endpoint and
+  identity supplied at join, verifying the server leaf under that rule. Only
+  the leader MUST answer, with its applied membership and that membership's
+  log id, and only once that membership records the caller; another member
+  MUST answer with a typed redirect naming the leader's recorded endpoint and
+  identity, which the node MUST verify the same way. The node MUST accept the
+  membership only if it carries the supplied cluster id, records the leader
+  and the node itself exactly as configured, has only https endpoints, and
+  does not make the leader's leaf valid for any other member it records; it
+  MUST store the accepted membership and its log id durably as
   `ControlPulledMembershipV1` before serving any control RPC, and MUST
   otherwise refuse with a typed outcome and serve nothing. After a restart
   binding MUST read that record. `cluster init` MUST commit its own
-  single-voter entries and pull nothing. A node whose applied or durably
-  recorded membership is non-empty MUST NOT pull and MUST refuse control RPCs
-  as retryable `UNAVAILABLE` until its store is loaded. `riffdb-config` MUST sign every
-  certificate it issues with `ring`, MUST NOT read entropy itself, and MUST be
+  single-voter entries and pull nothing. A node with either MUST NOT pull and
+  MUST refuse control RPCs as retryable `UNAVAILABLE` until its store is
+  loaded. `riffdb-config` MUST sign every certificate it issues with `ring`, MUST NOT read entropy itself, and MUST be
   able to issue a member CA apart from the application CA and member leaves
   with exactly one subject alternative name, the given identity, serverAuth
   and clientAuth, and a validity period of at most 90 days.
@@ -117,9 +123,17 @@ by `SPEC.md`.
   snapshot kept; otherwise reload MUST follow `NET-007` for inbound and
   outbound connections. Removing a member MUST add a
   `ControlRetiredIdentityV1` (identity, removal time) to the membership
-  record, kept 90 days and at most 1024; a removal MUST be refused only when
-  1024 are held within that window, with rotating the member CA as the typed
-  remedy. `cluster init`, `member add` and `member replace` MUST refuse an
+  record, kept 90 days plus one day for clock skew and at most 1024. Expiry
+  MUST be judged only by the leader's clock when it validates a command, and
+  entries MUST be dropped only inside a later membership entry the leader
+  appends, never on apply by a local clock. A removal MUST be refused only
+  when 1024 entries are held, with a typed remedy naming `cluster
+  retired-identities reset`. Each frontier report MUST carry the SHA-256
+  fingerprints of its node's member CA bundle, and the membership MUST record
+  those current at `cluster init` or the last reset. That command MUST be
+  audited, MUST clear the list and record the new bundle, and the leader MUST
+  commit it only once every voter's report names a bundle sharing no
+  certificate with the recorded one. `cluster init`, `member add` and `member replace` MUST refuse an
   identity that is not a canonical DNS name or IP literal, that another
   member records, or that a retired entry holds. `riffdb tls issue` MUST issue a
   member CA and member leaves through `CPC-023`'s issuance.
