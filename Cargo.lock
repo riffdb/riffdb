@@ -2095,6 +2095,11 @@ dependencies = [
 [[package]]
 name = "riffdb-config"
 version = "0.2.5"
+dependencies = [
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+]
 
 [[package]]
 name = "riffdb-conflict"

@@ -23,8 +23,9 @@ use riffdb_replication::{
 };
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
-    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlMemberV1, ControlMembershipV1,
-    ControlNodeEntropyV1, ControlNodeIdV1, ControlReplicationPolicyV1, ControlStorePort,
+    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlInitialMembershipV1,
+    ControlMemberV1, ControlMembershipV1, ControlNodeEntropyV1, ControlNodeIdV1,
+    ControlReplicationPolicyV1, ControlStorePort,
 };
 use riffdb_storage_redb::RedbMaintenanceStorage;
 use riffdb_types::{DatabaseId, LeadershipEpochV1};
@@ -57,8 +58,24 @@ pub(crate) fn init() -> ControlClusterInitV1 {
 pub(crate) fn member(id: ControlNodeIdV1) -> ControlMemberV1 {
     ControlMemberV1 {
         endpoint: format!("https://node-{}.example.com:7443", id.get()),
-        tls_identity: format!("spiffe://example.com/riffdb/{}", id.get()),
+        tls_identity: format!("node-{}.example.com", id.get()),
         registration_hold: None,
+    }
+}
+
+/// A caller whose verified certificate is valid for exactly one identity.
+pub(crate) struct Identity(pub(crate) String);
+
+impl Identity {
+    /// The identity the in-memory network vouches for: node `id`'s record.
+    pub(crate) fn of(id: ControlNodeIdV1) -> Self {
+        Self(member(id).tls_identity)
+    }
+}
+
+impl riffdb_replication::rpc::ControlPeerIdentity for Identity {
+    fn is_valid_for(&self, tls_identity: &str) -> bool {
+        self.0 == tls_identity
     }
 }
 
@@ -157,12 +174,20 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl ControlPeerTransport for Port {
     fn call(
         &self,
-        _member: &ControlMemberV1,
+        member: &ControlMemberV1,
+        others: &[String],
         request: ControlRpcRequest,
         timeout: Duration,
     ) -> ControlRpcFuture {
         let inner = Arc::clone(&self.inner);
+        // The callee's leaf names its own identity; the caller accepts it
+        // only as the recorded member's and no other recorded member's.
+        let served_by = Identity::of(request.header.target).0;
+        let verified = served_by == member.tls_identity && !others.contains(&served_by);
         Box::pin(async move {
+            if !verified {
+                return Err(ControlTransportError::Unreachable);
+            }
             let sent = Instant::now();
             let from = request.header.sender;
             let to = request.header.target;
@@ -176,7 +201,7 @@ impl ControlPeerTransport for Port {
                 .ok_or(ControlTransportError::Unreachable)?;
             let served = async {
                 match wire::decode_request(method, &bytes) {
-                    Ok(decoded) => plane.handle(decoded).await,
+                    Ok(decoded) => plane.handle(decoded, &Identity::of(from)).await,
                     Err(refusal) => Err(refusal),
                 }
             };
@@ -362,19 +387,24 @@ impl Node {
     }
 }
 
-/// Seeds `nodes[0]` as a one-voter cluster, starts every node, and walks the
-/// learner, joint and final phases until every node is a voter.
+/// Seeds `nodes[0]` as a one-voter cluster and starts it, adds the rest as
+/// learners, starts each with that `member add` output as its initial
+/// membership (ADR-0393 decision 5), and walks the joint and final phases
+/// until every node is a voter.
 pub(crate) async fn form_group(net: &Net, nodes: &mut [Node], config: ControlPlaneConfig) {
     let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
     ControlPlane::seed_cluster(nodes[0].store().as_ref(), init(), member(ids[0])).unwrap();
-    for node in nodes.iter_mut() {
-        node.start(net, config).await;
-    }
+    nodes[0].start(net, config).await;
     let leader = nodes[0].plane.clone().unwrap();
     eventually("the seeded node leads", || leader.is_leader()).await;
     let first = &ids[..1];
+    let added = membership(&[first], &ids);
+    propose(&leader, added.clone()).await.expect("learners");
+    for node in &mut nodes[1..] {
+        join(node, &added);
+        node.start(net, config).await;
+    }
     for (phase, proposed) in [
-        ("learners", membership(&[first], &ids)),
         ("joint", membership(&[first, &ids], &ids)),
         ("final", membership(&[&ids], &ids)),
     ] {
@@ -389,7 +419,28 @@ pub(crate) async fn form_group(net: &Net, nodes: &mut [Node], config: ControlPla
                 .is_ok_and(|view| view.voters() == expected && !view.is_joint())
         })
         .await;
+        eventually("every node binds against its applied membership", || {
+            !plane.is_joining()
+                && plane
+                    .binding_membership()
+                    .is_some_and(|membership| membership.configurations() == [expected.clone()])
+        })
+        .await;
     }
+}
+
+/// The join step: stores `added`, the `member add` output, as `node`'s
+/// initial membership.
+pub(crate) fn join(node: &Node, added: &ControlMembershipV1) {
+    ControlPlane::store_initial_membership(
+        node.store().as_ref(),
+        ControlInitialMembershipV1 {
+            cluster_id: init().cluster_id,
+            membership: added.clone(),
+        },
+        &member(node.id()),
+    )
+    .unwrap();
 }
 
 /// Proposes `proposed`, retrying while an earlier change commits.

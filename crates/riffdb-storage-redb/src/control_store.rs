@@ -16,13 +16,15 @@ use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
 };
 use riffdb_storage_api::control_store::{
-    ControlClusterIdV1, ControlCodecError, ControlLogEntryV1, ControlLogIdV1, ControlLogStateV1,
-    ControlNodeEntropyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
-    ControlStorePort, ControlVoteV1, MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1,
-    decode_control_identity, decode_control_log_entry, decode_control_log_id,
+    ControlClusterIdV1, ControlCodecError, ControlInitialMembershipV1, ControlLogEntryV1,
+    ControlLogIdV1, ControlLogStateV1, ControlNodeEntropyV1, ControlSnapshotV1,
+    ControlStateMachineV1, ControlStoreIdentityV1, ControlStorePort, ControlVoteV1,
+    MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1, decode_control_identity,
+    decode_control_initial_membership, decode_control_log_entry, decode_control_log_id,
     decode_control_snapshot, decode_control_state_machine, decode_control_vote,
-    encode_control_identity, encode_control_log_entry, encode_control_log_id,
-    encode_control_snapshot, encode_control_state_machine, encode_control_vote,
+    encode_control_identity, encode_control_initial_membership, encode_control_log_entry,
+    encode_control_log_id, encode_control_snapshot, encode_control_state_machine,
+    encode_control_vote,
 };
 use riffdb_storage_api::{StorageError, StorageErrorKind};
 
@@ -41,6 +43,7 @@ const KEY_COMMITTED: &str = "committed";
 const KEY_PURGED: &str = "purged";
 const KEY_STATE: &str = "state";
 const KEY_SNAPSHOT: &str = "snapshot";
+const KEY_INITIAL_MEMBERSHIP: &str = "initial_membership";
 const FORMAT_V1: &[u8] = b"riffdb-control-store-v1";
 
 /// File-name suffix appended to the configured database path.
@@ -125,6 +128,8 @@ pub enum ControlDurabilityBoundary {
     SaveSnapshot,
     /// `install_snapshot`.
     InstallSnapshot,
+    /// `save_initial_membership`.
+    SaveInitialMembership,
     /// Store creation.
     Create,
 }
@@ -462,6 +467,34 @@ impl RedbControlStore {
         self.with_custody(|| get_meta(&self.engine, key, decode))
     }
 
+    /// Whether `state` applies a membership that records this node: the
+    /// point at which the initial membership is deleted for good.
+    fn records_me(&self, state: &ControlStateMachineV1) -> bool {
+        state.membership_log_id.is_some()
+            && state
+                .membership
+                .members()
+                .contains_key(&self.identity.node_id)
+    }
+
+    /// Writes the applied state and, when it records this node, deletes the
+    /// initial membership in the same transaction (ADR-0393 decision 5).
+    fn put_state(
+        &self,
+        write: &redb::WriteTransaction,
+        state: &ControlStateMachineV1,
+        encoded: &[u8],
+    ) -> Result<(), StorageError> {
+        let mut meta = write.open_table(META).map_err(table_error)?;
+        meta.insert(KEY_STATE, encoded)
+            .map_err(precommit_storage_error)?;
+        if self.records_me(state) {
+            meta.remove(KEY_INITIAL_MEMBERSHIP)
+                .map_err(precommit_storage_error)?;
+        }
+        Ok(())
+    }
+
     fn last_entry(&self) -> Result<Option<ControlLogIdV1>, StorageError> {
         let read = self.engine.begin_read().map_err(transaction_error)?;
         let table = read.open_table(LOG).map_err(table_error)?;
@@ -639,7 +672,7 @@ impl ControlStorePort for RedbControlStore {
     fn save_state_machine(&self, state: &ControlStateMachineV1) -> Result<(), StorageError> {
         let encoded = encode_control_state_machine(state).map_err(codec)?;
         self.write(ControlDurabilityBoundary::Apply, |write| {
-            Self::put_meta(write, KEY_STATE, &encoded)
+            self.put_state(write, state, &encoded)
         })
     }
 
@@ -659,7 +692,46 @@ impl ControlStorePort for RedbControlStore {
         let state = encode_control_state_machine(&snapshot.state).map_err(codec)?;
         self.write(ControlDurabilityBoundary::InstallSnapshot, |write| {
             Self::put_meta(write, KEY_SNAPSHOT, &encoded)?;
-            Self::put_meta(write, KEY_STATE, &state)
+            self.put_state(write, &snapshot.state, &state)
         })
+    }
+
+    fn read_initial_membership(&self) -> Result<Option<ControlInitialMembershipV1>, StorageError> {
+        self.meta(KEY_INITIAL_MEMBERSHIP, decode_control_initial_membership)
+    }
+
+    fn save_initial_membership(
+        &self,
+        initial: &ControlInitialMembershipV1,
+    ) -> Result<bool, StorageError> {
+        if initial.cluster_id != self.identity.cluster_id
+            || !initial
+                .membership
+                .members()
+                .contains_key(&self.identity.node_id)
+        {
+            return Err(storage_error(StorageErrorKind::RequestConflict));
+        }
+        let encoded = encode_control_initial_membership(initial).map_err(codec)?;
+        let mut stored = false;
+        self.write(ControlDurabilityBoundary::SaveInitialMembership, |write| {
+            let mut meta = write.open_table(META).map_err(table_error)?;
+            // Read in the writing transaction: once a membership recording
+            // this node is applied, the record is gone for good.
+            let state = meta
+                .get(KEY_STATE)
+                .map_err(precommit_storage_error)?
+                .map(|value| decode_control_state_machine(value.value()).map_err(codec))
+                .transpose()?
+                .unwrap_or_default();
+            if self.records_me(&state) {
+                return Ok(());
+            }
+            meta.insert(KEY_INITIAL_MEMBERSHIP, encoded.as_slice())
+                .map_err(precommit_storage_error)?;
+            stored = true;
+            Ok(())
+        })?;
+        Ok(stored)
     }
 }

@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use riffdb_commit::ControlVoteCell;
-use riffdb_storage_api::control_store::ControlStateMachineV1;
+use riffdb_storage_api::control_store::{
+    ControlMembershipV1, ControlNodeIdV1, ControlStateMachineV1,
+};
 use riffdb_types::LeadershipEpochV1;
 
 use super::worker::StoreWorker;
@@ -17,6 +19,32 @@ pub(crate) struct Shared {
     epoch_base: AtomicU64,
     vote_term: AtomicU64,
     state: RwLock<ControlStateMachineV1>,
+    me: ControlNodeIdV1,
+    /// The stored initial membership of a joining node, until it first
+    /// applies a membership that records it (ADR-0393 decision 5).
+    initial: RwLock<Option<ControlMembershipV1>>,
+}
+
+/// The membership inbound control RPCs bind against.
+pub(crate) enum BindingMembership {
+    /// A joining node's initial membership: only its voters' appends and
+    /// snapshot installs are served.
+    Joining(ControlMembershipV1),
+    /// The applied membership.
+    Applied(ControlMembershipV1),
+}
+
+impl BindingMembership {
+    pub(crate) const fn membership(&self) -> &ControlMembershipV1 {
+        match self {
+            Self::Joining(membership) | Self::Applied(membership) => membership,
+        }
+    }
+}
+
+/// Whether `state` applies a membership that records `me`.
+fn records(state: &ControlStateMachineV1, me: ControlNodeIdV1) -> bool {
+    state.membership_log_id.is_some() && state.membership.members().contains_key(&me)
 }
 
 impl Shared {
@@ -25,7 +53,12 @@ impl Shared {
         vote_cell: Arc<ControlVoteCell>,
         state: ControlStateMachineV1,
         vote_term: u64,
+        me: ControlNodeIdV1,
+        initial: Option<ControlMembershipV1>,
     ) -> Self {
+        // The store deletes the record when it applies a membership that
+        // records this node; it is never read after that.
+        let initial = initial.filter(|_| !records(&state, me));
         let base = state
             .cluster_init
             .map_or(UNKNOWN_BASE, |init| init.epoch_base);
@@ -35,6 +68,8 @@ impl Shared {
             epoch_base: AtomicU64::new(base),
             vote_term: AtomicU64::new(vote_term),
             state: RwLock::new(state),
+            me,
+            initial: RwLock::new(initial),
         };
         shared.publish_vote();
         shared
@@ -74,12 +109,53 @@ impl Shared {
             .clone()
     }
 
+    /// The membership binding reads (ADR-0393 decision 5): the initial
+    /// membership while the joining node holds it, then only the applied
+    /// membership; `None` while neither exists.
+    pub(crate) fn binding_membership(&self) -> Option<BindingMembership> {
+        if let Some(initial) = self
+            .initial
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Some(BindingMembership::Joining(initial));
+        }
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        state
+            .membership_log_id
+            .map(|_| BindingMembership::Applied(state.membership.clone()))
+    }
+
+    /// The recorded identities of every member but `member`, as binding
+    /// reads them.
+    pub(crate) fn other_identities(&self, member: ControlNodeIdV1) -> Vec<String> {
+        self.binding_membership()
+            .map(|binding| {
+                binding
+                    .membership()
+                    .members()
+                    .iter()
+                    .filter(|(id, _)| **id != member)
+                    .map(|(_, record)| record.tls_identity.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Replaces the applied state after it is durable.
     pub(crate) fn applied(&self, state: ControlStateMachineV1) {
         if let Some(init) = state.cluster_init {
             self.epoch_base.store(init.epoch_base, Ordering::SeqCst);
         }
+        // The store deleted the initial membership in the transaction that
+        // made this state durable. The state is replaced first, so binding
+        // never falls back to an older applied membership in between.
+        let records_me = records(&state, self.me);
         *self.state.write().unwrap_or_else(PoisonError::into_inner) = state;
+        if records_me {
+            *self.initial.write().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         self.publish_vote();
     }
 }

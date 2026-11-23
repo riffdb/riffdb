@@ -1,14 +1,17 @@
 //! Inbound control RPCs: identity binding, then the library's own handlers.
 //!
 //! Before anything reaches the consensus core a request must name this node's
-//! cluster and this node, and its sender must be a member the node's control
-//! state records, with the vote it carries naming that sender. A node whose
-//! control log is still empty (it was created to join and has not yet
-//! received its first entry) records no membership, so it accepts only the
-//! leader's append or snapshot that brings it one, from a sender claiming its
-//! cluster and addressing it by its own node id; it refuses every vote,
-//! transfer and report request. Inbound work is bounded by a fixed number of
-//! concurrent requests; one over the bound is refused at once, never queued.
+//! cluster and this node, its sender must be a member the node's membership
+//! records, the caller's verified certificate must name exactly that member's
+//! recorded TLS identity, and the vote it carries must name that sender
+//! (ADR-0393 decisions 3 to 5). A joining node binds against the initial
+//! membership it was started with, and serves only appends and snapshot
+//! installs from that membership's voters, until it first applies a
+//! membership that records it; from then on it binds only against the applied
+//! membership. A node with neither refuses every request as NOT_MEMBER; one
+//! whose store records control state hears nobody, retryably, until the core
+//! has published it. Inbound work is bounded by a fixed number of concurrent
+//! requests; one over the bound is refused at once, never queued.
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -22,14 +25,15 @@ use riffdb_storage_api::control_store::{
 use tokio::sync::Semaphore;
 
 use super::Binding;
+use super::shared::BindingMembership;
 use super::state_machine::snapshot_meta;
 use super::types::{
     entry_from_record, log_id_from_record, log_id_to_record, vote_from_record, vote_to_record,
 };
 use crate::rpc::{
-    ControlAppendResponse, ControlFrontierReport, ControlRpc, ControlRpcRefusal, ControlRpcReply,
-    ControlRpcRequest, ControlTransferResponse, ControlVoteRequest, ControlVoteResponse,
-    MAX_CONTROL_APPEND_ENTRIES,
+    ControlAppendResponse, ControlFrontierReport, ControlPeerIdentity, ControlRpc,
+    ControlRpcRefusal, ControlRpcReply, ControlRpcRequest, ControlTransferResponse,
+    ControlVoteRequest, ControlVoteResponse, MAX_CONTROL_APPEND_ENTRIES,
 };
 
 /// Inbound control RPCs one node serves at once: every member may have a
@@ -40,12 +44,18 @@ pub(crate) fn inbound_capacity() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS))
 }
 
-/// What the receiver's recorded membership says about the sender.
+/// What the receiver's membership says about the sender.
 enum Sender {
     Voter,
     Learner,
-    /// This node's store is empty: it has never recorded a membership.
-    Unrecorded,
+}
+
+/// Whether the node binds against its initial membership: only its voters'
+/// appends and snapshot installs are served.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    Joining,
+    Member,
 }
 
 /// A vote, pre-vote or transfer comes only from a recorded voter, and the vote
@@ -54,31 +64,57 @@ fn voter_named(sender: &Sender, names_sender: bool) -> Result<(), ControlRpcRefu
     match sender {
         Sender::Voter if names_sender => Ok(()),
         Sender::Voter => Err(ControlRpcRefusal::InvalidRequest),
-        Sender::Learner | Sender::Unrecorded => Err(ControlRpcRefusal::NotMember),
+        Sender::Learner => Err(ControlRpcRefusal::NotMember),
     }
 }
 
 impl Binding {
-    fn classify(&self, sender: ControlNodeIdV1) -> Result<Sender, ControlRpcRefusal> {
-        let metrics = self.raft.metrics().borrow_watched().clone();
-        let membership = metrics.membership_config.membership();
-        if membership.nodes().next().is_none() {
-            // The core has not published the stored membership yet: a store
-            // that holds one hears nobody until it has.
-            return if self.recorded {
-                Err(ControlRpcRefusal::Unavailable)
+    fn classify(
+        &self,
+        sender: ControlNodeIdV1,
+        peer: &dyn ControlPeerIdentity,
+    ) -> Result<(Phase, Sender), ControlRpcRefusal> {
+        let Some(binding) = self.shared.binding_membership() else {
+            // A store that records control state hears nobody, retryably,
+            // until its membership is loaded; a node with neither an applied
+            // nor an initial membership hears nobody.
+            return Err(if self.recorded {
+                ControlRpcRefusal::Unavailable
             } else {
-                Ok(Sender::Unrecorded)
-            };
-        }
-        if membership.get_node(&sender).is_none() {
+                ControlRpcRefusal::NotMember
+            });
+        };
+        let (phase, membership) = match &binding {
+            BindingMembership::Joining(membership) => (Phase::Joining, membership),
+            BindingMembership::Applied(membership) => (Phase::Member, membership),
+        };
+        // The caller's certificate must be valid for the identity recorded
+        // for the member it claims to be, and for no other member's; a
+        // credential alone names no member.
+        let Some(member) = membership.members().get(&sender) else {
+            return Err(ControlRpcRefusal::NotMember);
+        };
+        let speaks_for_another = membership
+            .members()
+            .iter()
+            .any(|(id, other)| *id != sender && peer.is_valid_for(&other.tls_identity));
+        if !peer.is_valid_for(&member.tls_identity) || speaks_for_another {
             return Err(ControlRpcRefusal::NotMember);
         }
-        Ok(if membership.voter_ids().any(|voter| voter == sender) {
+        let sender = if membership
+            .configurations()
+            .iter()
+            .any(|voters| voters.contains(&sender))
+        {
             Sender::Voter
         } else {
             Sender::Learner
-        })
+        };
+        // A joining node hears only its initial membership's voters.
+        if phase == Phase::Joining && matches!(sender, Sender::Learner) {
+            return Err(ControlRpcRefusal::NotMember);
+        }
+        Ok((phase, sender))
     }
 
     /// Serves one inbound control RPC after binding it to the recorded
@@ -86,6 +122,7 @@ impl Binding {
     pub(crate) async fn handle(
         &self,
         request: ControlRpcRequest,
+        peer: &dyn ControlPeerIdentity,
     ) -> Result<ControlRpcReply, ControlRpcRefusal> {
         let _permit = Arc::clone(&self.inbound)
             .try_acquire_owned()
@@ -100,7 +137,17 @@ impl Binding {
         if header.sender == self.me {
             return Err(ControlRpcRefusal::InvalidRequest);
         }
-        let sender = self.classify(header.sender)?;
+        let (phase, sender) = self.classify(header.sender, peer)?;
+        // Until it applies a membership that records it, a joining node
+        // serves only appends and snapshot installs.
+        if phase == Phase::Joining
+            && !matches!(
+                request.body,
+                ControlRpc::Append(_) | ControlRpc::InstallSnapshot(_)
+            )
+        {
+            return Err(ControlRpcRefusal::NotMember);
+        }
         // The vote a request carries names its sender: a leader's for
         // replication and transfer, a candidate's for a vote.
         let names_sender = |vote: &ControlVoteV1| vote.node_id == header.sender;

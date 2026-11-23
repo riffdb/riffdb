@@ -1,28 +1,66 @@
 //! Transport-only framing of the control-plane RPCs (ADR-0387 decisions 2, 6b
-//! and 8) on the administrative replication listener.
+//! and 8) on the cluster listener (ADR-0393).
 //!
 //! Each `riffdb.control.v1.ControlPlaneService` method is unary and carries
 //! its request and response as opaque bytes bounded by the method's own
 //! limit; the server composition decodes them strictly, binds them to the
 //! recorded membership and answers every refusal in band. This adapter owns
-//! only the confidentiality gate, the deadline and the authentication of the
-//! caller's credential: an unauthenticated caller is refused with the
-//! `UNAUTHENTICATED` status before the handler is reached.
+//! the first checks of ADR-0393 decision 4, in order: (a) a confidential
+//! connection whose client certificate the handshake verified, (b) the
+//! deadline, and (c) a valid bearer credential and a leaf within its validity
+//! period now; each failure is refused with a status before the handler is
+//! reached. The handler checks the administrative replication permission (d)
+//! and binds the leaf to the member the request claims to come from (e).
 
 use super::*;
 use riffdb_proto::control::{CONTROL_PLANE_SERVICE_V1, ControlRpcMethodV1};
+
+/// The DER leaf certificate a connection's TLS client presented, carried
+/// as a request extension. The listener inserts one only after the TLS
+/// handshake verified the chain against its configured client CA; the value
+/// grants nothing until a handler checks it against a recorded identity.
+#[derive(Clone)]
+pub struct VerifiedPeerCertificate(Arc<[u8]>);
+
+impl VerifiedPeerCertificate {
+    /// Wraps the leaf of a chain the listener's handshake verified.
+    #[must_use]
+    pub fn new(der: &[u8]) -> Self {
+        Self(Arc::from(der))
+    }
+
+    /// The leaf's DER bytes.
+    #[must_use]
+    pub fn der(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for VerifiedPeerCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifiedPeerCertificate([redacted])")
+    }
+}
 
 /// Server-owned control-plane endpoint of one database (`ADR-0387`).
 pub trait ControlPlaneRpcHandler: Send + Sync {
     /// Serves one control RPC from an authenticated caller and returns the
     /// encoded response, a typed in-band refusal included. The handler checks
-    /// the administrative replication permission of `principal`.
+    /// the administrative replication permission of `principal` and that
+    /// `peer` is valid for the recorded identity of the member the request
+    /// claims to come from.
     fn handle_control_rpc(
         &self,
         principal: AuthenticatedPrincipal,
+        peer: VerifiedPeerCertificate,
         method: ControlRpcMethodV1,
         request: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send + '_>>;
+
+    /// Whether the current time lies within `peer`'s validity period. A leaf
+    /// that expired after its connection's handshake is refused as
+    /// unauthenticated before the handler is reached.
+    fn peer_valid_now(&self, peer: &VerifiedPeerCertificate) -> bool;
 }
 
 /// Tonic unary service adapter for `riffdb.control.v1.ControlPlaneService`.
@@ -190,21 +228,34 @@ impl GrpcApplication {
                 "replication requires a confidential connection",
             ));
         }
+        // (a) A control RPC is bound to a member's certificate, never to a
+        // credential alone: a connection without a verified leaf is refused
+        // before anything else is read.
+        let peer = request
+            .extensions()
+            .get::<VerifiedPeerCertificate>()
+            .cloned()
+            .ok_or_else(unauthenticated)?;
         let (metadata, _, message) = split_request(request);
+        // (b) The deadline.
+        let deadline = self.limits.deadline(&metadata)?;
         let lifecycle = self.select_lifecycle(&metadata)?;
         let handler = lifecycle
             .admit_control_plane()
             .ok_or_else(service_not_ready)?;
         let security = lifecycle.security_context().ok_or_else(service_not_ready)?;
-        let deadline = self.limits.deadline(&metadata)?;
+        // (c) The bearer credential, and the leaf within its validity period.
         let principal = authenticate_normal_request(
             &metadata,
             security.authenticator.as_ref(),
             &security.authentication,
         )?;
+        if !handler.peer_valid_now(&peer) {
+            return Err(unauthenticated());
+        }
         let response = tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
-            handler.handle_control_rpc(principal, method, message),
+            handler.handle_control_rpc(principal, peer, method, message),
         )
         .await
         .map_err(|_| status_from_public_error(&PublicError::storage_unavailable()))?;

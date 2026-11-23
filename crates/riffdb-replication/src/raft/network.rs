@@ -28,6 +28,7 @@ use riffdb_storage_api::control_store::{
     ControlClusterIdV1, ControlMemberV1, ControlNodeIdV1, decode_control_snapshot,
 };
 
+use super::shared::Shared;
 use super::types::{
     ControlConfig, Vote, entry_to_record, log_id_from_record, log_id_to_record, vote_from_record,
     vote_to_record,
@@ -44,6 +45,7 @@ pub(crate) struct PeerNetwork {
     pub(crate) me: ControlNodeIdV1,
     pub(crate) cluster_id: ControlClusterIdV1,
     pub(crate) transport: Arc<dyn ControlPeerTransport>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 /// Sends control RPCs to one member.
@@ -51,6 +53,7 @@ pub(crate) struct PeerClient {
     header: ControlRpcHeader,
     member: ControlMemberV1,
     transport: Arc<dyn ControlPeerTransport>,
+    shared: Arc<Shared>,
 }
 
 impl RaftNetworkFactory<ControlConfig> for PeerNetwork {
@@ -65,6 +68,7 @@ impl RaftNetworkFactory<ControlConfig> for PeerNetwork {
             },
             member: node.clone(),
             transport: Arc::clone(&self.transport),
+            shared: Arc::clone(&self.shared),
         }
     }
 }
@@ -93,8 +97,11 @@ impl PeerClient {
         body: ControlRpc,
         timeout: Duration,
     ) -> Result<ControlRpcReply, ControlTransportError> {
+        // The target's leaf must name no other member this node records.
+        let others = self.shared.other_identities(self.header.target);
         let call = self.transport.call(
             &self.member,
+            &others,
             ControlRpcRequest {
                 header: self.header,
                 body,

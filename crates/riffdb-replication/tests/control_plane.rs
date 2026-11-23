@@ -18,10 +18,10 @@ use riffdb_replication::{
 use riffdb_storage_api::StorageError;
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
-    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlLogStateV1, ControlMemberV1, ControlRefusalV1, ControlReplicationPolicyV1,
-    ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1, ControlStorePort,
-    ControlVoteV1,
+    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlInitialMembershipV1,
+    ControlLogEntryV1, ControlLogIdV1, ControlLogStateV1, ControlMemberV1, ControlRefusalV1,
+    ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    ControlStorePort, ControlVoteV1,
 };
 use riffdb_storage_redb::{RedbControlStore, RedbMaintenanceStorage};
 use riffdb_types::{DatabaseId, LeadershipEpochV1};
@@ -391,6 +391,19 @@ impl ControlStorePort for Failing {
     fn install_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError> {
         self.check()?;
         self.inner.install_snapshot(snapshot)
+    }
+
+    fn read_initial_membership(&self) -> Result<Option<ControlInitialMembershipV1>, StorageError> {
+        self.check()?;
+        self.inner.read_initial_membership()
+    }
+
+    fn save_initial_membership(
+        &self,
+        initial: &ControlInitialMembershipV1,
+    ) -> Result<bool, StorageError> {
+        self.check()?;
+        self.inner.save_initial_membership(initial)
     }
 }
 

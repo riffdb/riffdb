@@ -681,6 +681,9 @@ dependencies = [
 [[package]]
 name = "riffdb-config"
 version = "0.2.5"
+dependencies = [
+ "ring",
+]
 
 [[package]]
 name = "riffdb-errors"

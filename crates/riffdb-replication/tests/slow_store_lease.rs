@@ -27,8 +27,9 @@ use riffdb_replication::ControlPlaneConfig;
 use riffdb_replication::rpc::{ControlRpcMethod, ControlRpcReply};
 use riffdb_storage_api::StorageError;
 use riffdb_storage_api::control_store::{
-    ControlLogEntryV1, ControlLogIdV1, ControlLogStateV1, ControlNodeIdV1, ControlSnapshotV1,
-    ControlStateMachineV1, ControlStoreIdentityV1, ControlStorePort, ControlVoteV1,
+    ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1, ControlLogStateV1,
+    ControlNodeIdV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    ControlStorePort, ControlVoteV1,
 };
 
 /// A control store whose appends take `lag` longer than the disk, as a slow
@@ -102,6 +103,17 @@ impl ControlStorePort for SlowAppends {
     }
     fn install_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError> {
         self.inner.install_snapshot(snapshot)
+    }
+
+    fn read_initial_membership(&self) -> Result<Option<ControlInitialMembershipV1>, StorageError> {
+        self.inner.read_initial_membership()
+    }
+
+    fn save_initial_membership(
+        &self,
+        initial: &ControlInitialMembershipV1,
+    ) -> Result<bool, StorageError> {
+        self.inner.save_initial_membership(initial)
     }
 }
 

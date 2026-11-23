@@ -2058,6 +2058,7 @@ fn execute_tls_command(command: &TlsCommand) -> Terminal {
         );
     }
     let bundle = match riffdb_config::issue_tls_bundle_for_identities(
+        &riffdb_config::SystemRandom::new(),
         &identities,
         *validity_days,
         *issue_client,

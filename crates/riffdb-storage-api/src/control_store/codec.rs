@@ -15,10 +15,11 @@ use riffdb_types::{DatabaseId, LeadershipEpochV1};
 use super::{
     ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
     ControlDesignatePrimaryV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
-    ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberRoleV1, ControlMemberV1,
-    ControlMembershipV1, ControlNodeIdV1, ControlReplicationPolicyV1, ControlSnapshotV1,
-    ControlStateMachineV1, ControlStoreIdentityV1, ControlVoteV1, MAX_CONTROL_CONFIGURATIONS_V1,
-    MAX_CONTROL_MEMBERS_V1, MAX_CONTROL_RECORD_BYTES_V1, MAX_CONTROL_SNAPSHOT_ID_BYTES_V1,
+    ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1,
+    ControlMemberRoleV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
+    ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    ControlVoteV1, MAX_CONTROL_CONFIGURATIONS_V1, MAX_CONTROL_MEMBERS_V1,
+    MAX_CONTROL_RECORD_BYTES_V1, MAX_CONTROL_SNAPSHOT_ID_BYTES_V1,
 };
 
 /// The only control record version.
@@ -436,6 +437,31 @@ pub fn encode_control_state_machine(state: &ControlStateMachineV1) -> Result<Vec
 /// Decodes the applied control state.
 pub fn decode_control_state_machine(bytes: &[u8]) -> Result<ControlStateMachineV1> {
     state_from_wire(decode(bytes)?)
+}
+
+/// Encodes a joining node's initial membership.
+pub fn encode_control_initial_membership(initial: &ControlInitialMembershipV1) -> Result<Vec<u8>> {
+    if initial.membership.configurations().is_empty() {
+        return Err(ControlCodecError::Invalid);
+    }
+    encode(&wire::ControlInitialMembershipV1 {
+        cluster_id: initial.cluster_id.as_bytes().to_vec(),
+        membership: Some(membership_to_wire(&initial.membership)),
+    })
+}
+
+/// Decodes a joining node's initial membership. A membership with no voter
+/// configuration is refused: a node joins a cluster that has voters.
+pub fn decode_control_initial_membership(bytes: &[u8]) -> Result<ControlInitialMembershipV1> {
+    let initial: wire::ControlInitialMembershipV1 = decode(bytes)?;
+    let membership = membership_from_wire(require(initial.membership)?)?;
+    if membership.configurations().is_empty() {
+        return Err(ControlCodecError::Invalid);
+    }
+    Ok(ControlInitialMembershipV1 {
+        cluster_id: cluster(initial.cluster_id)?,
+        membership,
+    })
 }
 
 /// Encodes a snapshot.

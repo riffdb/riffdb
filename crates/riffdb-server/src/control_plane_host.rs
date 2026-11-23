@@ -1,49 +1,64 @@
 //! The control plane of ADR-0387 hosted by the daemon: its peer transport over
-//! verified TLS, its endpoint on the administrative replication listener, and
-//! the frontier its reports read (decisions 2, 6b and 8).
+//! verified TLS, its endpoint on the dedicated cluster listener, and the
+//! frontier its reports read (decisions 2, 6b and 8; ADR-0393).
 //!
 //! A node runs a control plane only when one is configured for it. Until
 //! WP-984 adds the configuration surface, only the test-fixture daemon
-//! configures one; every other daemon opens no control store and its
-//! control-plane endpoint refuses as not ready.
+//! configures one; every other daemon opens no control store, binds no
+//! cluster listener, and serves no control RPC on any listener.
 //!
-//! Inbound, the endpoint authorises the caller's administrative replication
-//! permission (never an application role), bounds concurrent requests,
-//! decodes each request strictly within its method's bound, and hands it to
-//! the plane, which binds it to the recorded membership; every refusal is a
-//! typed in-band outcome. Outbound, each member is reached at its recorded
-//! endpoint over TLS verified against the configured trust root and the
-//! member's recorded TLS identity, presenting the node's replication
-//! credential, within the RPC's deadline.
+//! The cluster listener is direct TLS that always requires a client
+//! certificate verified against the member CA, the node's configured trust
+//! root; it serves the control-plane service and nothing else, and the
+//! application listener never serves it. Inbound, the endpoint authorises the
+//! caller's administrative replication permission (never an application
+//! role), bounds concurrent requests, decodes each request strictly within
+//! its method's bound, and hands it to the plane with the caller's verified
+//! leaf: the plane hears the request only when that leaf names exactly the
+//! TLS identity recorded for the member it claims to come from. Every refusal
+//! after authentication is a typed in-band outcome. Outbound, each member is
+//! reached at its recorded `https` endpoint over TLS verified against the
+//! member CA, accepting only a server leaf that names exactly the member's
+//! recorded identity, presenting the node's own leaf and its replication
+//! credential, within the RPC's deadline. A wildcard never names a member. A
+//! joining node stores the initial membership it is started with, the
+//! `member add` output, and hears only that membership's voters' appends and
+//! snapshot installs until it applies a membership that records it (ADR-0393
+//! decision 5).
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use riffdb_api_grpc::{ControlPlaneRpcHandler, ControlPlaneWireClient, ControlPlaneWireError};
+use riffdb_api_grpc::{
+    ControlPlaneRpcHandler, ControlPlaneWireClient, ControlPlaneWireError, VerifiedPeerCertificate,
+};
 use riffdb_auth::AuthenticatedPrincipal;
 use riffdb_commit::{AdmissionAuthorityCell, ControlVoteCell, MonotonicLeaseClock};
 use riffdb_policy::ReplicationDecision;
 use riffdb_replication::rpc::{
-    ControlFrontierPosition, ControlFrontierSource, ControlPeerTransport, ControlRpcFuture,
-    ControlRpcMethod as ControlRpcMethodV1, ControlRpcRefusal, ControlRpcRequest,
+    ControlFrontierPosition, ControlFrontierSource, ControlPeerIdentity, ControlPeerTransport,
+    ControlRpcFuture, ControlRpcMethod as ControlRpcMethodV1, ControlRpcRefusal, ControlRpcRequest,
     ControlTransportError,
 };
 use riffdb_replication::{ControlPlane, ControlPlaneCells, ControlPlaneConfig, wire};
 use riffdb_service::CurrentPolicyPort;
 use riffdb_storage_api::ChangelogHistoryStateV3;
 use riffdb_storage_api::control_store::{
-    ControlClusterIdV1, ControlClusterInitV1, ControlMemberV1, ControlNodeEntropyV1,
-    ControlStorePort, MAX_CONTROL_MEMBERS_V1,
+    ControlClusterIdV1, ControlClusterInitV1, ControlInitialMembershipV1, ControlMemberV1,
+    ControlNodeEntropyV1, ControlStorePort, MAX_CONTROL_MEMBERS_V1,
 };
 use tokio::sync::Semaphore;
 use tonic::metadata::{Ascii, MetadataValue};
-use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+use tonic::transport::Endpoint;
 
 use crate::lifecycle::ProductionLifecycleRoute;
+
+mod member_tls;
 
 /// Concurrent inbound control RPCs one endpoint decodes at once.
 const MAX_INBOUND_CONTROL_RPCS: usize = 4 * MAX_CONTROL_MEMBERS_V1;
@@ -60,10 +75,24 @@ pub(crate) struct ControlPlaneSettings {
     pub(crate) cluster_id: ControlClusterIdV1,
     /// Seeds a created store as a one-voter cluster of this node.
     pub(crate) seed: Option<(ControlClusterInitV1, ControlMemberV1)>,
-    /// Trust root peers' server certificates are verified against.
+    /// On a joining node, the initial membership it is started with: the
+    /// `member add` output. Stored at each start until the node has applied
+    /// a membership that records it.
+    pub(crate) initial: Option<ControlInitialMembershipV1>,
+    /// The member CA: the only trust root of member client and server
+    /// leaves.
     pub(crate) trust_root: PathBuf,
+    /// The cluster listener's bind address.
+    pub(crate) listen: SocketAddr,
+    /// The node's own member record: its cluster listener's endpoint and
+    /// its recorded TLS identity, which its leaf names.
+    pub(crate) own: ControlMemberV1,
     /// The node's administrative replication credential.
     pub(crate) credential_file: PathBuf,
+    /// The node's own certificate chain and key, presented to its peers; the
+    /// certificate is valid for the node's recorded TLS identity.
+    pub(crate) certificate_chain: PathBuf,
+    pub(crate) private_key: PathBuf,
     /// The database alias peers serve the control plane under.
     pub(crate) database: String,
     /// Timing.
@@ -74,6 +103,38 @@ pub(crate) struct ControlPlaneSettings {
 }
 
 static SETTINGS: OnceLock<ControlPlaneSettings> = OnceLock::new();
+
+/// The cluster listener of the configured control plane: direct TLS on the
+/// configured address, presenting the node's member leaf and requiring a
+/// client certificate verified against the member CA (ADR-0393 decision 1).
+/// `None` without a configured control plane; `Some(Err)` when the settings
+/// do not form a listener, which refuses to start the daemon.
+pub(crate) fn cluster_listener()
+-> Option<Result<riffdb_config::DirectTlsListenerConfig, riffdb_config::RemoteConfigError>> {
+    use riffdb_config::{
+        CanonicalHttpsEndpoint, DirectTlsListenerConfig, ListenerBounds, ProtectedFilePath,
+        ServerTlsFiles,
+    };
+    let settings = SETTINGS.get()?;
+    Some((|| {
+        let public = CanonicalHttpsEndpoint::parse(&format!(
+            "https://{}:{}",
+            settings.own.tls_identity,
+            settings.listen.port()
+        ))?;
+        let files = ServerTlsFiles::new(
+            ProtectedFilePath::new(settings.certificate_chain.clone())?,
+            ProtectedFilePath::new(settings.private_key.clone())?,
+        )?
+        .with_client_ca(ProtectedFilePath::new(settings.trust_root.clone())?)?;
+        DirectTlsListenerConfig::new(
+            settings.listen,
+            public,
+            files,
+            ListenerBounds::alpha_default(),
+        )
+    })())
+}
 /// The control store opened by the maintenance owner at startup, until the
 /// service graph starts the plane over it.
 static STORE: Mutex<Option<Arc<dyn ControlStorePort>>> = Mutex::new(None);
@@ -117,6 +178,13 @@ pub(crate) fn open_store(
         }
         Err(error) => return Err(error),
     };
+    // The join step: checked against this node's configuration, replacing
+    // any stored one, and a no-op once a membership recording the node is
+    // applied.
+    if let Some(initial) = &settings.initial {
+        ControlPlane::store_initial_membership(&store, initial.clone(), &settings.own)
+            .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+    }
     let store: Arc<dyn ControlStorePort> = Arc::new(store);
     *STORE.lock().unwrap_or_else(PoisonError::into_inner) = Some(store);
     Ok(())
@@ -160,6 +228,24 @@ async fn start(
     history: HistoryReader,
 ) -> Option<Arc<ControlPlane>> {
     let transport = GrpcControlTransport::load(settings).await?;
+    let tls = Arc::clone(&transport.tls);
+    // The node's own leaf must be valid for its identity and for no other
+    // member's that it binds against: its initial membership while joining,
+    // else its applied one (ADR-0393 decision 3, CPC-023).
+    let recorded = match store.read_initial_membership().ok()? {
+        Some(initial) => initial.membership,
+        None => store.read_state_machine().ok()?.membership,
+    };
+    let me = store.identity().node_id;
+    let others = recorded
+        .members()
+        .iter()
+        .filter(|(id, _)| **id != me)
+        .map(|(_, record)| record.tls_identity.clone())
+        .collect::<Vec<_>>();
+    if !tls.own_leaf_valid(&settings.own.tls_identity, &others) {
+        return None;
+    }
     let cells = ControlPlaneCells {
         authority: Arc::new(AdmissionAuthorityCell::closed()),
         vote: Arc::new(ControlVoteCell::new()),
@@ -174,6 +260,7 @@ async fn start(
     lifecycle
         .install_control_plane(Arc::new(ControlPlaneEndpoint {
             plane: Arc::clone(&plane),
+            tls: Arc::clone(&tls),
             policy,
             capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
         }))
@@ -203,14 +290,32 @@ impl ControlFrontierSource for HistoryFrontier {
 /// The control-plane endpoint of one database on this node.
 struct ControlPlaneEndpoint {
     plane: Arc<ControlPlane>,
+    tls: Arc<member_tls::MemberTls>,
     policy: Arc<dyn CurrentPolicyPort>,
     capacity: Arc<Semaphore>,
 }
 
+/// A caller's verified client certificate, checked against the TLS identity
+/// recorded for the member its request claims to come from, by exact name.
+/// The listener's handshake already verified the chain against the
+/// configured client CA.
+struct PeerCertificate(VerifiedPeerCertificate);
+
+impl ControlPeerIdentity for PeerCertificate {
+    fn is_valid_for(&self, tls_identity: &str) -> bool {
+        member_tls::names_exactly(self.0.der(), tls_identity)
+    }
+}
+
 impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
+    fn peer_valid_now(&self, peer: &VerifiedPeerCertificate) -> bool {
+        self.tls.client_leaf_valid_now(peer.der())
+    }
+
     fn handle_control_rpc(
         &self,
         principal: AuthenticatedPrincipal,
+        peer: VerifiedPeerCertificate,
         method: ControlRpcMethodV1,
         request: Vec<u8>,
     ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send + '_>> {
@@ -230,19 +335,23 @@ impl ControlPlaneRpcHandler for ControlPlaneEndpoint {
                 Ok(request) => request,
                 Err(refusal) => return refuse(refusal),
             };
-            wire::encode_reply(method, &self.plane.handle(request).await)
+            let peer = PeerCertificate(peer);
+            wire::encode_reply(method, &self.plane.handle(request, &peer).await)
         })
     }
 }
 
 /// Reaches members over verified TLS with the node's replication credential.
 struct GrpcControlTransport {
-    roots: Vec<u8>,
+    tls: Arc<member_tls::MemberTls>,
     authorization: MetadataValue<Ascii>,
     database: Arc<str>,
-    /// One lazily connected client per (endpoint, TLS identity).
-    clients: Mutex<BTreeMap<(String, String), ControlPlaneWireClient>>,
+    /// One lazily connected client per (endpoint, TLS identity, identities
+    /// of the other recorded members).
+    clients: Mutex<BTreeMap<ClientKey, ControlPlaneWireClient>>,
 }
+
+type ClientKey = (String, String, Vec<String>);
 
 impl GrpcControlTransport {
     async fn load(settings: &'static ControlPlaneSettings) -> Option<Self> {
@@ -269,33 +378,60 @@ impl GrpcControlTransport {
         .await
         .ok()?
         .ok()?;
+        let (certificate, key) = tokio::task::spawn_blocking(|| {
+            let (certificate, _) = crate::daemon::read_transport_file(
+                &settings.certificate_chain,
+                MAX_TRUST_ROOT_BYTES,
+                false,
+            )
+            .ok()?;
+            let (key, _) = crate::daemon::read_transport_file(
+                &settings.private_key,
+                MAX_TRUST_ROOT_BYTES,
+                true,
+            )
+            .ok()?;
+            Some((certificate, key))
+        })
+        .await
+        .ok()??;
+        let tls = member_tls::MemberTls::from_pem(&roots, &certificate, &key)?;
         let text = token.encode_text().ok()?;
         let mut bearer = zeroize::Zeroizing::new(String::from("Bearer "));
         bearer.push_str(std::str::from_utf8(text.expose_secret()).ok()?);
         let mut authorization: MetadataValue<Ascii> = bearer.parse().ok()?;
         authorization.set_sensitive(true);
         Some(Self {
-            roots,
+            tls: Arc::new(tls),
             authorization,
             database: Arc::from(settings.database.as_str()),
             clients: Mutex::new(BTreeMap::new()),
         })
     }
 
-    fn client(&self, member: &ControlMemberV1) -> Option<ControlPlaneWireClient> {
-        let key = (member.endpoint.clone(), member.tls_identity.clone());
+    fn client(
+        &self,
+        member: &ControlMemberV1,
+        others: &[String],
+    ) -> Option<ControlPlaneWireClient> {
+        let key = (
+            member.endpoint.clone(),
+            member.tls_identity.clone(),
+            others.to_vec(),
+        );
         let mut clients = self.clients.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(client) = clients.get(&key) {
             return Some(client.clone());
         }
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(&self.roots))
-            .domain_name(member.tls_identity.as_str());
-        let channel = https_endpoint(&member.endpoint)?
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tls_config(tls)
-            .ok()?
-            .connect_lazy();
+        // The connector performs the TLS: it verifies the member's chain and
+        // that its leaf names the member exactly and no other recorded
+        // member, and presents this node's certificate.
+        let connector = self.tls.connector(
+            member.tls_identity.as_str(),
+            others.to_vec(),
+            CONNECT_TIMEOUT,
+        )?;
+        let channel = https_endpoint(&member.endpoint)?.connect_with_connector_lazy(connector);
         let client = ControlPlaneWireClient::new(channel);
         // Records change; keep at most a bounded set of clients.
         if clients.len() >= 2 * MAX_CONTROL_MEMBERS_V1 {
@@ -306,22 +442,28 @@ impl GrpcControlTransport {
     }
 }
 
-/// The endpoint of a member reached over TLS. tonic connects in plaintext,
-/// credential included, for any scheme but `https`, so no other is accepted.
+/// The channel endpoint of a member recorded with an `https` endpoint; no
+/// other scheme is accepted. The member connector always performs TLS, so
+/// the channel is handed the same authority under `http`: tonic would
+/// otherwise layer its own TLS, without the exact-name check, over it.
 fn https_endpoint(endpoint: &str) -> Option<Endpoint> {
-    let endpoint = Endpoint::from_shared(endpoint.to_owned()).ok()?;
-    (endpoint.uri().scheme_str() == Some("https") && endpoint.uri().host().is_some())
-        .then_some(endpoint)
+    let recorded = Endpoint::from_shared(endpoint.to_owned()).ok()?;
+    let uri = recorded.uri();
+    if uri.scheme_str() != Some("https") || uri.host().is_none() {
+        return None;
+    }
+    Endpoint::from_shared(format!("http://{}", uri.authority()?)).ok()
 }
 
 impl ControlPeerTransport for GrpcControlTransport {
     fn call(
         &self,
         member: &ControlMemberV1,
+        others: &[String],
         request: ControlRpcRequest,
         timeout: Duration,
     ) -> ControlRpcFuture {
-        let client = self.client(member);
+        let client = self.client(member, others);
         let encoded = wire::encode_request(&request);
         let authorization = self.authorization.clone();
         let database = Arc::clone(&self.database);
@@ -360,8 +502,9 @@ pub(crate) mod fixture {
 
     use riffdb_replication::{ControlPlane, ControlPlaneConfig, ControlPlaneError};
     use riffdb_storage_api::control_store::{
-        ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1, ControlMemberV1,
-        ControlMembershipV1, ControlNodeEntropyV1, ControlNodeIdV1, ControlReplicationPolicyV1,
+        ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
+        ControlInitialMembershipV1, ControlMemberV1, ControlMembershipV1, ControlNodeEntropyV1,
+        ControlNodeIdV1, ControlReplicationPolicyV1,
     };
     use riffdb_types::DatabaseId;
 
@@ -389,10 +532,11 @@ pub(crate) mod fixture {
         Some(bytes)
     }
 
-    fn member(endpoint: &str) -> ControlMemberV1 {
+    /// Member `id`, whose certificate is valid for `node-<id>.example.com`.
+    fn member(id: ControlNodeIdV1, endpoint: &str) -> ControlMemberV1 {
         ControlMemberV1 {
             endpoint: endpoint.to_owned(),
-            tls_identity: "127.0.0.1".to_owned(),
+            tls_identity: format!("node-{}.example.com", id.get()),
             registration_hold: None,
         }
     }
@@ -401,10 +545,17 @@ pub(crate) mod fixture {
     ///
     /// - `RIFFDB_TEST_CONTROL_NODE`: this node's id;
     /// - `RIFFDB_TEST_CONTROL_CLUSTER`: 32 hex digits;
-    /// - `RIFFDB_TEST_CONTROL_TRUST_ROOT`, `RIFFDB_TEST_CONTROL_CREDENTIAL`;
+    /// - `RIFFDB_TEST_CONTROL_TRUST_ROOT`: the member CA;
+    /// - `RIFFDB_TEST_CONTROL_CREDENTIAL`: the replication credential;
+    /// - `RIFFDB_TEST_CONTROL_CERTIFICATE`, `RIFFDB_TEST_CONTROL_KEY`: the
+    ///   node's member leaf, valid for `node-<id>.example.com`;
+    /// - `RIFFDB_TEST_CONTROL_LISTEN`: the cluster listener's address;
     /// - on the seed node only, `RIFFDB_TEST_CONTROL_SEED`: the database id
     ///   in 32 hex digits, and `RIFFDB_TEST_CONTROL_MEMBERS`: comma-separated
-    ///   `id@endpoint`, its own first.
+    ///   `id@endpoint`, its own first;
+    /// - on any other node, `RIFFDB_TEST_CONTROL_INITIAL`: the `member add`
+    ///   output it is started with, as `<cluster hex>;` followed by
+    ///   comma-separated `voter:id@endpoint` or `learner:id@endpoint`.
     ///
     /// Returns `None` when a value is missing or malformed.
     fn settings(observe: fn(&str)) -> Option<ControlPlaneSettings> {
@@ -419,7 +570,7 @@ pub(crate) mod fixture {
             for entry in var("RIFFDB_TEST_CONTROL_MEMBERS")?.split(',').take(16) {
                 let (id, endpoint) = entry.split_once('@')?;
                 let id = ControlNodeIdV1::new(id.parse().ok()?)?;
-                members.push((id, member(endpoint)));
+                members.push((id, member(id, endpoint)));
             }
             let (first, own) = members.first()?.clone();
             if first != me {
@@ -437,12 +588,25 @@ pub(crate) mod fixture {
             };
             seed = Some((init, own));
         }
+        let initial = match var("RIFFDB_TEST_CONTROL_INITIAL") {
+            Some(output) => Some(initial_membership(&output)?),
+            None => None,
+        };
+        if seed.is_some() == initial.is_some() {
+            return None;
+        }
+        let listen: std::net::SocketAddr = var("RIFFDB_TEST_CONTROL_LISTEN")?.parse().ok()?;
         Some(ControlPlaneSettings {
             node_entropy,
             cluster_id,
             seed,
+            initial,
+            listen,
+            own: member(me, &format!("https://{listen}")),
             trust_root: PathBuf::from(var("RIFFDB_TEST_CONTROL_TRUST_ROOT")?),
             credential_file: PathBuf::from(var("RIFFDB_TEST_CONTROL_CREDENTIAL")?),
+            certificate_chain: PathBuf::from(var("RIFFDB_TEST_CONTROL_CERTIFICATE")?),
+            private_key: PathBuf::from(var("RIFFDB_TEST_CONTROL_KEY")?),
             database: "default".to_owned(),
             config: ControlPlaneConfig {
                 lease_duration: Duration::from_millis(1_500),
@@ -453,6 +617,30 @@ pub(crate) mod fixture {
                 entries_kept_after_snapshot: 64,
             },
             driver: Driver { members, observe },
+        })
+    }
+
+    /// Parses `<cluster hex>;voter:id@endpoint,learner:id@endpoint,...`.
+    fn initial_membership(output: &str) -> Option<ControlInitialMembershipV1> {
+        let (cluster, entries) = output.split_once(';')?;
+        let mut voters = BTreeSet::new();
+        let mut members = BTreeMap::new();
+        for entry in entries.split(',').take(16) {
+            let (role, entry) = entry.split_once(':')?;
+            let (id, endpoint) = entry.split_once('@')?;
+            let id = ControlNodeIdV1::new(id.parse().ok()?)?;
+            match role {
+                "voter" => {
+                    voters.insert(id);
+                }
+                "learner" => {}
+                _ => return None,
+            }
+            members.insert(id, member(id, endpoint));
+        }
+        Some(ControlInitialMembershipV1 {
+            cluster_id: ControlClusterIdV1::new(hex(cluster)?)?,
+            membership: ControlMembershipV1::new(vec![voters], members).ok()?,
         })
     }
 
@@ -514,8 +702,14 @@ pub(crate) mod fixture {
         observe(&format!("{PREFIX}\tstarted\t{id}"));
         let mut formed = driver.members.is_empty();
         let mut leading = false;
+        let mut joining = true;
         let mut tick = tokio::time::interval(Duration::from_millis(50));
         loop {
+            // Once, when the node first holds a membership recording it.
+            if joining && !plane.is_joining() {
+                joining = false;
+                observe(&format!("{PREFIX}\tmember\t{id}"));
+            }
             tick.tick().await;
             let now_leading = plane.is_leader();
             if now_leading && !leading {

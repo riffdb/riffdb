@@ -20,8 +20,9 @@ use openraft::{Config, Precondition, Raft, ServerState, SnapshotPolicy};
 use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::control_store::{
     ControlApplyOutcomeV1, ControlClusterIdV1, ControlClusterInitV1, ControlDesignatePrimaryV1,
-    ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberV1, ControlMembershipV1,
-    ControlNodeIdV1, ControlStateMachineV1, ControlStorePort, ControlVoteV1,
+    ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1,
+    ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlStateMachineV1, ControlStorePort,
+    ControlVoteV1,
 };
 use riffdb_types::LeadershipEpochV1;
 use tokio::sync::Semaphore;
@@ -140,12 +141,44 @@ impl Binding {
                 },
             ])
             .map_err(storage)?;
+        // A one-voter cluster's own entries are committed: `cluster init`
+        // commits its own single-voter entries (ADR-0393 decision 5).
+        store
+            .save_committed(Some(ControlLogIdV1 { term: 0, index: 1 }))
+            .map_err(storage)?;
         store
             .save_vote(&ControlVoteV1 {
                 term: 0,
                 node_id: me,
                 committed: true,
             })
+            .map_err(storage)
+    }
+
+    /// Stores the initial membership a joining node is started with
+    /// (ADR-0393 decision 5, ADR-0387 annex 4.5's join step), only when its
+    /// cluster id is this store's and it records this node exactly as
+    /// `own_record`, the node's configuration. Replaces a stored one; once
+    /// the node has applied a membership that records it, stores nothing.
+    pub(crate) fn store_initial_membership(
+        store: &dyn ControlStorePort,
+        initial: ControlInitialMembershipV1,
+        own_record: &ControlMemberV1,
+    ) -> Result<(), ControlPlaneError> {
+        let identity = store.identity();
+        if initial.cluster_id != identity.cluster_id {
+            return Err(ControlPlaneError::ForeignCluster);
+        }
+        if initial.membership.members().get(&identity.node_id) != Some(own_record)
+            || initial.membership.configurations().is_empty()
+            || !members_use_tls(&initial.membership)
+            || membership_from_record(&initial.membership).is_err()
+        {
+            return Err(ControlPlaneError::InvalidMembership);
+        }
+        store
+            .save_initial_membership(&initial)
+            .map(|_| ())
             .map_err(storage)
     }
 
@@ -164,6 +197,10 @@ impl Binding {
         let state = store.read_state_machine().map_err(storage)?;
         let recorded =
             store.log_state().map_err(storage)?.last.is_some() || state.membership_log_id.is_some();
+        let initial = store
+            .read_initial_membership()
+            .map_err(storage)?
+            .map(|initial| initial.membership);
         let vote_term = store
             .read_vote()
             .map_err(storage)?
@@ -175,7 +212,9 @@ impl Binding {
         writer.close();
         let writer: WriterSlot = Arc::new(Mutex::new(Some(writer)));
         let worker = StoreWorker::spawn(store).map_err(|_| ControlPlaneError::Stopped)?;
-        let shared = Arc::new(Shared::new(worker, vote_cell, state, vote_term));
+        let shared = Arc::new(Shared::new(
+            worker, vote_cell, state, vote_term, me, initial,
+        ));
         let raft = Raft::new(
             me,
             raft_config,
@@ -183,6 +222,7 @@ impl Binding {
                 me,
                 cluster_id: identity.cluster_id,
                 transport: Arc::clone(&transport),
+                shared: shared.clone(),
             },
             LogStore {
                 shared: shared.clone(),
@@ -286,6 +326,19 @@ impl Binding {
             ControlApplyOutcomeV1::Applied => Ok(epoch),
             ControlApplyOutcomeV1::Refused(refusal) => Err(ControlPlaneError::Refused(refusal)),
         }
+    }
+
+    pub(crate) fn binding_membership(&self) -> Option<ControlMembershipV1> {
+        self.shared
+            .binding_membership()
+            .map(|binding| binding.membership().clone())
+    }
+
+    pub(crate) fn is_joining(&self) -> bool {
+        matches!(
+            self.shared.binding_membership(),
+            Some(shared::BindingMembership::Joining(_))
+        )
     }
 
     /// Attaches the source of this node's durable received frontier.
@@ -413,8 +466,10 @@ impl Binding {
                     .map(|member| (voter, member.clone()))
             })
             .map(|(voter, member)| {
+                let others = self.shared.other_identities(voter);
                 let call = self.transport.call(
                     &member,
+                    &others,
                     ControlRpcRequest {
                         header: ControlRpcHeader {
                             cluster_id: self.cluster_id,

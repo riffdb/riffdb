@@ -16,10 +16,10 @@ use std::time::Duration;
 use riffdb_commit::{AdmissionAuthorityCell, ControlVoteCell, MonotonicLeaseClock};
 use riffdb_storage_api::StorageError;
 use riffdb_storage_api::control_store::{
-    ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1, ControlLogEntryV1,
-    ControlLogIdV1, ControlLogStateV1, ControlMemberV1, ControlReplicationPolicyV1,
-    ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1, ControlStorePort,
-    ControlVoteV1,
+    ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
+    ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1, ControlLogStateV1,
+    ControlMemberV1, ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1,
+    ControlStoreIdentityV1, ControlStorePort, ControlVoteV1,
 };
 use riffdb_storage_redb::{RedbControlStore, RedbMaintenanceStorage};
 use riffdb_types::DatabaseId;
@@ -97,6 +97,17 @@ impl ControlStorePort for SlowAppends {
     }
     fn install_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError> {
         self.inner.install_snapshot(snapshot)
+    }
+
+    fn read_initial_membership(&self) -> Result<Option<ControlInitialMembershipV1>, StorageError> {
+        self.inner.read_initial_membership()
+    }
+
+    fn save_initial_membership(
+        &self,
+        initial: &ControlInitialMembershipV1,
+    ) -> Result<bool, StorageError> {
+        self.inner.save_initial_membership(initial)
     }
 }
 

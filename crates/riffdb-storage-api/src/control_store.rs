@@ -24,10 +24,11 @@ use crate::error::StorageError;
 
 pub use codec::{
     CONTROL_RECORD_VERSION_V1, ControlCodecError, decode_control_identity,
-    decode_control_log_entry, decode_control_log_id, decode_control_snapshot,
-    decode_control_state_machine, decode_control_vote, encode_control_identity,
-    encode_control_log_entry, encode_control_log_id, encode_control_snapshot,
-    encode_control_state_machine, encode_control_vote,
+    decode_control_initial_membership, decode_control_log_entry, decode_control_log_id,
+    decode_control_snapshot, decode_control_state_machine, decode_control_vote,
+    encode_control_identity, encode_control_initial_membership, encode_control_log_entry,
+    encode_control_log_id, encode_control_snapshot, encode_control_state_machine,
+    encode_control_vote,
 };
 pub use state_machine::{ControlApplyOutcomeV1, ControlRefusalV1};
 
@@ -269,6 +270,18 @@ impl ControlMembershipV1 {
     }
 }
 
+/// The initial membership a joining node is started with (ADR-0393 decision
+/// 5): the `member add` output, its cluster id and every member's node id,
+/// endpoint and identity. A local record, never in the log; it exists from
+/// the join step until the node first applies a membership that records it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ControlInitialMembershipV1 {
+    /// The cluster the node joins.
+    pub cluster_id: ControlClusterIdV1,
+    /// The membership current when the node was added, recording the node.
+    pub membership: ControlMembershipV1,
+}
+
 /// `Fork` mints a new incarnation; `Continue` keeps it (decision 4).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlDesignationKindV1 {
@@ -408,13 +421,27 @@ pub trait ControlStorePort: Send + Sync + 'static {
     fn read_committed(&self) -> Result<Option<ControlLogIdV1>, StorageError>;
     /// Reads the applied control state.
     fn read_state_machine(&self) -> Result<ControlStateMachineV1, StorageError>;
-    /// Persists the applied control state durably.
+    /// Persists the applied control state durably. When `state` applies a
+    /// membership that records this node, the same transaction deletes the
+    /// stored initial membership (ADR-0393 decision 5).
     fn save_state_machine(&self, state: &ControlStateMachineV1) -> Result<(), StorageError>;
     /// Reads the current snapshot.
     fn read_snapshot(&self) -> Result<Option<ControlSnapshotV1>, StorageError>;
     /// Persists a built snapshot durably.
     fn save_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError>;
     /// Installs a received snapshot: the snapshot and its state replace the
-    /// applied state in one durable transaction.
+    /// applied state in one durable transaction, which also deletes the stored
+    /// initial membership when that state's membership records this node.
     fn install_snapshot(&self, snapshot: &ControlSnapshotV1) -> Result<(), StorageError>;
+    /// Reads the stored initial membership: present only from the join step
+    /// until the node first applies a membership that records it.
+    fn read_initial_membership(&self) -> Result<Option<ControlInitialMembershipV1>, StorageError>;
+    /// Stores `initial` durably, replacing any stored one, and returns
+    /// `true`; returns `false`, storing nothing, once the applied membership
+    /// records this node, so a deleted record never returns. Refused unless
+    /// `initial` names this store's cluster and records this store's node.
+    fn save_initial_membership(
+        &self,
+        initial: &ControlInitialMembershipV1,
+    ) -> Result<bool, StorageError>;
 }

@@ -295,3 +295,118 @@ fn node_entropy() -> riffdb_storage_api::control_store::ControlNodeEntropyV1 {
         NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes(),
     )
 }
+
+/// ADR-0393 decision 5: the initial membership names this store's cluster
+/// and records this store's node; a later one replaces it; applying a
+/// membership that records the node deletes it, and it never returns.
+// req: CPC-023
+#[test]
+fn the_initial_membership_lives_until_a_membership_recording_the_node_applies() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use riffdb_storage_api::control_store::{
+        ControlInitialMembershipV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
+    };
+
+    let record = |port: u16| ControlMemberV1 {
+        endpoint: format!("https://node.example.com:{port}"),
+        tls_identity: "node.example.com".to_owned(),
+        registration_hold: None,
+    };
+    let voter = ControlNodeIdV1::new(u64::MAX).unwrap();
+    let membership = |members: &[ControlNodeIdV1], port: u16| {
+        ControlMembershipV1::new(
+            vec![BTreeSet::from([voter])],
+            members
+                .iter()
+                .map(|id| (*id, record(port)))
+                .collect::<BTreeMap<_, _>>(),
+        )
+        .unwrap()
+    };
+    let initial = |membership: ControlMembershipV1| ControlInitialMembershipV1 {
+        cluster_id: cluster(),
+        membership,
+    };
+
+    let root = TestRoot::new("initial-membership");
+    let owner = root.owner();
+    let store = owner
+        .create_control_store(node_entropy(), cluster())
+        .unwrap();
+    let me = store.identity().node_id;
+    assert_eq!(store.read_initial_membership().unwrap(), None);
+    let mut foreign = initial(membership(&[voter, me], 7001));
+    foreign.cluster_id = ControlClusterIdV1::new([8; 16]).unwrap();
+    for refused in [foreign, initial(membership(&[voter], 7001))] {
+        assert_eq!(
+            store.save_initial_membership(&refused).unwrap_err().kind(),
+            StorageErrorKind::RequestConflict
+        );
+    }
+    assert!(
+        store
+            .save_initial_membership(&initial(membership(&[voter, me], 7001)))
+            .unwrap()
+    );
+    let replaced = initial(membership(&[voter, me], 7002));
+    assert!(store.save_initial_membership(&replaced).unwrap());
+    drop(store);
+    let store = owner.open_control_store().unwrap();
+    assert_eq!(
+        store.read_initial_membership().unwrap(),
+        Some(replaced.clone())
+    );
+
+    // A membership that does not record the node leaves the record.
+    let mut state = ControlStateMachineV1::default();
+    state
+        .apply(&ControlLogEntryV1 {
+            log_id: ControlLogIdV1 { term: 1, index: 0 },
+            payload: ControlEntryPayloadV1::Membership(membership(&[voter], 7002)),
+        })
+        .unwrap();
+    store.save_state_machine(&state).unwrap();
+    assert_eq!(
+        store.read_initial_membership().unwrap(),
+        Some(replaced.clone())
+    );
+    // The first one that records it deletes it.
+    state
+        .apply(&ControlLogEntryV1 {
+            log_id: ControlLogIdV1 { term: 1, index: 1 },
+            payload: ControlEntryPayloadV1::Membership(membership(&[voter, me], 7002)),
+        })
+        .unwrap();
+    store.save_state_machine(&state).unwrap();
+    assert_eq!(store.read_initial_membership().unwrap(), None);
+    assert!(!store.save_initial_membership(&replaced).unwrap());
+    assert_eq!(store.read_initial_membership().unwrap(), None);
+    drop(store);
+    drop(owner);
+
+    // A snapshot install that records the node deletes it too.
+    let root = TestRoot::new("initial-membership-snapshot");
+    let owner = root.owner();
+    let store = owner
+        .create_control_store(node_entropy(), cluster())
+        .unwrap();
+    let me = store.identity().node_id;
+    let joined = initial(membership(&[voter, me], 7001));
+    assert!(store.save_initial_membership(&joined).unwrap());
+    let mut state = ControlStateMachineV1::default();
+    state
+        .apply(&ControlLogEntryV1 {
+            log_id: ControlLogIdV1 { term: 2, index: 0 },
+            payload: ControlEntryPayloadV1::Membership(joined.membership.clone()),
+        })
+        .unwrap();
+    store
+        .install_snapshot(&ControlSnapshotV1 {
+            last_log_id: state.last_applied,
+            snapshot_id: "control-2-0".to_owned(),
+            state,
+        })
+        .unwrap();
+    assert_eq!(store.read_initial_membership().unwrap(), None);
+}

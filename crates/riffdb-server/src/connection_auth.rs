@@ -210,6 +210,9 @@ pub(crate) struct GrpcConnectInfoWithAuth {
     #[cfg(unix)]
     pub(crate) uds: Option<tonic::transport::server::UdsConnectInfo>,
     pub(crate) auth: Arc<ConnectionAuthState>,
+    /// The leaf of the client certificate chain the TLS handshake verified
+    /// against the listener's client CA, when the client presented one.
+    pub(crate) peer_certificate: Option<riffdb_api_grpc::VerifiedPeerCertificate>,
 }
 
 tokio::task_local! {

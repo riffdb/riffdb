@@ -1,7 +1,9 @@
-// req: CPC-003
+// req: CPC-003, CPC-023
 //! ADR-0387 decision 11: a process kill at every control durability
 //! boundary, before and after its commit, recovers with no second vote in one
-//! term and no lost committed entry.
+//! term and no lost committed entry. A joining node's initial membership
+//! (ADR-0393 decision 5) is stored durably and is deleted in the very
+//! transaction that applies a membership recording the node.
 //!
 //! Each case re-runs this test binary as a child that drives a one-voter
 //! control plane (or, for the follower-only boundaries, a vote for another
@@ -10,6 +12,7 @@
 //! records each acknowledged effect, fsynced, before it continues; the parent
 //! then reopens the store and restarts the control plane on it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -26,9 +29,10 @@ use riffdb_replication::{
 use riffdb_storage_api::StorageErrorKind;
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
-    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlEntryPayloadV1, ControlLogEntryV1,
-    ControlLogIdV1, ControlMemberV1, ControlNodeIdV1, ControlReplicationPolicyV1,
-    ControlSnapshotV1, ControlStateMachineV1, ControlStorePort, ControlVoteV1,
+    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlEntryPayloadV1,
+    ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberV1,
+    ControlMembershipV1, ControlNodeIdV1, ControlReplicationPolicyV1, ControlSnapshotV1,
+    ControlStateMachineV1, ControlStorePort, ControlVoteV1,
 };
 use riffdb_storage_redb::{
     ControlDurabilityBoundary as Boundary, ControlKillPhase as Phase, ControlKillPoint,
@@ -59,10 +63,12 @@ const PLANE_CASES: [(Boundary, u32); 11] = [
 
 /// Boundaries driven through the store directly: those only a follower
 /// crosses, and a vote for another candidate.
-const STORE_CASES: [Boundary; 3] = [
+const STORE_CASES: [Boundary; 5] = [
     Boundary::SaveVote,
     Boundary::Truncate,
     Boundary::InstallSnapshot,
+    Boundary::SaveInitialMembership,
+    Boundary::Apply,
 ];
 
 /// The three crossings of store creation.
@@ -112,6 +118,7 @@ fn boundary_name(boundary: Boundary) -> &'static str {
         Boundary::Apply => "apply",
         Boundary::SaveSnapshot => "save-snapshot",
         Boundary::InstallSnapshot => "install-snapshot",
+        Boundary::SaveInitialMembership => "save-initial-membership",
         Boundary::Create => "create",
     }
 }
@@ -126,6 +133,7 @@ fn parse_boundary(name: &str) -> Boundary {
         Boundary::Apply,
         Boundary::SaveSnapshot,
         Boundary::InstallSnapshot,
+        Boundary::SaveInitialMembership,
         Boundary::Create,
     ]
     .into_iter()
@@ -282,6 +290,10 @@ fn store_child(dir: &Path, point: ControlKillPoint) {
     let mut before = ControlStateMachineV1::default();
     before.apply(&blank(1, 0)).unwrap();
     store.save_state_machine(&before).unwrap();
+    let me = store.identity().node_id;
+    if point.boundary == Boundary::Apply {
+        assert!(store.save_initial_membership(&initial(me)).unwrap());
+    }
     progress.record("prepared");
     store.arm_kill_point(point);
     match point.boundary {
@@ -289,6 +301,10 @@ fn store_child(dir: &Path, point: ControlKillPoint) {
         Boundary::Truncate => store
             .truncate_after(Some(ControlLogIdV1 { term: 1, index: 5 }))
             .unwrap(),
+        Boundary::SaveInitialMembership => {
+            assert!(store.save_initial_membership(&initial(me)).unwrap());
+        }
+        Boundary::Apply => store.save_state_machine(&recording(me)).unwrap(),
         _ => store.install_snapshot(&installed()).unwrap(),
     }
     progress.record("done");
@@ -299,6 +315,35 @@ fn create_child(dir: &Path, phase: Phase) {
     arm_control_store_create_kill(phase);
     let _store = owner.create_control_store(node_entropy(), cluster());
     fs::write(dir.join("progress"), "done\n").unwrap();
+}
+
+/// A membership whose voter is `candidate()` and which records `me`.
+fn added(me: ControlNodeIdV1) -> ControlMembershipV1 {
+    ControlMembershipV1::new(
+        vec![BTreeSet::from([candidate()])],
+        BTreeMap::from([(candidate(), https_member()), (me, https_member())]),
+    )
+    .unwrap()
+}
+
+fn initial(me: ControlNodeIdV1) -> ControlInitialMembershipV1 {
+    ControlInitialMembershipV1 {
+        cluster_id: cluster(),
+        membership: added(me),
+    }
+}
+
+/// The applied state after the first membership entry recording `me`.
+fn recording(me: ControlNodeIdV1) -> ControlStateMachineV1 {
+    let mut state = ControlStateMachineV1::default();
+    state.apply(&blank(1, 0)).unwrap();
+    state
+        .apply(&ControlLogEntryV1 {
+            log_id: ControlLogIdV1 { term: 1, index: 1 },
+            payload: ControlEntryPayloadV1::Membership(added(me)),
+        })
+        .unwrap();
+    state
 }
 
 fn installed() -> ControlSnapshotV1 {
@@ -483,6 +528,31 @@ fn verify_store_recovery(dir: &Path, boundary: Boundary, phase: Phase) {
         Boundary::Truncate => {
             let last = store.log_state().unwrap().last.unwrap().index;
             assert_eq!(last, if committed { 5 } else { 9 }, "{phase:?}");
+        }
+        Boundary::SaveInitialMembership => {
+            let me = store.identity().node_id;
+            let expected = committed.then(|| initial(me));
+            assert_eq!(
+                store.read_initial_membership().unwrap(),
+                expected,
+                "{phase:?}"
+            );
+        }
+        Boundary::Apply => {
+            // The record is deleted in the transaction that applies the
+            // membership recording the node: never both, never neither.
+            let me = store.identity().node_id;
+            let state = store.read_state_machine().unwrap();
+            let stored = store.read_initial_membership().unwrap();
+            if committed {
+                assert_eq!(state, recording(me));
+                assert_eq!(stored, None);
+                assert!(!store.save_initial_membership(&initial(me)).unwrap());
+                assert_eq!(store.read_initial_membership().unwrap(), None);
+            } else {
+                assert_eq!(state.membership_log_id, None);
+                assert_eq!(stored, Some(initial(me)));
+            }
         }
         _ => {
             let snapshot = store.read_snapshot().unwrap();

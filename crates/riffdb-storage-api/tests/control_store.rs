@@ -1,4 +1,4 @@
-// req: CPC-002
+// req: CPC-002, CPC-023
 //! ADR-0387 decisions 3 and 4: the closed control entry set, its frozen
 //! encodings, and the apply-time designation rules.
 
@@ -9,13 +9,14 @@ use riffdb_proto::control::v1 as wire;
 use riffdb_storage_api::control_store::{
     CONTROL_RECORD_VERSION_V1, ControlAcknowledgementModeV1, ControlApplyOutcomeV1,
     ControlClusterIdV1, ControlClusterInitV1, ControlCodecError, ControlDesignatePrimaryV1,
-    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlEntryPayloadV1, ControlLogEntryV1,
-    ControlLogIdV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1,
-    ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
-    ControlVoteV1, decode_control_identity, decode_control_log_entry, decode_control_snapshot,
-    decode_control_state_machine, decode_control_vote, encode_control_identity,
-    encode_control_log_entry, encode_control_snapshot, encode_control_state_machine,
-    encode_control_vote,
+    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlEntryPayloadV1,
+    ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberV1,
+    ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1, ControlReplicationPolicyV1,
+    ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1, ControlVoteV1,
+    decode_control_identity, decode_control_initial_membership, decode_control_log_entry,
+    decode_control_snapshot, decode_control_state_machine, decode_control_vote,
+    encode_control_identity, encode_control_initial_membership, encode_control_log_entry,
+    encode_control_snapshot, encode_control_state_machine, encode_control_vote,
 };
 use riffdb_types::{DatabaseId, LeadershipEpochV1};
 
@@ -145,6 +146,13 @@ fn frozen_snapshot() -> ControlSnapshotV1 {
     }
 }
 
+fn frozen_initial_membership() -> ControlInitialMembershipV1 {
+    ControlInitialMembershipV1 {
+        cluster_id: ControlClusterIdV1::new([0x22; 16]).unwrap(),
+        membership: membership(),
+    }
+}
+
 fn vectors() -> String {
     let mut lines = Vec::new();
     for (name, value) in closed_set() {
@@ -168,6 +176,10 @@ fn vectors() -> String {
     lines.push(format!(
         "snapshot {}",
         hex(&encode_control_snapshot(&frozen_snapshot()).unwrap())
+    ));
+    lines.push(format!(
+        "initial-membership {}",
+        hex(&encode_control_initial_membership(&frozen_initial_membership()).unwrap())
     ));
     lines.join("\n") + "\n"
 }
@@ -227,6 +239,10 @@ fn control_records_match_their_frozen_fixtures() {
     assert_eq!(
         decode_control_snapshot(&next("snapshot")).unwrap(),
         frozen_snapshot()
+    );
+    assert_eq!(
+        decode_control_initial_membership(&next("initial-membership")).unwrap(),
+        frozen_initial_membership()
     );
     assert!(lines.next().is_none(), "no unchecked frozen vector");
 }
@@ -525,5 +541,62 @@ fn apply_refuses_entries_before_initialisation_and_out_of_order() {
     assert_eq!(
         state.last_applied,
         Some(ControlLogIdV1 { term: 1, index: 3 })
+    );
+}
+
+#[test]
+fn an_initial_membership_names_a_cluster_and_has_voters() {
+    let initial = frozen_initial_membership();
+    assert_eq!(
+        decode_control_initial_membership(&encode_control_initial_membership(&initial).unwrap())
+            .unwrap(),
+        initial
+    );
+    // No voter configuration: nothing to join.
+    let empty = ControlInitialMembershipV1 {
+        membership: ControlMembershipV1::default(),
+        ..initial.clone()
+    };
+    assert_eq!(
+        encode_control_initial_membership(&empty),
+        Err(ControlCodecError::Invalid)
+    );
+    let mut bytes = vec![CONTROL_RECORD_VERSION_V1];
+    bytes.extend(
+        wire::ControlInitialMembershipV1 {
+            cluster_id: vec![0x22; 16],
+            membership: Some(wire::ControlMembershipV1::default()),
+        }
+        .encode_to_vec(),
+    );
+    assert_eq!(
+        decode_control_initial_membership(&bytes),
+        Err(ControlCodecError::Invalid)
+    );
+    // An unassigned cluster id and a foreign version are refused.
+    let mut bytes = vec![CONTROL_RECORD_VERSION_V1];
+    bytes.extend(
+        wire::ControlInitialMembershipV1 {
+            cluster_id: vec![0; 16],
+            membership: Some(wire::ControlMembershipV1 {
+                configurations: vec![wire::ControlVoterConfigurationV1 { voters: vec![1] }],
+                members: vec![wire::ControlMemberV1 {
+                    node_id: 1,
+                    role: wire::ControlMemberRoleV1::Voter.into(),
+                    ..Default::default()
+                }],
+            }),
+        }
+        .encode_to_vec(),
+    );
+    assert_eq!(
+        decode_control_initial_membership(&bytes),
+        Err(ControlCodecError::Invalid)
+    );
+    let mut versioned = encode_control_initial_membership(&initial).unwrap();
+    versioned[0] = CONTROL_RECORD_VERSION_V1 + 1;
+    assert_eq!(
+        decode_control_initial_membership(&versioned),
+        Err(ControlCodecError::IncompatibleVersion)
     );
 }

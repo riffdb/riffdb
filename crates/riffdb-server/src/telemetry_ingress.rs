@@ -32,6 +32,9 @@ pub(crate) async fn grpc(mut request: Request, next: Next) -> Response {
         if let Some(uds) = info.uds {
             request.extensions_mut().insert(uds);
         }
+        if let Some(peer) = info.peer_certificate {
+            request.extensions_mut().insert(peer);
+        }
         Some(info.auth)
     } else {
         None

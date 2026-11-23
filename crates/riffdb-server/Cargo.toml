@@ -103,6 +103,7 @@ zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 tikv-jemallocator = "=0.7.0"
 
 [dev-dependencies]
+riffdb-config = { version = "0.2.5", path = "../riffdb-config", default-features = false, features = ["test-fixtures"] }
 riffdb-app-baseline-core = { version = "0.2.5", path = "../../examples/app-baseline/core", default-features = false }
 riffdb-ticketdesk = { version = "0.2.5", path = "../../examples/ticketdesk", default-features = false }
 riffdb-invariant = { version = "0.2.5", path = "../riffdb-invariant", default-features = false }

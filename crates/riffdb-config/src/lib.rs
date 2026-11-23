@@ -19,9 +19,16 @@ pub use remote::{
     MAX_LOCAL_SOCKET_PATH_BYTES, MAX_PROTECTED_PATH_BYTES, ProtectedFilePath, RemoteConfigError,
     ServerTlsFiles, TlsClientConfig, TlsServerIdentity,
 };
+/// ring's operating-system random source. Every issuing function takes one
+/// from its caller; this crate never constructs it and reads no entropy
+/// itself (ADR-0393 decision 11).
+pub use ring::rand::SystemRandom;
+#[cfg(feature = "test-fixtures")]
+pub use x509::issue_member_test_leaf;
 pub use x509::{
-    IssuedTlsBundle, IssuedTlsIdentityPem, MAX_TLS_SUBJECT_ALT_NAMES,
-    certificate_validity_window_unix, issue_tls_bundle, issue_tls_bundle_for_identities,
-    issue_tls_bundle_for_identities_from_seed, issue_tls_bundle_from_seed,
+    IssuedTlsBundle, IssuedTlsIdentityPem, MAX_MEMBER_LEAF_VALIDITY_SECONDS,
+    MAX_TLS_SUBJECT_ALT_NAMES, MemberLeafName, MemberLeafShape, certificate_validity_window_unix,
+    issue_member_ca, issue_member_leaf, issue_tls_bundle, issue_tls_bundle_at,
+    issue_tls_bundle_for_identities, issue_tls_bundle_for_identities_at,
     reissue_leaf_bundle_from_ca_pem, write_protected_pem_file,
 };

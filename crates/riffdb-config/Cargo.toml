@@ -6,10 +6,26 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# The crate name exposed by `rustls-webpki` is `webpki`.
+[package.metadata.cargo-machete]
+ignored = ["rustls-webpki"]
+
 [features]
 default = []
+# Issues member leaves of any shape (wildcard, common-name-only, expired) for
+# tests proving they name no member.
+test-fixtures = []
 
 [dependencies]
+# ADR-0331 and ADR-0393 decision 11: every certificate is signed by ring
+# (ECDSA_P256_SHA256_ASN1_SIGNING), already the TLS stack's provider. No
+# default features: the caller supplies ring's SystemRandom.
+ring = { version = "=0.17.14", default-features = false }
+
+[dev-dependencies]
+# Tests verify every issued chain with the TLS stack's own verifier.
+rustls-pki-types = { version = "=1.15.1", default-features = false, features = ["std"] }
+rustls-webpki = { version = "=0.103.16", default-features = false, features = ["std", "ring"] }
 
 [lints]
 workspace = true

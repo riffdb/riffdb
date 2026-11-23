@@ -391,7 +391,6 @@ fn cryptography_is_nameable_only_by_reviewed_transport_manifests_and_server_sour
         "riffdb-storage-api",
         "riffdb-storage-redb",
         "riffdb-runtime",
-        "riffdb-config",
     ] {
         let crate_root = workspace.join("crates").join(crate_name);
         let manifest = std::fs::read_to_string(crate_root.join("Cargo.toml"))
@@ -418,6 +417,37 @@ fn cryptography_is_nameable_only_by_reviewed_transport_manifests_and_server_sour
                     path.display()
                 );
             }
+        }
+    }
+    // ADR-0393 decision 11: riffdb-config issues certificates, so it names
+    // ring for signatures, key-identifier digests and the caller's random
+    // source, and nothing else of the TLS stack.
+    let config_root = workspace.join("crates").join("riffdb-config");
+    let manifest = std::fs::read_to_string(config_root.join("Cargo.toml"))
+        .expect("read riffdb-config manifest");
+    let dependencies = manifest
+        .split_once("[dependencies]")
+        .and_then(|(_, rest)| rest.split_once("\n[").map(|(dependencies, _)| dependencies))
+        .expect("riffdb-config dependencies");
+    for forbidden in ["rustls", "tls-ring", "webpki"] {
+        assert!(
+            !dependencies.contains(forbidden),
+            "riffdb-config named TLS dependency `{forbidden}`"
+        );
+    }
+    assert!(dependencies.contains("ring = { version = \"=0.17.14\", default-features = false }"));
+    for (path, source) in rust_sources(&config_root.join("src")) {
+        for forbidden in [
+            "rustls::",
+            "tokio_rustls::",
+            "ring::aead",
+            "ring::agreement",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "riffdb-config source {} named `{forbidden}`",
+                path.display()
+            );
         }
     }
 }

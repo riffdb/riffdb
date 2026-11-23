@@ -150,6 +150,13 @@ pub struct ControlSnapshotV1 {
     #[prost(message, optional, tag = "3")]
     pub state: ::core::option::Option<ControlStateMachineV1>,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ControlInitialMembershipV1 {
+    #[prost(bytes = "vec", tag = "1")]
+    pub cluster_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    pub membership: ::core::option::Option<ControlMembershipV1>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum ControlAcknowledgementModeV1 {

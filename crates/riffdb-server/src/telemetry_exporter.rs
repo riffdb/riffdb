@@ -636,7 +636,8 @@ mod tests {
         let server_key_path = temp.path().join("server.key");
         let endpoint = CanonicalHttpsEndpoint::parse("https://127.0.0.1:4318")
             .expect("parse canonical endpoint");
-        let bundle = issue_tls_bundle(&endpoint, 30, false).expect("issue tls bundle");
+        let bundle = issue_tls_bundle(&riffdb_config::SystemRandom::new(), &endpoint, 30, false)
+            .expect("issue tls bundle");
         write_protected_pem_file(&ca_cert_path, bundle.ca().certificate_pem(), false)
             .expect("write ca.pem");
         write_protected_pem_file(&server_cert_path, bundle.server().certificate_pem(), false)

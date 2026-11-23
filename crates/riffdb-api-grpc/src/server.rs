@@ -80,7 +80,9 @@ pub use replication::{
 };
 #[path = "control_plane.rs"]
 mod control_plane;
-pub use control_plane::{ControlPlaneRpcHandler, ControlPlaneServiceServer};
+pub use control_plane::{
+    ControlPlaneRpcHandler, ControlPlaneServiceServer, VerifiedPeerCertificate,
+};
 #[cfg(feature = "client")]
 pub use control_plane::{ControlPlaneWireClient, ControlPlaneWireError};
 const APPLICATION_SESSION_PROTOCOL_V1: u32 = 1;

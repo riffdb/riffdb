@@ -284,17 +284,31 @@ pub type ControlRpcFuture =
 
 /// Sends control RPCs to other members.
 ///
-/// The implementation reaches `member` at its recorded endpoint, verifies the
-/// peer's TLS identity against the recorded one, presents the node's
-/// administrative replication credential, and returns within `timeout`.
+/// The implementation reaches `member` at its recorded endpoint, verifies
+/// that the peer's leaf names exactly the recorded TLS identity and none of
+/// `others`, the identities of every other member this node records,
+/// presents the node's administrative replication credential, and returns
+/// within `timeout`.
 pub trait ControlPeerTransport: Send + Sync + 'static {
     /// Sends `request` to `member`.
     fn call(
         &self,
         member: &ControlMemberV1,
+        others: &[String],
         request: ControlRpcRequest,
         timeout: Duration,
     ) -> ControlRpcFuture;
+}
+
+/// The verified identity of the caller of one inbound control RPC.
+///
+/// The server supplies it from the client certificate the caller's TLS
+/// handshake verified against the configured client CA. A request is heard
+/// only when this identity is valid for the TLS identity recorded for the
+/// member it claims to come from.
+pub trait ControlPeerIdentity: Send + Sync {
+    /// Whether the caller's verified certificate is valid for `tls_identity`.
+    fn is_valid_for(&self, tls_identity: &str) -> bool;
 }
 
 /// The node's durable received frontier, read for a frontier report.
@@ -314,6 +328,7 @@ impl ControlPeerTransport for NoControlPeers {
     fn call(
         &self,
         _member: &ControlMemberV1,
+        _others: &[String],
         _request: ControlRpcRequest,
         _timeout: Duration,
     ) -> ControlRpcFuture {

@@ -5,8 +5,8 @@ package riffdb.control.v1;
 import "riffdb/control/v1/control_plane_v1.proto";
 
 // ADR-0387 decisions 2, 6b and 8: the control-plane RPCs between the members
-// of one database's control group. They travel on the administrative
-// replication listener as the unary methods
+// of one database's control group. They travel on the dedicated cluster
+// listener as the unary methods
 //
 //   /riffdb.control.v1.ControlPlaneService/Append
 //   /riffdb.control.v1.ControlPlaneService/Vote
@@ -16,10 +16,12 @@ import "riffdb/control/v1/control_plane_v1.proto";
 //   /riffdb.control.v1.ControlPlaneService/FrontierReport
 //
 // over a verified TLS connection, authenticated by a capability holding the
-// administrative replication permission, never an application role. Every
-// request names the cluster, the sending member and the receiving member; a
-// receiver refuses a foreign cluster, a request addressed to another node and
-// a sender its recorded membership does not name. No message carries a
+// administrative replication permission, never an application role, and by a
+// member client certificate (ADR-0393). Every request names the cluster, the
+// sending member and the receiving member; a receiver refuses a foreign
+// cluster, a request addressed to another node, a sender its membership does
+// not name and a caller whose certificate is not valid for exactly that
+// sender's recorded identity. No message carries a
 // consensus-library type or an opaque library payload: terms, indexes and node
 // ids are plain integers, and entries and snapshots are the closed control
 // records of control_plane_v1.proto. Each method bounds its request size.

@@ -7,16 +7,16 @@ use std::time::Duration;
 use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
 use riffdb_storage_api::StorageErrorKind;
 use riffdb_storage_api::control_store::{
-    ControlClusterInitV1, ControlDesignationAnchorV1, ControlDesignationKindV1, ControlMemberV1,
-    ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1, ControlStateMachineV1,
-    ControlStorePort,
+    ControlClusterInitV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
+    ControlInitialMembershipV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
+    ControlRefusalV1, ControlStateMachineV1, ControlStorePort,
 };
 use riffdb_types::LeadershipEpochV1;
 
 use crate::raft::Binding;
 use crate::rpc::{
-    ControlFrontierReport, ControlFrontierSource, ControlPeerTransport, ControlRpcRefusal,
-    ControlRpcReply, ControlRpcRequest, ControlTransportError, NoControlPeers,
+    ControlFrontierReport, ControlFrontierSource, ControlPeerIdentity, ControlPeerTransport,
+    ControlRpcRefusal, ControlRpcReply, ControlRpcRequest, ControlTransportError, NoControlPeers,
 };
 
 /// Lowest accepted `max_clock_rate_error_ppm` (decision 7).
@@ -228,6 +228,20 @@ impl ControlPlane {
         Binding::seed(store, init, member)
     }
 
+    /// The join step (ADR-0393 decision 5): stores the `member add` output
+    /// this node is started with as its initial membership, only when its
+    /// cluster id is this store's and it records this node exactly as
+    /// `own_record`, this node's configuration. A restart before the node
+    /// has applied a membership recording it replaces the stored one; after
+    /// that, it stores nothing.
+    pub fn store_initial_membership(
+        store: &dyn ControlStorePort,
+        initial: ControlInitialMembershipV1,
+        own_record: &ControlMemberV1,
+    ) -> Result<(), ControlPlaneError> {
+        Binding::store_initial_membership(store, initial, own_record)
+    }
+
     /// Starts the control plane over `store`, claiming the authority cell's
     /// only writer (refused if it was ever claimed) and keeping the cell
     /// closed until this node leads and has applied its own designation.
@@ -262,15 +276,33 @@ impl ControlPlane {
     }
 
     /// Serves one inbound control RPC. The caller has already authenticated
-    /// the peer's TLS identity and its administrative replication
-    /// permission; this binds the request to the recorded membership and
-    /// refuses a foreign cluster, another target, or a sender that is not a
-    /// member, before anything reaches the consensus core.
+    /// its administrative replication permission and verified its client
+    /// certificate's chain; this binds the request to the recorded
+    /// membership and refuses a foreign cluster, another target, a sender
+    /// that is not a member, or a caller whose certificate is not valid for
+    /// the claimed sender's recorded TLS identity, before anything reaches
+    /// the consensus core.
     pub async fn handle(
         &self,
         request: ControlRpcRequest,
+        peer: &dyn ControlPeerIdentity,
     ) -> Result<ControlRpcReply, ControlRpcRefusal> {
-        self.binding.handle(request).await
+        self.binding.handle(request, peer).await
+    }
+
+    /// The membership inbound binding reads: a joining node's initial
+    /// membership until it first applies a membership that records it, then
+    /// only the applied membership; `None` while neither exists.
+    #[must_use]
+    pub fn binding_membership(&self) -> Option<ControlMembershipV1> {
+        self.binding.binding_membership()
+    }
+
+    /// Whether this node still binds against its initial membership, serving
+    /// only its voters' appends and snapshot installs.
+    #[must_use]
+    pub fn is_joining(&self) -> bool {
+        self.binding.is_joining()
     }
 
     /// Attaches the source frontier reports read this node's durable

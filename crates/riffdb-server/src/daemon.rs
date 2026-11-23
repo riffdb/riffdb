@@ -5788,10 +5788,84 @@ struct HostedGrpc {
     _local_socket: Option<BoundLocalSocket>,
     shutdown: Option<oneshot::Sender<()>>,
     task: TokioJoinHandle<Result<(), tonic::transport::Error>>,
+    /// The control plane's cluster listener, when one is configured.
+    cluster: Option<ClusterListener>,
+}
+
+/// The dedicated cluster listener of a configured control plane (ADR-0393
+/// decision 1): direct TLS that always requires a client certificate
+/// verified against the member CA, serving the control-plane service and
+/// nothing else. The application listener never serves that service.
+struct ClusterListener {
+    drain_limit: Duration,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: TokioJoinHandle<Result<(), tonic::transport::Error>>,
+}
+
+impl ClusterListener {
+    fn bind(application: &GrpcApplication) -> Result<Option<Self>, DaemonError> {
+        let Some(listener) = crate::control_plane_host::cluster_listener() else {
+            return Ok(None);
+        };
+        let listener = listener.map_err(|_| DaemonError::TlsConfiguration)?;
+        // The member CA is mandatory here; a listener without one would hand
+        // the control plane connections that presented no leaf.
+        if listener.tls().client_ca_certificate().is_none() {
+            return Err(DaemonError::TlsConfiguration);
+        }
+        let identity = ReloadableTlsIdentity::load(&listener)?;
+        let incoming = TcpIncoming::bind(listener.listen_address())
+            .map_err(DaemonError::Listener)?
+            .with_nodelay(Some(true));
+        let bounds = listener.bounds();
+        let incoming = ReloadingTlsIncoming::new(
+            BoundedIncoming::new(
+                incoming,
+                bounds.max_connections(),
+                bounds.idle_timeout(),
+                bounds.max_pre_auth_connections_per_peer(),
+            ),
+            identity,
+            bounds,
+        );
+        let router = cluster_router(
+            Server::builder(),
+            &application.for_confidential_listener(),
+            bounds,
+        );
+        let (shutdown, stopped) = oneshot::channel();
+        let task =
+            tokio::spawn(router.serve_with_incoming_shutdown(incoming, shutdown_signal(stopped)));
+        Ok(Some(Self {
+            drain_limit: bounds.drain_timeout(),
+            shutdown: Some(shutdown),
+            task,
+        }))
+    }
+
+    async fn drain_after_signal(&mut self) -> Result<(), DaemonError> {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        let completion = tokio::time::timeout(self.drain_limit, &mut self.task)
+            .await
+            .map_err(|_| DaemonError::TransportDrainTimeout)?;
+        classify_transport_completion(&completion)
+    }
 }
 
 impl HostedGrpc {
     fn bind(
+        config: ApplicationListenerConfig,
+        application: &GrpcApplication,
+    ) -> Result<Self, DaemonError> {
+        let cluster = ClusterListener::bind(application)?;
+        let mut hosted = Self::bind_application(config, application)?;
+        hosted.cluster = cluster;
+        Ok(hosted)
+    }
+
+    fn bind_application(
         config: ApplicationListenerConfig,
         application: &GrpcApplication,
     ) -> Result<Self, DaemonError> {
@@ -5830,6 +5904,7 @@ impl HostedGrpc {
                     _local_socket: None,
                     shutdown: Some(shutdown),
                     task,
+                    cluster: None,
                 })
             }
             ApplicationListenerConfig::DirectTls(listener) => {
@@ -5866,6 +5941,7 @@ impl HostedGrpc {
                     _local_socket: None,
                     shutdown: Some(shutdown),
                     task,
+                    cluster: None,
                 })
             }
             ApplicationListenerConfig::LocalSocket(listener) => {
@@ -5895,6 +5971,7 @@ impl HostedGrpc {
                         _local_socket: Some(guard),
                         shutdown: Some(shutdown),
                         task,
+                        cluster: None,
                     })
                 }
                 #[cfg(not(unix))]
@@ -5925,20 +6002,44 @@ impl HostedGrpc {
 
     fn is_finished(&self) -> bool {
         self.task.is_finished()
+            || self
+                .cluster
+                .as_ref()
+                .is_some_and(|cluster| cluster.task.is_finished())
     }
 
     async fn drain_after_signal(&mut self) -> Result<(), DaemonError> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        let completion = tokio::time::timeout(self.drain_limit, &mut self.task)
-            .await
-            .map_err(|_| DaemonError::TransportDrainTimeout)?;
-        classify_transport_completion(&completion)
+        // Both listeners drain at once, each within its own bound.
+        let cluster = async {
+            match self.cluster.as_mut() {
+                Some(cluster) => cluster.drain_after_signal().await,
+                None => Ok(()),
+            }
+        };
+        let application = async {
+            let completion = tokio::time::timeout(self.drain_limit, &mut self.task)
+                .await
+                .map_err(|_| DaemonError::TransportDrainTimeout)?;
+            classify_transport_completion(&completion)
+        };
+        let (application, cluster) = tokio::join!(application, cluster);
+        application.and(cluster)
     }
 
+    /// Waits until a listener stops on its own. The cluster listener ending
+    /// first ends the transport like the application listener ending.
     async fn completed(&mut self) -> Result<(), DaemonError> {
-        let completion = (&mut self.task).await;
+        let Some(cluster) = self.cluster.as_mut() else {
+            let completion = (&mut self.task).await;
+            return classify_transport_completion(&completion);
+        };
+        let completion = tokio::select! {
+            completion = &mut self.task => completion,
+            completion = &mut cluster.task => completion,
+        };
         classify_transport_completion(&completion)
     }
 }
@@ -5964,9 +6065,25 @@ fn application_router(
         .add_service(application.event_server())
         .add_service(application.admin_server())
         .add_service(application.replication_server())
-        .add_service(application.replication_vote_server())
-        .add_service(application.control_plane_server());
+        .add_service(application.replication_vote_server());
     let routes = routes
+        .into_axum_router()
+        .layer(axum::middleware::from_fn(crate::telemetry_ingress::grpc));
+    builder.add_routes(routes.into())
+}
+
+/// The cluster listener's routes: the control-plane service only.
+fn cluster_router(
+    builder: Server,
+    application: &GrpcApplication,
+    bounds: ListenerBounds,
+) -> tonic::transport::server::Router {
+    let mut builder = builder
+        .max_concurrent_streams(bounds.max_streams_per_connection().get())
+        .http2_keepalive_interval(Some(bounds.keepalive_interval()))
+        .http2_keepalive_timeout(Some(bounds.keepalive_interval()))
+        .timeout(REQUEST_DURATION_LIMIT);
+    let routes = tonic::service::Routes::new(application.control_plane_server())
         .into_axum_router()
         .layer(axum::middleware::from_fn(crate::telemetry_ingress::grpc));
     builder.add_routes(routes.into())
@@ -6190,6 +6307,7 @@ impl Connected for AdmittedConnection<tokio::net::TcpStream> {
             #[cfg(unix)]
             uds: None,
             auth: self.auth_state(),
+            peer_certificate: None,
         }
     }
 }
@@ -6203,6 +6321,7 @@ impl Connected for AdmittedConnection<tokio::net::UnixStream> {
             tcp: None,
             uds: Some(self.io.connect_info()),
             auth: self.auth_state(),
+            peer_certificate: None,
         }
     }
 }
@@ -6360,12 +6479,18 @@ impl Connected for GenerationDrainedConnection<RawTlsConnection> {
     type ConnectInfo = crate::connection_auth::GrpcConnectInfoWithAuth;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        let admitted = &self.io.get_ref().0;
+        let (admitted, session) = self.io.get_ref();
         crate::connection_auth::GrpcConnectInfoWithAuth {
             tcp: Some(admitted.io.connect_info()),
             #[cfg(unix)]
             uds: None,
             auth: admitted.auth_state(),
+            // rustls reports peer certificates only after verifying the chain
+            // against the configured client CA.
+            peer_certificate: session
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|leaf| riffdb_api_grpc::VerifiedPeerCertificate::new(leaf.as_ref())),
         }
     }
 }
@@ -6943,6 +7068,7 @@ fn renew_auto_issued_tls_files_at(
             .map_err(|_| DaemonError::TlsConfiguration)?;
         let ca_key_pem = String::from_utf8(key_bytes).map_err(|_| DaemonError::TlsConfiguration)?;
         let bundle = riffdb_config::reissue_leaf_bundle_from_ca_pem(
+            &riffdb_config::SystemRandom::new(),
             &ca_cert_pem,
             &ca_key_pem,
             endpoint,
@@ -6961,8 +7087,13 @@ fn renew_auto_issued_tls_files_at(
         // First issuance is exactly: no leaf and no CA.
         return Err(DaemonError::TlsAutoIssueCaMissing);
     } else {
-        riffdb_config::issue_tls_bundle(endpoint, validity_days, issue_client)
-            .map_err(|_| DaemonError::TlsConfiguration)?
+        riffdb_config::issue_tls_bundle(
+            &riffdb_config::SystemRandom::new(),
+            endpoint,
+            validity_days,
+            issue_client,
+        )
+        .map_err(|_| DaemonError::TlsConfiguration)?
     };
 
     if !reused_existing_ca {
@@ -8681,7 +8812,7 @@ mod tests {
         use riffdb_client_rust::{CallMetadata, RiffDbClient, v1};
         use riffdb_config::{
             CanonicalHttpsEndpoint, ClientTlsIdentity, DirectTlsListenerConfig, ProtectedFilePath,
-            ServerTlsFiles, TlsClientConfig, TlsServerIdentity, issue_tls_bundle_from_seed,
+            ServerTlsFiles, TlsClientConfig, TlsServerIdentity, issue_tls_bundle_at,
             write_protected_pem_file,
         };
 
@@ -8696,12 +8827,22 @@ mod tests {
         let public_endpoint = CanonicalHttpsEndpoint::parse(&format!("https://127.0.0.1:{port}"))
             .expect("public endpoint");
 
-        let bundle =
-            issue_tls_bundle_from_seed([0x11; 32], &public_endpoint, 1_767_225_600, 365, true)
-                .expect("issue mTLS bundle");
-        let untrusted_bundle =
-            issue_tls_bundle_from_seed([0x22; 32], &public_endpoint, 1_767_225_600, 365, true)
-                .expect("issue untrusted mTLS bundle");
+        let bundle = issue_tls_bundle_at(
+            &riffdb_config::SystemRandom::new(),
+            &public_endpoint,
+            1_767_225_600,
+            365,
+            true,
+        )
+        .expect("issue mTLS bundle");
+        let untrusted_bundle = issue_tls_bundle_at(
+            &riffdb_config::SystemRandom::new(),
+            &public_endpoint,
+            1_767_225_600,
+            365,
+            true,
+        )
+        .expect("issue untrusted mTLS bundle");
 
         let ca_cert = root.join("ca.pem");
         let server_cert = root.join("server.pem");
@@ -9014,8 +9155,8 @@ mod tests {
             TlsServerIdentity::parse("riffdbd").expect("riffdbd"),
             TlsServerIdentity::parse("127.0.0.1").expect("127.0.0.1"),
         ];
-        let bundle = riffdb_config::issue_tls_bundle_for_identities_from_seed(
-            [0x55; 32],
+        let bundle = riffdb_config::issue_tls_bundle_for_identities_at(
+            &riffdb_config::SystemRandom::new(),
             &identities,
             1_767_225_600,
             365,

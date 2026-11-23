@@ -134,3 +134,14 @@ message ControlSnapshotV1 {
   string snapshot_id = 2;
   ControlStateMachineV1 state = 3;
 }
+
+// The initial membership a joining node is started with (ADR-0393 decision
+// 5): the `member add` output, stored on first start once its cluster id and
+// the node's own record match the node's configuration. It is a local record,
+// never in the log. The node binds inbound control RPCs to it, serving only
+// appends and snapshot installs from its voters, until it first applies a
+// membership that records it; that transaction deletes this record.
+message ControlInitialMembershipV1 {
+  bytes cluster_id = 1;
+  ControlMembershipV1 membership = 2;
+}

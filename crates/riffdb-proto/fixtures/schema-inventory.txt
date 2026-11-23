@@ -636,6 +636,9 @@ messages
   riffdb.control.v1.ControlIdentityV1 fields=2
     1 node_id optional uint64
     2 cluster_id optional bytes
+  riffdb.control.v1.ControlInitialMembershipV1 fields=2
+    1 cluster_id optional bytes
+    2 membership optional .riffdb.control.v1.ControlMembershipV1
   riffdb.control.v1.ControlInstallSnapshotRequestV1 fields=3
     1 peer optional .riffdb.control.v1.ControlPeerV1
     2 vote optional .riffdb.control.v1.ControlVoteV1

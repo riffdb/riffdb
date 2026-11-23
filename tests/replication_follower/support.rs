@@ -38,6 +38,17 @@ impl Drop for ReservedPort {
     }
 }
 
+/// A port reserved beside the fixture's daemons, released on drop.
+#[allow(dead_code, reason = "used by the control-plane fixture only")]
+pub(super) struct ExtraPort(ReservedPort);
+
+#[allow(dead_code, reason = "used by the control-plane fixture only")]
+impl ExtraPort {
+    pub(super) const fn port(&self) -> u16 {
+        self.0.port
+    }
+}
+
 pub(super) struct Fixture {
     root: ScratchDir,
     primary: ReservedPort,
@@ -112,6 +123,31 @@ impl Fixture {
             fs::write(fixture.config(name), fixture.document(name)).unwrap();
         }
         fixture
+    }
+
+    /// Reserves one more loopback port for the fixture's lifetime, for a
+    /// listener beside a daemon's application listener.
+    #[allow(dead_code, reason = "used by the control-plane fixture only")]
+    pub(super) fn reserve_port(&self) -> ExtraPort {
+        let reservation_root = self
+            .root
+            .path()
+            .parent()
+            .expect("scratch parent")
+            .join("replication-process-port-reservations-v1");
+        let (listener, port) =
+            reserve_non_ephemeral_listener(&reservation_root, Some(self.primary.port));
+        drop(listener);
+        ExtraPort(port)
+    }
+
+    /// Writes `bytes` to `name` under the fixture root, readable only by the
+    /// owner, and returns its path.
+    #[allow(dead_code, reason = "used by the control-plane fixture only")]
+    pub(super) fn write_protected(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.root.path().join(name);
+        protected(&path, bytes);
+        path
     }
 
     pub(super) fn database(&self, name: &str) -> PathBuf {
