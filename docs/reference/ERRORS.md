@@ -42,22 +42,24 @@ check. On an authenticated RPC, an unauthenticated caller receives
 `UNAUTHENTICATED`: the server verifies the bearer credential before it reads
 the `grpc-timeout` header or decodes the body, so a caller without a valid
 credential cannot use this error to test whether a body or header is valid.
-This covers the application session, replication, and `CreateCapability` with
-a bearer credential. The limits are these:
+This covers the application session, replication, and `CreateCapability`.
+Bootstrap `CreateCapability` authenticates by checking the loopback peer and
+the canonical form of the bootstrap token, and both checks run before the body
+is decoded. A bootstrap whose token does not match an earlier completed
+bootstrap still receives the typed bootstrap-conflict result.
 
-- `Health` without a `request_id` is the unauthenticated liveness probe. It
-  decodes its body without a credential, so a corrupt `Health` body gets this
-  error whether or not the caller is authenticated, and the probe ignores
-  `grpc-timeout`.
-- Bootstrap `CreateCapability` has no earlier credential to verify: its
-  loopback token becomes the first capability's credential. Before decoding
-  the body, the server checks the loopback peer and the token's form.
-- `RestoreOfflineBackup` and `RestoreArchivedBackup` require a credential to
-  be present before decoding, then verify it on the path the body selects: a
-  ready database, a restore retry admitted only for its exact interrupted
-  input, or recovery mode, which never authenticates against current state.
-  A request that presents a credential is therefore validated before that
-  credential is verified.
+`Health` without a `request_id` is the unauthenticated liveness probe and the
+one permanent exception. It decodes its body without a credential, so a
+corrupt `Health` body gets this error whether or not the caller is
+authenticated, and the probe ignores `grpc-timeout`.
+
+In this release `RestoreOfflineBackup` and `RestoreArchivedBackup` are
+temporarily outside this ordering. They refuse a missing credential with
+`UNAUTHENTICATED` before decoding, but the body selects how a presented
+credential is verified: a ready database, a restore retry admitted only for
+its exact interrupted input, or recovery mode, which never authenticates
+against current state. A restore request that presents a credential is
+therefore validated before that credential is verified.
 
 `RDB-REP-0101` is the registered follower-mode refusal (`follower_mode` on the
 legacy envelope), with `FAILED_PRECONDITION` transport status and

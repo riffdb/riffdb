@@ -38889,8 +38889,10 @@ work_packages:
       session and replication RPCs, returns the one fixed Validation error (one InvalidValue
       issue, root path) from structural_validation_status(). On an authenticated RPC the
       credential is verified before grpc-timeout is parsed or the body decoded, including
-      replication; the unauthenticated Health probe, bootstrap CreateCapability and the two
-      restore RPCs examine the body first, as docs/reference/ERRORS.md states. riffdb.app.v1 RPCs keep
+      replication and bootstrap CreateCapability (whose authentication is the loopback peer
+      and canonical token form, both before decoding, per the maintainer's 2026-11-23
+      ruling). The unauthenticated Health probe is the one permanent exception, and the two
+      restore RPCs are a known limitation, as docs/reference/ERRORS.md states. riffdb.app.v1 RPCs keep
       their InvalidRequest envelope byte for byte.
     decisions_taken:
     - The maintainer approved on 2026-11-22 widening WP-990's allowed_paths by exactly one
@@ -38913,7 +38915,9 @@ work_packages:
       unchanged.
     - Pre-admission reads the transport peer for the bootstrap check by cloning the HTTP
       request extensions into a probe tonic::Request (http_peer), so bootstrap
-      CreateCapability can check the loopback peer and token form before decoding.
+      CreateCapability checks the loopback peer and token form before decoding. The
+      maintainer ruled on 2026-11-23 that this meets decision 4. BootstrapConflict stays the
+      typed commit-time outcome for a token that does not match a completed bootstrap.
     - Maintainer ruling 2026-11-22, decision 4 everywhere. StreamChangelog and
       RequestReplicationEpochVote authenticate fully in pre-admission and validate shape
       after. The riffdb-server unit test that pinned shape-before-credentials now cites
@@ -38933,16 +38937,14 @@ work_packages:
       the same pre-admission path; a succeeding WatchNamedQuery control would need a live
       query module, which no budget fixture defines.
     hazards:
-    - Open, awaiting the maintainer, the restore RPCs. Which authenticator applies, and
-      whether any may run, depends on the operation id and input hash in the body. A retry
-      authenticator is scoped to the exact interrupted input, and recovery mode must not
-      authenticate against current state. Verifying before decoding needs those values
-      outside the body, a public-surface change.
-    - Open, awaiting the maintainer, bootstrap CreateCapability. There is no stored digest
-      before bootstrap; the loopback token becomes the first capability's credential, and its
-      pre-decode checks are the loopback peer and canonical form. After a bootstrap commits,
-      a mismatched token is answered at commit with the typed BootstrapConflict replay
-      outcome, not UNAUTHENTICATED.
+    - Known limitation (maintainer ruling 2026-11-23), the restore RPCs. They refuse a
+      missing credential before decoding, but the operation id, input hash and backup name in
+      the body select which authenticator applies. A retry authenticator is scoped to the
+      exact interrupted input, and recovery mode must not authenticate against current state.
+      So a presented credential is verified after the body is validated. Follow-up is the
+      restore-selector package, ADR pending, which matches a restore-selector metadata
+      entry before decoding and depends on WP-990. The docs name the restore RPCs as
+      temporarily outside decision 4.
     - Raw gRPC callers that matched the old messages "invalid protobuf message" or "request
       failed structural validation" break; the release notes state this.
 

@@ -316,11 +316,13 @@ are not part of the `v0.2.5` artifacts.
   parsing `grpc-timeout`, where it previously parsed the header first.
   `CreateCapability` with a bearer credential now verifies it before decoding
   the body, and the replication RPCs verify the credential before reading the
-  body. The unauthenticated `Health` probe, bootstrap `CreateCapability`
-  (whose token has no earlier credential to verify), and the restore RPCs
-  (whose body selects how the credential is verified) still examine the body
-  before verifying a presented credential,
-  as `docs/reference/ERRORS.md` describes. No proto, stored byte, or registry
+  body. Bootstrap `CreateCapability` checks the loopback peer and the token's
+  canonical form before decoding. The unauthenticated `Health` probe is the
+  one permanent exception. Known limitation: `RestoreOfflineBackup` and
+  `RestoreArchivedBackup` refuse a missing credential before decoding but
+  still validate the body before verifying a presented credential, because
+  the body selects how it is verified, as `docs/reference/ERRORS.md`
+  describes. No proto, stored byte, or registry
   value changes (ADR-0391). See `docs/reference/ERRORS.md`.
 
 ## Product Binaries
