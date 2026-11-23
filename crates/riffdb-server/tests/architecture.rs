@@ -425,20 +425,55 @@ fn cryptography_is_nameable_only_by_reviewed_transport_manifests_and_server_sour
     let config_root = workspace.join("crates").join("riffdb-config");
     let manifest = std::fs::read_to_string(config_root.join("Cargo.toml"))
         .expect("read riffdb-config manifest");
+    assert_eq!(config_manifest_violations(&manifest), Vec::<String>::new());
+    for (path, source) in rust_sources(&config_root.join("src")) {
+        assert_eq!(
+            config_source_violations(&source),
+            Vec::<String>::new(),
+            "riffdb-config source {}",
+            path.display()
+        );
+    }
+}
+
+/// The one ring declaration riffdb-config's manifest may carry.
+const CONFIG_RING_DEPENDENCY: &str = "ring = { version = \"=0.17.14\", default-features = false }";
+
+/// The ring paths riffdb-config's source may name (ADR-0393 decision 11).
+const CONFIG_RING_PATHS: [&str; 7] = [
+    "ring::rand::SystemRandom",
+    "ring::rand::SecureRandom",
+    "ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING",
+    "ring::signature::EcdsaKeyPair",
+    "ring::signature::KeyPair",
+    "ring::digest::digest",
+    "ring::digest::SHA256",
+];
+
+/// What riffdb-config's manifest names of the TLS stack beyond its one
+/// reviewed ring dependency. Dev-dependencies may name the verifier tests
+/// check issued chains with, and tool metadata only names those.
+fn config_manifest_violations(manifest: &str) -> Vec<String> {
+    let mut violations = Vec::new();
     let mut section = "";
     let mut ring_declared = 0_usize;
     for line in manifest.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            section = trimmed;
+        if trimmed.starts_with('#') {
             continue;
         }
-        // Tests may verify issued chains with the TLS stack's own verifier,
-        // and tool metadata only names those test dependencies.
-        if trimmed.starts_with('#')
-            || section.ends_with("dev-dependencies]")
-            || section.starts_with("[package.metadata.")
-        {
+        let compact = trimmed.replace([' ', '\t'], "");
+        if compact.contains("package=\"ring\"") || compact.contains("package='ring'") {
+            violations.push(format!("{section} renames ring: {trimmed}"));
+        }
+        if trimmed.starts_with('[') {
+            section = trimmed;
+            if compact.ends_with(".ring]") || compact.contains(".ring.") {
+                violations.push(format!("ring declared by table: {trimmed}"));
+            }
+            continue;
+        }
+        if section.ends_with("dev-dependencies]") || section.starts_with("[package.metadata.") {
             continue;
         }
         for forbidden in [
@@ -449,58 +484,132 @@ fn cryptography_is_nameable_only_by_reviewed_transport_manifests_and_server_sour
             "aws-lc",
             "native-tls",
         ] {
-            assert!(
-                !trimmed.contains(forbidden),
-                "riffdb-config manifest {section} names `{forbidden}`"
-            );
+            if trimmed.contains(forbidden) {
+                violations.push(format!("{section} names `{forbidden}`"));
+            }
         }
         if trimmed.starts_with("ring") {
-            assert_eq!(
-                (section, trimmed),
-                (
-                    "[dependencies]",
-                    "ring = { version = \"=0.17.14\", default-features = false }"
-                ),
-                "riffdb-config declares ring only as its reviewed dependency"
-            );
-            ring_declared += 1;
+            if (section, trimmed) == ("[dependencies]", CONFIG_RING_DEPENDENCY) {
+                ring_declared += 1;
+            } else {
+                violations.push(format!("{section} declares ring as `{trimmed}`"));
+            }
         }
     }
-    assert_eq!(ring_declared, 1);
-    const RING_PATHS: [&str; 7] = [
-        "ring::rand::SystemRandom",
-        "ring::rand::SecureRandom",
-        "ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING",
-        "ring::signature::EcdsaKeyPair",
-        "ring::signature::KeyPair",
-        "ring::digest::digest",
-        "ring::digest::SHA256",
-    ];
-    let path_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b':';
-    for (path, source) in rust_sources(&config_root.join("src")) {
-        for forbidden in ["rustls::", "tokio_rustls::", "webpki::"] {
-            assert!(
-                !source.contains(forbidden),
-                "riffdb-config source {} named `{forbidden}`",
-                path.display()
-            );
+    if ring_declared != 1 {
+        violations.push(format!("ring declared {ring_declared} times"));
+    }
+    violations
+}
+
+/// What riffdb-config's source names of the TLS stack beyond
+/// [`CONFIG_RING_PATHS`]: any other ring path, a grouped or glob import, a
+/// leading-`::` path, or an alias of the crate.
+fn config_source_violations(source: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    for forbidden in ["rustls::", "tokio_rustls::", "webpki::"] {
+        if source.contains(forbidden) {
+            violations.push(format!("names `{forbidden}`"));
         }
-        let bytes = source.as_bytes();
-        for (at, _) in source.match_indices("ring::") {
-            if at > 0 && path_byte(bytes[at - 1]) {
-                continue;
-            }
-            let end = bytes[at..]
-                .iter()
-                .position(|byte| !path_byte(*byte))
-                .map_or(bytes.len(), |length| at + length);
-            let named = &source[at..end];
-            assert!(
-                RING_PATHS.contains(&named),
-                "riffdb-config source {} names `{named}`; only {RING_PATHS:?} are reviewed",
-                path.display()
-            );
+    }
+    let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let path_byte = |byte: u8| identifier(byte) || byte == b':';
+    let bytes = source.as_bytes();
+    for (at, _) in source.match_indices("ring") {
+        let end = at + "ring".len();
+        if bytes.get(end).copied().is_some_and(identifier) {
+            continue;
         }
+        // `String`, or `module::ring` under some other path, is not the
+        // crate; `::ring` and a bare `ring` are.
+        let before = &bytes[..at];
+        let qualified = before.ends_with(b"::");
+        let owner = if qualified {
+            &before[..before.len() - 2]
+        } else {
+            before
+        };
+        if owner.last().copied().is_some_and(identifier) {
+            continue;
+        }
+        if !qualified && before.last().copied().is_some_and(|byte| byte == b':') {
+            continue;
+        }
+        let rest = source[end..].trim_start();
+        if rest.starts_with("as ") || rest.starts_with("as\t") || rest.starts_with("as\n") {
+            violations.push(format!(
+                "aliases ring: `ring {}`",
+                &rest[..rest.len().min(16)]
+            ));
+            continue;
+        }
+        if !source[end..].starts_with("::") {
+            continue;
+        }
+        let path_end = bytes[at..]
+            .iter()
+            .position(|byte| !path_byte(*byte))
+            .map_or(bytes.len(), |length| at + length);
+        let named = &source[at..path_end];
+        if qualified || !CONFIG_RING_PATHS.contains(&named) {
+            violations.push(format!(
+                "names `{}{named}`",
+                if qualified { "::" } else { "" }
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn the_riffdb_config_ring_allow_list_refuses_every_bypass() {
+    let reviewed = "[package]\nname = \"riffdb-config\"\n\n[dependencies]\n\
+        ring = { version = \"=0.17.14\", default-features = false }\n\n\
+        [dev-dependencies]\nrustls-webpki = { version = \"=0.103.16\" }\n";
+    assert_eq!(config_manifest_violations(reviewed), Vec::<String>::new());
+    for bypass in [
+        // A rename of ring under another name.
+        "[dependencies]\nring = { version = \"=0.17.14\", default-features = false }\n\
+         crypto = { version = \"=0.17.14\", package = \"ring\" }\n",
+        // ring as a table.
+        "[dependencies.ring]\nversion = \"=0.17.14\"\n",
+        // ring outside [dependencies].
+        "[dependencies]\nring = { version = \"=0.17.14\", default-features = false }\n\
+         [target.'cfg(unix)'.dependencies]\nring = { version = \"=0.17.14\" }\n",
+        "[dependencies]\nring = { version = \"=0.17.14\", default-features = false }\n\
+         [build-dependencies]\nring = { version = \"=0.17.14\" }\n",
+        // Another feature set.
+        "[dependencies]\nring = { version = \"=0.17.14\" }\n",
+        // The TLS stack itself.
+        "[dependencies]\nring = { version = \"=0.17.14\", default-features = false }\n\
+         rustls = { version = \"=0.23.46\" }\n",
+    ] {
+        assert!(
+            !config_manifest_violations(bypass).is_empty(),
+            "manifest bypass accepted:\n{bypass}"
+        );
+    }
+
+    let reviewed = "use ring::rand::SystemRandom;\nuse ring::signature::KeyPair as _;\n\
+        let digest = ring::digest::digest(&ring::digest::SHA256, key);\n\
+        let text = String::with_capacity(8);\nlet spring = 1;\nmod_ring::helper();\n";
+    assert_eq!(config_source_violations(reviewed), Vec::<String>::new());
+    for bypass in [
+        "use ::ring::aead::LessSafeKey;",
+        "let key = ::ring::rand::SystemRandom::new();",
+        "use ring as crypto;",
+        "extern crate ring as crypto;",
+        "use ::ring as crypto;",
+        "use ring::{aead, rand};",
+        "use ring::rand::*;",
+        "use ring::aead::LessSafeKey;",
+        "let pair = ring::agreement::EphemeralPrivateKey::generate;",
+        "use rustls::ClientConfig;",
+    ] {
+        assert!(
+            !config_source_violations(bypass).is_empty(),
+            "source bypass accepted: {bypass}"
+        );
     }
 }
 
