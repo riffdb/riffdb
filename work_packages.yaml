@@ -37632,7 +37632,7 @@ work_packages:
   name: Catalog V3 replication, fence and demotion
   tier: guarantee
   depends_on: [WP-965]
-  objective: Implement ADR-0384 decisions 3 and 4 behind the V3 leg configuration. Registration, bootstrap transfer, stream, follower restart, primary fence and demotion work between catalog V3 nodes with revision-2 records; the catalog-version negotiation is not yet removed. Removes every replication test from the V3 pending list.
+  objective: Implement ADR-0384 decisions 3 and 4 behind the V3 leg configuration. Registration, bootstrap transfer, stream, follower restart and primary fence work between catalog V3 nodes with revision-2 records; demotion moved to WP-968 with the V3 switchover (ADR-0395) whose anchor it decodes; the catalog-version negotiation is not yet removed. Removes every replication test from the V3 pending list except the switchover and demotion tests that WP-968 owns.
   requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-003]
   required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -37649,7 +37649,7 @@ work_packages:
   - scripts/**
   deliverables:
   - Registration, bootstrap materialization and follower apply on V3, with the four source namespaces and the catalog facts transferred.
-  - Fence plan, state, proof and transaction and both demotion cutovers on revision-2 records.
+  - Fence plan, state, proof and transaction on revision-2 records.
   - Real-daemon follower tests passing on the V3 leg.
   - A frozen V3 bootstrap vector.
   acceptance_commands:
@@ -37658,7 +37658,7 @@ work_packages:
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: A catalog V3 primary and follower replicate, fence, demote and re-attach with real daemons, and no replication test remains pending.
+  exit_gate: A catalog V3 primary and follower register, bootstrap, replicate, restart and fence with real daemons, and no replication test remains pending other than the switchover and demotion tests in WP-968's section.
   standing_design_tests:
     interface_safety: No configuration or handshake field lets a peer choose a catalog.
     scale: Bootstrap and stream bounds are unchanged.
@@ -37746,8 +37746,8 @@ work_packages:
   name: Catalog V3 promotion with inheritance and retirement
   tier: guarantee
   depends_on: [WP-966, WP-967, WP-952]
-  objective: Implement ADR-0384 decision 5 for promotion, behind the V3 leg configuration. Promotion writes revision-2 records, the item sequence of ADR-0326 decision 15 as amended by ADR-0395 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary. Wires WP-952's retirement into V3 promotion completion and proves ADR-0379's behaviour with real daemons (PRT-002 to PRT-005). Empties the V3 pending list.
-  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, REP-011, CVT-015, PRJ-004, CVT-005, PRT-002, PRT-003, PRT-004, PRT-005]
+  objective: Implement ADR-0384 decision 5 for promotion and both demotion cutovers (moved from WP-966 on 2026-11-24, since demotion decodes the V3 switchover anchor), behind the V3 leg configuration. Promotion writes revision-2 records, the item sequence of ADR-0326 decision 15 as amended by ADR-0395 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary. Wires WP-952's retirement into V3 promotion completion and proves ADR-0379's behaviour with real daemons (PRT-002 to PRT-005). Empties the V3 pending list.
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, REP-011, CVT-015, PRJ-004, CVT-003, CVT-005, PRT-002, PRT-003, PRT-004, PRT-005]
   required_adrs: [ADR-0384, ADR-0379, ADR-0324, ADR-0325, ADR-0326, ADR-0353, ADR-0395]
   allowed_paths:
   - work_packages.yaml
@@ -37763,6 +37763,7 @@ work_packages:
   - scripts/**
   deliverables:
   - Promotion cutover, current-record discovery and reconciliation on V3.
+  - Both demotion cutovers on revision-2 records, with real daemons that switch over, demote and re-attach on the V3 leg (CVT-003's demote and re-attach clause).
   - The retirement record accepted for a V3 lineage, with frozen vectors unchanged.
   - Real-daemon promotion, promoted-restart and online-migration tests passing on the V3 leg, including retirement as the last step, crash around it, restart with and without the ledger, the lost-receipt finding and a same-operation re-apply on primary and follower.
   - An empty V3 pending list.
@@ -37772,7 +37773,7 @@ work_packages:
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: A catalog V3 follower is promoted, retired, restarted and completes an online contract migration, and the V3 pending list is empty.
+  exit_gate: A catalog V3 follower is promoted, retired, restarted and completes an online contract migration, a V3 primary switches over, demotes and re-attaches with real daemons, and the V3 pending list is empty.
   standing_design_tests:
     interface_safety: No surface requests, skips or forges a promotion step.
     scale: One fixed-size inheritance fact per promotion.
