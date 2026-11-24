@@ -383,6 +383,18 @@ Pending-idempotency mutations may only delete that command's identity. Followers
 also join entity, chain-head and epoch transitions to their exact logical prior
 rows, including earlier commands in the same group. Retained-segment decoding
 checks known intra-segment predecessors and their raw mutation preconditions.
+
+The registry also registers service audit record V5 (tag 22, revision 5),
+command capsule V8 (tag 54, revision 7) and command segment V7 (tag 55,
+revision 7) for saga compensation authority (`ADR-0381`). Audit V5 carries
+the operator abandon target. Capsule V8 is capsule V7 plus one audit
+discriminator naming the saga, step, pinned capability and its revision, and
+it is written only for a pinned compensating commit, which exists only on a
+catalog V3 store. Every other command keeps its earlier capsule and segment
+identity byte for byte. A V8 capsule without the discriminator, an earlier
+identity carrying one, and an unknown later field are refused rather than
+ignored. The registry digest changes as above, with the same consequence for
+databases and backups carrying the previous marker.
 A wrong nested record type is corruption, never a legacy-format fallback.
 Secondary-index prefix puts also bind their typed key and schema to the command
 and require the exact owning partition/index epoch. Available prior index rows

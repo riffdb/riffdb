@@ -970,6 +970,22 @@ mod tests {
                 ServiceAuditTargetMap::resolve_command_outcome(lineage.clone(), command_id)
                     .expect("canonical targets"),
             ),
+            (
+                ServiceOperationV1::AbandonSaga,
+                ServiceAuditTargetsV1::new([ServiceAuditTargetV1::SagaAbandon(
+                    riffdb_types::SagaAbandonAuditTargetV1::new(
+                        riffdb_types::SagaId::from_bytes([
+                            0x01, 0x8f, 0x0f, 0x8b, 0x7c, 0x6d, 0x7e, 0x31, 0x8a, 0x4f, 0, 0, 0, 0,
+                            0x02, 0x6c,
+                        ])
+                        .expect("saga id"),
+                        "operator accepted the effects",
+                        vec![0],
+                    )
+                    .expect("abandon target"),
+                )])
+                .expect("canonical targets"),
+            ),
         ];
 
         let public_operations = ServiceOperationV1::ALL
@@ -988,7 +1004,7 @@ mod tests {
         let expected_nonempty_lengths = [
             0, 2, 1, 0, 1, 2, 1, 2, 2, 2, 2, 1, 0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1,
             1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1,
-            1, 0, 1, 1,
+            1, 0, 1, 1, 1,
         ];
         assert_eq!(
             mapped.each_ref().map(|(_, targets)| targets.len()),

@@ -38,7 +38,9 @@ use riffdb_types::{AggregateTypeId, PartitionKeyBuilder};
 /// `ADR-0381` stuck reasons are reachable at the public boundary:
 /// `CompensationProbe` undoes step 1 against an account the caller names
 /// (another organization, or a missing account), and `NoHandlerProbe` has an
-/// effectful step that declares no compensation.
+/// effectful step that declares no compensation. No transition of its plan
+/// compensates (the compiler requires a handler wherever one does), so only a
+/// cancel reaches the `NoHandler` park.
 const PROBE_SAGAS: &str = r#"  saga CompensationProbe {
     partition_by org_a
     input request_id: string<128>
@@ -95,7 +97,7 @@ const PROBE_SAGAS: &str = r#"  saga CompensationProbe {
     step credit_b {
       command CreditAccount(req_b, org_b, account_b, delta_b)
       on Credited (effectful) => complete NoHandlerCompleted { balance_b: credit_b.balance }
-      on AccountMissing (no_effect) => compensate NoHandlerMissingB {}
+      on AccountMissing (no_effect) => abort_uncompensated NoHandlerMissingB {}
     }
   }
 
@@ -502,8 +504,170 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
         non_success_compensation_parks_and_abandon_records_the_step(&mut fixture).await?;
     }
 
+    eprintln!("[saga_authority_boundary] scenarios passed; stopping the server");
     drop(fixture);
     server.shutdown()?;
+    #[cfg(riffdb_catalog_v3_leg)]
+    assert_saga_audit_rows(ws)?;
+    Ok(())
+}
+
+/// Reads every service-audit record from the stopped server's database.
+#[cfg(riffdb_catalog_v3_leg)]
+fn stopped_service_audits(
+    ws: &TestWorkspace,
+) -> TestResult<Vec<riffdb_storage_api::StoredServiceAuditRecordV1>> {
+    use riffdb_storage_api::{
+        AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
+        EvidencePageLimit, ReadableCapabilityDigestInventory, ReadableDigestKey,
+        ReadableIdempotencyDigestInventory, StartupValidationInputs, StorageScanLimit,
+        StoredAdministrationAuditRecordV1, StructuralEvidenceCursor, StructuralEvidenceOpen as _,
+        StructuralEvidencePage, StructuralEvidenceSession as _, StructuralOpenOutcome,
+    };
+    use riffdb_types::{DigestKeyId, Timestamp};
+
+    let key = || -> TestResult<ReadableDigestKey> {
+        Ok(ReadableDigestKey::v1(
+            DigestKeyId::new(1).ok_or("digest key id")?,
+        ))
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(i64::try_from(now)?, 0)?,
+        ReadableCapabilityDigestInventory::new(vec![key()?])?,
+        ReadableIdempotencyDigestInventory::new(vec![key()?])?,
+    );
+    let store = riffdb_storage_redb::RedbStore::open(&ws.database_path)?;
+    let mut session = store.begin_structural_evidence(inputs)?;
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    let end = loop {
+        match session.read_structural_evidence(cursor, EvidencePageLimit::new(64).ok_or("page")?)? {
+            StructuralEvidencePage::Page { next, .. } => cursor = next,
+            StructuralEvidencePage::ExactEnd(end) => break end,
+        }
+    };
+    let (_, historical) = riffdb_catalog::validate_catalog_history(&mut session)?.into_parts();
+    let StructuralOpenOutcome::Clean(opened) = session.finish(end, historical)? else {
+        return Err("a current store needs no migration".into());
+    };
+    let ports = opened
+        .into_parts()
+        .3
+        .into_operational_after_catalog_validation()?;
+    ports.wait_for_exact_locator_fixture_completion()?;
+    let mut after = None;
+    let mut service = Vec::new();
+    // Bounded: this store holds at most a few thousand administration records.
+    for _ in 0..256 {
+        let request =
+            AdministrationAuditScanRequest::new(after, StorageScanLimit::new(128).ok_or("limit")?);
+        let (records, next) = match ports.scan_administration_audit(request)? {
+            AdministrationAuditScan::Page {
+                records,
+                next_after,
+            } => (records, Some(next_after)),
+            AdministrationAuditScan::ExactEnd { records } => (records, None),
+        };
+        service.extend(records.into_iter().filter_map(|item| match item.value() {
+            StoredAdministrationAuditRecordV1::Service(record) => Some(record.clone()),
+            _ => None,
+        }));
+        match next {
+            Some(next) => after = Some(next),
+            None => return Ok(service),
+        }
+    }
+    Err("the administration audit stream ends within its bound".into())
+}
+
+/// `ADR-0381` decisions 9 and 10 at the durable boundary: each abandon is one
+/// audited Started and Succeeded pair naming the saga, the reason and the
+/// uncompensated steps, a refused or replayed abandon writes no Succeeded
+/// row, and every pinned compensating commit's audit rows carry the
+/// discriminator naming its saga, step, capability and revision.
+#[cfg(riffdb_catalog_v3_leg)]
+fn assert_saga_audit_rows(ws: &TestWorkspace) -> TestResult<()> {
+    use riffdb_types::{
+        ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetV1, ServiceOperationV1,
+    };
+
+    let records = stopped_service_audits(ws)?;
+    for (saga, uncompensated) in [(620_u32, vec![0_u16]), (621, vec![0]), (622, vec![0])] {
+        let saga_id = uuid_bytes_for_saga(&uuid_str(saga));
+        let abandons = records
+            .iter()
+            .filter(|record| record.operation() == ServiceOperationV1::AbandonSaga)
+            .filter(|record| {
+                record.targets().as_slice().iter().any(|target| {
+                    matches!(target, ServiceAuditTargetV1::SagaAbandon(abandon)
+                        if abandon.saga_id().as_bytes() == &saga_id)
+                })
+            })
+            .collect::<Vec<_>>();
+        let phases = abandons
+            .iter()
+            .map(|record| record.phase())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            phases,
+            [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
+            "saga {saga}: one audited abandon; the replay writes nothing"
+        );
+        assert_eq!(abandons[0].request_id(), abandons[1].request_id());
+        assert_eq!(abandons[0].targets(), abandons[1].targets());
+        let [ServiceAuditTargetV1::SagaAbandon(target)] = abandons[1].targets().as_slice() else {
+            return Err(format!("saga {saga}: abandon audit has one saga target").into());
+        };
+        assert_eq!(
+            target.reason(),
+            "operator accepted the uncompensated effects"
+        );
+        assert_eq!(target.uncompensated_steps(), uncompensated.as_slice());
+        assert!(abandons[1].principal().is_some(), "the operator is named");
+    }
+
+    let compensations = records
+        .iter()
+        .filter(|record| record.operation() == ServiceOperationV1::ExecuteCommand)
+        .filter_map(|record| {
+            record
+                .targets()
+                .as_slice()
+                .iter()
+                .find_map(|target| match target {
+                    ServiceAuditTargetV1::SagaCompensation(value) => Some((record, value)),
+                    _ => None,
+                })
+        })
+        .collect::<Vec<_>>();
+    let committed = compensations
+        .iter()
+        .filter(|(record, _)| record.phase() == ServiceAuditPhaseV1::Succeeded)
+        .collect::<Vec<_>>();
+    assert!(
+        !committed.is_empty(),
+        "a pinned compensating commit is audited with its discriminator"
+    );
+    for (record, target) in committed {
+        assert!(matches!(record.link(), ServiceAuditLinkV1::Command { .. }));
+        let principal = record.principal().ok_or("compensation audit principal")?;
+        assert_eq!(principal.capability_id(), target.capability_id());
+        assert_eq!(
+            principal.capability_revision(),
+            target.capability_revision()
+        );
+        assert!(
+            compensations.iter().any(|(started, same)| {
+                started.phase() == ServiceAuditPhaseV1::Started
+                    && started.request_id() == record.request_id()
+                    && same == target
+            }),
+            "the Started row carries the same discriminator"
+        );
+    }
     Ok(())
 }
 
@@ -1699,6 +1863,26 @@ async fn admit_probe(
     Ok(())
 }
 
+/// Submits the forward step command the barrier detached before the saga
+/// parked. Cancel dropped that step and the saga is now `CompensationFailed`,
+/// so its retained authority no longer admits the late command: it is refused
+/// before the commit coordinator and the dropped step never takes effect.
+#[cfg(riffdb_catalog_v3_leg)]
+async fn submit_dropped_detached_step(fixture: &Fixture<'_>, saga_id: &str) -> TestResult<()> {
+    fixture.barrier.submit_detached_forward_step(saga_id, 1);
+    fixture
+        .barrier
+        .wait_forward_step_result(saga_id, 1, "other")
+        .await?;
+    assert!(
+        !fixture
+            .barrier
+            .forward_step_reported(saga_id, 1, "committed"),
+        "the dropped step's late command must never commit"
+    );
+    Ok(())
+}
+
 /// Calls the administration `AbandonSaga` RPC.
 #[cfg(riffdb_catalog_v3_leg)]
 async fn abandon(
@@ -1712,7 +1896,7 @@ async fn abandon(
         &fixture
             .ws
             .tls_config()
-            .map_err(|_| riffdb_client_rust::ClientError::InvalidInput)?,
+            .map_err(|_| riffdb_client_rust::ClientError::ConnectionFailure)?,
     )
     .await?;
     client
@@ -1900,7 +2084,7 @@ async fn cancel_with_no_handler_parks_no_handler_and_abandon_ends_it(
         stuck
             .diagnostic_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("NoHandler")),
+            .is_some_and(|reason| reason.contains("no_handler")),
         "the saga must name its stuck reason: {stuck:?}"
     );
     // Resume of NoHandler changes nothing.
@@ -1914,6 +2098,7 @@ async fn cancel_with_no_handler_parks_no_handler_and_abandon_ends_it(
         (ClientSagaStatus::CompensationFailed, stuck.revision)
     );
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 31);
+    submit_dropped_detached_step(fixture, &saga_id).await?;
     abandon_parked_saga(fixture, &saga_id, &owner, 7_110, &[0]).await?;
     assert_eq!(
         fixture.balance(ORG_A, 1).await?,
@@ -1976,7 +2161,7 @@ async fn denied_compensation_parks_and_resume_retries_the_same_identity(
         stuck
             .diagnostic_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("DeniedUnderPin")),
+            .is_some_and(|reason| reason.contains("denied_under_pin")),
         "{stuck:?}"
     );
 
@@ -1999,7 +2184,7 @@ async fn denied_compensation_parks_and_resume_retries_the_same_identity(
         restuck
             .diagnostic_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("DeniedUnderPin")),
+            .is_some_and(|reason| reason.contains("denied_under_pin")),
         "{restuck:?}"
     );
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 33);
@@ -2058,10 +2243,11 @@ async fn non_success_compensation_parks_and_abandon_records_the_step(
         stuck
             .diagnostic_reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("OutcomeNotSuccess")),
+            .is_some_and(|reason| reason.contains("outcome_not_success")),
         "{stuck:?}"
     );
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 35);
+    submit_dropped_detached_step(fixture, &saga_id).await?;
     abandon_parked_saga(fixture, &saga_id, &owner, 7_130, &[0]).await?;
     Ok(())
 }

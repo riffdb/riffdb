@@ -3367,8 +3367,9 @@ async fn advance_saga_step(
                     } else {
                         let reason = if current.row_format() == SagaRowFormatV1::V2 {
                             format!(
-                                "compensation of step {} cannot proceed: OutcomeNotSuccess: outcome {}",
+                                "compensation of step {} cannot proceed: {}: outcome {}",
                                 step_index,
+                                SagaCompensationStuckReasonV1::OutcomeNotSuccess.as_str(),
                                 outcome_schema.name()
                             )
                         } else {

@@ -100,6 +100,8 @@ fn saga_row(
         now,
     )
     .unwrap()
+    .with_row_format(super::saga_journal::store_row_format())
+    .unwrap()
 }
 
 /// The saga as its executor leaves it with step 0 pending.

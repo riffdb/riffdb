@@ -91,11 +91,12 @@ Starts and manages compiled multi-step durable sagas
 Usage: riffdb saga [OPTIONS] <COMMAND>
 
 Commands:
-  start   Start or idempotently replay a compiled saga instance
-  get     Read the durable status and step ledger of a saga instance
-  await   Wait up to a bounded window (`<= 30000ms`) for a saga instance to complete or block
-  cancel  Request explicit cancellation and reverse LIFO compensation of a saga instance
-  resume  Resume a blocked or failed saga instance with fresh capability authority
+  start    Start or idempotently replay a compiled saga instance
+  get      Read the durable status and step ledger of a saga instance
+  await    Wait up to a bounded window (`<= 30000ms`) for a saga instance to complete or block
+  cancel   Request explicit cancellation and reverse LIFO compensation of a saga instance
+  resume   Resume a blocked or failed saga instance with fresh capability authority
+  abandon  Operator only: end a `CompensationFailed` saga as `AbortedUncompensated`, recording the reason and the steps left uncompensated. Requires an unscoped orchestrator of the saga's role; runs no command
 
 Options:
       --config <PATH>
@@ -1168,6 +1169,42 @@ Options:
       --tls-client-cert <PATH>
       --tls-client-key <PATH>
   -h, --help                               Print help
+```
+
+#### `riffdb saga abandon`
+
+```text
+Operator only: end a `CompensationFailed` saga as `AbortedUncompensated`, recording the reason and the steps left uncompensated. Requires an unscoped orchestrator of the saga's role; runs no command
+
+Usage: riffdb saga abandon [OPTIONS] --saga-id <SAGA_ID> --reason <REASON>
+
+Options:
+      --config <PATH>
+
+      --saga-id <SAGA_ID>
+          Target UUIDv7 saga identifier
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+
+      --reason <REASON>
+          Why the uncompensated effects are accepted (1 to 1024 bytes)
+      --database <DATABASE>
+
+      --output <human|json|json-v2>
+          [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+
+      --credential-file <PATH>
+
+      --tls-trust-root <PATH>
+
+      --tls-server-name <SERVER_NAME>
+
+      --tls-client-cert <PATH>
+
+      --tls-client-key <PATH>
+
+  -h, --help
+          Print help
 ```
 
 #### `riffdb outbox archive`

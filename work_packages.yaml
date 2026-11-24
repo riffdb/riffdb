@@ -36901,6 +36901,42 @@ work_packages:
   - Abandon is reachable by a scoped principal or for a saga that can still compensate.
   - The running server decodes an old-format saga row or treats one as absent.
   - The saga conversion runs anywhere but second on the WP-956 host, or advances the format writer itself.
+  closure:
+    status: complete
+    completed_at: '2026-11-24'
+    requirements_satisfied: [SEC-001, WF-005, WF-013, REC-001, TXN-042, SGC-001, SGC-002,
+      SGC-003, SGC-004, SGC-005, SGC-006, SGC-007, SGC-008, SGC-009, SGC-010, SGC-011, WF-015]
+    evidence: ./scripts/acceptance --wp WP-954 and ./scripts/check-catalog-v3-leg; the
+      multi_version_coexistence binary passes on both legs, and on the catalog V3 leg
+      tests/service/saga_authority_boundary.rs drives the real daemon through NoHandler,
+      DeniedUnderPin and OutcomeNotSuccess parks, operator AbandonSaga (refused while
+      compensation can run, idempotent on replay) and then reads the stopped store's
+      service audit, which holds one Started and Succeeded AbandonSaga pair per abandoned
+      saga with its reason and uncompensated steps, and compensating commits whose audit
+      rows carry the capsule V8 discriminator naming the pinned capability. The NoHandler
+      regression was RED with the park disabled (the cancelled saga stayed Compensating)
+      and is GREEN with it. tests/storage_recovery/v3_saga_compensation_crash.rs cuts a
+      pinned compensating commit and an abandon before and after the engine commit, after
+      acknowledgement and (abandon) inside the journal checkpoint; each recovers to exactly
+      one commit or one terminal row with the discriminator intact. Capsule V8, segment V7
+      and audit V5 are frozen by crates/riffdb-proto/tests/saga_compensation_capsule_v8.rs
+      and fixtures/proto/durable-saga-compensation-v8-wire-vectors.txt; V2 row goldens and
+      the V1 to V2 conversion are frozen in crates/riffdb-types/tests/saga_row_golden.rs.
+    decisions_taken: ADR-0381 decision 10 is option A (maintainer, 2026-11-24) - capsule V8
+      (tag 54 revision 7) and segment V7 (tag 55 revision 7) add only the discriminator and
+      are written only for a pinned compensation, which exists only on a catalog V3 store;
+      every other capsule keeps its earlier identity byte for byte, and earlier identities
+      refuse the discriminator. Decision 3 - the compensation declaration the authorizer
+      compares is derived again from the pinned saga plan, the start input and the ledger,
+      never copied from the stored pending invocation. scripts/generate-operation-adapters
+      derives the operation count from the registry (maintainer path widening, 5f9cd30f8).
+      diagnostic_reason names a stuck reason by its stable symbolic name (no_handler).
+    known_limitations: AuthorityUnderivable is reachable only through the WP-976 offline
+      conversion, so its public-boundary proof is the golden row and the conversion test.
+      No storage guard refuses a V8 capsule on a catalog V2 store; the guarantee is
+      transitive through the V2 saga row, which only a catalog V3 store holds. Adding the
+      three durable identities changes the record registry digest, so the catalog V2
+      journal frame golden changes in its history hash and checksum only.
 - id: WP-955
   name: Offline contract apply activates at follower quorum
   tier: guarantee

@@ -105,6 +105,7 @@ fn uuid_text(bytes: &[u8]) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_abandon(
     client: &mut riffdb_client_rust::RiffDbClient,
     identity: CommandIdentity,

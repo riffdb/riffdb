@@ -2,7 +2,9 @@
 
 use super::*;
 
-fn saga_instance(revision: riffdb_types::SagaRevision) -> riffdb_types::StoredSagaInstanceV2 {
+pub(super) fn saga_instance(
+    revision: riffdb_types::SagaRevision,
+) -> riffdb_types::StoredSagaInstanceV2 {
     saga_with_state(0x22, "order-1", revision, false)
 }
 
@@ -68,6 +70,18 @@ fn saga_with_state(
         now,
     )
     .unwrap()
+    .with_row_format(store_row_format())
+    .unwrap()
+}
+
+/// The saga row layout of the store under test: a catalog V3 store holds V2
+/// rows (`ADR-0381` decision 1), so the rows it returns carry that layout.
+pub(super) fn store_row_format() -> riffdb_types::SagaRowFormatV1 {
+    if riffdb_storage_redb::CATALOG_V3_LEG {
+        riffdb_types::SagaRowFormatV1::V2
+    } else {
+        riffdb_types::SagaRowFormatV1::V1
+    }
 }
 
 fn first_journal_frame(database: &Path) -> Vec<u8> {
@@ -152,15 +166,28 @@ fn standard_saga_admit_and_cas_publish_through_journal() {
     );
     // The frame's frontier covers the creation facts, so a Fresh V3 store
     // (ADR-0384 decision 6) has its own golden beside the catalog V2 one.
-    let golden = if riffdb_storage_redb::CATALOG_V3_LEG {
-        include_str!("../../fixtures/compatibility/journal-frame-v6-saga-catalog-v3.hex")
+    let (golden, name) = if riffdb_storage_redb::CATALOG_V3_LEG {
+        (
+            include_str!("../../fixtures/compatibility/journal-frame-v6-saga-catalog-v3.hex"),
+            "journal-frame-v6-saga-catalog-v3.hex",
+        )
     } else {
-        include_str!("../../fixtures/compatibility/journal-frame-v6-saga.hex")
+        (
+            include_str!("../../fixtures/compatibility/journal-frame-v6-saga.hex"),
+            "journal-frame-v6-saga.hex",
+        )
     };
     let actual = first_journal_frame(&path.0)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
+    if std::env::var_os("RIFFDB_REGENERATE_SAGA_JOURNAL_GOLDEN").is_some() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/compatibility")
+            .join(name);
+        std::fs::write(fixture, format!("{actual}\n")).unwrap();
+        return;
+    }
     assert_eq!(actual, golden.trim());
 }
 

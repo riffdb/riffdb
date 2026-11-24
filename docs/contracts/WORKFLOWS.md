@@ -395,15 +395,16 @@ under that record instead of the saga's current capability:
   authority.
 
 A compensation that cannot proceed parks the saga `CompensationFailed` with one
-of four reasons, named in `diagnostic_reason`. Compensation stops at the first
+of four reasons. `diagnostic_reason` names it by its symbolic name, for
+example `compensation of step 0 cannot proceed: no_handler`. Compensation stops at the first
 such step; earlier steps are not undone out of order.
 
 | Reason | Meaning | Exit |
 |---|---|---|
-| `OutcomeNotSuccess` | The compensating command returned a non-success outcome. | Abandon. Resume changes nothing. |
-| `DeniedUnderPin` | The pinned capability's stored grant does not cover the compensation. Nothing committed. | Resume re-drives the same step under the same idempotency identity, or abandon. |
-| `NoHandler` | The step has an effect but declares no compensation. | Abandon. |
-| `AuthorityUnderivable` | The offline conversion found no capability to pin on the step. | Abandon. |
+| `OutcomeNotSuccess` (`outcome_not_success`) | The compensating command returned a non-success outcome. | Abandon. Resume changes nothing. |
+| `DeniedUnderPin` (`denied_under_pin`) | The pinned capability's stored grant does not cover the compensation. Nothing committed. | Resume re-drives the same step under the same idempotency identity, or abandon. |
+| `NoHandler` (`no_handler`) | The step has an effect but declares no compensation. | Abandon. |
+| `AuthorityUnderivable` (`authority_underivable`) | The offline conversion found no capability to pin on the step. | Abandon. |
 
 **Abandon.** An operator ends a `CompensationFailed` saga with the
 administration RPC `AdminService/AbandonSaga` or the CLI:

@@ -1456,7 +1456,7 @@ mod tests {
             TenantScope::Global,
             now,
         );
-        StoredSagaInstanceV2::new(
+        let row = StoredSagaInstanceV2::new(
             SagaId::from_bytes(uuid(seed)).expect("saga_id"),
             DatabaseId::from_bytes(uuid(1)).expect("db"),
             Environment::new("prod").expect("env"),
@@ -1487,7 +1487,24 @@ mod tests {
             now,
             now,
         )
-        .expect("saga")
+        .expect("saga");
+        in_leg_format(row)
+    }
+
+    /// The row in the layout of the store under test: a catalog V3 store holds
+    /// V2 rows (`ADR-0381` decision 1), so each committed step carries the pin
+    /// of the saga's retained capability.
+    fn in_leg_format(row: StoredSagaInstanceV2) -> StoredSagaInstanceV2 {
+        if !crate::CATALOG_V3_LEG {
+            return row;
+        }
+        riffdb_types::convert_saga_row_v1_to_v2(row, |saga, _| {
+            riffdb_types::StepAuthorityPinV1::Pinned {
+                capability_id: saga.retained_authority().capability_id(),
+                capability_revision: saga.retained_authority().capability_revision(),
+            }
+        })
+        .expect("V2 row")
     }
 
     // req: WF-002, WF-005, ID-001, ID-002
@@ -1566,38 +1583,40 @@ mod tests {
         let stale_expected =
             SagaCompareExpectedV1::fenced(claimed[0].revision(), SagaFencingToken::first());
         let mut next = claimed[0].clone();
-        next = StoredSagaInstanceV2::new(
-            next.saga_id(),
-            next.database_id(),
-            next.environment().clone(),
-            next.tenant_scope().clone(),
-            next.contract_lineage().clone(),
-            next.contract_version(),
-            next.contract_bundle_hash(),
-            next.saga_plan_hash(),
-            next.saga_name().to_owned(),
-            next.execution_role().to_owned(),
-            next.delegated_actor_id().clone(),
-            next.partition_hash(),
-            next.caller_idempotency_key().clone(),
-            next.retained_authority().clone(),
-            next.revision().checked_next().expect("rev 3"),
-            next.fencing_token(),
-            SagaLifecycleStatusV1::RunningForward,
-            0,
-            false,
-            0,
-            now,
-            next.lease().copied(),
-            next.saga_input_bytes().to_vec(),
-            None,
-            Vec::new(),
-            None,
-            None,
-            next.created_at(),
-            now,
-        )
-        .expect("next");
+        next = in_leg_format(
+            StoredSagaInstanceV2::new(
+                next.saga_id(),
+                next.database_id(),
+                next.environment().clone(),
+                next.tenant_scope().clone(),
+                next.contract_lineage().clone(),
+                next.contract_version(),
+                next.contract_bundle_hash(),
+                next.saga_plan_hash(),
+                next.saga_name().to_owned(),
+                next.execution_role().to_owned(),
+                next.delegated_actor_id().clone(),
+                next.partition_hash(),
+                next.caller_idempotency_key().clone(),
+                next.retained_authority().clone(),
+                next.revision().checked_next().expect("rev 3"),
+                next.fencing_token(),
+                SagaLifecycleStatusV1::RunningForward,
+                0,
+                false,
+                0,
+                now,
+                next.lease().copied(),
+                next.saga_input_bytes().to_vec(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                next.created_at(),
+                now,
+            )
+            .expect("next"),
+        );
         assert!(matches!(
             ports
                 .compare_and_swap_saga(stale_expected, &next)
@@ -1668,38 +1687,40 @@ mod tests {
                 IdempotencyKey::new("saga-step:018f:0:forward").unwrap(),
             )
             .unwrap();
-            let active_prepared = StoredSagaInstanceV2::new(
-                claimed[0].saga_id(),
-                claimed[0].database_id(),
-                claimed[0].environment().clone(),
-                claimed[0].tenant_scope().clone(),
-                claimed[0].contract_lineage().clone(),
-                claimed[0].contract_version(),
-                claimed[0].contract_bundle_hash(),
-                claimed[0].saga_plan_hash(),
-                claimed[0].saga_name().to_owned(),
-                claimed[0].execution_role().to_owned(),
-                claimed[0].delegated_actor_id().clone(),
-                claimed[0].partition_hash(),
-                claimed[0].caller_idempotency_key().clone(),
-                claimed[0].retained_authority().clone(),
-                claimed[0].revision().checked_next().unwrap(),
-                claimed[0].fencing_token(),
-                SagaLifecycleStatusV1::RunningForward,
-                0,
-                false,
-                0,
-                now,
-                claimed[0].lease().copied(),
-                claimed[0].saga_input_bytes().to_vec(),
-                Some(pending),
-                Vec::new(),
-                None,
-                None,
-                claimed[0].created_at(),
-                now,
-            )
-            .unwrap();
+            let active_prepared = in_leg_format(
+                StoredSagaInstanceV2::new(
+                    claimed[0].saga_id(),
+                    claimed[0].database_id(),
+                    claimed[0].environment().clone(),
+                    claimed[0].tenant_scope().clone(),
+                    claimed[0].contract_lineage().clone(),
+                    claimed[0].contract_version(),
+                    claimed[0].contract_bundle_hash(),
+                    claimed[0].saga_plan_hash(),
+                    claimed[0].saga_name().to_owned(),
+                    claimed[0].execution_role().to_owned(),
+                    claimed[0].delegated_actor_id().clone(),
+                    claimed[0].partition_hash(),
+                    claimed[0].caller_idempotency_key().clone(),
+                    claimed[0].retained_authority().clone(),
+                    claimed[0].revision().checked_next().unwrap(),
+                    claimed[0].fencing_token(),
+                    SagaLifecycleStatusV1::RunningForward,
+                    0,
+                    false,
+                    0,
+                    now,
+                    claimed[0].lease().copied(),
+                    claimed[0].saga_input_bytes().to_vec(),
+                    Some(pending),
+                    Vec::new(),
+                    None,
+                    None,
+                    claimed[0].created_at(),
+                    now,
+                )
+                .unwrap(),
+            );
             ports
                 .compare_and_swap_saga(
                     SagaCompareExpectedV1::fenced(
@@ -1728,38 +1749,41 @@ mod tests {
                 vec![1, 2],
             )
             .unwrap();
-            let terminal_completed = StoredSagaInstanceV2::new(
-                base_terminal.saga_id(),
-                base_terminal.database_id(),
-                base_terminal.environment().clone(),
-                base_terminal.tenant_scope().clone(),
-                base_terminal.contract_lineage().clone(),
-                base_terminal.contract_version(),
-                base_terminal.contract_bundle_hash(),
-                base_terminal.saga_plan_hash(),
-                base_terminal.saga_name().to_owned(),
-                base_terminal.execution_role().to_owned(),
-                base_terminal.delegated_actor_id().clone(),
-                base_terminal.partition_hash(),
-                base_terminal.caller_idempotency_key().clone(),
-                base_terminal.retained_authority().clone(),
-                base_terminal.revision().checked_next().unwrap(),
-                base_terminal.fencing_token(),
-                SagaLifecycleStatusV1::Completed,
-                1,
-                false,
-                0,
-                now,
-                None,
-                base_terminal.saga_input_bytes().to_vec(),
-                None,
-                vec![committed_step],
-                Some(terminal_outcome),
-                None,
-                base_terminal.created_at(),
-                now,
-            )
-            .unwrap();
+            let terminal_completed = in_leg_format(
+                StoredSagaInstanceV2::new(
+                    base_terminal.saga_id(),
+                    base_terminal.database_id(),
+                    base_terminal.environment().clone(),
+                    base_terminal.tenant_scope().clone(),
+                    base_terminal.contract_lineage().clone(),
+                    base_terminal.contract_version(),
+                    base_terminal.contract_bundle_hash(),
+                    base_terminal.saga_plan_hash(),
+                    base_terminal.saga_name().to_owned(),
+                    base_terminal.execution_role().to_owned(),
+                    base_terminal.delegated_actor_id().clone(),
+                    base_terminal.partition_hash(),
+                    base_terminal.caller_idempotency_key().clone(),
+                    base_terminal.retained_authority().clone(),
+                    base_terminal.revision().checked_next().unwrap(),
+                    base_terminal.fencing_token(),
+                    SagaLifecycleStatusV1::Completed,
+                    1,
+                    false,
+                    0,
+                    now,
+                    None,
+                    base_terminal.saga_input_bytes().to_vec(),
+                    None,
+                    vec![committed_step],
+                    Some(terminal_outcome),
+                    None,
+                    base_terminal.created_at(),
+                    now,
+                )
+                .unwrap(),
+            );
+
             ports
                 .compare_and_swap_saga(
                     SagaCompareExpectedV1::fenced(
@@ -1886,38 +1910,40 @@ mod tests {
 
         let mut index = SagaIndexState::empty();
         // Below MAX_SAGA_RETRY_COUNT_V1 (7 < 8): auto-claimable.
-        let retry_7 = StoredSagaInstanceV2::new(
-            base.saga_id(),
-            base.database_id(),
-            base.environment().clone(),
-            base.tenant_scope().clone(),
-            base.contract_lineage().clone(),
-            base.contract_version(),
-            base.contract_bundle_hash(),
-            base.saga_plan_hash(),
-            base.saga_name().to_owned(),
-            base.execution_role().to_owned(),
-            base.delegated_actor_id().clone(),
-            base.partition_hash(),
-            base.caller_idempotency_key().clone(),
-            base.retained_authority().clone(),
-            base.revision(),
-            base.fencing_token(),
-            SagaLifecycleStatusV1::BlockedRetryable,
-            0,
-            false,
-            riffdb_types::MAX_SAGA_RETRY_COUNT_V1 - 1,
-            now,
-            None,
-            base.saga_input_bytes().to_vec(),
-            Some(pending.clone()),
-            Vec::new(),
-            None,
-            Some("transient".to_owned()),
-            now,
-            now,
-        )
-        .expect("retry 7");
+        let retry_7 = in_leg_format(
+            StoredSagaInstanceV2::new(
+                base.saga_id(),
+                base.database_id(),
+                base.environment().clone(),
+                base.tenant_scope().clone(),
+                base.contract_lineage().clone(),
+                base.contract_version(),
+                base.contract_bundle_hash(),
+                base.saga_plan_hash(),
+                base.saga_name().to_owned(),
+                base.execution_role().to_owned(),
+                base.delegated_actor_id().clone(),
+                base.partition_hash(),
+                base.caller_idempotency_key().clone(),
+                base.retained_authority().clone(),
+                base.revision(),
+                base.fencing_token(),
+                SagaLifecycleStatusV1::BlockedRetryable,
+                0,
+                false,
+                riffdb_types::MAX_SAGA_RETRY_COUNT_V1 - 1,
+                now,
+                None,
+                base.saga_input_bytes().to_vec(),
+                Some(pending.clone()),
+                Vec::new(),
+                None,
+                Some("transient".to_owned()),
+                now,
+                now,
+            )
+            .expect("retry 7"),
+        );
         index.upsert(&retry_7);
         assert!(index.has_claimable_saga());
         assert_eq!(
@@ -1926,38 +1952,40 @@ mod tests {
         );
 
         // At MAX_SAGA_RETRY_COUNT_V1 (8): automatic claiming stops while pending_invocation remains intact.
-        let retry_8 = StoredSagaInstanceV2::new(
-            base.saga_id(),
-            base.database_id(),
-            base.environment().clone(),
-            base.tenant_scope().clone(),
-            base.contract_lineage().clone(),
-            base.contract_version(),
-            base.contract_bundle_hash(),
-            base.saga_plan_hash(),
-            base.saga_name().to_owned(),
-            base.execution_role().to_owned(),
-            base.delegated_actor_id().clone(),
-            base.partition_hash(),
-            base.caller_idempotency_key().clone(),
-            base.retained_authority().clone(),
-            base.revision().checked_next().unwrap(),
-            base.fencing_token(),
-            SagaLifecycleStatusV1::BlockedRetryable,
-            0,
-            false,
-            riffdb_types::MAX_SAGA_RETRY_COUNT_V1,
-            now,
-            None,
-            base.saga_input_bytes().to_vec(),
-            Some(pending.clone()),
-            Vec::new(),
-            None,
-            Some("transient".to_owned()),
-            now,
-            now,
-        )
-        .expect("retry 8");
+        let retry_8 = in_leg_format(
+            StoredSagaInstanceV2::new(
+                base.saga_id(),
+                base.database_id(),
+                base.environment().clone(),
+                base.tenant_scope().clone(),
+                base.contract_lineage().clone(),
+                base.contract_version(),
+                base.contract_bundle_hash(),
+                base.saga_plan_hash(),
+                base.saga_name().to_owned(),
+                base.execution_role().to_owned(),
+                base.delegated_actor_id().clone(),
+                base.partition_hash(),
+                base.caller_idempotency_key().clone(),
+                base.retained_authority().clone(),
+                base.revision().checked_next().unwrap(),
+                base.fencing_token(),
+                SagaLifecycleStatusV1::BlockedRetryable,
+                0,
+                false,
+                riffdb_types::MAX_SAGA_RETRY_COUNT_V1,
+                now,
+                None,
+                base.saga_input_bytes().to_vec(),
+                Some(pending.clone()),
+                Vec::new(),
+                None,
+                Some("transient".to_owned()),
+                now,
+                now,
+            )
+            .expect("retry 8"),
+        );
         index.upsert(&retry_8);
         assert!(!index.has_claimable_saga());
         assert!(index.select_due_candidate_ids(now, 4, 0).is_empty());
@@ -1965,38 +1993,40 @@ mod tests {
         assert!(retry_8.lifecycle_status().is_resumable());
 
         // Explicit resume resets retry_count to 0 and makes the exact pending invocation claimable again.
-        let resumed = StoredSagaInstanceV2::new(
-            base.saga_id(),
-            base.database_id(),
-            base.environment().clone(),
-            base.tenant_scope().clone(),
-            base.contract_lineage().clone(),
-            base.contract_version(),
-            base.contract_bundle_hash(),
-            base.saga_plan_hash(),
-            base.saga_name().to_owned(),
-            base.execution_role().to_owned(),
-            base.delegated_actor_id().clone(),
-            base.partition_hash(),
-            base.caller_idempotency_key().clone(),
-            base.retained_authority().clone(),
-            retry_8.revision().checked_next().unwrap(),
-            base.fencing_token().checked_next().unwrap(),
-            SagaLifecycleStatusV1::RunningForward,
-            0,
-            false,
-            0,
-            now,
-            None,
-            base.saga_input_bytes().to_vec(),
-            Some(pending.clone()),
-            Vec::new(),
-            None,
-            None,
-            now,
-            now,
-        )
-        .expect("resumed");
+        let resumed = in_leg_format(
+            StoredSagaInstanceV2::new(
+                base.saga_id(),
+                base.database_id(),
+                base.environment().clone(),
+                base.tenant_scope().clone(),
+                base.contract_lineage().clone(),
+                base.contract_version(),
+                base.contract_bundle_hash(),
+                base.saga_plan_hash(),
+                base.saga_name().to_owned(),
+                base.execution_role().to_owned(),
+                base.delegated_actor_id().clone(),
+                base.partition_hash(),
+                base.caller_idempotency_key().clone(),
+                base.retained_authority().clone(),
+                retry_8.revision().checked_next().unwrap(),
+                base.fencing_token().checked_next().unwrap(),
+                SagaLifecycleStatusV1::RunningForward,
+                0,
+                false,
+                0,
+                now,
+                None,
+                base.saga_input_bytes().to_vec(),
+                Some(pending.clone()),
+                Vec::new(),
+                None,
+                None,
+                now,
+                now,
+            )
+            .expect("resumed"),
+        );
         index.upsert(&resumed);
         assert!(index.has_claimable_saga());
         assert_eq!(
