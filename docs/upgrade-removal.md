@@ -323,15 +323,18 @@ says so. Resolve the refusal and run the same command again.
 | `no_conversion` | The store is not of this binary's format and no registered conversion accepts it. |
 | `attached_follower`, `fenced_store` | The store is not converted: empty its data directory and bootstrap it from the converted primary. |
 | `live_registrations` (`registrations=<n>`), `legacy_holds` (`holds=<n>`) | Retire every follower with `riffdb follower retire` on the old primary first. |
-| `archive_behind` (`unshipped=<n>`), `projection_behind` (`projections=<n>`), `derived_provider_behind` (`providers=<n>`) | Start the old binary until the archive, projection or provider catches up (or remove that projection or provider), then stop it. |
-| `online_migration_in_flight`, `open_maintenance_receipt`, `unresolved_promotion` | Complete or abort the operation with the old binary first. |
+| `archive_behind` (`unshipped=<n>`), `projection_behind` (`projections=<n>`), `derived_provider_behind` (`providers=<n>`) | Start the old binary until the archive, projection or provider catches up (or remove that projection or provider), then stop it. An archive's count is the application commits and administration transactions it has not shipped; before its first frame the archive has shipped its base backup. |
+| `online_migration_in_flight`, `open_maintenance_receipt`, `unresolved_promotion` | Complete or abort the operation with the old binary first. A completed online migration does not refuse. |
 | `promotion_receipt_contradicts`, `promotion_receipt_missing` | The backup root does not belong to the store, or lacks the promotion receipt (`--accept-missing-promotion-receipt`). |
 | `store_unreadable` | The store could not be read under the owner. |
 | `scratch_unavailable`, `scratch_inside_data_directory`, `scratch_not_empty`, `insufficient_scratch_space`, `copy_failed` | The dry run's scratch directory cannot hold the copy. |
 
 A failure after the run has changed the store prints
 `riffdbd storage conversion stopped ... phase=<phase> conversion=<name> class=<class>`
-and names the rerun. Configuration errors print the usual `RDB-CONFIG-0001`
+and names the rerun. Every refusal above is decided again, at `step=validation`, on the
+store recovered to its tail; such a refusal says the store was recovered and
+made journal-free under its unchanged markers and is still served by the
+binary that wrote it, and nothing was converted. Configuration errors print the usual `RDB-CONFIG-0001`
 line. An invalid invocation (`--convert-storage` without an alias, a host flag
 given twice or after the start arguments, or `--dry-run` without a
 directory) exits with status 2. A stop during preparation or validation reads

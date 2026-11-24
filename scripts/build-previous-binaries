@@ -74,7 +74,9 @@ build() {
     mkdir -p "$slot"
     local work
     work="$(mktemp -d "$slot/build.XXXXXX")"
-    trap 'rm -rf "$work"' RETURN
+    # The handler clears itself: a RETURN trap set in a function otherwise
+    # stays set and fires again when the caller returns, after `work` is gone.
+    trap 'rm -rf "$work"; trap - RETURN' RETURN
     mkdir -p "$work/src"
     git -C "$root" archive "$commit" | tar -x -C "$work/src"
     echo "build-previous-binaries: building ${missing[*]} $name ($commit)" >&2

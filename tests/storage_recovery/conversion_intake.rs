@@ -417,7 +417,7 @@ async fn the_dry_run_prepares_a_copy_and_never_changes_the_original() {
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
 }
 
-// req: CVT-006, REP-002
+// req: CVT-006
 /// A running daemon of the release that wrote the store holds the owner the
 /// host needs, so the host refuses without changing the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
