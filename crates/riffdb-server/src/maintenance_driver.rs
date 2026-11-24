@@ -1641,6 +1641,18 @@ fn reopen_current_source(
     storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
     dependencies: &MaintenanceDriverDependencies<'_>,
 ) -> Result<CheckedRedbStartup, crate::startup::RedbStartupError> {
+    // A retired promotion re-takes its ledger join and reopens through the
+    // ordinary source open with no validation walk (ADR-0379 decision 8).
+    if let Some(joined) = storage.join_retired_promotion()? {
+        crate::promotion_receipt_finding::observe(joined.receipt());
+        return crate::startup::promotion::open_retired_promoted_redb_startup(
+            storage,
+            joined.promotion().control(),
+            dependencies.startup_inputs.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dependencies.application_commit_profile,
+        );
+    }
     if let Some(record) = storage.ordinary_ref().discover_committed_promotion()? {
         crate::startup::promotion::reconcile_promoted_redb_startup(
             storage,

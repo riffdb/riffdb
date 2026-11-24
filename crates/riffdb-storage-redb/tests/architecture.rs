@@ -2998,6 +2998,9 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
         // Bounded V3 replay owns the same exclusive pre-readiness recovery
         // transaction; no operational reader can select its intermediate root.
         ("journal_recovery_stream.rs", "replay"),
+        // Test-only synthetic promotion history (PRT-001), on a stopped
+        // database with no journal sidecar.
+        ("promotion_retirement_fixtures.rs", "commit_receipt"),
         // Sidecar create for rebuildable derived state (ADR-0240). It is a
         // separate redb engine; operational readers of the primary never
         // select its roots, and command commits never wait on it.

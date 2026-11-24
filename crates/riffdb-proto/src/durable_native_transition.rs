@@ -191,3 +191,31 @@ pub(super) const COMMAND_SEGMENT_V7_RECORD_SCHEMA: RecordSchema<'static> =
     .with_compact_identity(55, 7);
 readable_message!(v1::StoredCommandSegmentV7, COMMAND_SEGMENT_V7_RECORD_SCHEMA);
 writable_message!(v1::StoredCommandSegmentV7);
+
+pub(super) const PROMOTION_RETIREMENT_ADMINISTRATION_V1_RECORD_SCHEMA: RecordSchema<'static> =
+    RecordSchema::new_current(
+        "riffdb.storage.v1.StoredPromotionRetirementAdministrationV1",
+        SchemaHash::from_bytes(*include_bytes!(
+            "../fixtures/durable-promotion-retirement-administration-v1-schema-hash.bin"
+        )),
+        u32::from_be_bytes({
+            let bounds = *include_bytes!(
+                "../fixtures/durable-promotion-retirement-administration-v1-record-bound.bin"
+            );
+            [bounds[0], bounds[1], bounds[2], bounds[3]]
+        }) as usize,
+        u32::from_be_bytes({
+            let bounds = *include_bytes!(
+                "../fixtures/durable-promotion-retirement-administration-v1-record-bound.bin"
+            );
+            [bounds[4], bounds[5], bounds[6], bounds[7]]
+        }) as usize,
+        preflight_payload::<129>,
+        validate_payload::<129, v1::StoredPromotionRetirementAdministrationV1>,
+    )
+    .with_compact_identity(87, 1);
+readable_message!(
+    v1::StoredPromotionRetirementAdministrationV1,
+    PROMOTION_RETIREMENT_ADMINISTRATION_V1_RECORD_SCHEMA
+);
+writable_message!(v1::StoredPromotionRetirementAdministrationV1);

@@ -2749,6 +2749,7 @@ fn scan_service_audits(
             | StoredAdministrationAuditRecordV1::Replication(_)
             | StoredAdministrationAuditRecordV1::PrimaryFence(_)
             | StoredAdministrationAuditRecordV1::Promotion(_)
+            | StoredAdministrationAuditRecordV1::PromotionRetirement(_)
             | StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
             | StoredAdministrationAuditRecordV1::SourceInheritance(_) => None,
         })

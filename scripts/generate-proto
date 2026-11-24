@@ -79,6 +79,14 @@ generate_control_rpc_vectors() {
             control_rpcs_match_their_frozen_fixtures -- --exact
 }
 
+generate_promotion_retirement_vectors() {
+    mkdir -p "$output_root/fixtures/replication"
+    LC_ALL=C TZ=UTC \
+        RIFFDB_PROMOTION_RETIREMENT_VECTOR_OUTPUT="$output_root/fixtures/replication/promotion-retirement-administration-v1.hex" \
+        cargo test --quiet --locked -p riffdb-storage-api --test replication_promotion_selection \
+            cutover::retirement_codec::promotion_retirement_vectors_are_frozen_and_refused_by_a_registry_without_the_role -- --exact
+}
+
 generate_registry_completion_vectors() {
     LC_ALL=C TZ=UTC \
         RIFFDB_REGISTRY_COMPLETION_V3_VECTOR_OUTPUT="$output_root/fixtures/proto/durable-registry-v3-wire-vectors.txt" \
@@ -100,6 +108,7 @@ generate_replication_administration_vectors
 generate_promotion_administration_vectors
 generate_control_plane_vectors
 generate_control_rpc_vectors
+generate_promotion_retirement_vectors
 
 artifacts=(
     fixtures/proto/durable-registry-v3-wire-vectors.txt
@@ -110,6 +119,11 @@ artifacts=(
     fixtures/replication/promotion-administration-v1.hex
     fixtures/replication/control-plane-v1.hex
     fixtures/replication/control-rpc-v1.hex
+    fixtures/replication/promotion-retirement-administration-v1.hex
+    fixtures/proto/durable-promotion-retirement-administration-v1-schema-hash.bin
+    fixtures/proto/durable-promotion-retirement-administration-v1-record-bound.bin
+    crates/riffdb-proto/fixtures/durable-promotion-retirement-administration-v1-schema-hash.bin
+    crates/riffdb-proto/fixtures/durable-promotion-retirement-administration-v1-record-bound.bin
     fixtures/proto/durable-promotion-administration-v1-schema-hash.bin
     fixtures/proto/durable-promotion-administration-v1-record-bound.bin
     crates/riffdb-proto/fixtures/durable-promotion-administration-v1-schema-hash.bin

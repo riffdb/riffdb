@@ -80,6 +80,8 @@ mod primary_admission;
 pub use primary_admission::*;
 mod promotion;
 pub use promotion::*;
+mod promotion_retirement;
+pub use promotion_retirement::*;
 
 mod administration;
 pub use administration::*;

@@ -96,6 +96,16 @@ pub trait SourceMaintenanceAccessV1:
         sealed: crate::maintenance::RedbSealedArchiveRestore,
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
+    fn join_retired_promotion(
+        &mut self,
+    ) -> Result<Option<crate::maintenance::RetiredPromotionJoinV1>, StorageError>;
+    /// Delegates the existing checked ordinary operation without changing ownership.
+    fn open_retired_promotion_source(
+        &self,
+        profile: crate::RedbCommitProfile,
+        publication: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
+    ) -> Result<crate::RedbStore, StorageError>;
+    /// Delegates the existing checked ordinary operation without changing ownership.
     fn reconcile_committed_promotion(
         &mut self,
         record: &riffdb_storage_api::StoredPromotionAdministrationV1,
@@ -246,6 +256,18 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError> {
         RedbMaintenanceStorage::publish_sealed_archive_restore(self, sealed)
     }
+    fn join_retired_promotion(
+        &mut self,
+    ) -> Result<Option<crate::maintenance::RetiredPromotionJoinV1>, StorageError> {
+        RedbMaintenanceStorage::join_retired_promotion(self)
+    }
+    fn open_retired_promotion_source(
+        &self,
+        profile: crate::RedbCommitProfile,
+        publication: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
+    ) -> Result<crate::RedbStore, StorageError> {
+        RedbMaintenanceStorage::open_retired_promotion_source(self, profile, publication)
+    }
     fn reconcile_committed_promotion(
         &mut self,
         record: &riffdb_storage_api::StoredPromotionAdministrationV1,
@@ -390,6 +412,19 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
         sealed: crate::maintenance::RedbSealedArchiveRestore,
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError> {
         self.owner.publish_sealed_archive_restore(sealed)
+    }
+    fn join_retired_promotion(
+        &mut self,
+    ) -> Result<Option<crate::maintenance::RetiredPromotionJoinV1>, StorageError> {
+        self.owner.join_retired_promotion()
+    }
+    fn open_retired_promotion_source(
+        &self,
+        profile: crate::RedbCommitProfile,
+        publication: Arc<dyn riffdb_storage_api::ChangelogPublicationPort>,
+    ) -> Result<crate::RedbStore, StorageError> {
+        self.owner
+            .open_retired_promotion_source(profile, publication)
     }
     fn reconcile_committed_promotion(
         &mut self,

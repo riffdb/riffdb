@@ -2901,7 +2901,8 @@ fn build_publication_audit_cache_impl<O: EvidenceAuditReadOwnerV1>(
             | riffdb_storage_api::StoredAdministrationAuditRecordV1::Retention(_)
             | riffdb_storage_api::StoredAdministrationAuditRecordV1::Replication(_)
             | riffdb_storage_api::StoredAdministrationAuditRecordV1::PrimaryFence(_)
-            | riffdb_storage_api::StoredAdministrationAuditRecordV1::Promotion(_) => {}
+            | riffdb_storage_api::StoredAdministrationAuditRecordV1::Promotion(_)
+            | riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(_) => {}
             // Source-control rows only enter this cold path through the actual
             // engine's fixed canonical origin proof above, never this decoder.
             riffdb_storage_api::StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
@@ -4638,6 +4639,19 @@ fn inspect_audit_row_with_owner<O: EvidenceAuditReadOwnerV1>(
         // The same-pin V3 validation checks the immutable fence, admission and
         // original complete physical receipt. Followers retain only audit authority.
         riffdb_storage_api::StoredAdministrationAuditRecordV1::PrimaryFence(_) => None,
+        // A retirement is valid only as the exact, single retirement of the
+        // promotion control row it names, reachable through that promotion's
+        // request index (ADR-0379 decision 5). Its own index row is the
+        // reciprocal link.
+        riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(record) => {
+            if !service_audit_request_index_exists(transaction, record.request_id(), sequence)? {
+                Some(authoritative(StructuralFindingCode::MissingCrossLink))
+            } else if !promotion_retirement_is_exact(transaction, record)? {
+                Some(authoritative(StructuralFindingCode::CrossLinkMismatch))
+            } else {
+                None
+            }
+        }
         riffdb_storage_api::StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
         | riffdb_storage_api::StoredAdministrationAuditRecordV1::SourceInheritance(_) => {
             return Err(corrupt());
@@ -4657,6 +4671,17 @@ fn inspect_audit_row_with_owner<O: EvidenceAuditReadOwnerV1>(
         }
     };
     Ok(finding)
+}
+
+fn promotion_retirement_is_exact(
+    transaction: &ReadTransaction,
+    record: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
+) -> Result<bool, StorageError> {
+    let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+    let index = transaction
+        .open_table(AUDIT_BY_REQUEST)
+        .map_err(table_error)?;
+    crate::promotion_cutover::retirement_is_exact(record, &audit, &index)
 }
 
 fn service_audit_request_index_exists(
@@ -4703,6 +4728,18 @@ fn inspect_audit_by_request_row(
                 && record.administration_sequence() == sequence =>
         {
             record
+        }
+        // The one non-service target (ADR-0379 decision 5): the exact single
+        // retirement of the promotion whose request owns this index prefix,
+        // whose control row is a Promotion of that request and hashes to the
+        // retirement's digest.
+        Ok(Some(riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(
+            record,
+        ))) if record.request_id() == request_id
+            && record.administration_sequence() == sequence =>
+        {
+            return Ok((!promotion_retirement_is_exact(transaction, &record)?)
+                .then(|| authoritative(StructuralFindingCode::CrossLinkMismatch)));
         }
         Ok(Some(_)) => {
             return Ok(Some(authoritative(
@@ -8185,7 +8222,8 @@ fn service_lifecycle_is_reciprocal(
     target: &riffdb_storage_api::StoredServiceAuditRecordV1,
 ) -> Result<bool, StorageError> {
     // Linear in the number of service-audit rows for this request_id (bounded by
-    // the fused-audit write gate to ≤2), not in total AUDIT table size. Peers are
+    // the fused-audit write gate to ≤2, plus at most one promotion retirement,
+    // so at most three rows), not in total AUDIT table size. Peers are
     // discovered via the durable AUDIT_BY_REQUEST prefix range, then point-loaded
     // from AUDIT. Lifecycle matching rules are unchanged.
     let index = transaction
@@ -8195,13 +8233,19 @@ fn service_lifecycle_is_reciprocal(
     let prefix = keys::encode_audit_by_request_prefix(target.request_id());
     let mut lifecycle = None;
     let mut target_seen = false;
+    let mut retirement_seen = false;
+    let mut terminal_control_link = None;
     let scan = index
         .range::<&[u8]>((Included(prefix.as_slice()), Unbounded))
         .map_err(precommit_storage_error)?;
-    for entry in scan {
+    for (visited, entry) in scan.enumerate() {
         let (physical_key, index_value) = entry.map_err(precommit_storage_error)?;
         if !physical_key.value().starts_with(prefix.as_slice()) {
             break;
+        }
+        // Start, terminal and at most one promotion retirement (ADR-0379).
+        if visited == crate::promotion_cutover::MAX_PROMOTION_REQUEST_INDEX_ROWS {
+            return Ok(false);
         }
         let Ok((request_id, sequence)) = keys::decode_audit_by_request_key(physical_key.value())
         else {
@@ -8236,11 +8280,38 @@ fn service_lifecycle_is_reciprocal(
         if record.administration_sequence() != sequence {
             return Ok(false);
         }
+        // Closed extension (ADR-0379 decision 5): at most one promotion
+        // retirement may follow the request's terminal audit, only when that
+        // audit is a PromoteFollower success linking to the control row the
+        // retirement names and the retirement is exact. Any other non-service
+        // record under this prefix remains a mismatch.
+        if let riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(
+            retirement,
+        ) = &record
+        {
+            if retirement_seen
+                || retirement.request_id() != target.request_id()
+                || terminal_control_link != Some(retirement.control_sequence())
+                || !crate::promotion_cutover::retirement_is_exact(retirement, &audit, &index)?
+            {
+                return Ok(false);
+            }
+            retirement_seen = true;
+            continue;
+        }
         let riffdb_storage_api::StoredAdministrationAuditRecordV1::Service(record) = record else {
             return Ok(false);
         };
-        if record.request_id() != target.request_id() {
+        if record.request_id() != target.request_id() || retirement_seen {
             return Ok(false);
+        }
+        if record.phase() == riffdb_types::ServiceAuditPhaseV1::Succeeded
+            && record.operation() == riffdb_types::ServiceOperationV1::PromoteFollower
+            && let riffdb_types::ServiceAuditLinkV1::ControlPlane {
+                administration_sequence,
+            } = record.link()
+        {
+            terminal_control_link = Some(administration_sequence);
         }
         target_seen |= record.administration_sequence() == target.administration_sequence()
             && record == *target;

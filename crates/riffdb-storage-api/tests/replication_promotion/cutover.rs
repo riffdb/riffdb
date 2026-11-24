@@ -27,6 +27,8 @@ fn pending() -> Receipt {
 
 #[path = "cutover_codec.rs"]
 mod codec;
+#[path = "retirement_codec.rs"]
+mod retirement_codec;
 
 #[test]
 fn promotion_administration_refuses_partial_attempts_wrong_sequence_and_mcp() {

@@ -81,6 +81,11 @@ pub use store::{
     DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbMaintenanceOperationEvidence,
     RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,
 };
+pub use store::{
+    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptLossAcknowledgementV1,
+    PromotionRetirementOutcomeV1, ReadyPromotionConversionV1, RetiredPromotionJoinV1,
+    RetiredPromotionReceiptV1, RetiredPromotionV1, ValidatedPromotionSourceV1,
+};
 
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn encode_migration_receipt_fixture(

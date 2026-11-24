@@ -1,0 +1,35 @@
+syntax = "proto3";
+package riffdb.storage.v1;
+import "riffdb/storage/v1/common.proto";
+import "riffdb/storage/v1/changelog_history_state_v3.proto";
+
+// SPEC 13.5: audited retirement of one exact promotion control record, tag
+// 87/revision 1. It records that the promotion which created this lineage was
+// fully validated by its source and joined to its external attempt. Decoding
+// it grants no source authority; storage rechecks every binding.
+message StoredPromotionRetirementAdministrationV1 {
+  // How the external attempt was joined when the retirement was written.
+  enum ReceiptEvidence {
+    RECEIPT_EVIDENCE_UNSPECIFIED = 0;
+    // The exact Succeeded external receipt was present and matched.
+    RECEIPT_EVIDENCE_JOINED = 1;
+    // The receipt ledger was lost and an operator explicitly accepted that.
+    RECEIPT_EVIDENCE_ABSENT_ACCEPTED = 2;
+  }
+
+  uint64 administration_sequence = 1;
+  bytes database_id = 2;
+  uint64 history_incarnation = 3;
+  uint64 leadership_epoch = 4;
+  bytes catalog_digest = 5;
+  // The history point this retirement transaction succeeds.
+  StoredChangelogHistoryStateV3.Position observed = 6;
+  uint64 control_administration_sequence = 7;
+  // SHA-256 of the complete stored promotion control-row envelope.
+  bytes control_record_sha256 = 8;
+  bytes operation_id = 9;
+  bytes request_id = 10;
+  // The promotion control record's own timestamp.
+  TimestampV1 timestamp = 11;
+  ReceiptEvidence receipt_evidence = 12;
+}

@@ -90,7 +90,11 @@ pub(super) fn attest_after_complete_original_validation(
             | Audit::Capability(_)
             | Audit::Service(_)
             | Audit::Retention(_) => continue,
-            Audit::NativeCatalogTransition(_) | Audit::SourceInheritance(_) => {
+            // Retirement is written on catalog V3 only (ADR-0379 decision 1),
+            // so a catalog V2 predecessor cannot hold one.
+            Audit::NativeCatalogTransition(_)
+            | Audit::SourceInheritance(_)
+            | Audit::PromotionRetirement(_) => {
                 return Err(corrupt());
             }
         };

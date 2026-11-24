@@ -1210,7 +1210,14 @@ mod catalog_fencing;
 #[path = "durable_wire_native_transition.rs"]
 mod native_transition;
 
-const ROOTS: [&Shape; 129] = [
+shape!(PROMOTION_RETIREMENT_ADMINISTRATION_V1 [
+    fixed_bytes(2, 16), fixed_bytes(5, 32),
+    message(6, &CHANGELOG_POSITION_V3),
+    fixed_bytes(8, 32), fixed_bytes(9, 16), fixed_bytes(10, 16),
+    message(11, &TIMESTAMP),
+]);
+
+const ROOTS: [&Shape; 130] = [
     &ROOT_EMPTY,
     &ROOT_DATABASE_ID,
     &ROOT_OPTIONAL_UNIT_FIELD_TWO,
@@ -1351,6 +1358,7 @@ const ROOTS: [&Shape; 129] = [
     &SERVICE_AUDIT_V5,
     &COMMAND_CAPSULE_V8,
     &COMMAND_SEGMENT_V7,
+    &PROMOTION_RETIREMENT_ADMINISTRATION_V1,
 ];
 
 pub(crate) fn payload(record_index: usize, input: &[u8]) -> Result<(), DurablePreflightError> {

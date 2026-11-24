@@ -77,6 +77,27 @@ pub(crate) fn reconcile_promoted_redb_startup(
     Ok(checked)
 }
 
+/// Starts a primary whose current promotion is retired (`ADR-0379`). The
+/// exclusive owner has already taken the retired ledger join; the store opens
+/// through the ordinary source open on the owner's pinned file and the
+/// ordinary start-up validation, with no promotion validation walk.
+pub(crate) fn open_retired_promoted_redb_startup(
+    owner: &impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    record: &StoredPromotionAdministrationV1,
+    inputs: StartupValidationInputs,
+    cancellation: Arc<AtomicBool>,
+    profile: RedbCommitProfile,
+) -> Result<CheckedRedbStartup, RedbStartupError> {
+    let (publication, reader) = crate::replication_publication::ReplicationPublication::channel();
+    let store = timed(StartupStage::StoreOpen, || {
+        owner.open_retired_promotion_source(profile, publication.clone())
+    })?;
+    let mut checked =
+        complete_promoted_redb_startup(store, inputs, cancellation, publication, reader)?;
+    checked.promotion = Some(record.clone());
+    Ok(checked)
+}
+
 fn complete_promoted_redb_startup(
     store: RedbStore,
     inputs: StartupValidationInputs,

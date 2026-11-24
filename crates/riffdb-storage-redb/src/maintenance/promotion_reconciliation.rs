@@ -19,16 +19,40 @@ mod restored;
 /// committed-source reconciliation. It retains no engine or publication pin and
 /// grants neither source readiness nor an operation's independent preconditions.
 pub(super) struct ReconciledPromotionReceipt {
-    receipt: riffdb_storage_api::ReplicationPromotionReceiptV1,
+    /// The operation's immutable attempt: the joined receipt, or for a retired
+    /// promotion whose receipt is lost (ADR-0379 decision 8) the attempt the
+    /// control row embeds, which fixes the same request and selection.
+    attempt: riffdb_storage_api::ReplicationPromotionReceiptV1,
+    /// Whether the join was made with a present external receipt, whose
+    /// continued presence is then required. A retired join without one
+    /// matches and covers no receipt (ADR-0379 decision 8).
+    joined_receipt: bool,
     restores: Vec<restored::RestoreReceipt>,
 }
 
 impl ReconciledPromotionReceipt {
+    /// The join of a promotion whose lineage holds its exact retirement.
+    pub(super) fn retired(
+        attempt: riffdb_storage_api::ReplicationPromotionReceiptV1,
+        joined_receipt: bool,
+    ) -> Self {
+        Self {
+            attempt,
+            joined_receipt,
+            restores: Vec::new(),
+        }
+    }
+
     pub(super) fn matches(
         &self,
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
     ) -> bool {
-        &self.receipt == receipt
+        self.joined_receipt && &self.attempt == receipt
+    }
+
+    /// Whether the join was made with a present receipt it keeps requiring.
+    pub(super) const fn requires_receipt(&self) -> bool {
+        self.joined_receipt
     }
 
     // Exact committed success resolves the operation without rewriting an older
@@ -46,10 +70,10 @@ impl ReconciledPromotionReceipt {
                 | Phase::Offline
                 | Phase::Selected
                 | Phase::CutoverPending
-        ) && receipt.request() == self.receipt.request()
+        ) && receipt.request() == self.attempt.request()
             && receipt
                 .selection()
-                .is_none_or(|selection| self.receipt.selection() == Some(selection))
+                .is_none_or(|selection| self.attempt.selection() == Some(selection))
     }
 
     pub(super) fn verify_restores(
@@ -60,12 +84,97 @@ impl ReconciledPromotionReceipt {
     }
 }
 
+/// What bounded discovery found for the current lineage's promotion.
+#[derive(Clone, Eq, PartialEq)]
+pub enum PromotionDiscoveryV1 {
+    /// The current lineage was not created by a discoverable promotion, or the
+    /// store is an attached follower.
+    None,
+    /// A committed promotion without its retirement: exact external
+    /// reconciliation and a complete validation are still required.
+    Unretired(Box<Record>),
+    /// The promotion's lineage holds its exact single retirement (ADR-0379).
+    Retired(Box<RetiredPromotionV1>),
+}
+
+/// A retired promotion: its control row and the retirement that matches it.
+/// Evidence only; it grants no readiness and no source authority.
+#[derive(Clone, Eq, PartialEq)]
+pub struct RetiredPromotionV1 {
+    control: Record,
+    retirement: riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
+}
+
+impl RetiredPromotionV1 {
+    /// The retained promotion control row.
+    #[must_use]
+    pub const fn control(&self) -> &Record {
+        &self.control
+    }
+
+    /// The retirement record that matches the control row exactly.
+    #[must_use]
+    pub const fn retirement(
+        &self,
+    ) -> &riffdb_storage_api::StoredPromotionRetirementAdministrationV1 {
+        &self.retirement
+    }
+}
+
+/// The external receipt found by a retired join (ADR-0379 decisions 8, 11).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetiredPromotionReceiptV1 {
+    /// The exact `Succeeded` receipt is present and matched.
+    Present,
+    /// The receipt is absent: the store is ready and carries the standing
+    /// `promotion_receipt_missing` finding until it is restored or
+    /// acknowledged.
+    Missing,
+    /// The receipt is absent and a matching operator acknowledgement is
+    /// present beside the ledger.
+    Acknowledged,
+}
+
+/// A retired promotion joined with the external ledger.
+#[derive(Clone, Eq, PartialEq)]
+pub struct RetiredPromotionJoinV1 {
+    promotion: RetiredPromotionV1,
+    receipt: RetiredPromotionReceiptV1,
+}
+
+impl RetiredPromotionJoinV1 {
+    /// The retired promotion's control row and retirement.
+    #[must_use]
+    pub const fn promotion(&self) -> &RetiredPromotionV1 {
+        &self.promotion
+    }
+
+    /// The state of its external receipt.
+    #[must_use]
+    pub const fn receipt(&self) -> RetiredPromotionReceiptV1 {
+        self.receipt
+    }
+}
+
+/// What the lost-receipt acknowledgement found and did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromotionReceiptLossAcknowledgementV1 {
+    /// The acknowledgement was written by this call.
+    Acknowledged,
+    /// A matching acknowledgement was already present.
+    AlreadyAcknowledged,
+    /// The promotion's exact receipt is present: nothing is lost.
+    ReceiptPresent,
+    /// The current lineage holds no retired promotion.
+    NoRetiredPromotion,
+}
+
 /// Exact committed audit/control/anchor binding. Source recovery additionally
 /// joins the external attempt under the exclusive ledger owner. A verified
 /// private backup may use this binding for fenced validation only.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct PromotionValidationBinding {
-    record: Record,
+    pub(super) record: Record,
 }
 
 impl PromotionValidationBinding {
@@ -150,6 +259,127 @@ impl RedbMaintenanceStorage {
     /// readiness. Full reconciliation and ordinary server validation must follow.
     /// The caller must supply an existing database with the current format marker.
     pub fn discover_committed_promotion(&self) -> Result<Option<Record>, StorageError> {
+        Ok(match self.discover_promotion()? {
+            PromotionDiscoveryV1::Unretired(record) => Some(*record),
+            PromotionDiscoveryV1::None | PromotionDiscoveryV1::Retired(_) => None,
+        })
+    }
+
+    /// Joins a retired current-lineage promotion with the external ledger
+    /// under this exclusive owner (ADR-0379 decision 8), with no validation
+    /// walk: the store is then opened by the ordinary source open and ordinary
+    /// start-up validation. A present receipt for that promotion must be the
+    /// exact `Succeeded` receipt of its control row and retirement; an absent
+    /// one is tolerated and reported as [`RetiredPromotionReceiptV1::Missing`];
+    /// a contradictory receipt, another unresolved attempt or a temporary
+    /// still fences. Returns `None`, and leaves no join, when the current
+    /// lineage holds no retired promotion.
+    pub fn join_retired_promotion(
+        &mut self,
+    ) -> Result<Option<RetiredPromotionJoinV1>, StorageError> {
+        self.reconciled_promotion = None;
+        let PromotionDiscoveryV1::Retired(retired) = self.discover_promotion()? else {
+            return Ok(None);
+        };
+        let control = &retired.control;
+        let inventory = self.promotion_receipts()?;
+        let present = inventory
+            .receipts()
+            .iter()
+            .find(|receipt| receipt.request_id() == control.attempt().request_id())
+            .cloned();
+        let joined_receipt = match &present {
+            Some(receipt) => {
+                if receipt.phase() != Phase::Succeeded
+                    || !receipt.monotonically_extends(control.attempt())
+                    || receipt.timestamp() != retired.retirement.timestamp()
+                    || receipt.request().operation_id() != retired.retirement.operation_id()
+                {
+                    return Err(corrupt());
+                }
+                true
+            }
+            None => false,
+        };
+        self.reconciled_promotion = Some(ReconciledPromotionReceipt::retired(
+            present.unwrap_or_else(|| control.attempt().clone()),
+            joined_receipt,
+        ));
+        if let Err(error) = self.require_no_unreconciled_promotion() {
+            self.reconciled_promotion = None;
+            return Err(error);
+        }
+        let receipt = if joined_receipt {
+            RetiredPromotionReceiptV1::Present
+        } else if self.receipt_loss_acknowledged(&retired.retirement)? {
+            RetiredPromotionReceiptV1::Acknowledged
+        } else {
+            RetiredPromotionReceiptV1::Missing
+        };
+        Ok(Some(RetiredPromotionJoinV1 {
+            promotion: *retired,
+            receipt,
+        }))
+    }
+
+    /// The audited operator acknowledgement of a lost promotion receipt
+    /// (`ADR-0379` decision 11). It takes the retired ledger join first, so it
+    /// can never lift a fence: a contradictory receipt, another unresolved
+    /// attempt or an unretired promotion refuses exactly as a start does. It
+    /// writes the bounded external acknowledgement only for a retired promotion
+    /// whose receipt is absent; a present receipt needs none.
+    pub fn acknowledge_promotion_receipt_loss(
+        &mut self,
+    ) -> Result<PromotionReceiptLossAcknowledgementV1, StorageError> {
+        let Some(joined) = self.join_retired_promotion()? else {
+            return Ok(PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion);
+        };
+        Ok(match joined.receipt {
+            RetiredPromotionReceiptV1::Present => {
+                PromotionReceiptLossAcknowledgementV1::ReceiptPresent
+            }
+            RetiredPromotionReceiptV1::Acknowledged => {
+                PromotionReceiptLossAcknowledgementV1::AlreadyAcknowledged
+            }
+            RetiredPromotionReceiptV1::Missing => {
+                self.write_receipt_loss_acknowledgement(joined.promotion.retirement())?;
+                PromotionReceiptLossAcknowledgementV1::Acknowledged
+            }
+        })
+    }
+
+    /// Opens the store of a retired promotion through the ordinary source open
+    /// on this owner's pinned file, after [`Self::join_retired_promotion`] took
+    /// its ledger join. No promotion validation walk runs (`ADR-0379`).
+    pub fn open_retired_promotion_source(
+        &self,
+        profile: crate::RedbCommitProfile,
+        publication: Arc<dyn ChangelogPublicationPort>,
+    ) -> Result<crate::RedbStore, StorageError> {
+        if self
+            .reconciled_promotion
+            .as_ref()
+            .is_none_or(|joined| !joined.restores.is_empty())
+        {
+            return Err(invariant());
+        }
+        self.require_no_unreconciled_promotion()?;
+        let (file, marker) = self.open_promotion_files()?;
+        let store = crate::RedbStore::open_restored_source(
+            &self.database_file,
+            &file,
+            profile,
+            publication,
+        )?;
+        self.verify_promotion_files(&file, &marker)?;
+        Ok(store)
+    }
+
+    /// Bounded discovery of the current lineage's promotion: none, unretired
+    /// (the exact binding is validated and its external attempt matched), or
+    /// retired by its exact single retirement record (ADR-0379 decision 8).
+    /// An attached follower reports `None`. Grants no readiness.
+    pub fn discover_promotion(&self) -> Result<PromotionDiscoveryV1, StorageError> {
         let publication =
             super::native_publication::IntentInventory::read(&self.receipts_directory_guard)?;
         if publication.current.is_some() || publication.temporary_name().is_some() {
@@ -160,7 +390,7 @@ impl RedbMaintenanceStorage {
             // the ordinary promotion fence and whole closed receipt inventory.
             self.verify_path_ownership()?;
             self.read_complete_inventory_mode(true, false)?;
-            return Ok(None);
+            return Ok(PromotionDiscoveryV1::None);
         }
         let preflight = crate::format_preflight::preflight_durable_format_path(&self.database_file)
             .map_err(|_| storage_error(StorageErrorKind::IncompatibleFormat))?;
@@ -179,16 +409,27 @@ impl RedbMaintenanceStorage {
             let _resolver =
                 crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
             if crate::follower_lifecycle::is_attached(&read)? {
-                None
-            } else if let Some(record) = crate::promotion_cutover::current_record(&read)? {
-                PromotionValidationBinding {
-                    record: record.clone(),
-                }
-                .validate(&read)?;
-                self.matching_promotion_attempt(&record)?;
-                Some(record)
+                PromotionDiscoveryV1::None
             } else {
-                None
+                match crate::promotion_cutover::current_promotion(&read)? {
+                    crate::promotion_cutover::CurrentPromotion::None => PromotionDiscoveryV1::None,
+                    crate::promotion_cutover::CurrentPromotion::Unretired(record) => {
+                        PromotionValidationBinding {
+                            record: record.clone(),
+                        }
+                        .validate(&read)?;
+                        self.matching_promotion_attempt(&record)?;
+                        PromotionDiscoveryV1::Unretired(Box::new(record))
+                    }
+                    // The ordinary source open and start-up validation prove
+                    // a retired store; its ledger join is separate.
+                    crate::promotion_cutover::CurrentPromotion::Retired(control, retirement) => {
+                        PromotionDiscoveryV1::Retired(Box::new(RetiredPromotionV1 {
+                            control,
+                            retirement,
+                        }))
+                    }
+                }
             }
         };
         self.verify_admissible_promotion_files(&file, &marker)?;
@@ -219,7 +460,7 @@ impl RedbMaintenanceStorage {
         Ok(attempt)
     }
 
-    fn open_promotion_files(&self) -> Result<(File, File), StorageError> {
+    pub(super) fn open_promotion_files(&self) -> Result<(File, File), StorageError> {
         self.verify_path_custody()?;
         if let Ok(preflight @ crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }) =
             crate::format_preflight::preflight_durable_format_path(&self.database_file)
@@ -246,7 +487,7 @@ impl RedbMaintenanceStorage {
         Ok((file, marker))
     }
 
-    fn open_admissible_promotion_files(&self) -> Result<(File, File), StorageError> {
+    pub(super) fn open_admissible_promotion_files(&self) -> Result<(File, File), StorageError> {
         self.verify_path_custody()?;
         let name = self.database_file.file_name().ok_or_else(invariant)?;
         let file = self
@@ -370,13 +611,18 @@ impl RedbMaintenanceStorage {
         self.verify_promotion_files(&file, &marker)?;
         edge("source-opened");
         self.reconciled_promotion = Some(ReconciledPromotionReceipt {
-            receipt: attempt,
+            attempt,
+            joined_receipt: true,
             restores: Vec::new(),
         });
         Ok(store)
     }
 
-    fn verify_promotion_files(&self, file: &File, marker: &File) -> Result<(), StorageError> {
+    pub(super) fn verify_promotion_files(
+        &self,
+        file: &File,
+        marker: &File,
+    ) -> Result<(), StorageError> {
         self.verify_path_custody()?;
         crate::maintenance::path_guard::check_current_marker(
             &mut marker.try_clone().map_err(io_unavailable)?,
@@ -394,7 +640,7 @@ impl RedbMaintenanceStorage {
         Ok(())
     }
 
-    fn verify_admissible_promotion_files(
+    pub(super) fn verify_admissible_promotion_files(
         &self,
         file: &File,
         marker: &File,

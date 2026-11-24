@@ -305,6 +305,13 @@ fn storage_source_import_and_type_inventory_is_exact() {
                 vec![],
             ),
             (
+                "riffdb/storage/v1/promotion_retirement_v1.proto".to_owned(),
+                vec![
+                    "riffdb/storage/v1/common.proto",
+                    "riffdb/storage/v1/changelog_history_state_v3.proto",
+                ],
+            ),
+            (
                 "riffdb/storage/v1/promotion_administration_v1.proto".to_owned(),
                 vec![
                     "riffdb/storage/v1/common.proto",
@@ -676,7 +683,7 @@ fn storage_source_import_and_type_inventory_is_exact() {
             .iter()
             .map(|file| file.message_type.len())
             .sum::<usize>(),
-        242,
+        243,
         "exact top-level semantic messages, StoredEnvelope and registry support"
     );
     assert_eq!(
@@ -705,9 +712,9 @@ fn storage_source_import_and_type_inventory_is_exact() {
 
 #[test]
 fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
-    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 111);
-    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 134);
-    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 111);
+    assert_eq!(CURRENT_RECORD_SCHEMA_COUNT, 112);
+    assert_eq!(READABLE_RECORD_SCHEMA_COUNT, 135);
+    assert_eq!(WRITABLE_RECORD_SCHEMA_COUNT, 112);
     assert_eq!(
         CURRENT_RECORD_SCHEMAS
             .iter()
@@ -836,6 +843,7 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     readable_names.push("riffdb.storage.v1.ServiceAuditRecordV5".to_owned());
     readable_names.push("riffdb.storage.v1.StoredCommandCapsuleV8".to_owned());
     readable_names.push("riffdb.storage.v1.StoredCommandSegmentV7".to_owned());
+    readable_names.push("riffdb.storage.v1.StoredPromotionRetirementAdministrationV1".to_owned());
     let mut writable_names = legacy_names.clone();
     writable_names[8] = format!("riffdb.storage.v1.{}", INDEX_V2_RECORD.0);
     writable_names[9] = "riffdb.storage.v1.StoredIndexGenerationV2".to_owned();
@@ -935,6 +943,7 @@ fn closed_registry_order_and_schema_hashes_are_exactly_derived() {
     writable_names.push("riffdb.storage.v1.ServiceAuditRecordV5".to_owned());
     writable_names.push("riffdb.storage.v1.StoredCommandCapsuleV8".to_owned());
     writable_names.push("riffdb.storage.v1.StoredCommandSegmentV7".to_owned());
+    writable_names.push("riffdb.storage.v1.StoredPromotionRetirementAdministrationV1".to_owned());
 
     assert_eq!(
         READABLE_RECORD_SCHEMAS
@@ -1299,8 +1308,8 @@ fn columnar_control_v1_freezes_numeric_registry_and_bounds() {
 #[test]
 fn generated_registry_fixtures_freeze_exact_membership_and_hashes() {
     let legacy = registry_fixture_entries(LEGACY_REGISTRY_FIXTURE, 26);
-    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 134);
-    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 111);
+    let readable = registry_fixture_entries(READABLE_REGISTRY_FIXTURE, 135);
+    let writable = registry_fixture_entries(WRITABLE_REGISTRY_FIXTURE, 112);
 
     assert_eq!(legacy, readable[..legacy.len()]);
     assert_eq!(

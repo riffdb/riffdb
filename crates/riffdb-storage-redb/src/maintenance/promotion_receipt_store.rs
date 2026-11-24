@@ -190,10 +190,11 @@ impl RedbMaintenanceStorage {
         let joined = self.reconciled_promotion.as_ref();
         if !temporaries.is_empty()
             || joined.is_some_and(|proof| {
-                !inventory
-                    .receipts()
-                    .iter()
-                    .any(|receipt| proof.matches(receipt))
+                proof.requires_receipt()
+                    && !inventory
+                        .receipts()
+                        .iter()
+                        .any(|receipt| proof.matches(receipt))
             })
             || inventory.receipts().iter().any(|receipt| {
                 let resolved =
@@ -377,6 +378,94 @@ impl RedbMaintenanceStorage {
         directory.sync()?;
         self.verify_path_custody()?;
         Ok(true)
+    }
+}
+
+/// The external `replication_promotion_receipt_loss_acknowledgement/v1` record
+/// (`ADR-0379` decisions 11 and 13), beside the promotion ledger in the
+/// maintenance directory. One fixed 145-byte frame: magic, the retired
+/// promotion's catalog V3 lineage, the control row's sequence and
+/// `control_record_sha256`, then a SHA-256 of everything before it. At most one
+/// exists; a later acknowledgement replaces it atomically.
+pub(super) const RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE: &str =
+    "promotion-receipt-loss-acknowledgement.v1";
+pub(super) const RECEIPT_LOSS_ACKNOWLEDGEMENT_TEMP: &str =
+    ".promotion-receipt-loss-acknowledgement.v1.tmp";
+const RECEIPT_LOSS_ACKNOWLEDGEMENT_MAGIC: &[u8; 9] = b"RIFF_PRA1";
+const RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES: usize = 9 + 16 + 8 + 8 + 32 + 8 + 32 + 32;
+
+/// Encodes the acknowledgement frame that binds `retirement`'s promotion.
+pub(crate) fn encode_receipt_loss_acknowledgement(
+    retirement: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let lineage = retirement.lineage();
+    let mut frame = Vec::with_capacity(RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES);
+    frame.extend_from_slice(RECEIPT_LOSS_ACKNOWLEDGEMENT_MAGIC);
+    frame.extend_from_slice(lineage.database_id().as_bytes());
+    frame.extend_from_slice(&lineage.history_incarnation().to_be_bytes());
+    frame.extend_from_slice(&lineage.leadership_epoch().get().to_be_bytes());
+    frame.extend_from_slice(&lineage.catalog_digest());
+    frame.extend_from_slice(&retirement.control_sequence().get().to_be_bytes());
+    frame.extend_from_slice(retirement.control_record_sha256());
+    let checksum: [u8; 32] = Sha256::digest(&frame).into();
+    frame.extend_from_slice(&checksum);
+    frame
+}
+
+impl RedbMaintenanceStorage {
+    /// Whether the acknowledgement beside the ledger binds exactly
+    /// `retirement`'s promotion. An acknowledgement for another promotion is
+    /// ignored; a torn or malformed one is corruption.
+    pub(super) fn receipt_loss_acknowledged(
+        &self,
+        retirement: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
+    ) -> Result<bool, StorageError> {
+        use sha2::{Digest, Sha256};
+        self.verify_path_custody()?;
+        let directory = &self.maintenance_directory_guard;
+        let name = OsStr::new(RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE);
+        if directory.regular_file_length(name)?.is_none() {
+            return Ok(false);
+        }
+        let mut file = directory.open_file(name)?.into_std();
+        let mut bytes = Vec::with_capacity(RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES);
+        Read::by_ref(&mut file)
+            .take(RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_unavailable)?;
+        let body = RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES - 32;
+        if bytes.len() != RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES
+            || &bytes[..9] != RECEIPT_LOSS_ACKNOWLEDGEMENT_MAGIC
+            || !directory.regular_file_matches(name, &file)?
+            || bytes[body..] != <[u8; 32]>::from(Sha256::digest(&bytes[..body]))
+        {
+            return Err(corrupt());
+        }
+        Ok(bytes == encode_receipt_loss_acknowledgement(retirement))
+    }
+
+    /// Durably writes the acknowledgement for `retirement`'s promotion: a
+    /// synced temporary renamed over the single record, then a parent sync.
+    /// Rewriting an identical record re-establishes its durability.
+    pub(super) fn write_receipt_loss_acknowledgement(
+        &self,
+        retirement: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
+    ) -> Result<(), StorageError> {
+        self.verify_path_custody()?;
+        let directory = &self.maintenance_directory_guard;
+        let temporary = OsStr::new(RECEIPT_LOSS_ACKNOWLEDGEMENT_TEMP);
+        directory.remove_file_if_present(temporary)?;
+        let mut file = directory.create_new_file(temporary)?.into_std();
+        file.write_all(&encode_receipt_loss_acknowledgement(retirement))
+            .map_err(io_unavailable)?;
+        file.sync_all().map_err(io_unavailable)?;
+        if !directory.regular_file_matches(temporary, &file)? {
+            return Err(corrupt());
+        }
+        directory.rename(temporary, OsStr::new(RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE))?;
+        directory.sync()?;
+        self.verify_path_custody()
     }
 }
 

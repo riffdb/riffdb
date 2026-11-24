@@ -6,23 +6,176 @@ use riffdb_storage_api::{
     AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
     ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogTransactionSequence,
     DurableCodecErrorKind, StorageError, StorageErrorKind,
-    StoredPromotionAdministrationV1 as Record, proto_codec::*,
+    StoredPromotionAdministrationV1 as Record,
+    StoredPromotionRetirementAdministrationV1 as Retirement, proto_codec::*,
 };
 
 pub(crate) fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)
 }
 
-/// Until the runtime supplies exact external reconciliation, a current-lineage
-/// promotion is never an ordinary source-open path. This check precedes journal
-/// recovery and writer construction, including when all ledger files were lost.
+/// An ordinary source open is permitted when the lineage was not created by a
+/// discoverable promotion, or when it holds the exact, single retirement of its
+/// promotion control row (ADR-0379 decision 5). An unretired current-lineage
+/// promotion is never an ordinary source-open path: it needs the exclusive
+/// owner's exact external reconciliation. Anything that claims to retire the
+/// control row without matching it exactly is corruption. This check precedes
+/// journal recovery and writer construction, including when all ledger files
+/// were lost.
 pub(crate) fn require_reconciled_source_open(
     transaction: &redb::ReadTransaction,
 ) -> Result<(), StorageError> {
-    if current_record(transaction)?.is_some() {
-        return Err(storage_error(StorageErrorKind::Unavailable));
+    match current_promotion(transaction)? {
+        CurrentPromotion::None | CurrentPromotion::Retired(..) => Ok(()),
+        CurrentPromotion::Unretired(_) => Err(storage_error(StorageErrorKind::Unavailable)),
     }
-    Ok(())
+}
+
+pub(crate) const RETIREMENT_RECORD_TYPE: &str =
+    "riffdb.storage.v1.StoredPromotionRetirementAdministrationV1";
+
+/// A promotion request owns its start and terminal service audits and at most
+/// one retirement (ADR-0379 decision 5). A fourth request-index entry is
+/// corruption, so a lookup never reads more than this many rows.
+pub(crate) const MAX_PROMOTION_REQUEST_INDEX_ROWS: usize = 3;
+
+/// The current-lineage promotion and whether its lineage retired it.
+#[derive(Clone, Eq, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a short-lived private discovery result, matched once per open"
+)]
+pub(crate) enum CurrentPromotion {
+    /// This lineage was not created by a discoverable promotion.
+    None,
+    /// The promotion control row has no retirement record.
+    Unretired(Record),
+    /// Exactly one retirement record matches the control row.
+    Retired(Record, Retirement),
+}
+
+/// Bounded discovery: the control row from the immutable anchor, then at most
+/// three request-index rows and one Audit point read per row. A record that
+/// claims to retire the control row without matching it exactly is corruption.
+pub(crate) fn current_promotion(
+    transaction: &redb::ReadTransaction,
+) -> Result<CurrentPromotion, StorageError> {
+    use crate::error::table_error;
+    let Some((record, current)) = current_record_and_lineage(transaction)? else {
+        return Ok(CurrentPromotion::None);
+    };
+    let audit = transaction
+        .open_table(crate::layout::AUDIT)
+        .map_err(table_error)?;
+    let index = match transaction.open_table(crate::layout::AUDIT_BY_REQUEST) {
+        Ok(index) => index,
+        Err(redb::TableError::TableDoesNotExist(_)) => {
+            return Ok(CurrentPromotion::Unretired(record));
+        }
+        Err(error) => return Err(table_error(error)),
+    };
+    Ok(match retirement_of(&record, &audit, &index)? {
+        // The retirement is written under the current lineage: the promotion's
+        // own, or after ADR-0384's cut the same lineage under catalog V3.
+        Some(retirement) if retirement.lineage() == current => {
+            CurrentPromotion::Retired(record, retirement)
+        }
+        Some(_) => return Err(corrupt()),
+        None => CurrentPromotion::Unretired(record),
+    })
+}
+
+/// The only retirement of `control`, found through the promotion's request
+/// index: at most three index rows and one Audit point read per row, plus one
+/// read of the control row so the digest covers its retained bytes. Any
+/// retirement under that request that does not match `control` exactly, a
+/// second one, or one at or before the promotion's terminal audit is corruption.
+pub(crate) fn retirement_of(
+    control: &Record,
+    audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    index: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<Option<Retirement>, StorageError> {
+    let stored_control = audit
+        .point(crate::keys::encode_audit_key(control.administration_sequence()).as_slice())?
+        .ok_or_else(corrupt)?;
+    let request = control.attempt().request_id();
+    let prefix = crate::keys::encode_audit_by_request_prefix(request);
+    let mut found = None;
+    let rows = index
+        .range::<&[u8]>((
+            std::ops::Bound::Included(prefix.as_slice()),
+            std::ops::Bound::Unbounded,
+        ))
+        .map_err(precommit_storage_error)?;
+    for (visited, row) in rows.enumerate() {
+        let (key, _) = row.map_err(precommit_storage_error)?;
+        if !key.value().starts_with(prefix.as_slice()) {
+            break;
+        }
+        if visited == MAX_PROMOTION_REQUEST_INDEX_ROWS {
+            return Err(corrupt());
+        }
+        let (indexed_request, sequence) =
+            crate::keys::decode_audit_by_request_key(key.value()).map_err(|_| corrupt())?;
+        if indexed_request != request {
+            return Err(corrupt());
+        }
+        let Some(row) = audit.point(crate::keys::encode_audit_key(sequence).as_slice())? else {
+            return Err(corrupt());
+        };
+        if riffdb_proto::durable::readable_record_registry().peek_compact_record_type(&row)
+            != Some(RETIREMENT_RECORD_TYPE)
+        {
+            continue;
+        }
+        let decoded = decode_promotion_retirement_administration_v1(&row).map_err(codec_error)?;
+        let retirement = *decoded.value();
+        if found.is_some()
+            || retirement.administration_sequence() != sequence
+            || !retirement.retires(control, &stored_control)
+        {
+            return Err(corrupt());
+        }
+        found = Some(retirement);
+    }
+    Ok(found)
+}
+
+/// Whether `retirement` is the exact and only retirement of the promotion
+/// control row it names, under the closed request-index shape. Structural
+/// validators use this for a record of any lineage retained in the Audit table.
+pub(crate) fn retirement_is_exact(
+    retirement: &Retirement,
+    audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    index: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+) -> Result<bool, StorageError> {
+    let Some(stored_control) =
+        audit.point(crate::keys::encode_audit_key(retirement.control_sequence()).as_slice())?
+    else {
+        return Ok(false);
+    };
+    let control = match decode_control(&stored_control) {
+        Ok(Some(control)) => control,
+        Ok(None) | Err(_) => return Ok(false),
+    };
+    if control.attempt().request_id() != retirement.request_id() {
+        return Ok(false);
+    }
+    match retirement_of(&control, audit, index) {
+        Ok(found) => Ok(found.as_ref() == Some(retirement)),
+        Err(error) if error.kind() == StorageErrorKind::CorruptData => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Decodes a promotion control row of either catalog's revision, or `None`
+/// for any other registered record type.
+pub(crate) fn decode_control(encoded: &[u8]) -> Result<Option<Record>, StorageError> {
+    match decode_promotion_administration(encoded) {
+        Ok(record) => Ok(Some(record.value().clone())),
+        Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => Ok(None),
+        Err(error) => Err(codec_error(error)),
+    }
 }
 
 /// Bounded original-control discovery only. The returned decoded record does
@@ -30,6 +183,13 @@ pub(crate) fn require_reconciled_source_open(
 pub(crate) fn current_record(
     transaction: &redb::ReadTransaction,
 ) -> Result<Option<Record>, StorageError> {
+    Ok(current_record_and_lineage(transaction)?.map(|(record, _)| record))
+}
+
+/// [`current_record`] with the current lineage it was matched against.
+fn current_record_and_lineage(
+    transaction: &redb::ReadTransaction,
+) -> Result<Option<(Record, riffdb_storage_api::ChangelogLineageV3)>, StorageError> {
     use crate::{
         error::table_error,
         layout::{AUDIT, META},
@@ -52,8 +212,9 @@ pub(crate) fn current_record(
     let current = *decode_changelog_history_state_v3(row.value())
         .map_err(codec_error)?
         .value();
-    if current.lineage().catalog_digest()
-        != riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+    let catalog = current.lineage().catalog_digest();
+    if catalog != riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+        && catalog != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
     {
         return Ok(None);
     }
@@ -76,15 +237,18 @@ pub(crate) fn current_record(
     else {
         return Ok(None);
     };
-    match decode_promotion_administration_v1(value.value()) {
-        Ok(record) if history(record.value())?.lineage() == current.lineage() => {
-            return Ok(Some(record.value().clone()));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {}
-        Err(error) => return Err(codec_error(error)),
-    }
-    Ok(None)
+    // Catalog V2 writes promotion revision 1 and catalog V3 revision 2
+    // (ADR-0325 decision 2); the outer record identity selects the decoder.
+    // The published lineage is the lineage the promotion's anchor created.
+    let lineage = current.lineage();
+    Ok(decode_control(value.value())?
+        .filter(|record| {
+            record
+                .attempt()
+                .selection()
+                .is_some_and(|selection| selection.published_lineage() == lineage)
+        })
+        .map(|record| (record, lineage)))
 }
 
 /// Reconstructs every new administration row and secondary index. The lineage
@@ -177,6 +341,78 @@ pub(crate) fn receipt(record: &Record) -> Result<AuthoritativeTransactionV3, Sto
             prior_history_hash,
         },
         ChangelogAttributionV3::Promotion,
+        mutations,
+        lineage.catalog_digest(),
+    )
+    .map_err(|_| corrupt())
+}
+
+/// Canonical reconstruction of the complete immutable retirement receipt
+/// (ADR-0379 decision 3): exactly the Audit row, its request-index row and the
+/// administration allocator advance, under the closed catalog V3 attribution
+/// `PromotionRetirement`. Any other mutation under that attribution, or the
+/// record under any other attribution, cannot reconstruct to these bytes.
+pub(crate) fn retirement_receipt(
+    record: &Retirement,
+) -> Result<AuthoritativeTransactionV3, StorageError> {
+    let lineage = record.lineage();
+    let allocator =
+        riffdb_storage_api::AdministrationSequenceAllocator::next(record.administration_sequence());
+    let allocated = allocator.allocate_one().map_err(|_| corrupt())?;
+    let encoded = encode_promotion_retirement_administration_v1(record).map_err(codec_error)?;
+    let index = encode_service_audit_request_index_v1(StoredServiceAuditRequestIndexV1::new(
+        record.request_id(),
+        record.administration_sequence(),
+    ))
+    .map_err(codec_error)?;
+    let before = encode_administration_sequence_allocator_v1(allocator).map_err(codec_error)?;
+    let after =
+        encode_administration_sequence_allocator_v1(allocated.next()).map_err(codec_error)?;
+    let mut mutations = vec![
+        Mutation::put(
+            N::Audit,
+            &crate::keys::encode_audit_key(record.administration_sequence()),
+            None,
+            encoded.as_bytes(),
+        )
+        .map_err(|_| corrupt())?,
+        Mutation::put(
+            N::AuditByRequest,
+            &crate::keys::encode_audit_by_request_key(
+                record.request_id(),
+                record.administration_sequence(),
+            ),
+            None,
+            index.as_bytes(),
+        )
+        .map_err(|_| corrupt())?,
+        Mutation::replace(
+            N::NextAdministrationSequence,
+            crate::layout::META_ADMINISTRATION_SEQUENCE.as_bytes(),
+            before.as_bytes(),
+            after.as_bytes(),
+        )
+        .map_err(|_| corrupt())?,
+    ];
+    mutations.sort_by(|a, b| (a.namespace(), a.key()).cmp(&(b.namespace(), b.key())));
+    AuthoritativeTransactionV3::new_for_catalog(
+        AuthoritativeTransactionBindingV3 {
+            database_id: lineage.database_id(),
+            history_incarnation: lineage.history_incarnation(),
+            predecessor: Some(record.observed().sequence()),
+            sequence: record
+                .observed()
+                .sequence()
+                .checked_next()
+                .ok_or_else(corrupt)?,
+            predecessor_frontier: record.observed().frontier(),
+            covered_frontier: riffdb_types::DualFrontier::new(
+                record.observed().frontier().application(),
+                Some(record.administration_sequence()),
+            ),
+            prior_history_hash: record.observed().history_hash(),
+        },
+        ChangelogAttributionV3::PromotionRetirement,
         mutations,
         lineage.catalog_digest(),
     )
@@ -286,6 +522,9 @@ pub(crate) fn validate_record(
 #[derive(Default)]
 pub(crate) struct PromotionValidation {
     current: bool,
+    /// Control rows already retired during this walk: one retirement each.
+    /// Bounded by the retained promotion control rows, one per lineage.
+    retired: Vec<riffdb_types::AdministrationSequence>,
 }
 
 impl PromotionValidation {
@@ -298,6 +537,11 @@ impl PromotionValidation {
         receipts: &impl ReceiptRead,
     ) -> Result<(), StorageError> {
         let (key, encoded) = row;
+        if riffdb_proto::durable::readable_record_registry().peek_compact_record_type(encoded)
+            == Some(RETIREMENT_RECORD_TYPE)
+        {
+            return self.observe_retirement((key, encoded), retained, audit, indexes, receipts);
+        }
         if crate::source_validation_pin::ValidationSource::is_service_audit_v3_compact_header(
             encoded,
         ) || riffdb_proto::durable::readable_record_registry()
@@ -326,6 +570,73 @@ impl PromotionValidation {
             }
             self.current = true;
         }
+        Ok(())
+    }
+
+    /// A retained retirement of any lineage is valid only as the exact, single
+    /// retirement of the control row it names, after that promotion's terminal
+    /// audit, indexed under that promotion's request, and, while its original
+    /// receipt is retained, carried by exactly the reconstructed receipt.
+    fn observe_retirement(
+        &mut self,
+        row: (&[u8], &[u8]),
+        retained: ChangelogHistoryStateV3,
+        audit: &impl PointRead,
+        indexes: &impl PointRead,
+        receipts: &impl ReceiptRead,
+    ) -> Result<(), StorageError> {
+        let (key, encoded) = row;
+        let decoded =
+            decode_promotion_retirement_administration_v1(encoded).map_err(codec_error)?;
+        let record = decoded.value();
+        if key != crate::keys::encode_audit_key(record.administration_sequence()) {
+            return Err(corrupt());
+        }
+        let stored_control = audit
+            .point(crate::keys::encode_audit_key(record.control_sequence()).as_slice())?
+            .ok_or_else(corrupt)?;
+        let control = decode_control(&stored_control)
+            .map_err(|_| corrupt())?
+            .ok_or_else(corrupt)?;
+        if !record.retires(&control, &stored_control)
+            || self.retired.contains(&record.control_sequence())
+        {
+            return Err(corrupt());
+        }
+        let index = encode_service_audit_request_index_v1(StoredServiceAuditRequestIndexV1::new(
+            record.request_id(),
+            record.administration_sequence(),
+        ))
+        .map_err(codec_error)?;
+        if indexes
+            .point(
+                crate::keys::encode_audit_by_request_key(
+                    record.request_id(),
+                    record.administration_sequence(),
+                )
+                .as_slice(),
+            )?
+            .ok_or_else(corrupt)?
+            .as_slice()
+            != index.as_bytes()
+        {
+            return Err(corrupt());
+        }
+        // The receipt table holds only the current lineage's chain; an older
+        // lineage's retirement keeps its audit reciprocity alone.
+        let expected = retirement_receipt(record)?;
+        if record.lineage() == retained.lineage()
+            && expected.binding().sequence > retained.minimum_resume().sequence()
+            && let Some(actual) = receipts.receipt(expected.binding().sequence, None)?
+            && actual.encode().map_err(|_| corrupt())?
+                != expected.encode().map_err(|_| corrupt())?
+        {
+            return Err(corrupt());
+        }
+        self.retired
+            .try_reserve(1)
+            .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;
+        self.retired.push(record.control_sequence());
         Ok(())
     }
 

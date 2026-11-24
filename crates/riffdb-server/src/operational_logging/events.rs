@@ -99,6 +99,9 @@ pub(crate) enum OperationalEvent<'a> {
         operations: usize,
         stages_discarded: bool,
     },
+    /// A retired promotion's external receipt is absent and unacknowledged
+    /// (`ADR-0379` decision 11). The primary stays ready.
+    PromotionReceiptMissing,
     Lifecycle(Lifecycle),
     ReloadUnavailable,
     ReloadRejected {
@@ -220,6 +223,12 @@ impl OperationalEvent<'_> {
             Self::PromotionAbandonedMigration { .. } => (
                 "RDB-LOG-0306",
                 "promotion abandoned an unfinished contract migration; this primary serves the previous contract",
+                Component::Replication,
+                Level::WARN,
+            ),
+            Self::PromotionReceiptMissing => (
+                "RDB-LOG-0307",
+                "the external receipt of this primary's retired promotion is missing; the primary stays ready",
                 Component::Replication,
                 Level::WARN,
             ),
@@ -375,6 +384,9 @@ impl OperationalEvent<'_> {
                 stages_discarded,
             } => {
                 json!({"operations": operations, "follower_stages_discarded": stages_discarded, "fix": "reapply_the_contract_migration_where_this_release_supports_it_on_a_promoted_primary"})
+            }
+            Self::PromotionReceiptMissing => {
+                json!({"reason": "promotion_receipt_missing", "fix": "restore_the_promotion_receipt_or_acknowledge_its_loss"})
             }
             Self::RetentionRefused { site, kind } => {
                 json!({"diagnostic": crate::retention_worker::format_retention_refusal(*site, *kind)})

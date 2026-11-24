@@ -305,6 +305,28 @@ IDs and the complete selection unchanged after an uncertain response. An exact
 retry on a successfully promoted source checks fresh authority, returns the
 original result and audits the invocation without contacting the former source.
 
+### Promotion retirement and a lost promotion receipt
+
+This release's stores use storage catalog V2, and a promoted catalog V2 primary
+behaves as described above: every start joins its promotion's external receipt
+in the maintenance ledger (`maintenance/replication_promotion/`) and validates
+the promoted source again. On a catalog V3 store, a completed promotion's
+lineage instead holds one promotion retirement record, written after the
+receipt reached `Succeeded` and the complete source validation passed. A
+primary whose promotion is retired starts through the ordinary source open
+with no promotion validation walk, also when the receipt file has been lost.
+
+If a retired promotion's receipt is absent, the primary stays ready and
+`riffdbd` logs `RDB-LOG-0307` (`replication`, warning, reason
+`promotion_receipt_missing`) at every start. Restore the exact receipt file
+from a backup of the maintenance directory to clear it. A receipt that is
+present but contradicts the retirement, or any other unresolved promotion
+attempt, still refuses the start. This release has no command that
+acknowledges the loss; a `promotion-receipt-loss-acknowledgement.v1` file
+beside the ledger is written only by the storage conversion's explicit
+lost-ledger acceptance, silences the finding for that one promotion, is
+ignored for any other promotion, and never lifts a refusal.
+
 ## Standby client failover and read-replica routing
 
 Applications using `StableApplicationClient` or `riffdb-driverd` can configure

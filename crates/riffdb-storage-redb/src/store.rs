@@ -2674,7 +2674,7 @@ pub fn reset_last_repair_progress_for_tests() {
 }
 
 /// The default publication observer: a port that observes nothing.
-fn default_changelog_port() -> Arc<dyn riffdb_storage_api::ChangelogPublicationPort> {
+pub(crate) fn default_changelog_port() -> Arc<dyn riffdb_storage_api::ChangelogPublicationPort> {
     Arc::new(riffdb_storage_api::NoChangelogPublicationPort)
 }
 

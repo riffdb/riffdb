@@ -904,7 +904,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "changelog_v3_write.rs",
-        "26169a2f8c6dcf582bb404ee29135b33bae4226f2b2f75cfbe9a28978382ca11",
+        "8e2c6609f3201e722834029ba92d1308e0b7b77fc884f1f3675197b04b1f9799",
     ),
     (
         "layout.rs",
@@ -927,7 +927,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // (ADR-0381): it reads the store's cached saga row format and opens
         // no write table.
         "store.rs",
-        "708d671ccc09731d00de9d39b9b6a04ab32a56265cd4d15190fbdf9ab3d114a9",
+        "e79093c4b90a2db05bc703ab89fc3b7cdaa56d8ddec57aa78de1cb695d3493a1",
     ),
     (
         "store/initialization.rs",

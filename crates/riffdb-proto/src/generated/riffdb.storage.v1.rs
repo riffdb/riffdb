@@ -4171,6 +4171,78 @@ pub struct StoredPromotionAdministrationV2 {
     pub published_catalog_digest: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StoredPromotionRetirementAdministrationV1 {
+    #[prost(uint64, tag = "1")]
+    pub administration_sequence: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub database_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub history_incarnation: u64,
+    #[prost(uint64, tag = "4")]
+    pub leadership_epoch: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub catalog_digest: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "6")]
+    pub observed: ::core::option::Option<stored_changelog_history_state_v3::Position>,
+    #[prost(uint64, tag = "7")]
+    pub control_administration_sequence: u64,
+    #[prost(bytes = "vec", tag = "8")]
+    pub control_record_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "9")]
+    pub operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "11")]
+    pub timestamp: ::core::option::Option<TimestampV1>,
+    #[prost(
+        enumeration = "stored_promotion_retirement_administration_v1::ReceiptEvidence",
+        tag = "12"
+    )]
+    pub receipt_evidence: i32,
+}
+/// Nested message and enum types in `StoredPromotionRetirementAdministrationV1`.
+pub mod stored_promotion_retirement_administration_v1 {
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum ReceiptEvidence {
+        Unspecified = 0,
+        Joined = 1,
+        AbsentAccepted = 2,
+    }
+    impl ReceiptEvidence {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Unspecified => "RECEIPT_EVIDENCE_UNSPECIFIED",
+                Self::Joined => "RECEIPT_EVIDENCE_JOINED",
+                Self::AbsentAccepted => "RECEIPT_EVIDENCE_ABSENT_ACCEPTED",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "RECEIPT_EVIDENCE_UNSPECIFIED" => Some(Self::Unspecified),
+                "RECEIPT_EVIDENCE_JOINED" => Some(Self::Joined),
+                "RECEIPT_EVIDENCE_ABSENT_ACCEPTED" => Some(Self::AbsentAccepted),
+                _ => None,
+            }
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredReactiveModuleV1 {
     #[prost(string, tag = "1")]
     pub module_name: ::prost::alloc::string::String,

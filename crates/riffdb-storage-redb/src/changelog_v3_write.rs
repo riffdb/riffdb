@@ -219,6 +219,7 @@ pub(crate) fn require_direct_attribution(
             | A::HistoryReclamation
             | A::ReplicationSourceHold
             | A::PrimaryFence
+            | A::PromotionRetirement
     ) {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }

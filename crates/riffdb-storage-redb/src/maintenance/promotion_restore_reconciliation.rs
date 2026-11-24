@@ -152,7 +152,8 @@ impl RedbMaintenanceStorage {
         self.verify_promotion_files(&file, &marker)?;
         verify_receipts(self, &restores)?;
         self.reconciled_promotion = Some(ReconciledPromotionReceipt {
-            receipt: attempt.clone(),
+            attempt: attempt.clone(),
+            joined_receipt: true,
             restores,
         });
         if let Err(error) = self.require_no_unreconciled_promotion() {

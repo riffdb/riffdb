@@ -81,6 +81,13 @@ mod engine_owner;
 mod error;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
+#[cfg(feature = "test-fixtures")]
+mod promotion_retirement_fixtures;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use promotion_retirement_fixtures::{
+    PromotionRetirementPlantFixture, plant_promotion_retirement_fixture,
+};
 mod follower_lifecycle;
 mod format_preflight;
 mod format_upgrade;
@@ -425,6 +432,11 @@ pub use maintenance::{
     RedbReplayedArchiveRestore, RedbSealedArchiveRestore, RedbSealedStagedRestore,
     RedbStagedRestore, RedbValidatedBootstrapCandidate, RedbValidatedPrivateArchiveRestore,
     RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
+};
+pub use maintenance::{
+    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptLossAcknowledgementV1,
+    PromotionRetirementOutcomeV1, ReadyPromotionConversionV1, RetiredPromotionJoinV1,
+    RetiredPromotionReceiptV1, RetiredPromotionV1, ValidatedPromotionSourceV1,
 };
 #[doc(hidden)]
 pub use maintenance::{

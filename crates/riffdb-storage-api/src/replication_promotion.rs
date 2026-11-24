@@ -13,6 +13,9 @@ pub use inventory::*;
 #[path = "replication_promotion_administration.rs"]
 mod administration;
 pub use administration::*;
+#[path = "replication_promotion_retirement.rs"]
+mod retirement;
+pub use retirement::*;
 
 use crate::{
     ChangelogHistoryPointV3, ChangelogLineageV3, ChangelogTransactionSequence,

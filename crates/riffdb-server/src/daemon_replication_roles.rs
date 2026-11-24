@@ -77,6 +77,73 @@ pub(super) fn prepare_role(
     } else {
         needs_reconciliation
     };
+    // A retired promotion (ADR-0379) takes the retired ledger join and the
+    // ordinary start-up path with no validation walk, also when its external
+    // ledger was lost, which the standing finding then reports. Only a store
+    // the ordinary open would accept is probed when nothing else needs it.
+    //
+    // When nothing in the ledger needs reconciliation, a store whose
+    // discovery fails (a corrupt or replaced target) is not proven retired
+    // and takes today's ordinary path unchanged: that path validates it in
+    // full, refuses it, or routes it to staged recovery. A store discovered
+    // as retired always takes the strict ledger join, whose refusal stops
+    // the start; the probe never admits a store on its own failure.
+    let probe_retired = inspect_local
+        || (matches!(
+            riffdb_storage_redb::preflight_durable_format_path(owner.configured_database_file()),
+            Ok(riffdb_storage_redb::RedbDurableFormatPreflight::OpenCurrent)
+        ) && matches!(
+            owner.discover_promotion(),
+            Ok(riffdb_storage_redb::PromotionDiscoveryV1::Retired(_))
+        ));
+    let joined = if probe_retired {
+        owner.join_retired_promotion().map_err(|source| {
+            DaemonError::maintenance_startup(
+                source,
+                MaintenanceStartupOrigin::ReceiptReconciliation,
+            )
+        })?
+    } else {
+        None
+    };
+    if let Some(joined) = joined {
+        let record = joined.promotion().control();
+        let selection = record
+            .attempt()
+            .selection()
+            .ok_or(DaemonError::MaintenanceDriver)?;
+        if source.is_some_and(|source| {
+            source.lineage != selection.evidence().fence().lineage()
+                || source.hold != record.attempt().request().target().hold_id()
+        }) {
+            return Err(DaemonError::MaintenanceDriver);
+        }
+        crate::promotion_receipt_finding::observe(joined.receipt());
+        let started = crate::startup::promotion::open_retired_promoted_redb_startup(
+            &owner,
+            record,
+            inputs,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            profile,
+        )
+        .map_err(DaemonError::Startup)?;
+        crate::startup::promotion::discard_abandoned_follower_migration_stages(
+            owner.configured_database_file(),
+        );
+        let reconciliation = owner.reconcile_for_startup().map_err(|source| {
+            DaemonError::maintenance_startup(
+                source,
+                MaintenanceStartupOrigin::ReceiptReconciliation,
+            )
+        })?;
+        return Ok(PreparedReplicationRole::Ready(Box::new(
+            PreparedMaintenanceStartup {
+                owner,
+                reconciliation,
+                promoted: Some(started),
+            },
+        )));
+    }
     let record = if inspect_local {
         owner.discover_committed_promotion().map_err(|source| {
             DaemonError::maintenance_startup(

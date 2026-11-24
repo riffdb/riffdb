@@ -58,6 +58,16 @@ mod promotion_cutover;
 #[path = "promotion_reconciliation.rs"]
 mod promotion_reconciliation;
 pub(crate) use promotion_reconciliation::PromotionValidationBinding;
+pub use promotion_reconciliation::{
+    PromotionDiscoveryV1, PromotionReceiptLossAcknowledgementV1, RetiredPromotionJoinV1,
+    RetiredPromotionReceiptV1, RetiredPromotionV1,
+};
+#[path = "promotion_retirement_store.rs"]
+mod promotion_retirement;
+pub use promotion_retirement::{
+    PreparedPromotionConversionV1, PromotionRetirementOutcomeV1, ReadyPromotionConversionV1,
+    ValidatedPromotionSourceV1,
+};
 #[path = "promotion_receipt_store.rs"]
 mod promotion_receipts;
 #[path = "restored_readiness.rs"]
@@ -483,6 +493,9 @@ impl RedbMaintenanceStorage {
         let promotion_directory_guard =
             maintenance_directory_guard.child_directory(OsStr::new(PROMOTIONS_DIRECTORY_NAME))?;
         maintenance_directory_guard.remove_file_if_present(OsStr::new(".promised-epoch.v1.tmp"))?;
+        maintenance_directory_guard.remove_file_if_present(OsStr::new(
+            promotion_receipts::RECEIPT_LOSS_ACKNOWLEDGEMENT_TEMP,
+        ))?;
         validate_reserved_inventory(&maintenance_directory)?;
 
         let storage = Self {
@@ -3105,6 +3118,7 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
         let file_type = entry.file_type().map_err(io_unavailable)?;
         let expected_type = if name == OsStr::new(OWNERSHIP_LOCK_FILE_NAME)
             || name == OsStr::new("promised-epoch.v1")
+            || name == OsStr::new(promotion_receipts::RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE)
         {
             file_type.is_file() && !file_type.is_symlink()
         } else if matches!(
@@ -3139,6 +3153,9 @@ fn validate_reserved_inventory(maintenance_directory: &Path) -> Result<(), Stora
     names.remove(OsStr::new(PROMOTIONS_DIRECTORY_NAME));
     names.remove(OsStr::new(ONLINE_MIGRATIONS_DIRECTORY_NAME));
     names.remove(OsStr::new("promised-epoch.v1"));
+    names.remove(OsStr::new(
+        promotion_receipts::RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE,
+    ));
     if names != expected {
         return Err(corrupt());
     }
