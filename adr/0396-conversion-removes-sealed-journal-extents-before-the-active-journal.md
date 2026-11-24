@@ -1,11 +1,11 @@
 ---
 adr: "0396"
 title: Conversion Removes Sealed Journal Extents Before the Active Journal
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-24
-accepted: null
-acceptance: null
+accepted: 2026-11-24
+acceptance: 'maintainer, in session, 2026-11-24: exact text accepted as it stands at 28431974b'
 requires: [ADR-0384]
 amends:
   - ADR-0384 decision 10 (ii)(c) by reordering the journal-file removal so the sealed extents and the locator snapshot go before the active journal and its siblings (decision 1).
