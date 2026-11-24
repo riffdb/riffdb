@@ -669,7 +669,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store.rs",
         "ensure_current_storage_format",
         1,
-        &["7269fcac72110239f4a121b1ae1cc048103e2334779799fb8ffce381f4982dc0"],
+        &["aee5c0a78eaa82e461da326c8c7395f50343a21594875871bb36f9ee1f592266"],
     ),
     (
         "store.rs",
