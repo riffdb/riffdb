@@ -197,6 +197,22 @@ impl PromotionValidationBinding {
         Ok(Some(binding))
     }
 
+    /// The committed promotion of a store held by the conversion host, bound
+    /// from the store alone and validated against it. The host joins or
+    /// accepts the absence of the external receipt separately (`ADR-0379`
+    /// decisions 12 and 13); this binding only lets the held store be
+    /// recovered and completely validated as the promoted source it is.
+    pub(crate) fn for_conversion(
+        read: &redb::ReadTransaction,
+    ) -> Result<Option<Self>, StorageError> {
+        let Some(record) = crate::promotion_cutover::current_record(read)? else {
+            return Ok(None);
+        };
+        let binding = Self { record };
+        binding.validate(read)?;
+        Ok(Some(binding))
+    }
+
     pub(crate) fn validate(&self, read: &redb::ReadTransaction) -> Result<(), StorageError> {
         let retained =
             crate::changelog_v3_roots::read_checkpoint_roots(read)?.ok_or_else(corrupt)?;

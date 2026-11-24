@@ -39,9 +39,15 @@ pub(crate) fn validate_reconciled_promotion(
 /// holds (`ADR-0384` decision 10 (iii)), opened in place with repair refused.
 pub(crate) fn validate_for_conversion(
     path: &Path,
+    promotion: Option<(&std::fs::File, Arc<PromotionValidationBinding>)>,
     inputs: StartupValidationInputs,
     cancellation: Arc<AtomicBool>,
 ) -> Result<(), StorageError> {
+    // An unretired promotion is validated as the promoted source it is, even
+    // when its external receipt is already `Succeeded` (`ADR-0379` decision 12).
+    if let Some((file, binding)) = promotion {
+        return validate_committed_promotion(path, file, binding, inputs, cancellation);
+    }
     let store = RedbStore::open_for_conversion_validation(path)?;
     let mut session =
         store.begin_structural_evidence_for(inputs, EvidenceOpenPurpose::OfflineIntegrityScrub)?;

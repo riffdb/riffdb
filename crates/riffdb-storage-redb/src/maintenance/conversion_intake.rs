@@ -48,12 +48,11 @@ pub enum ConversionIntakeRefusalV1 {
         /// How many.
         count: u64,
     },
-    /// A configured archive has not shipped the history tail.
+    /// A configured archive has not shipped every application commit and
+    /// administration transaction of the history tail.
     ArchiveBehind {
-        /// The changelog sequence the archive has shipped through.
-        shipped: u64,
-        /// The changelog tail of the store.
-        tail: u64,
+        /// Application commits and administration transactions unshipped.
+        unshipped: u64,
     },
     /// A projection checkpoint is behind the application tail.
     ProjectionBehind {
@@ -204,11 +203,11 @@ impl ConversionStoreV1<'_> {
         if legacy > 0 {
             return Ok(Some(R::LegacyHolds { count: legacy }));
         }
-        let tail = history.tail().sequence().get();
         for archive in archives {
-            let shipped = archive_shipped_sequence(*archive)?;
-            if shipped < tail {
-                return Ok(Some(R::ArchiveBehind { shipped, tail }));
+            let unshipped =
+                unshipped_through(archive_shipped(*archive)?, history.tail().frontier());
+            if unshipped > 0 {
+                return Ok(Some(R::ArchiveBehind { unshipped }));
             }
         }
         let application_tail = match crate::store::read_commit_tail(read)? {
@@ -301,12 +300,17 @@ impl ConversionStoreV1<'_> {
         Ok(behind)
     }
 
-    /// A non-terminal online contract migration receipt, a published stage,
-    /// or a `Prepare` or `Cutover` sync row (ADR-0380 decision 19).
+    /// A non-terminal online contract migration receipt, or a `Prepare` or
+    /// `Cutover` sync row (ADR-0380 decision 19). Each operation keeps one
+    /// sync row, its latest event, so a migration that completed leaves its
+    /// `Cutover` row for good: that row is in flight only while no receipt of
+    /// the same operation is `Complete`. A `Prepare` row is always in flight,
+    /// since only the old binary's start replaces it with an `Abort`.
     fn online_migration_in_flight(
         &self,
         read: &redb::ReadTransaction,
     ) -> Result<bool, StorageError> {
+        let mut completed = std::collections::BTreeSet::new();
         let root = self
             .owner
             .backup_root
@@ -324,10 +328,16 @@ impl ConversionStoreV1<'_> {
                     if count > MAX_OFFLINE_MAINTENANCE_RECEIPTS_V1 {
                         return Err(limit_exceeded());
                     }
-                    if super::online_migration_store::read_online_receipt_in(&entry.path())?
-                        .is_some_and(|receipt| !receipt.current_phase().is_terminal())
+                    if let Some(receipt) =
+                        super::online_migration_store::read_online_receipt_in(&entry.path())?
                     {
-                        return Ok(true);
+                        let phase = receipt.current_phase();
+                        if !phase.is_terminal() {
+                            return Ok(true);
+                        }
+                        if phase == riffdb_storage_api::OnlineMigrationPhaseV1::Complete {
+                            completed.insert(receipt.operation_id().into_bytes());
+                        }
                     }
                 }
             }
@@ -344,12 +354,16 @@ impl ConversionStoreV1<'_> {
             let (_, value) = row.map_err(precommit_storage_error)?;
             let event = OnlineMigrationReplicationEventV1::decode_canonical(value.value())
                 .map_err(|_| corrupt())?;
-            if matches!(
-                event,
-                OnlineMigrationReplicationEventV1::Prepare(_)
-                    | OnlineMigrationReplicationEventV1::Cutover(_)
-            ) {
-                return Ok(true);
+            let operation = event.operation_id().into_bytes();
+            match event {
+                OnlineMigrationReplicationEventV1::Prepare(_) => return Ok(true),
+                OnlineMigrationReplicationEventV1::Cutover(_)
+                    if !completed.contains(&operation) =>
+                {
+                    return Ok(true);
+                }
+                OnlineMigrationReplicationEventV1::Cutover(_)
+                | OnlineMigrationReplicationEventV1::Abort(_) => {}
             }
         }
         Ok(false)
@@ -473,17 +487,63 @@ fn derived_providers_behind(
     Ok(behind)
 }
 
-/// The sequence an archive has shipped through, from its `CURRENT` manifest
+/// The frontiers an archive has shipped through, from its `CURRENT` manifest
 /// or, before its first frame, its base backup's fence. Read-only: no lock,
 /// no recovery and no temporary-file cleanup.
-fn archive_shipped_sequence(archive: ConversionArchiveV1<'_>) -> Result<u64, StorageError> {
+///
+/// The comparison is of the dual frontier, not the history sequence: a clean
+/// close appends a control transaction that advances neither frontier, after
+/// the collector has stopped, so the old binary never ships it and a store
+/// whose archive holds every commit would otherwise be refused forever.
+fn archive_shipped(
+    archive: ConversionArchiveV1<'_>,
+) -> Result<riffdb_types::DualFrontier, StorageError> {
     if let Some(manifest) =
         crate::maintenance::archive_repository::read_current_manifest(archive.repository)?
     {
-        return Ok(manifest.covered().sequence().get());
+        return Ok(manifest.covered().frontier());
     }
-    let backup = crate::maintenance::RedbVerifiedArchiveBackup::open(archive.backup)?;
-    Ok(backup.history().tail().sequence().get())
+    backup_history_tail(archive.backup)
+}
+
+/// Application commits and administration transactions in `tail` past
+/// `shipped`.
+fn unshipped_through(shipped: riffdb_types::DualFrontier, tail: riffdb_types::DualFrontier) -> u64 {
+    let application = |frontier: riffdb_types::DualFrontier| {
+        frontier.application().map_or(0, |sequence| sequence.get())
+    };
+    let administration = |frontier: riffdb_types::DualFrontier| {
+        frontier
+            .administration()
+            .map_or(0, |sequence| sequence.get())
+    };
+    application(tail)
+        .saturating_sub(application(shipped))
+        .saturating_add(administration(tail).saturating_sub(administration(shipped)))
+}
+
+/// The history tail fenced by the immutable backup at `path`, which the
+/// predecessor binary wrote and the current binary cannot restore: its
+/// manifest and artifact checksums are verified, then its database artifact
+/// is read through a read-only engine; nothing is repaired or replayed.
+fn backup_history_tail(path: &Path) -> Result<riffdb_types::DualFrontier, StorageError> {
+    use redb::ReadableDatabase as _;
+    let (manifest, _) = crate::backup::validate_immutable_backup(path)?;
+    let directory = PinnedDirectory::open(path)?;
+    let file = directory
+        .open_file(std::ffi::OsStr::new(
+            crate::backup::DATABASE_ARTIFACT_FILE_NAME,
+        ))?
+        .into_std();
+    let database = crate::maintenance::archive_backup::read_only_database(&file)?;
+    let read = database
+        .begin_read()
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?;
+    if history.lineage().database_id() != manifest.database_id() {
+        return Err(corrupt());
+    }
+    Ok(history.tail().frontier())
 }
 
 /// What step (iii)'s complete predecessor validation established.
@@ -528,7 +588,11 @@ impl ConversionStoreV1<'_> {
         if crate::journal::journal_path(&self.database).exists()
             || crate::journal::sealing_journal_path(&self.database).exists()
         {
-            crate::RedbStore::recover_for_conversion(&self.database)?;
+            let (file, promotion) = self.promotion_binding()?;
+            crate::RedbStore::recover_for_conversion(
+                &self.database,
+                promotion.map(|binding| (&file, binding)),
+            )?;
         }
         unchanged_marker(self)?;
         edge("recovered");
@@ -572,19 +636,34 @@ impl ConversionStoreV1<'_> {
     /// validation of the held, journal-free store, then ADR-0326 decision 7's
     /// legacy-controls commitment, the hold observation and the promotion
     /// receipt join, read from that same unchanged store.
+    ///
+    /// Decision 8's refusals are decided again on the recovered store: the
+    /// intake read the last durable engine commit, and a journal recovered in
+    /// step (ii) can extend the tail past an archive or a checkpoint that the
+    /// intake found current. Such a refusal is returned typed; the store is
+    /// then prepared, still served by its writer, and not converted.
     pub fn validate_predecessor(
         &self,
         inputs: StartupValidationInputs,
         cancellation: Arc<std::sync::atomic::AtomicBool>,
+        archives: &[ConversionArchiveV1<'_>],
         accept_missing_promotion_receipt: bool,
-    ) -> Result<ConversionPredecessorV1, StorageError> {
+    ) -> Result<Result<ConversionPredecessorV1, ConversionIntakeRefusalV1>, StorageError> {
         self.owner.verify_path_custody()?;
         for path in journal_artifacts(&self.database)? {
             if path.exists() {
                 return Err(storage_error(StorageErrorKind::Unavailable));
             }
         }
-        crate::startup::validate_for_conversion(&self.database, inputs, Arc::clone(&cancellation))?;
+        {
+            let (file, promotion) = self.promotion_binding()?;
+            crate::startup::validate_for_conversion(
+                &self.database,
+                promotion.map(|binding| (&file, binding)),
+                inputs,
+                Arc::clone(&cancellation),
+            )?;
+        }
         self.owner.verify_path_custody()?;
         let name = self.database.file_name().ok_or_else(invariant)?;
         let file = self.parent.open_file_read_write(name)?.into_std();
@@ -609,26 +688,51 @@ impl ConversionStoreV1<'_> {
         let controls =
             crate::startup::attest_predecessor_legacy_controls(&read, history, &cancelled)?;
         let mut joined = None;
-        if self
-            .first_refusal(
-                &read,
-                &history,
-                &[],
-                accept_missing_promotion_receipt,
-                &mut joined,
-            )?
-            .is_some()
-        {
-            return Err(storage_error(StorageErrorKind::Unavailable));
+        if crate::follower_lifecycle::is_attached(&read)? {
+            return Ok(Err(ConversionIntakeRefusalV1::AttachedFollower));
+        }
+        if let Some(refusal) = self.first_refusal(
+            &read,
+            &history,
+            archives,
+            accept_missing_promotion_receipt,
+            &mut joined,
+        )? {
+            return Ok(Err(refusal));
         }
         let retired_policies = retired_policies(&read)?;
-        Ok(ConversionPredecessorV1 {
+        Ok(Ok(ConversionPredecessorV1 {
             catalog,
             legacy_controls_commitment: *controls.commitment.as_bytes(),
             legacy_control_count: controls.control_count,
             retired_policies,
             promotion_receipt_joined: joined,
-        })
+        }))
+    }
+}
+
+impl ConversionStoreV1<'_> {
+    /// The held database file and, for a promoted store, its committed
+    /// promotion binding, read from the store alone.
+    fn promotion_binding(
+        &self,
+    ) -> Result<
+        (
+            std::fs::File,
+            Option<Arc<super::PromotionValidationBinding>>,
+        ),
+        StorageError,
+    > {
+        let name = self.database.file_name().ok_or_else(invariant)?;
+        let file = self.parent.open_file_read_write(name)?.into_std();
+        let binding = {
+            let engine = super::inspection_engine::InspectionEngine::open(&file)?;
+            let read = engine.begin_read()?;
+            let _resolver =
+                crate::history_stub::HistoryResolver::register_beside(&self.database, &read);
+            super::PromotionValidationBinding::for_conversion(&read)?
+        };
+        Ok((file, binding.map(Arc::new)))
     }
 }
 

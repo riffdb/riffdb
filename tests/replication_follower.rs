@@ -15,6 +15,11 @@ mod auto_failover;
 mod causal_query_wait;
 #[path = "replication_follower/columnar_reads.rs"]
 mod columnar_reads;
+#[allow(dead_code)]
+#[path = "storage_recovery/conversion_host_cli.rs"]
+mod conversion_host_cli;
+#[path = "replication_follower/conversion_refusals.rs"]
+mod conversion_refusals;
 #[path = "replication_follower/exact_reads.rs"]
 mod exact_reads;
 #[path = "replication_follower/export.rs"]

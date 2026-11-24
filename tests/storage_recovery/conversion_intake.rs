@@ -11,19 +11,23 @@ mod support;
 #[path = "previous_binaries.rs"]
 mod previous_binaries;
 
+#[allow(dead_code)]
+#[path = "conversion_host_cli.rs"]
+mod host_cli;
+
+use host_cli::{
+    HOST_DEADLINE, LogicalContent, assert_prepared, assert_refused, assert_same_bytes, convert,
+    logical_content, snapshot, stderr, stdout,
+};
 use previous_binaries::{Pinned, bootstrap, commit_workload, served, start, start_refused};
 use riffdb_storage_redb::{
     CONVERSION_HYDRATION_MARGIN_PERCENT, conversion_dry_run_required_bytes,
     history_stub_census_fixture,
 };
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
+use std::process::Command;
 use support::Fixture;
 
 const RIFFDBD: &str = env!("CARGO_BIN_EXE_riffdbd");
@@ -71,42 +75,6 @@ fn copy_store(from: &Fixture, to: &Fixture) {
     }
 }
 
-/// Every row of every table, keyed by table name, as raw key and value bytes.
-type LogicalContent = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
-
-/// Every row of every table of the last durable engine commit.
-fn logical_content(database: &Path) -> LogicalContent {
-    use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _};
-    let database = redb::Builder::new().open_read_only(database).unwrap();
-    let read = database.begin_read().unwrap();
-    let mut content = BTreeMap::new();
-    for handle in read.list_tables().unwrap() {
-        let name = handle.name().to_owned();
-        let mut rows = Vec::new();
-        if let Ok(table) = read.open_table(TableDefinition::<&[u8], &[u8]>::new(&name)) {
-            for row in table.iter().unwrap() {
-                let (key, value) = row.unwrap();
-                rows.push((key.value().to_vec(), value.value().to_vec()));
-            }
-        } else if let Ok(table) = read.open_table(TableDefinition::<&str, &[u8]>::new(&name)) {
-            for row in table.iter().unwrap() {
-                let (key, value) = row.unwrap();
-                rows.push((key.value().as_bytes().to_vec(), value.value().to_vec()));
-            }
-        } else {
-            let table = read
-                .open_table(TableDefinition::<u64, &[u8]>::new(&name))
-                .unwrap();
-            for row in table.iter().unwrap() {
-                let (key, value) = row.unwrap();
-                rows.push((key.value().to_be_bytes().to_vec(), value.value().to_vec()));
-            }
-        }
-        content.insert(name, rows);
-    }
-    content
-}
-
 /// The journal files and locator snapshot step (ii)(c) removes.
 fn journal_files(database: &Path) -> Vec<PathBuf> {
     let name = database.file_name().unwrap().to_str().unwrap();
@@ -149,95 +117,6 @@ fn present_siblings(database: &Path) -> Vec<String> {
 }
 
 const FIXTURE_HOST: &str = env!("CARGO_BIN_EXE_riffdbd-storage-conversion-fixture");
-const HOST_DEADLINE: Duration = Duration::from_secs(300);
-const PREPARED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"prepared\"}]}";
-const UNCHANGED: &str = "the store was not changed";
-
-/// One bounded host process: `binary --convert-storage default [host args]
-/// --config <config>`, with an empty environment apart from `environment`.
-fn convert(
-    binary: &Path,
-    config: &Path,
-    host_arguments: &[&OsStr],
-    environment: &[(&str, &str)],
-) -> Output {
-    let mut command = Command::new(binary);
-    command
-        .env_clear()
-        .arg("--convert-storage")
-        .arg("default")
-        .args(host_arguments)
-        .arg("--config")
-        .arg(config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (name, value) in environment {
-        command.env(name, value);
-    }
-    let child = command.spawn().expect("spawn the conversion host");
-    let pid = child.id();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    match receiver.recv_timeout(HOST_DEADLINE) {
-        Ok(output) => output.expect("wait for the conversion host"),
-        Err(_) => {
-            let _ = Command::new("kill")
-                .arg("-KILL")
-                .arg(pid.to_string())
-                .status();
-            panic!("the conversion host outlived its deadline");
-        }
-    }
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout)
-        .trim_end()
-        .to_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-fn assert_prepared(output: &Output) {
-    assert!(output.status.success(), "{}", stderr(output));
-    assert_eq!(stdout(output), PREPARED, "{}", stderr(output));
-}
-
-/// A typed refusal that changed nothing, naming its step, reason and remedy.
-fn assert_refused(output: &Output, step: &str, reason: &str) -> String {
-    let text = stderr(output);
-    assert!(!output.status.success(), "{}", stdout(output));
-    assert!(stdout(output).is_empty());
-    assert!(
-        text.starts_with("riffdbd storage conversion refused database_alias=default")
-            && text.contains(&format!(" step={step} reason={reason}"))
-            && text.trim_end().ends_with(UNCHANGED),
-        "{text}"
-    );
-    text
-}
-
-/// Every byte of every file under `root`.
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut files = BTreeMap::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.insert(path.clone(), fs::read(&path).unwrap());
-            }
-        }
-    }
-    files
-}
 
 /// The store-owned siblings' bytes, and of them the journal files' bytes, by
 /// the dry run's own rule.
@@ -505,7 +384,7 @@ async fn the_dry_run_prepares_a_copy_and_never_changes_the_original() {
         "{text}"
     );
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
-    assert_eq!(snapshot(fixture.root()), original);
+    assert_same_bytes(&original, &snapshot(fixture.root()));
 
     let exact = required.to_string();
     let output = dry_run(
@@ -534,7 +413,7 @@ async fn the_dry_run_prepares_a_copy_and_never_changes_the_original() {
     );
     assert!(final_bytes <= required, "{report}");
     assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
-    assert_eq!(snapshot(fixture.root()), original);
+    assert_same_bytes(&original, &snapshot(fixture.root()));
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
 }
 
@@ -551,4 +430,305 @@ async fn a_running_v025_daemon_is_refused() {
     assert_refused(&output, "exclusive_owner", "store_in_use");
     assert_eq!(snapshot(&fixture.root().join("primary-backups")), before);
     daemon.stop();
+}
+
+/// Takes one offline backup named `name` through the serving binary's public
+/// maintenance API and waits for its terminal success.
+async fn offline_backup(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    operator: &previous_binaries::Operator,
+    name: &str,
+) {
+    use riffdb_client_rust::{
+        AttemptBudget, BackupNameV1, CreateOfflineBackup,
+        generate_offline_maintenance_operation_id, generate_request_id, v1,
+    };
+    let operation = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id().unwrap(),
+        BackupNameV1::new(name).unwrap(),
+    );
+    client
+        .create_offline_backup_with_retry(
+            &operation,
+            AttemptBudget::new(1).unwrap(),
+            &operator.metadata,
+        )
+        .await
+        .expect("start the offline backup");
+    let terminal = tokio::time::timeout(HOST_DEADLINE, async {
+        loop {
+            // The daemon closes and reopens its store around the backup; a
+            // refused observation in that window is retried.
+            if let Ok(response) = client
+                .get_offline_maintenance_operation(
+                    v1::GetOfflineMaintenanceOperationRequest {
+                        request_id: generate_request_id().unwrap().into_bytes().to_vec(),
+                        operation_id: operation.operation_id().into_bytes().to_vec(),
+                    },
+                    &operator.metadata,
+                )
+                .await
+                && let Some(v1::get_offline_maintenance_operation_response::Result::Found(found)) =
+                    response.result
+                && (found.phase == v1::OfflineMaintenancePhase::Succeeded as i32
+                    || found.phase == v1::OfflineMaintenancePhase::FailedClosed as i32)
+            {
+                return found;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the offline backup reaches a terminal phase");
+    assert_eq!(
+        terminal.phase,
+        v1::OfflineMaintenancePhase::Succeeded as i32,
+        "{terminal:?}"
+    );
+}
+
+/// Binds archive `daily` under `<root>/archive` to backup `backup` in
+/// `fixture`'s primary configuration.
+fn configure_archive(fixture: &Fixture, backup: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let archive = fixture.root().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&archive).unwrap();
+    let mut document = fs::read_to_string(fixture.config("primary")).unwrap();
+    document.push_str(&format!(
+        "\n[[maintenance.archives]]\nname = 'daily'\npath = '{}'\nencryption = 'unencrypted'\nbackup = '{backup}'\n",
+        archive.display()
+    ));
+    fs::write(fixture.config("primary"), document).unwrap();
+    archive
+}
+
+// req: CVT-006
+/// Written by v0.2.5 (epoch 1, writer 5, catalog V2) with an archive bound to
+/// a base backup it never ran with: there is no `CURRENT` manifest, so the
+/// shipped frontier is the backup's own fence, read from the v0.2.5 backup
+/// that this binary cannot restore. The store's tail is past that fence (v0.2.5
+/// records the backup's completion and two later commits), so it is refused as
+/// an unshipped archive tail with its count and the old binary's start, every
+/// byte unchanged. At no point is the store refused for a legacy hold, since
+/// the archive owner writes none; unbound from its backup, it is prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unshipped_archive_tail_is_refused_and_a_shipped_one_is_not() {
+    let (fixture, operator, _) = written_by(Pinned::V025, 3, false).await;
+    let config = fixture.config("primary");
+    let mut daemon = start(&Pinned::V025.binary(), &config);
+    let mut client = fixture.client("primary").await;
+    offline_backup(&mut client, &operator, "baseline").await;
+    commit_workload(&mut client, &operator, 3, 2).await;
+    drop(client);
+    daemon.stop();
+    let archive = configure_archive(&fixture, "baseline");
+    assert!(!archive.join("CURRENT").exists());
+
+    let original = snapshot(fixture.root());
+    let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
+    let text = assert_refused(&output, "intake", "archive_behind");
+    assert!(text.contains("until the archive drains"), "{text}");
+    // The count is the application commits and administration transactions
+    // of the last durable engine commit (decision 8's logical content) past
+    // the backup's fence: the two commits and what v0.2.5 recorded after the
+    // backup, less any it still held only in its journal, which step (iii)
+    // re-decides after recovery.
+    let unshipped = text
+        .split(" unshipped=")
+        .nth(1)
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|count| count.parse::<u64>().ok());
+    assert!(matches!(unshipped, Some(1..)), "{text}");
+    assert_same_bytes(&original, &snapshot(fixture.root()));
+
+    // v0.2.5 runs with the archive bound and commits again. Under this
+    // harness its collector ships no frame, so the store stays refused for its
+    // archive, never for a legacy hold: the archive owner writes no hold.
+    let mut daemon = start(&Pinned::V025.binary(), &config);
+    let mut client = fixture.client("primary").await;
+    commit_workload(&mut client, &operator, 5, 1).await;
+    drop(client);
+    daemon.stop();
+    let original = snapshot(fixture.root());
+    assert_refused(
+        &convert(Path::new(RIFFDBD), &config, &[], &[]),
+        "intake",
+        "archive_behind",
+    );
+    assert_same_bytes(&original, &snapshot(fixture.root()));
+
+    // Unbinding the archive from its backup leaves it restore-only, which no
+    // longer collects history, and the store is prepared.
+    let document = fs::read_to_string(&config).unwrap();
+    fs::write(&config, document.replace("backup = 'baseline'\n", "")).unwrap();
+    assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+}
+
+// req: CVT-006, CVT-007
+/// Written by v0.2.5 and pruned by its own offline `riffdb retention prune`:
+/// the pruned store is eligible, is prepared, and v0.2.5 still serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pruned_v025_store_is_prepared_and_still_served() {
+    let (fixture, operator, expected) = written_by(Pinned::V025, 30, false).await;
+    let database = fixture.database("primary");
+    let pruned = Command::new(Pinned::V025.cli())
+        .env_clear()
+        .args(["retention", "prune", "--output", "json", "--database-path"])
+        .arg(&database)
+        .args(["--target-sequence", "1"])
+        .output()
+        .unwrap();
+    assert!(
+        pruned.status.success(),
+        "{}{}",
+        stdout(&pruned),
+        stderr(&pruned)
+    );
+    serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
+    assert_prepared(&convert(
+        Path::new(RIFFDBD),
+        &fixture.config("primary"),
+        &[],
+        &[],
+    ));
+    for file in journal_files(&database) {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
+}
+
+/// Runs `pinned`'s own CLI against `fixture`'s serving primary as `operator`.
+fn operator_cli(
+    pinned: Pinned,
+    fixture: &Fixture,
+    operator: &previous_binaries::Operator,
+    arguments: &[&str],
+) -> String {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let credential = fixture.root().join("operator.token");
+    if !credential.exists() {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&credential)
+            .unwrap();
+        file.write_all(operator.token.as_bytes()).unwrap();
+    }
+    let output = Command::new(pinned.cli())
+        .env_clear()
+        .args(arguments)
+        .args(["--output", "json", "--endpoint"])
+        .arg(fixture.endpoint("primary"))
+        .arg("--credential-file")
+        .arg(&credential)
+        .arg("--tls-trust-root")
+        .arg(fixture.root().join("ca.crt"))
+        .args(["--tls-server-name", "127.0.0.1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{arguments:?}: {}{}",
+        stdout(&output),
+        stderr(&output)
+    );
+    stdout(&output)
+}
+
+/// The value of the first `"key":` in a flat JSON rendering.
+fn json_field(json: &str, key: &str) -> String {
+    let marker = format!("\"{key}\":");
+    let start = json
+        .find(&marker)
+        .unwrap_or_else(|| panic!("{key} in {json}"))
+        + marker.len();
+    json[start..]
+        .split([',', '}'])
+        .next()
+        .unwrap()
+        .trim()
+        .trim_matches('"')
+        .to_owned()
+}
+
+// req: CVT-006, REP-003
+/// Written by v0.2.5 through its own `riffdb follower register`: a
+/// registration that never attached is live, refused with its count and the
+/// `riffdb follower retire` remedy, every byte unchanged. After v0.2.5's
+/// `riffdb follower retire`, the retired registration no longer refuses: the
+/// dry run counts it among the registrations the cut removes, and the store is
+/// prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
+    let (fixture, operator, _) = written_by(Pinned::V025, 3, false).await;
+    let config = fixture.config("primary");
+    // v0.2.5's own offline compaction reports the closed store's identity.
+    let compacted = Command::new(Pinned::V025.cli())
+        .env_clear()
+        .args(["storage", "compact", "--output", "json", "--database-path"])
+        .arg(fixture.database("primary"))
+        .output()
+        .unwrap();
+    assert!(compacted.status.success(), "{}", stderr(&compacted));
+    let database_id = json_field(&stdout(&compacted), "database_id");
+    let mut daemon = start(&Pinned::V025.binary(), &config);
+    let status = operator_cli(Pinned::V025, &fixture, &operator, &["follower", "status"]);
+    let lineage = [
+        database_id,
+        json_field(&status, "history_incarnation"),
+        // Never promoted: the first leadership epoch, which registration
+        // checks against the primary's own lineage.
+        "1".to_owned(),
+    ];
+    let target = [
+        "--database-id",
+        lineage[0].as_str(),
+        "--history-incarnation",
+        lineage[1].as_str(),
+        "--leadership-epoch",
+        lineage[2].as_str(),
+        "--hold-id",
+        "71717171717171717171717171717171",
+    ];
+    let mut register = vec!["follower", "register", "--hold-budget-sequences", "4096"];
+    register.extend(target);
+    let registered = operator_cli(Pinned::V025, &fixture, &operator, &register);
+    let generation = json_field(&registered, "registration_generation");
+    daemon.stop();
+
+    let original = snapshot(fixture.root());
+    let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
+    let text = assert_refused(&output, "intake", "live_registrations");
+    assert!(
+        text.contains(" registrations=1:") && text.contains("riffdb follower retire"),
+        "{text}"
+    );
+    assert_same_bytes(&original, &snapshot(fixture.root()));
+
+    let mut daemon = start(&Pinned::V025.binary(), &config);
+    let mut retire = vec![
+        "follower",
+        "retire",
+        "--registration-generation",
+        generation.as_str(),
+    ];
+    retire.extend(target);
+    operator_cli(Pinned::V025, &fixture, &operator, &retire);
+    daemon.stop();
+    let scratch = tempfile::tempdir().unwrap();
+    let output = convert(
+        Path::new(RIFFDBD),
+        &config,
+        &[OsStr::new("--dry-run"), scratch.path().as_os_str()],
+        &[],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("\"retired_registrations\":1,"),
+        "{}",
+        stdout(&output)
+    );
+    assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
 }

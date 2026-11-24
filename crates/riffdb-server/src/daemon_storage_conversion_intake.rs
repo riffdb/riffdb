@@ -102,11 +102,11 @@ fn intake_refusal(refusal: ConversionIntakeRefusalV1) -> ConversionRefusal {
             "legacy source holds remain; on the old primary retire every follower with `riffdb follower retire` and let the bootstrap or archive that holds history finish, stop it and run the conversion again",
         )
         .with_detail("holds", count),
-        R::ArchiveBehind { shipped, tail } => ConversionRefusal::new(
+        R::ArchiveBehind { unshipped } => ConversionRefusal::new(
             "archive_behind",
             "a configured archive has not shipped the history tail; start the old binary until the archive drains, stop it and run the conversion again",
         )
-        .with_detail("unshipped", tail.saturating_sub(shipped)),
+        .with_detail("unshipped", unshipped),
         R::ProjectionBehind { count } => ConversionRefusal::new(
             "projection_behind",
             "a projection checkpoint is behind the tail; start the old binary until it catches up, or remove that projection, since the conversion deletes the history it would catch up from; then stop it and run the conversion again",
@@ -319,9 +319,18 @@ impl Run<'_> {
             .validate_predecessor(
                 self.inputs.clone(),
                 Arc::new(AtomicBool::new(false)),
+                &archives,
                 accept,
             )
-            .map_err(|error| unprepared("validate", error))?;
+            .map_err(|error| unprepared("validate", error))?
+            .map_err(|refusal| {
+                self.refused(
+                    "validation",
+                    intake_refusal(refusal),
+                    None,
+                    RefusedStore::PreparedOnly,
+                )
+            })?;
         edge("validated");
         Ok(Prepared {
             predecessor: Some(validated),

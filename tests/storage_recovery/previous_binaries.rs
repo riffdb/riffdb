@@ -268,6 +268,8 @@ pub(crate) fn start(binary: &Path, config: &Path) -> Daemon {
 /// The bearer of the workload's bootstrap capability.
 pub(crate) struct Operator {
     pub(crate) metadata: CallMetadata,
+    /// The bearer token itself, for the pinned binary's own CLI.
+    pub(crate) token: String,
 }
 
 fn protected(path: &Path, bytes: &[u8]) {
@@ -362,7 +364,7 @@ pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Oper
         )
         .await
         .expect("deploy the budget contract");
-    Operator { metadata }
+    Operator { metadata, token }
 }
 
 /// Commits one budget and `allocations` allocations against it.

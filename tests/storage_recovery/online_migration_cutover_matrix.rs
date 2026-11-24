@@ -309,6 +309,10 @@ migration DestructiveOnlineCutover from 1 to 2 {
 #[path = "online_migration_cutover_promotion.rs"]
 mod promotion_mid_backfill;
 
+#[allow(dead_code)]
+#[path = "conversion_host_cli.rs"]
+mod conversion_host_cli;
+
 // A start refused at the durable format preflight prints the typed
 // RDB-FORMAT-0101 refusal even with operational logging on: the start failure
 // record RDB-LOG-0004 carries the same refusal text, which names the binary's
@@ -1410,7 +1414,7 @@ async fn real_daemon_live_delta_violation_aborts_to_failed_closed_and_follower_d
     fixture.stop(&mut primary);
 }
 
-// req: MIG-022
+// req: MIG-022, CVT-006
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daemon_restart() {
     let fixture = ClusterFixture::new("catching-up-restart");
@@ -1506,6 +1510,26 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
         .expect("CatchingUp");
     }
 
+    // WP-969, `ADR-0384` decision 8: the conversion host refuses the stopped
+    // store while this migration is in flight, naming completion or abort on
+    // the binary that started it, and changes no byte.
+    let original = conversion_host_cli::snapshot(fixture.root.path());
+    let text = conversion_host_cli::assert_refused(
+        &conversion_host_cli::convert(
+            Path::new(env!("CARGO_BIN_EXE_riffdbd")),
+            &fixture.config("primary"),
+            &[],
+            &[],
+        ),
+        "intake",
+        "online_migration_in_flight",
+    );
+    assert!(text.contains("old binary"), "{text}");
+    conversion_host_cli::assert_same_bytes(
+        &original,
+        &conversion_host_cli::snapshot(fixture.root.path()),
+    );
+
     // Boot real `riffdbd`: `reconcile_and_spawn_online_migration_if_active` must resume CatchingUp -> CuttingOver -> Succeeded!
     let mut resumed_primary = fixture.start("primary", None);
     let mut resumed_client = fixture.client("primary").await;
@@ -1529,6 +1553,16 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
         Some(vec![66, 132])
     );
     fixture.stop(&mut resumed_primary);
+
+    // A completed online migration is not in flight: its terminal receipt,
+    // retained stage records and sync rows do not refuse, and the store is
+    // prepared for the catalog conversion.
+    conversion_host_cli::assert_prepared(&conversion_host_cli::convert(
+        Path::new(env!("CARGO_BIN_EXE_riffdbd")),
+        &fixture.config("primary"),
+        &[],
+        &[],
+    ));
 }
 
 /// A real daemon whose online migration worker is parked inside the

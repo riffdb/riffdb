@@ -212,7 +212,7 @@ pub(super) async fn write(
     response.commit_sequence
 }
 
-async fn nearest(
+pub(super) async fn nearest(
     client: &mut StableApplicationClient,
     caller: &CallMetadata,
     module: [u8; 32],
@@ -266,7 +266,7 @@ async fn nearest(
     .expect("nearest view reaches applied head")
 }
 
-async fn scalar(
+pub(super) async fn scalar(
     client: &mut StableApplicationClient,
     caller: &CallMetadata,
     token: CommitToken,

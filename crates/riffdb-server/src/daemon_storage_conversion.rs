@@ -458,6 +458,10 @@ enum RefusedStore {
     /// An earlier run raised the marker and a conversion's progress could
     /// not be read; this run changed nothing.
     MarkerLeftRaised,
+    /// Step (ii) recovered and hydrated the store journal-free under its
+    /// unchanged markers and logical content, and the recovered store was
+    /// refused; its writer still serves it.
+    PreparedOnly,
 }
 
 /// Why a run ended without completing.
@@ -535,6 +539,9 @@ impl fmt::Display for ConversionStop {
                     }
                     RefusedStore::PartlyConverted => {
                         "this run changed nothing, but an earlier run already partly converted the store, which only a rerun of this binary completes"
+                    }
+                    RefusedStore::PreparedOnly => {
+                        "the store was recovered and made journal-free under its unchanged markers and is still served by the binary that wrote it; nothing was converted"
                     }
                     RefusedStore::MarkerLeftRaised => {
                         "this run changed nothing; an earlier run raised the conversion marker and whether a conversion had committed is not known, because its progress could not be read, so the marker was left raised and only a rerun of this binary completes the conversion"
