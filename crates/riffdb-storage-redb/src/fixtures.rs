@@ -383,8 +383,9 @@ pub fn read_malformed_population_row_fixture(path: &Path) -> Result<Option<Vec<u
     Ok(row)
 }
 
-/// Overwrites one existing, non-tail `AUDIT` row of a stopped V2 database with
-/// a decodable primary-fence administration record for the current lineage,
+/// Overwrites one existing, non-tail `AUDIT` row of a stopped V2 or V3 database
+/// with a decodable primary-fence administration record (revision 2 on catalog
+/// V3) for the current lineage,
 /// written outside every transaction (ADR-0260's stray fence row).
 ///
 /// Bounded startup reads neither that row (it is not the tail) nor, for an
@@ -397,7 +398,7 @@ pub fn replace_audit_row_with_stray_fence_fixture(
 ) -> Result<(), StorageError> {
     use riffdb_storage_api::{
         AuditPrincipalV1, ChangelogHistoryPointV3, StoredPrimaryFenceAdministrationV1,
-        proto_codec::encode_primary_fence_administration_v1,
+        proto_codec::encode_primary_fence_administration,
     };
     use riffdb_types::{
         ActorId, ActorKind, AdministrationSequence, CapabilityId, DualFrontier,
@@ -439,30 +440,50 @@ pub fn replace_audit_row_with_stray_fence_fixture(
             AdministrationSequence::new(administration_sequence - 1),
         ),
     );
-    let record = StoredPrimaryFenceAdministrationV1::new(
-        sequence,
-        Timestamp::new(1, 0).map_err(|_| invalid())?,
-        ReplicationFenceOperationId::from_bytes(uuid(0x31)).map_err(|_| invalid())?,
-        RequestId::from_bytes(uuid(0x32)).map_err(|_| invalid())?,
-        AuditPrincipalV1::new(
-            ActorId::new("stray-fence-fixture").map_err(|_| invalid())?,
-            ActorKind::Human,
-            CapabilityId::from_bytes(uuid(0x33)).map_err(|_| invalid())?,
-            std::num::NonZeroU64::MIN,
-        ),
-        None,
-        ReplicationFollowerAuditTargetV1::new(
-            lineage.database_id(),
-            lineage.history_incarnation(),
-            lineage.leadership_epoch(),
-            ReplicationSourceHoldIdV1::new([0x5a; 16]).ok_or_else(invalid)?,
-        )
-        .ok_or_else(invalid)?,
-        tail.sequence(),
-        observed,
-    )
-    .map_err(|_| invalid())?;
-    let encoded = encode_primary_fence_administration_v1(&record).map_err(codec_error)?;
+    // The stray row is the revision the store's catalog writes: revision 2 on
+    // catalog V3, revision 1 otherwise, so stray detection is exercised on
+    // the record a V3 source could actually hold.
+    macro_rules! stray_fence {
+        ($constructor:path $(, $lineage:expr)?) => {
+            $constructor(
+                $($lineage,)?
+                sequence,
+                Timestamp::new(1, 0).map_err(|_| invalid())?,
+                ReplicationFenceOperationId::from_bytes(uuid(0x31)).map_err(|_| invalid())?,
+                RequestId::from_bytes(uuid(0x32)).map_err(|_| invalid())?,
+                AuditPrincipalV1::new(
+                    ActorId::new("stray-fence-fixture").map_err(|_| invalid())?,
+                    ActorKind::Human,
+                    CapabilityId::from_bytes(uuid(0x33)).map_err(|_| invalid())?,
+                    std::num::NonZeroU64::MIN,
+                ),
+                None,
+                ReplicationFollowerAuditTargetV1::new(
+                    lineage.database_id(),
+                    lineage.history_incarnation(),
+                    lineage.leadership_epoch(),
+                    ReplicationSourceHoldIdV1::new([0x5a; 16]).ok_or_else(invalid)?,
+                )
+                .ok_or_else(invalid)?,
+                tail.sequence(),
+                observed,
+            )
+            .map_err(|_| invalid())?
+        };
+    }
+    let record =
+        if lineage.catalog_digest() == riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
+            stray_fence!(
+                StoredPrimaryFenceAdministrationV1::new_catalog_bound,
+                lineage
+            )
+        } else {
+            stray_fence!(StoredPrimaryFenceAdministrationV1::new)
+        };
+    if record.lineage() != lineage {
+        return Err(invalid());
+    }
+    let encoded = encode_primary_fence_administration(&record).map_err(codec_error)?;
     let transaction = database.begin_write().map_err(transaction_error)?;
     transaction
         .open_table(AUDIT)

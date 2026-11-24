@@ -517,6 +517,8 @@ async fn rest_before_submission(
     wait: Duration,
     source: &mut crate::replication_publication::ReplicationPublishedSnapshots,
 ) -> Result<(), Refusal> {
+    #[cfg(feature = "test-fixtures")]
+    let wait = fixture_rest(wait);
     if wait.is_zero() {
         return Ok(());
     }
@@ -527,6 +529,26 @@ async fn rest_before_submission(
             rested.map_err(|_| unavailable())
         }
     }
+}
+
+/// Fixture-only hook for the process-level regression: with
+/// `RIFFDB_TEST_ACK_PACING_REST=hold`, every paced acknowledgement rests for its
+/// whole lifetime, and the first rest announces itself once on the daemon's
+/// readiness pipe, so a test can quiesce the source while an ack is resting
+/// without timing assumptions. Absent from default builds.
+#[cfg(feature = "test-fixtures")]
+fn fixture_rest(wait: Duration) -> Duration {
+    use std::io::Write as _;
+    static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if std::env::var_os("RIFFDB_TEST_ACK_PACING_REST").is_none_or(|value| value != "hold") {
+        return wait;
+    }
+    if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "riffdbd-test-ack-resting-v1");
+        let _ = stdout.flush();
+    }
+    LIFETIME
 }
 
 fn unavailable() -> Refusal {

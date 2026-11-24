@@ -102,6 +102,7 @@ async fn follower_causal_read_waits_for_token_then_matches_primary() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// req: CVT-003
 async fn bootstrap_to_tail_fence_is_gap_free_across_crash() {
     let fixture = Fixture::new();
     let mut initial = fixture.start("primary", None);
@@ -240,6 +241,64 @@ async fn bootstrap_to_tail_fence_is_gap_free_across_crash() {
     );
 }
 
+// A follower acknowledgement paced to rest before submission must not outlive
+// its source. The primary is quiesced through the notify-then-drain sequence
+// shared by operator shutdown, demotion to follower and online-restore cutover:
+// the resting ack is refused at once and the service drain completes, instead
+// of waiting out the rest. The fixture hook makes every paced ack rest for its
+// whole lifetime and announces the first rest, so no timing is assumed.
+// req: REP-003, PERF-007, CVT-003
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_quiesce_refuses_a_resting_paced_acknowledgement_without_holding_the_drain() {
+    use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
+
+    let fixture = Fixture::new();
+    let mut initial = fixture.start("primary", None);
+    stop(&mut initial);
+    let (lineage, metadata, _) = seed_primary(&fixture.database("primary"));
+    let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .unwrap()
+        .clear_environment()
+        .arg("--config")
+        .unwrap()
+        .arg(fixture.config("primary"))
+        .unwrap()
+        .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+        .unwrap()
+        .env("RIFFDB_TEST_ACK_PACING_REST", "hold")
+        .unwrap();
+    let mut primary = ChildProcessController::spawn(&spec).unwrap();
+    primary
+        .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+        .unwrap();
+    let mut client = fixture.client("primary").await;
+    let token = create_replication_capability(&mut client, &metadata).await;
+    fixture.configure_follower(lineage, &token);
+    workload::deploy(&mut client, &metadata).await;
+    let mut follower = fixture.start("follower", Some("follower"));
+    // Frames after attachment make the follower reopen its stream with an
+    // acknowledgement, which the hook holds in its pacing rest.
+    workload::run(&fixture, &mut client, &metadata).await;
+    primary
+        .wait_for_readiness("riffdbd-test-ack-resting-v1", STARTUP_TIMEOUT)
+        .unwrap();
+    drop(client);
+    let started = std::time::Instant::now();
+    match primary.shutdown_cleanly(b"shutdown\n", std::time::Duration::from_secs(30)) {
+        Ok(exit) => assert!(exit.status.success()),
+        Err(error) => panic!(
+            "a resting acknowledgement held the source drain: {error:?}; evidence: {:?}",
+            closed_failure_evidence(&primary)
+        ),
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the drain waited out the acknowledgement's rest"
+    );
+    follower.kill(std::time::Duration::from_secs(30)).unwrap();
+}
+
 // req: REC-001, END-008
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -258,7 +317,7 @@ async fn malformed_shutdown_preserves_closed_process_failure_evidence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// req: REP-004
+// req: REP-004, CVT-003
 async fn replication_stream_resumes_gap_free_after_repeated_kills() {
     let fixture = Fixture::new();
     let mut initial = fixture.start("primary", None);
@@ -572,7 +631,7 @@ async fn follower_applies_exact_prefix_byte_faithfully() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// req: REP-004
+// req: REP-004, CVT-003
 async fn tls_follower_daemon_serves_replicated_catalog_refuses_writes_and_reopens() {
     let fixture = Fixture::new();
     let mut initial = fixture.start("primary", None);

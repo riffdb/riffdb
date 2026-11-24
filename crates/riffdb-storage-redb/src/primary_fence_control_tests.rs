@@ -25,6 +25,44 @@ fn finish(
     }
 }
 
+/// The fence's Audit row and the admission row carry the revision the store's
+/// catalog writes: revision 2 on the catalog V3 leg, revision 1 otherwise.
+fn assert_stored_revisions(ports: &RedbOperationalPorts, record: &StoredPrimaryFenceAdministrationV1) {
+    use redb::ReadableDatabase as _;
+    let revision = if crate::CATALOG_V3_LEG { "V2" } else { "V1" };
+    let record_type = |encoded: &[u8]| {
+        riffdb_proto::durable::readable_record_registry()
+            .decode(encoded)
+            .expect("registered durable record")
+            .record_type()
+            .to_owned()
+    };
+    let read = ports.shared.database.begin_read().unwrap();
+    let audit = read.open_table(crate::layout::AUDIT).unwrap();
+    let row = audit
+        .get(crate::keys::encode_audit_key(record.administration_sequence()).as_slice())
+        .unwrap()
+        .expect("fence Audit row");
+    assert_eq!(
+        record_type(row.value()),
+        format!("riffdb.storage.v1.StoredPrimaryFenceAdministration{revision}")
+    );
+    let meta = read.open_table(crate::layout::META).unwrap();
+    let admission_key = riffdb_storage_api::AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
+        .metadata_key()
+        .unwrap();
+    let admission = meta.get(admission_key).unwrap().expect("admission row");
+    assert_eq!(
+        record_type(admission.value()),
+        format!("riffdb.storage.v1.ReplicationPrimaryAdmission{revision}")
+    );
+    assert_eq!(
+        record.lineage().catalog_digest()
+            == riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+        crate::CATALOG_V3_LEG
+    );
+}
+
 #[test]
 fn primary_fence_shared_transaction_port_preserves_exact_replay_and_candidate_binding() {
     for profile in [
@@ -131,6 +169,7 @@ fn primary_fence_control_publishes_once_and_replays_the_original_receipt() {
         assert_eq!(history(&ports), before, "uncommitted fence stays private");
         let record = staged.commit().unwrap();
         assert!(!ports.primary_fence_lease_is_held());
+        assert_stored_revisions(&ports, &record);
         crate::changelog_v3_retained_validation::assert_full_pinned_oracle(
             ports.shared.database.begin_read().unwrap(),
         );

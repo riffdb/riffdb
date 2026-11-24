@@ -72,6 +72,7 @@ fn receipt(response: v1::FenceReplicationPrimaryResponse) -> v1::PrimaryFenceRec
     receipt
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// req: CVT-003
 async fn primary_fence_public_tls_distinct_authority_replay_restart_and_audit_linkage() {
     let fixture = Fixture::new();
     let mut primary = fixture.start("primary", None);
