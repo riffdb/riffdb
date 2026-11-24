@@ -4,7 +4,8 @@
 //! <ALIAS> [start args]` (`ADR-0379` decision 12, `ADR-0384` decisions 7, 10
 //! and 13), driven as real processes over a real store and its `server.toml`.
 //!
-//! The production binary registers no conversion. The
+//! The production binary registers the catalog conversion's intake,
+//! preparation and predecessor validation, and no marker or commit. The
 //! `riffdbd-storage-conversion-fixture` binary runs the same host with the
 //! test-fixtures registry: a marker step that writes a fixture
 //! `.riffdb-format-v1` fence beside the current `.riffdb-format-v2` (an
@@ -43,6 +44,7 @@ const FIXTURE_FILES: [&str; 5] = [FENCE, A_PLAN, A_LEDGER, B_PLAN, B_LEDGER];
 const NOTHING_TO_CONVERT: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[]}";
 const CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"converted\"},{\"name\":\"fixture-b\",\"outcome\":\"converted\"}]}";
 const ALREADY_CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"already_raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"already_converted\"},{\"name\":\"fixture-b\",\"outcome\":\"already_converted\"}]}";
+const PREPARED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"prepared\"}]}";
 const UNCHANGED: &str = "the store was not changed";
 const RESTORED: &str = "the original marker was restored";
 const PARTLY: &str = "an earlier run already partly converted the store";
@@ -312,22 +314,6 @@ fn conversion_host_refuses_a_live_or_foreign_store_without_changing_a_byte() {
 
     let original = snapshot(&root);
 
-    // The production registry is empty: a current store has nothing to
-    // convert, and no byte, marker or row changes.
-    assert_converted(&host(RIFFDBD, "default", &config, &[]), NOTHING_TO_CONVERT);
-    assert_eq!(snapshot(&root), original);
-    // The configuration is resolved as a start resolves it: from the
-    // environment when no flag names it.
-    let config_path = fixture.config("primary");
-    let output = host(
-        RIFFDBD,
-        "default",
-        &[],
-        &[("RIFFDB_CONFIG", config_path.to_str().unwrap())],
-    );
-    assert_converted(&output, NOTHING_TO_CONVERT);
-    assert_eq!(snapshot(&root), original);
-
     for binary in [RIFFDBD, FIXTURE_HOST] {
         assert_refused(
             &host(binary, "other", &config, &[]),
@@ -398,6 +384,28 @@ fn conversion_host_refuses_a_live_or_foreign_store_without_changing_a_byte() {
     assert_eq!(snapshot(&root), planted);
     fs::write(&marker, &marker_bytes).unwrap();
     assert_eq!(snapshot(&root), original);
+
+    // The production registry runs the catalog conversion's intake,
+    // preparation and predecessor validation (ADR-0384 decisions 7 to 10
+    // (iii), WP-969): a catalog V2 store is made journal-free under its
+    // unchanged marker and reported prepared; a catalog V3 store has nothing
+    // to convert. The configuration is resolved as a start resolves it, from
+    // the environment when no flag names it.
+    let expected = if cfg!(riffdb_catalog_v3_leg) {
+        NOTHING_TO_CONVERT
+    } else {
+        PREPARED
+    };
+    assert_converted(&host(RIFFDBD, "default", &config, &[]), expected);
+    let config_path = fixture.config("primary");
+    let output = host(
+        RIFFDBD,
+        "default",
+        &[],
+        &[("RIFFDB_CONFIG", config_path.to_str().unwrap())],
+    );
+    assert_converted(&output, expected);
+    assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
 
     // The store still starts as it did.
     let mut process = fixture.start("primary", None);

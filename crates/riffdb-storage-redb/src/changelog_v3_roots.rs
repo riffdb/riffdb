@@ -700,10 +700,12 @@ impl CheckpointRegistryAdmissionV1<'_> {
         match self {
             Self::Current(_) => {
                 registry == current_record_registry_digest()
+                    || crate::conversion_admission::admits(&registry)
                     || registry == crate::store::PRE_COMPLETION_REGISTRY
             }
             Self::RegistryCompletion => {
                 registry == current_record_registry_digest()
+                    || crate::conversion_admission::admits(&registry)
                     || registry == crate::store::PRE_COMPLETION_REGISTRY
                     || registry == crate::store::PRE_SOURCE_CUT_REGISTRY
             }

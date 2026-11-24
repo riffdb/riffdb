@@ -23,6 +23,42 @@ const CURRENT_TEMP: &str = "current.tmp";
 
 type ConfirmedFrameObserver = std::sync::Arc<dyn Fn(&super::ArchiveFrameSummaryV1) + Send + Sync>;
 
+/// The manifest `CURRENT` selects in the repository at `path`, read without
+/// the inventory lock, recovery or any cleanup; `None` before the first frame
+/// or when the repository does not exist.
+pub(in crate::maintenance) fn read_current_manifest(
+    path: &Path,
+) -> Result<Option<ArchiveManifestV1>, StorageError> {
+    let invalid = || crate::error::storage_error(StorageErrorKind::CorruptData);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(invalid)?;
+    let name = path.file_name().ok_or_else(invalid)?;
+    let Some(directory) = PinnedDirectory::open(parent)?.child_directory(name)? else {
+        return Ok(None);
+    };
+    let Some(length) = directory.regular_file_length(OsStr::new(CURRENT))? else {
+        return Ok(None);
+    };
+    if length > ARCHIVE_MANIFEST_V1_BYTES as u64 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::with_capacity(ARCHIVE_MANIFEST_V1_BYTES);
+    directory
+        .open_file(OsStr::new(CURRENT))?
+        .into_std()
+        .take(ARCHIVE_MANIFEST_V1_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| crate::error::storage_error(StorageErrorKind::Unavailable))?;
+    if bytes.len() as u64 != length {
+        return Err(invalid());
+    }
+    ArchiveManifestV1::decode(&bytes)
+        .map(Some)
+        .map_err(|_| invalid())
+}
+
 /// Exclusively owned filesystem archive. The caller supplies the independently
 /// verified full-backup digest, original lineage/fence and operator encryption
 /// policy. This repository neither encrypts bytes nor attests external encryption.

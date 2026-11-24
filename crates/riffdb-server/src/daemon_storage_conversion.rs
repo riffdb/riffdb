@@ -44,6 +44,12 @@ use riffdb_storage_redb::{
 };
 use std::ffi::OsString;
 
+#[path = "daemon_storage_conversion_intake.rs"]
+mod intake;
+use intake::CATALOG_CONVERSION;
+#[cfg(feature = "test-fixtures")]
+pub(crate) use intake::install_scratch_available_limit;
+
 /// The leading argument that selects the conversion host.
 pub(crate) const CONVERT_STORAGE_FLAG: &str = "--convert-storage";
 const REPORT_SCHEMA: &str = "riffdbd-storage-conversion/v1";
@@ -130,12 +136,22 @@ pub(crate) struct ConversionTarget<'a> {
     pub(crate) marker: ConversionMarkerState,
 }
 
-/// Operator options of one run, passed unchanged to every conversion. The
-/// dry run and the explicit acceptance of a missing promotion receipt of
-/// `ADR-0384` decisions 9 and 12 are added here by WP-976; no option selects,
-/// skips or reorders a conversion.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ConversionOptions {}
+/// Operator options of one run, passed unchanged to every conversion: the
+/// dry run of `ADR-0384` decision 9 and the explicit acceptance of a missing
+/// promotion receipt of decisions 8 and 12. No option selects, skips or
+/// reorders a conversion, and neither weakens a refusal other than the one it
+/// names.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ConversionOptions {
+    /// `--dry-run <SCRATCH_DIR>`: run on a copy there, then delete it.
+    pub(crate) dry_run: Option<PathBuf>,
+    /// `--accept-missing-promotion-receipt`.
+    pub(crate) accept_missing_promotion_receipt: bool,
+}
+
+/// The host's own flags, which follow the alias and precede nothing else.
+const DRY_RUN_FLAG: &str = "--dry-run";
+const ACCEPT_MISSING_PROMOTION_RECEIPT_FLAG: &str = "--accept-missing-promotion-receipt";
 
 /// A refusal decided before any byte changed. `reason` is a fixed token and
 /// `remedy` fixed text; neither carries a path, identity or stored value.
@@ -143,11 +159,23 @@ pub(crate) struct ConversionOptions {}
 pub(crate) struct ConversionRefusal {
     reason: &'static str,
     remedy: &'static str,
+    detail: Option<(&'static str, u64)>,
 }
 
 impl ConversionRefusal {
     pub(crate) const fn new(reason: &'static str, remedy: &'static str) -> Self {
-        Self { reason, remedy }
+        Self {
+            reason,
+            remedy,
+            detail: None,
+        }
+    }
+
+    /// One fixed-name count beside the reason, such as the exact bytes a dry
+    /// run requires or how many registrations are not retired.
+    pub(crate) const fn with_detail(mut self, name: &'static str, value: u64) -> Self {
+        self.detail = Some((name, value));
+        self
     }
 }
 
@@ -286,13 +314,19 @@ pub(crate) trait StorageConversion: Sync {
 pub(crate) struct ConversionRegistry {
     marker: Option<&'static dyn ConversionMarker>,
     conversions: &'static [&'static dyn StorageConversion],
+    /// Whether the catalog conversion's intake, preparation and predecessor
+    /// validation (`ADR-0384` decisions 7 to 10 (iii)) run on a registry
+    /// with no marker.
+    intake: bool,
 }
 
 impl ConversionRegistry {
-    /// No conversion is registered in a production binary.
+    /// The production binary registers the catalog conversion's intake,
+    /// preparation and predecessor validation, and no marker or commit yet.
     pub(crate) const PRODUCTION: Self = Self {
         marker: None,
         conversions: &[],
+        intake: true,
     };
 
     /// Registers conversions under one marker step, in execution order.
@@ -304,6 +338,7 @@ impl ConversionRegistry {
         Self {
             marker: Some(marker),
             conversions,
+            intake: false,
         }
     }
 }
@@ -311,6 +346,7 @@ impl ConversionRegistry {
 #[derive(Debug, Eq, PartialEq)]
 struct ConversionRequest {
     alias: OsString,
+    options: ConversionOptions,
     start_arguments: Vec<OsString>,
 }
 
@@ -328,15 +364,58 @@ fn conversion_request(
     if alias.to_str().is_some_and(|alias| alias.starts_with('-')) {
         return Some(Err("--convert-storage requires a database alias"));
     }
+    let mut arguments = arguments.peekable();
+    let mut options = ConversionOptions::default();
+    // The host's own flags come first after the alias; the rest are start
+    // arguments, which never carry them.
+    loop {
+        if arguments
+            .peek()
+            .is_some_and(|argument| argument == DRY_RUN_FLAG)
+        {
+            arguments.next();
+            if options.dry_run.is_some() {
+                return Some(Err("--dry-run was given more than once"));
+            }
+            match arguments.next() {
+                Some(directory)
+                    if !directory.is_empty()
+                        && !directory.to_str().is_some_and(|d| d.starts_with('-')) =>
+                {
+                    options.dry_run = Some(PathBuf::from(directory));
+                }
+                _ => return Some(Err("--dry-run requires a scratch directory")),
+            }
+        } else if arguments
+            .peek()
+            .is_some_and(|argument| argument == ACCEPT_MISSING_PROMOTION_RECEIPT_FLAG)
+        {
+            arguments.next();
+            if options.accept_missing_promotion_receipt {
+                return Some(Err(
+                    "--accept-missing-promotion-receipt was given more than once",
+                ));
+            }
+            options.accept_missing_promotion_receipt = true;
+        } else {
+            break;
+        }
+    }
     let mut start_arguments = Vec::new();
     for argument in arguments {
-        if argument == CONVERT_STORAGE_FLAG {
-            return Some(Err("--convert-storage was given more than once"));
+        if argument == CONVERT_STORAGE_FLAG
+            || argument == DRY_RUN_FLAG
+            || argument == ACCEPT_MISSING_PROMOTION_RECEIPT_FLAG
+        {
+            return Some(Err(
+                "--convert-storage, --dry-run and --accept-missing-promotion-receipt are given once, before the start arguments",
+            ));
         }
         start_arguments.push(argument);
     }
     Some(Ok(ConversionRequest {
         alias,
+        options,
         start_arguments,
     }))
 }
@@ -387,7 +466,7 @@ enum ConversionStop {
     Refused {
         alias: Option<DatabaseAlias>,
         step: &'static str,
-        refusal: ConversionRefusal,
+        refusal: Box<ConversionRefusal>,
         identity: Option<FormatInventory>,
         store: RefusedStore,
     },
@@ -397,6 +476,14 @@ enum ConversionStop {
         conversion: &'static str,
         fault: ConversionFault,
         restored: bool,
+    },
+    /// The catalog conversion's preparation or predecessor validation
+    /// stopped. No marker was changed and every durable sub-step leaves a
+    /// store the binary that wrote it opens.
+    Unprepared {
+        alias: DatabaseAlias,
+        phase: &'static str,
+        fault: ConversionFault,
     },
 }
 
@@ -429,6 +516,9 @@ impl fmt::Display for ConversionStop {
                     write!(formatter, " database_alias={}", alias.as_str())?;
                 }
                 write!(formatter, " step={step} reason={}", refusal.reason)?;
+                if let Some((name, value)) = refusal.detail {
+                    write!(formatter, " {name}={value}")?;
+                }
                 if let Some(inventory) = identity {
                     write!(
                         formatter,
@@ -470,6 +560,16 @@ impl fmt::Display for ConversionStop {
                     "the store is partly converted: run the same command again to complete it"
                 })
             }
+            Self::Unprepared {
+                alias,
+                phase,
+                fault,
+            } => write!(
+                formatter,
+                "riffdbd storage conversion stopped database_alias={} phase={phase} conversion={CATALOG_CONVERSION} class={}; no marker was changed and the binary that wrote the store still opens it; run the same command again",
+                alias.as_str(),
+                fault.class
+            ),
         }
     }
 }
@@ -481,7 +581,7 @@ fn convert(
     let refused = |alias: Option<&DatabaseAlias>, step, reason, remedy| ConversionStop::Refused {
         alias: alias.cloned(),
         step,
-        refusal: ConversionRefusal::new(reason, remedy),
+        refusal: Box::new(ConversionRefusal::new(reason, remedy)),
         identity: None,
         store: RefusedStore::Unchanged,
     };
@@ -546,7 +646,7 @@ fn convert(
     decide_inventory(path).map_err(|refusal| ConversionStop::Refused {
         alias: Some(alias.clone()),
         step: "format",
-        refusal,
+        refusal: Box::new(refusal),
         identity: None,
         store: RefusedStore::Unchanged,
     })?;
@@ -563,12 +663,25 @@ fn convert(
                 )
             })?;
     edge("owner-held");
+    let archives = database
+        .archives()
+        .iter()
+        .filter_map(|archive| {
+            archive.backup().map(|backup| {
+                (
+                    archive.path().to_path_buf(),
+                    database.backup_root().join(backup.as_str()),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
     let report = Run {
         alias: &alias,
         owner: &mut owner,
         database: path,
         inputs: &inputs,
-        options: &ConversionOptions::default(),
+        options: &request.options,
+        archives: &archives,
     }
     .execute(registry);
     drop(owner);
@@ -604,6 +717,8 @@ struct Run<'a> {
     database: &'a Path,
     inputs: &'a StartupValidationInputs,
     options: &'a ConversionOptions,
+    /// Each configured archive's repository and base backup directory.
+    archives: &'a [(PathBuf, PathBuf)],
 }
 
 impl<'a> Run<'a> {
@@ -617,7 +732,7 @@ impl<'a> Run<'a> {
         ConversionStop::Refused {
             alias: Some(self.alias.clone()),
             step,
-            refusal,
+            refusal: Box::new(refusal),
             identity,
             store,
         }
@@ -680,6 +795,9 @@ impl<'a> Run<'a> {
             let inventory = decide_inventory(self.database).map_err(|refusal| {
                 self.refused("format", refusal, None, RefusedStore::Unchanged)
             })?;
+            if registry.intake {
+                return self.catalog_intake(inventory);
+            }
             return match inventory {
                 FormatInventory::Classified(RedbDurableFormatPreflight::OpenCurrent) => {
                     Ok(report(self.alias, "none", &[]))
@@ -701,6 +819,17 @@ impl<'a> Run<'a> {
                 )),
             };
         };
+        if self.options.dry_run.is_some() {
+            return Err(self.refused(
+                "arguments",
+                ConversionRefusal::new(
+                    "dry_run_unavailable",
+                    "this binary's registered conversions have no dry run",
+                ),
+                None,
+                RefusedStore::Unchanged,
+            ));
+        }
         let target = self.target(marker)?;
         let found_raised = target.marker != ConversionMarkerState::Original;
         // The first refusal ends the assessments; the decision whether it may
@@ -958,9 +1087,57 @@ mod tests {
             request(&["--convert-storage", "default", "--config", "server.toml"]),
             Some(Ok(ConversionRequest {
                 alias: "default".into(),
+                options: ConversionOptions::default(),
                 start_arguments: vec!["--config".into(), "server.toml".into()],
             }))
         );
+        assert_eq!(
+            request(&[
+                "--convert-storage",
+                "default",
+                "--dry-run",
+                "scratch",
+                "--accept-missing-promotion-receipt",
+                "--config",
+                "server.toml"
+            ]),
+            Some(Ok(ConversionRequest {
+                alias: "default".into(),
+                options: ConversionOptions {
+                    dry_run: Some(PathBuf::from("scratch")),
+                    accept_missing_promotion_receipt: true,
+                },
+                start_arguments: vec!["--config".into(), "server.toml".into()],
+            }))
+        );
+        for invalid in [
+            &["--convert-storage", "default", "--dry-run"][..],
+            &["--convert-storage", "default", "--dry-run", "--config"],
+            &[
+                "--convert-storage",
+                "default",
+                "--dry-run",
+                "a",
+                "--dry-run",
+                "b",
+            ],
+            &[
+                "--convert-storage",
+                "default",
+                "--config",
+                "server.toml",
+                "--dry-run",
+                "a",
+            ],
+            &[
+                "--convert-storage",
+                "default",
+                "--accept-missing-promotion-receipt",
+                "--accept-missing-promotion-receipt",
+            ],
+        ] {
+            assert!(request(invalid).unwrap().is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

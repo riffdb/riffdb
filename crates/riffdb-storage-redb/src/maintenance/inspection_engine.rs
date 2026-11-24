@@ -67,6 +67,11 @@ impl InspectionEngine {
         }
     }
 
+    /// Whether the engine needed allocator repair and was opened to repair it.
+    pub(super) fn is_repairing(&self) -> bool {
+        matches!(self, Self::Repairing(_))
+    }
+
     pub(super) fn begin_read(&self) -> Result<redb::ReadTransaction, StorageError> {
         match self {
             Self::ReadOnly(database) => database.begin_read(),

@@ -20,6 +20,42 @@ impl OfflineScrubOpen {
 }
 
 impl RedbStore {
+    /// Host-only catalog V1/V2 recovery of a held store to its tail, under
+    /// the markers as found (`ADR-0384` decision 10 (ii)(a)): the ordinary
+    /// source preparation, journal recovery included, with Hardened commits,
+    /// no marker advance and no operational handle. The running server never
+    /// calls this; only the conversion host's preparation does.
+    pub(crate) fn recover_for_conversion(path: &Path) -> Result<(), StorageError> {
+        let store = Self::open_after_format_preflight(
+            OpenMode::Source,
+            path,
+            RedbCommitProfile::Hardened,
+            None,
+            default_changelog_port(),
+            None,
+            None,
+            Arc::new(RealJournalMedia),
+        )?;
+        drop(store);
+        Ok(())
+    }
+
+    /// Opens a held, recovered, hydrated and journal-free store in place for
+    /// the conversion's complete predecessor validation (`ADR-0384` decision
+    /// 10 (iii)): offline source mode, engine repair refused, no recovery.
+    pub(crate) fn open_for_conversion_validation(path: &Path) -> Result<Self, StorageError> {
+        Self::open_after_format_preflight(
+            OpenMode::OfflineSource,
+            path,
+            RedbCommitProfile::Hardened,
+            None,
+            default_changelog_port(),
+            None,
+            None,
+            Arc::new(RealJournalMedia),
+        )
+    }
+
     pub(crate) fn open_offline_scrub(
         path: &Path,
         copy: &crate::maintenance::PhysicalScrubCopy,

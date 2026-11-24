@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# Builds the pinned earlier `riffdbd` binaries of ADR-0384 ("Earlier binaries
-# in CI"): every entry of fixtures/compatibility/previous-binaries-v1.json, from
-# its exact commit, with default features and `--locked`, into a cache keyed by
-# commit. A cached binary is reused; nothing else is rebuilt.
+# Builds the pinned earlier binaries of ADR-0384 ("Earlier binaries in CI"):
+# every entry of fixtures/compatibility/previous-binaries-v1.json, from its
+# exact commit, with default features and `--locked`, into a cache keyed by
+# commit. Each entry names its binaries: `riffdbd` (package riffdb-server) and
+# optionally the `riffdb` CLI (package riffdb-cli), which builds the catalog V1
+# fixture path (poc-v0.1.0 creates, v0.2.5's `riffdb storage upgrade`
+# upgrades). A cached binary is reused; nothing else is rebuilt.
 #
 # Usage:
 #   scripts/build-previous-binaries            build every missing binary
-#   scripts/build-previous-binaries --path NAME
-#                                              print the cached binary of NAME
-#                                              (building it first if missing)
+#   scripts/build-previous-binaries --path NAME [BIN]
+#                                              print the cached BIN (default
+#                                              riffdbd) of NAME, building it
+#                                              first if missing
 #   scripts/build-previous-binaries --dir      print the cache directory
 #
 # The cache is `$RIFFDB_PREVIOUS_BINARIES_DIR`, or
-# `${XDG_CACHE_HOME:-$HOME/.cache}/riffdb/previous-binaries`; the binary of a
-# commit is `<cache>/<commit>/riffdbd`. Tests that name an earlier binary read
+# `${XDG_CACHE_HOME:-$HOME/.cache}/riffdb/previous-binaries`; the binaries of a
+# commit are `<cache>/<commit>/<bin>`. Tests that name an earlier binary read
 # the same directory (`RIFFDB_PREVIOUS_BINARIES_DIR`) and fail when it lacks
 # the binary, so run this script first.
 #
@@ -38,17 +42,31 @@ entries() {
             commit = binary.fetch("commit")
             abort "invalid binary name #{name}" unless name.match?(/\A[a-z0-9.-]+\z/)
             abort "commit of #{name} is not a full hash" unless commit.match?(/\A[0-9a-f]{40}\z/)
-            puts "#{name} #{commit}"
+            bins = binary.fetch("bins")
+            abort "#{name} names no riffdbd" unless bins.first == "riffdbd"
+            bins.each { |bin| abort "unknown binary #{bin}" unless %w[riffdbd riffdb].include?(bin) }
+            puts "#{name} #{commit} #{bins.join(",")}"
         end
     ' "$manifest"
 }
 
 build() {
-    local name="$1" commit="$2"
-    local slot="$cache/$commit"
-    if [[ -x "$slot/riffdbd" ]]; then
+    local name="$1" commit="$2" bins="$3"
+    local slot="$cache/$commit" bin missing=() packages=()
+    for bin in ${bins//,/ }; do
+        if [[ ! -x "$slot/$bin" ]]; then
+            missing+=("$bin")
+        fi
+    done
+    if [[ ${#missing[@]} -eq 0 ]]; then
         return 0
     fi
+    for bin in "${missing[@]}"; do
+        case "$bin" in
+            riffdbd) packages+=(-p riffdb-server --bin riffdbd) ;;
+            riffdb) packages+=(-p riffdb-cli --bin riffdb) ;;
+        esac
+    done
     git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null || {
         echo "build-previous-binaries: commit $commit of $name is not in this repository; fetch it first" >&2
         exit 1
@@ -59,23 +77,29 @@ build() {
     trap 'rm -rf "$work"' RETURN
     mkdir -p "$work/src"
     git -C "$root" archive "$commit" | tar -x -C "$work/src"
-    echo "build-previous-binaries: building riffdbd $name ($commit)" >&2
+    echo "build-previous-binaries: building ${missing[*]} $name ($commit)" >&2
     (
         cd "$work/src"
         env RUSTFLAGS= CARGO_ENCODED_RUSTFLAGS= RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= \
-            cargo build --locked -j "$jobs" -p riffdb-server --bin riffdbd \
+            cargo build --locked -j "$jobs" "${packages[@]}" \
             --target-dir "$work/target"
     )
-    install -m 0755 "$work/target/debug/riffdbd" "$slot/riffdbd.tmp"
-    mv "$slot/riffdbd.tmp" "$slot/riffdbd"
+    for bin in "${missing[@]}"; do
+        install -m 0755 "$work/target/debug/$bin" "$slot/$bin.tmp"
+        mv "$slot/$bin.tmp" "$slot/$bin"
+    done
 }
 
 lookup() {
-    local wanted="$1" name commit
-    while read -r name commit; do
+    local wanted="$1" bin="${2:-riffdbd}" name commit bins
+    while read -r name commit bins; do
         if [[ "$name" == "$wanted" ]]; then
-            build "$name" "$commit"
-            echo "$cache/$commit/riffdbd"
+            if [[ ",$bins," != *",$bin,"* ]]; then
+                echo "build-previous-binaries: $name pins no $bin" >&2
+                exit 2
+            fi
+            build "$name" "$commit" "$bins"
+            echo "$cache/$commit/$bin"
             return 0
         fi
     done < <(entries)
@@ -85,20 +109,20 @@ lookup() {
 
 case "${1:-}" in
     "")
-        while read -r name commit; do
-            build "$name" "$commit"
-            echo "$name $cache/$commit/riffdbd"
+        while read -r name commit bins; do
+            build "$name" "$commit" "$bins"
+            echo "$name $cache/$commit"
         done < <(entries)
         ;;
     --path)
-        [[ $# -eq 2 ]] || { echo "usage: scripts/build-previous-binaries --path NAME" >&2; exit 2; }
-        lookup "$2"
+        [[ $# -eq 2 || $# -eq 3 ]] || { echo "usage: scripts/build-previous-binaries --path NAME [BIN]" >&2; exit 2; }
+        lookup "$2" "${3:-riffdbd}"
         ;;
     --dir)
         echo "$cache"
         ;;
     *)
-        echo "usage: scripts/build-previous-binaries [--path NAME | --dir]" >&2
+        echo "usage: scripts/build-previous-binaries [--path NAME [BIN] | --dir]" >&2
         exit 2
         ;;
 esac

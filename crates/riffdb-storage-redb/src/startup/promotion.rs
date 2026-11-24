@@ -34,3 +34,18 @@ pub(crate) fn validate_reconciled_promotion(
     RedbOfflineIntegrityScrub::validate_session(session)?;
     Ok(RedbStore { shared })
 }
+
+/// The complete ordinary source validation of a store the conversion host
+/// holds (`ADR-0384` decision 10 (iii)), opened in place with repair refused.
+pub(crate) fn validate_for_conversion(
+    path: &Path,
+    inputs: StartupValidationInputs,
+    cancellation: Arc<AtomicBool>,
+) -> Result<(), StorageError> {
+    let store = RedbStore::open_for_conversion_validation(path)?;
+    let mut session =
+        store.begin_structural_evidence_for(inputs, EvidenceOpenPurpose::OfflineIntegrityScrub)?;
+    session.set_cancellation(cancellation);
+    RedbOfflineIntegrityScrub::validate_session(session)?;
+    Ok(())
+}

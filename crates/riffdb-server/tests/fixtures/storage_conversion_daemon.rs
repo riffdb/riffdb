@@ -5,6 +5,10 @@
 //! (default first) occurrence of a named phase edge.
 //! `RIFFDB_TEST_CONVERSION_PAUSE=<edge>` prints one line to standard error at
 //! the first occurrence of the edge and waits for one line on standard input.
+//! `RIFFDB_TEST_CONVERSION_REGISTRY=production` runs the production registry
+//! (the catalog conversion) instead of the fixture registry, and
+//! `RIFFDB_TEST_CONVERSION_SCRATCH_LIMIT=<bytes>` lowers the scratch space a
+//! dry run observes.
 use std::io::BufRead as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -36,6 +40,16 @@ fn main() -> std::process::ExitCode {
         }
     }) {
         return std::process::ExitCode::FAILURE;
+    }
+    if let Ok(limit) = std::env::var("RIFFDB_TEST_CONVERSION_SCRATCH_LIMIT")
+        && !riffdb_server::test_fixtures::install_storage_conversion_scratch_limit(
+            limit.parse().expect("scratch limit"),
+        )
+    {
+        return std::process::ExitCode::FAILURE;
+    }
+    if std::env::var("RIFFDB_TEST_CONVERSION_REGISTRY").as_deref() == Ok("production") {
+        return riffdb_server::test_fixtures::riffdbd_main_with_production_conversion();
     }
     riffdb_server::test_fixtures::riffdbd_main_with_conversion_fixture()
 }

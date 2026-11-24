@@ -154,6 +154,19 @@ pub mod test_fixtures {
     pub fn riffdbd_main_with_conversion_fixture() -> ExitCode {
         crate::daemon::riffdbd_conversion_fixture_main()
     }
+
+    /// Runs `riffdbd` with the production conversion registry, so the
+    /// installed probe observes the catalog conversion's edges (`CVT-007`).
+    #[must_use]
+    pub fn riffdbd_main_with_production_conversion() -> ExitCode {
+        crate::daemon::riffdbd_production_conversion_fixture_main()
+    }
+
+    /// Lowers the scratch space the conversion host's dry run observes, so a
+    /// test reaches the exact space refusal (`ADR-0384` decision 9).
+    pub fn install_storage_conversion_scratch_limit(bytes: u64) -> bool {
+        crate::daemon::storage_conversion::install_scratch_available_limit(bytes)
+    }
 }
 
 /// Verified administrative source connection used by follower composition.

@@ -48,8 +48,15 @@ mod archive_reconciliation;
 mod archive_receipts;
 use archive_receipts::{archive_receipt_file_name, read_archive_receipt_file};
 
+#[path = "conversion_intake.rs"]
+mod conversion_intake;
 #[path = "inspection_engine.rs"]
 mod inspection_engine;
+pub use conversion_intake::{
+    CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
+    ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,
+    ConversionPredecessorV1, ConversionStoreV1, conversion_dry_run_required_bytes,
+};
 use inspection_engine::InspectionEngine;
 #[path = "demotion_cutover_store.rs"]
 mod demotion_cutover;

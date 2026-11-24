@@ -7,11 +7,11 @@ use riffdb_storage_api::{
 };
 use riffdb_types::AdministrationSequence;
 
-pub(super) struct AttestedLegacyControlsV1 {
-    pub(super) commitment: NativeLegacyControlsCommitmentV1,
-    pub(super) control_count: u64,
-    pub(super) key_value_bytes: u64,
-    pub(super) visited_rows: u64,
+pub(crate) struct AttestedLegacyControlsV1 {
+    pub(crate) commitment: NativeLegacyControlsCommitmentV1,
+    pub(crate) control_count: u64,
+    pub(crate) key_value_bytes: u64,
+    pub(crate) visited_rows: u64,
 }
 
 /// The caller is the closed post-validation owner, not a raw read/lineage pair.
@@ -36,7 +36,24 @@ pub(super) fn attest_after_complete_original_validation(
         .validation_read
         .as_ref()
         .ok_or_else(invariant)?;
-    let history = session.history;
+    attest_on_validated_read(read, session.history, &|| check_cancellation(session))
+}
+
+/// ADR-0326 decision 7's legacy-controls commitment over `read`, which the
+/// caller has completely validated, at `history`'s tail. Shared by the cut's
+/// backup-bound predecessor phase and the conversion host (`ADR-0384`
+/// decision 10 (iii)), which accepts a catalog V1 lineage as decision 7 allows.
+pub(crate) fn attest_on_validated_read(
+    read: &ReadTransaction,
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+    check_cancellation: &dyn Fn() -> Result<(), StorageError>,
+) -> Result<AttestedLegacyControlsV1, StorageError> {
+    let predecessor_catalog = history.lineage().catalog_digest();
+    if predecessor_catalog != AuthoritativeStateCatalogV2.digest()
+        && predecessor_catalog != riffdb_storage_api::AuthoritativeStateCatalogV1.digest()
+    {
+        return Err(corrupt());
+    }
     let lineage = history.lineage();
     let head = history
         .tail()
@@ -56,7 +73,7 @@ pub(super) fn attest_after_complete_original_validation(
     let mut visited_rows = 0u64;
     let audit = read.open_table(AUDIT).map_err(table_error)?;
     for row in audit.iter().map_err(precommit_storage_error)? {
-        check_cancellation(session)?;
+        check_cancellation()?;
         let (key, value) = row.map_err(precommit_storage_error)?;
         let key = key.value();
         let sequence = checked_key(key, head, &mut previous)?;
@@ -101,7 +118,7 @@ pub(super) fn attest_after_complete_original_validation(
         // Original validated old-incarnation facts remain historical bytes.
         // They must name this database and fixed V2 catalog, never foreign data.
         if original.database_id() != lineage.database_id()
-            || original.catalog_digest() != AuthoritativeStateCatalogV2.digest()
+            || original.catalog_digest() != predecessor_catalog
         {
             return Err(corrupt());
         }
@@ -115,7 +132,7 @@ pub(super) fn attest_after_complete_original_validation(
         digest.update(value_length.to_be_bytes());
         digest.update(value.value());
     }
-    check_cancellation(session)?;
+    check_cancellation()?;
     digest.update(control_count.to_be_bytes());
     digest.update(key_value_bytes.to_be_bytes());
     Ok(AttestedLegacyControlsV1 {

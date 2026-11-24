@@ -65,6 +65,7 @@ mod command_prefix;
 mod command_segment_preparation;
 mod compaction;
 mod control_store;
+mod conversion_admission;
 pub use control_store::{
     CONTROL_STORE_SUFFIX, ControlDurabilityBoundary, ControlKillPhase, ControlKillPoint,
     RedbControlStore, control_store_path,
@@ -420,18 +421,21 @@ pub use maintenance::validate_maintenance_receipt_fixture;
 pub use maintenance::validate_migration_receipt_fixture;
 pub use maintenance::{
     ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1,
-    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbArchiveFrames, RedbArchiveProjectionRebuild,
-    RedbArchiveRepository, RedbArchiveRestoreStage, RedbBootstrapCandidate,
-    RedbBootstrapCatalogSession, RedbBootstrapCustodyRead, RedbBootstrapMaterializationInput,
-    RedbBootstrapMaterializer, RedbBootstrapReceiverRepository, RedbBootstrapRepository,
-    RedbBootstrapSourceBuild, RedbBootstrapStage, RedbBootstrapVerification,
-    RedbFollowerAcknowledgementPreparation, RedbFollowerColumnarBuild, RedbFollowerColumnarScratch,
-    RedbHeldBootstrapSource, RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation,
-    RedbMaintenanceStorage, RedbMigrationDiskReservation, RedbPreparedArchiveRestore,
-    RedbPrivateArchiveRestoreCandidate, RedbPublishedBootstrapCandidate,
-    RedbReplayedArchiveRestore, RedbSealedArchiveRestore, RedbSealedStagedRestore,
-    RedbStagedRestore, RedbValidatedBootstrapCandidate, RedbValidatedPrivateArchiveRestore,
-    RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
+    CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
+    ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,
+    ConversionPredecessorV1, ConversionStoreV1, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+    RedbArchiveFrames, RedbArchiveProjectionRebuild, RedbArchiveRepository,
+    RedbArchiveRestoreStage, RedbBootstrapCandidate, RedbBootstrapCatalogSession,
+    RedbBootstrapCustodyRead, RedbBootstrapMaterializationInput, RedbBootstrapMaterializer,
+    RedbBootstrapReceiverRepository, RedbBootstrapRepository, RedbBootstrapSourceBuild,
+    RedbBootstrapStage, RedbBootstrapVerification, RedbFollowerAcknowledgementPreparation,
+    RedbFollowerColumnarBuild, RedbFollowerColumnarScratch, RedbHeldBootstrapSource,
+    RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
+    RedbMigrationDiskReservation, RedbPreparedArchiveRestore, RedbPrivateArchiveRestoreCandidate,
+    RedbPublishedBootstrapCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
+    RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedBootstrapCandidate,
+    RedbValidatedPrivateArchiveRestore, RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
+    conversion_dry_run_required_bytes,
 };
 pub use maintenance::{
     PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptLossAcknowledgementV1,

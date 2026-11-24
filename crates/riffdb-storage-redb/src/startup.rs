@@ -12,6 +12,8 @@ use scan_owner::{EvidenceAuditReadOwnerV1, EvidenceScanReadOwnerV1, RetainedRegi
 mod offline_predecessor;
 mod scan_owner;
 #[cfg(unix)]
+pub(crate) use offline_predecessor::legacy_controls::attest_on_validated_read as attest_predecessor_legacy_controls;
+#[cfg(unix)]
 pub(crate) use offline_predecessor::{
     MaintenanceValidatedPredecessorV1, OfflinePredecessorMaintenanceV1,
 };
@@ -33,7 +35,9 @@ mod command_history;
 mod promotion;
 pub(crate) use archive_private::validate_private_archive;
 use command_history::{CommandLookup, MapCommandLookup};
-pub(crate) use promotion::{validate_committed_promotion, validate_reconciled_promotion};
+pub(crate) use promotion::{
+    validate_committed_promotion, validate_for_conversion, validate_reconciled_promotion,
+};
 
 mod archive_follower;
 pub(crate) use archive_follower::{open_validated_archive_follower, validate_archive_follower};
@@ -595,6 +599,7 @@ const STARTUP_TABLE_COUNT: usize = STRUCTURAL_TABLE_COUNT + ADDITIVE_STRUCTURAL_
 
 fn startup_registry_is_supported(digest: riffdb_types::SchemaHash) -> bool {
     digest == riffdb_storage_api::proto_codec::current_record_registry_digest()
+        || crate::conversion_admission::admits(&digest)
         || digest == crate::changelog_v3_activation::PRE_V3_REGISTRY
         || digest == riffdb_types::SchemaHash::from_bytes(PRE_VECTOR_EVIDENCE_REGISTRY_DIGEST)
         || digest == riffdb_types::SchemaHash::from_bytes(PRE_VECTOR_OBSERVATION_REGISTRY_DIGEST)

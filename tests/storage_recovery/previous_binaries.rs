@@ -38,6 +38,9 @@ const BUDGET_CONTRACT: &str = include_str!("../grpc/fixtures/budget_streamable.r
 /// One pinned earlier binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Pinned {
+    /// The proof-of-concept release: no durable-format marker; v0.2.5's
+    /// `riffdb storage upgrade` and first start make its store catalog V1.
+    PocV010,
     /// The only released line, v0.2.5: epoch 1, writer 5, catalog V2.
     V025,
     /// The main commit before WP-969: epoch 2, writer 2, catalog V2.
@@ -47,6 +50,7 @@ pub(crate) enum Pinned {
 impl Pinned {
     const fn name(self) -> &'static str {
         match self {
+            Self::PocV010 => "poc-v0.1.0",
             Self::V025 => "v0.2.5",
             Self::PreviousMain => "previous-main",
         }
@@ -67,8 +71,17 @@ impl Pinned {
         commit.to_owned()
     }
 
-    /// The cached binary built by `scripts/build-previous-binaries`.
+    /// The cached `riffdbd` built by `scripts/build-previous-binaries`.
     pub(crate) fn binary(self) -> PathBuf {
+        self.cached("riffdbd")
+    }
+
+    /// The cached `riffdb` CLI, pinned for v0.2.5 only.
+    pub(crate) fn cli(self) -> PathBuf {
+        self.cached("riffdb")
+    }
+
+    fn cached(self, name: &str) -> PathBuf {
         let cache = std::env::var_os("RIFFDB_PREVIOUS_BINARIES_DIR").map_or_else(
             || {
                 let base = std::env::var_os("XDG_CACHE_HOME").map_or_else(
@@ -79,10 +92,10 @@ impl Pinned {
             },
             PathBuf::from,
         );
-        let binary = cache.join(self.commit()).join("riffdbd");
+        let binary = cache.join(self.commit()).join(name);
         assert!(
             binary.is_file(),
-            "the pinned {} riffdbd is not built; run scripts/build-previous-binaries",
+            "the pinned {} {name} is not built; run scripts/build-previous-binaries",
             self.name()
         );
         binary
@@ -151,6 +164,53 @@ impl Drop for Daemon {
 }
 
 const OUTPUT_LIMIT: usize = 256 * 1024;
+
+/// Starts `binary` with `config` and expects it to refuse the store: it exits
+/// unsuccessfully without a readiness line. Returns its diagnostics.
+pub(crate) fn start_refused(binary: &Path, config: &Path) -> String {
+    let mut child = Command::new(binary)
+        .env_clear()
+        .arg("--config")
+        .arg(config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > STARTUP {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{} did not refuse the store", binary.display());
+        }
+        // Bounded reaping of an external process, not test synchronisation.
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        !status.success() && !stdout.contains(READY),
+        "{} must refuse the store: {stdout}",
+        binary.display()
+    );
+    stderr
+}
 
 /// Starts `binary` with `config` and an empty environment and waits for its
 /// readiness line; a refusal panics with the daemon's diagnostics.

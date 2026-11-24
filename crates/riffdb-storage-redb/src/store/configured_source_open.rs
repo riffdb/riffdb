@@ -128,11 +128,13 @@ impl IdentityRegistryAdmissionV1<'_> {
         match self {
             Self::Current(_) => {
                 observed == &riffdb_storage_api::proto_codec::current_record_registry_digest()
+                    || crate::conversion_admission::admits(observed)
                     || observed == &PRE_COMPLETION_REGISTRY
                     || observed == &crate::changelog_v3_activation::PRE_V3_REGISTRY
             }
             Self::SourceRecovery => {
                 observed == &riffdb_storage_api::proto_codec::current_record_registry_digest()
+                    || crate::conversion_admission::admits(observed)
                     || observed == &PRE_COMPLETION_REGISTRY
                     || observed == &PRE_SOURCE_CUT_REGISTRY
                     || observed == &crate::changelog_v3_activation::PRE_V3_REGISTRY

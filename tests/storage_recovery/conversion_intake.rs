@@ -11,14 +11,19 @@ mod support;
 #[path = "previous_binaries.rs"]
 mod previous_binaries;
 
-use previous_binaries::{Pinned, bootstrap, commit_workload, served, start};
-use riffdb_storage_api::{current_durable_format_marker, encode_durable_format_marker};
+use previous_binaries::{Pinned, bootstrap, commit_workload, served, start, start_refused};
 use riffdb_storage_redb::{
-    durable_format_marker_path, history_stub_census_fixture, hydrate_history_stubs_fixture,
+    CONVERSION_HYDRATION_MARGIN_PERCENT, conversion_dry_run_required_bytes,
+    history_stub_census_fixture,
 };
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 use support::Fixture;
 
 const RIFFDBD: &str = env!("CARGO_BIN_EXE_riffdbd");
@@ -102,60 +107,6 @@ fn logical_content(database: &Path) -> LogicalContent {
     content
 }
 
-/// Probe only: relabels the v0.2.5 record-registry digest as the current one.
-/// Current main admits no v0.2.5 registry digest, so its open and its stub
-/// resolution refuse the store before reading a row; the conversion host needs
-/// its own admission of that digest (the epoch-1 reader of decision 19(b)).
-fn relabel_registry(copied: &Path) -> Vec<u8> {
-    use redb::{ReadableTable as _, TableDefinition};
-    use riffdb_storage_api::proto_codec::*;
-    let database = redb::Database::open(copied).unwrap();
-    let write = database.begin_write().unwrap();
-    let stored = {
-        let mut meta = write
-            .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
-            .unwrap();
-        let stored = meta
-            .get("record_registry/v2")
-            .unwrap()
-            .unwrap()
-            .value()
-            .to_vec();
-        let (registry, _) = decode_record_registry(&stored).unwrap().into_parts();
-        let replaced = match registry.validation() {
-            RecordRegistryValidation::Completed {
-                database_id,
-                history_incarnation,
-            } => StoredRecordRegistry::completed(
-                current_record_registry_digest(),
-                database_id,
-                history_incarnation,
-            )
-            .unwrap(),
-            other => panic!("{other:?}"),
-        };
-        let encoded = encode_record_registry_v3(replaced).unwrap();
-        meta.insert("record_registry/v2", encoded.as_bytes())
-            .unwrap();
-        stored
-    };
-    write.commit().unwrap();
-    stored
-}
-
-/// Probe only: puts back the registry bytes [`relabel_registry`] replaced.
-fn restore_registry(copied: &Path, original: &[u8]) {
-    use redb::TableDefinition;
-    let database = redb::Database::open(copied).unwrap();
-    let write = database.begin_write().unwrap();
-    write
-        .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
-        .unwrap()
-        .insert("record_registry/v2", original)
-        .unwrap();
-    write.commit().unwrap();
-}
-
 /// The journal files and locator snapshot step (ii)(c) removes, in order.
 fn journal_files(database: &Path) -> Vec<PathBuf> {
     let mut files = [
@@ -198,96 +149,406 @@ fn present_siblings(database: &Path) -> Vec<String> {
     files
 }
 
-/// Premise probes of WP-969 (`ADR-0384` decisions 7 and 10 (ii)): the current
-/// storage code reads a store the v0.2.5 binary wrote; v0.2.5 opens and
-/// serves that store once hydrated and journal-free; and a copy of the
-/// stopped store's files behaves as the original does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn premise_probes_over_a_store_written_by_v025() {
-    let original = Fixture::new();
-    let binary = Pinned::V025.binary();
-    let mut daemon = start(&binary, &original.config("primary"));
-    let mut client = original.client("primary").await;
-    let operator = bootstrap(&mut client, original.root()).await;
-    commit_workload(&mut client, &operator, 0, 40).await;
+const FIXTURE_HOST: &str = env!("CARGO_BIN_EXE_riffdbd-storage-conversion-fixture");
+const HOST_DEADLINE: Duration = Duration::from_secs(300);
+const PREPARED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"prepared\"}]}";
+const UNCHANGED: &str = "the store was not changed";
+
+/// One bounded host process: `binary --convert-storage default [host args]
+/// --config <config>`, with an empty environment apart from `environment`.
+fn convert(
+    binary: &Path,
+    config: &Path,
+    host_arguments: &[&OsStr],
+    environment: &[(&str, &str)],
+) -> Output {
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .arg("--convert-storage")
+        .arg("default")
+        .args(host_arguments)
+        .arg("--config")
+        .arg(config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    let child = command.spawn().expect("spawn the conversion host");
+    let pid = child.id();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    match receiver.recv_timeout(HOST_DEADLINE) {
+        Ok(output) => output.expect("wait for the conversion host"),
+        Err(_) => {
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .status();
+            panic!("the conversion host outlived its deadline");
+        }
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_prepared(output: &Output) {
+    assert!(output.status.success(), "{}", stderr(output));
+    assert_eq!(stdout(output), PREPARED, "{}", stderr(output));
+}
+
+/// A typed refusal that changed nothing, naming its step, reason and remedy.
+fn assert_refused(output: &Output, step: &str, reason: &str) -> String {
+    let text = stderr(output);
+    assert!(!output.status.success(), "{}", stdout(output));
+    assert!(stdout(output).is_empty());
+    assert!(
+        text.starts_with("riffdbd storage conversion refused database_alias=default")
+            && text.contains(&format!(" step={step} reason={reason}"))
+            && text.trim_end().ends_with(UNCHANGED),
+        "{text}"
+    );
+    text
+}
+
+/// Every byte of every file under `root`.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// The store-owned siblings' bytes, and of them the journal files' bytes, by
+/// the dry run's own rule.
+fn store_bytes(database: &Path) -> (u64, u64) {
+    fn tree(path: &Path) -> u64 {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        if metadata.is_dir() {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|entry| tree(&entry.unwrap().path()))
+                .sum()
+        } else {
+            metadata.len()
+        }
+    }
+    let name = database.file_name().unwrap().to_str().unwrap();
+    let (mut copied, mut journal) = (0, 0);
+    for entry in fs::read_dir(database.parent().unwrap()).unwrap() {
+        let entry = entry.unwrap();
+        let file = entry.file_name().into_string().unwrap();
+        let Some(suffix) = file.strip_prefix(name) else {
+            continue;
+        };
+        if !suffix.is_empty() && !suffix.starts_with('.') {
+            continue;
+        }
+        let bytes = tree(&entry.path());
+        copied += bytes;
+        if suffix.starts_with(".riffjournal") {
+            journal += bytes;
+        }
+    }
+    (copied, journal)
+}
+
+/// A store `pinned` wrote: a bootstrap, a contract and `allocations` commits,
+/// stopped cleanly or killed. Returns what the writer served before it stopped.
+async fn written_by(
+    pinned: Pinned,
+    allocations: usize,
+    killed: bool,
+) -> (
+    Fixture,
+    previous_binaries::Operator,
+    previous_binaries::Served,
+) {
+    let fixture = Fixture::new();
+    let mut daemon = start(&pinned.binary(), &fixture.config("primary"));
+    let mut client = fixture.client("primary").await;
+    let operator = bootstrap(&mut client, fixture.root()).await;
+    commit_workload(&mut client, &operator, 0, allocations).await;
     let expected = served(&mut client, &operator).await;
-    assert_eq!(expected.events.len(), 40);
+    drop(client);
+    if killed {
+        daemon.kill();
+    } else {
+        daemon.stop();
+    }
+    (fixture, operator, expected)
+}
+
+/// Starts `binary` on `fixture`'s store and checks it serves `expected`.
+async fn serves(
+    binary: &Path,
+    fixture: &Fixture,
+    operator: &previous_binaries::Operator,
+    expected: &previous_binaries::Served,
+) {
+    let mut daemon = start(binary, &fixture.config("primary"));
+    let mut client = fixture.client("primary").await;
+    assert_eq!(&served(&mut client, operator).await, expected);
     drop(client);
     daemon.stop();
-    let database = original.database("primary");
+}
+
+fn marker_files(database: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    [".riffdb-format-v1", ".riffdb-format-v2"]
+        .iter()
+        .map(|suffix| {
+            (
+                (*suffix).to_owned(),
+                fs::read(sibling(database, suffix)).ok(),
+            )
+        })
+        .collect()
+}
+
+/// Every table of `after` has the rows of `before`, except that the history
+/// tables may only have gained hydrated values for the same keys.
+fn assert_same_logical_rows(before: &LogicalContent, after: &LogicalContent) {
     assert_eq!(
-        present_siblings(&database),
-        [
-            "",
-            ".locator.riffsnapshot",
-            ".riffdb-format-v1",
-            ".riffjournal",
-            ".riffreplication"
-        ]
+        before.keys().collect::<Vec<_>>(),
+        after.keys().collect::<Vec<_>>()
     );
-    // A clean stop leaves the shipped rows as journal-resolved stubs.
+    for (table, rows) in before {
+        let changed = &after[table];
+        if table == "commits" || table == "changelog_history/v3" {
+            assert_eq!(
+                rows.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                changed.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+                "{table}"
+            );
+        } else {
+            assert_eq!(rows, changed, "{table}");
+        }
+    }
+}
+
+// req: CVT-006, CVT-007, AFC-013, AFC-014, REC-001, STO-012
+/// A store v0.2.5 wrote and stopped is accepted by the production host only:
+/// the release daemon still refuses to open it, and the host of the previous
+/// main build has no conversion for it. The host recovers, hydrates and makes
+/// it journal-free under its unchanged marker, validates the predecessor, and
+/// v0.2.5 then serves it exactly as before; a rerun repeats the steps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_prepares_a_v025_store_that_v025_still_serves() {
+    let (fixture, operator, expected) = written_by(Pinned::V025, 40, false).await;
+    let database = fixture.database("primary");
+    let config = fixture.config("primary");
+    // The host-only admission of v0.2.5's registry never reaches a start.
+    let refusal = start_refused(Path::new(RIFFDBD), &config);
+    assert!(!refusal.is_empty());
+    let markers = marker_files(&database);
+    let before = logical_content(&database);
     let census = history_stub_census_fixture(&database).unwrap();
     assert!(census.commits.0 > 0 && census.history.0 > 0, "{census:?}");
 
-    // Probe 1: the current binary serves the v0.2.5 bytes identically once
-    // its marker names the current format.
-    let current = Fixture::new();
-    copy_store(&original, &current);
-    let copied = current.database("primary");
-    fs::remove_file(sibling(&copied, ".riffdb-format-v1")).unwrap();
-    fs::write(
-        durable_format_marker_path(&copied),
-        encode_durable_format_marker(current_durable_format_marker()),
-    )
-    .unwrap();
-    let _ = relabel_registry(&copied);
-    let mut daemon = start(Path::new(RIFFDBD), &current.config("primary"));
-    let mut client = current.client("primary").await;
-    assert_eq!(served(&mut client, &operator).await, expected);
-    drop(client);
-    daemon.stop();
+    // The host of the build before WP-969 registers no conversion (RED).
+    let previous = convert(&Pinned::PreviousMain.binary(), &config, &[], &[]);
+    assert_refused(&previous, "format", "no_conversion");
+    assert_eq!(logical_content(&database), before);
 
-    // Probe 3 and step (ii): the copy and the original, hydrated by the
-    // current code and made journal-free in the fixed order, have the same
-    // logical content, and v0.2.5 opens and serves both identically.
-    let copy = Fixture::new();
-    copy_store(&original, &copy);
-    for fixture in [&original, &copy] {
-        let database = fixture.database("primary");
-        let registry = relabel_registry(&database);
-        hydrate_history_stubs_fixture(&database).unwrap();
-        restore_registry(&database, &registry);
-        let hydrated = history_stub_census_fixture(&database).unwrap();
-        assert_eq!(
-            (hydrated.commits.0, hydrated.history.0),
-            (0, 0),
-            "{hydrated:?}"
-        );
-        for file in journal_files(&database) {
-            match fs::remove_file(&file) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => panic!("{error}"),
-            }
-        }
-        fs::File::open(database.parent().unwrap())
-            .unwrap()
-            .sync_all()
-            .unwrap();
-        assert_eq!(
-            present_siblings(&database),
-            ["", ".riffdb-format-v1", ".riffreplication"]
-        );
+    let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
+    assert_prepared(&output);
+    assert_eq!(marker_files(&database), markers);
+    for file in journal_files(&database) {
+        assert!(!file.exists(), "{}", file.display());
     }
     assert_eq!(
-        logical_content(&original.database("primary")),
-        logical_content(&copy.database("primary"))
+        present_siblings(&database),
+        ["", ".riffdb-format-v1", ".riffreplication"]
     );
-    for fixture in [&original, &copy] {
-        let mut daemon = start(&binary, &fixture.config("primary"));
-        let mut client = fixture.client("primary").await;
-        assert_eq!(served(&mut client, &operator).await, expected);
-        drop(client);
-        daemon.stop();
+    let hydrated = history_stub_census_fixture(&database).unwrap();
+    assert_eq!((hydrated.commits.0, hydrated.history.0), (0, 0));
+    assert_same_logical_rows(&before, &logical_content(&database));
+    start_refused(Path::new(RIFFDBD), &config);
+    serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
+
+    // A rerun repeats intake, preparation and validation.
+    assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+    assert_eq!(marker_files(&database), markers);
+    serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
+}
+
+// req: CVT-007, REC-001, REC-004
+/// Step (ii) cut by `abort` after each durable sub-step, over stores killed
+/// mid-life by v0.2.5 and by the previous main build: each state is opened
+/// and served by the binary that wrote it, refused by the other, and
+/// completed by a rerun of the host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
+    // The cuts inside sub-step (c), after each removed file, wait for the
+    // decision on its removal order (ADR-0384 decision 10 (ii)(c)).
+    const CUTS: [&str; 5] = [
+        "assessed",
+        "recovered",
+        "hydrated",
+        "journal-free",
+        "prepared",
+    ];
+    for (writer, other) in [
+        (Pinned::V025, PathBuf::from(RIFFDBD)),
+        (Pinned::PreviousMain, Pinned::V025.binary()),
+    ] {
+        let (written, operator, expected) = written_by(writer, 30, true).await;
+        for cut in CUTS {
+            let fixture = Fixture::new();
+            copy_store(&written, &fixture);
+            let database = fixture.database("primary");
+            let config = fixture.config("primary");
+            let markers = marker_files(&database);
+            let output = convert(
+                Path::new(FIXTURE_HOST),
+                &config,
+                &[],
+                &[
+                    ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+                    ("RIFFDB_TEST_CONVERSION_CUT", cut),
+                ],
+            );
+            assert!(
+                !output.status.success() && stdout(&output).is_empty(),
+                "{writer:?} {cut}: {}",
+                stderr(&output)
+            );
+            assert_eq!(marker_files(&database), markers, "{writer:?} {cut}");
+            start_refused(&other, &config);
+            serves(&writer.binary(), &fixture, &operator, &expected).await;
+            assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+            assert_eq!(marker_files(&database), markers, "{writer:?} {cut}");
+            for file in journal_files(&database) {
+                assert!(!file.exists(), "{writer:?} {cut}: {}", file.display());
+            }
+            serves(&writer.binary(), &fixture, &operator, &expected).await;
+        }
     }
+}
+
+// req: CVT-006
+/// The dry run holds the original's owner, refuses an unusable scratch
+/// directory and a short filesystem with the exact byte count, runs intake,
+/// step (ii) and validation on a copy of a store that needs recovery, reports
+/// and deletes it; the original's bytes never change and v0.2.5 serves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_dry_run_prepares_a_copy_and_never_changes_the_original() {
+    let (fixture, operator, expected) = written_by(Pinned::V025, 30, true).await;
+    let database = fixture.database("primary");
+    let config = fixture.config("primary");
+    let original = snapshot(fixture.root());
+    let outside = tempfile::tempdir().unwrap();
+    let scratch = outside.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let dry_run = |directory: &Path, environment: &[(&str, &str)]| {
+        let mut all = vec![("RIFFDB_TEST_CONVERSION_REGISTRY", "production")];
+        all.extend_from_slice(environment);
+        convert(
+            Path::new(FIXTURE_HOST),
+            &config,
+            &[OsStr::new("--dry-run"), directory.as_os_str()],
+            &all,
+        )
+    };
+
+    let inside = fixture.root().join("inside-scratch");
+    fs::create_dir(&inside).unwrap();
+    assert_refused(
+        &dry_run(&inside, &[]),
+        "dry_run",
+        "scratch_inside_data_directory",
+    );
+    fs::remove_dir(&inside).unwrap();
+    assert_refused(
+        &dry_run(&outside.path().join("absent"), &[]),
+        "dry_run",
+        "scratch_unavailable",
+    );
+    fs::write(scratch.join("occupied"), b"x").unwrap();
+    assert_refused(&dry_run(&scratch, &[]), "dry_run", "scratch_not_empty");
+    fs::remove_file(scratch.join("occupied")).unwrap();
+
+    let (copied, journal) = store_bytes(&database);
+    let required = conversion_dry_run_required_bytes(copied, journal).unwrap();
+    let short = (required - 1).to_string();
+    let text = assert_refused(
+        &dry_run(
+            &scratch,
+            &[("RIFFDB_TEST_CONVERSION_SCRATCH_LIMIT", &short)],
+        ),
+        "dry_run",
+        "insufficient_scratch_space",
+    );
+    assert!(
+        text.contains(&format!(" required_bytes={required}:")),
+        "{text}"
+    );
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(snapshot(fixture.root()), original);
+
+    let exact = required.to_string();
+    let output = dry_run(
+        &scratch,
+        &[("RIFFDB_TEST_CONVERSION_SCRATCH_LIMIT", &exact)],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.starts_with(&format!(
+            "{{\"schema\":\"riffdbd-storage-conversion-dry-run/v1\",\"database_alias\":\"default\",\"catalog\":\"v2\",\"outcome\":\"prepared\",\"copied_bytes\":{copied},\"final_bytes\":"
+        )),
+        "{report}"
+    );
+    let final_bytes = report
+        .split("\"final_bytes\":")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap();
+    // The hydration estimate covers what hydration and recovery added.
+    let growth = final_bytes.saturating_sub(copied - journal);
+    eprintln!(
+        "hydration margin measured: copied={copied} journal={journal} final={final_bytes} growth={growth} ({}% of the journal bytes; reserved {CONVERSION_HYDRATION_MARGIN_PERCENT}%)",
+        growth * 100 / journal.max(1)
+    );
+    assert!(final_bytes <= required, "{report}");
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    assert_eq!(snapshot(fixture.root()), original);
+    serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
+}
+
+// req: CVT-006, REP-002
+/// A running daemon of the release that wrote the store holds the owner the
+/// host needs, so the host refuses without changing the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_v025_daemon_is_refused() {
+    let (fixture, _operator, _expected) = written_by(Pinned::V025, 5, false).await;
+    let config = fixture.config("primary");
+    let mut daemon = start(&Pinned::V025.binary(), &config);
+    let before = snapshot(&fixture.root().join("primary-backups"));
+    let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
+    assert_refused(&output, "exclusive_owner", "store_in_use");
+    assert_eq!(snapshot(&fixture.root().join("primary-backups")), before);
+    daemon.stop();
 }

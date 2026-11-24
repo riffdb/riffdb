@@ -215,7 +215,9 @@ impl RedbMaintenanceStorage {
         Ok(())
     }
 
-    fn read_promotion_inventory(&self) -> Result<(Inventory, Vec<OsString>), StorageError> {
+    pub(super) fn read_promotion_inventory(
+        &self,
+    ) -> Result<(Inventory, Vec<OsString>), StorageError> {
         let mut receipts = Vec::new();
         let mut temporaries = Vec::new();
         if let Some(directory) = &self.promotion_directory_guard {

@@ -5,7 +5,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 mod artifacts;
-mod legacy_controls;
+pub(crate) mod legacy_controls;
 mod source_policies;
 use artifacts::OfflinePredecessorArtifactsV1;
 

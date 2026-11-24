@@ -186,6 +186,11 @@ pub(crate) fn decode_contract_migration_journal_v2_key(
 const ONLINE_MIGRATION_SYNC_KEY_TAG: u8 = 0x68;
 const ONLINE_MIGRATION_SYNC_KEY_BYTES: usize = 1 + UUID_KEY_BYTES;
 
+/// Every online-migration sync key in `CONTRACT_MIGRATION_JOURNAL`.
+pub(crate) fn online_migration_sync_key_range() -> std::ops::Range<&'static [u8]> {
+    &[ONLINE_MIGRATION_SYNC_KEY_TAG]..&[ONLINE_MIGRATION_SYNC_KEY_TAG + 1]
+}
+
 pub(crate) const fn encode_online_migration_sync_key(
     operation_id: ContractMigrationOperationId,
 ) -> [u8; ONLINE_MIGRATION_SYNC_KEY_BYTES] {

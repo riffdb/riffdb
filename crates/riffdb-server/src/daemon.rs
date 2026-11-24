@@ -717,6 +717,14 @@ pub(crate) fn riffdbd_conversion_fixture_main() -> ExitCode {
 }
 
 #[cfg(feature = "test-fixtures")]
+pub(crate) fn riffdbd_production_conversion_fixture_main() -> ExitCode {
+    storage_conversion::early_storage_conversion_from_env(
+        &storage_conversion::ConversionRegistry::PRODUCTION,
+    )
+    .unwrap_or_else(riffdbd_main)
+}
+
+#[cfg(feature = "test-fixtures")]
 pub(crate) fn riffdbd_test_fixture_main(
     point: crate::maintenance_recovery_controller::MaintenanceRecoveryTestPoint,
 ) -> ExitCode {
