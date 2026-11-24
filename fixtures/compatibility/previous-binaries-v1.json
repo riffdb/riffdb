@@ -6,7 +6,7 @@
       "name": "poc-v0.1.0",
       "commit": "c37919d5fdc6b7b3cceeb1ef7ef36ffd6b202991",
       "release": "0.1.0",
-      "bins": ["riffdbd"],
+      "bins": ["riffdbd", "riffdb"],
       "format": {"epoch": 0, "writer": 0, "catalog": 0}
     },
     {
