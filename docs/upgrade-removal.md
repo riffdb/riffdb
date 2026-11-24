@@ -251,8 +251,9 @@ or failure restores the original marker, so the previous binary opens the
 store again. After that, every step is idempotent and the same command
 completes the conversion.
 
-**This build registers the first half of the catalog conversion** (ADR-0384
-decisions 7 to 10 (iii)), and no marker change or cut yet. It accepts a store
+**This build registers the first half of the catalog conversion**: its
+intake, preparation and predecessor validation, and no marker change or cut
+yet. It accepts a store
 written by v0.2.5 (epoch 1, writer 5) or by a main build (epoch 2, writer 1
 or 2). It refuses every other inventory, including epoch 2 writer 3, as
 `foreign_format` before opening the engine. Under the owner it then:
