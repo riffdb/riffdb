@@ -107,32 +107,31 @@ fn logical_content(database: &Path) -> LogicalContent {
     content
 }
 
-/// The journal files and locator snapshot step (ii)(c) removes, in order.
+/// The journal files and locator snapshot step (ii)(c) removes.
 fn journal_files(database: &Path) -> Vec<PathBuf> {
-    let mut files = [
-        ".riffjournal",
-        ".riffjournal.checkpoint",
-        ".riffjournal.next",
-        ".riffjournal.next.prep",
-        ".riffjournal.sealing",
-        ".riffjournal.recycled",
-    ]
-    .iter()
-    .map(|suffix| sibling(database, suffix))
-    .collect::<Vec<_>>();
     let name = database.file_name().unwrap().to_str().unwrap();
     let prefix = format!("{name}.riffjournal.sealed.");
-    let mut sealed = fs::read_dir(database.parent().unwrap())
+    let mut files = fs::read_dir(database.parent().unwrap())
         .unwrap()
         .filter_map(|entry| {
             let file = entry.unwrap().file_name().into_string().unwrap();
-            let generation = file.strip_prefix(&prefix)?.parse::<u64>().ok()?;
-            Some((generation, database.with_file_name(file)))
+            file.starts_with(&prefix)
+                .then(|| database.with_file_name(file))
         })
         .collect::<Vec<_>>();
-    sealed.sort();
-    files.extend(sealed.into_iter().map(|(_, path)| path));
-    files.push(sibling(database, ".locator.riffsnapshot"));
+    files.extend(
+        [
+            ".locator.riffsnapshot",
+            ".riffjournal",
+            ".riffjournal.checkpoint",
+            ".riffjournal.next",
+            ".riffjournal.next.prep",
+            ".riffjournal.sealing",
+            ".riffjournal.recycled",
+        ]
+        .iter()
+        .map(|suffix| sibling(database, suffix)),
+    );
     files
 }
 
@@ -394,10 +393,11 @@ async fn the_host_prepares_a_v025_store_that_v025_still_serves() {
 }
 
 // req: CVT-007, REC-001, REC-004
-/// Step (ii) cut by `abort` after each durable sub-step, over stores killed
-/// mid-life by v0.2.5 and by the previous main build: each state is opened
-/// and served by the binary that wrote it, refused by the other, and
-/// completed by a rerun of the host.
+/// Step (ii) cut by `abort` after each durable sub-step and after each file
+/// removal inside (c), in `ADR-0396`'s order, over stores killed mid-life by
+/// v0.2.5 and by the previous main build: the binary that wrote the store
+/// starts, serves it identically and stops cleanly, the other binary refuses
+/// it, and a host rerun from the state that start leaves completes step (ii).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
     // The cuts inside sub-step (c), after each removed file, wait for the

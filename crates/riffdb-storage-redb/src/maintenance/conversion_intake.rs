@@ -505,9 +505,10 @@ impl ConversionStoreV1<'_> {
     /// Step (ii) of `ADR-0384` decision 10 on the held store, under its
     /// markers as found: (a) host-only recovery to the tail; (b) with the
     /// extent resolver registered, hydrate every `COMMITS` and `HISTORY`
-    /// stub, then verify none remains; (c) remove the active journal,
-    /// checkpoint, spare, preparing spare, sealing, recycled and every sealed
-    /// extent in generation order, then the locator snapshot; (d) sync the
+    /// stub, then verify none remains; (c) remove every sealed extent in
+    /// generation order, then the locator snapshot, then the active journal,
+    /// checkpoint, spare, preparing spare, sealing and recycled files
+    /// (`ADR-0396`); (d) sync the
     /// parent directory. The `.sagalog` stays. Every sub-step is durable and
     /// repeatable, `edge` is called after each, and no journal file is removed
     /// before every stub is hydrated and verified.
@@ -631,20 +632,25 @@ impl ConversionStoreV1<'_> {
     }
 }
 
-/// The journal files and locator snapshot of decision 10 (ii)(c), in order.
+/// The journal files and locator snapshot of decision 10 (ii)(c), in the
+/// order `ADR-0396` decision 1 fixes: every sealed extent in generation
+/// order, then the locator snapshot, then the active journal, checkpoint,
+/// spare, preparing spare, sealing and recycled files. Removing the active
+/// journal first leaves sealed extents that v0.2.5 cannot close cleanly beside
+/// and that the host's recovery refuses once v0.2.5 has written a new journal.
 fn journal_artifacts(database: &Path) -> Result<Vec<PathBuf>, StorageError> {
-    let mut artifacts = vec![
+    let mut sealed = crate::backup::sealed_extents_beside(database)?;
+    sealed.sort_by_key(|(generation, _)| *generation);
+    let mut artifacts = sealed.into_iter().map(|(_, path)| path).collect::<Vec<_>>();
+    artifacts.push(crate::locator_snapshot_path(database));
+    artifacts.extend([
         crate::journal::journal_path(database),
         crate::journal::checkpoint_journal_path(database),
         crate::journal::spare_journal_path(database),
         crate::journal::preparing_spare_journal_path(database),
         crate::journal::sealing_journal_path(database),
         crate::journal::recycled_journal_path(database),
-    ];
-    let mut sealed = crate::backup::sealed_extents_beside(database)?;
-    sealed.sort_by_key(|(generation, _)| *generation);
-    artifacts.extend(sealed.into_iter().map(|(_, path)| path));
-    artifacts.push(crate::locator_snapshot_path(database));
+    ]);
     Ok(artifacts)
 }
 

@@ -262,7 +262,8 @@ or 2). It refuses every other inventory, including epoch 2 writer 3, as
    - recovers the journal to the tail;
    - hydrates every `COMMITS` and `HISTORY` stub and verifies none
      remains;
-   - removes the journal files and the locator snapshot;
+   - removes the sealed journal extents, then the locator snapshot, then the
+     active and working journal files (the `.sagalog` stays);
    - syncs the directory;
 3. completely validates the predecessor.
 

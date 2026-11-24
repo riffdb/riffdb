@@ -295,13 +295,16 @@ The host implements these premises as follows (WP-969):
   (`CONVERSION_HYDRATION_MARGIN_PERCENT`). This overstates by about the
   preallocated journal length: a small store asks for roughly twice its
   journal capacity of scratch space.
-- **Sub-step (c) removal order (open).** A cut after the first removal
-  leaves the store without its active journal but with `sealed.N` and the
-  locator snapshot. v0.2.5 serves that store identically but fails its clean
-  stop (`graph_shutdown`). Once it has served it, v0.2.5 has written a fresh
-  active journal beside the old sealed extent, and the host's recovery refuses
-  the store as corrupt, so a rerun cannot complete. Removing `sealed.N` and
-  the locator snapshot before the active journal gave states that v0.2.5
-  serves and stops cleanly, and that a rerun completes. Decision 10 (ii)(c)
-  fixes the opposite order; the conflict is with the maintainer, and the
-  process-cut test covers only the sub-step boundaries until it is decided.
+- **Sub-step (c) removal order.** Under ADR-0384's original order, a cut
+  after the first removal left the store without its active journal but with
+  `sealed.N` and the locator snapshot. v0.2.5 served that store identically
+  but failed its clean stop (`graph_shutdown`). Once it had served the store,
+  it had written a fresh active journal beside the old sealed extent, and the
+  host's recovery then refused the store as corrupt.
+
+  ADR-0396 (accepted 2026-11-24) reverses the order: sealed extents first,
+  then the locator snapshot, then the active and working journal files.
+  `step_ii_process_cuts_leave_stores_their_writer_serves` cuts after every
+  removal, over stores killed by v0.2.5 and by the previous main build. At
+  each cut, the writer starts, serves the store identically and stops
+  cleanly, and a host rerun completes.
