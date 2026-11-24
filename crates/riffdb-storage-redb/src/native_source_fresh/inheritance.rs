@@ -20,6 +20,10 @@ pub(crate) enum RestoreSelectionIdentityV1 {
     /// The public offline stamp of an already restored file runs outside any
     /// maintenance operation, so it has no authorized selection to bind.
     Unbound,
+    /// A maintenance receipt written before the publication fence records no
+    /// selection although its operation authorized one; a catalog V3 anchor
+    /// refuses it rather than bind none.
+    PreFenceReceipt,
     /// The exact backup manifest identity a staged restore selected.
     Backup([u8; 32]),
     /// The exact archive selection a point-in-time restore authorized.
@@ -106,6 +110,9 @@ pub(crate) fn restore_selection_commitment(
     hash.update(successor_incarnation.to_be_bytes());
     match selection {
         RestoreSelectionIdentityV1::Unbound => hash.update([0]),
+        RestoreSelectionIdentityV1::PreFenceReceipt => {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
         RestoreSelectionIdentityV1::Backup(digest) => {
             hash.update([1]);
             hash.update(digest);
@@ -449,6 +456,18 @@ mod tests {
         assert_ne!(
             commit(RestoreSelectionIdentityV1::Archive(digest)),
             commitments[1]
+        );
+        // A pre-fence receipt has no selection to bind, so it commits to none.
+        assert_eq!(
+            restore_selection_commitment(
+                history,
+                stop,
+                2,
+                RestoreSelectionIdentityV1::PreFenceReceipt
+            )
+            .unwrap_err()
+            .kind(),
+            StorageErrorKind::InvariantViolation
         );
     }
 }

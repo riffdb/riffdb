@@ -129,6 +129,45 @@ pub(crate) fn stamp_history_incarnation_for_selection(
     stamp_incarnation(database, incarnation, None, selection)
 }
 
+/// The published-incarnation repair a maintenance driver applies when it
+/// resumes a restore receipt written before the publication fence, which
+/// records no selection. Such receipts predate catalog V3, and a catalog V3
+/// restore anchor must bind the selection its operation authorized (ADR-0326
+/// decision 11), so a catalog V3 target refuses inside the stamp transaction
+/// before any write; the driver's published-incarnation check then fails
+/// closed.
+pub fn stamp_pre_fence_history_incarnation(
+    path: impl AsRef<Path>,
+    incarnation: u64,
+) -> Result<(), StorageError> {
+    if incarnation < HISTORY_INCARNATION_INITIAL {
+        return Err(storage_error(StorageErrorKind::InvariantViolation));
+    }
+    stamp_history_incarnation_for_selection(
+        path.as_ref(),
+        incarnation,
+        v3_restore::RestoreSelectionIdentityV1::PreFenceReceipt,
+    )
+}
+
+/// Test fixture: the selection commitment a catalog V3 restore anchor binds
+/// when its restore selected the backup with this manifest identity.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn backup_restore_selection_commitment_fixture(
+    predecessor: riffdb_storage_api::ChangelogHistoryStateV3,
+    frontier: riffdb_types::DualFrontier,
+    successor_incarnation: u64,
+    identity: &riffdb_storage_api::OfflineBackupManifestIdentityV1,
+) -> Result<riffdb_storage_api::SourceInheritanceSelectionCommitmentV1, StorageError> {
+    crate::native_source_fresh::inheritance::restore_selection_commitment(
+        predecessor,
+        frontier,
+        successor_incarnation,
+        v3_restore::RestoreSelectionIdentityV1::backup(identity)?,
+    )
+}
+
 /// Stamps only a closed, sealed private stage; ordinary recovery is separate.
 pub(crate) fn stamp_sealed_history_incarnation(
     path: &Path,

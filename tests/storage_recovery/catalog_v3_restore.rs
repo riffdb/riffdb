@@ -23,7 +23,7 @@ use riffdb_storage_api::{
 };
 use riffdb_storage_redb::{
     CATALOG_V3_LEG, RedbOfflineBackup, RedbOfflineRestore, read_history_incarnation,
-    stamp_history_incarnation,
+    stamp_history_incarnation, stamp_pre_fence_history_incarnation,
 };
 use riffdb_types::ProjectionSourceWorkingBudgetV1;
 use std::collections::BTreeMap;
@@ -453,4 +453,31 @@ fn restore_refuses_any_populated_source_namespace_before_writing() {
         assert!(image(&restored) == before, "the refusal writes nothing");
         assert_eq!(read_history_incarnation(&restored).unwrap(), Some(1));
     }
+}
+
+/// ADR-0326 decision 11: the pre-fence published-incarnation repair a
+/// maintenance driver applies to a receipt that records no selection writes no
+/// unbound inheritance fact. On catalog V3 it refuses before any write; a
+/// catalog V2 target is stamped as before.
+#[test]
+fn pre_fence_repair_refuses_a_catalog_v3_target_before_writing() {
+    let origin = TestDatabasePath::new("cvt004-pre-fence");
+    committed_pruned_origin(&origin.0);
+    let root = origin.0.parent().expect("scope").to_path_buf();
+    let restored = backup_and_restore(&origin.0, &root, "pre-fence");
+    let before = image(&restored);
+    let stamped = stamp_pre_fence_history_incarnation(&restored, 2);
+    if !CATALOG_V3_LEG {
+        stamped.expect("a catalog V2 target is stamped");
+        assert_eq!(read_history_incarnation(&restored).unwrap(), Some(2));
+        return;
+    }
+    assert_eq!(
+        stamped
+            .expect_err("a catalog V3 target refuses the unbound repair")
+            .kind(),
+        riffdb_storage_api::StorageErrorKind::InvariantViolation
+    );
+    assert!(image(&restored) == before, "the refusal writes nothing");
+    assert_eq!(read_history_incarnation(&restored).unwrap(), Some(1));
 }

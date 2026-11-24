@@ -439,6 +439,7 @@ fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
     Ok(())
 }
 
+// req: CVT-004
 #[test]
 fn rollback_after_post_publish_open_and_partial_stage_tmp_recovery() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
@@ -485,7 +486,7 @@ fn rollback_after_post_publish_open_and_partial_stage_tmp_recovery() -> TestResu
     let (backup_name, _, backup_identity) = maintenance
         .create_contract_migration_backup(operation_id, &backup_build_metadata()?)
         .map_err(|e| test_failure(format!("create_contract_migration_backup: {e:?}")))?;
-    let next = receipt.publish_backup(backup_name, backup_identity)?;
+    let next = receipt.publish_backup(backup_name, backup_identity.clone())?;
     maintenance.replace_contract_migration_receipt(&receipt, &next)?;
     receipt = next;
     let next = receipt.advance(ContractMigrationReceiptPhaseV1::Staging)?;
@@ -558,6 +559,76 @@ fn rollback_after_post_publish_open_and_partial_stage_tmp_recovery() -> TestResu
     {
         return Err(test_failure(
             "F-89 rollback after post-publish open did not reopen exact predecessor",
+        ));
+    }
+    assert_rollback_binds_backup_selection(&database, &backup_identity)
+}
+
+/// ADR-0326 decision 11: on catalog V3 the rollback's restore anchor carries
+/// an inheritance fact whose selection commitment binds the validated backup
+/// the receipt named, not an unbound offline stamp.
+fn assert_rollback_binds_backup_selection(
+    database: &Path,
+    backup: &riffdb_storage_api::OfflineBackupManifestIdentityV1,
+) -> TestResult<()> {
+    use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+    use riffdb_storage_api::{
+        AuthoritativeNamespaceV1, AuthoritativeNamespaceV3, AuthoritativeTransactionV3,
+        SourceInheritanceCauseV1, proto_codec::decode_source_inheritance_admitted_v1,
+    };
+    if !riffdb_storage_redb::CATALOG_V3_LEG {
+        return Ok(());
+    }
+    let database = redb::ReadOnlyDatabase::open(database)?;
+    let read = database.begin_read()?;
+    let rows = read.open_table(TableDefinition::<&[u8], &[u8]>::new(
+        AuthoritativeNamespaceV1::ChangelogHistory.table(),
+    ))?;
+    if rows.len()? > 64 {
+        return Err(test_failure("the rolled-back history is unexpectedly long"));
+    }
+    let mut anchors = Vec::new();
+    for row in rows.iter()? {
+        let receipt = AuthoritativeTransactionV3::decode(row?.1.value())?;
+        if receipt.attribution() == riffdb_storage_api::ChangelogAttributionV3::RestoreAnchor {
+            anchors.push(receipt);
+        }
+    }
+    let [anchor] = anchors.as_slice() else {
+        return Err(test_failure(
+            "the rolled-back history has no single restore anchor",
+        ));
+    };
+    let audit: AuthoritativeNamespaceV3 = AuthoritativeNamespaceV1::Audit.into();
+    let facts = anchor
+        .mutations()
+        .iter()
+        .filter(|mutation| mutation.namespace() == audit)
+        .collect::<Vec<_>>();
+    let [fact] = facts.as_slice() else {
+        return Err(test_failure(
+            "the restore anchor carries no single inheritance fact",
+        ));
+    };
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    let fact = decode_source_inheritance_admitted_v1(
+        fact.value()
+            .ok_or_else(|| test_failure("the fact has no value"))?,
+        &budget,
+    )?;
+    let parts = fact.value().parts();
+    if parts.cause != SourceInheritanceCauseV1::Restore {
+        return Err(test_failure("the rollback fact is not a restore"));
+    }
+    let expected = riffdb_storage_redb::backup_restore_selection_commitment_fixture(
+        parts.predecessor_history,
+        parts.anchor_binding.predecessor_frontier,
+        parts.successor_lineage.history_incarnation(),
+        backup,
+    )?;
+    if parts.authorized_selection != expected {
+        return Err(test_failure(
+            "the rollback fact does not commit to the validated backup selection",
         ));
     }
     Ok(())

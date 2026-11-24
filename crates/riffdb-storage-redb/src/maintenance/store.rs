@@ -1076,7 +1076,13 @@ impl RedbMaintenanceStorage {
             let database = redb::Database::open(&rollback).map_err(crate::error::database_error)?;
             crate::history_stub::hydrate_history_stubs(&database)?;
         }
-        crate::backup::stamp_history_incarnation(&rollback, new_history_incarnation)?;
+        // The rollback restores the backup the receipt named, validated above,
+        // so its anchor binds that selection (ADR-0326 decision 11).
+        crate::backup::stamp_history_incarnation_for_selection(
+            &rollback,
+            new_history_incarnation,
+            crate::backup::RestoreSelectionIdentityV1::backup(&identity)?,
+        )?;
         let target_format_marker = crate::durable_format_marker_path(&self.database_file);
         let target_journal = crate::journal::journal_path(&self.database_file);
         let target_checkpoint_journal =

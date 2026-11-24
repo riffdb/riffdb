@@ -349,8 +349,12 @@ mod transient;
 mod validated_prefix;
 mod vector_projection_control;
 
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use backup::backup_restore_selection_commitment_fixture;
 pub use backup::{
     RedbOfflineBackup, RedbOfflineRestore, read_history_incarnation, stamp_history_incarnation,
+    stamp_pre_fence_history_incarnation,
 };
 pub use changelog_v3_cursor::progress::FollowerRetireAssessmentV3;
 #[doc(hidden)]

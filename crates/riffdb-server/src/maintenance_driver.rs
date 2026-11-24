@@ -2293,6 +2293,11 @@ fn ensure_published_incarnation_on_receipt(
         return Err(DriverFault::ReceiptIntegrity);
     }
     let staged_floor = staged_incarnation_hint.unwrap_or(0);
+    // A pre-fence receipt names no selection, so a catalog V3 target refuses the
+    // repair stamp before any write rather than bind none (ADR-0326 decision 11).
+    // The stamp result stays advisory: a refused or failed stamp leaves the
+    // target below the recorded incarnation, and post-publication validation
+    // then fails closed.
     let published = match read_history_incarnation(target_path) {
         // Option-(b) stamped target: receipt authority is the value already on disk.
         Ok(Some(incarnation)) => incarnation,
@@ -2307,7 +2312,8 @@ fn ensure_published_incarnation_on_receipt(
             .max(staged_floor)
             .saturating_add(1)
             .max(1);
-            let _ = riffdb_storage_redb::stamp_history_incarnation(target_path, published);
+            let _ =
+                riffdb_storage_redb::stamp_pre_fence_history_incarnation(target_path, published);
             published
         }
         Err(_) => {
@@ -2319,7 +2325,8 @@ fn ensure_published_incarnation_on_receipt(
                 metrics,
             );
             let published = target_floor.max(staged_floor).saturating_add(1).max(1);
-            let _ = riffdb_storage_redb::stamp_history_incarnation(target_path, published);
+            let _ =
+                riffdb_storage_redb::stamp_pre_fence_history_incarnation(target_path, published);
             published
         }
     };
