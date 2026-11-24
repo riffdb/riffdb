@@ -128,25 +128,28 @@ fixed-size reference to that fact.
    a retry never adds, drops or moves an inheritance item or reference, and a
    committed switchover is never reinterpreted as a failover or the reverse.
 6. **Ownership and acceptance.** WP-968 implements this record with ADR-0326's
-   promotion work and owns one pending requirement, worded here: `CVT-015`
-   (WP-968; proof:
-   `catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does`, a
-   real-daemon test): On catalog V3 a lossless `riffdb follower switchover`,
-   then a second one, MUST each commit a Promotion transaction with exactly
-   start, control and success at the three administration sequences after the
-   applied head, no inheritance fact, the history incarnation unchanged, a
-   continuous anchor and a control record referencing the fact that minted the
-   incarnation; a later failover promotion of the same store MUST write the
-   inheritance fact naming the catalog origin and four items; and every store
-   MUST restart and pass cold validation. The acceptance commit touches only
-   `adr/**`, `work_packages.yaml` and `SPEC.md`: it sets this record accepted
-   and adds `CVT-015` to its `requirements`; appends `CVT-015`, the text after
-   the colon, after `CVT-014` in SPEC, where the existing `CVT-*` Appendix E
-   row covers it; adds ADR-0395 to WP-968's `required_adrs` and `REP-011` and
-   `CVT-015` to its `requirements`; and replaces "the four-item sequence of
-   ADR-0326 decision 15" in its objective with "the item sequence of ADR-0326
-   decision 15 as amended by ADR-0395". Until then `CVT-015` appears in none
-   of those files.
+   promotion work. It owns one pending requirement, `CVT-015`, proved by the
+   real-daemon test
+   `catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does`; the
+   requirement's wording is:
+   - `CVT-015`: On catalog V3 a lossless `riffdb follower switchover`, then a
+     second one, MUST each commit a Promotion transaction with exactly start,
+     control and success at the three administration sequences after the
+     applied head, no inheritance fact, the history incarnation unchanged, a
+     continuous anchor and a control record referencing the fact that minted
+     the incarnation; a later failover promotion of the same store MUST write
+     the inheritance fact naming the catalog origin and four items; and every
+     store MUST restart and pass cold validation.
+
+   The acceptance commit touches only `adr/**`, `work_packages.yaml` and
+   `SPEC.md`: it sets this record accepted and adds `CVT-015` to its
+   `requirements`; appends `CVT-015`, the text after the colon, after
+   `CVT-014` in SPEC, where the existing `CVT-*` Appendix E row covers it;
+   adds ADR-0395 to WP-968's `required_adrs` and `REP-011` and `CVT-015` to
+   its `requirements`; and replaces "the four-item sequence of ADR-0326
+   decision 15" in its objective with "the item sequence of ADR-0326 decision
+   15 as amended by ADR-0395". Until then `CVT-015` appears in none of those
+   files.
 
 ## Options considered
 
