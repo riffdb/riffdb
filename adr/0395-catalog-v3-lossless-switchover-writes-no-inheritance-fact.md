@@ -15,11 +15,10 @@ amends:
 supersedes: []
 requirements: [REP-005, REP-011, STO-012]
 packages: [WP-968]
-obligations:
-  - id: switchover-keeps-incarnation-without-inheritance
-    description: On catalog V3 a lossless `riffdb follower switchover`, then a second one, each commits a Promotion transaction with exactly start, control and success at the three administration sequences after the applied head, no inheritance fact, the history incarnation unchanged, a continuous anchor and a control record referencing the fact that minted the incarnation; a later failover promotion of the same store writes the inheritance fact naming the catalog origin and four items; every store restarts and passes cold validation.
-    package: WP-968
-    proof: catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does
+# No deferred obligation: no proof exists before building. The planned proof
+# is pending requirement CVT-015, owned by WP-968 and worded in decision 6;
+# the acceptance commit adds it to SPEC.md, this record and WP-968.
+obligations: []
 review_triggers:
   - A promotion that keeps its history incarnation writes an inheritance fact, or one that mints a new incarnation omits it.
   - The item count of a promotion is chosen by anything other than the checked published lineage.
@@ -129,12 +128,25 @@ fixed-size reference to that fact.
    a retry never adds, drops or moves an inheritance item or reference, and a
    committed switchover is never reinterpreted as a failover or the reverse.
 6. **Ownership and acceptance.** WP-968 implements this record with ADR-0326's
-   promotion work. The acceptance commit sets this record accepted, adds
-   ADR-0395 to WP-968's `required_adrs` and `REP-011` to its `requirements`,
-   and replaces "the four-item sequence of ADR-0326 decision 15" in its
-   objective with "the item sequence of ADR-0326 decision 15 as amended by
-   ADR-0395". No new requirement ID is needed: `REP-005` and `REP-011` say which
-   promotions keep the incarnation, and `STO-012` covers the durable encoding.
+   promotion work and owns one pending requirement, worded here: `CVT-015`
+   (WP-968; proof:
+   `catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does`, a
+   real-daemon test): On catalog V3 a lossless `riffdb follower switchover`,
+   then a second one, MUST each commit a Promotion transaction with exactly
+   start, control and success at the three administration sequences after the
+   applied head, no inheritance fact, the history incarnation unchanged, a
+   continuous anchor and a control record referencing the fact that minted the
+   incarnation; a later failover promotion of the same store MUST write the
+   inheritance fact naming the catalog origin and four items; and every store
+   MUST restart and pass cold validation. The acceptance commit touches only
+   `adr/**`, `work_packages.yaml` and `SPEC.md`: it sets this record accepted
+   and adds `CVT-015` to its `requirements`; appends `CVT-015`, the text after
+   the colon, after `CVT-014` in SPEC, where the existing `CVT-*` Appendix E
+   row covers it; adds ADR-0395 to WP-968's `required_adrs` and `REP-011` and
+   `CVT-015` to its `requirements`; and replaces "the four-item sequence of
+   ADR-0326 decision 15" in its objective with "the item sequence of ADR-0326
+   decision 15 as amended by ADR-0395". Until then `CVT-015` appears in none
+   of those files.
 
 ## Options considered
 
@@ -184,7 +196,7 @@ fixed-size reference to that fact.
   control sequence implying the other count; the widest switchover fits 8 KiB.
 - Frozen vectors byte-identical; one new revision-2 switchover vector; the
   registry and schema-inventory diff reviewed.
-- Real daemon: the obligation's two switchovers then failover, with process
+- Real daemon: `CVT-015`'s two switchovers then failover, with process
   kills around each commit, plus the moved `refused_cutover` and
   `zero_downtime_evolution` switchover tests passing on the V3 leg.
   `auto_failover::a_sole_voter_elects_itself_after_its_primary_dies` is a
