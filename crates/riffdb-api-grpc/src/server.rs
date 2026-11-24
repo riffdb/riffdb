@@ -1831,6 +1831,9 @@ fn normal_v1_method(path: &str) -> Option<(ServiceOperationV1, bool, bool)> {
         "/riffdb.v1.AdminService/RetireFollower" => {
             Some((ServiceOperationV1::RetireFollower, false, false))
         }
+        "/riffdb.v1.AdminService/AbandonSaga" => {
+            Some((ServiceOperationV1::AbandonSaga, false, false))
+        }
         "/riffdb.v1.AdminService/FenceReplicationPrimary" => {
             Some((ServiceOperationV1::FenceReplicationPrimary, false, false))
         }
@@ -4946,6 +4949,24 @@ impl AdminService for GrpcApplication {
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.register_follower(context, request).await)?;
         Ok(Response::new(register_follower_result_to_proto(result)))
+    }
+
+    async fn abandon_saga(
+        &self,
+        request: Request<v1::AbandonSagaRequest>,
+    ) -> Result<Response<v1::AbandonSagaResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (service, principal, deadline) = self.normal_batch_invocation_with(
+            lifecycle.as_ref(),
+            ServiceOperationV1::AbandonSaga,
+            &metadata,
+        )?;
+        let (request_id, request) = crate::abandon_saga_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(service.abandon_saga(context, request).await)?;
+        Ok(Response::new(crate::abandon_saga_result_to_proto(result)?))
     }
 
     async fn retire_follower(

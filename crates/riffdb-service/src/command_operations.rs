@@ -336,6 +336,35 @@ impl PostEvaluationCommandAuthorizer for SagaStepPostEvaluationCommandAuthorizer
     }
 }
 
+/// The post-evaluation twin of `ADR-0381` decision 4: a compensating step
+/// repeats the pinned-capability decision against transaction-current state,
+/// in place of the live-capability check forward steps use.
+pub(crate) struct SagaCompensationPostEvaluationCommandAuthorizer {
+    pub(crate) policy: Arc<dyn CurrentPolicyPort>,
+    pub(crate) authority: riffdb_auth::SagaCompensationAuthority,
+    pub(crate) request: OperationRequest,
+    pub(crate) claims: UntrustedInvocationClaims,
+    pub(crate) agent_session_policy: AgentSessionAdmissionPolicy,
+}
+
+impl PostEvaluationCommandAuthorizer for SagaCompensationPostEvaluationCommandAuthorizer {
+    fn authorize(&self) -> Result<AuthorizedCommandExecution, PostEvaluationAuthorizationError> {
+        match self
+            .policy
+            .authorize_saga_compensation(&self.authority, self.request.clone())
+        {
+            Ok(Decision::Allow(authorization)) => authorization
+                .into_command_execution(self.claims.clone(), self.agent_session_policy)
+                .map_err(|_| PostEvaluationAuthorizationError::Integrity),
+            Ok(Decision::Deny(_)) => Err(PostEvaluationAuthorizationError::Denied),
+            Ok(Decision::PrepareCapabilityMutation(_)) => {
+                Err(PostEvaluationAuthorizationError::Integrity)
+            }
+            Err(_) => Err(PostEvaluationAuthorizationError::Unavailable),
+        }
+    }
+}
+
 struct CheckedOutcomeCatalog {
     plan: OutcomePlanBinding,
     command_id: CommandId,

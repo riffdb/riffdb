@@ -123,3 +123,25 @@ readable_message!(
     PROJECTION_STATE_V2_RECORD_SCHEMA
 );
 writable_message!(v1::StoredProjectionStateV2);
+
+/// The service-audit record that carries a saga target (`ADR-0381`
+/// decisions 9 and 10); only a catalog V3 store writes it.
+pub(super) const SERVICE_AUDIT_V5_RECORD_SCHEMA: RecordSchema<'static> = RecordSchema::new_current(
+    "riffdb.storage.v1.ServiceAuditRecordV5",
+    SchemaHash::from_bytes(*include_bytes!(
+        "../fixtures/durable-service-audit-v5-schema-hash.bin"
+    )),
+    u32::from_be_bytes({
+        let bounds = *include_bytes!("../fixtures/durable-service-audit-v5-record-bound.bin");
+        [bounds[0], bounds[1], bounds[2], bounds[3]]
+    }) as usize,
+    u32::from_be_bytes({
+        let bounds = *include_bytes!("../fixtures/durable-service-audit-v5-record-bound.bin");
+        [bounds[4], bounds[5], bounds[6], bounds[7]]
+    }) as usize,
+    preflight_payload::<126>,
+    validate_payload::<126, v1::ServiceAuditRecordV5>,
+)
+.with_compact_identity(22, 5);
+readable_message!(v1::ServiceAuditRecordV5, SERVICE_AUDIT_V5_RECORD_SCHEMA);
+writable_message!(v1::ServiceAuditRecordV5);

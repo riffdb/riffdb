@@ -215,6 +215,19 @@ pub trait AdministrationApplication: Send + Sync {
     ) -> ServiceFuture<'_, crate::RegisterFollowerResult> {
         Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
     }
+    /// Ends one `CompensationFailed` saga as `AbortedUncompensated`, recording
+    /// the operator, the reason, the time and the steps left uncompensated
+    /// (`ADR-0381` decision 9). Only an unscoped full-role orchestrator in the
+    /// saga's tenant may call it; no command runs. Administration gRPC and CLI
+    /// only, never MCP or the application SDK surface.
+    fn abandon_saga(
+        &self,
+        _context: RequestContext,
+        _request: crate::AbandonSagaRequest,
+    ) -> ServiceFuture<'_, crate::GetSagaResult> {
+        Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
+    }
+
     /// Retires exactly the selected registration generation through durable audit.
     fn retire_follower(
         &self,

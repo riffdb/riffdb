@@ -24,18 +24,20 @@ use riffdb_policy::{CommandExecutionClass, Decision, OperationRequest, Untrusted
 use riffdb_types::{
     CanonicalRecord, CanonicalString, CanonicalValue, CommandId, CommittedSagaStepRecordV1,
     FieldId, OutcomeId, PendingStepInvocationV1, RequestId, SagaAdmissionStorageOutcomeV1,
-    SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaFencingToken, SagaId,
-    SagaLeaseStateV1, SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision,
-    SagaStepDirectionV1, SagaStepEffectDispositionV1, SagaStepFence, SagaTerminalOutcomeRecordV1,
-    ServiceIngressKindV1, ServiceOperationV1, StoredSagaInstanceV1, Timestamp,
+    SagaCasOutcomeV1, SagaCompareExpectedV1, SagaCompensationStuckReasonV1,
+    SagaDropPendingOutcomeV1, SagaFencingToken, SagaId, SagaLeaseStateV1, SagaLifecycleStatusV1,
+    SagaRetainedAuthorityV1, SagaRevision, SagaRowFormatV1, SagaStepDirectionV1,
+    SagaStepEffectDispositionV1, SagaStepFence, SagaTerminalOutcomeRecordV1, ServiceIngressKindV1,
+    ServiceOperationV1, StoredSagaInstancePartsV2, StoredSagaInstanceV2, Timestamp,
     compute_saga_partition_hash, decode_canonical_value, derive_saga_step_idempotency_key,
     derive_saga_step_idempotency_uuid, encode_canonical_command_input, encode_canonical_record,
     format_saga_delegated_actor_id,
 };
 
 use crate::command_operations::{
-    SagaStepPostEvaluationCommandAuthorizer, admit_command_capacity_with_control,
-    command_operation, load_plan_with_control, normalize_saga_input,
+    SagaCompensationPostEvaluationCommandAuthorizer, SagaStepPostEvaluationCommandAuthorizer,
+    admit_command_capacity_with_control, command_operation, load_plan_with_control,
+    normalize_saga_input,
 };
 use crate::service::{InternalDefect, RiffDbServiceInner};
 use crate::wait::{ControlledWaitError, wait_with_control};
@@ -132,12 +134,172 @@ impl SagaApplication for RiffDbService {
 }
 
 impl RiffDbService {
+    pub(crate) fn abandon_saga_operation(
+        &self,
+        context: RequestContext,
+        request: crate::AbandonSagaRequest,
+    ) -> ServiceFuture<'_, GetSagaResult> {
+        let service = Arc::clone(&self.inner);
+        let ingress = context.ingress();
+        self.spawn_operation(
+            context.control().fork(),
+            ServiceOperationV1::AbandonSaga,
+            ingress,
+            async move { abandon_saga_impl(service, &context, request).await },
+        )
+    }
+}
+
+/// `ADR-0381` decision 9: one fenced transition of a `CompensationFailed`
+/// V2 saga to terminal `AbortedUncompensated`, audited before and after with
+/// the operator, reason and uncompensated steps. No command runs.
+async fn abandon_saga_impl(
+    service: Arc<RiffDbServiceInner>,
+    context: &RequestContext,
+    request: crate::AbandonSagaRequest,
+) -> ServiceResult<GetSagaResult> {
+    if request.reason().trim().is_empty() {
+        return Err(invalid_saga_request(ValidationCode::MissingRequiredValue).into());
+    }
+    if request.reason().len() > riffdb_types::MAX_SAGA_ABANDON_REASON_BYTES_V1 {
+        return Err(invalid_saga_request(ValidationCode::TooLong).into());
+    }
+    let port = saga_port(&service)?;
+    ensure_caller_can_access_any_saga(&service, context).await?;
+    let Some(current) = wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        port.read_saga(request.saga_id(), context.control()),
+    )
+    .await
+    .map_err(map_wait_error)?
+    .map_err(|error| map_saga_port_error(&service, error))?
+    else {
+        return Ok(GetSagaResult::NotFound);
+    };
+    // Only an unscoped full-role orchestrator in the saga's tenant.
+    if !authorize_existing_saga(&service, context, &current).await? {
+        return Err(PublicError::authorization_denied().into());
+    }
+    // A replay after an uncertain outcome returns the recorded abandon and
+    // writes nothing.
+    if current.abandon_record().is_some() {
+        let result = GetSagaResult::Found(Box::new(SagaInstanceView::from_stored(&current)));
+        ensure_response_budget(&result)?;
+        return Ok(result);
+    }
+    // A compensation "can still run" exactly when the saga is not
+    // `CompensationFailed`; a catalog V2 store keeps its V1 saga behaviour
+    // and has no abandon until it is converted.
+    if current.row_format() != SagaRowFormatV1::V2
+        || current.lifecycle_status() != SagaLifecycleStatusV1::CompensationFailed
+    {
+        return Err(invalid_saga_request(ValidationCode::InvalidValue).into());
+    }
+    let uncompensated = current.uncompensated_effectful_steps();
+    let target = riffdb_types::SagaAbandonAuditTargetV1::new(
+        current.saga_id(),
+        request.reason(),
+        uncompensated.clone(),
+    )
+    .map_err(|_| invalid_saga_request(ValidationCode::InvalidValue))?;
+    let targets = riffdb_types::ServiceAuditTargetsV1::new([
+        riffdb_types::ServiceAuditTargetV1::SagaAbandon(target),
+    ])
+    .map_err(|_| {
+        service.internal_failure(
+            ServiceOperationV1::AbandonSaga,
+            InternalDefect::ProofMismatch,
+        )
+    })?;
+    service
+        .append_saga_administration_audit(
+            context,
+            ServiceOperationV1::AbandonSaga,
+            riffdb_types::ServiceAuditPhaseV1::Started,
+            targets.clone(),
+        )
+        .await?;
+    let now = sample_logical_now(context.principal());
+    let principal = context.principal();
+    let record = riffdb_types::SagaAbandonRecordV1::new(
+        principal.principal_id().clone(),
+        principal.capability_id(),
+        request.reason(),
+        now,
+        uncompensated,
+    )
+    .map_err(|_| invalid_saga_request(ValidationCode::InvalidValue))?;
+    let abandoned = {
+        let mut parts = current.to_parts();
+        parts.revision = current
+            .revision()
+            .checked_next()
+            .ok_or_else(PublicError::storage_unavailable)?;
+        parts.fencing_token = current
+            .fencing_token()
+            .checked_next()
+            .ok_or_else(PublicError::storage_unavailable)?;
+        parts.lifecycle_status = SagaLifecycleStatusV1::AbortedUncompensated;
+        parts.lease = None;
+        parts.pending_invocation = None;
+        parts.retry_count = 0;
+        parts.next_wakeup_at = now;
+        parts.diagnostic_reason = None;
+        parts.abandon = Some(record);
+        parts.updated_at = now;
+        successor(parts)
+    }
+    .map_err(|_| {
+        service.internal_failure(
+            ServiceOperationV1::AbandonSaga,
+            InternalDefect::ProofMismatch,
+        )
+    })?;
+    let outcome = wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        port.compare_and_swap_saga(
+            SagaCompareExpectedV1::fenced(current.revision(), current.fencing_token()),
+            abandoned,
+            context.control(),
+        ),
+    )
+    .await
+    .map_err(map_wait_error)?
+    .map_err(|error| map_saga_port_error(&service, error));
+    let (phase, result) = match outcome {
+        Ok(SagaCasOutcomeV1::Applied(applied)) => (
+            riffdb_types::ServiceAuditPhaseV1::Succeeded,
+            Ok(GetSagaResult::Found(Box::new(
+                SagaInstanceView::from_stored(&applied),
+            ))),
+        ),
+        // The saga moved on (a resume or another abandon): nothing changed.
+        Ok(SagaCasOutcomeV1::Conflict(_)) => (
+            riffdb_types::ServiceAuditPhaseV1::Failed,
+            Err(invalid_saga_request(ValidationCode::InvalidValue).into()),
+        ),
+        Err(error) => (
+            riffdb_types::ServiceAuditPhaseV1::OutcomeUncertain,
+            Err(error),
+        ),
+    };
+    service
+        .append_saga_administration_audit(context, ServiceOperationV1::AbandonSaga, phase, targets)
+        .await?;
+    let result = result?;
+    ensure_response_budget(&result)?;
+    Ok(result)
+}
+
+impl RiffDbService {
     /// Drives one already-claimed durable saga instance through bounded `PrepareSagaStep` / `AdvanceSagaStep` turns.
     pub fn advance_claimed_saga(
         &self,
-        instance: StoredSagaInstanceV1,
+        instance: StoredSagaInstanceV2,
         worker_now: Timestamp,
-    ) -> ServiceFuture<'_, StoredSagaInstanceV1> {
+    ) -> ServiceFuture<'_, StoredSagaInstanceV2> {
         let service = Arc::clone(&self.inner);
         Box::pin(async move {
             let (control, _cancel) = RequestControl::new(
@@ -152,7 +314,7 @@ impl RiffDbService {
     #[doc(hidden)]
     pub fn execute_prepared_saga_step_for_test(
         &self,
-        instance: StoredSagaInstanceV1,
+        instance: StoredSagaInstanceV2,
     ) -> ServiceFuture<'_, ()> {
         let service = Arc::clone(&self.inner);
         Box::pin(async move {
@@ -189,6 +351,8 @@ impl RiffDbService {
                 instance.retained_authority(),
                 &saga_delegation,
                 true,
+                instance.row_format(),
+                compensation_pin(&instance, invocation),
             )
             .await?;
             match outcome {
@@ -230,6 +394,25 @@ fn map_wait_error(error: ControlledWaitError) -> ServiceFailure {
         ControlledWaitError::Cancelled => ServiceFailure::Cancelled,
         ControlledWaitError::DeadlineExceeded => ServiceFailure::DeadlineExceeded,
     }
+}
+
+/// Validates a successor row built from the row it replaces. A V2 row keeps
+/// a stuck reason only while it stays `CompensationFailed` (`ADR-0381`
+/// decision 7); a transition into that state sets its reason explicitly.
+fn successor(
+    mut parts: StoredSagaInstancePartsV2,
+) -> Result<StoredSagaInstanceV2, riffdb_types::SagaInstanceErrorV1> {
+    if parts.lifecycle_status != SagaLifecycleStatusV1::CompensationFailed {
+        parts.stuck_reason = None;
+    }
+    parts.build()
+}
+
+/// Sets the stuck reason of a successor entering `CompensationFailed`. A V1
+/// row (catalog V2 store) records none and keeps today's behaviour.
+fn park_compensation(parts: &mut StoredSagaInstancePartsV2, reason: SagaCompensationStuckReasonV1) {
+    parts.lifecycle_status = SagaLifecycleStatusV1::CompensationFailed;
+    parts.stuck_reason = (parts.row_format == SagaRowFormatV1::V2).then_some(reason);
 }
 
 fn invalid_saga_request(code: ValidationCode) -> PublicError {
@@ -420,7 +603,7 @@ async fn start_saga_with_version_impl(
     } else {
         None
     };
-    let mut candidate = StoredSagaInstanceV1::new(
+    let mut candidate = StoredSagaInstanceV2::new(
         request.saga_id(),
         service.identity.database_id(),
         service.identity.environment().clone(),
@@ -464,7 +647,7 @@ async fn start_saga_with_version_impl(
             SagaStepDirectionV1::Forward,
             first_step.forward_command(),
         )?;
-        candidate = StoredSagaInstanceV1::new(
+        candidate = StoredSagaInstanceV2::new(
             candidate.saga_id(),
             candidate.database_id(),
             candidate.environment().clone(),
@@ -678,7 +861,14 @@ async fn cancel_saga_impl(
             })
             .cloned();
         // Decided against the exact revision this attempt replaces.
-        let next_authority = cancelled_retained_authority(&service, context, &current).await?;
+        // `ADR-0381` decision 8: on a V2 row cancel never changes retained
+        // authority; compensation runs under each step's pin. A V1 row keeps
+        // the `ADR-0378` rebinding until the store is converted.
+        let next_authority = if current.row_format() == SagaRowFormatV1::V2 {
+            current.retained_authority().clone()
+        } else {
+            cancelled_retained_authority(&service, context, &current).await?
+        };
         let mut blocked_step_committed = false;
         if let Some(pending) = blocked_forward_pending {
             let dropped = cancelled_saga_successor(
@@ -804,11 +994,11 @@ enum CancelDisposition {
 /// previous token can neither advance the saga nor commit a step for it.
 fn cancelled_saga_successor(
     service: &RiffDbServiceInner,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
     next_authority: &SagaRetainedAuthorityV1,
     now: Timestamp,
     disposition: CancelDisposition,
-) -> ServiceResult<StoredSagaInstanceV1> {
+) -> ServiceResult<StoredSagaInstanceV2> {
     let next_revision = current
         .revision()
         .checked_next()
@@ -842,6 +1032,19 @@ fn cancelled_saga_successor(
                     None,
                 )
             }
+        } else if current.row_format() == SagaRowFormatV1::V2
+            && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority
+            && next_pending
+                .as_ref()
+                .is_some_and(|pending| pending.direction() == SagaStepDirectionV1::Compensate)
+        {
+            // A blocked compensation runs under its pin once cancelled
+            // (`ADR-0381` decision 8).
+            (
+                SagaLifecycleStatusV1::Compensating,
+                current.current_step_index(),
+                None,
+            )
         } else {
             (
                 current.lifecycle_status(),
@@ -852,41 +1055,32 @@ fn cancelled_saga_successor(
     // The reason a step was blocked no longer describes a saga that left
     // `BlockedAuthority`.
     let next_diagnostic = match disposition {
+        CancelDisposition::RecordRequest
+            if next_status != SagaLifecycleStatusV1::BlockedAuthority
+                && current.lifecycle_status() == SagaLifecycleStatusV1::BlockedAuthority =>
+        {
+            None
+        }
         CancelDisposition::RecordRequest => current.diagnostic_reason().map(str::to_owned),
         CancelDisposition::DropBlockedForwardStep
         | CancelDisposition::CompensateCommittedBlockedStep => None,
     };
-    StoredSagaInstanceV1::new(
-        current.saga_id(),
-        current.database_id(),
-        current.environment().clone(),
-        current.tenant_scope().clone(),
-        current.contract_lineage().clone(),
-        current.contract_version(),
-        current.contract_bundle_hash(),
-        current.saga_plan_hash(),
-        current.saga_name().to_owned(),
-        current.execution_role().to_owned(),
-        current.delegated_actor_id().clone(),
-        current.partition_hash(),
-        current.caller_idempotency_key().clone(),
-        next_authority.clone(),
-        next_revision,
-        next_fencing,
-        next_status,
-        next_step,
-        true,
-        0,
-        now,
-        next_lease,
-        current.saga_input_bytes().to_vec(),
-        next_pending,
-        current.step_ledger().to_vec(),
-        current.terminal_outcome().cloned(),
-        next_diagnostic,
-        current.created_at(),
-        now,
-    )
+    {
+        let mut parts = current.to_parts();
+        parts.retained_authority = next_authority.clone();
+        parts.revision = next_revision;
+        parts.fencing_token = next_fencing;
+        parts.lifecycle_status = next_status;
+        parts.current_step_index = next_step;
+        parts.cancel_requested = true;
+        parts.retry_count = 0;
+        parts.next_wakeup_at = now;
+        parts.lease = next_lease;
+        parts.pending_invocation = next_pending;
+        parts.diagnostic_reason = next_diagnostic;
+        parts.updated_at = now;
+        successor(parts)
+    }
     .map_err(|_| {
         service.internal_failure(
             ServiceOperationV1::ExecuteCommand,
@@ -926,19 +1120,38 @@ async fn resume_saga_impl(
         // exact revision this compare-and-swap replaces, so a concurrent status
         // or authority change is re-evaluated, never reused.
         authorize_existing_saga(&service, context, &current).await?;
+        // `ADR-0381` decision 8: on a V2 row a compensation denied under its
+        // pin is retried by resume under the same, still vacant identity.
+        let retry_denied_compensation = current.row_format() == SagaRowFormatV1::V2
+            && current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
+            && current.stuck_reason() == Some(SagaCompensationStuckReasonV1::DeniedUnderPin);
         // A known failed compensation cannot be retried under a new command
         // identity. Keep the failure inspectable with its committed evidence.
         if current.lifecycle_status().is_terminal()
-            || current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
+            || (current.lifecycle_status() == SagaLifecycleStatusV1::CompensationFailed
+                && !retry_denied_compensation)
         {
             break;
         }
-        let next_authority = resumed_retained_authority(&service, context, &current).await?;
+        // A V2 saga that is compensating runs under its pins: resume makes no
+        // authority comparison and changes no authority (`ADR-0381` decision 8).
+        let compensating = current.row_format() == SagaRowFormatV1::V2
+            && (retry_denied_compensation
+                || current.lifecycle_status() == SagaLifecycleStatusV1::Compensating
+                || current.cancel_requested()
+                || current
+                    .pending_invocation()
+                    .is_some_and(|pending| pending.direction() == SagaStepDirectionV1::Compensate));
+        let next_authority = if compensating {
+            current.retained_authority().clone()
+        } else {
+            resumed_retained_authority(&service, context, &current).await?
+        };
         // Only a parked saga has no live executor to supersede. Resuming one
         // that is running is authorised but changes nothing: no fencing bump,
         // no lease release, no retry reset, and no authority replacement, so
         // no caller can fence out the executor that currently holds it.
-        if !current.lifecycle_status().is_resumable() {
+        if !current.lifecycle_status().is_resumable() && !retry_denied_compensation {
             break;
         }
         let next_revision = current
@@ -961,39 +1174,22 @@ async fn resume_saga_impl(
                     SagaLifecycleStatusV1::RunningForward
                 }
             }
+            SagaLifecycleStatusV1::CompensationFailed => SagaLifecycleStatusV1::Compensating,
             other => other,
         };
-        let updated = StoredSagaInstanceV1::new(
-            current.saga_id(),
-            current.database_id(),
-            current.environment().clone(),
-            current.tenant_scope().clone(),
-            current.contract_lineage().clone(),
-            current.contract_version(),
-            current.contract_bundle_hash(),
-            current.saga_plan_hash(),
-            current.saga_name().to_owned(),
-            current.execution_role().to_owned(),
-            current.delegated_actor_id().clone(),
-            current.partition_hash(),
-            current.caller_idempotency_key().clone(),
-            next_authority.clone(),
-            next_revision,
-            next_fencing,
-            next_status,
-            current.current_step_index(),
-            current.cancel_requested(),
-            0,
-            now,
-            None,
-            current.saga_input_bytes().to_vec(),
-            current.pending_invocation().cloned(),
-            current.step_ledger().to_vec(),
-            current.terminal_outcome().cloned(),
-            None,
-            current.created_at(),
-            now,
-        )
+        let updated = {
+            let mut parts = current.to_parts();
+            parts.retained_authority = next_authority.clone();
+            parts.revision = next_revision;
+            parts.fencing_token = next_fencing;
+            parts.lifecycle_status = next_status;
+            parts.retry_count = 0;
+            parts.next_wakeup_at = now;
+            parts.lease = None;
+            parts.diagnostic_reason = None;
+            parts.updated_at = now;
+            successor(parts)
+        }
         .map_err(|_| {
             service.internal_failure(
                 ServiceOperationV1::ExecuteCommand,
@@ -1035,7 +1231,7 @@ async fn resume_saga_impl(
 async fn authorize_existing_saga(
     service: &RiffDbServiceInner,
     context: &RequestContext,
-    instance: &StoredSagaInstanceV1,
+    instance: &StoredSagaInstanceV2,
 ) -> ServiceResult<bool> {
     if context.principal().tenant_scope() != instance.tenant_scope() {
         return Err(PublicError::authorization_denied().into());
@@ -1077,7 +1273,7 @@ async fn authorize_existing_saga(
 async fn resumed_retained_authority(
     service: &RiffDbServiceInner,
     context: &RequestContext,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
 ) -> ServiceResult<SagaRetainedAuthorityV1> {
     let principal = context.principal();
     let retained = current.retained_authority();
@@ -1140,7 +1336,7 @@ async fn resumed_retained_authority(
 async fn cancelled_retained_authority(
     service: &RiffDbServiceInner,
     context: &RequestContext,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
 ) -> ServiceResult<SagaRetainedAuthorityV1> {
     let principal = context.principal();
     let retained = current.retained_authority();
@@ -1202,7 +1398,7 @@ async fn read_capability_snapshot(
 async fn load_saga_bundle(
     service: &RiffDbServiceInner,
     control: &RequestControl,
-    instance: &StoredSagaInstanceV1,
+    instance: &StoredSagaInstanceV2,
 ) -> ServiceResult<ValidatedContractBundle> {
     let bundle = wait_with_control(
         control,
@@ -1234,12 +1430,12 @@ async fn load_saga_bundle(
 async fn drive_or_await_saga(
     service: &RiffDbServiceInner,
     control: &RequestControl,
-    mut current: StoredSagaInstanceV1,
+    mut current: StoredSagaInstanceV2,
     now: Timestamp,
     window: Duration,
     active_catalog: Option<&riffdb_catalog::ActiveCatalogSnapshot>,
     initial_step_freshly_prepared: bool,
-) -> ServiceResult<StoredSagaInstanceV1> {
+) -> ServiceResult<StoredSagaInstanceV2> {
     let port = saga_port(service)?;
     let deadline = Instant::now()
         .checked_add(window)
@@ -1385,9 +1581,9 @@ async fn drive_or_await_saga(
 async fn try_claim_single_saga(
     service: &RiffDbServiceInner,
     control: &RequestControl,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
     now: Timestamp,
-) -> ServiceResult<Option<StoredSagaInstanceV1>> {
+) -> ServiceResult<Option<StoredSagaInstanceV2>> {
     if !current
         .lifecycle_status()
         .is_auto_claimable(current.retry_count())
@@ -1425,37 +1621,15 @@ async fn try_claim_single_saga(
         next_fencing,
         lease_expires_at,
     );
-    let updated = StoredSagaInstanceV1::new(
-        current.saga_id(),
-        current.database_id(),
-        current.environment().clone(),
-        current.tenant_scope().clone(),
-        current.contract_lineage().clone(),
-        current.contract_version(),
-        current.contract_bundle_hash(),
-        current.saga_plan_hash(),
-        current.saga_name().to_owned(),
-        current.execution_role().to_owned(),
-        current.delegated_actor_id().clone(),
-        current.partition_hash(),
-        current.caller_idempotency_key().clone(),
-        current.retained_authority().clone(),
-        next_revision,
-        next_fencing,
-        next_status,
-        current.current_step_index(),
-        current.cancel_requested(),
-        current.retry_count(),
-        current.next_wakeup_at(),
-        Some(lease),
-        current.saga_input_bytes().to_vec(),
-        current.pending_invocation().cloned(),
-        current.step_ledger().to_vec(),
-        current.terminal_outcome().cloned(),
-        current.diagnostic_reason().map(str::to_owned),
-        current.created_at(),
-        now,
-    )
+    let updated = {
+        let mut parts = current.to_parts();
+        parts.revision = next_revision;
+        parts.fencing_token = next_fencing;
+        parts.lifecycle_status = next_status;
+        parts.lease = Some(lease);
+        parts.updated_at = now;
+        successor(parts)
+    }
     .map_err(|_| {
         service.internal_failure(
             ServiceOperationV1::ExecuteCommand,
@@ -1483,9 +1657,9 @@ async fn try_claim_single_saga(
 pub(crate) async fn advance_saga_loop(
     service: &RiffDbServiceInner,
     control: &RequestControl,
-    current: StoredSagaInstanceV1,
+    current: StoredSagaInstanceV2,
     now: Timestamp,
-) -> ServiceResult<StoredSagaInstanceV1> {
+) -> ServiceResult<StoredSagaInstanceV2> {
     advance_saga_loop_with_catalog(service, control, current, now, None, false).await
 }
 
@@ -1493,7 +1667,7 @@ fn build_saga_execution_delegation(
     service: &RiffDbServiceInner,
     bundle: &ValidatedContractBundle,
     saga_plan: &SagaPlanV1,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
 ) -> ServiceResult<SagaExecutionDelegation> {
     let Some(role_schema) = bundle
         .bundle()
@@ -1525,11 +1699,11 @@ fn build_saga_execution_delegation(
 async fn advance_saga_loop_with_catalog(
     service: &RiffDbServiceInner,
     control: &RequestControl,
-    mut current: StoredSagaInstanceV1,
+    mut current: StoredSagaInstanceV2,
     now: Timestamp,
     active_catalog: Option<&riffdb_catalog::ActiveCatalogSnapshot>,
     mut pending_is_freshly_prepared: bool,
-) -> ServiceResult<StoredSagaInstanceV1> {
+) -> ServiceResult<StoredSagaInstanceV2> {
     let bundle = if let Some(active) = active_catalog
         && active.bundle().bundle_hash() == current.contract_bundle_hash()
     {
@@ -1616,6 +1790,8 @@ async fn advance_saga_loop_with_catalog(
             current.retained_authority(),
             &saga_delegation,
             pending_is_freshly_prepared,
+            current.row_format(),
+            compensation_pin(&current, &invocation),
         )
         .await?;
         // ADR-0378: the saga moved on while this executor's step was in
@@ -1671,9 +1847,9 @@ async fn prepare_saga_step(
     bundle: &ValidatedContractBundle,
     saga_plan: &SagaPlanV1,
     saga_input_record: &CanonicalRecord,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
     now: Timestamp,
-) -> ServiceResult<Option<StoredSagaInstanceV1>> {
+) -> ServiceResult<Option<StoredSagaInstanceV2>> {
     let port = saga_port(service)?;
     let next_revision = current
         .revision()
@@ -1697,37 +1873,19 @@ async fn prepare_saga_step(
                             None,
                         )
                     };
-                StoredSagaInstanceV1::new(
-                    current.saga_id(),
-                    current.database_id(),
-                    current.environment().clone(),
-                    current.tenant_scope().clone(),
-                    current.contract_lineage().clone(),
-                    current.contract_version(),
-                    current.contract_bundle_hash(),
-                    current.saga_plan_hash(),
-                    current.saga_name().to_owned(),
-                    current.execution_role().to_owned(),
-                    current.delegated_actor_id().clone(),
-                    current.partition_hash(),
-                    current.caller_idempotency_key().clone(),
-                    current.retained_authority().clone(),
-                    next_revision,
-                    current.fencing_token(),
-                    next_status,
-                    next_step,
-                    true,
-                    0,
-                    now,
-                    next_lease,
-                    current.saga_input_bytes().to_vec(),
-                    None,
-                    current.step_ledger().to_vec(),
-                    current.terminal_outcome().cloned(),
-                    current.diagnostic_reason().map(str::to_owned),
-                    current.created_at(),
-                    now,
-                )
+                {
+                    let mut parts = current.to_parts();
+                    parts.revision = next_revision;
+                    parts.lifecycle_status = next_status;
+                    parts.current_step_index = next_step;
+                    parts.cancel_requested = true;
+                    parts.retry_count = 0;
+                    parts.next_wakeup_at = now;
+                    parts.lease = next_lease;
+                    parts.pending_invocation = None;
+                    parts.updated_at = now;
+                    successor(parts)
+                }
             } else {
                 let step_index = current.current_step_index();
                 let step_plan =
@@ -1751,37 +1909,16 @@ async fn prepare_saga_step(
                     SagaStepDirectionV1::Forward,
                     step_plan.forward_command(),
                 )?;
-                StoredSagaInstanceV1::new(
-                    current.saga_id(),
-                    current.database_id(),
-                    current.environment().clone(),
-                    current.tenant_scope().clone(),
-                    current.contract_lineage().clone(),
-                    current.contract_version(),
-                    current.contract_bundle_hash(),
-                    current.saga_plan_hash(),
-                    current.saga_name().to_owned(),
-                    current.execution_role().to_owned(),
-                    current.delegated_actor_id().clone(),
-                    current.partition_hash(),
-                    current.caller_idempotency_key().clone(),
-                    current.retained_authority().clone(),
-                    next_revision,
-                    current.fencing_token(),
-                    SagaLifecycleStatusV1::RunningForward,
-                    step_index,
-                    current.cancel_requested(),
-                    current.retry_count(),
-                    now,
-                    current.lease().copied(),
-                    current.saga_input_bytes().to_vec(),
-                    Some(invocation),
-                    current.step_ledger().to_vec(),
-                    current.terminal_outcome().cloned(),
-                    current.diagnostic_reason().map(str::to_owned),
-                    current.created_at(),
-                    now,
-                )
+                {
+                    let mut parts = current.to_parts();
+                    parts.revision = next_revision;
+                    parts.lifecycle_status = SagaLifecycleStatusV1::RunningForward;
+                    parts.current_step_index = step_index;
+                    parts.next_wakeup_at = now;
+                    parts.pending_invocation = Some(invocation);
+                    parts.updated_at = now;
+                    successor(parts)
+                }
             }
         }
         SagaLifecycleStatusV1::Compensating => {
@@ -1795,6 +1932,28 @@ async fn prepare_saga_step(
                             InternalDefect::ProofMismatch,
                         )
                     })?;
+                // `ADR-0381` decision 7: on a V2 row a step that cannot be
+                // compensated parks the saga in strict reverse order, instead
+                // of failing the executor on every claim.
+                if current.row_format() == SagaRowFormatV1::V2 {
+                    let park_reason = if step_plan.compensation().is_none() {
+                        Some(SagaCompensationStuckReasonV1::NoHandler)
+                    } else if current
+                        .committed_forward_step(comp_idx)
+                        .and_then(CommittedSagaStepRecordV1::authority_pin)
+                        .is_none_or(|pin| pin.pinned().is_none())
+                    {
+                        Some(SagaCompensationStuckReasonV1::AuthorityUnderivable)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = park_reason {
+                        return park_saga_compensation(
+                            service, control, current, comp_idx, reason, now,
+                        )
+                        .await;
+                    }
+                }
                 let comp_call = step_plan.compensation().ok_or_else(|| {
                     service.internal_failure(
                         ServiceOperationV1::ExecuteCommand,
@@ -1812,37 +1971,16 @@ async fn prepare_saga_step(
                     SagaStepDirectionV1::Compensate,
                     comp_call,
                 )?;
-                StoredSagaInstanceV1::new(
-                    current.saga_id(),
-                    current.database_id(),
-                    current.environment().clone(),
-                    current.tenant_scope().clone(),
-                    current.contract_lineage().clone(),
-                    current.contract_version(),
-                    current.contract_bundle_hash(),
-                    current.saga_plan_hash(),
-                    current.saga_name().to_owned(),
-                    current.execution_role().to_owned(),
-                    current.delegated_actor_id().clone(),
-                    current.partition_hash(),
-                    current.caller_idempotency_key().clone(),
-                    current.retained_authority().clone(),
-                    next_revision,
-                    current.fencing_token(),
-                    SagaLifecycleStatusV1::Compensating,
-                    comp_idx,
-                    current.cancel_requested(),
-                    current.retry_count(),
-                    now,
-                    current.lease().copied(),
-                    current.saga_input_bytes().to_vec(),
-                    Some(invocation),
-                    current.step_ledger().to_vec(),
-                    current.terminal_outcome().cloned(),
-                    current.diagnostic_reason().map(str::to_owned),
-                    current.created_at(),
-                    now,
-                )
+                {
+                    let mut parts = current.to_parts();
+                    parts.revision = next_revision;
+                    parts.lifecycle_status = SagaLifecycleStatusV1::Compensating;
+                    parts.current_step_index = comp_idx;
+                    parts.next_wakeup_at = now;
+                    parts.pending_invocation = Some(invocation);
+                    parts.updated_at = now;
+                    successor(parts)
+                }
             } else {
                 let any_compensated = current
                     .step_ledger()
@@ -1853,37 +1991,17 @@ async fn prepare_saga_step(
                 } else {
                     SagaLifecycleStatusV1::AbortedClean
                 };
-                StoredSagaInstanceV1::new(
-                    current.saga_id(),
-                    current.database_id(),
-                    current.environment().clone(),
-                    current.tenant_scope().clone(),
-                    current.contract_lineage().clone(),
-                    current.contract_version(),
-                    current.contract_bundle_hash(),
-                    current.saga_plan_hash(),
-                    current.saga_name().to_owned(),
-                    current.execution_role().to_owned(),
-                    current.delegated_actor_id().clone(),
-                    current.partition_hash(),
-                    current.caller_idempotency_key().clone(),
-                    current.retained_authority().clone(),
-                    next_revision,
-                    current.fencing_token(),
-                    terminal_status,
-                    current.current_step_index(),
-                    current.cancel_requested(),
-                    0,
-                    now,
-                    None,
-                    current.saga_input_bytes().to_vec(),
-                    None,
-                    current.step_ledger().to_vec(),
-                    current.terminal_outcome().cloned(),
-                    current.diagnostic_reason().map(str::to_owned),
-                    current.created_at(),
-                    now,
-                )
+                {
+                    let mut parts = current.to_parts();
+                    parts.revision = next_revision;
+                    parts.lifecycle_status = terminal_status;
+                    parts.retry_count = 0;
+                    parts.next_wakeup_at = now;
+                    parts.lease = None;
+                    parts.pending_invocation = None;
+                    parts.updated_at = now;
+                    successor(parts)
+                }
             }
         }
         _ => return Ok(None),
@@ -1913,12 +2031,63 @@ async fn prepare_saga_step(
     }
 }
 
+/// Parks a V2 saga as `CompensationFailed` at `step` with `reason`, under the
+/// executor's fence (`ADR-0381` decision 7). Nothing is pending afterwards.
+async fn park_saga_compensation(
+    service: &RiffDbServiceInner,
+    control: &RequestControl,
+    current: &StoredSagaInstanceV2,
+    step: u16,
+    reason: SagaCompensationStuckReasonV1,
+    now: Timestamp,
+) -> ServiceResult<Option<StoredSagaInstanceV2>> {
+    let port = saga_port(service)?;
+    let mut parts = current.to_parts();
+    parts.revision = current
+        .revision()
+        .checked_next()
+        .ok_or_else(PublicError::storage_unavailable)?;
+    park_compensation(&mut parts, reason);
+    parts.current_step_index = step;
+    parts.retry_count = 0;
+    parts.next_wakeup_at = now;
+    parts.lease = None;
+    parts.pending_invocation = None;
+    parts.diagnostic_reason = Some(format!(
+        "compensation of step {step} cannot proceed: {}",
+        reason.as_str()
+    ));
+    parts.updated_at = now;
+    let parked = successor(parts).map_err(|_| {
+        service.internal_failure(
+            ServiceOperationV1::ExecuteCommand,
+            InternalDefect::ProofMismatch,
+        )
+    })?;
+    match wait_with_control(
+        control,
+        service.providers.deadline_scheduler.as_ref(),
+        port.compare_and_swap_saga(
+            SagaCompareExpectedV1::fenced(current.revision(), current.fencing_token()),
+            parked,
+            control,
+        ),
+    )
+    .await
+    .map_err(map_wait_error)?
+    .map_err(|error| map_saga_port_error(service, error))?
+    {
+        SagaCasOutcomeV1::Applied(applied) => Ok(Some(*applied)),
+        SagaCasOutcomeV1::Conflict(_) => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_pending_step_invocation(
     service: &RiffDbServiceInner,
     bundle: &ValidatedContractBundle,
     saga_plan: &SagaPlanV1,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
     saga_input_record: &CanonicalRecord,
     step_ledger: &[CommittedSagaStepRecordV1],
     step_index: u16,
@@ -2127,6 +2296,44 @@ enum StepExecutionOutcome {
     /// fencing token or pending invocation it was submitted under
     /// (`ADR-0378`). Nothing was written.
     Superseded,
+    /// A compensating step was denied under its pin before anything
+    /// committed (`ADR-0381` decision 7).
+    DeniedUnderPin(String),
+}
+
+/// The capability pinned on the step a pending compensation undoes.
+fn compensation_pin(
+    current: &StoredSagaInstanceV2,
+    invocation: &PendingStepInvocationV1,
+) -> Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)> {
+    current
+        .committed_forward_step(invocation.step_index())
+        .and_then(CommittedSagaStepRecordV1::authority_pin)
+        .and_then(riffdb_types::StepAuthorityPinV1::pinned)
+}
+
+/// Adds the authority pin to a ledger entry of a V2 row (`ADR-0381`
+/// decision 2): a forward entry is pinned to the capability and revision the
+/// executor submitted the step under (the row's retained authority), and a
+/// compensating entry carries the pin of the step it undid.
+fn pinned_ledger_entry(
+    current: &StoredSagaInstanceV2,
+    entry: CommittedSagaStepRecordV1,
+) -> CommittedSagaStepRecordV1 {
+    if current.row_format() != SagaRowFormatV1::V2 {
+        return entry;
+    }
+    let pin = match entry.direction() {
+        SagaStepDirectionV1::Forward => riffdb_types::StepAuthorityPinV1::Pinned {
+            capability_id: current.retained_authority().capability_id(),
+            capability_revision: current.retained_authority().capability_revision(),
+        },
+        SagaStepDirectionV1::Compensate => current
+            .committed_forward_step(entry.step_index())
+            .and_then(CommittedSagaStepRecordV1::authority_pin)
+            .unwrap_or(riffdb_types::StepAuthorityPinV1::Underivable),
+    };
+    entry.with_authority_pin(pin)
 }
 
 fn derive_step_request_id(
@@ -2226,12 +2433,21 @@ async fn execute_or_resolve_saga_step(
     retained_authority: &SagaRetainedAuthorityV1,
     saga_delegation: &SagaExecutionDelegation,
     pending_is_freshly_prepared: bool,
+    row_format: SagaRowFormatV1,
+    compensation_pin: Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>,
 ) -> ServiceResult<StepExecutionOutcome> {
+    // `ADR-0381` decisions 3 and 6: on a V2 row a compensating step is
+    // authorized under the capability pinned on the step it undoes, checked
+    // per step against the pinned plan; the role-wide command allowance and
+    // the live retained capability apply to forward steps only.
+    let pinned_compensation = row_format == SagaRowFormatV1::V2
+        && invocation.direction() == SagaStepDirectionV1::Compensate;
     if saga_delegation.delegated_actor_id() != invocation.delegated_actor_id()
         || saga_delegation.contract_lineage() != invocation.contract_lineage()
-        || !saga_delegation
-            .allowed_commands()
-            .contains(&invocation.command_id())
+        || (!pinned_compensation
+            && !saga_delegation
+                .allowed_commands()
+                .contains(&invocation.command_id()))
     {
         return Err(service.internal_failure(
             ServiceOperationV1::ExecuteCommand,
@@ -2274,6 +2490,10 @@ async fn execute_or_resolve_saga_step(
     // `BlockedAuthority` asserts that this invocation has no durable outcome.
     // A recovery that could not complete its lookup cannot make that claim.
     let blocked_authority = |reason: &str| {
+        if pinned_compensation && !recovered_outcome_unknown {
+            // Compensation never produces `BlockedAuthority` (decision 7).
+            return StepExecutionOutcome::DeniedUnderPin(reason.to_owned());
+        }
         if recovered_outcome_unknown {
             // Stay retryable, but do not hide why the step cannot proceed: an
             // operator must see that authority, not only availability, blocks it.
@@ -2369,11 +2589,33 @@ async fn execute_or_resolve_saga_step(
     })?;
     let operation = command_operation(&resolved, CommandExecutionClass::Mutation, &facts);
 
-    let authorization = match service
-        .providers
-        .policy
-        .authorize_saga_step(&step_authority, operation.clone())
-    {
+    let step_fence = SagaStepFence::new(
+        saga_id,
+        fencing_token,
+        invocation.step_index(),
+        invocation.direction(),
+    );
+    let compensation_authority = pinned_compensation.then(|| {
+        riffdb_auth::SagaCompensationAuthority::new(
+            step_fence,
+            riffdb_auth::SagaCompensationDeclaration::new(
+                invocation.command_id(),
+                invocation.command_plan_hash(),
+                invocation.input_bytes().to_vec(),
+            ),
+        )
+    });
+    let decision = match &compensation_authority {
+        Some(authority) => service
+            .providers
+            .policy
+            .authorize_saga_compensation(authority, operation.clone()),
+        None => service
+            .providers
+            .policy
+            .authorize_saga_step(&step_authority, operation.clone()),
+    };
+    let authorization = match decision {
         Ok(Decision::Allow(auth)) => auth,
         Ok(Decision::Deny(_)) | Ok(Decision::PrepareCapabilityMutation(_)) => {
             return Ok(blocked_authority(
@@ -2476,13 +2718,23 @@ async fn execute_or_resolve_saga_step(
             InternalDefect::ProofMismatch,
         )
     })?;
-    let post_evaluation_authorizer = SagaStepPostEvaluationCommandAuthorizer {
-        policy: Arc::clone(&service.providers.policy),
-        authority: step_authority.clone(),
-        request: operation,
-        claims: empty_claims,
-        agent_session_policy: service.identity.agent_session_policy(),
-    };
+    let post_evaluation_authorizer: Box<dyn riffdb_commit::PostEvaluationCommandAuthorizer> =
+        match compensation_authority {
+            Some(authority) => Box::new(SagaCompensationPostEvaluationCommandAuthorizer {
+                policy: Arc::clone(&service.providers.policy),
+                authority,
+                request: operation,
+                claims: empty_claims,
+                agent_session_policy: service.identity.agent_session_policy(),
+            }),
+            None => Box::new(SagaStepPostEvaluationCommandAuthorizer {
+                policy: Arc::clone(&service.providers.policy),
+                authority: step_authority.clone(),
+                request: operation,
+                claims: empty_claims,
+                agent_session_policy: service.identity.agent_session_policy(),
+            }),
+        };
     let targets = crate::ServiceAuditTargetMap::execute_command(
         invocation.contract_lineage().clone(),
         invocation.contract_version(),
@@ -2494,9 +2746,26 @@ async fn execute_or_resolve_saga_step(
             InternalDefect::ProofMismatch,
         )
     })?;
+    // A compensating commit's audit principal names the pinned capability and
+    // revision it ran under, which may since be revoked or expired
+    // (`ADR-0381` decision 10).
+    let audit_authority = match (pinned_compensation, compensation_pin) {
+        (true, Some((capability_id, capability_revision))) => SagaStepAuthority::new(
+            step_fence,
+            capability_id,
+            capability_revision,
+            retained_authority.principal_id().clone(),
+            retained_authority.actor_kind(),
+            retained_authority.audience().clone(),
+            invocation.tenant_scope().clone(),
+            retained_authority.authenticated_at(),
+            saga_delegation.clone(),
+        ),
+        _ => step_authority.clone(),
+    };
     let started = crate::ServiceAuditInput::new_saga_step(
         step_request_id,
-        &step_authority,
+        &audit_authority,
         step_ingress,
         ServiceOperationV1::ExecuteCommand,
         riffdb_types::ServiceAuditPhaseV1::Started,
@@ -2523,7 +2792,7 @@ async fn execute_or_resolve_saga_step(
         cmd_control,
     )
     .and_then(|prep| prep.with_audited_lifecycle(Box::new(started)))
-    .and_then(|prep| prep.with_post_evaluation_authorizer(Box::new(post_evaluation_authorizer)))
+    .and_then(|prep| prep.with_post_evaluation_authorizer(post_evaluation_authorizer))
     .map_err(|_| {
         service.internal_failure(
             ServiceOperationV1::ExecuteCommand,
@@ -2636,11 +2905,11 @@ async fn advance_saga_step(
     bundle: &ValidatedContractBundle,
     saga_plan: &SagaPlanV1,
     saga_input_record: &CanonicalRecord,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
     invocation: &PendingStepInvocationV1,
     outcome: StepExecutionOutcome,
     now: Timestamp,
-) -> ServiceResult<Option<StoredSagaInstanceV1>> {
+) -> ServiceResult<Option<StoredSagaInstanceV2>> {
     let port = saga_port(service)?;
     let next_revision = current
         .revision()
@@ -2720,7 +2989,7 @@ async fn advance_saga_step(
                             InternalDefect::ProofMismatch,
                         )
                     })?;
-                    ledger.push(ledger_entry);
+                    ledger.push(pinned_ledger_entry(current, ledger_entry));
 
                     if current.cancel_requested() {
                         let (next_status, next_step, next_lease) = if let Some(comp_idx) =
@@ -2734,37 +3003,21 @@ async fn advance_saga_step(
                         } else {
                             (SagaLifecycleStatusV1::AbortedClean, step_index, None)
                         };
-                        StoredSagaInstanceV1::new(
-                            current.saga_id(),
-                            current.database_id(),
-                            current.environment().clone(),
-                            current.tenant_scope().clone(),
-                            current.contract_lineage().clone(),
-                            current.contract_version(),
-                            current.contract_bundle_hash(),
-                            current.saga_plan_hash(),
-                            current.saga_name().to_owned(),
-                            current.execution_role().to_owned(),
-                            current.delegated_actor_id().clone(),
-                            current.partition_hash(),
-                            current.caller_idempotency_key().clone(),
-                            current.retained_authority().clone(),
-                            next_revision,
-                            current.fencing_token(),
-                            next_status,
-                            next_step,
-                            true,
-                            0,
-                            now,
-                            next_lease,
-                            current.saga_input_bytes().to_vec(),
-                            None,
-                            ledger,
-                            current.terminal_outcome().cloned(),
-                            None,
-                            current.created_at(),
-                            now,
-                        )
+                        {
+                            let mut parts = current.to_parts();
+                            parts.revision = next_revision;
+                            parts.lifecycle_status = next_status;
+                            parts.current_step_index = next_step;
+                            parts.cancel_requested = true;
+                            parts.retry_count = 0;
+                            parts.next_wakeup_at = now;
+                            parts.lease = next_lease;
+                            parts.pending_invocation = None;
+                            parts.step_ledger = ledger;
+                            parts.diagnostic_reason = None;
+                            parts.updated_at = now;
+                            successor(parts)
+                        }
                     } else {
                         match branch.transition() {
                             SagaBranchTransitionV1::Next(next_step_index) => {
@@ -2788,37 +3041,21 @@ async fn advance_saga_step(
                                     SagaStepDirectionV1::Forward,
                                     next_step_plan.forward_command(),
                                 )?;
-                                StoredSagaInstanceV1::new(
-                                    current.saga_id(),
-                                    current.database_id(),
-                                    current.environment().clone(),
-                                    current.tenant_scope().clone(),
-                                    current.contract_lineage().clone(),
-                                    current.contract_version(),
-                                    current.contract_bundle_hash(),
-                                    current.saga_plan_hash(),
-                                    current.saga_name().to_owned(),
-                                    current.execution_role().to_owned(),
-                                    current.delegated_actor_id().clone(),
-                                    current.partition_hash(),
-                                    current.caller_idempotency_key().clone(),
-                                    current.retained_authority().clone(),
-                                    next_revision,
-                                    current.fencing_token(),
-                                    SagaLifecycleStatusV1::RunningForward,
-                                    *next_step_index,
-                                    false,
-                                    0,
-                                    now,
-                                    current.lease().copied(),
-                                    current.saga_input_bytes().to_vec(),
-                                    Some(next_pending),
-                                    ledger,
-                                    None,
-                                    None,
-                                    current.created_at(),
-                                    now,
-                                )
+                                {
+                                    let mut parts = current.to_parts();
+                                    parts.revision = next_revision;
+                                    parts.lifecycle_status = SagaLifecycleStatusV1::RunningForward;
+                                    parts.current_step_index = *next_step_index;
+                                    parts.cancel_requested = false;
+                                    parts.retry_count = 0;
+                                    parts.next_wakeup_at = now;
+                                    parts.pending_invocation = Some(next_pending);
+                                    parts.step_ledger = ledger;
+                                    parts.terminal_outcome = None;
+                                    parts.diagnostic_reason = None;
+                                    parts.updated_at = now;
+                                    successor(parts)
+                                }
                             }
                             SagaBranchTransitionV1::Complete(terminal_plan) => {
                                 let terminal = build_terminal_outcome_record(
@@ -2829,37 +3066,22 @@ async fn advance_saga_step(
                                     &ledger,
                                     terminal_plan,
                                 )?;
-                                StoredSagaInstanceV1::new(
-                                    current.saga_id(),
-                                    current.database_id(),
-                                    current.environment().clone(),
-                                    current.tenant_scope().clone(),
-                                    current.contract_lineage().clone(),
-                                    current.contract_version(),
-                                    current.contract_bundle_hash(),
-                                    current.saga_plan_hash(),
-                                    current.saga_name().to_owned(),
-                                    current.execution_role().to_owned(),
-                                    current.delegated_actor_id().clone(),
-                                    current.partition_hash(),
-                                    current.caller_idempotency_key().clone(),
-                                    current.retained_authority().clone(),
-                                    next_revision,
-                                    current.fencing_token(),
-                                    SagaLifecycleStatusV1::Completed,
-                                    step_index,
-                                    false,
-                                    0,
-                                    now,
-                                    None,
-                                    current.saga_input_bytes().to_vec(),
-                                    None,
-                                    ledger,
-                                    Some(terminal),
-                                    None,
-                                    current.created_at(),
-                                    now,
-                                )
+                                {
+                                    let mut parts = current.to_parts();
+                                    parts.revision = next_revision;
+                                    parts.lifecycle_status = SagaLifecycleStatusV1::Completed;
+                                    parts.current_step_index = step_index;
+                                    parts.cancel_requested = false;
+                                    parts.retry_count = 0;
+                                    parts.next_wakeup_at = now;
+                                    parts.lease = None;
+                                    parts.pending_invocation = None;
+                                    parts.step_ledger = ledger;
+                                    parts.terminal_outcome = Some(terminal);
+                                    parts.diagnostic_reason = None;
+                                    parts.updated_at = now;
+                                    successor(parts)
+                                }
                             }
                             SagaBranchTransitionV1::Compensate(terminal_plan) => {
                                 let terminal = build_terminal_outcome_record(
@@ -2907,37 +3129,21 @@ async fn advance_saga_step(
                                             None,
                                         )
                                     };
-                                StoredSagaInstanceV1::new(
-                                    current.saga_id(),
-                                    current.database_id(),
-                                    current.environment().clone(),
-                                    current.tenant_scope().clone(),
-                                    current.contract_lineage().clone(),
-                                    current.contract_version(),
-                                    current.contract_bundle_hash(),
-                                    current.saga_plan_hash(),
-                                    current.saga_name().to_owned(),
-                                    current.execution_role().to_owned(),
-                                    current.delegated_actor_id().clone(),
-                                    current.partition_hash(),
-                                    current.caller_idempotency_key().clone(),
-                                    current.retained_authority().clone(),
-                                    next_revision,
-                                    current.fencing_token(),
-                                    next_status,
-                                    next_step,
-                                    current.cancel_requested(),
-                                    0,
-                                    now,
-                                    next_lease,
-                                    current.saga_input_bytes().to_vec(),
-                                    next_pending,
-                                    ledger,
-                                    Some(terminal),
-                                    None,
-                                    current.created_at(),
-                                    now,
-                                )
+                                {
+                                    let mut parts = current.to_parts();
+                                    parts.revision = next_revision;
+                                    parts.lifecycle_status = next_status;
+                                    parts.current_step_index = next_step;
+                                    parts.retry_count = 0;
+                                    parts.next_wakeup_at = now;
+                                    parts.lease = next_lease;
+                                    parts.pending_invocation = next_pending;
+                                    parts.step_ledger = ledger;
+                                    parts.terminal_outcome = Some(terminal);
+                                    parts.diagnostic_reason = None;
+                                    parts.updated_at = now;
+                                    successor(parts)
+                                }
                             }
                             SagaBranchTransitionV1::AbortClean(terminal_plan) => {
                                 let terminal = build_terminal_outcome_record(
@@ -2948,37 +3154,21 @@ async fn advance_saga_step(
                                     &ledger,
                                     terminal_plan,
                                 )?;
-                                StoredSagaInstanceV1::new(
-                                    current.saga_id(),
-                                    current.database_id(),
-                                    current.environment().clone(),
-                                    current.tenant_scope().clone(),
-                                    current.contract_lineage().clone(),
-                                    current.contract_version(),
-                                    current.contract_bundle_hash(),
-                                    current.saga_plan_hash(),
-                                    current.saga_name().to_owned(),
-                                    current.execution_role().to_owned(),
-                                    current.delegated_actor_id().clone(),
-                                    current.partition_hash(),
-                                    current.caller_idempotency_key().clone(),
-                                    current.retained_authority().clone(),
-                                    next_revision,
-                                    current.fencing_token(),
-                                    SagaLifecycleStatusV1::AbortedClean,
-                                    step_index,
-                                    current.cancel_requested(),
-                                    0,
-                                    now,
-                                    None,
-                                    current.saga_input_bytes().to_vec(),
-                                    None,
-                                    ledger,
-                                    Some(terminal),
-                                    None,
-                                    current.created_at(),
-                                    now,
-                                )
+                                {
+                                    let mut parts = current.to_parts();
+                                    parts.revision = next_revision;
+                                    parts.lifecycle_status = SagaLifecycleStatusV1::AbortedClean;
+                                    parts.current_step_index = step_index;
+                                    parts.retry_count = 0;
+                                    parts.next_wakeup_at = now;
+                                    parts.lease = None;
+                                    parts.pending_invocation = None;
+                                    parts.step_ledger = ledger;
+                                    parts.terminal_outcome = Some(terminal);
+                                    parts.diagnostic_reason = None;
+                                    parts.updated_at = now;
+                                    successor(parts)
+                                }
                             }
                             SagaBranchTransitionV1::AbortUncompensated(terminal_plan) => {
                                 let terminal = build_terminal_outcome_record(
@@ -2989,37 +3179,21 @@ async fn advance_saga_step(
                                     &ledger,
                                     terminal_plan,
                                 )?;
-                                StoredSagaInstanceV1::new(
-                                    current.saga_id(),
-                                    current.database_id(),
-                                    current.environment().clone(),
-                                    current.tenant_scope().clone(),
-                                    current.contract_lineage().clone(),
-                                    current.contract_version(),
-                                    current.contract_bundle_hash(),
-                                    current.saga_plan_hash(),
-                                    current.saga_name().to_owned(),
-                                    current.execution_role().to_owned(),
-                                    current.delegated_actor_id().clone(),
-                                    current.partition_hash(),
-                                    current.caller_idempotency_key().clone(),
-                                    current.retained_authority().clone(),
-                                    next_revision,
-                                    current.fencing_token(),
-                                    SagaLifecycleStatusV1::AbortedUncompensated,
-                                    step_index,
-                                    current.cancel_requested(),
-                                    0,
-                                    now,
-                                    None,
-                                    current.saga_input_bytes().to_vec(),
-                                    None,
-                                    ledger,
-                                    Some(terminal),
-                                    None,
-                                    current.created_at(),
-                                    now,
-                                )
+                                {
+                                    let mut parts = current.to_parts();
+                                    parts.revision = next_revision;
+                                    parts.lifecycle_status = SagaLifecycleStatusV1::AbortedUncompensated;
+                                    parts.current_step_index = step_index;
+                                    parts.retry_count = 0;
+                                    parts.next_wakeup_at = now;
+                                    parts.lease = None;
+                                    parts.pending_invocation = None;
+                                    parts.step_ledger = ledger;
+                                    parts.terminal_outcome = Some(terminal);
+                                    parts.diagnostic_reason = None;
+                                    parts.updated_at = now;
+                                    successor(parts)
+                                }
                             }
                         }
                     }
@@ -3060,7 +3234,7 @@ async fn advance_saga_step(
                             InternalDefect::ProofMismatch,
                         )
                     })?;
-                    ledger.push(ledger_entry);
+                    ledger.push(pinned_ledger_entry(current, ledger_entry));
 
                     if outcome_id == comp_cmd.success_outcome() {
                         let (next_status, next_step, next_lease, next_pending) =
@@ -3095,109 +3269,84 @@ async fn advance_saga_step(
                             } else {
                                 (SagaLifecycleStatusV1::Compensated, step_index, None, None)
                             };
-                        StoredSagaInstanceV1::new(
-                            current.saga_id(),
-                            current.database_id(),
-                            current.environment().clone(),
-                            current.tenant_scope().clone(),
-                            current.contract_lineage().clone(),
-                            current.contract_version(),
-                            current.contract_bundle_hash(),
-                            current.saga_plan_hash(),
-                            current.saga_name().to_owned(),
-                            current.execution_role().to_owned(),
-                            current.delegated_actor_id().clone(),
-                            current.partition_hash(),
-                            current.caller_idempotency_key().clone(),
-                            current.retained_authority().clone(),
-                            next_revision,
-                            current.fencing_token(),
-                            next_status,
-                            next_step,
-                            current.cancel_requested(),
-                            0,
-                            now,
-                            next_lease,
-                            current.saga_input_bytes().to_vec(),
-                            next_pending,
-                            ledger,
-                            current.terminal_outcome().cloned(),
-                            None,
-                            current.created_at(),
-                            now,
-                        )
+                        {
+                            let mut parts = current.to_parts();
+                            parts.revision = next_revision;
+                            parts.lifecycle_status = next_status;
+                            parts.current_step_index = next_step;
+                            parts.retry_count = 0;
+                            parts.next_wakeup_at = now;
+                            parts.lease = next_lease;
+                            parts.pending_invocation = next_pending;
+                            parts.step_ledger = ledger;
+                            parts.diagnostic_reason = None;
+                            parts.updated_at = now;
+                            successor(parts)
+                        }
                     } else {
-                        let reason = format!(
-                            "compensating command for step {} returned non-success outcome {}",
-                            step_index,
-                            outcome_schema.name()
-                        );
-                        StoredSagaInstanceV1::new(
-                            current.saga_id(),
-                            current.database_id(),
-                            current.environment().clone(),
-                            current.tenant_scope().clone(),
-                            current.contract_lineage().clone(),
-                            current.contract_version(),
-                            current.contract_bundle_hash(),
-                            current.saga_plan_hash(),
-                            current.saga_name().to_owned(),
-                            current.execution_role().to_owned(),
-                            current.delegated_actor_id().clone(),
-                            current.partition_hash(),
-                            current.caller_idempotency_key().clone(),
-                            current.retained_authority().clone(),
-                            next_revision,
-                            current.fencing_token(),
-                            SagaLifecycleStatusV1::CompensationFailed,
-                            step_index,
-                            current.cancel_requested(),
-                            0,
-                            now,
-                            None,
-                            current.saga_input_bytes().to_vec(),
-                            None,
-                            ledger,
-                            current.terminal_outcome().cloned(),
-                            Some(reason),
-                            current.created_at(),
-                            now,
-                        )
+                        let reason = if current.row_format() == SagaRowFormatV1::V2 {
+                            format!(
+                                "compensation of step {} cannot proceed: OutcomeNotSuccess: outcome {}",
+                                step_index,
+                                outcome_schema.name()
+                            )
+                        } else {
+                            format!(
+                                "compensating command for step {} returned non-success outcome {}",
+                                step_index,
+                                outcome_schema.name()
+                            )
+                        };
+                        {
+                            let mut parts = current.to_parts();
+                            parts.revision = next_revision;
+                            park_compensation(
+                                &mut parts,
+                                SagaCompensationStuckReasonV1::OutcomeNotSuccess,
+                            );
+                            parts.current_step_index = step_index;
+                            parts.retry_count = 0;
+                            parts.next_wakeup_at = now;
+                            parts.lease = None;
+                            parts.pending_invocation = None;
+                            parts.step_ledger = ledger;
+                            parts.diagnostic_reason = Some(reason);
+                            parts.updated_at = now;
+                            successor(parts)
+                        }
                     }
                 }
             }
         }
-        StepExecutionOutcome::BlockedAuthority(reason) => StoredSagaInstanceV1::new(
-            current.saga_id(),
-            current.database_id(),
-            current.environment().clone(),
-            current.tenant_scope().clone(),
-            current.contract_lineage().clone(),
-            current.contract_version(),
-            current.contract_bundle_hash(),
-            current.saga_plan_hash(),
-            current.saga_name().to_owned(),
-            current.execution_role().to_owned(),
-            current.delegated_actor_id().clone(),
-            current.partition_hash(),
-            current.caller_idempotency_key().clone(),
-            current.retained_authority().clone(),
-            next_revision,
-            current.fencing_token(),
-            SagaLifecycleStatusV1::BlockedAuthority,
-            current.current_step_index(),
-            current.cancel_requested(),
-            current.retry_count(),
-            now,
-            None,
-            current.saga_input_bytes().to_vec(),
-            Some(invocation.clone()),
-            current.step_ledger().to_vec(),
-            current.terminal_outcome().cloned(),
-            Some(reason),
-            current.created_at(),
-            now,
-        ),
+        // Nothing committed: the same invocation stays pending, so a resume
+        // re-drives the same, still vacant identity (`ADR-0381` decision 8).
+        StepExecutionOutcome::DeniedUnderPin(reason) => {
+            let mut parts = current.to_parts();
+            parts.revision = next_revision;
+            park_compensation(&mut parts, SagaCompensationStuckReasonV1::DeniedUnderPin);
+            parts.retry_count = 0;
+            parts.next_wakeup_at = now;
+            parts.lease = None;
+            parts.pending_invocation = Some(invocation.clone());
+            parts.diagnostic_reason = Some(format!(
+                "compensation of step {} cannot proceed: {}: {reason}",
+                invocation.step_index(),
+                SagaCompensationStuckReasonV1::DeniedUnderPin.as_str()
+            ));
+            parts.updated_at = now;
+            successor(parts)
+        }
+        StepExecutionOutcome::BlockedAuthority(reason) => {
+            let mut parts = current.to_parts();
+            parts.revision = next_revision;
+            parts.lifecycle_status = SagaLifecycleStatusV1::BlockedAuthority;
+            parts.next_wakeup_at = now;
+            parts.lease = None;
+            parts.pending_invocation = Some(invocation.clone());
+            parts.diagnostic_reason = Some(reason);
+            parts.updated_at = now;
+            successor(parts)
+        },
         StepExecutionOutcome::ExecutionFailed(code) => match invocation.direction() {
             SagaStepDirectionV1::Forward => {
                 let reason = format!(
@@ -3218,74 +3367,48 @@ async fn advance_saga_step(
                             None,
                         )
                     };
-                StoredSagaInstanceV1::new(
-                    current.saga_id(),
-                    current.database_id(),
-                    current.environment().clone(),
-                    current.tenant_scope().clone(),
-                    current.contract_lineage().clone(),
-                    current.contract_version(),
-                    current.contract_bundle_hash(),
-                    current.saga_plan_hash(),
-                    current.saga_name().to_owned(),
-                    current.execution_role().to_owned(),
-                    current.delegated_actor_id().clone(),
-                    current.partition_hash(),
-                    current.caller_idempotency_key().clone(),
-                    current.retained_authority().clone(),
-                    next_revision,
-                    current.fencing_token(),
-                    next_status,
-                    next_step,
-                    current.cancel_requested(),
-                    0,
-                    now,
-                    next_lease,
-                    current.saga_input_bytes().to_vec(),
-                    None,
-                    current.step_ledger().to_vec(),
-                    current.terminal_outcome().cloned(),
-                    Some(reason),
-                    current.created_at(),
-                    now,
-                )
+                {
+                    let mut parts = current.to_parts();
+                    parts.revision = next_revision;
+                    parts.lifecycle_status = next_status;
+                    parts.current_step_index = next_step;
+                    parts.retry_count = 0;
+                    parts.next_wakeup_at = now;
+                    parts.lease = next_lease;
+                    parts.pending_invocation = None;
+                    parts.diagnostic_reason = Some(reason);
+                    parts.updated_at = now;
+                    successor(parts)
+                }
             }
             SagaStepDirectionV1::Compensate => {
-                let reason = format!(
-                    "compensation step {} execution failed: {code:?}",
-                    invocation.step_index(),
-                );
-                StoredSagaInstanceV1::new(
-                    current.saga_id(),
-                    current.database_id(),
-                    current.environment().clone(),
-                    current.tenant_scope().clone(),
-                    current.contract_lineage().clone(),
-                    current.contract_version(),
-                    current.contract_bundle_hash(),
-                    current.saga_plan_hash(),
-                    current.saga_name().to_owned(),
-                    current.execution_role().to_owned(),
-                    current.delegated_actor_id().clone(),
-                    current.partition_hash(),
-                    current.caller_idempotency_key().clone(),
-                    current.retained_authority().clone(),
-                    next_revision,
-                    current.fencing_token(),
-                    SagaLifecycleStatusV1::CompensationFailed,
-                    invocation.step_index(),
-                    current.cancel_requested(),
-                    0,
-                    now,
-                    None,
-                    current.saga_input_bytes().to_vec(),
-                    None,
-                    current.step_ledger().to_vec(),
-                    current.terminal_outcome().cloned(),
-                    Some(reason),
-                    current.created_at(),
-                    now,
-                )
+                let reason = if current.row_format() == SagaRowFormatV1::V2 {
+                    format!(
+                        "compensation of step {} cannot proceed: OutcomeNotSuccess: execution failed: {code:?}",
+                        invocation.step_index(),
+                    )
+                } else {
+                    format!(
+                        "compensation step {} execution failed: {code:?}",
+                        invocation.step_index(),
+                    )
+                };
+                {
+                    let mut parts = current.to_parts();
+                    parts.revision = next_revision;
+                    park_compensation(
+                        &mut parts,
+                        SagaCompensationStuckReasonV1::OutcomeNotSuccess,
+                    );
+                    parts.current_step_index = invocation.step_index();
+                    parts.retry_count = 0;
+                    parts.next_wakeup_at = now;
+                    parts.lease = None;
+                    parts.pending_invocation = None;
+                    parts.diagnostic_reason = Some(reason);
+                    parts.updated_at = now;
+                    successor(parts)
+                }
             }
         },
         StepExecutionOutcome::RetryableTransient(reason) => {
@@ -3299,37 +3422,18 @@ async fn advance_saga_step(
                 now.nanoseconds(),
             )
             .unwrap_or(now);
-            StoredSagaInstanceV1::new(
-                current.saga_id(),
-                current.database_id(),
-                current.environment().clone(),
-                current.tenant_scope().clone(),
-                current.contract_lineage().clone(),
-                current.contract_version(),
-                current.contract_bundle_hash(),
-                current.saga_plan_hash(),
-                current.saga_name().to_owned(),
-                current.execution_role().to_owned(),
-                current.delegated_actor_id().clone(),
-                current.partition_hash(),
-                current.caller_idempotency_key().clone(),
-                current.retained_authority().clone(),
-                next_revision,
-                current.fencing_token(),
-                SagaLifecycleStatusV1::BlockedRetryable,
-                current.current_step_index(),
-                current.cancel_requested(),
-                next_retry,
-                wakeup,
-                None,
-                current.saga_input_bytes().to_vec(),
-                Some(invocation.clone()),
-                current.step_ledger().to_vec(),
-                current.terminal_outcome().cloned(),
-                Some(reason),
-                current.created_at(),
-                now,
-            )
+            {
+                let mut parts = current.to_parts();
+                parts.revision = next_revision;
+                parts.lifecycle_status = SagaLifecycleStatusV1::BlockedRetryable;
+                parts.retry_count = next_retry;
+                parts.next_wakeup_at = wakeup;
+                parts.lease = None;
+                parts.pending_invocation = Some(invocation.clone());
+                parts.diagnostic_reason = Some(reason);
+                parts.updated_at = now;
+                successor(parts)
+            }
         }
     }
     .map_err(|_| {

@@ -9,7 +9,8 @@ use riffdb_types::{
 };
 
 use crate::{
-    AuthenticatedPrincipal, PrincipalFactBindingError, PrincipalFactBindingV1, SagaStepAuthority,
+    AuthenticatedPrincipal, PrincipalFactBindingError, PrincipalFactBindingV1,
+    SagaCompensationAuthority, SagaStepAuthority,
 };
 
 /// Current irreversible lifecycle activity relevant to policy evaluation.
@@ -197,6 +198,116 @@ pub trait CurrentCapabilityResolver: Send + Sync {
     ) -> Result<CurrentCapability, CurrentCapabilityResolutionError> {
         Err(CurrentCapabilityResolutionError)
     }
+
+    /// Loads the saga row and the capability pinned on the step a compensation
+    /// undoes, and checks the row half of `ADR-0381` decision 3.
+    ///
+    /// Resolvers that do not back authoritative saga coordination fail closed.
+    fn resolve_saga_compensation(
+        &self,
+        _authority: &SagaCompensationAuthority,
+    ) -> Result<SagaCompensationResolution, CurrentCapabilityResolutionError> {
+        Err(CurrentCapabilityResolutionError)
+    }
+}
+
+/// The stored facts a compensating step is authorized against (`ADR-0381`
+/// decision 3): the pinned capability's immutable record, bound to the
+/// pinned revision, and the saga row's identity. Lifecycle and expiry are
+/// carried but never consulted for a compensation.
+#[derive(Clone)]
+pub struct SagaCompensationResolution {
+    pinned: CurrentCapability,
+    tenant_scope: riffdb_types::TenantScope,
+    contract_lineage: riffdb_types::ContractLineage,
+    saga_name: String,
+    delegated_actor_id: ActorId,
+    command_id: riffdb_types::CommandId,
+}
+
+impl SagaCompensationResolution {
+    /// The pinned capability, its revision the pinned one.
+    #[must_use]
+    pub const fn pinned(&self) -> &CurrentCapability {
+        &self.pinned
+    }
+
+    /// The saga's tenant.
+    #[must_use]
+    pub const fn tenant_scope(&self) -> &riffdb_types::TenantScope {
+        &self.tenant_scope
+    }
+
+    /// The saga's contract lineage.
+    #[must_use]
+    pub const fn contract_lineage(&self) -> &riffdb_types::ContractLineage {
+        &self.contract_lineage
+    }
+
+    /// The saga's name in its pinned plan.
+    #[must_use]
+    pub fn saga_name(&self) -> &str {
+        &self.saga_name
+    }
+
+    /// The delegated saga actor the step commits as.
+    #[must_use]
+    pub const fn delegated_actor_id(&self) -> &ActorId {
+        &self.delegated_actor_id
+    }
+
+    /// The stored pending compensating command.
+    #[must_use]
+    pub const fn command_id(&self) -> riffdb_types::CommandId {
+        self.command_id
+    }
+}
+
+impl fmt::Debug for SagaCompensationResolution {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SagaCompensationResolution([REDACTED])")
+    }
+}
+
+/// The row half of `ADR-0381` decision 3, over a stored saga row: the pinned
+/// capability of the step the pending compensation undoes, or `None` when the
+/// row does not admit `authority`.
+fn saga_compensation_pin(
+    saga: &riffdb_types::StoredSagaInstanceV2,
+    authority: &SagaCompensationAuthority,
+) -> Option<(CapabilityId, std::num::NonZeroU64)> {
+    use riffdb_types::{SagaRowFormatV1, SagaStepDirectionV1, SagaStepEffectDispositionV1};
+    let fence = authority.step_fence();
+    let declared = authority.declaration();
+    if saga.saga_id() != authority.saga_id()
+        || saga.row_format() != SagaRowFormatV1::V2
+        || saga.lifecycle_status().is_terminal()
+        || fence.direction() != SagaStepDirectionV1::Compensate
+        || !fence.admits(saga)
+    {
+        return None;
+    }
+    let pending = saga.pending_invocation()?;
+    if pending.direction() != SagaStepDirectionV1::Compensate
+        || pending.step_index() != fence.step_index()
+        || pending.command_id() != declared.command_id()
+        || pending.command_plan_hash() != declared.command_plan_hash()
+        || pending.input_bytes() != declared.input_bytes()
+        || pending.delegated_actor_id() != saga.delegated_actor_id()
+        || pending.contract_lineage() != saga.contract_lineage()
+        || pending.contract_bundle_hash() != saga.contract_bundle_hash()
+        || pending.tenant_scope() != saga.tenant_scope()
+        || saga
+            .committed_compensating_step(fence.step_index())
+            .is_some()
+    {
+        return None;
+    }
+    let forward = saga.committed_forward_step(fence.step_index())?;
+    if forward.effect_disposition() != SagaStepEffectDispositionV1::Effectful {
+        return None;
+    }
+    forward.authority_pin()?.pinned()
 }
 
 /// Mechanical resolver over the least-authority semantic capability reader.
@@ -285,6 +396,46 @@ where
             return Err(CurrentCapabilityResolutionError);
         }
         Ok(CurrentCapability::from_record(&record))
+    }
+
+    fn resolve_saga_compensation(
+        &self,
+        authority: &SagaCompensationAuthority,
+    ) -> Result<SagaCompensationResolution, CurrentCapabilityResolutionError> {
+        let saga = self
+            .reader
+            .read_saga_for_authority(authority.saga_id())
+            .map_err(|_| CurrentCapabilityResolutionError)?
+            .ok_or(CurrentCapabilityResolutionError)?;
+        let (capability_id, pinned_revision) =
+            saga_compensation_pin(&saga, authority).ok_or(CurrentCapabilityResolutionError)?;
+        let record = self
+            .reader
+            .read_capability(capability_id)
+            .map_err(|_| CurrentCapabilityResolutionError)?
+            .ok_or(CurrentCapabilityResolutionError)?;
+        // Only lifecycle and revision ever change, and the revision only
+        // grows (`ADR-0381` decision 1): a record behind its pin is not the
+        // capability that authorised the step.
+        if record.capability_id() != capability_id || record.revision() < pinned_revision {
+            return Err(CurrentCapabilityResolutionError);
+        }
+        let mut pinned = CurrentCapability::from_record(&record);
+        // Row policy evaluates with the binding of the pinned revision, the
+        // facts as they stood when the step was authorised (decision 5).
+        pinned.revision = pinned_revision;
+        let command_id = saga
+            .pending_invocation()
+            .map(riffdb_types::PendingStepInvocationV1::command_id)
+            .ok_or(CurrentCapabilityResolutionError)?;
+        Ok(SagaCompensationResolution {
+            pinned,
+            tenant_scope: saga.tenant_scope().clone(),
+            contract_lineage: saga.contract_lineage().clone(),
+            saga_name: saga.saga_name().to_owned(),
+            delegated_actor_id: saga.delegated_actor_id().clone(),
+            command_id,
+        })
     }
 }
 
@@ -597,5 +748,317 @@ mod tests {
                 .expect("requested-ID mutex")
                 .is_empty()
         );
+    }
+
+    struct SagaReader {
+        saga: riffdb_types::StoredSagaInstanceV2,
+        record: StoredCapabilityRecordV1,
+    }
+
+    impl CapabilityReader for SagaReader {
+        fn read_capability(
+            &self,
+            capability_id: CapabilityId,
+        ) -> Result<Option<StoredCapabilityRecordV1>, StorageError> {
+            Ok((capability_id == self.record.capability_id()).then(|| self.record.clone()))
+        }
+
+        fn resolve_capability_digests(
+            &self,
+            _candidates: &[CapabilityTokenDigest],
+        ) -> Result<CapabilityLookupResult, StorageError> {
+            panic!("compensation resolution must never perform a digest lookup")
+        }
+
+        fn read_saga_for_authority(
+            &self,
+            saga_id: riffdb_types::SagaId,
+        ) -> Result<Option<riffdb_types::StoredSagaInstanceV2>, StorageError> {
+            Ok((saga_id == self.saga.saga_id()).then(|| self.saga.clone()))
+        }
+    }
+
+    fn plan(fill: u8) -> riffdb_types::PlanHash {
+        riffdb_types::PlanHash::from_bytes([fill; 32])
+    }
+
+    /// A V2 row compensating step 0, whose forward entry is pinned to
+    /// [`capability_id`] at revision 1.
+    fn compensating_saga(
+        pin: riffdb_types::StepAuthorityPinV1,
+    ) -> riffdb_types::StoredSagaInstanceV2 {
+        use riffdb_types::{
+            CommittedSagaStepRecordV1, ContractBundleHash, ContractLineage, ContractVersion,
+            IdempotencyKey, OutcomeId, PendingStepInvocationV1, SagaFencingToken, SagaId,
+            SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision, SagaStepDirectionV1,
+            SagaStepEffectDispositionV1, StoredSagaInstanceV2, format_saga_delegated_actor_id,
+        };
+        let lineage = ContractLineage::new("Orders").expect("lineage");
+        let actor = format_saga_delegated_actor_id(&lineage, "PlaceOrder", "CheckoutRole")
+            .expect("delegated actor");
+        let retained = SagaRetainedAuthorityV1::new(
+            capability_id(),
+            NonZeroU64::MIN,
+            ActorId::new("current-principal").expect("actor"),
+            ActorKind::Service,
+            audience(),
+            TenantScope::Global,
+            timestamp(120),
+        );
+        let forward = CommittedSagaStepRecordV1::new(
+            0,
+            SagaStepDirectionV1::Forward,
+            OutcomeId::new(1).expect("outcome"),
+            SagaStepEffectDispositionV1::Effectful,
+            Vec::new(),
+        )
+        .expect("ledger entry");
+        let v1 = StoredSagaInstanceV2::new(
+            SagaId::from_bytes(uuid_bytes(0x44)).expect("saga id"),
+            database_id(),
+            environment(),
+            TenantScope::Global,
+            lineage.clone(),
+            ContractVersion::new(1).expect("version"),
+            ContractBundleHash::from_bytes([0x55; 32]),
+            plan(0x66),
+            "PlaceOrder",
+            "CheckoutRole",
+            actor.clone(),
+            7,
+            IdempotencyKey::new("order-1").expect("key"),
+            retained,
+            SagaRevision::first(),
+            SagaFencingToken::first(),
+            SagaLifecycleStatusV1::Compensating,
+            0,
+            true,
+            0,
+            timestamp(130),
+            None,
+            vec![1],
+            None,
+            vec![forward],
+            None,
+            None,
+            timestamp(120),
+            timestamp(130),
+        )
+        .expect("v1 row");
+        let converted = riffdb_types::convert_saga_row_v1_to_v2(v1, |_, _| pin).expect("v2 row");
+        let mut parts = converted.to_parts();
+        parts.pending_invocation = Some(
+            PendingStepInvocationV1::new(
+                0,
+                SagaStepDirectionV1::Compensate,
+                riffdb_types::CommandId::first(),
+                lineage,
+                ContractVersion::new(1).expect("version"),
+                ContractBundleHash::from_bytes([0x55; 32]),
+                plan(0x77),
+                vec![9, 9],
+                TenantScope::Global,
+                actor,
+                IdempotencyKey::new("order-1").expect("key"),
+            )
+            .expect("pending compensation"),
+        );
+        parts.build().expect("compensating row")
+    }
+
+    fn compensation_authority(
+        saga: &riffdb_types::StoredSagaInstanceV2,
+        step: u16,
+        direction: riffdb_types::SagaStepDirectionV1,
+        command: riffdb_types::CommandId,
+        plan_hash: riffdb_types::PlanHash,
+        input: Vec<u8>,
+    ) -> SagaCompensationAuthority {
+        SagaCompensationAuthority::new(
+            riffdb_types::SagaStepFence::new(saga.saga_id(), saga.fencing_token(), step, direction),
+            crate::SagaCompensationDeclaration::new(command, plan_hash, input),
+        )
+    }
+
+    fn revoked_and_expired(keys: &CapabilityDigestKeyProvider) -> StoredCapabilityRecordV1 {
+        // Issued at 100, expired at 200, revoked at 160: lifecycle and expiry
+        // never matter to a compensation (`ADR-0381` decision 3).
+        active_record(keys)
+            .revoked(
+                NonZeroU64::MIN,
+                timestamp(160),
+                AdministrationSequence::new(2).expect("sequence two"),
+                RevocationReasonCodeV1::Requested,
+            )
+            .expect("revoked record")
+    }
+
+    // req: SGC-002, SGC-004
+    #[test]
+    fn compensation_resolves_the_pinned_capability_at_its_pinned_revision() {
+        let keys = keys();
+        let saga = compensating_saga(riffdb_types::StepAuthorityPinV1::Pinned {
+            capability_id: capability_id(),
+            capability_revision: NonZeroU64::MIN,
+        });
+        let reader = SagaReader {
+            saga: saga.clone(),
+            record: revoked_and_expired(&keys),
+        };
+        let resolution = CapabilityReaderCurrentResolver::new(&reader)
+            .resolve_saga_compensation(&compensation_authority(
+                &saga,
+                0,
+                riffdb_types::SagaStepDirectionV1::Compensate,
+                riffdb_types::CommandId::first(),
+                plan(0x77),
+                vec![9, 9],
+            ))
+            .expect("pinned compensation resolves");
+        assert_eq!(resolution.pinned().capability_id(), capability_id());
+        assert_eq!(resolution.pinned().revision(), NonZeroU64::MIN);
+        assert_eq!(
+            resolution.pinned().activity(),
+            CurrentCapabilityActivity::Revoked
+        );
+        assert_eq!(
+            resolution.pinned().principal_id().as_str(),
+            "current-principal"
+        );
+        assert_eq!(resolution.command_id(), riffdb_types::CommandId::first());
+        assert_eq!(resolution.saga_name(), "PlaceOrder");
+        assert_eq!(
+            format!("{resolution:?}"),
+            "SagaCompensationResolution([REDACTED])"
+        );
+    }
+
+    // req: SGC-003, SGC-004, SGC-005
+    #[test]
+    fn compensation_refuses_every_authority_the_stored_row_does_not_admit() {
+        use riffdb_types::{SagaStepDirectionV1, StepAuthorityPinV1};
+        let keys = keys();
+        let pinned = StepAuthorityPinV1::Pinned {
+            capability_id: capability_id(),
+            capability_revision: NonZeroU64::MIN,
+        };
+        let saga = compensating_saga(pinned);
+        let refused = |saga: &riffdb_types::StoredSagaInstanceV2,
+                       record: StoredCapabilityRecordV1,
+                       authority: SagaCompensationAuthority| {
+            let reader = SagaReader {
+                saga: saga.clone(),
+                record,
+            };
+            CapabilityReaderCurrentResolver::new(&reader)
+                .resolve_saga_compensation(&authority)
+                .is_err()
+        };
+        let declared = |step, direction, command, plan_hash, input| {
+            compensation_authority(&saga, step, direction, command, plan_hash, input)
+        };
+        let other_command = riffdb_types::CommandId::new(2).expect("command two");
+        let compensate = SagaStepDirectionV1::Compensate;
+        let record = || revoked_and_expired(&keys);
+        // Another input, command, plan, step, or a forward step.
+        for authority in [
+            declared(
+                0,
+                compensate,
+                riffdb_types::CommandId::first(),
+                plan(0x77),
+                vec![9, 8],
+            ),
+            declared(0, compensate, other_command, plan(0x77), vec![9, 9]),
+            declared(
+                0,
+                compensate,
+                riffdb_types::CommandId::first(),
+                plan(0x78),
+                vec![9, 9],
+            ),
+            declared(
+                1,
+                compensate,
+                riffdb_types::CommandId::first(),
+                plan(0x77),
+                vec![9, 9],
+            ),
+            declared(
+                0,
+                SagaStepDirectionV1::Forward,
+                riffdb_types::CommandId::first(),
+                plan(0x77),
+                vec![9, 9],
+            ),
+        ] {
+            assert!(refused(&saga, record(), authority));
+        }
+        let valid = || {
+            compensation_authority(
+                &saga,
+                0,
+                compensate,
+                riffdb_types::CommandId::first(),
+                plan(0x77),
+                vec![9, 9],
+            )
+        };
+        // A stale fence.
+        let stale = SagaCompensationAuthority::new(
+            riffdb_types::SagaStepFence::new(
+                saga.saga_id(),
+                saga.fencing_token().checked_next().expect("token"),
+                0,
+                compensate,
+            ),
+            crate::SagaCompensationDeclaration::new(
+                riffdb_types::CommandId::first(),
+                plan(0x77),
+                vec![9, 9],
+            ),
+        );
+        assert!(refused(&saga, record(), stale));
+        // An underivable pin, or a row with the step already compensated.
+        assert!(refused(
+            &compensating_saga(StepAuthorityPinV1::Underivable),
+            record(),
+            valid()
+        ));
+        // A terminal row.
+        let mut terminal = saga.to_parts();
+        terminal.lifecycle_status = riffdb_types::SagaLifecycleStatusV1::Compensated;
+        terminal.pending_invocation = None;
+        assert!(refused(
+            &terminal.build().expect("terminal row"),
+            record(),
+            valid()
+        ));
+        // A capability record behind the pin is not the authorising one.
+        let behind = compensating_saga(StepAuthorityPinV1::Pinned {
+            capability_id: capability_id(),
+            capability_revision: NonZeroU64::new(3).expect("revision three"),
+        });
+        assert!(refused(&behind, record(), valid()));
+        // A V1 row (catalog V2 store) never resolves a pinned compensation.
+        let mut v1 = saga.to_parts();
+        v1.row_format = riffdb_types::SagaRowFormatV1::V1;
+        v1.step_ledger = saga
+            .step_ledger()
+            .iter()
+            .map(|entry| {
+                riffdb_types::CommittedSagaStepRecordV1::new(
+                    entry.step_index(),
+                    entry.direction(),
+                    entry.outcome_id(),
+                    entry.effect_disposition(),
+                    entry.outcome_payload_bytes().to_vec(),
+                )
+                .expect("unpinned entry")
+            })
+            .collect();
+        if let Ok(v1) = v1.build() {
+            assert!(refused(&v1, record(), valid()));
+        }
     }
 }

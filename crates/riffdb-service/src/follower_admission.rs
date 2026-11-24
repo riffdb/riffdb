@@ -121,6 +121,7 @@ pub const fn operation_grows_authoritative_storage(operation: ServiceOperationV1
         | CancelApplicationReimport
         | RegisterFollower
         | RetireFollower
+        | AbandonSaga
         | FenceReplicationPrimary
         | StreamChangelog
         | PromoteFollower => false,
@@ -156,6 +157,7 @@ pub const fn operation_uses_write_rate_bucket(operation: ServiceOperationV1) -> 
         | CancelApplicationReimport
         | RegisterFollower
         | RetireFollower
+        | AbandonSaga
         | FenceReplicationPrimary
         | PromoteFollower => true,
         ValidateContract
@@ -264,6 +266,7 @@ fn requires_primary(operation: ServiceOperationV1) -> bool {
         | CancelApplicationReimport
         | RegisterFollower
         | RetireFollower
+        | AbandonSaga
         | FenceReplicationPrimary
         | StreamChangelog
         | PromoteFollower => true,

@@ -42,6 +42,14 @@ use crate::{
 const MAX_CAPABILITY_REVOKE_PREPARATION_ATTEMPTS: usize = 3;
 
 impl AdministrationApplication for RiffDbService {
+    fn abandon_saga(
+        &self,
+        context: RequestContext,
+        request: crate::AbandonSagaRequest,
+    ) -> ServiceFuture<'_, crate::GetSagaResult> {
+        self.abandon_saga_operation(context, request)
+    }
+
     fn fence_replication_primary(
         &self,
         context: RequestContext,

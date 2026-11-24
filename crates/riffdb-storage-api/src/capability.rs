@@ -1428,7 +1428,7 @@ pub trait CapabilityReader {
     fn read_saga_for_authority(
         &self,
         _saga_id: crate::SagaId,
-    ) -> Result<Option<crate::StoredSagaInstanceV1>, StorageError> {
+    ) -> Result<Option<crate::StoredSagaInstanceV2>, StorageError> {
         Ok(None)
     }
 }

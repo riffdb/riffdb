@@ -20,7 +20,7 @@ use riffdb_types::{
 pub(super) const AUDIT_V3: &str = "riffdb.storage.v1.ServiceAuditRecordV3";
 pub(super) const AUDIT_V4: &str = "riffdb.storage.v1.ServiceAuditRecordV4";
 
-fn target_to_proto_v3(
+pub(super) fn target_to_proto_v3(
     value: &ServiceAuditTargetV1,
 ) -> Result<wire::ServiceAuditTargetV3, DurableCodecError> {
     use wire::service_audit_target_v2::Target as Old;
@@ -51,7 +51,7 @@ fn target_to_proto_v3(
     })
 }
 
-fn target_from_proto_v3(
+pub(super) fn target_from_proto_v3(
     value: wire::ServiceAuditTargetV3,
 ) -> Result<ServiceAuditTargetV1, DurableCodecError> {
     use wire::service_audit_target_v2::Target as Old;

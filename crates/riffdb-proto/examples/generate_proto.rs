@@ -92,6 +92,7 @@ const STORAGE_SOURCES: &[&str] = &[
     "riffdb/storage/v1/service_audit_v2.proto",
     "riffdb/storage/v1/service_audit_v3.proto",
     "riffdb/storage/v1/service_audit_v4.proto",
+    "riffdb/storage/v1/service_audit_v5.proto",
     "riffdb/storage/v1/replication_administration_v1.proto",
     "riffdb/storage/v1/primary_fence_v1.proto",
     "riffdb/storage/v1/promotion_administration_v1.proto",
@@ -169,6 +170,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/service_audit_v2.proto",
     "riffdb/storage/v1/service_audit_v3.proto",
     "riffdb/storage/v1/service_audit_v4.proto",
+    "riffdb/storage/v1/service_audit_v5.proto",
     "riffdb/storage/v1/replication_administration_v1.proto",
     "riffdb/storage/v1/primary_fence_v1.proto",
     "riffdb/storage/v1/validated_prefix_checkpoint_v1.proto",
@@ -886,6 +888,11 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
         "StoredProjectionStateV2",
         PayloadBound::Document,
     ),
+    durable(
+        "service_audit_v5.proto",
+        "ServiceAuditRecordV5",
+        PayloadBound::Admission,
+    ),
 ];
 
 const LEGACY_DURABLE_RECORD_COUNT: usize = 26;
@@ -949,6 +956,7 @@ const EXPECTED_METHODS: &[(&str, &str, bool)] = &[
     ("AdminService", "FenceReplicationPrimary", false),
     ("AdminService", "PromoteFollower", false),
     ("AdminService", "DemotePrimaryToFollower", false),
+    ("AdminService", "AbandonSaga", false),
     ("AdminService", "Stats", false),
     ("AdminService", "StartApplicationInstallation", false),
     ("CommandService", "Execute", false),
@@ -1629,7 +1637,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let transition_records = durable_registry
-        .get(121..126)
+        .get(121..127)
         .ok_or_else(|| io::Error::other("durable catalog transition registry is incomplete"))?;
     let transition_roles = [
         (
@@ -1643,6 +1651,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("StoredEventConsumerV2", "durable-event-consumer-v2"),
         ("ServiceAuditRecordV4", "durable-service-audit-v4"),
         ("StoredProjectionStateV2", "durable-projection-state-v2"),
+        ("ServiceAuditRecordV5", "durable-service-audit-v5"),
     ];
     for (record, (expected_name, stem)) in transition_records.iter().zip(transition_roles) {
         if record.name != expected_name {
@@ -2439,9 +2448,9 @@ struct BuiltDurableRecord {
 fn build_durable_registry(
     storage: &FileDescriptorSet,
 ) -> Result<Vec<BuiltDurableRecord>, Box<dyn Error>> {
-    if DURABLE_RECORDS.len() != 126 {
+    if DURABLE_RECORDS.len() != 127 {
         return Err(
-            io::Error::other("readable durable registry must contain exactly 126 records").into(),
+            io::Error::other("readable durable registry must contain exactly 127 records").into(),
         );
     }
     if storage.file.len() != STORAGE_SOURCES.len()
@@ -2465,9 +2474,9 @@ fn build_durable_registry(
         .iter()
         .map(|file| file.enum_type.len())
         .sum::<usize>();
-    if message_count != 235 || enum_count != 32 {
+    if message_count != 239 || enum_count != 32 {
         return Err(io::Error::other(format!(
-            "storage schema must contain exactly 235 messages and 32 enums; found {message_count} messages and {enum_count} enums"
+            "storage schema must contain exactly 239 messages and 32 enums; found {message_count} messages and {enum_count} enums"
         ))
         .into());
     }
@@ -2638,6 +2647,7 @@ fn durable_readable_registry_fixture(
         "StoredEventConsumerV2",
         "ServiceAuditRecordV4",
         "StoredProjectionStateV2",
+        "ServiceAuditRecordV5",
     ];
     if completion.name != "StoredRecordRegistryV3"
         || source_records.len() != expected_tail.len()

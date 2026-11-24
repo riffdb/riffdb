@@ -1117,3 +1117,32 @@ message CancelApplicationReimportResponse {
     ApplicationReimportOperation found = 2;
   }
 }
+
+// Operator abandon of one stuck saga (ADR-0381 decision 9). Administration
+// surface only: no MCP tool and no application SDK call reaches it.
+message AbandonSagaRequest {
+  bytes request_id = 1;
+  // UUIDv7 saga identifier, 16 bytes.
+  bytes saga_id = 2;
+  // Operator reason, 1 to 1024 UTF-8 bytes.
+  string reason = 3;
+}
+
+// The terminal `AbortedUncompensated` saga and its abandon record.
+message AbandonedSaga {
+  bytes saga_id = 1;
+  uint64 revision = 2;
+  string operator_principal_id = 3;
+  bytes operator_capability_id = 4;
+  string reason = 5;
+  Timestamp abandoned_at = 6;
+  // Committed effectful forward steps left uncompensated, ascending.
+  repeated uint32 uncompensated_steps = 7;
+}
+
+message AbandonSagaResponse {
+  oneof result {
+    Unit not_found = 1;
+    AbandonedSaga abandoned = 2;
+  }
+}

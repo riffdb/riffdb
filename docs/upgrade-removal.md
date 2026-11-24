@@ -296,6 +296,15 @@ replication role state file and possibly removing the intent file) before it
 takes the exclusive owner, so those files are outside the host's custody
 until the daemon has been refused.
 
+**Saga rows on catalog V3 stores.** A catalog V3 store holds saga rows only in
+the `riffdb.saga.instance/v2` encoding, which records the capability that
+authorised each step (`ADR-0381`). A V1 saga row or saga journal frame, or a
+`.sagalog` file beside the database, on a catalog V3 store is refused at
+start-up and on read with a typed `IncompatibleFormat` storage error naming
+this offline conversion; it is never treated as "not a saga". A catalog V2
+store keeps its V1 saga rows unchanged. The saga conversion that rewrites V1
+rows and folds the `.sagalog` is not registered in this release.
+
 ### Offline Backup-Bound Upgrade Procedure
 
 When `riffdb storage preflight` or `riffdb server upgrade-check` reports `offline_in_place`:

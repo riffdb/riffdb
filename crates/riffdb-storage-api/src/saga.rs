@@ -8,7 +8,7 @@ pub use riffdb_types::{
     SAGA_INSTANCE_MAGIC, SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1,
     SagaDropPendingOutcomeV1, SagaFencingToken, SagaId, SagaInstanceErrorV1, SagaLeaseStateV1,
     SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision, SagaStepDirectionV1,
-    SagaStepEffectDispositionV1, SagaStepFence, SagaTerminalOutcomeRecordV1, StoredSagaInstanceV1,
+    SagaStepEffectDispositionV1, SagaStepFence, SagaTerminalOutcomeRecordV1, StoredSagaInstanceV2,
     compute_saga_partition_hash, derive_saga_step_idempotency_key,
     derive_saga_step_idempotency_uuid, format_saga_delegated_actor_id, is_encoded_saga_instance_v1,
 };
@@ -21,17 +21,17 @@ pub trait SagaCoordinationRepository {
     /// matching `(database_id, tenant_scope, contract_lineage, saga_name, caller_idempotency_key)`.
     fn admit_or_get_saga(
         &self,
-        instance: &StoredSagaInstanceV1,
+        instance: &StoredSagaInstanceV2,
     ) -> Result<SagaAdmissionStorageOutcomeV1, StorageError>;
 
     /// Reads the current durable state of one saga instance by its UUIDv7 identifier.
-    fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV1>, StorageError>;
+    fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV2>, StorageError>;
 
     /// Atomically transitions a saga instance when its stored revision and optional fencing token match `expected`.
     fn compare_and_swap_saga(
         &self,
         expected: SagaCompareExpectedV1,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
     ) -> Result<SagaCasOutcomeV1, StorageError>;
 
     /// Atomically drops the pending forward step of a `BlockedAuthority` saga
@@ -50,7 +50,7 @@ pub trait SagaCoordinationRepository {
     fn drop_pending_saga_step_if_no_terminal(
         &self,
         expected_revision: SagaRevision,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
         candidates: &IdempotencyLookupCandidatesV1,
     ) -> Result<SagaDropPendingOutcomeV1, StorageError>;
 
@@ -63,5 +63,5 @@ pub trait SagaCoordinationRepository {
         lease_expires_at: Timestamp,
         max_claims: usize,
         cursor_partition_hash: u64,
-    ) -> Result<Vec<StoredSagaInstanceV1>, StorageError>;
+    ) -> Result<Vec<StoredSagaInstanceV2>, StorageError>;
 }

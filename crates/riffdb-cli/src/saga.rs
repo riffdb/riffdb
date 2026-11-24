@@ -1,4 +1,4 @@
-//! CLI subcommands for compiled multi-step durable sagas (`riffdb saga start|get|await|cancel|resume`).
+//! CLI subcommands for compiled multi-step durable sagas (`riffdb saga start|get|await|cancel|resume|abandon`).
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -65,6 +65,131 @@ pub(crate) enum SagaAction {
         #[arg(long = "saga-id")]
         saga_id: String,
     },
+    /// Operator only: end a `CompensationFailed` saga as `AbortedUncompensated`,
+    /// recording the reason and the steps left uncompensated. Requires an
+    /// unscoped orchestrator of the saga's role; runs no command.
+    Abandon {
+        /// Target UUIDv7 saga identifier.
+        #[arg(long = "saga-id")]
+        saga_id: String,
+        /// Why the uncompensated effects are accepted (1 to 1024 bytes).
+        #[arg(long = "reason")]
+        reason: String,
+    },
+}
+
+#[derive(Serialize)]
+struct SagaAbandonCliOutput {
+    saga_id: String,
+    status: &'static str,
+    revision: u64,
+    operator_principal_id: String,
+    operator_capability_id: String,
+    reason: String,
+    abandoned_at_seconds: i64,
+    uncompensated_steps: Vec<u32>,
+}
+
+fn uuid_text(bytes: &[u8]) -> String {
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    if hex.len() != 32 {
+        return hex;
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+async fn run_abandon(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    identity: CommandIdentity,
+    saga_id: &str,
+    reason: String,
+    metadata: &riffdb_client_rust::CallMetadata,
+    output_mode: OutputMode,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let Ok(saga_uuid) = riffdb_client_rust::ApplicationUuid::from_text(saga_id.to_owned()) else {
+        if output_mode == OutputMode::JsonV2 {
+            return local_error(identity, "invalid_saga_id", "saga id is invalid").emit(
+                output_mode,
+                stdout,
+                stderr,
+            );
+        }
+        let _ = writeln!(stderr, "error: --saga-id must be a UUIDv7");
+        return ExitCode::from(2);
+    };
+    let request_id = match riffdb_client_rust::generate_request_id()
+        .map_err(riffdb_client_rust::ClientError::IdentifierGeneration)
+    {
+        Ok(id) => id.into_bytes(),
+        Err(error) => {
+            if output_mode == OutputMode::JsonV2 {
+                return client_error(identity, &error).emit(output_mode, stdout, stderr);
+            }
+            let _ = writeln!(stderr, "error abandoning saga: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let request = riffdb_client_rust::v1::AbandonSagaRequest {
+        request_id: request_id.to_vec(),
+        saga_id: saga_uuid.as_bytes().to_vec(),
+        reason,
+    };
+    let response = match client.abandon_saga(request, metadata).await {
+        Ok(response) => response,
+        Err(error) => {
+            if output_mode == OutputMode::JsonV2 {
+                return client_error(identity, &error).emit(output_mode, stdout, stderr);
+            }
+            let _ = writeln!(stderr, "error abandoning saga: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(riffdb_client_rust::v1::abandon_saga_response::Result::Abandoned(saga)) =
+        response.result
+    else {
+        if output_mode == OutputMode::JsonV2 {
+            return local_error_with(identity,&serde_json::json!({"type":"local","code":"saga_not_found","message":"saga not found"}),"saga_not_found","saga not found",1).emit(output_mode,stdout,stderr);
+        }
+        let _ = writeln!(stderr, "error: saga not found");
+        return ExitCode::from(1);
+    };
+    let doc = SagaAbandonCliOutput {
+        saga_id: uuid_text(&saga.saga_id),
+        status: "AbortedUncompensated",
+        revision: saga.revision,
+        operator_principal_id: saga.operator_principal_id,
+        operator_capability_id: uuid_text(&saga.operator_capability_id),
+        reason: saga.reason,
+        abandoned_at_seconds: saga.abandoned_at.map_or(0, |at| at.seconds),
+        uncompensated_steps: saga.uncompensated_steps,
+    };
+    match output_mode {
+        OutputMode::JsonV2 => {
+            return success(identity, "abandoned", &doc).emit(output_mode, stdout, stderr);
+        }
+        OutputMode::Json => {
+            if let Ok(json_text) = serde_json::to_string(&doc) {
+                let _ = writeln!(stdout, "{json_text}");
+            }
+        }
+        OutputMode::Human => {
+            let _ = writeln!(
+                stdout,
+                "saga_id={} status={} revision={} uncompensated_steps={:?}",
+                doc.saga_id, doc.status, doc.revision, doc.uncompensated_steps
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 #[derive(Serialize)]
@@ -120,6 +245,7 @@ impl SagaAction {
             Self::Await { .. } => CommandIdentity::SagaAwait,
             Self::Cancel { .. } => CommandIdentity::SagaCancel,
             Self::Resume { .. } => CommandIdentity::SagaResume,
+            Self::Abandon { .. } => CommandIdentity::SagaAbandon,
         }
     }
 }
@@ -303,6 +429,20 @@ pub(crate) async fn run_resolved_saga(
                     return ExitCode::from(1);
                 }
             }
+        }
+        SagaAction::Abandon { saga_id, reason } => {
+            let _ = attempts;
+            return run_abandon(
+                &mut client,
+                identity,
+                &saga_id,
+                reason,
+                &metadata,
+                output_mode,
+                stdout,
+                stderr,
+            )
+            .await;
         }
         SagaAction::Resume { saga_id } => {
             match client.resume_saga(&saga_id, attempts, &metadata).await {

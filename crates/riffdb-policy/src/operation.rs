@@ -2991,7 +2991,8 @@ mod tests {
     fn request_inventory_covers_every_shared_operation() {
         let requests = requests();
         assert_eq!(requests.len(), 51);
-        // Migration, export, reimport and follower lifecycle have dedicated
+        // Migration, export, reimport, follower lifecycle and saga abandon
+        // (authorized in-service as an unscoped orchestrator) have dedicated
         // current-policy request types:
         // they must not be representable through the ordinary permission
         // registry or an `OperationRequest` fallback.
@@ -3014,6 +3015,7 @@ mod tests {
                         | ServiceOperationV1::FenceReplicationPrimary
                         | ServiceOperationV1::PromoteFollower
                         | ServiceOperationV1::StreamChangelog
+                        | ServiceOperationV1::AbandonSaga
                 )
             })
             .collect::<BTreeSet<_>>();

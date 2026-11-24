@@ -373,6 +373,65 @@ idempotency identity, and the saga then compensates it. A cancelled running
 saga can therefore show no progress for one lease period, and its pending step
 still commits once before it is compensated.
 
+### Compensation authority on catalog V3 stores
+
+The rules above, from **Whose authority compensation runs under** on, describe
+a catalog V2 store. On a catalog V3 store (`ADR-0381`) each committed step
+records the capability and revision that authorised it, and compensation runs
+under that record instead of the saga's current capability:
+
+- A compensating step is authorised against the stored grant and principal
+  facts of the capability pinned on the step it undoes. That capability may
+  since have been revoked or have expired: the step is still undone, with row
+  policy evaluated on the facts the capability carried when it authorised the
+  step. The pin authorises only the compensation the saga plan declares for
+  that step, with the input derived from the saga's own record. It never
+  authorises a forward step: a revoked or expired capability still stops all
+  forward work.
+- Cancel never changes the saga's authority, whoever cancels. An unscoped
+  orchestrator that cancels another principal's saga therefore terminates it
+  in one call when every committed step can be undone.
+- Resume of a `Compensating` saga makes no authority comparison and changes no
+  authority.
+
+A compensation that cannot proceed parks the saga `CompensationFailed` with one
+of four reasons, named in `diagnostic_reason`. Compensation stops at the first
+such step; earlier steps are not undone out of order.
+
+| Reason | Meaning | Exit |
+|---|---|---|
+| `OutcomeNotSuccess` | The compensating command returned a non-success outcome. | Abandon. Resume changes nothing. |
+| `DeniedUnderPin` | The pinned capability's stored grant does not cover the compensation. Nothing committed. | Resume re-drives the same step under the same idempotency identity, or abandon. |
+| `NoHandler` | The step has an effect but declares no compensation. | Abandon. |
+| `AuthorityUnderivable` | The offline conversion found no capability to pin on the step. | Abandon. |
+
+**Abandon.** An operator ends a `CompensationFailed` saga with the
+administration RPC `AdminService/AbandonSaga` or the CLI:
+
+```bash
+riffdb saga abandon --saga-id 018f0000-0000-7000-8000-010203040506 \
+  --reason "refund issued manually by finance"
+```
+
+Abandon is not available over MCP or the application SDKs. The caller must be
+an unscoped orchestrator of the saga's role in the saga's tenant, which means
+partition scope `all` and no row policy. A scoped principal, even the saga's
+owner, is refused with `AuthorizationDenied`. Abandon is refused with a
+validation error for any saga that is not `CompensationFailed`, because its
+compensation can still run. The reason must be 1 to 1,024 bytes.
+
+Abandon runs no command. In one fenced transition it ends the saga as
+`AbortedUncompensated` and records:
+
+- the operator's principal and capability id;
+- the reason;
+- the time;
+- the committed effectful steps left uncompensated.
+
+Service-audit rows record the same before and after the transition. Repeating
+the call returns the recorded abandon and writes nothing. An abandoned saga is
+terminal and no longer holds back `riffdb contract retire-before`.
+
 Wait windows are bounded (`<= 30,000 ms`). If a saga is still running when the
 wait window elapses—or if a client disconnects—the saga continues executing
 durably in the background and returns its current status handle (`RunningForward`

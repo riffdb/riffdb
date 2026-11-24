@@ -696,7 +696,15 @@ pub(crate) fn encode_administration_audit_record_v1(
             encode_capability_administration_v1(value)
         }
         storage::StoredAdministrationAuditRecordV1::Service(value) => {
-            if value.ingress() == riffdb_types::ServiceIngressKindV1::RestHttp {
+            if value
+                .targets()
+                .as_slice()
+                .iter()
+                .any(storage::is_saga_audit_target)
+            {
+                // Saga targets exist only on catalog V3 stores (`ADR-0381`).
+                storage::encode_service_audit_record_v5(value).map_err(codec_error)
+            } else if value.ingress() == riffdb_types::ServiceIngressKindV1::RestHttp {
                 storage::encode_service_audit_record_v4(value).map_err(codec_error)
             } else if value.targets().as_slice().iter().any(|target| {
                 matches!(
@@ -857,6 +865,11 @@ pub(crate) fn decode_administration_audit_record_v1(
         }
         "riffdb.storage.v1.ServiceAuditRecordV4" => {
             decode_audit_variant(encoded, storage::decode_service_audit_record_v4)
+                .map(|item| map_item(item, storage::StoredAdministrationAuditRecordV1::Service))
+                .map_err(codec_error)
+        }
+        "riffdb.storage.v1.ServiceAuditRecordV5" => {
+            decode_audit_variant(encoded, storage::decode_service_audit_record_v5)
                 .map(|item| map_item(item, storage::StoredAdministrationAuditRecordV1::Service))
                 .map_err(codec_error)
         }

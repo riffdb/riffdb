@@ -1,5 +1,5 @@
 riffdb-durable-registry-v1
-records 131
+records 132
 riffdb.storage.v1.StoredStorageFormatVersionV1 source=metadata.proto message=StoredStorageFormatVersionV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8284 schema-hash=07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab
 riffdb.storage.v1.StoredDatabaseIdentityV1 source=metadata.proto message=StoredDatabaseIdentityV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8280 schema-hash=de6f4f35fa52ca7664a85d9ffaa0041c506f3c5eb22632ba0ecd757dc6df1dea
 riffdb.storage.v1.StoredApplicationSequenceAllocatorV1 source=metadata.proto message=StoredApplicationSequenceAllocatorV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8292 schema-hash=ff01f9e77e1d0ae47de12badcd541131a58fc6926b27543c681f0151f49aa24a
@@ -131,3 +131,4 @@ riffdb.storage.v1.StoredSourceInheritanceAdministrationV1 source=source_inherita
 riffdb.storage.v1.StoredEventConsumerV2 source=consumer_v2.proto message=StoredEventConsumerV2 descriptor-bytes=2995 max-payload-bytes=8192 max-envelope-bytes=8277 schema-hash=7298ebea846a8b1706c1ed12f18912174e6b10c57f862b182be20c815f0f8a43
 riffdb.storage.v1.ServiceAuditRecordV4 source=service_audit_v4.proto message=ServiceAuditRecordV4 descriptor-bytes=9211 max-payload-bytes=131072 max-envelope-bytes=131157 schema-hash=244e2188ac2360f6fe53ff6beeec52147a34cfcf22a7b737a7ddd64e5282bf8c
 riffdb.storage.v1.StoredProjectionStateV2 source=projection_state_v2.proto message=StoredProjectionStateV2 descriptor-bytes=4340 max-payload-bytes=2097152 max-envelope-bytes=2097241 schema-hash=6503657cdb66bd6a9301450c6853bb1a3cb72a645d3049713441564170d38726
+riffdb.storage.v1.ServiceAuditRecordV5 source=service_audit_v5.proto message=ServiceAuditRecordV5 descriptor-bytes=11351 max-payload-bytes=131072 max-envelope-bytes=131157 schema-hash=888a38707d67600ae74ad801bf3389fd2de2bbef429abb6bda9ef5a65861b9f7

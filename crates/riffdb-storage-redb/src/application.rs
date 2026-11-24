@@ -1971,7 +1971,8 @@ fn saga_step_fence_decision_in(
     if !saga_identity {
         return Ok(SagaStepFenceDecision::Unfenced);
     }
-    let current = crate::saga::read_saga_in_write_access(access, fence.saga_id())?;
+    let current =
+        crate::saga::read_saga_in_write_access(access, fence.saga_id(), access.saga_row_format()?)?;
     Ok(
         if current.is_some_and(|current| {
             fence.admits(&current) && current.delegated_actor_id() == principal

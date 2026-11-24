@@ -247,7 +247,7 @@ macro_rules! declaration {
 }
 
 /// Exactly one declaration per [`ServiceOperationV1`], in stable tag order.
-pub const OPERATIONS: [OperationDeclaration; 63] = [
+pub const OPERATIONS: [OperationDeclaration; 64] = [
     declaration_with_types!(
         ValidateContract,
         "riffdb.v1",
@@ -992,6 +992,28 @@ pub const OPERATIONS: [OperationDeclaration; 63] = [
             APP_AUDIENCE
         )
     },
+    // Operator abandon of one stuck saga (`ADR-0381` decision 9): the
+    // administration gRPC surface and the CLI only, never MCP or the
+    // application SDK surface. The service authorizes it as an unscoped
+    // full-role orchestrator of the saga's role (`ExecuteSaga`).
+    OperationDeclaration {
+        ingress: &[
+            ServiceIngressKindV1::Grpc,
+            ServiceIngressKindV1::InProcessTestComparison,
+        ],
+        ..declaration_with_types!(
+            AbandonSaga,
+            "riffdb.v1",
+            "AbandonSagaRequest",
+            "AbandonSagaResponse",
+            "riffdb_service::AbandonSagaRequest",
+            "riffdb_service::GetSagaResult",
+            ExecuteSaga,
+            IdempotentMutation,
+            OperatorProtected,
+            OPERATOR_AUDIENCE
+        )
+    },
 ];
 
 /// Complete registry declaration for one public receipted offline-maintenance
@@ -1286,6 +1308,7 @@ mod tests {
                     | ServiceOperationV1::StreamChangelog
                     | ServiceOperationV1::PromoteFollower
                     | ServiceOperationV1::RecoverCommandOutcome
+                    | ServiceOperationV1::AbandonSaga
             );
             assert_eq!(
                 entry.ingress,

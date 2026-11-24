@@ -1835,12 +1835,19 @@ impl MigrationStagePort for RedbContractMigrationStage {
             cutover.candidate().contract_version()
         };
         {
+            let saga_format = crate::saga::saga_row_format_from_meta(
+                &transaction
+                    .open_table(crate::layout::META)
+                    .map_err(|_| MigrationStageError::Integrity)?,
+            )
+            .map_err(stage_error)?;
             let campaigns = transaction
                 .open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
                 .map_err(|_| MigrationStageError::Integrity)?;
             if active.lineage() != cutover.candidate().lineage() {
                 if crate::saga::has_non_terminal_saga_for_contract_bundle(
                     &campaigns,
+                    saga_format,
                     cutover.parent(),
                 )
                 .map_err(stage_error)?
@@ -1850,6 +1857,7 @@ impl MigrationStagePort for RedbContractMigrationStage {
             } else if new_floor > current_floor
                 && crate::saga::has_non_terminal_saga_before_version(
                     &campaigns,
+                    saga_format,
                     self.context.backup_manifest.database_id(),
                     cutover.candidate().lineage(),
                     new_floor,

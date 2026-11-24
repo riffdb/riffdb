@@ -538,6 +538,43 @@ delegate_operation! {
 }
 
 impl AdministrationApplication for LifecycleApplicationService {
+    fn abandon_saga(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::AbandonSagaRequest,
+    ) -> ServiceFuture<'_, riffdb_service::GetSagaResult> {
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(ServiceOperationV1::AbandonSaga) else {
+                    return unavailable();
+                };
+                Box::pin(async move { service.abandon_saga(context, request).await })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(ServiceOperationV1::AbandonSaga) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service.abandon_saga(context, request).await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) = route.admit_authenticated(ServiceOperationV1::AbandonSaga)
+                    else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service.abandon_saga(context, request).await
+                })
+            }
+        }
+    }
+
     fn health(
         &self,
         context: HealthContext,
@@ -1903,6 +1940,21 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
 }
 
 impl AdministrationApplication for ProductionApplicationService {
+    fn abandon_saga(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::AbandonSagaRequest,
+    ) -> ServiceFuture<'_, riffdb_service::GetSagaResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self.service.abandon_saga(context, request).await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
     fn fence_replication_primary(
         &self,
         context: RequestContext,

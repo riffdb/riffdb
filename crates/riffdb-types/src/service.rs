@@ -140,11 +140,14 @@ pub enum ServiceOperationV1 {
     /// Recover the stored outcome of one exact uncertain command submission,
     /// answered only for that submission's input.
     RecoverCommandOutcome,
+    /// End one stuck `CompensationFailed` saga as `AbortedUncompensated`
+    /// (`ADR-0381` decision 9). Operator administration only.
+    AbandonSaga,
 }
 
 impl ServiceOperationV1 {
     /// Every accepted v1 service operation, in tag order.
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 64] = [
         Self::ValidateContract,
         Self::ExplainCommand,
         Self::DeployContract,
@@ -208,6 +211,7 @@ impl ServiceOperationV1 {
         Self::StreamChangelog,
         Self::PromoteFollower,
         Self::RecoverCommandOutcome,
+        Self::AbandonSaga,
     ];
 
     /// Returns the stable v1 semantic tag.
@@ -277,6 +281,7 @@ impl ServiceOperationV1 {
             Self::StreamChangelog => 0x3d,
             Self::PromoteFollower => 0x3e,
             Self::RecoverCommandOutcome => 0x3f,
+            Self::AbandonSaga => 0x40,
         }
     }
 
@@ -347,6 +352,7 @@ impl ServiceOperationV1 {
             0x3d => Some(Self::StreamChangelog),
             0x3e => Some(Self::PromoteFollower),
             0x3f => Some(Self::RecoverCommandOutcome),
+            0x40 => Some(Self::AbandonSaga),
             _ => None,
         }
     }
@@ -538,6 +544,11 @@ pub enum ServiceAuditTargetV1 {
     },
     /// One follower registration scoped to its exact source lineage.
     ReplicationFollower(ReplicationFollowerAuditTargetV1),
+    /// A compensating saga step that ran under the pinned grant of the named
+    /// capability and revision (`ADR-0381` decision 10).
+    SagaCompensation(crate::SagaCompensationAuditTargetV1),
+    /// An operator abandon of a stuck saga (`ADR-0381` decision 9).
+    SagaAbandon(crate::SagaAbandonAuditTargetV1),
 }
 
 impl ServiceAuditTargetV1 {
@@ -556,6 +567,8 @@ impl ServiceAuditTargetV1 {
             Self::Capability(_) => 0x09,
             Self::EventConsumer { .. } => 0x0a,
             Self::ReplicationFollower(_) => 0x0b,
+            Self::SagaCompensation(_) => 0x0c,
+            Self::SagaAbandon(_) => 0x0d,
         }
     }
 
@@ -604,6 +617,16 @@ impl ServiceAuditTargetV1 {
                 key.extend_from_slice(&target.leadership_epoch().get().to_be_bytes());
                 key.extend_from_slice(target.hold_id().as_bytes());
             }
+            Self::SagaCompensation(target) => {
+                key.extend_from_slice(target.saga_id().as_bytes());
+                key.extend_from_slice(&target.step_index().to_be_bytes());
+                key.extend_from_slice(target.capability_id().as_bytes());
+                key.extend_from_slice(&target.capability_revision().get().to_be_bytes());
+            }
+            Self::SagaAbandon(target) => {
+                key.extend_from_slice(target.saga_id().as_bytes());
+                // One abandon per saga: the saga identity alone is its key.
+            }
             Self::EventConsumer {
                 lineage,
                 module_hash,
@@ -636,6 +659,8 @@ impl fmt::Debug for ServiceAuditTargetV1 {
             Self::Capability(_) => "Capability",
             Self::EventConsumer { .. } => "EventConsumer",
             Self::ReplicationFollower(_) => "ReplicationFollower",
+            Self::SagaCompensation(_) => "SagaCompensation",
+            Self::SagaAbandon(_) => "SagaAbandon",
         };
         write!(formatter, "ServiceAuditTargetV1::{variant}([REDACTED])")
     }
@@ -865,7 +890,7 @@ mod tests {
 
     #[test]
     fn service_operation_registry_is_exact_and_closed() {
-        let expected: Vec<u8> = (0x01..=0x3f).collect();
+        let expected: Vec<u8> = (0x01..=0x40).collect();
         assert_eq!(
             ServiceOperationV1::ALL
                 .into_iter()
@@ -920,7 +945,11 @@ mod tests {
             ServiceOperationV1::from_tag(0x3f),
             Some(ServiceOperationV1::RecoverCommandOutcome)
         );
-        assert_eq!(ServiceOperationV1::from_tag(0x40), None);
+        assert_eq!(
+            ServiceOperationV1::from_tag(0x40),
+            Some(ServiceOperationV1::AbandonSaga)
+        );
+        assert_eq!(ServiceOperationV1::from_tag(0x41), None);
         assert_eq!(ServiceOperationV1::from_tag(u8::MAX), None);
     }
 

@@ -4834,6 +4834,89 @@ impl ServiceIngressKindV2 {
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SagaCompensationAuditTargetV1 {
+    #[prost(bytes = "vec", tag = "1")]
+    pub saga_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub step_index: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub capability_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub capability_revision: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SagaAbandonAuditTargetV1 {
+    #[prost(bytes = "vec", tag = "1")]
+    pub saga_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub reason: ::prost::alloc::string::String,
+    #[prost(uint32, repeated, tag = "3")]
+    pub uncompensated_steps: ::prost::alloc::vec::Vec<u32>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ServiceAuditTargetV4 {
+    #[prost(
+        oneof = "service_audit_target_v4::Target",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+    )]
+    pub target: ::core::option::Option<service_audit_target_v4::Target>,
+}
+/// Nested message and enum types in `ServiceAuditTargetV4`.
+pub mod service_audit_target_v4 {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Target {
+        #[prost(string, tag = "1")]
+        ContractLineage(::prost::alloc::string::String),
+        #[prost(message, tag = "2")]
+        ContractVersion(super::ContractVersionAuditTargetV1),
+        #[prost(message, tag = "3")]
+        EntityType(super::EntityTypeAuditTargetV1),
+        #[prost(message, tag = "4")]
+        Command(super::CommandAuditTargetV1),
+        #[prost(message, tag = "5")]
+        Projection(super::ProjectionAuditTargetV1),
+        #[prost(message, tag = "6")]
+        Index(super::IndexAuditTargetV1),
+        #[prost(uint64, tag = "7")]
+        CommitSequence(u64),
+        #[prost(bytes, tag = "8")]
+        ProvenanceId(::prost::alloc::vec::Vec<u8>),
+        #[prost(bytes, tag = "9")]
+        CapabilityId(::prost::alloc::vec::Vec<u8>),
+        #[prost(message, tag = "10")]
+        EventConsumer(super::EventConsumerAuditTargetV2),
+        #[prost(message, tag = "11")]
+        ReplicationFollower(super::ReplicationFollowerAuditTargetV3),
+        #[prost(message, tag = "12")]
+        SagaCompensation(super::SagaCompensationAuditTargetV1),
+        #[prost(message, tag = "13")]
+        SagaAbandon(super::SagaAbandonAuditTargetV1),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ServiceAuditRecordV5 {
+    #[prost(uint64, tag = "1")]
+    pub administration_sequence: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub timestamp: ::core::option::Option<TimestampV1>,
+    #[prost(enumeration = "ServiceOperationV1", tag = "4")]
+    pub operation: i32,
+    #[prost(enumeration = "ServiceAuditPhaseV1", tag = "5")]
+    pub phase: i32,
+    #[prost(message, optional, tag = "6")]
+    pub principal: ::core::option::Option<AuditPrincipalV1>,
+    #[prost(enumeration = "ServiceIngressKindV2", tag = "7")]
+    pub ingress: i32,
+    #[prost(message, repeated, tag = "8")]
+    pub targets: ::prost::alloc::vec::Vec<ServiceAuditTargetV4>,
+    #[prost(string, optional, tag = "9")]
+    pub approval_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "10")]
+    pub link: ::core::option::Option<ServiceAuditLinkV1>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredSourceInheritanceAdministrationV1 {
     #[prost(uint64, tag = "1")]
     pub administration_sequence: u64,

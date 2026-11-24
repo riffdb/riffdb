@@ -4,19 +4,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
-use redb::ReadableTable;
+use redb::{ReadableDatabase, ReadableTable};
 use riffdb_storage_api::{ChangelogAttributionV3, MAX_GROUPED_WRITE_TRANSITIONS};
 use riffdb_storage_api::{
     IdempotencyLookupCandidatesV1, SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1,
     SagaCompareExpectedV1, SagaCoordinationRepository, SagaDropPendingOutcomeV1, SagaId,
     SagaLeaseStateV1, SagaLifecycleStatusV1, SagaRevision, StorageError, StorageErrorKind,
-    StoredApplicationInstallationCampaignV1, StoredSagaInstanceV1, is_encoded_saga_instance_v1,
+    StoredApplicationInstallationCampaignV1, StoredSagaInstanceV2,
 };
 use riffdb_types::{
     ApplicationInstallationCampaignId, ApplicationInstallationPlanHash, ContractBundleHash,
     ContractLineage, ContractVersion, DatabaseId, HashDomain, IdempotencyKey, TenantScope,
     Timestamp, hash,
 };
+use riffdb_types::{SagaInstanceErrorV1, SagaRowFormatV1, is_encoded_saga_instance};
 
 use crate::codec::{
     decode_application_installation_campaign_v1, encode_application_installation_campaign_v1,
@@ -38,7 +39,7 @@ struct SagaAdmissionIndexKey {
 }
 
 impl SagaAdmissionIndexKey {
-    fn from_instance(instance: &StoredSagaInstanceV1) -> Self {
+    fn from_instance(instance: &StoredSagaInstanceV2) -> Self {
         Self {
             database_id: instance.database_id(),
             tenant_scope: instance.tenant_scope().clone(),
@@ -59,7 +60,7 @@ struct SagaScheduleEntry {
 }
 
 impl SagaScheduleEntry {
-    const fn from_instance(instance: &StoredSagaInstanceV1) -> Self {
+    const fn from_instance(instance: &StoredSagaInstanceV2) -> Self {
         Self {
             partition_hash: instance.partition_hash(),
             lifecycle_status: instance.lifecycle_status(),
@@ -89,7 +90,7 @@ impl SagaIndexState {
         }
     }
 
-    fn upsert(&mut self, instance: &StoredSagaInstanceV1) {
+    fn upsert(&mut self, instance: &StoredSagaInstanceV2) {
         let saga_id = instance.saga_id();
         self.by_admission_key
             .insert(SagaAdmissionIndexKey::from_instance(instance), saga_id);
@@ -170,8 +171,8 @@ impl SagaIndexState {
     }
 }
 
-fn encode_saga_envelope(
-    instance: &StoredSagaInstanceV1,
+pub(crate) fn encode_saga_envelope(
+    instance: &StoredSagaInstanceV2,
 ) -> Result<StoredApplicationInstallationCampaignV1, StorageError> {
     let campaign_id =
         ApplicationInstallationCampaignId::from_bytes(instance.saga_id().into_bytes())
@@ -187,21 +188,76 @@ fn encode_saga_envelope(
     .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))
 }
 
+/// The saga row layout a store with this declared catalog holds: V2 on a
+/// catalog V3 store, V1 on every earlier catalog (`ADR-0381` decision 11).
+pub(crate) fn saga_row_format_of_catalog(catalog: Option<[u8; 32]>) -> SagaRowFormatV1 {
+    if catalog == Some(riffdb_storage_api::AuthoritativeStateCatalogV3.digest()) {
+        SagaRowFormatV1::V2
+    } else {
+        SagaRowFormatV1::V1
+    }
+}
+
+/// The saga row layout of the store whose `META` table this is.
+pub(crate) fn saga_row_format_from_meta(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<SagaRowFormatV1, StorageError> {
+    Ok(saga_row_format_of_catalog(
+        crate::catalog_dispatch::declared_catalog(meta)?,
+    ))
+}
+
+/// Maps a saga row decode failure. An old-format row on a catalog V3 store is
+/// the typed `IncompatibleFormat`, never "not a saga" (`ADR-0381` decision
+/// 11); [`SagaInstanceErrorV1::LegacyFormatRequiresConversion`] names the
+/// offline conversion.
+fn saga_decode_error(error: SagaInstanceErrorV1) -> StorageError {
+    if error == SagaInstanceErrorV1::LegacyFormatRequiresConversion {
+        storage_error(StorageErrorKind::IncompatibleFormat)
+    } else {
+        storage_error(StorageErrorKind::CorruptData)
+    }
+}
+
+/// Decodes one row of the shared campaign table as a saga in either layout,
+/// or `None` when it is an installation campaign. Used where the layout is
+/// checked separately (journal frame shape) or does not matter.
 pub(crate) fn decode_saga_row_if_present(
     key: &[u8],
     value: &[u8],
-) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
+) -> Result<Option<StoredSagaInstanceV2>, StorageError> {
+    decode_saga_row_with(key, value, None)
+}
+
+/// Decodes one row of the shared campaign table as a saga a store holding
+/// `format` rows may read, or `None` when it is an installation campaign.
+pub(crate) fn decode_saga_row_for_format(
+    key: &[u8],
+    value: &[u8],
+    format: SagaRowFormatV1,
+) -> Result<Option<StoredSagaInstanceV2>, StorageError> {
+    decode_saga_row_with(key, value, Some(format))
+}
+
+fn decode_saga_row_with(
+    key: &[u8],
+    value: &[u8],
+    format: Option<SagaRowFormatV1>,
+) -> Result<Option<StoredSagaInstanceV2>, StorageError> {
     let campaign = decode_application_installation_campaign_v1(value)?
         .into_parts()
         .0;
     if key != campaign.campaign_id().as_bytes() {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
-    if !is_encoded_saga_instance_v1(campaign.canonical_state()) {
+    if !is_encoded_saga_instance(campaign.canonical_state()) {
         return Ok(None);
     }
-    let saga = StoredSagaInstanceV1::decode_canonical_bytes(campaign.canonical_state())
-        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+    let saga = match format {
+        Some(format) => StoredSagaInstanceV2::decode_for_format(campaign.canonical_state(), format),
+        None => StoredSagaInstanceV2::decode_canonical_bytes(campaign.canonical_state()),
+    }
+    .map_err(saga_decode_error)?;
     if saga.saga_id().as_bytes() != key
         || saga.contract_lineage() != campaign.contract_lineage()
         || saga.saga_plan_hash().as_bytes() != campaign.plan_hash().as_bytes()
@@ -213,6 +269,7 @@ pub(crate) fn decode_saga_row_if_present(
 
 pub(crate) fn has_non_terminal_saga_for_contract_bundle<T>(
     table: &T,
+    format: SagaRowFormatV1,
     bundle_hash: ContractBundleHash,
 ) -> Result<bool, StorageError>
 where
@@ -239,7 +296,7 @@ where
     }
     for entry in table.iter().map_err(precommit_storage_error)? {
         let (key, value) = entry.map_err(precommit_storage_error)?;
-        if let Some(saga) = decode_saga_row_if_present(key.value(), value.value())?
+        if let Some(saga) = decode_saga_row_for_format(key.value(), value.value(), format)?
             && saga.contract_bundle_hash() == bundle_hash
             && !saga.lifecycle_status().is_terminal()
         {
@@ -251,6 +308,7 @@ where
 
 pub(crate) fn has_non_terminal_saga_before_version<T>(
     table: &T,
+    format: SagaRowFormatV1,
     database_id: DatabaseId,
     lineage: &ContractLineage,
     floor_version: ContractVersion,
@@ -281,7 +339,7 @@ where
     }
     for entry in table.iter().map_err(precommit_storage_error)? {
         let (key, value) = entry.map_err(precommit_storage_error)?;
-        if let Some(saga) = decode_saga_row_if_present(key.value(), value.value())?
+        if let Some(saga) = decode_saga_row_for_format(key.value(), value.value(), format)?
             && saga.database_id() == database_id
             && saga.contract_lineage() == lineage
             && saga.contract_version() < floor_version
@@ -297,14 +355,14 @@ const SAGA_WAL_MAGIC: [u8; 8] = *b"RDBSAGA1";
 const SAGA_WAL_HEADER_BYTES: usize = 8 + 4 + 32;
 const MAX_SAGA_WAL_FRAME_PAYLOAD_BYTES: usize = 1024 * 1024;
 
-fn saga_wal_path(database_path: &Path) -> PathBuf {
+pub(crate) fn saga_wal_path(database_path: &Path) -> PathBuf {
     let mut path = database_path.as_os_str().to_os_string();
     path.push(".sagalog");
     PathBuf::from(path)
 }
 
 struct SagaMemoryState {
-    sagas_by_id: BTreeMap<SagaId, StoredSagaInstanceV1>,
+    sagas_by_id: BTreeMap<SagaId, StoredSagaInstanceV2>,
     index: SagaIndexState,
 }
 
@@ -316,7 +374,7 @@ impl SagaMemoryState {
         }
     }
 
-    fn upsert(&mut self, instance: StoredSagaInstanceV1) {
+    fn upsert(&mut self, instance: StoredSagaInstanceV2) {
         self.index.upsert(&instance);
         self.sagas_by_id.insert(instance.saga_id(), instance);
     }
@@ -325,6 +383,7 @@ impl SagaMemoryState {
 fn build_saga_memory_state(
     read: &RedbReadAccess,
     database_path: &Path,
+    format: SagaRowFormatV1,
 ) -> Result<SagaMemoryState, StorageError> {
     let mut state = SagaMemoryState::empty();
     let mut start = Vec::new();
@@ -336,68 +395,95 @@ fn build_saga_memory_state(
         start = last.to_vec();
         start.push(0);
         for (key, value) in rows {
-            if let Some(saga) = decode_saga_row_if_present(&key, &value)? {
+            if let Some(saga) = decode_saga_row_for_format(&key, &value, format)? {
                 state.upsert(saga);
             }
         }
     }
     let wal_path = saga_wal_path(database_path);
-    match std::fs::read(&wal_path) {
-        Ok(bytes) => {
-            let mut offset = 0usize;
-            while offset + SAGA_WAL_HEADER_BYTES <= bytes.len() {
-                if bytes[offset..offset + 8] != SAGA_WAL_MAGIC {
-                    return Err(storage_error(StorageErrorKind::CorruptData));
-                }
-                let len = u32::from_le_bytes([
-                    bytes[offset + 8],
-                    bytes[offset + 9],
-                    bytes[offset + 10],
-                    bytes[offset + 11],
-                ]) as usize;
-                if len > MAX_SAGA_WAL_FRAME_PAYLOAD_BYTES {
-                    return Err(storage_error(StorageErrorKind::CorruptData));
-                }
-                let frame_end = offset + SAGA_WAL_HEADER_BYTES + len;
-                if frame_end > bytes.len() {
-                    // Torn trailing write at EOF after an unclean crash.
-                    break;
-                }
-                let expected_hash = &bytes[offset + 12..offset + SAGA_WAL_HEADER_BYTES];
-                let payload = &bytes[offset + SAGA_WAL_HEADER_BYTES..frame_end];
-                let actual_hash = hash(HashDomain::CanonicalValue, payload);
-                if actual_hash.as_bytes() != expected_hash {
-                    return Err(storage_error(StorageErrorKind::CorruptData));
-                }
-                let campaign = decode_application_installation_campaign_v1(payload)?
-                    .into_parts()
-                    .0;
-                let Some(saga) =
-                    decode_saga_row_if_present(campaign.campaign_id().as_bytes(), payload)?
-                else {
-                    return Err(storage_error(StorageErrorKind::CorruptData));
-                };
-                if state
-                    .sagas_by_id
-                    .get(&saga.saga_id())
-                    .is_none_or(|current| current.revision() < saga.revision())
-                {
-                    state.upsert(saga);
-                }
-                offset = frame_end;
-            }
+    // No release writes a `.sagalog`; the offline conversion folds and deletes
+    // any it finds. On a catalog V3 store one is the typed format refusal
+    // naming that conversion (`ADR-0381` decision 11).
+    if format == SagaRowFormatV1::V2 {
+        return match std::fs::symlink_metadata(&wal_path) {
+            Ok(_) => Err(saga_decode_error(
+                SagaInstanceErrorV1::LegacyFormatRequiresConversion,
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(state),
+            Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+        };
+    }
+    for saga in read_legacy_saga_log(database_path)? {
+        if saga.row_format() != format {
+            return Err(storage_error(StorageErrorKind::CorruptData));
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+        if state
+            .sagas_by_id
+            .get(&saga.saga_id())
+            .is_none_or(|current| current.revision() < saga.revision())
+        {
+            state.upsert(saga);
+        }
     }
     Ok(state)
 }
 
+/// Reads every saga frame of the `.sagalog` beside `database_path`, in log
+/// order, or nothing when there is none. No release writes the log; a
+/// catalog V2 store folds it over its rows, and the offline conversion folds
+/// it and deletes it (`ADR-0381` decision 11).
+pub(crate) fn read_legacy_saga_log(
+    database_path: &Path,
+) -> Result<Vec<StoredSagaInstanceV2>, StorageError> {
+    let bytes = match std::fs::read(saga_wal_path(database_path)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    };
+    let mut sagas = Vec::new();
+    let mut offset = 0usize;
+    while offset + SAGA_WAL_HEADER_BYTES <= bytes.len() {
+        if bytes[offset..offset + 8] != SAGA_WAL_MAGIC {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        let len = u32::from_le_bytes([
+            bytes[offset + 8],
+            bytes[offset + 9],
+            bytes[offset + 10],
+            bytes[offset + 11],
+        ]) as usize;
+        if len > MAX_SAGA_WAL_FRAME_PAYLOAD_BYTES {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        let frame_end = offset + SAGA_WAL_HEADER_BYTES + len;
+        if frame_end > bytes.len() {
+            // Torn trailing write at EOF after an unclean crash.
+            break;
+        }
+        let expected_hash = &bytes[offset + 12..offset + SAGA_WAL_HEADER_BYTES];
+        let payload = &bytes[offset + SAGA_WAL_HEADER_BYTES..frame_end];
+        let actual_hash = hash(HashDomain::CanonicalValue, payload);
+        if actual_hash.as_bytes() != expected_hash {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        let campaign = decode_application_installation_campaign_v1(payload)?
+            .into_parts()
+            .0;
+        let Some(saga) = decode_saga_row_if_present(campaign.campaign_id().as_bytes(), payload)?
+        else {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        };
+        sagas.push(saga);
+        offset = frame_end;
+    }
+    Ok(sagas)
+}
+
 enum SagaWriteRequest {
-    Admit(Box<StoredSagaInstanceV1>),
+    Admit(Box<StoredSagaInstanceV2>),
     Cas {
         expected: SagaCompareExpectedV1,
-        next: Box<StoredSagaInstanceV1>,
+        next: Box<StoredSagaInstanceV2>,
     },
     ClaimDue {
         owner_id: [u8; 16],
@@ -410,7 +496,7 @@ enum SagaWriteRequest {
     /// exists under its identity in this same transaction.
     DropPendingIfNoTerminal {
         expected_revision: SagaRevision,
-        next: Box<StoredSagaInstanceV1>,
+        next: Box<StoredSagaInstanceV2>,
         candidates: Box<IdempotencyLookupCandidatesV1>,
     },
 }
@@ -418,7 +504,7 @@ enum SagaWriteRequest {
 enum SagaWriteResponse {
     Admit(Result<SagaAdmissionStorageOutcomeV1, StorageError>),
     Cas(Result<SagaCasOutcomeV1, StorageError>),
-    ClaimDue(Result<Vec<StoredSagaInstanceV1>, StorageError>),
+    ClaimDue(Result<Vec<StoredSagaInstanceV2>, StorageError>),
     DropPending(Result<SagaDropPendingOutcomeV1, StorageError>),
 }
 
@@ -465,11 +551,15 @@ struct SagaCoordinatorState {
 struct SagaStoreCoordinator {
     state: Mutex<SagaCoordinatorState>,
     done_cv: Condvar,
+    /// The store's saga row layout, read once from its declared catalog. A
+    /// running store's catalog never changes (`ADR-0384` decision 1).
+    row_format: OnceLock<SagaRowFormatV1>,
 }
 
 impl SagaStoreCoordinator {
     fn new() -> Self {
         Self {
+            row_format: OnceLock::new(),
             state: Mutex::new(SagaCoordinatorState {
                 writer_active: false,
                 pending: Vec::new(),
@@ -500,23 +590,47 @@ pub(crate) fn invalidate_all_saga_coordinators() {
     }
 }
 
+fn coordinator_for(shared: &Arc<crate::store::SharedRedb>) -> Arc<SagaStoreCoordinator> {
+    let registry = SAGA_COORDINATORS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|(weak, _)| weak.strong_count() > 0);
+    for (weak, coord) in guard.iter() {
+        if let Some(upgraded) = weak.upgrade()
+            && Arc::ptr_eq(&upgraded, shared)
+        {
+            return Arc::clone(coord);
+        }
+    }
+    let coord = Arc::new(SagaStoreCoordinator::new());
+    guard.push((Arc::downgrade(shared), Arc::clone(&coord)));
+    coord
+}
+
+/// The saga row layout of one open store, read once from its declared
+/// catalog: a running store's catalog never changes (`ADR-0384` decision 1).
+pub(crate) fn saga_row_format_for_shared(
+    shared: &Arc<crate::store::SharedRedb>,
+) -> Result<SagaRowFormatV1, StorageError> {
+    let coord = coordinator_for(shared);
+    if let Some(format) = coord.row_format.get() {
+        return Ok(*format);
+    }
+    let read = shared
+        .database
+        .begin_read()
+        .map_err(crate::error::transaction_error)?;
+    let meta = read
+        .open_table(crate::layout::META)
+        .map_err(crate::error::table_error)?;
+    let format = saga_row_format_from_meta(&meta)?;
+    Ok(*coord.row_format.get_or_init(|| format))
+}
+
 impl RedbOperationalPorts {
     fn saga_coordinator(&self) -> Arc<SagaStoreCoordinator> {
-        let registry = SAGA_COORDINATORS.get_or_init(|| Mutex::new(Vec::new()));
-        let mut guard = registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|(weak, _)| weak.strong_count() > 0);
-        for (weak, coord) in guard.iter() {
-            if let Some(upgraded) = weak.upgrade()
-                && Arc::ptr_eq(&upgraded, &self.shared)
-            {
-                return Arc::clone(coord);
-            }
-        }
-        let coord = Arc::new(SagaStoreCoordinator::new());
-        guard.push((Arc::downgrade(&self.shared), Arc::clone(&coord)));
-        coord
+        coordinator_for(&self.shared)
     }
 
     pub(crate) fn has_saga_id_bytes(&self, raw_id: &[u8; 16]) -> Result<bool, StorageError> {
@@ -527,7 +641,13 @@ impl RedbOperationalPorts {
     }
 
     fn load_saga_memory_state(&self) -> Result<SagaMemoryState, StorageError> {
-        build_saga_memory_state(&self.begin_composite_read()?, self.database_path())
+        let format = self.saga_row_format()?;
+        build_saga_memory_state(&self.begin_composite_read()?, self.database_path(), format)
+    }
+
+    /// The saga row layout this store holds, from its declared catalog.
+    pub(crate) fn saga_row_format(&self) -> Result<SagaRowFormatV1, StorageError> {
+        saga_row_format_for_shared(&self.shared)
     }
 
     fn submit_saga_write(&self, request: SagaWriteRequest) -> SagaWriteResponse {
@@ -617,21 +737,27 @@ impl RedbOperationalPorts {
             Some(state) => state,
             None => self.load_saga_memory_state()?,
         };
+        let format = self.saga_row_format()?;
 
         let mut mutation_count = 0;
         let mut staged_responses = Vec::with_capacity(batch.len());
 
         for item in batch.iter() {
             let outcome = match &item.request {
-                SagaWriteRequest::Admit(instance) => {
-                    Self::apply_admit_in_tx(&access, &mut mem_state, instance, &mut mutation_count)?
-                        .map(|outcome| SagaWriteResponse::Admit(Ok(outcome)))
-                }
+                SagaWriteRequest::Admit(instance) => Self::apply_admit_in_tx(
+                    &access,
+                    &mut mem_state,
+                    &in_store_format(instance, format)?,
+                    format,
+                    &mut mutation_count,
+                )?
+                .map(|outcome| SagaWriteResponse::Admit(Ok(outcome))),
                 SagaWriteRequest::Cas { expected, next } => Self::apply_cas_in_tx(
                     &access,
                     &mut mem_state,
                     *expected,
-                    next,
+                    &in_store_format(next, format)?,
+                    format,
                     &mut mutation_count,
                 )?
                 .map(|outcome| SagaWriteResponse::Cas(Ok(outcome))),
@@ -644,6 +770,7 @@ impl RedbOperationalPorts {
                 } => Self::apply_claim_due_in_tx(
                     &access,
                     &mut mem_state,
+                    format,
                     *owner_id,
                     *now,
                     *lease_expires_at,
@@ -660,8 +787,9 @@ impl RedbOperationalPorts {
                     &access,
                     &mut mem_state,
                     *expected_revision,
-                    next,
+                    &in_store_format(next, format)?,
                     candidates,
+                    format,
                     &mut mutation_count,
                 )?
                 .map(|outcome| SagaWriteResponse::DropPending(Ok(outcome))),
@@ -718,7 +846,8 @@ impl RedbOperationalPorts {
     fn apply_admit_in_tx(
         access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
-        instance: &StoredSagaInstanceV1,
+        instance: &StoredSagaInstanceV2,
+        format: SagaRowFormatV1,
         mutation_count: &mut usize,
     ) -> Result<Option<SagaAdmissionStorageOutcomeV1>, StorageError> {
         let admission_key = SagaAdmissionIndexKey::from_instance(instance);
@@ -730,7 +859,7 @@ impl RedbOperationalPorts {
         let existing_id = indexed.unwrap_or_else(|| instance.saga_id());
         let existing_instance = match mem_state.sagas_by_id.get(&existing_id) {
             Some(cached) => Some(cached.clone()),
-            None => Self::read_saga_in_write(access, existing_id)?,
+            None => Self::read_saga_in_write(access, existing_id, format)?,
         };
         if let Some(existing) = existing_instance {
             if existing.database_id() == instance.database_id()
@@ -769,14 +898,15 @@ impl RedbOperationalPorts {
         access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
         expected: SagaCompareExpectedV1,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
+        format: SagaRowFormatV1,
         mutation_count: &mut usize,
     ) -> Result<Option<SagaCasOutcomeV1>, StorageError> {
         let saga_id = next.saga_id();
         let current = if let Some(cached) = mem_state.sagas_by_id.get(&saga_id).cloned() {
             Some(cached)
         } else {
-            Self::read_saga_in_write(access, saga_id)?
+            Self::read_saga_in_write(access, saga_id, format)?
         };
         let Some(current) = current else {
             return Ok(Some(SagaCasOutcomeV1::Conflict(None)));
@@ -808,15 +938,16 @@ impl RedbOperationalPorts {
         access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
         expected_revision: SagaRevision,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
         candidates: &IdempotencyLookupCandidatesV1,
+        format: SagaRowFormatV1,
         mutation_count: &mut usize,
     ) -> Result<Option<SagaDropPendingOutcomeV1>, StorageError> {
         let saga_id = next.saga_id();
         let current = if let Some(cached) = mem_state.sagas_by_id.get(&saga_id).cloned() {
             Some(cached)
         } else {
-            Self::read_saga_in_write(access, saga_id)?
+            Self::read_saga_in_write(access, saga_id, format)?
         };
         let Some(current) = current else {
             return Ok(Some(SagaDropPendingOutcomeV1::Conflict(None)));
@@ -862,13 +993,14 @@ impl RedbOperationalPorts {
     fn apply_claim_due_in_tx(
         access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
+        format: SagaRowFormatV1,
         owner_id: [u8; 16],
         now: Timestamp,
         lease_expires_at: Timestamp,
         max_claims: usize,
         cursor_partition_hash: u64,
         mutation_count: &mut usize,
-    ) -> Result<Option<Vec<StoredSagaInstanceV1>>, StorageError> {
+    ) -> Result<Option<Vec<StoredSagaInstanceV2>>, StorageError> {
         let claim_budget = max_claims.min(MAX_GROUPED_WRITE_TRANSITIONS - *mutation_count);
         if claim_budget == 0 {
             return Ok(None);
@@ -882,7 +1014,7 @@ impl RedbOperationalPorts {
             let current = if let Some(cached) = mem_state.sagas_by_id.get(&saga_id).cloned() {
                 Some(cached)
             } else {
-                Self::read_saga_in_write(access, saga_id)?
+                Self::read_saga_in_write(access, saga_id, format)?
             };
             let Some(current) = current else {
                 continue;
@@ -910,10 +1042,11 @@ impl RedbOperationalPorts {
     fn read_saga_in_write(
         access: &RedbWriteAccess,
         id: SagaId,
-    ) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
+        format: SagaRowFormatV1,
+    ) -> Result<Option<StoredSagaInstanceV2>, StorageError> {
         access
             .read_command_value(SAGA_TABLE, id.as_bytes())?
-            .map(|value| decode_saga_row_if_present(id.as_bytes(), &value))
+            .map(|value| decode_saga_row_for_format(id.as_bytes(), &value, format))
             .transpose()
             .map(Option::flatten)
     }
@@ -921,7 +1054,7 @@ impl RedbOperationalPorts {
     fn stage_saga(
         access: &RedbWriteAccess,
         mem_state: &mut SagaMemoryState,
-        instance: &StoredSagaInstanceV1,
+        instance: &StoredSagaInstanceV2,
         mutation_count: &mut usize,
     ) -> Result<bool, StorageError> {
         if *mutation_count == MAX_GROUPED_WRITE_TRANSITIONS {
@@ -939,7 +1072,7 @@ impl RedbOperationalPorts {
         }
         let prior = access.read_command_value(SAGA_TABLE, key)?;
         if let Some(prior) = prior.as_deref()
-            && decode_saga_row_if_present(key, prior)?.is_none()
+            && decode_saga_row_for_format(key, prior, instance.row_format())?.is_none()
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
@@ -951,11 +1084,11 @@ impl RedbOperationalPorts {
     }
 
     fn build_claimed_saga_instance(
-        current: &StoredSagaInstanceV1,
+        current: &StoredSagaInstanceV2,
         owner_id: [u8; 16],
         now: Timestamp,
         lease_expires_at: Timestamp,
-    ) -> Result<StoredSagaInstanceV1, StorageError> {
+    ) -> Result<StoredSagaInstanceV2, StorageError> {
         let next_revision = current
             .revision()
             .checked_next()
@@ -979,38 +1112,15 @@ impl RedbOperationalPorts {
             other => other,
         };
         let lease = SagaLeaseStateV1::new(owner_id, next_fencing, lease_expires_at);
-        StoredSagaInstanceV1::new(
-            current.saga_id(),
-            current.database_id(),
-            current.environment().clone(),
-            current.tenant_scope().clone(),
-            current.contract_lineage().clone(),
-            current.contract_version(),
-            current.contract_bundle_hash(),
-            current.saga_plan_hash(),
-            current.saga_name().to_owned(),
-            current.execution_role().to_owned(),
-            current.delegated_actor_id().clone(),
-            current.partition_hash(),
-            current.caller_idempotency_key().clone(),
-            current.retained_authority().clone(),
-            next_revision,
-            next_fencing,
-            next_status,
-            current.current_step_index(),
-            current.cancel_requested(),
-            current.retry_count(),
-            current.next_wakeup_at(),
-            Some(lease),
-            current.saga_input_bytes().to_vec(),
-            current.pending_invocation().cloned(),
-            current.step_ledger().to_vec(),
-            current.terminal_outcome().cloned(),
-            current.diagnostic_reason().map(str::to_owned),
-            current.created_at(),
-            now,
-        )
-        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
+        let mut parts = current.to_parts();
+        parts.revision = next_revision;
+        parts.fencing_token = next_fencing;
+        parts.lifecycle_status = next_status;
+        parts.lease = Some(lease);
+        parts.updated_at = now;
+        parts
+            .build()
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
     }
 
     fn has_due_saga_candidate(&self, now: Timestamp) -> Result<bool, StorageError> {
@@ -1094,8 +1204,26 @@ impl RedbOperationalPorts {
 pub(crate) fn read_saga_in_write_access(
     access: &RedbWriteAccess,
     id: SagaId,
-) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
-    RedbOperationalPorts::read_saga_in_write(access, id)
+    format: SagaRowFormatV1,
+) -> Result<Option<StoredSagaInstanceV2>, StorageError> {
+    RedbOperationalPorts::read_saga_in_write(access, id, format)
+}
+
+/// Returns `row` in the store's layout. A row the service built from a row
+/// the store returned already carries it; a freshly admitted row is stamped
+/// with it. A row that cannot be held in the store's layout (a pin, stuck
+/// reason or abandon record for a V1 store, an unpinned ledger entry for a V2
+/// store) is an invariant violation, never silently reduced.
+fn in_store_format(
+    row: &StoredSagaInstanceV2,
+    format: SagaRowFormatV1,
+) -> Result<StoredSagaInstanceV2, StorageError> {
+    if row.row_format() == format {
+        return Ok(row.clone());
+    }
+    row.clone()
+        .with_row_format(format)
+        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -1109,8 +1237,8 @@ impl RedbOperationalPorts {
 }
 
 fn saga_inputs_match_for_idempotent_replay(
-    existing: &StoredSagaInstanceV1,
-    candidate: &StoredSagaInstanceV1,
+    existing: &StoredSagaInstanceV2,
+    candidate: &StoredSagaInstanceV2,
 ) -> bool {
     if existing.saga_input_bytes() == candidate.saga_input_bytes() {
         return true;
@@ -1142,7 +1270,7 @@ fn saga_inputs_match_for_idempotent_replay(
 impl SagaCoordinationRepository for RedbOperationalPorts {
     fn admit_or_get_saga(
         &self,
-        instance: &StoredSagaInstanceV1,
+        instance: &StoredSagaInstanceV2,
     ) -> Result<SagaAdmissionStorageOutcomeV1, StorageError> {
         if instance.revision() != riffdb_types::SagaRevision::first()
             || instance.fencing_token() != riffdb_types::SagaFencingToken::first()
@@ -1159,7 +1287,7 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
         }
     }
 
-    fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
+    fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV2>, StorageError> {
         let coord = self.saga_coordinator();
         {
             let guard = coord
@@ -1185,7 +1313,7 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
     fn compare_and_swap_saga(
         &self,
         expected: SagaCompareExpectedV1,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
     ) -> Result<SagaCasOutcomeV1, StorageError> {
         if next.revision() <= expected.revision() {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -1206,7 +1334,7 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
     fn drop_pending_saga_step_if_no_terminal(
         &self,
         expected_revision: SagaRevision,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
         candidates: &IdempotencyLookupCandidatesV1,
     ) -> Result<SagaDropPendingOutcomeV1, StorageError> {
         // The replacement must be the dropped successor and nothing else: no
@@ -1242,7 +1370,7 @@ impl SagaCoordinationRepository for RedbOperationalPorts {
         lease_expires_at: Timestamp,
         max_claims: usize,
         cursor_partition_hash: u64,
-    ) -> Result<Vec<StoredSagaInstanceV1>, StorageError> {
+    ) -> Result<Vec<StoredSagaInstanceV2>, StorageError> {
         if max_claims == 0 {
             return Ok(Vec::new());
         }
@@ -1280,7 +1408,7 @@ mod tests {
         ActorId, ActorKind, ApplicationInstallationCampaignId, ApplicationInstallationPlanHash,
         Audience, CapabilityId, ContractBundleHash, ContractLineage, ContractVersion, DatabaseId,
         Environment, IdempotencyKey, PlanHash, SagaFencingToken, SagaId, SagaLifecycleStatusV1,
-        SagaRetainedAuthorityV1, SagaRevision, StoredSagaInstanceV1, TenantScope, Timestamp,
+        SagaRetainedAuthorityV1, SagaRevision, StoredSagaInstanceV2, TenantScope, Timestamp,
         format_saga_delegated_actor_id,
     };
 
@@ -1314,7 +1442,7 @@ mod tests {
         idempotency_key: &str,
         partition_hash: u64,
         input_bytes: Vec<u8>,
-    ) -> StoredSagaInstanceV1 {
+    ) -> StoredSagaInstanceV2 {
         let lineage = ContractLineage::new("OrderDesk").expect("lineage");
         let delegated = format_saga_delegated_actor_id(&lineage, "PlaceOrder", "CheckoutService")
             .expect("delegated");
@@ -1328,7 +1456,7 @@ mod tests {
             TenantScope::Global,
             now,
         );
-        StoredSagaInstanceV1::new(
+        StoredSagaInstanceV2::new(
             SagaId::from_bytes(uuid(seed)).expect("saga_id"),
             DatabaseId::from_bytes(uuid(1)).expect("db"),
             Environment::new("prod").expect("env"),
@@ -1438,7 +1566,7 @@ mod tests {
         let stale_expected =
             SagaCompareExpectedV1::fenced(claimed[0].revision(), SagaFencingToken::first());
         let mut next = claimed[0].clone();
-        next = StoredSagaInstanceV1::new(
+        next = StoredSagaInstanceV2::new(
             next.saga_id(),
             next.database_id(),
             next.environment().clone(),
@@ -1540,7 +1668,7 @@ mod tests {
                 IdempotencyKey::new("saga-step:018f:0:forward").unwrap(),
             )
             .unwrap();
-            let active_prepared = StoredSagaInstanceV1::new(
+            let active_prepared = StoredSagaInstanceV2::new(
                 claimed[0].saga_id(),
                 claimed[0].database_id(),
                 claimed[0].environment().clone(),
@@ -1600,7 +1728,7 @@ mod tests {
                 vec![1, 2],
             )
             .unwrap();
-            let terminal_completed = StoredSagaInstanceV1::new(
+            let terminal_completed = StoredSagaInstanceV2::new(
                 base_terminal.saga_id(),
                 base_terminal.database_id(),
                 base_terminal.environment().clone(),
@@ -1758,7 +1886,7 @@ mod tests {
 
         let mut index = SagaIndexState::empty();
         // Below MAX_SAGA_RETRY_COUNT_V1 (7 < 8): auto-claimable.
-        let retry_7 = StoredSagaInstanceV1::new(
+        let retry_7 = StoredSagaInstanceV2::new(
             base.saga_id(),
             base.database_id(),
             base.environment().clone(),
@@ -1798,7 +1926,7 @@ mod tests {
         );
 
         // At MAX_SAGA_RETRY_COUNT_V1 (8): automatic claiming stops while pending_invocation remains intact.
-        let retry_8 = StoredSagaInstanceV1::new(
+        let retry_8 = StoredSagaInstanceV2::new(
             base.saga_id(),
             base.database_id(),
             base.environment().clone(),
@@ -1837,7 +1965,7 @@ mod tests {
         assert!(retry_8.lifecycle_status().is_resumable());
 
         // Explicit resume resets retry_count to 0 and makes the exact pending invocation claimable again.
-        let resumed = StoredSagaInstanceV1::new(
+        let resumed = StoredSagaInstanceV2::new(
             base.saga_id(),
             base.database_id(),
             base.environment().clone(),

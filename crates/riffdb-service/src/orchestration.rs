@@ -1876,6 +1876,33 @@ impl RiffDbServiceInner {
         result.map_err(|_| PublicError::storage_unavailable().into())
     }
 
+    /// Appends one standalone audit phase of an operator saga administration
+    /// (`ADR-0381` decision 9). A terminal phase ignores late cancellation.
+    pub(crate) async fn append_saga_administration_audit(
+        &self,
+        context: &RequestContext,
+        operation: ServiceOperationV1,
+        phase: ServiceAuditPhaseV1,
+        targets: ServiceAuditTargetsV1,
+    ) -> ServiceResult<()> {
+        let control_mode = if phase == ServiceAuditPhaseV1::Started {
+            AuditAppendControl::Invocation
+        } else {
+            AuditAppendControl::Terminal
+        };
+        self.append_audit(
+            context,
+            operation,
+            phase,
+            targets,
+            None,
+            ServiceAuditLinkV1::None,
+            control_mode,
+        )
+        .await
+        .map_err(|_| PublicError::storage_unavailable().into())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn append_audit(
         &self,

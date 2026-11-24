@@ -47,7 +47,7 @@ impl ApplicationInstallationCampaignRepository for RedbOperationalPorts {
             return Ok(None);
         };
         let campaign = decode_row(campaign_id.as_bytes(), value.value())?;
-        if riffdb_storage_api::is_encoded_saga_instance_v1(campaign.canonical_state()) {
+        if riffdb_types::is_encoded_saga_instance(campaign.canonical_state()) {
             return Ok(None);
         }
         Ok(Some(campaign))
@@ -58,9 +58,9 @@ impl ApplicationInstallationCampaignRepository for RedbOperationalPorts {
         expected: Option<&StoredApplicationInstallationCampaignV1>,
         replacement: &StoredApplicationInstallationCampaignV1,
     ) -> Result<ApplicationInstallationCampaignWriteResultV1, StorageError> {
-        if riffdb_storage_api::is_encoded_saga_instance_v1(replacement.canonical_state())
+        if riffdb_types::is_encoded_saga_instance(replacement.canonical_state())
             || expected.is_some_and(|expected| {
-                riffdb_storage_api::is_encoded_saga_instance_v1(expected.canonical_state())
+                riffdb_types::is_encoded_saga_instance(expected.canonical_state())
                     || expected.campaign_id() != replacement.campaign_id()
                     || expected.contract_lineage() != replacement.contract_lineage()
                     || expected.plan_hash() != replacement.plan_hash()
@@ -87,7 +87,7 @@ impl ApplicationInstallationCampaignRepository for RedbOperationalPorts {
             .transpose()?;
         if current
             .as_ref()
-            .is_some_and(|c| riffdb_storage_api::is_encoded_saga_instance_v1(c.canonical_state()))
+            .is_some_and(|c| riffdb_types::is_encoded_saga_instance(c.canonical_state()))
         {
             drop(table);
             access.abort()?;

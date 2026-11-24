@@ -27,7 +27,8 @@ pub use primary_fence::{
 
 use riffdb_auth::{
     AuthenticatedPrincipal, CurrentCapability, CurrentCapabilityActivity,
-    CurrentCapabilityResolver, SagaExecutionDelegation, SagaStepAuthority,
+    CurrentCapabilityResolver, SagaCompensationAuthority, SagaCompensationResolution,
+    SagaExecutionDelegation, SagaStepAuthority,
 };
 use riffdb_types::{
     ActorId, ActorKind, ApplicationExportSelectionV1, Audience, CapabilityApplicationExportScopeV1,
@@ -581,6 +582,89 @@ where
         }
     }
 
+    /// Authorizes one compensating saga step under the capability pinned on
+    /// the step it undoes (`ADR-0381` decision 3).
+    ///
+    /// The resolver loads the saga row and the pinned capability record and
+    /// checks the row half. This method checks the rest against that stored
+    /// record: the request is the stored compensating command of the saga's
+    /// lineage; the pinned grant holds `ExecuteSaga` for this lineage and saga
+    /// (an approval requirement never applies to a compensation) in the
+    /// saga's tenant; and tenant, partition scope and row policy pass,
+    /// evaluated with the binding of the pinned revision. The capability's
+    /// lifecycle and expiry are not read, and the role-wide command allowance
+    /// forward steps use plays no part.
+    pub fn authorize_saga_compensation(
+        &self,
+        authority: &SagaCompensationAuthority,
+        request: OperationRequest,
+    ) -> Result<Decision, AuthorizationError> {
+        let deny = |code: PolicyCode| {
+            self.telemetry
+                .record(AuthorizationTelemetryEvent::Denied(code.into()));
+            Ok(Decision::Deny(code))
+        };
+        if request.operation() != ServiceOperationV1::ExecuteCommand {
+            return deny(PolicyCode::DelegationExceedsAuthority);
+        }
+        let resolution = self
+            .resolver
+            .resolve_saga_compensation(authority)
+            .map_err(|_| {
+                self.telemetry.record(AuthorizationTelemetryEvent::Defect(
+                    AuthorizationDefect::CurrentCapabilityUnavailable,
+                ));
+                AuthorizationError::CurrentCapabilityUnavailable
+            })?;
+        let pinned = resolution.pinned();
+        let row_policy_authority = match (
+            pinned.row_policy_principal_binding(),
+            pinned.grant().internal_row_policy(),
+        ) {
+            (None, None) => None,
+            (Some(Ok(principal)), Some(grant)) => {
+                Some(AuthorizedRowPolicyAuthority::new(principal, grant.clone()))
+            }
+            (Some(Err(_)), Some(_)) | (None, Some(_)) | (Some(_), None) => {
+                self.telemetry.record(AuthorizationTelemetryEvent::Defect(
+                    AuthorizationDefect::CurrentCapabilityUnavailable,
+                ));
+                return Err(AuthorizationError::CurrentCapabilityUnavailable);
+            }
+        };
+        let current_facts = CurrentFacts::from(pinned);
+        match evaluate_saga_compensation(
+            &resolution,
+            &current_facts,
+            self.expected_database_id,
+            &self.expected_environment,
+            &request,
+        ) {
+            Ok(obligations) => {
+                let identity = CurrentAuthorizationIdentity::new(
+                    current_facts.capability_id,
+                    current_facts.revision,
+                    resolution.delegated_actor_id().clone(),
+                    current_facts.actor_kind,
+                    current_validity(&current_facts),
+                    unique_application_role_hash(&current_facts.grant),
+                    current_facts.grant.partition_scope() == &PartitionScopeV1::All,
+                )
+                .for_saga_step(authority.step_fence());
+                let mut proof = AuthorizedOperation::new(
+                    self.expected_database_id,
+                    self.expected_environment.clone(),
+                    request,
+                    obligations,
+                    identity,
+                );
+                proof.bind_row_policy_authority(row_policy_authority);
+                Ok(Decision::Allow(Box::new(proof)))
+            }
+            Err(code) => deny(code),
+        }
+    }
+
     fn prepare_capability_mutation(
         &self,
         principal: &PrincipalFacts,
@@ -976,7 +1060,31 @@ fn evaluate(
         now,
         request,
     )?;
+    let delegated_saga_command = principal.saga_delegation.is_some()
+        && matches!(
+            request.operation(),
+            ServiceOperationV1::ExecuteCommand
+                | ServiceOperationV1::ResolveCommandOutcome
+                | ServiceOperationV1::RecoverCommandOutcome
+        );
+    evaluate_grant(
+        &principal.principal_id,
+        current,
+        request,
+        delegated_saga_command,
+    )
+}
 
+/// The request-shaped half of evaluation, over an already validated
+/// capability: permission (unless the command is a delegated saga step,
+/// authorised by its saga permission instead), tenant, partition, field and
+/// row checks.
+fn evaluate_grant(
+    principal_id: &ActorId,
+    current: &CurrentFacts,
+    request: &OperationRequest,
+    delegated_saga_command: bool,
+) -> Result<Obligations, PolicyCode> {
     // WP-572 staged rollout: V4 can be persisted and reloaded before any
     // protected surface is enabled. Each arm is removed only when that surface
     // consumes the transaction-current policy authority before disclosure or
@@ -987,13 +1095,6 @@ fn evaluate(
         return Err(PolicyCode::MissingPermission);
     }
 
-    let delegated_saga_command = principal.saga_delegation.is_some()
-        && matches!(
-            request.operation(),
-            ServiceOperationV1::ExecuteCommand
-                | ServiceOperationV1::ResolveCommandOutcome
-                | ServiceOperationV1::RecoverCommandOutcome
-        );
     if !delegated_saga_command && let Some(requirement) = request.permission_requirement() {
         match check_permission(&current.grant, &requirement) {
             PermissionCheck::Missing => return Err(PolicyCode::MissingPermission),
@@ -1043,7 +1144,7 @@ fn evaluate(
     let effective_tenant_scope =
         authorize_tenant(current.grant.tenant_scope(), request.tenant_requirement())?;
     if let Some(owner) = request.outcome_owner_requirement() {
-        if owner.principal_id != &principal.principal_id {
+        if owner.principal_id != principal_id {
             return Err(PolicyCode::MissingPermission);
         }
         if owner.tenant_scope != &effective_tenant_scope {
@@ -1306,6 +1407,40 @@ fn validate_current_for_operation(
         ServiceOperationV1::GetActiveContract | ServiceOperationV1::DescribeContract => Ok(()),
         _ => Err(PolicyCode::DelegationExceedsAuthority),
     }
+}
+
+/// The grant half of `ADR-0381` decision 3 over the pinned capability's
+/// stored record. Lifecycle and the validity window are deliberately absent.
+fn evaluate_saga_compensation(
+    resolution: &SagaCompensationResolution,
+    pinned: &CurrentFacts,
+    expected_database_id: DatabaseId,
+    expected_environment: &Environment,
+    request: &OperationRequest,
+) -> Result<Obligations, PolicyCode> {
+    if pinned.database_id != expected_database_id
+        || &pinned.environment != expected_environment
+        || pinned.grant.tenant_scope() != resolution.tenant_scope()
+    {
+        return Err(PolicyCode::InactiveOrStaleCapability);
+    }
+    match request.permission_requirement() {
+        Some(crate::operation::PermissionRequirement::Exact(
+            CapabilityPermissionV1::InvokeCommand(lineage, command_id),
+        )) if &lineage == resolution.contract_lineage()
+            && command_id == resolution.command_id() => {}
+        _ => return Err(PolicyCode::DelegationExceedsAuthority),
+    }
+    let saga_name = riffdb_types::SagaName::new(resolution.saga_name())
+        .map_err(|_| PolicyCode::DelegationExceedsAuthority)?;
+    let saga_requirement = crate::operation::PermissionRequirement::Exact(
+        CapabilityPermissionV1::ExecuteSaga(resolution.contract_lineage().clone(), saga_name),
+    );
+    // Approval is never required for a compensation (decision 3).
+    if check_permission(&pinned.grant, &saga_requirement) == PermissionCheck::Missing {
+        return Err(PolicyCode::MissingPermission);
+    }
+    evaluate_grant(resolution.delegated_actor_id(), pinned, request, true)
 }
 
 fn authorize_tenant(

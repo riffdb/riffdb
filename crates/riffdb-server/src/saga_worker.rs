@@ -17,7 +17,7 @@ use riffdb_storage_api::{SagaCoordinationRepository, StorageError, StorageErrorK
 use riffdb_types::{
     DatabaseId, Environment, PendingStepInvocationV1, SagaAdmissionStorageOutcomeV1,
     SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaId, SagaRevision,
-    StoredSagaInstanceV1, Timestamp,
+    StoredSagaInstanceV2, Timestamp,
 };
 use tokio::sync::Notify;
 
@@ -92,15 +92,15 @@ impl fmt::Debug for SagaWorkNotification {
 
 /// Bounded blocking adapter over authoritative saga coordination storage.
 pub(crate) struct ServerSagaCoordinator {
-    admit: BlockingPortExecutor<StoredSagaInstanceV1, SagaAdmissionStorageOutcomeV1, SagaPortError>,
-    read: BlockingPortExecutor<SagaId, Option<StoredSagaInstanceV1>, SagaPortError>,
+    admit: BlockingPortExecutor<StoredSagaInstanceV2, SagaAdmissionStorageOutcomeV1, SagaPortError>,
+    read: BlockingPortExecutor<SagaId, Option<StoredSagaInstanceV2>, SagaPortError>,
     cas: BlockingPortExecutor<
-        (SagaCompareExpectedV1, StoredSagaInstanceV1),
+        (SagaCompareExpectedV1, StoredSagaInstanceV2),
         SagaCasOutcomeV1,
         SagaPortError,
     >,
     drop_pending: BlockingPortExecutor<
-        (SagaRevision, StoredSagaInstanceV1, PendingStepInvocationV1),
+        (SagaRevision, StoredSagaInstanceV2, PendingStepInvocationV1),
         SagaDropPendingOutcomeV1,
         SagaPortError,
     >,
@@ -130,7 +130,7 @@ impl ServerSagaCoordinator {
             drop_pending: driver.executor(move |request| {
                 let (expected_revision, next, pending): (
                     SagaRevision,
-                    StoredSagaInstanceV1,
+                    StoredSagaInstanceV2,
                     PendingStepInvocationV1,
                 ) = request;
                 // The same bounded candidate set the writer rechecks for the
@@ -178,7 +178,7 @@ impl ServerSagaCoordinator {
 impl SagaCoordinationPort for ServerSagaCoordinator {
     fn admit_or_get_saga(
         &self,
-        candidate: StoredSagaInstanceV1,
+        candidate: StoredSagaInstanceV2,
         control: &RequestControl,
     ) -> PortFuture<'_, SagaAdmissionStorageOutcomeV1, SagaPortError> {
         let permit = self.admit.reserve(control);
@@ -197,7 +197,7 @@ impl SagaCoordinationPort for ServerSagaCoordinator {
         &self,
         saga_id: SagaId,
         control: &RequestControl,
-    ) -> PortFuture<'_, Option<StoredSagaInstanceV1>, SagaPortError> {
+    ) -> PortFuture<'_, Option<StoredSagaInstanceV2>, SagaPortError> {
         let permit = self.read.reserve(control);
         Box::pin(async move {
             let permit = permit.map_err(|_| SagaPortError::Unavailable)?;
@@ -213,7 +213,7 @@ impl SagaCoordinationPort for ServerSagaCoordinator {
     fn compare_and_swap_saga(
         &self,
         expected: SagaCompareExpectedV1,
-        replacement: StoredSagaInstanceV1,
+        replacement: StoredSagaInstanceV2,
         control: &RequestControl,
     ) -> PortFuture<'_, SagaCasOutcomeV1, SagaPortError> {
         let permit = self.cas.reserve(control);
@@ -231,7 +231,7 @@ impl SagaCoordinationPort for ServerSagaCoordinator {
     fn drop_pending_if_no_terminal(
         &self,
         expected_revision: SagaRevision,
-        next: StoredSagaInstanceV1,
+        next: StoredSagaInstanceV2,
         pending: PendingStepInvocationV1,
         control: &RequestControl,
     ) -> PortFuture<'_, SagaDropPendingOutcomeV1, SagaPortError> {

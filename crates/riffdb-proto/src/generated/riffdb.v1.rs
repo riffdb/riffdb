@@ -1241,6 +1241,47 @@ pub mod cancel_application_reimport_response {
         Found(super::ApplicationReimportOperation),
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AbandonSagaRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub saga_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub reason: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AbandonedSaga {
+    #[prost(bytes = "vec", tag = "1")]
+    pub saga_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub revision: u64,
+    #[prost(string, tag = "3")]
+    pub operator_principal_id: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "4")]
+    pub operator_capability_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "5")]
+    pub reason: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "6")]
+    pub abandoned_at: ::core::option::Option<Timestamp>,
+    #[prost(uint32, repeated, tag = "7")]
+    pub uncompensated_steps: ::prost::alloc::vec::Vec<u32>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AbandonSagaResponse {
+    #[prost(oneof = "abandon_saga_response::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<abandon_saga_response::Result>,
+}
+/// Nested message and enum types in `AbandonSagaResponse`.
+pub mod abandon_saga_response {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        NotFound(super::Unit),
+        #[prost(message, tag = "2")]
+        Abandoned(super::AbandonedSaga),
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum PreBootstrapLifecycle {

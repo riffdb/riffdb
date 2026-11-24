@@ -1417,11 +1417,17 @@ impl CatalogAdministrationRepository for RedbOperationalPorts {
             && new_floor > current_floor
         {
             let database_id = read_database_id(transaction)?;
+            let saga_format = crate::saga::saga_row_format_from_meta(
+                &transaction
+                    .open_table(crate::layout::META)
+                    .map_err(table_error)?,
+            )?;
             let campaigns = transaction
                 .open_table(APPLICATION_INSTALLATION_CAMPAIGNS)
                 .map_err(table_error)?;
             if crate::saga::has_non_terminal_saga_before_version(
                 &campaigns,
+                saga_format,
                 database_id,
                 requested.lineage(),
                 new_floor,
@@ -2474,7 +2480,7 @@ impl CapabilityReader for RedbOperationalPorts {
     fn read_saga_for_authority(
         &self,
         saga_id: riffdb_storage_api::SagaId,
-    ) -> Result<Option<riffdb_storage_api::StoredSagaInstanceV1>, StorageError> {
+    ) -> Result<Option<riffdb_storage_api::StoredSagaInstanceV2>, StorageError> {
         riffdb_storage_api::SagaCoordinationRepository::read_saga(self, saga_id)
     }
 }

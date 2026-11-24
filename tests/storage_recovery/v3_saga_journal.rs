@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn saga_instance(revision: riffdb_types::SagaRevision) -> riffdb_types::StoredSagaInstanceV1 {
+fn saga_instance(revision: riffdb_types::SagaRevision) -> riffdb_types::StoredSagaInstanceV2 {
     saga_with_state(0x22, "order-1", revision, false)
 }
 
@@ -11,11 +11,11 @@ fn saga_with_state(
     idempotency_key: &str,
     revision: riffdb_types::SagaRevision,
     terminal: bool,
-) -> riffdb_types::StoredSagaInstanceV1 {
+) -> riffdb_types::StoredSagaInstanceV2 {
     use riffdb_types::{
         ContractBundleHash, ContractLineage, ContractVersion, IdempotencyKey, PlanHash,
         SagaFencingToken, SagaId, SagaLifecycleStatusV1, SagaRetainedAuthorityV1,
-        SagaTerminalOutcomeRecordV1, StoredSagaInstanceV1, format_saga_delegated_actor_id,
+        SagaTerminalOutcomeRecordV1, StoredSagaInstanceV2, format_saga_delegated_actor_id,
     };
 
     let lineage = ContractLineage::new("OrderDesk").unwrap();
@@ -29,7 +29,7 @@ fn saga_with_state(
         TenantScope::Global,
         now,
     );
-    StoredSagaInstanceV1::new(
+    StoredSagaInstanceV2::new(
         SagaId::from_bytes(uuid_bytes(id_seed)).unwrap(),
         database_id(),
         Environment::new("prod").unwrap(),

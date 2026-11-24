@@ -360,6 +360,16 @@ pub trait CurrentPolicyPort: Send + Sync {
         Err(AuthorizationError::CurrentCapabilityUnavailable)
     }
 
+    /// Loads the saga row and the capability pinned on the step a compensation
+    /// undoes and decides one compensating step (`ADR-0381` decision 3).
+    fn authorize_saga_compensation(
+        &self,
+        _authority: &riffdb_auth::SagaCompensationAuthority,
+        _request: OperationRequest,
+    ) -> Result<Decision, AuthorizationError> {
+        Err(AuthorizationError::CurrentCapabilityUnavailable)
+    }
+
     /// Reloads current capability state, samples fresh authorization time, and decides
     /// from a borrowed request without cloning when a warm policy cache hit can answer.
     fn authorize_borrowed(
@@ -488,6 +498,14 @@ where
         request: OperationRequest,
     ) -> Result<Decision, AuthorizationError> {
         CurrentAuthorizer::authorize_saga_step(self, authority, request)
+    }
+
+    fn authorize_saga_compensation(
+        &self,
+        authority: &riffdb_auth::SagaCompensationAuthority,
+        request: OperationRequest,
+    ) -> Result<Decision, AuthorizationError> {
+        CurrentAuthorizer::authorize_saga_compensation(self, authority, request)
     }
 
     fn authorize_application_export(

@@ -57,7 +57,7 @@ use riffdb_types::{
     CapabilityPermissionKindV1, ContractLineage, EntityKeyBuilder, Environment, FieldId, RequestId,
     SagaCompareExpectedV1, SagaId, SagaLifecycleStatusV1, SagaStepDirectionV1,
     SagaStepEffectDispositionV1, ServiceAuditTargetV1, ServiceAuditTargetsV1, ServiceIngressKindV1,
-    StoredSagaInstanceV1, TenantScope, Timestamp, derive_saga_step_idempotency_key,
+    StoredSagaInstanceV2, TenantScope, Timestamp, derive_saga_step_idempotency_key,
 };
 
 use crate::auth_adapters::{
@@ -1215,7 +1215,7 @@ async fn run_crash_after_step_commit_before_advance_recovers(default_group: bool
     )
     .unwrap();
 
-    let prepared_a = StoredSagaInstanceV1::new(
+    let prepared_a = StoredSagaInstanceV2::new(
         claimed_a.saga_id(),
         claimed_a.database_id(),
         claimed_a.environment().clone(),
@@ -2469,7 +2469,7 @@ async fn admit_checkout_without_await(
     );
 }
 
-fn stored_saga(server: &SagaTestServer, saga_id: SagaId) -> StoredSagaInstanceV1 {
+fn stored_saga(server: &SagaTestServer, saga_id: SagaId) -> StoredSagaInstanceV2 {
     server
         .real
         .storage
@@ -2496,7 +2496,7 @@ fn prepare_reserve_step_as_worker(
     server: &SagaTestServer,
     saga_id: SagaId,
     quantity: u64,
-) -> StoredSagaInstanceV1 {
+) -> StoredSagaInstanceV2 {
     let now = Timestamp::new(ISSUED_SECONDS + 10, 0).unwrap();
     let lease_expires_at = Timestamp::new(ISSUED_SECONDS + 40, 0).unwrap();
     let claimed = server
@@ -2572,14 +2572,14 @@ fn prepare_reserve_step_as_worker(
 }
 
 fn restated_saga(
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
     status: SagaLifecycleStatusV1,
     lease: Option<riffdb_types::SagaLeaseStateV1>,
     pending: Option<riffdb_types::PendingStepInvocationV1>,
     diagnostic: Option<String>,
     now: Timestamp,
-) -> StoredSagaInstanceV1 {
-    StoredSagaInstanceV1::new(
+) -> StoredSagaInstanceV2 {
+    StoredSagaInstanceV2::new(
         current.saga_id(),
         current.database_id(),
         current.environment().clone(),
@@ -2617,8 +2617,8 @@ fn restated_saga(
 /// state a recovering worker leaves when step authorization is denied.
 fn mark_prepared_step_blocked_authority(
     server: &SagaTestServer,
-    prepared: &StoredSagaInstanceV1,
-) -> StoredSagaInstanceV1 {
+    prepared: &StoredSagaInstanceV2,
+) -> StoredSagaInstanceV2 {
     let blocked = restated_saga(
         prepared,
         SagaLifecycleStatusV1::BlockedAuthority,
@@ -3015,7 +3015,7 @@ async fn superseded_executors_step_is_refused_by_the_coordinator_and_the_claiman
     // Another executor claims the saga: next revision, next fencing token,
     // the same pending invocation.
     let now = Timestamp::new(ISSUED_SECONDS + 10, 0).unwrap();
-    let claimed = StoredSagaInstanceV1::new(
+    let claimed = StoredSagaInstanceV2::new(
         superseded.saga_id(),
         superseded.database_id(),
         superseded.environment().clone(),

@@ -2438,7 +2438,7 @@ fn inspect_table_row_from_bytes<O: EvidenceAuditReadOwnerV1>(
         // `inspect_structural_forward`, which owns the one-pass witness set.
         29 => inspect_event_consumer_row(transaction, context.database_id, key, value),
         30 => inspect_event_consumer_delivery_row(transaction, key, value),
-        31 => inspect_application_installation_campaign_row(key, value),
+        31 => inspect_application_installation_campaign_row(transaction, key, value),
         32 => {
             crate::application_export_ledger::inspect_head(transaction, key, value).map(|()| None)
         }
@@ -2467,6 +2467,7 @@ fn inspect_history_tombstone_row(
 }
 
 fn inspect_application_installation_campaign_row(
+    transaction: &ReadTransaction,
     key: &[u8],
     value: &[u8],
 ) -> Result<Option<StructuralFinding>, StorageError> {
@@ -2477,11 +2478,22 @@ fn inspect_application_installation_campaign_row(
     if key != campaign.campaign_id().as_bytes() {
         return Err(corrupt());
     }
-    if riffdb_storage_api::is_encoded_saga_instance_v1(campaign.canonical_state()) {
-        let saga = riffdb_storage_api::StoredSagaInstanceV1::decode_canonical_bytes(
+    if riffdb_types::is_encoded_saga_instance(campaign.canonical_state()) {
+        // A V1 row on a catalog V3 store is the typed format refusal naming the
+        // offline conversion, never "not a saga" (`ADR-0381` decision 11).
+        let format = crate::saga::saga_row_format_from_meta(
+            &transaction.open_table(META).map_err(table_error)?,
+        )?;
+        let saga = match riffdb_storage_api::StoredSagaInstanceV2::decode_for_format(
             campaign.canonical_state(),
-        )
-        .map_err(|_| corrupt())?;
+            format,
+        ) {
+            Ok(saga) => saga,
+            Err(riffdb_types::SagaInstanceErrorV1::LegacyFormatRequiresConversion) => {
+                return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+            }
+            Err(_) => return Err(corrupt()),
+        };
         if saga.saga_id().as_bytes() != key
             || saga.contract_lineage() != campaign.contract_lineage()
             || saga.saga_plan_hash().as_bytes() != campaign.plan_hash().as_bytes()

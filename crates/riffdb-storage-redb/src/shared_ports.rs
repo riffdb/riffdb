@@ -46,7 +46,7 @@ use riffdb_types::{
     CommitSequence, ContractBundleHash, ContractLineage, ContractVersion, DefinitionFingerprint,
     EventId, FrontierPosition, ProjectionIdentity, ProvenanceId, QueryModuleHash,
     SagaAdmissionStorageOutcomeV1, SagaCasOutcomeV1, SagaCompareExpectedV1, SagaId,
-    StoredSagaInstanceV1, Timestamp,
+    StoredSagaInstanceV2, Timestamp,
 };
 
 use crate::store::{RedbOperationalPorts, SharedRedb};
@@ -1084,19 +1084,19 @@ impl riffdb_storage_api::ReactiveModuleRepository for RedbSharedPorts {
 impl SagaCoordinationRepository for RedbSharedPorts {
     fn admit_or_get_saga(
         &self,
-        instance: &StoredSagaInstanceV1,
+        instance: &StoredSagaInstanceV2,
     ) -> Result<SagaAdmissionStorageOutcomeV1, StorageError> {
         self.operational().admit_or_get_saga(instance)
     }
 
-    fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV1>, StorageError> {
+    fn read_saga(&self, saga_id: SagaId) -> Result<Option<StoredSagaInstanceV2>, StorageError> {
         self.operational().read_saga(saga_id)
     }
 
     fn compare_and_swap_saga(
         &self,
         expected: SagaCompareExpectedV1,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
     ) -> Result<SagaCasOutcomeV1, StorageError> {
         self.operational().compare_and_swap_saga(expected, next)
     }
@@ -1104,7 +1104,7 @@ impl SagaCoordinationRepository for RedbSharedPorts {
     fn drop_pending_saga_step_if_no_terminal(
         &self,
         expected_revision: riffdb_storage_api::SagaRevision,
-        next: &StoredSagaInstanceV1,
+        next: &StoredSagaInstanceV2,
         candidates: &riffdb_storage_api::IdempotencyLookupCandidatesV1,
     ) -> Result<riffdb_storage_api::SagaDropPendingOutcomeV1, StorageError> {
         self.operational().drop_pending_saga_step_if_no_terminal(
@@ -1121,7 +1121,7 @@ impl SagaCoordinationRepository for RedbSharedPorts {
         lease_expires_at: Timestamp,
         max_claims: usize,
         cursor_partition_hash: u64,
-    ) -> Result<Vec<StoredSagaInstanceV1>, StorageError> {
+    ) -> Result<Vec<StoredSagaInstanceV2>, StorageError> {
         self.operational().claim_due_sagas(
             owner_id,
             now,
@@ -1150,7 +1150,7 @@ impl CapabilityReader for RedbSharedPorts {
     fn read_saga_for_authority(
         &self,
         saga_id: riffdb_storage_api::SagaId,
-    ) -> Result<Option<riffdb_storage_api::StoredSagaInstanceV1>, StorageError> {
+    ) -> Result<Option<riffdb_storage_api::StoredSagaInstanceV2>, StorageError> {
         CapabilityReader::read_saga_for_authority(&self.operational(), saga_id)
     }
 }

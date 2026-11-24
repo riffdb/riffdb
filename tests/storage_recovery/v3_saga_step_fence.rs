@@ -13,7 +13,7 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     PendingStepInvocationV1, SagaFencingToken, SagaId, SagaLifecycleStatusV1, SagaRevision,
-    SagaStepDirectionV1, SagaStepFence, StoredSagaInstanceV1,
+    SagaStepDirectionV1, SagaStepFence, StoredSagaInstanceV2,
 };
 
 const PROFILES: [RedbCommitProfile; 2] = [RedbCommitProfile::Hardened, RedbCommitProfile::Standard];
@@ -56,7 +56,7 @@ fn saga_row(
     status: SagaLifecycleStatusV1,
     pending: Option<PendingStepInvocationV1>,
     cancel_requested: bool,
-) -> StoredSagaInstanceV1 {
+) -> StoredSagaInstanceV2 {
     let plan = plan();
     let now = Timestamp::new(1_700_000_000, 0).unwrap();
     let authority = riffdb_types::SagaRetainedAuthorityV1::new(
@@ -68,7 +68,7 @@ fn saga_row(
         TenantScope::Tenant(TenantId::new("tenant-a").unwrap()),
         now,
     );
-    StoredSagaInstanceV1::new(
+    StoredSagaInstanceV2::new(
         saga_id(),
         database_id(),
         Environment::new("test").unwrap(),
@@ -103,7 +103,7 @@ fn saga_row(
 }
 
 /// The saga as its executor leaves it with step 0 pending.
-fn running(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanceV1 {
+fn running(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanceV2 {
     saga_row(
         revision,
         token,
@@ -113,7 +113,7 @@ fn running(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanc
     )
 }
 
-fn blocked(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanceV1 {
+fn blocked(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanceV2 {
     saga_row(
         revision,
         token,
@@ -125,7 +125,7 @@ fn blocked(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanc
 
 /// What `cancel_saga` writes when it drops the blocked step: no invocation, a
 /// higher fencing token, and (no effectful step committed) `AbortedClean`.
-fn dropped(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanceV1 {
+fn dropped(revision: SagaRevision, token: SagaFencingToken) -> StoredSagaInstanceV2 {
     saga_row(
         revision,
         token,
@@ -163,7 +163,7 @@ fn gate_held(ports: &RedbOperationalPorts) -> bool {
 }
 
 /// Admits the saga at its first revision and token, with step 0 pending.
-fn admit_running(ports: &RedbOperationalPorts) -> StoredSagaInstanceV1 {
+fn admit_running(ports: &RedbOperationalPorts) -> StoredSagaInstanceV2 {
     let admitted = running(SagaRevision::first(), SagaFencingToken::first());
     assert_eq!(
         ports.admit_or_get_saga(&admitted).unwrap(),
@@ -175,7 +175,7 @@ fn admit_running(ports: &RedbOperationalPorts) -> StoredSagaInstanceV1 {
 fn swap(
     ports: &RedbOperationalPorts,
     expected: SagaCompareExpectedV1,
-    next: &StoredSagaInstanceV1,
+    next: &StoredSagaInstanceV2,
 ) {
     assert_eq!(
         ports.compare_and_swap_saga(expected, next).unwrap(),
@@ -184,7 +184,7 @@ fn swap(
 }
 
 /// A claim by another executor: the next revision and the next fencing token.
-fn claim(ports: &RedbOperationalPorts, current: &StoredSagaInstanceV1) -> StoredSagaInstanceV1 {
+fn claim(ports: &RedbOperationalPorts, current: &StoredSagaInstanceV2) -> StoredSagaInstanceV2 {
     let claimed = running(
         current.revision().checked_next().unwrap(),
         current.fencing_token().checked_next().unwrap(),
@@ -198,7 +198,7 @@ fn claim(ports: &RedbOperationalPorts, current: &StoredSagaInstanceV1) -> Stored
 }
 
 /// The executor records `BlockedAuthority`, keeping its fencing token.
-fn block(ports: &RedbOperationalPorts, current: &StoredSagaInstanceV1) -> StoredSagaInstanceV1 {
+fn block(ports: &RedbOperationalPorts, current: &StoredSagaInstanceV2) -> StoredSagaInstanceV2 {
     let parked = blocked(
         current.revision().checked_next().unwrap(),
         current.fencing_token(),
@@ -213,7 +213,7 @@ fn block(ports: &RedbOperationalPorts, current: &StoredSagaInstanceV1) -> Stored
 
 fn drop_blocked_step(
     ports: &RedbOperationalPorts,
-    current: &StoredSagaInstanceV1,
+    current: &StoredSagaInstanceV2,
     step: &CommandFixture,
 ) -> SagaDropPendingOutcomeV1 {
     ports
@@ -1068,7 +1068,7 @@ fn profile_name(profile: RedbCommitProfile) -> &'static str {
 }
 
 /// The state every crash arm starts from, rebuilt identically by the child.
-fn parked_saga() -> (StoredSagaInstanceV1, StoredSagaInstanceV1) {
+fn parked_saga() -> (StoredSagaInstanceV2, StoredSagaInstanceV2) {
     let admitted = running(SagaRevision::first(), SagaFencingToken::first());
     let parked = blocked(
         admitted.revision().checked_next().unwrap(),

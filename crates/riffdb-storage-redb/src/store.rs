@@ -6678,6 +6678,11 @@ impl RedbOperationalPorts {
 }
 
 impl RedbWriteAccess {
+    /// The saga row layout of the store this access writes (`ADR-0381`).
+    pub(crate) fn saga_row_format(&self) -> Result<riffdb_types::SagaRowFormatV1, StorageError> {
+        crate::saga::saga_row_format_for_shared(&self.shared)
+    }
+
     /// The Audit key of this actual engine's installed catalog-origin context,
     /// if any. It selects a row only; `validate_native_origin_head` checks it.
     pub(crate) fn native_origin_anchor_key(&self) -> Option<[u8; 9]> {

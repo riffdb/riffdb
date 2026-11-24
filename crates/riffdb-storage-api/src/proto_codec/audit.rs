@@ -153,7 +153,9 @@ pub(super) fn target_to_proto_v2(
         ServiceAuditTargetV1::Commit(sequence) => Target::CommitSequence(sequence.get()),
         ServiceAuditTargetV1::Provenance(id) => Target::ProvenanceId(id.as_bytes().to_vec()),
         ServiceAuditTargetV1::Capability(id) => Target::CapabilityId(id.as_bytes().to_vec()),
-        ServiceAuditTargetV1::ReplicationFollower(_) => {
+        ServiceAuditTargetV1::ReplicationFollower(_)
+        | ServiceAuditTargetV1::SagaCompensation(_)
+        | ServiceAuditTargetV1::SagaAbandon(_) => {
             return Err(DurableCodecError::invariant());
         }
         ServiceAuditTargetV1::EventConsumer {
@@ -219,7 +221,9 @@ fn target_to_proto_v1(
         ServiceAuditTargetV1::Provenance(id) => Target::ProvenanceId(id.as_bytes().to_vec()),
         ServiceAuditTargetV1::Capability(id) => Target::CapabilityId(id.as_bytes().to_vec()),
         ServiceAuditTargetV1::EventConsumer { .. }
-        | ServiceAuditTargetV1::ReplicationFollower(_) => {
+        | ServiceAuditTargetV1::ReplicationFollower(_)
+        | ServiceAuditTargetV1::SagaCompensation(_)
+        | ServiceAuditTargetV1::SagaAbandon(_) => {
             return Err(DurableCodecError::invariant());
         }
     };
@@ -510,6 +514,7 @@ pub fn decode_service_audit_record(
         AUDIT_V2 => decode_service_audit_record_v2(encoded),
         super::audit_v3::AUDIT_V3 => super::decode_service_audit_record_v3(encoded),
         super::audit_v3::AUDIT_V4 => super::decode_service_audit_record_v4(encoded),
+        super::audit_v5::AUDIT_V5 => super::decode_service_audit_record_v5(encoded),
         _ => Err(DurableCodecError::new(
             super::DurableCodecErrorKind::UnexpectedRecordType,
         )),

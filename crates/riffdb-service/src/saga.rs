@@ -6,7 +6,7 @@ use riffdb_types::{
     ActorId, CommittedSagaStepRecordV1, ContractBundleHash, ContractLineage, ContractVersion,
     IdempotencyKey, PendingStepInvocationV1, PlanHash, SagaAdmissionStorageOutcomeV1,
     SagaCasOutcomeV1, SagaCompareExpectedV1, SagaDropPendingOutcomeV1, SagaFencingToken, SagaId,
-    SagaLifecycleStatusV1, SagaRevision, SagaTerminalOutcomeRecordV1, StoredSagaInstanceV1,
+    SagaLifecycleStatusV1, SagaRevision, SagaTerminalOutcomeRecordV1, StoredSagaInstanceV2,
     Timestamp,
 };
 
@@ -116,14 +116,16 @@ pub struct SagaInstanceView {
     step_ledger: Vec<CommittedSagaStepRecordV1>,
     terminal_outcome: Option<SagaTerminalOutcomeRecordV1>,
     diagnostic_reason: Option<String>,
+    stuck_reason: Option<riffdb_types::SagaCompensationStuckReasonV1>,
+    abandon: Option<riffdb_types::SagaAbandonRecordV1>,
     created_at: Timestamp,
     updated_at: Timestamp,
 }
 
 impl SagaInstanceView {
-    /// Projects a public view from a durable [`StoredSagaInstanceV1`].
+    /// Projects a public view from a durable [`StoredSagaInstanceV2`].
     #[must_use]
-    pub fn from_stored(instance: &StoredSagaInstanceV1) -> Self {
+    pub fn from_stored(instance: &StoredSagaInstanceV2) -> Self {
         Self {
             saga_id: instance.saga_id(),
             contract_lineage: instance.contract_lineage().clone(),
@@ -144,6 +146,8 @@ impl SagaInstanceView {
             step_ledger: instance.step_ledger().to_vec(),
             terminal_outcome: instance.terminal_outcome().cloned(),
             diagnostic_reason: instance.diagnostic_reason().map(str::to_owned),
+            stuck_reason: instance.stuck_reason(),
+            abandon: instance.abandon_record().cloned(),
             created_at: instance.created_at(),
             updated_at: instance.updated_at(),
         }
@@ -261,6 +265,19 @@ impl SagaInstanceView {
     #[must_use]
     pub fn diagnostic_reason(&self) -> Option<&str> {
         self.diagnostic_reason.as_deref()
+    }
+
+    /// Why compensation cannot proceed, when the saga is `CompensationFailed`
+    /// on a V2 row (`ADR-0381` decision 7).
+    #[must_use]
+    pub const fn stuck_reason(&self) -> Option<riffdb_types::SagaCompensationStuckReasonV1> {
+        self.stuck_reason
+    }
+
+    /// The operator abandon record of an abandoned saga (`ADR-0381` decision 9).
+    #[must_use]
+    pub const fn abandon(&self) -> Option<&riffdb_types::SagaAbandonRecordV1> {
+        self.abandon.as_ref()
     }
 
     /// Creation timestamp.
@@ -423,7 +440,7 @@ pub trait SagaCoordinationPort: Send + Sync {
     /// Atomically admits a new saga instance or returns an existing instance for the same caller idempotency key.
     fn admit_or_get_saga<'a>(
         &'a self,
-        instance: StoredSagaInstanceV1,
+        instance: StoredSagaInstanceV2,
         control: &'a RequestControl,
     ) -> PortFuture<'a, SagaAdmissionStorageOutcomeV1, SagaPortError>;
 
@@ -432,13 +449,13 @@ pub trait SagaCoordinationPort: Send + Sync {
         &'a self,
         saga_id: SagaId,
         control: &'a RequestControl,
-    ) -> PortFuture<'a, Option<StoredSagaInstanceV1>, SagaPortError>;
+    ) -> PortFuture<'a, Option<StoredSagaInstanceV2>, SagaPortError>;
 
     /// Atomically transitions a saga instance under a revision and optional fencing-token check.
     fn compare_and_swap_saga<'a>(
         &'a self,
         expected: SagaCompareExpectedV1,
-        next: StoredSagaInstanceV1,
+        next: StoredSagaInstanceV2,
         control: &'a RequestControl,
     ) -> PortFuture<'a, SagaCasOutcomeV1, SagaPortError>;
 
@@ -449,13 +466,45 @@ pub trait SagaCoordinationPort: Send + Sync {
     fn drop_pending_if_no_terminal<'a>(
         &'a self,
         expected_revision: SagaRevision,
-        next: StoredSagaInstanceV1,
+        next: StoredSagaInstanceV2,
         pending: PendingStepInvocationV1,
         control: &'a RequestControl,
     ) -> PortFuture<'a, SagaDropPendingOutcomeV1, SagaPortError>;
 
     /// Signals the background saga worker that claimable saga work is ready.
     fn notify_work(&self) {}
+}
+
+/// Operator request to abandon one stuck saga (`ADR-0381` decision 9).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AbandonSagaRequest {
+    saga_id: SagaId,
+    reason: String,
+}
+
+impl AbandonSagaRequest {
+    /// Constructs a request. The reason is checked when the request runs: it
+    /// must be non-empty and at most
+    /// [`riffdb_types::MAX_SAGA_ABANDON_REASON_BYTES_V1`] bytes.
+    #[must_use]
+    pub fn new(saga_id: SagaId, reason: impl Into<String>) -> Self {
+        Self {
+            saga_id,
+            reason: reason.into(),
+        }
+    }
+
+    /// Target saga ID.
+    #[must_use]
+    pub const fn saga_id(&self) -> SagaId {
+        self.saga_id
+    }
+
+    /// The operator's reason.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// Durable multi-step saga orchestration (`ADR-0334`).
