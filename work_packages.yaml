@@ -36769,11 +36769,11 @@ work_packages:
   - StoredPromotionRetirementAdministrationV1 (family 87), its registry role, bounds, and frozen vectors, using attribution 36 as frozen by WP-965.
   - The retirement receipt transaction as a step WP-968 calls at the end of reconcile_committed_promotion.
   - Ordinary source open by request-index lookup, and the retired ledger join at start and maintenance reopen.
-  - Lost-receipt health component, RDB-LOG-0307, and the audited acknowledgement command and record.
+  - RDB-LOG-0307 and the external acknowledgement record with its storage method; the health component and the audited acknowledgement command moved to WP-995 on 2026-11-24.
   - Pre-cut reconciliation and post-cut retirement steps for ADR-0384's conversion, with the lost-ledger acceptance; nothing written on catalog V2.
   - Extended AuditByRequest inspection and lifecycle reciprocity accepting exactly one matching retirement.
   - A crates/riffdb-storage-redb/tests proof of PRT-001 on synthetic rows in a V3 fixture store, and compatibility fixtures.
-  - Handbook pages for the lost-receipt finding and acknowledgement.
+  - Handbook pages for the lost-receipt finding.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-952
   - ./scripts/check-adr-form
@@ -36863,6 +36863,7 @@ work_packages:
   - work_packages.yaml
   - adr/README.md
   - adr/0381-saga-compensation-runs-under-the-recorded-saga-delegation.md
+  - scripts/generate-operation-adapters
   - proto/**
   - crates/**
   - clients/**
@@ -37780,8 +37781,8 @@ work_packages:
   name: Catalog V3 promotion with inheritance and retirement
   tier: guarantee
   depends_on: [WP-966, WP-967, WP-952]
-  objective: Implement ADR-0384 decision 5 for promotion and both demotion cutovers (moved from WP-966 on 2026-11-24, since demotion decodes the V3 switchover anchor), behind the V3 leg configuration. Promotion writes revision-2 records, the item sequence of ADR-0326 decision 15 as amended by ADR-0395 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary. Wires WP-952's retirement into V3 promotion completion and proves ADR-0379's behaviour with real daemons (PRT-002 to PRT-005). Empties the V3 pending list.
-  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, REP-011, CVT-015, PRJ-004, CVT-003, CVT-005, PRT-002, PRT-003, PRT-004, PRT-005]
+  objective: Implement ADR-0384 decision 5 for promotion and both demotion cutovers (moved from WP-966 on 2026-11-24, since demotion decodes the V3 switchover anchor), behind the V3 leg configuration. Promotion writes revision-2 records, the item sequence of ADR-0326 decision 15 as amended by ADR-0395 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary. Wires WP-952's retirement into V3 promotion completion and proves ADR-0379's behaviour with real daemons (PRT-002 to PRT-004; PRT-005 moved to WP-995 on 2026-11-24). Empties the V3 pending list.
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, REP-011, CVT-015, PRJ-004, CVT-003, CVT-005, PRT-002, PRT-003, PRT-004]
   required_adrs: [ADR-0384, ADR-0379, ADR-0324, ADR-0325, ADR-0326, ADR-0353, ADR-0395]
   allowed_paths:
   - work_packages.yaml
@@ -37799,7 +37800,7 @@ work_packages:
   - Promotion cutover, current-record discovery and reconciliation on V3.
   - Both demotion cutovers on revision-2 records, with real daemons that switch over, demote and re-attach on the V3 leg (CVT-003's demote and re-attach clause).
   - The retirement record accepted for a V3 lineage, with frozen vectors unchanged.
-  - Real-daemon promotion, promoted-restart and online-migration tests passing on the V3 leg, including retirement as the last step, crash around it, restart with and without the ledger, the lost-receipt finding and a same-operation re-apply on primary and follower.
+  - Real-daemon promotion, promoted-restart and online-migration tests passing on the V3 leg, including retirement as the last step, crash around it, restart with and without the ledger and a same-operation re-apply on primary and follower.
   - An empty V3 pending list.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-968
@@ -39438,3 +39439,39 @@ work_packages:
   human_review_triggers:
   - A source id is rewritten or rebound at promotion or re-attachment.
   - A columnar or vector projection is found to share the removed cache copy.
+- id: WP-995
+  name: Promotion receipt health component and audited loss acknowledgement
+  tier: guarantee
+  depends_on: [WP-952]
+  objective: Implement the public half of ADR-0379 decision 11, split from WP-952 on 2026-11-24. Authenticated health reports a promotion_receipt component, degraded with reason promotion_receipt_missing without lowering readiness, and acknowledged while a matching acknowledgement record is present. An authenticated, audited administrative command writes that record through WP-952's storage method, on the administration gRPC surface and CLI only, not MCP and not the application SDK surface. Prove PRT-005 with real daemons.
+  requirements: [REP-005, PRT-005]
+  required_adrs: [ADR-0379, ADR-0384]
+  allowed_paths:
+  - work_packages.yaml
+  - SPEC.md
+  - proto/**
+  - crates/**
+  - clients/**
+  - tests/**
+  - docs/**
+  - fixtures/**
+  - release/**
+  - scripts/generate-operation-adapters
+  deliverables:
+  - The promotion_receipt health component kind, its promotion_receipt_missing reason and acknowledged state, with proto fixtures.
+  - The audited acknowledgement operation on the administration gRPC surface and CLI, with its authorization, service-audit rows and generated references; no MCP tool and no application SDK facade.
+  - A real-daemon proof of PRT-005 on the V3 leg covering the degraded finding with readiness unchanged, a restored receipt clearing it, an acknowledgement clearing it, an acknowledgement for another promotion ignored, and one beside a contradictory receipt not lifting the fence.
+  - Handbook updates in FOLLOWER-ADMINISTRATION.md and TROUBLESHOOTING.md for the acknowledgement.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-995
+  - ./scripts/check-catalog-v3-leg
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-generated
+  - ./scripts/ci-all
+  exit_gate: A retired V3 store with its receipt absent stays ready, reports the degraded promotion_receipt component, and reports it acknowledged after the audited command, with real daemons, and PRT-005 is proven by a tagged public-boundary test.
+  standing_design_tests:
+    interface_safety: No surface acknowledges a loss without authentication and a service-audit row, and no acknowledgement lifts a fence or matches another promotion.
+    scale: One bounded external record per promotion and one constant-size health component.
+  human_review_triggers:
+  - The acknowledgement is exposed on MCP or an application SDK surface.
+  - The finding lowers readiness, or an acknowledgement lifts a contradictory-receipt fence.
