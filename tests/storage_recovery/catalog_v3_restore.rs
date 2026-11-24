@@ -1,15 +1,15 @@
-#![forbid(unsafe_code)]
-//! CVT-004 at the storage boundary: a store backs up, restores into a new
+//! CVT-004 at the storage boundary: a store with committed application
+//! commands and a pruned retention watermark backs up, restores into a new
 //! incarnation whose anchor carries the restore inheritance fact (ADR-0326
-//! decision 14, ADR-0384 decision 5), reopens through full startup validation,
-//! and restores again across a second incarnation. A process cut at each
-//! restore edge leaves the predecessor or the successor, never a mixture, and
-//! the retried stamp is idempotent. The catalog V3 leg runs this over catalog
-//! V3 stores; a default build checks the same edges over catalog V2.
-// req: CVT-004, REP-003, REC-001, STO-012
+//! decision 14, ADR-0384 decision 5) and rebinds the watermark, reopens
+//! through full startup validation, and restores again across a second
+//! incarnation. A process cut at each restore edge leaves the predecessor or
+//! the successor, never a mixture, and the retried stamp is idempotent. The
+//! catalog V3 leg runs this over catalog V3 stores; a default build checks the
+//! same edges over catalog V2.
+// req: CVT-004, REC-001, STO-012
 
-use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle};
-use riffdb_catalog::CatalogHistoryOutcome;
+use super::*;
 use riffdb_storage_api::proto_codec::{
     decode_changelog_history_state_v3, decode_replication_primary_admission_v2,
     decode_source_inheritance_admitted_v1,
@@ -18,23 +18,19 @@ use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV2, AuthoritativeNamespaceV3,
     AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, AuthoritativeTransactionV3,
     BackupBuildMetadataV1, ChangelogAttributionV3, ChangelogHistoryStateV3,
-    DatabaseInitializationPort, EvidencePageLimit, OfflineBackupPersistencePort,
-    OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort, OfflineRestoreResultV1,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    ReplicationPrimaryAdmissionV1, SourceInheritanceCauseV1, StartupValidationInputs,
-    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession, StructuralOpenOutcome,
+    OfflineBackupPersistencePort, OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort,
+    OfflineRestoreResultV1, ReplicationPrimaryAdmissionV1, SourceInheritanceCauseV1,
 };
 use riffdb_storage_redb::{
-    CATALOG_V3_LEG, RedbOfflineBackup, RedbOfflineRestore, RedbStore, read_history_incarnation,
+    CATALOG_V3_LEG, RedbOfflineBackup, RedbOfflineRestore, read_history_incarnation,
     stamp_history_incarnation,
 };
-use riffdb_types::{DatabaseId, DigestKeyId, ProjectionSourceWorkingBudgetV1, Timestamp};
+use riffdb_types::ProjectionSourceWorkingBudgetV1;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
 
 const CHILD_DATABASE: &str = "RIFFDB_CVT004_RESTORE_DATABASE";
 const CHILD_INCARNATION: &str = "RIFFDB_CVT004_RESTORE_INCARNATION";
+const CHILD_TEST: &str = "catalog_v3_restore::restore_edge_child";
 const CRASH_EDGE: &str = "RIFFDB_WP772_RESTORE_CRASH";
 const CRASH_EXIT: i32 = 93;
 /// Every edge of one offline restore stamp, in order. Only `committed` follows
@@ -58,47 +54,25 @@ fn expected_catalog() -> [u8; 32] {
 /// Opens through the complete startup validation, the cold-origin proof
 /// included, and closes gracefully so the file can be backed up offline.
 fn validate_and_close(path: &Path) {
-    let store = RedbStore::open(path).expect("open store");
-    let key = ReadableDigestKey::v1(DigestKeyId::new(1).expect("digest key ID"));
-    let inputs = StartupValidationInputs::new(
-        Timestamp::new(1_700_000_000, 0).expect("startup timestamp"),
-        ReadableCapabilityDigestInventory::new(vec![key]).expect("capability digest inventory"),
-        ReadableIdempotencyDigestInventory::new(vec![key]).expect("idempotency digest inventory"),
-    );
-    let mut session = store
-        .begin_structural_evidence(inputs)
-        .expect("begin structural evidence");
-    let limit = EvidencePageLimit::new(64).expect("page limit");
-    let mut cursor =
-        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
-    let structural_end = loop {
-        match session
-            .read_structural_evidence(cursor, limit)
-            .expect("read structural evidence")
-        {
-            StructuralEvidencePage::Page { findings, next, .. } => {
-                assert!(findings.is_empty(), "restored store findings: {findings:?}");
-                cursor = next;
-            }
-            StructuralEvidencePage::ExactEnd(end) => break end,
-        }
-    };
-    let (catalog, historical_end) = session
-        .validate_startup_catalog_history()
-        .expect("catalog history validates")
-        .into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session
-        .finish(structural_end, historical_end)
-        .expect("finish structural evidence")
-    else {
-        panic!("a restored store opens clean");
-    };
-    let (_, _, _, dormant) = opened.into_parts();
-    let ports = dormant
-        .into_operational_after_catalog_validation()
-        .expect("operational ports");
+    let ports = open_operational(RedbStore::open(path).expect("open store"));
     let _closed = ports.complete_graceful_close();
+}
+
+/// Two committed application commands, outbox delivery and a retention prune,
+/// so the restored predecessor carries a nonzero retention watermark.
+fn committed_pruned_origin(path: &Path) {
+    let _ = prepare_two_command_database(path);
+    retention_deliver_outbox_status_raw(path, 1);
+    retention_deliver_outbox_status_raw(path, 2);
+    let maintenance = riffdb_storage_redb::RedbOfflineRetention::bind(path);
+    maintenance
+        .add_hold("cvt-004", 5, "restore fixture")
+        .expect("hold");
+    assert_eq!(
+        maintenance.prune_to(1).expect("prune").watermark_sequence,
+        1
+    );
+    validate_and_close(path);
 }
 
 fn backup_and_restore(source: &Path, root: &Path, generation: &str) -> PathBuf {
@@ -160,40 +134,30 @@ fn image(path: &Path) -> BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> {
     image
 }
 
-/// The restored source's Active admission record, written by the anchor.
-fn admission(path: &Path) -> Vec<u8> {
+fn meta_value(path: &Path, key: &str) -> Option<Vec<u8>> {
     let database = redb::ReadOnlyDatabase::open(path).expect("read-only database");
     let read = database.begin_read().expect("read transaction");
     let meta = read
         .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
         .expect("meta table");
-    let key = AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
-        .metadata_key()
-        .expect("admission key");
     meta.get(key)
-        .expect("admission root")
-        .expect("admission present")
-        .value()
-        .to_vec()
+        .expect("meta root")
+        .map(|value| value.value().to_vec())
 }
 
 fn history(path: &Path) -> (ChangelogHistoryStateV3, Vec<AuthoritativeTransactionV3>) {
-    let database = redb::ReadOnlyDatabase::open(path).expect("read-only database");
-    let read = database.begin_read().expect("read transaction");
-    let meta = read
-        .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
-        .expect("meta table");
-    let root = meta
-        .get(
-            N::ChangelogHistoryState
-                .metadata_key()
-                .expect("history key"),
-        )
-        .expect("history root")
-        .expect("history root present");
-    let state = *decode_changelog_history_state_v3(root.value())
+    let root = meta_value(
+        path,
+        N::ChangelogHistoryState
+            .metadata_key()
+            .expect("history key"),
+    )
+    .expect("history root present");
+    let state = *decode_changelog_history_state_v3(&root)
         .expect("history state")
         .value();
+    let database = redb::ReadOnlyDatabase::open(path).expect("read-only database");
+    let read = database.begin_read().expect("read transaction");
     let rows = read
         .open_table(TableDefinition::<&[u8], &[u8]>::new(
             N::ChangelogHistory.table(),
@@ -213,7 +177,9 @@ fn history(path: &Path) -> (ChangelogHistoryStateV3, Vec<AuthoritativeTransactio
 /// ADR-0326 decision 14 and ADR-0384 decision 5: the successor's only history
 /// row is its restore anchor; on catalog V3 the anchor carries exactly one
 /// inheritance fact, cause restore, with an empty witness list, binding the
-/// exact anchor and successor lineage at the next administration sequence.
+/// exact anchor and successor lineage at the next administration sequence,
+/// attributes the rebound retention watermark, and admits the successor with
+/// an Active revision-2 record.
 fn assert_successor(path: &Path, predecessor: &ChangelogHistoryStateV3, incarnation: u64) {
     let (state, receipts) = history(path);
     let lineage = state.lineage();
@@ -230,17 +196,42 @@ fn assert_successor(path: &Path, predecessor: &ChangelogHistoryStateV3, incarnat
     let stop = predecessor.tail().frontier();
     assert_eq!(anchor.binding().predecessor_frontier, stop);
     assert_eq!(anchor.binding().covered_frontier, state.tail().frontier());
+    assert!(
+        meta_value(
+            path,
+            N::RetentionWatermark.metadata_key().expect("watermark key")
+        )
+        .is_some(),
+        "the pruned watermark survives the restore"
+    );
     if !CATALOG_V3_LEG {
         assert!(anchor.mutations().is_empty());
         assert_eq!(state.tail().frontier(), stop);
         return;
     }
-    let audit: AuthoritativeNamespaceV3 = N::Audit.into();
-    let facts = anchor
-        .mutations()
-        .iter()
-        .filter(|mutation| mutation.namespace() == audit)
-        .collect::<Vec<_>>();
+    let in_namespace = |namespace: N| {
+        let namespace: AuthoritativeNamespaceV3 = namespace.into();
+        anchor
+            .mutations()
+            .iter()
+            .filter(|mutation| mutation.namespace() == namespace)
+            .collect::<Vec<_>>()
+    };
+    let watermark = in_namespace(N::RetentionWatermark);
+    assert_eq!(
+        watermark.len(),
+        1,
+        "the anchor attributes the watermark rebind"
+    );
+    assert_eq!(
+        watermark[0].value(),
+        meta_value(
+            path,
+            N::RetentionWatermark.metadata_key().expect("watermark key")
+        )
+        .as_deref()
+    );
+    let facts = in_namespace(N::Audit);
     assert_eq!(
         facts.len(),
         1,
@@ -261,17 +252,22 @@ fn assert_successor(path: &Path, predecessor: &ChangelogHistoryStateV3, incarnat
             sequence.checked_next().expect("next administration")
         });
     assert_eq!(parts.administration_sequence, fact_sequence);
-    // The restored source is admitted as primary by an Active revision-2
-    // record bound to the successor lineage, never the predecessor's record.
-    assert_eq!(
-        *decode_replication_primary_admission_v2(&admission(path))
-            .expect("revision-2 admission")
-            .value(),
-        ReplicationPrimaryAdmissionV1::active_catalog_bound(lineage).expect("active admission")
-    );
     assert_eq!(
         state.tail().frontier(),
         riffdb_types::DualFrontier::new(stop.application(), Some(fact_sequence))
+    );
+    let admission = meta_value(
+        path,
+        AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
+            .metadata_key()
+            .expect("admission key"),
+    )
+    .expect("admission present");
+    assert_eq!(
+        *decode_replication_primary_admission_v2(&admission)
+            .expect("revision-2 admission")
+            .value(),
+        ReplicationPrimaryAdmissionV1::active_catalog_bound(lineage).expect("active admission")
     );
 }
 
@@ -291,8 +287,8 @@ fn restore_edge_child() {
 }
 
 fn cut_at(path: &Path, incarnation: u64, edge: &str) {
-    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args(["--exact", "restore_edge_child", "--nocapture"])
+    let status = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", CHILD_TEST, "--nocapture"])
         .env(CHILD_DATABASE, path)
         .env(CHILD_INCARNATION, incarnation.to_string())
         .env(CRASH_EDGE, edge)
@@ -352,22 +348,109 @@ fn restore_with_cuts(source: &Path, root: &Path, generation: &str, incarnation: 
 
 #[test]
 fn restore_cut_at_each_edge_leaves_predecessor_or_successor_across_incarnations() {
-    let scope = tempfile::TempDir::new().expect("scratch directory");
-    let origin = scope.path().join("origin.redb");
-    let mut store = RedbStore::open(&origin).expect("open new store");
-    store
-        .initialize_database(
-            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x4c; 10])
-                .expect("database ID"),
-        )
-        .expect("initialize");
-    drop(store);
-    validate_and_close(&origin);
+    let origin = TestDatabasePath::new("cvt004-restore-cuts");
+    committed_pruned_origin(&origin.0);
+    let root = origin.0.parent().expect("scope").to_path_buf();
     // Incarnation 2 inherits from the store's own origin; incarnation 3 from
     // the incarnation 2 inheritance fact, so cold-origin validation follows the
     // direct origin reference across both incarnations.
-    let second = restore_with_cuts(&origin, scope.path(), "second", 2);
-    let third = restore_with_cuts(&second, scope.path(), "third", 3);
+    let second = restore_with_cuts(&origin.0, &root, "second", 2);
+    let third = restore_with_cuts(&second, &root, "third", 3);
     let (state, _) = history(&third);
     assert_eq!(state.lineage().history_incarnation(), 3);
+}
+
+/// ADR-0326 decision 14: an equal-incarnation retry is a no-op only over the
+/// successor this restore wrote. On catalog V3 the current anchor must name an
+/// inheritance fact for the current lineage; an anchor whose fact is gone is
+/// refused before any write, rather than left for the next open to find.
+#[test]
+fn equal_retry_refuses_an_anchor_without_its_successor_inheritance_fact() {
+    let origin = TestDatabasePath::new("cvt004-equal-retry");
+    committed_pruned_origin(&origin.0);
+    let root = origin.0.parent().expect("scope").to_path_buf();
+    let restored = backup_and_restore(&origin.0, &root, "retry");
+    stamp_history_incarnation(&restored, 2).expect("stamp");
+    stamp_history_incarnation(&restored, 2).expect("an intact successor retries");
+    if !CATALOG_V3_LEG {
+        // A catalog V2 anchor carries no fact; its retry is checked above.
+        return;
+    }
+    let (_, receipts) = history(&restored);
+    let audit: AuthoritativeNamespaceV3 = N::Audit.into();
+    let fact_key = receipts[0]
+        .mutations()
+        .iter()
+        .find(|mutation| mutation.namespace() == audit)
+        .expect("inheritance fact")
+        .key()
+        .to_vec();
+    {
+        let database = Database::open(&restored).expect("raw database");
+        let write = database.begin_write().expect("write");
+        assert!(
+            write
+                .open_table(TableDefinition::<&[u8], &[u8]>::new(N::Audit.table()))
+                .expect("audit table")
+                .remove(fact_key.as_slice())
+                .expect("remove fact")
+                .is_some()
+        );
+        write.commit().expect("commit");
+    }
+    let damaged = image(&restored);
+    assert_eq!(
+        stamp_history_incarnation(&restored, 2)
+            .expect_err("a retry over an anchor without its fact")
+            .kind(),
+        riffdb_storage_api::StorageErrorKind::CorruptData
+    );
+    assert!(
+        image(&restored) == damaged,
+        "the refused retry writes nothing"
+    );
+}
+
+/// ADR-0326 decisions 12 and 16: a catalog V3 restore writes an empty witness
+/// list, so a predecessor with any record in one of the four source
+/// namespaces is refused before a write; no candidate resumes across an
+/// incarnation.
+#[test]
+fn restore_refuses_any_populated_source_namespace_before_writing() {
+    if !CATALOG_V3_LEG {
+        // Source namespaces belong to catalog V3.
+        return;
+    }
+    let origin = TestDatabasePath::new("cvt004-source-refusal");
+    committed_pruned_origin(&origin.0);
+    let root = origin.0.parent().expect("scope").to_path_buf();
+    for namespace in [
+        AuthoritativeNamespaceV3::ProjectionSourceRows,
+        AuthoritativeNamespaceV3::ProjectionSourceObjects,
+        AuthoritativeNamespaceV3::ProjectionSourceRoots,
+        AuthoritativeNamespaceV3::ProjectionSourceMaintenance,
+    ] {
+        let restored = backup_and_restore(&origin.0, &root, namespace.table());
+        {
+            let database = Database::open(&restored).expect("raw database");
+            let write = database.begin_write().expect("write");
+            write
+                .open_table(TableDefinition::<&[u8], &[u8]>::new(namespace.table()))
+                .expect("source table")
+                .insert(b"populated".as_slice(), b"record".as_slice())
+                .expect("insert");
+            write.commit().expect("commit");
+        }
+        let before = image(&restored);
+        assert_eq!(
+            stamp_history_incarnation(&restored, 2)
+                .expect_err("a populated source namespace refuses the restore")
+                .kind(),
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            "{}",
+            namespace.table()
+        );
+        assert!(image(&restored) == before, "the refusal writes nothing");
+        assert_eq!(read_history_incarnation(&restored).unwrap(), Some(1));
+    }
 }

@@ -72,7 +72,7 @@ pub(crate) use owned_history::{
 };
 #[path = "backup_v3.rs"]
 mod v3_restore;
-pub(crate) use v3_restore::restore_anchor_frontier;
+pub(crate) use v3_restore::{RestoreSelectionIdentityV1, restore_anchor_frontier};
 const STORAGE_ENGINE_DATA_TAG: u8 = 1;
 
 /// Reads the durable history incarnation from a closed database file.
@@ -107,53 +107,72 @@ pub fn stamp_history_incarnation(
     if incarnation < HISTORY_INCARNATION_INITIAL {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
-    let database = Database::open(path.as_ref()).map_err(database_error)?;
-    stamp_incarnation(database, incarnation, None)
+    stamp_history_incarnation_for_selection(
+        path.as_ref(),
+        incarnation,
+        v3_restore::RestoreSelectionIdentityV1::Unbound,
+    )
+}
+
+/// The offline stamp of a closed restored file inside a maintenance
+/// operation, binding the selection that operation authorized (ADR-0326
+/// decision 11).
+pub(crate) fn stamp_history_incarnation_for_selection(
+    path: &Path,
+    incarnation: u64,
+    selection: v3_restore::RestoreSelectionIdentityV1,
+) -> Result<(), StorageError> {
+    if incarnation < HISTORY_INCARNATION_INITIAL {
+        return Err(storage_error(StorageErrorKind::InvariantViolation));
+    }
+    let database = Database::open(path).map_err(database_error)?;
+    stamp_incarnation(database, incarnation, None, selection)
 }
 
 /// Stamps only a closed, sealed private stage; ordinary recovery is separate.
 pub(crate) fn stamp_sealed_history_incarnation(
     path: &Path,
     incarnation: u64,
+    selection: v3_restore::RestoreSelectionIdentityV1,
 ) -> Result<(), StorageError> {
     if incarnation < HISTORY_INCARNATION_INITIAL {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
-    stamp_incarnation(open_unrepaired_private_database(path)?, incarnation, None)
+    stamp_incarnation(
+        open_unrepaired_private_database(path)?,
+        incarnation,
+        None,
+        selection,
+    )
 }
 
 pub(crate) fn stamp_private_archive_incarnation(
     file: &File,
     binding: crate::maintenance::PrivateArchiveValidationBinding,
     incarnation: u64,
+    selection: v3_restore::RestoreSelectionIdentityV1,
 ) -> Result<(), StorageError> {
     let database = open_unrepaired_private_file(file, None)?;
-    stamp_incarnation(database, incarnation, Some(binding))
+    stamp_incarnation(database, incarnation, Some(binding), selection)
 }
 
 fn stamp_incarnation(
     database: Database,
     incarnation: u64,
     private: Option<crate::maintenance::PrivateArchiveValidationBinding>,
+    selection: v3_restore::RestoreSelectionIdentityV1,
 ) -> Result<(), StorageError> {
-    stamp_incarnation_retaining_database(database, incarnation, private).map(drop)
+    stamp_incarnation_retaining_database(database, incarnation, private, selection).map(drop)
 }
 
 fn stamp_incarnation_retaining_database(
     database: Database,
     incarnation: u64,
     private: Option<crate::maintenance::PrivateArchiveValidationBinding>,
+    selection: v3_restore::RestoreSelectionIdentityV1,
 ) -> Result<Database, StorageError> {
-    stamp_incarnation_on_database(&database, incarnation, private)?;
+    stamp_incarnation_with_validated_history(&database, incarnation, private, None, selection)?;
     Ok(database)
-}
-
-fn stamp_incarnation_on_database(
-    database: &Database,
-    incarnation: u64,
-    private: Option<crate::maintenance::PrivateArchiveValidationBinding>,
-) -> Result<(), StorageError> {
-    stamp_incarnation_with_validated_history(database, incarnation, private, None)
 }
 
 fn stamp_incarnation_with_validated_history(
@@ -164,6 +183,7 @@ fn stamp_incarnation_with_validated_history(
         Option<crate::restore_history::CompleteRestoreHistory>,
         crate::maintenance::RestoreIntegrityBinding,
     )>,
+    selection: v3_restore::RestoreSelectionIdentityV1,
 ) -> Result<(), StorageError> {
     let mut transaction = database.begin_write().map_err(transaction_error)?;
     transaction.set_two_phase_commit(true);
@@ -191,6 +211,7 @@ fn stamp_incarnation_with_validated_history(
             &transaction,
             binding,
             incarnation,
+            selection,
         )?),
         (None, Some((Some(proof), binding))) => {
             v3_restore::PreparedRestoreAnchor::prepare_validated_restore(
@@ -198,9 +219,12 @@ fn stamp_incarnation_with_validated_history(
                 proof,
                 binding,
                 incarnation,
+                selection,
             )?
         }
-        (None, _) => v3_restore::PreparedRestoreAnchor::prepare(&transaction, incarnation)?,
+        (None, _) => {
+            v3_restore::PreparedRestoreAnchor::prepare(&transaction, incarnation, selection)?
+        }
     };
     if current == Some(incarnation) {
         transaction.abort().map_err(precommit_storage_error)?;
@@ -1635,6 +1659,7 @@ impl OwnedStampPreparation {
     pub(crate) fn stamp_and_close(
         self,
         incarnation: u64,
+        selection: v3_restore::RestoreSelectionIdentityV1,
     ) -> Result<OwnedClosedMaterialization, StorageError> {
         self.verify()?;
         if incarnation < HISTORY_INCARNATION_INITIAL {
@@ -1666,6 +1691,7 @@ impl OwnedStampPreparation {
                     incarnation,
                     None,
                     Some((complete_history, binding)),
+                    selection,
                 )?;
                 crate::startup::validate_restore_transition_roots(&engine.database, incarnation)?;
                 {
@@ -1736,6 +1762,7 @@ impl OwnedClosedMaterialization {
     pub(crate) fn stamp_history_incarnation(
         &mut self,
         incarnation: u64,
+        selection: v3_restore::RestoreSelectionIdentityV1,
     ) -> Result<(), StorageError> {
         self.materialization.verify_full_seal()?;
         if incarnation < HISTORY_INCARNATION_INITIAL {
@@ -1759,6 +1786,7 @@ impl OwnedClosedMaterialization {
                 engine.into_database_for_controlled_preparation()?,
                 incarnation,
                 None,
+                selection,
             )?;
             if self.ordinary_source {
                 crate::startup::validate_restore_transition_roots(&database, incarnation)?;
@@ -2000,6 +2028,7 @@ impl OwnedArchiveClosed {
         &mut self,
         incarnation: u64,
         private: Option<crate::maintenance::PrivateArchiveValidationBinding>,
+        selection: v3_restore::RestoreSelectionIdentityV1,
     ) -> Result<(), StorageError> {
         self.verify()?;
         let result = (|| {
@@ -2013,6 +2042,7 @@ impl OwnedArchiveClosed {
                 engine.into_database_for_controlled_preparation()?,
                 incarnation,
                 private,
+                selection,
             )?;
             self.preparation.custody.freeze_prepared_artifact()?;
             self.primary_checksum = self.preparation.primary.checksum()?;
@@ -6225,7 +6255,9 @@ mod tests {
         let (owner, parts) = validated.into_authorization().unwrap();
         drop(parts);
         let mut closed = owner.close().unwrap();
-        closed.stamp_history_incarnation(2).unwrap();
+        closed
+            .stamp_history_incarnation(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+            .unwrap();
         closed.verify_publication_seal().unwrap();
         assert_eq!(validate_immutable_backup(&backup).unwrap(), before);
         assert!(!root.join("configured.redb").exists());
@@ -6682,7 +6714,9 @@ mod tests {
         );
         let path = stage.join(DATABASE_ARTIFACT_FILE_NAME);
         crate::maintenance::probe_restore_custody(&path, true);
-        let mut closed = prepared.stamp_and_close(2).unwrap();
+        let mut closed = prepared
+            .stamp_and_close(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+            .unwrap();
         assert_eq!(
             closed.materialization.custody.engine_generation_for_test(),
             generation,
@@ -6693,7 +6727,9 @@ mod tests {
         assert_eq!(closed.checksums().unwrap().0, sha256_file(&path).unwrap());
         crate::maintenance::probe_restore_custody(&path, true);
         // Existing closed retry remains exact-incarnation idempotent.
-        closed.stamp_history_incarnation(2).unwrap();
+        closed
+            .stamp_history_incarnation(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+            .unwrap();
         assert_eq!(closed.history_incarnation(), 2);
         assert_eq!(validate_immutable_backup(&backup).unwrap(), before);
         drop(closed);
@@ -6775,7 +6811,11 @@ mod tests {
                 file.write_all(&byte).unwrap();
                 file.sync_all().unwrap();
             }
-            assert!(prepared.stamp_and_close(2).is_err());
+            assert!(
+                prepared
+                    .stamp_and_close(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+                    .is_err()
+            );
             assert!(!root.join("configured.redb").exists());
             assert_eq!(validate_immutable_backup(&backup).unwrap(), before);
         }
@@ -6880,7 +6920,10 @@ mod tests {
         let mut closed = owner.close().unwrap();
         let incarnation = closed.history_incarnation().checked_add(1).unwrap();
         closed
-            .stamp_history_incarnation(incarnation)
+            .stamp_history_incarnation(
+                incarnation,
+                crate::backup::RestoreSelectionIdentityV1::Unbound,
+            )
             .expect("owned closed stamp must use the retained native engine custody");
         closed.verify().unwrap();
         assert_eq!(closed.history_incarnation(), incarnation);
@@ -6915,7 +6958,12 @@ mod tests {
         };
         let expected = observe(&control);
         assert_eq!(sha256_file(&control).unwrap(), first.0);
-        stamp_sealed_history_incarnation(&control, incarnation).unwrap();
+        stamp_sealed_history_incarnation(
+            &control,
+            incarnation,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+        )
+        .unwrap();
         assert_eq!(
             observe(&control),
             expected,
@@ -6926,7 +6974,12 @@ mod tests {
             original_equal_checksum, first.0,
             "the original abort/open/close changes engine housekeeping bytes in this fixture"
         );
-        closed.stamp_history_incarnation(incarnation).unwrap();
+        closed
+            .stamp_history_incarnation(
+                incarnation,
+                crate::backup::RestoreSelectionIdentityV1::Unbound,
+            )
+            .unwrap();
         let second = closed.checksums().unwrap();
         assert_eq!(
             second.0, original_equal_checksum,
@@ -6991,7 +7044,14 @@ mod tests {
             file.sync_all().unwrap();
             drop(file);
             let damaged = fs::read(&path).unwrap();
-            assert!(closed.stamp_history_incarnation(incarnation).is_err());
+            assert!(
+                closed
+                    .stamp_history_incarnation(
+                        incarnation,
+                        crate::backup::RestoreSelectionIdentityV1::Unbound
+                    )
+                    .is_err()
+            );
             assert!(closed.verify().is_err());
             assert_eq!(fs::read(&path).unwrap(), damaged);
             assert_eq!(validate_immutable_backup(&backup).unwrap(), before);
@@ -7926,7 +7986,11 @@ mod tests {
         assert_eq!(fs::read(&artifact).unwrap(), primary);
         // The incarnation helper must independently reject repair too, even
         // when reached without the sealed owner's prior checksum check.
-        let stamp = stamp_sealed_history_incarnation(&artifact, 2);
+        let stamp = stamp_sealed_history_incarnation(
+            &artifact,
+            2,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+        );
         assert!(matches!(stamp, Err(ref error) if error.kind() == StorageErrorKind::CorruptData));
         assert_eq!(fs::read(&artifact).unwrap(), primary);
     }

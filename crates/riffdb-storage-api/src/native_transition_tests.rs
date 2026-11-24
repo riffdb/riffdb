@@ -265,3 +265,65 @@ fn native_inheritance_anchor_binds_exact_predecessor_and_closed_admin_recipe() {
         assert!(SourceInheritanceAdministrationV1::new(changed).is_err());
     }
 }
+
+/// Moves an inheritance anchor to `stop`, keeping the covered frontier and the
+/// fact's administration sequence consistent with that stop and cause.
+fn anchored_at(
+    cause: SourceInheritanceCauseV1,
+    application: u64,
+    administration: u64,
+) -> SourceInheritanceAdministrationPartsV1 {
+    let mut parts = inherited(cause, 1);
+    let first = administration + 1;
+    let covered = match cause {
+        SourceInheritanceCauseV1::Restore => first,
+        SourceInheritanceCauseV1::Promotion => first + 3,
+    };
+    parts.administration_sequence = Admin::new(first).unwrap();
+    parts.anchor_binding.predecessor_frontier =
+        DualFrontier::new(CommitSequence::new(application), Admin::new(administration));
+    parts.anchor_binding.covered_frontier =
+        DualFrontier::new(CommitSequence::new(application), Admin::new(covered));
+    parts
+}
+
+// req: CVT-004, REC-001
+#[test]
+fn restore_inheritance_admits_a_stop_at_or_after_the_predecessor_tail_only() {
+    use SourceInheritanceCauseV1::{Promotion, Restore};
+    let admit = |cause, application, administration| {
+        SourceInheritanceAdministrationV1::new(anchored_at(cause, application, administration))
+    };
+    // The fixture's predecessor tail is application 11, administration 4. An
+    // archive point-in-time stop may lie after it, never before it.
+    for (application, administration) in [(11, 4), (13, 4), (11, 6), (13, 6)] {
+        let value = admit(Restore, application, administration)
+            .expect("a restore stop at or after the tail");
+        assert_eq!(
+            value.parts().anchor_binding.predecessor_frontier,
+            DualFrontier::new(CommitSequence::new(application), Admin::new(administration))
+        );
+        assert_eq!(
+            value.parts().administration_sequence,
+            Admin::new(administration + 1).unwrap()
+        );
+    }
+    // A stop before the tail in either component is refused, even with a
+    // covered frontier and fact sequence consistent with that stop.
+    for (application, administration) in [(10, 4), (11, 3), (10, 3), (13, 3), (10, 6)] {
+        assert_eq!(
+            admit(Restore, application, administration).err(),
+            Some(StorageValueError::IdentityMismatch),
+            "restore stop ({application}, {administration})"
+        );
+    }
+    // Promotion anchors at the exact drained tail and nowhere after it.
+    assert!(admit(Promotion, 11, 4).is_ok());
+    for (application, administration) in [(13, 4), (11, 6), (13, 6), (10, 4)] {
+        assert_eq!(
+            admit(Promotion, application, administration).err(),
+            Some(StorageValueError::IdentityMismatch),
+            "promotion stop ({application}, {administration})"
+        );
+    }
+}

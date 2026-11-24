@@ -332,24 +332,27 @@ fn inheritance_cold_origin<'engine>(
         .ok_or_else(|| value_error(()))?;
     let key = crate::keys::encode_audit_key(administration);
     let audit = transaction.open_table(AUDIT).map_err(table_error)?;
-    let read = |sequence: AdministrationSequence| -> Result<Vec<u8>, StorageError> {
+    // Each control row is read under its own role's cap: an inheritance fact
+    // under the inheritance cap, the original catalog origin under the origin
+    // cap, so an oversized row is refused before it is decoded.
+    let read = |sequence: AdministrationSequence, cap: usize| -> Result<Vec<u8>, StorageError> {
         let row = audit
             .get(crate::keys::encode_audit_key(sequence).as_slice())
             .map_err(precommit_storage_error)?
             .ok_or_else(|| value_error(()))?;
-        if row.value().len() > inheritance::INHERITANCE_CAP {
+        if row.value().len() > cap {
             return Err(value_error(()));
         }
         Ok(row.value().to_vec())
     };
-    let encoded = read(administration)?;
+    let encoded = read(administration, inheritance::INHERITANCE_CAP)?;
     let (anchor, original, successor, predecessor, sequence) =
         inheritance_anchor_point(&encoded, budget)?;
     if sequence != administration || successor != lineage || anchor != history.anchor() {
         return Err(value_error(()));
     }
     // The original catalog origin, by its exact canonical digest.
-    let origin_bytes = read(original.administration_sequence())?;
+    let origin_bytes = read(original.administration_sequence(), super::ORIGIN_CAP)?;
     let origin_decoded = decode_native_catalog_transition_admitted_v1(&origin_bytes, budget)
         .map_err(source_decode_error)?;
     if NativeCatalogOriginEnvelopeDigestV1::from_bytes(sha2::Sha256::digest(&origin_bytes).into())
@@ -379,7 +382,7 @@ fn inheritance_cold_origin<'engine>(
     let predecessor_anchor = if predecessor_administration == original.administration_sequence() {
         fresh_anchor_point(origin, &origin_bytes, budget)?
     } else {
-        let previous = read(predecessor_administration)?;
+        let previous = read(predecessor_administration, inheritance::INHERITANCE_CAP)?;
         let (point, previous_original, previous_successor, _, previous_sequence) =
             inheritance_anchor_point(&previous, budget)?;
         if previous_original != original

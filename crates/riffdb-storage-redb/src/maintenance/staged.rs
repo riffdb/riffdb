@@ -662,12 +662,18 @@ impl NativeStagedOwner {
         }
     }
 
-    fn stamp_history_incarnation(&mut self, incarnation: u64) -> Result<(), StorageError> {
+    fn stamp_history_incarnation(
+        &mut self,
+        incarnation: u64,
+        selection: crate::backup::RestoreSelectionIdentityV1,
+    ) -> Result<(), StorageError> {
         let old = std::mem::replace(self, Self::Invalidated);
         let closed = match old {
-            Self::StampPreparation(owner) => Box::new((*owner).stamp_and_close(incarnation)?),
+            Self::StampPreparation(owner) => {
+                Box::new((*owner).stamp_and_close(incarnation, selection)?)
+            }
             Self::Closed(mut owner) => {
-                owner.stamp_history_incarnation(incarnation)?;
+                owner.stamp_history_incarnation(incarnation, selection)?;
                 owner
             }
             Self::Invalidated => return Err(invariant()),
@@ -746,8 +752,11 @@ impl RedbSealedStagedRestore {
         // A new checksum may describe only the intended incarnation write;
         // it cannot launder changed primary, journal, or marker bytes.
         self.verify_sealed_artifacts()?;
+        // The anchor's selection commitment binds the exact backup manifest
+        // identity this restore receipt selected (ADR-0326 decision 11).
+        let selection = crate::backup::RestoreSelectionIdentityV1::backup(&self.manifest_identity)?;
         if let Some(owner) = &mut self.native_owner {
-            owner.stamp_history_incarnation(incarnation)?;
+            owner.stamp_history_incarnation(incarnation, selection)?;
             let (primary, journal, marker) = owner.checksums()?;
             owner.verify_journal_successor(&self.sealed_journal_checksum, &journal)?;
             if marker != self.sealed_format_marker_checksum {
@@ -756,12 +765,13 @@ impl RedbSealedStagedRestore {
             self.sealed_journal_checksum = journal;
             self.sealed_artifact_checksum = primary;
         } else if let Some(owner) = &mut self.native_archive_closed {
-            owner.stamp_incarnation(incarnation, None)?;
+            owner.stamp_incarnation(incarnation, None, selection)?;
             self.sealed_artifact_checksum = sha256_file(&self.staged_database_file)?;
         } else {
             crate::backup::stamp_sealed_history_incarnation(
                 &self.staged_database_file,
                 incarnation,
+                selection,
             )?;
             self.sealed_artifact_checksum = sha256_file(&self.staged_database_file)?;
         }

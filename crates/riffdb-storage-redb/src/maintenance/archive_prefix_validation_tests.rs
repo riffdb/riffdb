@@ -201,7 +201,12 @@ fn private_archive_incarnation_open_refuses_repair_before_stamping() {
         .write(true)
         .open(&path)
         .unwrap();
-    let result = crate::backup::stamp_private_archive_incarnation(&file, binding, 2);
+    let result = crate::backup::stamp_private_archive_incarnation(
+        &file,
+        binding,
+        2,
+        crate::backup::RestoreSelectionIdentityV1::Unbound,
+    );
     assert!(
         matches!(result, Err(error) if error.kind() == StorageErrorKind::CorruptData),
         "private archive stamping must abort native repair"

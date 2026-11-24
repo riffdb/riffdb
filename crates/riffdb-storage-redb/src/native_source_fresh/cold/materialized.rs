@@ -81,16 +81,22 @@ fn compare_bounded_preimages(
     // 14); compare that control row too. A cut origin keeps its own cold owner.
     let actual_audit = actual.open_table(AUDIT).map_err(table_error)?;
     let retained_audit = retained.open_table(AUDIT).map_err(table_error)?;
-    let mut keys = vec![crate::keys::encode_audit_key(
-        AdministrationSequence::first(),
+    // The catalog origin at administration 1 is compared under the origin cap,
+    // and a restored anchor's inheritance fact under the inheritance cap.
+    let mut keys = vec![(
+        crate::keys::encode_audit_key(AdministrationSequence::first()),
+        crate::native_source_fresh::ORIGIN_CAP,
     )];
     if let Some(history) = crate::changelog_v3_roots::read_checkpoint_roots(actual)?
         && let Some(anchor) = history.anchor().frontier().administration()
         && anchor != AdministrationSequence::first()
     {
-        keys.push(crate::keys::encode_audit_key(anchor));
+        keys.push((
+            crate::keys::encode_audit_key(anchor),
+            inheritance::INHERITANCE_CAP,
+        ));
     }
-    for key in keys {
+    for (key, cap) in keys {
         let a = actual_audit
             .get(key.as_slice())
             .map_err(precommit_storage_error)?;
@@ -100,7 +106,7 @@ fn compare_bounded_preimages(
         compare_value(
             a.as_ref().map(|value| value.value()),
             b.as_ref().map(|value| value.value()),
-            inheritance::INHERITANCE_CAP,
+            cap,
         )?;
     }
     Ok(())

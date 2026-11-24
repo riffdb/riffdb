@@ -71,6 +71,15 @@ pub(in crate::maintenance) fn encode_archive_receipt(
     bytes.extend_from_slice(&digest);
     Ok(bytes)
 }
+/// The identity of an authorized archive selection, over the same canonical
+/// bytes the receipt persists for it.
+pub(in crate::maintenance) fn archive_selection_identity(
+    selection: &ArchiveRestoreSelectionV3,
+) -> Result<crate::backup::RestoreSelectionIdentityV1, StorageError> {
+    let mut out = Encoder::new();
+    encode_selection(&mut out, selection)?;
+    crate::backup::RestoreSelectionIdentityV1::archive(&out.finish())
+}
 fn encode_selection(out: &mut Encoder, s: &ArchiveRestoreSelectionV3) -> Result<(), StorageError> {
     out.bytes(s.backup().manifest_checksum().as_bytes())?;
     out.bytes(s.backup().database_id().as_bytes())?;

@@ -121,7 +121,12 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
     drop(reader);
     let mut closed = owner.close().unwrap();
     let incarnation = retained.history_incarnation() + 1;
-    closed.stamp_history_incarnation(incarnation).unwrap();
+    closed
+        .stamp_history_incarnation(
+            incarnation,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+        )
+        .unwrap();
     closed.verify_publication_seal().unwrap();
     drop(closed);
     let store = RedbStore::open(stage.join(crate::backup::DATABASE_ARTIFACT_FILE_NAME)).unwrap();
@@ -199,7 +204,12 @@ fn restore_readiness_reuses_complete_history_only_for_the_same_receipt_stamp() {
     let prepared = owner.into_stamp_preparation().unwrap();
     let incarnation = prepared.history_incarnation() + 1;
     crate::changelog_v3_roots::COMPLETE_HISTORY_VALIDATIONS.with(|count| count.set(0));
-    let closed = prepared.stamp_and_close(incarnation).unwrap();
+    let closed = prepared
+        .stamp_and_close(
+            incarnation,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+        )
+        .unwrap();
     assert_eq!(
         crate::changelog_v3_roots::COMPLETE_HISTORY_VALIDATIONS.with(|count| count.get()),
         1,
@@ -287,7 +297,10 @@ fn restore_readiness_borrows_original_backup_extents_without_private_copies() {
     let closed = owner
         .into_stamp_preparation()
         .unwrap()
-        .stamp_and_close(retained.history_incarnation() + 1)
+        .stamp_and_close(
+            retained.history_incarnation() + 1,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+        )
         .unwrap();
     closed.verify_publication_seal().unwrap();
     assert!(copied_extent_paths(&stage).is_empty());
@@ -327,11 +340,19 @@ fn restore_readiness_receipt_stamp_retains_original_extents_until_the_anchor_and
     let mut closed = owner
         .into_stamp_preparation()
         .unwrap()
-        .stamp_and_close(incarnation)
+        .stamp_and_close(
+            incarnation,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+        )
         .unwrap();
     closed.verify_publication_seal().unwrap();
     assert!(copied_extent_paths(&stage).is_empty());
-    closed.stamp_history_incarnation(incarnation).unwrap();
+    closed
+        .stamp_history_incarnation(
+            incarnation,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+        )
+        .unwrap();
     closed.verify_publication_seal().unwrap();
     assert_eq!(
         crate::backup::validate_immutable_backup(&backup).unwrap(),
@@ -575,7 +596,10 @@ fn restore_readiness_borrowed_reader_must_release_before_stamp_retirement() {
         owner
             .into_stamp_preparation()
             .unwrap()
-            .stamp_and_close(retained.history_incarnation() + 1)
+            .stamp_and_close(
+                retained.history_incarnation() + 1,
+                crate::backup::RestoreSelectionIdentityV1::Unbound
+            )
             .is_err(),
         "a surviving original read cannot cross retirement or publication"
     );

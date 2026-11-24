@@ -28,7 +28,9 @@ use crate::error::storage_error;
 
 #[path = "archive_receipt_codec.rs"]
 mod archive_receipt;
-pub(super) use archive_receipt::{decode_archive_receipt, encode_archive_receipt};
+pub(super) use archive_receipt::{
+    archive_selection_identity, decode_archive_receipt, encode_archive_receipt,
+};
 
 #[path = "scrub_receipt_codec.rs"]
 mod scrub_receipt;

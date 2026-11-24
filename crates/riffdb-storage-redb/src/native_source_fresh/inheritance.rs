@@ -10,16 +10,75 @@ use sha2::{Digest, Sha256};
 /// Largest complete inheritance envelope (ADR-0326 decision 2).
 pub(crate) const INHERITANCE_CAP: usize = 16 * 1024;
 const SELECTION_DOMAIN: &[u8] = b"riffdb/source-inheritance-selection/v1";
+const BACKUP_SELECTION_DOMAIN: &[u8] = b"riffdb/restore-selection/backup-manifest/v1";
+const ARCHIVE_SELECTION_DOMAIN: &[u8] = b"riffdb/restore-selection/archive/v1";
+
+/// The independently authorized immutable selection a restore stamp applies
+/// (ADR-0326 decision 11), by the SHA-256 of its exact canonical identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RestoreSelectionIdentityV1 {
+    /// The public offline stamp of an already restored file runs outside any
+    /// maintenance operation, so it has no authorized selection to bind.
+    Unbound,
+    /// The exact backup manifest identity a staged restore selected.
+    Backup([u8; 32]),
+    /// The exact archive selection a point-in-time restore authorized.
+    Archive([u8; 32]),
+}
+
+impl RestoreSelectionIdentityV1 {
+    /// Binds the manifest checksum, database and included application frontier.
+    pub(crate) fn backup(
+        identity: &riffdb_storage_api::OfflineBackupManifestIdentityV1,
+    ) -> Result<Self, StorageError> {
+        let checksum = identity.manifest_checksum().as_bytes();
+        let mut hash = Sha256::new();
+        hash.update(BACKUP_SELECTION_DOMAIN);
+        hash.update([0]);
+        hash.update(
+            u64::try_from(checksum.len())
+                .map_err(value_error)?
+                .to_be_bytes(),
+        );
+        hash.update(checksum);
+        hash.update(identity.database_id().as_bytes());
+        match identity.included_application_frontier() {
+            None => hash.update([0]),
+            Some(sequence) => {
+                hash.update([1]);
+                hash.update(sequence.get().to_be_bytes());
+            }
+        }
+        Ok(Self::Backup(hash.finalize().into()))
+    }
+
+    /// Binds the canonical receipt encoding of an archive selection.
+    pub(crate) fn archive(encoded_selection: &[u8]) -> Result<Self, StorageError> {
+        let mut hash = Sha256::new();
+        hash.update(ARCHIVE_SELECTION_DOMAIN);
+        hash.update([0]);
+        hash.update(
+            u64::try_from(encoded_selection.len())
+                .map_err(value_error)?
+                .to_be_bytes(),
+        );
+        hash.update(encoded_selection);
+        Ok(Self::Archive(hash.finalize().into()))
+    }
+}
 
 /// Fixed commitment to the authorized immutable selection a restore consumed:
 /// the exact predecessor history (database, incarnation, epoch, catalog and
 /// anchor, resume and tail hashes, which identify the selected backup or archive
-/// prefix content), the selected stop frontier and the successor incarnation.
-/// It carries no wall-clock time, path or external receipt bytes.
+/// prefix content), the selected stop frontier, the successor incarnation and,
+/// when the stamp runs inside a maintenance operation, the identity of the
+/// selection that operation authorized. It carries no wall-clock time, path or
+/// external receipt bytes.
 pub(crate) fn restore_selection_commitment(
     predecessor: ChangelogHistoryStateV3,
     frontier: DualFrontier,
     successor_incarnation: u64,
+    selection: RestoreSelectionIdentityV1,
 ) -> Result<SourceInheritanceSelectionCommitmentV1, StorageError> {
     let history = encode_changelog_history_state_v3(predecessor).map_err(codec_error)?;
     let mut hash = Sha256::new();
@@ -45,6 +104,17 @@ pub(crate) fn restore_selection_commitment(
             .to_be_bytes(),
     );
     hash.update(successor_incarnation.to_be_bytes());
+    match selection {
+        RestoreSelectionIdentityV1::Unbound => hash.update([0]),
+        RestoreSelectionIdentityV1::Backup(digest) => {
+            hash.update([1]);
+            hash.update(digest);
+        }
+        RestoreSelectionIdentityV1::Archive(digest) => {
+            hash.update([2]);
+            hash.update(digest);
+        }
+    }
     Ok(SourceInheritanceSelectionCommitmentV1::from_bytes(
         hash.finalize().into(),
     ))
@@ -311,5 +381,74 @@ pub(crate) fn source_decode_error(error: ProjectionSourceRecordDecodeErrorV1) ->
             storage_error(StorageErrorKind::Unavailable)
         }
         ProjectionSourceRecordDecodeErrorV1::Codec(error) => codec_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // req: CVT-004
+    use super::*;
+    use riffdb_storage_api::{
+        BackupIntegrityChecksumV1, ChangelogTransactionSequence, LeadershipEpochV1,
+        OfflineBackupManifestIdentityV1,
+    };
+    use riffdb_types::{CommitSequence, DatabaseId};
+
+    fn predecessor() -> ChangelogHistoryStateV3 {
+        let lineage = ChangelogLineageV3::new_with_catalog(
+            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [3; 10]).unwrap(),
+            1,
+            LeadershipEpochV1::initial(),
+            AuthoritativeStateCatalogV3.digest(),
+        )
+        .unwrap();
+        let point = ChangelogHistoryPointV3::new(
+            ChangelogTransactionSequence::new(1).unwrap(),
+            [7; 32],
+            DualFrontier::new(CommitSequence::new(2), AdministrationSequence::new(1)),
+        );
+        ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap()
+    }
+
+    fn backup(checksum: u8, frontier: Option<u64>) -> RestoreSelectionIdentityV1 {
+        RestoreSelectionIdentityV1::backup(&OfflineBackupManifestIdentityV1::new(
+            BackupIntegrityChecksumV1::new(vec![checksum; 32]).unwrap(),
+            predecessor().lineage().database_id(),
+            frontier.and_then(CommitSequence::new),
+        ))
+        .unwrap()
+    }
+
+    /// ADR-0326 decision 11: the commitment binds the authorized selection, so
+    /// two restores of the same history at the same stop and incarnation under
+    /// different selections, or under a selection and none, never share it.
+    #[test]
+    fn restore_selection_commitment_binds_the_authorized_selection() {
+        let history = predecessor();
+        let stop = history.tail().frontier();
+        let commit = |selection| restore_selection_commitment(history, stop, 2, selection).unwrap();
+        let commitments = [
+            commit(RestoreSelectionIdentityV1::Unbound),
+            commit(backup(1, Some(2))),
+            commit(backup(2, Some(2))),
+            commit(backup(1, None)),
+            commit(RestoreSelectionIdentityV1::archive(b"selection-a").unwrap()),
+            commit(RestoreSelectionIdentityV1::archive(b"selection-b").unwrap()),
+        ];
+        for (index, left) in commitments.iter().enumerate() {
+            for right in &commitments[index + 1..] {
+                assert_ne!(left, right);
+            }
+        }
+        // Equal inputs commit identically, and a digest of equal bytes in the
+        // backup and archive roles stays distinct by its role tag.
+        assert_eq!(commit(backup(1, Some(2))), commitments[1]);
+        let RestoreSelectionIdentityV1::Backup(digest) = backup(1, Some(2)) else {
+            panic!("a backup identity");
+        };
+        assert_ne!(
+            commit(RestoreSelectionIdentityV1::Archive(digest)),
+            commitments[1]
+        );
     }
 }

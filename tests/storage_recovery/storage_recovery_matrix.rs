@@ -9788,3 +9788,6 @@ fn startup_inputs() -> StartupValidationInputs {
 
 #[path = "native_v3_fresh_command_tests.rs"]
 mod native_v3_fresh_command_tests;
+
+#[path = "catalog_v3_restore.rs"]
+mod catalog_v3_restore;

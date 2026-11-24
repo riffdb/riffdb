@@ -1,5 +1,6 @@
 //! Prepared V3 lineage reset inside the existing offline incarnation transaction.
 
+pub(crate) use crate::native_source_fresh::inheritance::RestoreSelectionIdentityV1;
 use crate::{
     changelog_v3_activation::{HISTORY, SOURCE_HOLDS},
     changelog_v3_roots::validate_retained_history_for_write,
@@ -35,6 +36,7 @@ impl PreparedRestoreAnchor {
     pub(super) fn prepare(
         transaction: &WriteTransaction,
         incarnation: u64,
+        selection: RestoreSelectionIdentityV1,
     ) -> Result<Option<Self>, StorageError> {
         // Same transitional routing as the existing journal and Immediate owners.
         // Final activation still must make total current-registry root erasure
@@ -45,7 +47,7 @@ impl PreparedRestoreAnchor {
         }
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let predecessor = validate_retained_history_for_write(transaction)?.ok_or_else(corrupt)?;
-        Self::prepare_from_history(transaction, predecessor, incarnation)
+        Self::prepare_from_history(transaction, predecessor, incarnation, selection)
     }
 
     pub(super) fn prepare_validated_restore(
@@ -53,15 +55,17 @@ impl PreparedRestoreAnchor {
         proof: &crate::restore_history::CompleteRestoreHistory,
         binding: &crate::maintenance::RestoreIntegrityBinding,
         incarnation: u64,
+        selection: RestoreSelectionIdentityV1,
     ) -> Result<Option<Self>, StorageError> {
         let predecessor = proof.history_for_stamp(transaction, binding)?;
-        Self::prepare_from_history(transaction, predecessor, incarnation)
+        Self::prepare_from_history(transaction, predecessor, incarnation, selection)
     }
 
     fn prepare_from_history(
         transaction: &WriteTransaction,
         predecessor: ChangelogHistoryStateV3,
         incarnation: u64,
+        selection: RestoreSelectionIdentityV1,
     ) -> Result<Option<Self>, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         {
@@ -85,6 +89,7 @@ impl PreparedRestoreAnchor {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         if incarnation == predecessor.lineage().history_incarnation() {
+            Self::check_equal_retry(transaction, predecessor)?;
             return Ok(None);
         }
         Self::at_frontier(
@@ -92,14 +97,51 @@ impl PreparedRestoreAnchor {
             predecessor,
             predecessor.tail().frontier(),
             incarnation,
+            selection,
         )
         .map(Some)
+    }
+
+    /// ADR-0326 decision 14: an equal-incarnation retry writes nothing, and on
+    /// catalog V3 it is a no-op only over the successor a restore wrote. The
+    /// current anchor's control fact must be the inheritance fact naming this
+    /// exact lineage. The one exception is a store never restored: at the
+    /// initial incarnation its anchor is its own catalog origin.
+    fn check_equal_retry(
+        transaction: &WriteTransaction,
+        current: ChangelogHistoryStateV3,
+    ) -> Result<(), StorageError> {
+        use crate::native_source_fresh::inheritance as recipe;
+        if current.lineage().catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+            return Ok(());
+        }
+        let audit = transaction
+            .open_table(crate::layout::AUDIT)
+            .map_err(table_error)?;
+        let budget = ProjectionSourceWorkingBudgetV1::new();
+        let control = recipe::read_anchor_control(&audit, current.anchor(), &budget)
+            .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+        let admitted = match control {
+            recipe::AnchorControlV1::Inheritance {
+                successor_lineage, ..
+            } => successor_lineage == current.lineage(),
+            recipe::AnchorControlV1::Origin(_) => {
+                current.lineage().history_incarnation()
+                    == riffdb_storage_api::HISTORY_INCARNATION_INITIAL
+            }
+        };
+        if admitted {
+            Ok(())
+        } else {
+            Err(storage_error(StorageErrorKind::CorruptData))
+        }
     }
 
     pub(super) fn prepare_private(
         transaction: &WriteTransaction,
         binding: crate::maintenance::PrivateArchiveValidationBinding,
         incarnation: u64,
+        selection: RestoreSelectionIdentityV1,
     ) -> Result<Self, StorageError> {
         binding.validate_for_write(transaction)?;
         crate::primary_admission_roots::require_unfenced(
@@ -113,6 +155,7 @@ impl PreparedRestoreAnchor {
             binding.predecessor(),
             binding.frontier(),
             incarnation,
+            selection,
         )
     }
 
@@ -121,6 +164,7 @@ impl PreparedRestoreAnchor {
         predecessor: ChangelogHistoryStateV3,
         frontier: riffdb_types::DualFrontier,
         incarnation: u64,
+        selection: RestoreSelectionIdentityV1,
     ) -> Result<Self, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let lineage = ChangelogLineageV3::new_with_catalog(
@@ -131,7 +175,13 @@ impl PreparedRestoreAnchor {
         )
         .map_err(|_| corrupt())?;
         if lineage.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
-            return Self::native_at_frontier(transaction, predecessor, frontier, lineage);
+            return Self::native_at_frontier(
+                transaction,
+                predecessor,
+                frontier,
+                lineage,
+                selection,
+            );
         }
         let (sequence, allocator) = ChangelogTransactionAllocator::initial()
             .allocate_one()
@@ -190,6 +240,7 @@ impl PreparedRestoreAnchor {
         predecessor: ChangelogHistoryStateV3,
         frontier: riffdb_types::DualFrontier,
         lineage: ChangelogLineageV3,
+        selection: RestoreSelectionIdentityV1,
     ) -> Result<Self, StorageError> {
         use crate::native_source_fresh::inheritance as recipe;
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
@@ -209,15 +260,34 @@ impl PreparedRestoreAnchor {
                 read(crate::layout::META_RETENTION_WATERMARK)?,
             )
         };
+        // ADR-0326 decisions 12 and 16: the witness list is empty, a valid base
+        // is never silently dropped, and no source candidate, object, row or
+        // maintenance record resumes across an incarnation. Any populated
+        // source namespace refuses before a write. An absent table is empty and
+        // is not created here.
         {
-            let roots = transaction
-                .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
-                    AuthoritativeNamespaceV3::ProjectionSourceRoots.table(),
-                ))
-                .map_err(table_error)?;
-            if !roots.is_empty().map_err(precommit_storage_error)? {
-                // ADR-0326 decision 12: never silently drop a valid base.
-                return Err(storage_error(StorageErrorKind::Unavailable));
+            let present = transaction
+                .list_tables()
+                .map_err(precommit_storage_error)?
+                .map(|handle| redb::TableHandle::name(&handle).to_owned())
+                .collect::<Vec<_>>();
+            for namespace in [
+                AuthoritativeNamespaceV3::ProjectionSourceRows,
+                AuthoritativeNamespaceV3::ProjectionSourceObjects,
+                AuthoritativeNamespaceV3::ProjectionSourceRoots,
+                AuthoritativeNamespaceV3::ProjectionSourceMaintenance,
+            ] {
+                if !present.iter().any(|name| name == namespace.table()) {
+                    continue;
+                }
+                let table = transaction
+                    .open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+                        namespace.table(),
+                    ))
+                    .map_err(table_error)?;
+                if !table.is_empty().map_err(precommit_storage_error)? {
+                    return Err(storage_error(StorageErrorKind::Unavailable));
+                }
             }
         }
         let original_origin = {
@@ -268,6 +338,7 @@ impl PreparedRestoreAnchor {
                 predecessor,
                 frontier,
                 lineage.history_incarnation(),
+                selection,
             )?,
             witnesses: Box::new([]),
             predecessor_scalars: SourceInheritancePredecessorScalarsV1 {

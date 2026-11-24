@@ -163,6 +163,9 @@ impl RedbSealedArchiveRestore {
                 true,
             )?;
         }
+        // The anchor's selection commitment binds the exact archive selection
+        // this receipt authorized (ADR-0326 decision 11).
+        let selection = crate::maintenance::codec::archive_selection_identity(&self.selection)?;
         let native = self.stage.native_archive_closed.is_some();
         if native {
             if self.private.is_some() {
@@ -172,7 +175,7 @@ impl RedbSealedArchiveRestore {
                 .native_archive_closed
                 .as_mut()
                 .ok_or_else(invariant)?
-                .stamp_incarnation(incarnation, self.private)?;
+                .stamp_incarnation(incarnation, self.private, selection)?;
             let seal = self
                 .stage
                 .native_archive_seal
@@ -186,12 +189,18 @@ impl RedbSealedArchiveRestore {
             }
         } else if let Some(binding) = self.private {
             verify_quarantine(&self.stage)?;
-            crate::backup::stamp_private_archive_incarnation(&self.file, binding, incarnation)?;
+            crate::backup::stamp_private_archive_incarnation(
+                &self.file,
+                binding,
+                incarnation,
+                selection,
+            )?;
             prefix::prefix_edge("private-incarnation-stamped");
         } else {
-            crate::backup::stamp_history_incarnation(
+            crate::backup::stamp_history_incarnation_for_selection(
                 &self.stage.staged_database_file,
                 incarnation,
+                selection,
             )?;
         }
         edge("restore-incarnation-stamped");
