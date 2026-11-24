@@ -10,7 +10,7 @@ requires: [ADR-0325, ADR-0326, ADR-0353, ADR-0384, ADR-0387]
 amends:
   - ADR-0326 decisions 1, 11, 15 and 18 by writing the inheritance fact, and allocating four administration items, only for a promotion that mints a new history incarnation; a lossless switchover writes no fact and allocates three (decisions 1 and 2).
   - ADR-0326 decision 10 by reaching the fact that minted an incarnation through a switchover anchor's control-record reference, keeping the lookup constant (decision 3).
-  - ADR-0325 decision 2 by adding one optional field, 17, to the never-shipped `StoredPromotionAdministrationV2` (family 78, revision 2), present only on a lossless switchover (decision 3).
+  - ADR-0325 decision 2 by adding one optional field, 17, to the never-written `StoredPromotionAdministrationV2` (family 78, revision 2), present only on a lossless switchover (decision 3).
   - ADR-0384 decision 5 by reading "promotion" there as a promotion that mints a new history incarnation (decision 1).
 supersedes: []
 requirements: [REP-005, REP-011, STO-012]
@@ -25,7 +25,7 @@ review_triggers:
   - The item count of a promotion is chosen by anything other than the checked published lineage.
   - Cold validation reaches an incarnation's minting fact by anything other than a constant number of point reads.
   - A record family, attribution tag or digest is added, or a revision-2 field other than field 17 changes, to carry the distinction.
-  - An existing frozen promotion wire vector changes.
+  - An existing frozen promotion wire vector changes, other than the regenerated legacy-framing column of the revision-2 promotion vector (decision 4).
 ---
 # ADR-0395: Catalog V3 Lossless Switchover Writes No Inheritance Fact
 
@@ -80,40 +80,47 @@ fixed-size reference to that fact.
    the inheritance fact of the restore or promotion that minted it.
 3. **Reference, lookup and reconstruction.** Field 17 is `optional
    StoredSourceInheritanceAdministrationV1.OriginReference incarnation_fact`,
-   the existing family-86 message: `uint64 administration_sequence`
-   (non-zero) and `bytes canonical_envelope_digest`, exactly 32 bytes of
-   SHA-256 over the referenced fact's complete canonical envelope, at most 48
-   encoded bytes inside the unchanged 8 KiB payload cap. The native owner
-   derives it from the predecessor history's current anchor in at most two
-   point reads: a sequence-1 anchor's administration frontier locates the
-   minting fact directly (ADR-0326 decision 10); a switchover anchor's
-   administration frontier locates its success row, the control record is the
-   row before it, and its field 17 is copied. The commit reads the referenced
-   fact and checks its digest, database and incarnation in the same
-   transaction; a decoded reference alone confers no authority. A later
-   failover whose predecessor anchor is a switchover anchor reaches the
-   minting fact the same way and takes the catalog origin from it (the fact
-   itself, or an inheritance fact's `original_origin`), so its inheritance
-   fact's origin reference costs at most three point reads, however many
-   switchovers preceded it. The item count and the presence of field 17 are
-   a pure function of the checked selection, never a caller input: the
-   revision-2 decoder derives the lossless mode from `published_incarnation ==
-   source.history_incarnation()`, and `ReplicationPromotionSelectionV1::
-   from_canonical_parts` accepts only the same incarnation or the next
-   incarnation, each at the checked successor epoch. Field 17 is required on
-   the same incarnation and refused on the next. Reconstruction rechecks the
-   stored control sequence against the derived count, so a record implying the
-   other count refuses as corrupt. No record family, revision, attribution
-   tag or digest is added.
-4. **Frozen bytes.** Every existing frozen catalog-bound fencing vector stays
-   byte-identical; its one promotion vector is a four-item failover, which
-   omits field 17 and so encodes as before, and the envelope header carries no
-   schema hash. The V1/V2 three-item promotion vectors, the inheritance record
-   (family 86) and the external promotion receipt framing are unchanged. The
-   `StoredPromotionAdministrationV2` descriptor and schema-hash lines in the
-   durable registry and schema-inventory fixtures are regenerated, which is
-   compatible because revision 2 has never shipped, and go to human fixture
-   review. WP-968 adds one revision-2 switchover vector.
+   the existing family-86 message: `uint64 administration_sequence` (non-zero)
+   and `bytes canonical_envelope_digest`, exactly 32 bytes of SHA-256 over the
+   referenced fact's complete canonical envelope, at most 48 encoded bytes
+   inside the unchanged 8 KiB payload cap. The native owner derives it from
+   the predecessor history's current anchor, whose covered administration
+   frontier names one row: a catalog origin or cut fact, or a restore
+   inheritance fact, which is itself the minting fact; or a promotion's
+   success row, whose control record is the row before it. A switchover
+   control record's field 17 is copied; a failover's minting fact is its
+   inheritance fact, three rows before its success row. Deriving the reference
+   takes at most two point reads, plus the read of the referenced fact. The
+   commit reads the referenced fact and checks its digest, database and
+   incarnation in the same transaction; a decoded reference alone confers no
+   authority. A later failover whose predecessor anchor is a switchover anchor
+   reaches the minting fact the same way and takes the catalog origin from it
+   (the fact itself, or an inheritance fact's `original_origin`), so its
+   inheritance fact's origin reference costs at most three point reads,
+   however many switchovers preceded it. The item count and the presence of
+   field 17 are a pure function of the checked selection, never a caller
+   input: the revision-2 decoder derives the lossless mode from
+   `published_incarnation == source.history_incarnation()`, and
+   `ReplicationPromotionSelectionV1::from_canonical_parts` accepts only the
+   same incarnation or the next incarnation, each at the checked successor
+   epoch. Field 17 is required on the same incarnation and refused on the
+   next. Reconstruction rechecks the stored control sequence against the
+   derived count, so a record implying the other count refuses as corrupt. No
+   record family, revision, attribution tag or digest is added.
+4. **Frozen bytes.** Field 17 changes the `StoredPromotionAdministrationV2`
+   descriptor and so its schema hash. The compact encoding carries no schema
+   hash, so every frozen compact vector stays byte-identical: the
+   catalog-bound fencing vectors' one promotion vector is a four-item failover
+   that omits field 17, so its payload and compact columns are unchanged. Its
+   legacy V1-framing column embeds the schema hash and is regenerated, with
+   the schema-hash fixture, the durable registry and schema-inventory lines,
+   the durable-format manifest and the fixture-inventory digests; all go to
+   human fixture review. This is compatible because no shipped store holds a
+   revision-2 record: v0.2.5 registered the schema but writes revision 1 only
+   (ADR-0384 decision 3). The admission and fence vectors, the V1/V2
+   three-item promotion vectors, the inheritance record (family 86) and the
+   external promotion receipt framing are unchanged. WP-968 adds one
+   revision-2 switchover vector.
 5. **Crash and retry.** The attempt's selection, and so its count, is fixed
    before any mutation and persisted in the external receipt; the reference is
    re-derived from the unchanged predecessor anchor. Retry and terminal
@@ -138,15 +145,16 @@ fixed-size reference to that fact.
 3. **No reference; walk back through switchovers:** lookup grows with the
    number of switchovers. Rejected.
 4. **Fact only when the incarnation changes, reference on switchover:** chosen;
-   one optional field on an unshipped record, no new mechanism.
+   one optional field on a never-written record, no new mechanism.
 
 ## Consequences
 
 - V3 lossless switchover and its tests become implementable under WP-968; the
   pending tests move to its section of `fixtures/catalog-v3-leg/pending.txt`.
 - V3 promotion records have two closed layouts selected by checked lineage.
-- One optional field joins revision 2; no family, tag, digest or frozen vector
-  changes.
+- One optional field joins revision 2; no family, tag or digest is added,
+  and only the revision-2 promotion vector's legacy-framing column and the
+  derived schema fixtures are regenerated.
 - Implementation notes for WP-968, not decisions: the revision-2 encoder's
   guard `inheritance_sequence().is_none() => corrupt`
   (`catalog_fencing_v2/promotion.rs`) is relaxed to decision 3's presence rule,
@@ -164,8 +172,8 @@ fixed-size reference to that fact.
   cannot fabricate one or point at a fact it did not verify.
 - **Scale:** at most one fixed-size fact and four items per promotion; a
   fixed 48-byte reference per switchover; cold lookup of an incarnation's
-  minting fact is at most two point reads, and of the catalog origin at most
-  three, independent of the number of switchovers.
+  minting fact is at most three point reads, and of the catalog origin at most
+  four, independent of the number of switchovers.
 
 ## Checks
 
