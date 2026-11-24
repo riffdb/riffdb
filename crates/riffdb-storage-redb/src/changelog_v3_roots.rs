@@ -356,6 +356,20 @@ pub(crate) fn validate_retained_rows(
     )
     .map_err(|_| corrupt())?;
     let mut first = true;
+    // One promotion per lineage, so at most one retirement receipt in its
+    // retained history (ADR-0379 decision 3); its closed shape is checked
+    // after the chain.
+    let mut retirement: Option<riffdb_storage_api::ChangelogTransactionSequence> = None;
+    let mut note_retirement =
+        |summary: &crate::changelog_v3::ValidatedReceiptSummaryV3| -> Result<(), StorageError> {
+            if summary.attribution()
+                == riffdb_storage_api::ChangelogAttributionV3::PromotionRetirement
+                && retirement.replace(summary.binding().sequence).is_some()
+            {
+                return Err(corrupt());
+            }
+            Ok(())
+        };
     #[cfg(all(unix, not(test)))]
     {
         let _fs_cache_guard = crate::journal::ScopedValidateRowsFsCache::enter();
@@ -466,6 +480,7 @@ pub(crate) fn validate_retained_rows(
                 {
                     return Err(corrupt());
                 }
+                note_retirement(&summary)?;
                 if first {
                     summary
                         .validate_terminal_receipt(covered)
@@ -486,6 +501,7 @@ pub(crate) fn validate_retained_rows(
         {
             return Err(corrupt());
         }
+        note_retirement(&summary)?;
         if first {
             summary
                 .validate_terminal_receipt(covered)
@@ -497,6 +513,16 @@ pub(crate) fn validate_retained_rows(
     }
     if first || covered != history {
         return Err(corrupt());
+    }
+    if let Some(sequence) = retirement {
+        let row = table
+            .get(sequence.get().to_be_bytes().as_slice())
+            .map_err(precommit_storage_error)?
+            .ok_or_else(corrupt)?;
+        let bytes = crate::history_stub::resolve_history_value(row.value())?;
+        let receipt = riffdb_storage_api::AuthoritativeTransactionV3::decode(&bytes)
+            .map_err(|_| corrupt())?;
+        crate::promotion_cutover::validate_retirement_receipt(&receipt, history)?;
     }
     validate_source_holds(holds, history, table)
 }

@@ -96,9 +96,10 @@ pub trait SourceMaintenanceAccessV1:
         sealed: crate::maintenance::RedbSealedArchiveRestore,
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
-    fn join_retired_promotion(
+    fn join_retired(
         &mut self,
-    ) -> Result<Option<crate::maintenance::RetiredPromotionJoinV1>, StorageError>;
+        retired: crate::maintenance::RetiredPromotionV1,
+    ) -> Result<crate::maintenance::RetiredPromotionJoinV1, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn open_retired_promotion_source(
         &self,
@@ -256,10 +257,11 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError> {
         RedbMaintenanceStorage::publish_sealed_archive_restore(self, sealed)
     }
-    fn join_retired_promotion(
+    fn join_retired(
         &mut self,
-    ) -> Result<Option<crate::maintenance::RetiredPromotionJoinV1>, StorageError> {
-        RedbMaintenanceStorage::join_retired_promotion(self)
+        retired: crate::maintenance::RetiredPromotionV1,
+    ) -> Result<crate::maintenance::RetiredPromotionJoinV1, StorageError> {
+        RedbMaintenanceStorage::join_retired(self, retired)
     }
     fn open_retired_promotion_source(
         &self,
@@ -413,10 +415,11 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError> {
         self.owner.publish_sealed_archive_restore(sealed)
     }
-    fn join_retired_promotion(
+    fn join_retired(
         &mut self,
-    ) -> Result<Option<crate::maintenance::RetiredPromotionJoinV1>, StorageError> {
-        self.owner.join_retired_promotion()
+        retired: crate::maintenance::RetiredPromotionV1,
+    ) -> Result<crate::maintenance::RetiredPromotionJoinV1, StorageError> {
+        self.owner.join_retired(retired)
     }
     fn open_retired_promotion_source(
         &self,

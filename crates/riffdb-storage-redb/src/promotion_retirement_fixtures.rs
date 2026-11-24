@@ -52,6 +52,9 @@ pub enum PromotionRetirementPlantFixture {
     OtherDigest,
     /// The exact retirement followed by a second retirement of the same row.
     Second,
+    /// No retirement, but one ordinary service audit row committed under the
+    /// closed retirement attribution.
+    ServiceAuditUnderRetirementAttribution,
 }
 
 fn invalid() -> StorageError {
@@ -123,6 +126,7 @@ pub fn plant_promotion_retirement_fixture(
         ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
         &puts,
         control.covered_frontier(),
+        true,
     )?;
     let exact = StoredPromotionRetirementAdministrationV1::for_control(
         &control,
@@ -148,7 +152,8 @@ pub fn plant_promotion_retirement_fixture(
         .map_err(|_| invalid())
     };
     let retirements = match plant {
-        PromotionRetirementPlantFixture::None => Vec::new(),
+        PromotionRetirementPlantFixture::None
+        | PromotionRetirementPlantFixture::ServiceAuditUnderRetirementAttribution => Vec::new(),
         PromotionRetirementPlantFixture::Exact => vec![exact],
         PromotionRetirementPlantFixture::OtherLineage => {
             let lineage = exact.lineage();
@@ -204,6 +209,60 @@ pub fn plant_promotion_retirement_fixture(
         )
         .map_err(|_| invalid())?;
         commit_retirement(&database, history, &second, false)?;
+    }
+    if plant == PromotionRetirementPlantFixture::ServiceAuditUnderRetirementAttribution {
+        // An otherwise ordinary, self-consistent service audit row of another
+        // request; only its attribution breaks the closed shape.
+        let sequence = history
+            .tail()
+            .frontier()
+            .administration()
+            .and_then(AdministrationSequence::checked_next)
+            .ok_or_else(invalid)?;
+        let request = RequestId::from_unix_milliseconds_and_random(1236, [0x3c; 10])
+            .map_err(|_| invalid())?;
+        let [started, _] = control.service_audits().map_err(|_| invalid())?;
+        let row = riffdb_storage_api::StoredServiceAuditRecordV1::from_stored_parts(
+            sequence,
+            request,
+            started.timestamp(),
+            started.operation(),
+            started.phase(),
+            started.principal().cloned(),
+            started.ingress(),
+            started.targets().clone(),
+            None,
+            riffdb_types::ServiceAuditLinkV1::None,
+        )
+        .map_err(|_| invalid())?;
+        let puts = [
+            (
+                N::Audit,
+                crate::keys::encode_audit_key(sequence).to_vec(),
+                encode_service_audit_record_v3(&row)
+                    .map_err(codec_error)?
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                N::AuditByRequest,
+                crate::keys::encode_audit_by_request_key(request, sequence).to_vec(),
+                encode_service_audit_request_index_v1(StoredServiceAuditRequestIndexV1::new(
+                    request, sequence,
+                ))
+                .map_err(codec_error)?
+                .as_bytes()
+                .to_vec(),
+            ),
+        ];
+        commit_rows(
+            &database,
+            history,
+            ChangelogAttributionV3::PromotionRetirement,
+            &puts,
+            DualFrontier::new(history.tail().frontier().application(), Some(sequence)),
+            false,
+        )?;
     }
     Ok(control)
 }
@@ -361,6 +420,7 @@ fn commit_rows(
     attribution: ChangelogAttributionV3,
     puts: &[(N, Vec<u8>, Vec<u8>)],
     covered: DualFrontier,
+    checked: bool,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
     let before = history.tail().frontier();
     let first = before
@@ -418,7 +478,7 @@ fn commit_rows(
         lineage.catalog_digest(),
     )
     .map_err(|_| invalid())?;
-    commit_receipt(database, history, &receipt, true)
+    commit_receipt(database, history, &receipt, checked)
 }
 
 fn commit_receipt(

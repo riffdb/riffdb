@@ -155,6 +155,9 @@ fn a_retirement_that_does_not_match_exactly_or_a_second_one_is_corruption() {
         Plant::OtherControlSequence,
         Plant::OtherDigest,
         Plant::Second,
+        // ADR-0379 decision 3: any other mutation under the retirement
+        // attribution is corruption, also with no retirement row present.
+        Plant::ServiceAuditUnderRetirementAttribution,
     ] {
         let root = TestRoot::new("refused");
         let path = planted(&root, plant);

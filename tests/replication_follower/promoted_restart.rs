@@ -331,6 +331,13 @@ async fn promoted_restart(
     stop(&mut follower);
     // Reconcile a second process generation after a real new-lineage command.
     follower = fixture.start("follower", Some("follower"));
+    if exercise_restore {
+        // This generation started through the restored-promotion join. Its
+        // offline maintenance must still reopen the source and reach Succeeded:
+        // the maintenance reopen keeps that join rather than dropping it.
+        let mut client = fixture.client("follower").await;
+        maintain_after_restored_restart(&mut client, &admin).await;
+    }
     stop(&mut follower);
     let owner = RedbMaintenanceStorage::open_for_promotion_recovery(
         fixture.database("follower"),
@@ -491,6 +498,57 @@ async fn backup_and_resume(
         v1::OfflineMaintenanceStartDisposition::Terminal as i32
     );
     assert_eq!(replay.operation.unwrap(), terminal);
+}
+
+/// Creates and retires one offline backup on a source started through the
+/// restored-promotion join; both operations must reach `Succeeded`.
+async fn maintain_after_restored_restart(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    metadata: &CallMetadata,
+) {
+    let backup_name = "after-restored-restart";
+    let backup_id = request_id(160);
+    let started = client
+        .create_offline_backup(
+            v1::CreateOfflineBackupRequest {
+                request_id: request_id(161),
+                operation_id: backup_id.clone(),
+                backup_name: backup_name.into(),
+            },
+            metadata,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    let terminal = maintenance_terminal(client, metadata, &backup_id, 70_000).await;
+    assert_eq!(
+        terminal.kind,
+        v1::OfflineMaintenanceOperationKind::CreateBackup as i32
+    );
+    let retirement_id = request_id(162);
+    let started = client
+        .retire_offline_backup(
+            v1::RetireOfflineBackupRequest {
+                request_id: request_id(163),
+                operation_id: retirement_id.clone(),
+                backup_name: backup_name.into(),
+            },
+            metadata,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    let terminal = maintenance_terminal(client, metadata, &retirement_id, 90_000).await;
+    assert_eq!(
+        terminal.kind,
+        v1::OfflineMaintenanceOperationKind::RetireBackup as i32
+    );
 }
 
 async fn maintenance_terminal(

@@ -417,7 +417,7 @@ impl RedbMaintenanceStorage {
     /// Whether the acknowledgement beside the ledger binds exactly
     /// `retirement`'s promotion. An acknowledgement for another promotion is
     /// ignored; a torn or malformed one is corruption.
-    pub(super) fn receipt_loss_acknowledged(
+    pub(in crate::maintenance) fn receipt_loss_acknowledged(
         &self,
         retirement: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
     ) -> Result<bool, StorageError> {
@@ -448,7 +448,7 @@ impl RedbMaintenanceStorage {
     /// Durably writes the acknowledgement for `retirement`'s promotion: a
     /// synced temporary renamed over the single record, then a parent sync.
     /// Rewriting an identical record re-establishes its durability.
-    pub(super) fn write_receipt_loss_acknowledgement(
+    pub(in crate::maintenance) fn write_receipt_loss_acknowledgement(
         &self,
         retirement: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
     ) -> Result<(), StorageError> {

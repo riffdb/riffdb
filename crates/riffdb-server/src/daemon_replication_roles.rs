@@ -77,34 +77,34 @@ pub(super) fn prepare_role(
     } else {
         needs_reconciliation
     };
-    // A retired promotion (ADR-0379) takes the retired ledger join and the
-    // ordinary start-up path with no validation walk, also when its external
-    // ledger was lost, which the standing finding then reports. Only a store
-    // the ordinary open would accept is probed when nothing else needs it.
-    //
-    // When nothing in the ledger needs reconciliation, a store whose
-    // discovery fails (a corrupt or replaced target) is not proven retired
-    // and takes today's ordinary path unchanged: that path validates it in
-    // full, refuses it, or routes it to staged recovery. A store discovered
-    // as retired always takes the strict ledger join, whose refusal stops
-    // the start; the probe never admits a store on its own failure.
-    let probe_retired = inspect_local
-        || (matches!(
-            riffdb_storage_redb::preflight_durable_format_path(owner.configured_database_file()),
-            Ok(riffdb_storage_redb::RedbDurableFormatPreflight::OpenCurrent)
-        ) && matches!(
-            owner.discover_promotion(),
-            Ok(riffdb_storage_redb::PromotionDiscoveryV1::Retired(_))
-        ));
-    let joined = if probe_retired {
-        owner.join_retired_promotion().map_err(|source| {
+    // When the ledger needs reconciliation, one discovery decides the path:
+    // a retired promotion (ADR-0379) takes the retired ledger join and the
+    // ordinary source open with no validation walk; an unretired one is
+    // reconciled as before. With nothing to reconcile, the ordinary path runs
+    // unchanged and only the lost-receipt finding is looked for, after the
+    // maintenance reconciliation (see `observe_retired_without_ledger`).
+    let discovery = if inspect_local {
+        owner.discover_promotion().map_err(|source| {
             DaemonError::maintenance_startup(
                 source,
                 MaintenanceStartupOrigin::ReceiptReconciliation,
             )
         })?
     } else {
-        None
+        riffdb_storage_redb::PromotionDiscoveryV1::None
+    };
+    let (joined, record) = match discovery {
+        riffdb_storage_redb::PromotionDiscoveryV1::Retired(retired) => (
+            Some(owner.join_retired(*retired).map_err(|source| {
+                DaemonError::maintenance_startup(
+                    source,
+                    MaintenanceStartupOrigin::ReceiptReconciliation,
+                )
+            })?),
+            None,
+        ),
+        riffdb_storage_redb::PromotionDiscoveryV1::Unretired(record) => (None, Some(*record)),
+        riffdb_storage_redb::PromotionDiscoveryV1::None => (None, None),
     };
     if let Some(joined) = joined {
         let record = joined.promotion().control();
@@ -144,16 +144,6 @@ pub(super) fn prepare_role(
             },
         )));
     }
-    let record = if inspect_local {
-        owner.discover_committed_promotion().map_err(|source| {
-            DaemonError::maintenance_startup(
-                source,
-                MaintenanceStartupOrigin::ReceiptReconciliation,
-            )
-        })?
-    } else {
-        None
-    };
     let promoted = match record {
         Some(record) => {
             let selection = record
@@ -243,6 +233,9 @@ pub(super) fn prepare_role(
     let reconciliation = owner.reconcile_for_startup().map_err(|source| {
         DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
     })?;
+    if !inspect_local {
+        observe_retired_without_ledger(&mut owner)?;
+    }
     Ok(PreparedReplicationRole::Ready(Box::new(
         PreparedMaintenanceStartup {
             owner,
@@ -250,6 +243,33 @@ pub(super) fn prepare_role(
             promoted,
         },
     )))
+}
+
+/// With nothing in the ledger to reconcile, the ordinary start-up path opens
+/// the store unchanged; a retired promotion then only owes its lost-receipt
+/// finding (ADR-0379 decision 11). This runs after the maintenance
+/// reconciliation and before the ordinary open. A store whose discovery fails
+/// (a corrupt or replaced target) is not proven retired and is left to the
+/// ordinary path, which validates it in full, refuses it, or routes it to
+/// staged recovery; a store discovered as retired takes the strict ledger
+/// join, whose refusal stops the start.
+fn observe_retired_without_ledger(owner: &mut RedbMaintenanceStorage) -> Result<(), DaemonError> {
+    if !matches!(
+        riffdb_storage_redb::preflight_durable_format_path(owner.configured_database_file()),
+        Ok(riffdb_storage_redb::RedbDurableFormatPreflight::OpenCurrent)
+    ) {
+        return Ok(());
+    }
+    let Ok(riffdb_storage_redb::PromotionDiscoveryV1::Retired(retired)) =
+        owner.discover_promotion()
+    else {
+        return Ok(());
+    };
+    let joined = owner.join_retired(*retired).map_err(|source| {
+        DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
+    })?;
+    crate::promotion_receipt_finding::observe(joined.receipt());
+    Ok(())
 }
 
 #[cfg(test)]

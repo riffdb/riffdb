@@ -101,8 +101,9 @@ pub enum PromotionDiscoveryV1 {
 /// Evidence only; it grants no readiness and no source authority.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RetiredPromotionV1 {
-    control: Record,
-    retirement: riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
+    pub(in crate::maintenance) control: Record,
+    pub(in crate::maintenance) retirement:
+        riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
 }
 
 impl RetiredPromotionV1 {
@@ -272,15 +273,32 @@ impl RedbMaintenanceStorage {
     /// exact `Succeeded` receipt of its control row and retirement; an absent
     /// one is tolerated and reported as [`RetiredPromotionReceiptV1::Missing`];
     /// a contradictory receipt, another unresolved attempt or a temporary
-    /// still fences. Returns `None`, and leaves no join, when the current
-    /// lineage holds no retired promotion.
+    /// still fences. Returns `None` when the current lineage holds no retired
+    /// promotion, and then keeps any join this owner already holds (a
+    /// committed or restored promotion's reconciliation); a discovery failure
+    /// revokes it.
     pub fn join_retired_promotion(
         &mut self,
     ) -> Result<Option<RetiredPromotionJoinV1>, StorageError> {
+        match self.discover_promotion() {
+            Ok(PromotionDiscoveryV1::Retired(retired)) => self.join_retired(*retired).map(Some),
+            Ok(PromotionDiscoveryV1::None | PromotionDiscoveryV1::Unretired(_)) => Ok(None),
+            Err(error) => {
+                self.reconciled_promotion = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Joins a retired promotion that [`Self::discover_promotion`] returned
+    /// under this owner, so a caller that already discovered it does not open
+    /// the inspection engine again. Replaces this owner's join; a refusal
+    /// revokes it.
+    pub fn join_retired(
+        &mut self,
+        retired: RetiredPromotionV1,
+    ) -> Result<RetiredPromotionJoinV1, StorageError> {
         self.reconciled_promotion = None;
-        let PromotionDiscoveryV1::Retired(retired) = self.discover_promotion()? else {
-            return Ok(None);
-        };
         let control = &retired.control;
         let inventory = self.promotion_receipts()?;
         let present = inventory
@@ -311,15 +329,20 @@ impl RedbMaintenanceStorage {
         }
         let receipt = if joined_receipt {
             RetiredPromotionReceiptV1::Present
-        } else if self.receipt_loss_acknowledged(&retired.retirement)? {
-            RetiredPromotionReceiptV1::Acknowledged
         } else {
-            RetiredPromotionReceiptV1::Missing
+            match self.receipt_loss_acknowledged(&retired.retirement) {
+                Ok(true) => RetiredPromotionReceiptV1::Acknowledged,
+                Ok(false) => RetiredPromotionReceiptV1::Missing,
+                Err(error) => {
+                    self.reconciled_promotion = None;
+                    return Err(error);
+                }
+            }
         };
-        Ok(Some(RetiredPromotionJoinV1 {
-            promotion: *retired,
+        Ok(RetiredPromotionJoinV1 {
+            promotion: retired,
             receipt,
-        }))
+        })
     }
 
     /// The audited operator acknowledgement of a lost promotion receipt

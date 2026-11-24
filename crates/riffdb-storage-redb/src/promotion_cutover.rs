@@ -419,6 +419,40 @@ pub(crate) fn retirement_receipt(
     .map_err(|_| corrupt())
 }
 
+/// The closed shape of attribution `PromotionRetirement` (ADR-0379 decision 3),
+/// checked for every such retained receipt whether or not the audit walk meets
+/// a retirement row: its Audit put decodes as a retirement and its mutations
+/// are exactly that retirement's canonical receipt mutations. A retirement of
+/// the retained lineage is also bound exactly as its canonical receipt.
+pub(crate) fn validate_retirement_receipt(
+    receipt: &AuthoritativeTransactionV3,
+    retained: ChangelogHistoryStateV3,
+) -> Result<(), StorageError> {
+    if receipt.attribution() != ChangelogAttributionV3::PromotionRetirement {
+        return Err(corrupt());
+    }
+    let audit = riffdb_storage_api::AuthoritativeNamespaceV3::from(N::Audit);
+    let mut puts = receipt
+        .mutations()
+        .iter()
+        .filter(|mutation| mutation.namespace() == audit);
+    let (Some(put), None) = (puts.next(), puts.next()) else {
+        return Err(corrupt());
+    };
+    let decoded = decode_promotion_retirement_administration_v1(put.value().ok_or_else(corrupt)?)
+        .map_err(|_| corrupt())?;
+    let record = decoded.value();
+    let expected = retirement_receipt(record)?;
+    if receipt.mutations() != expected.mutations()
+        || (record.lineage() == retained.lineage()
+            && receipt.encode().map_err(|_| corrupt())?
+                != expected.encode().map_err(|_| corrupt())?)
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 /// Encodes the canonical `AuthoritativeTransactionV3` anchor receipt and point
 /// produced by a committed promotion (`ADR-0353` Decision 3 lossless handoff).
 pub fn encode_committed_promotion_anchor_receipt(

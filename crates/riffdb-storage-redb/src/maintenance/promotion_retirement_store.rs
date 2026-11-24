@@ -368,7 +368,7 @@ impl RedbMaintenanceStorage {
     /// `AlreadyRetired` and completes the acknowledgement.
     pub fn commit_promotion_conversion(
         &mut self,
-        prepared: &ReadyPromotionConversionV1,
+        prepared: ReadyPromotionConversionV1,
     ) -> Result<PromotionRetirementOutcomeV1, StorageError> {
         self.verify_path_custody()?;
         if !matches!(
@@ -395,7 +395,7 @@ impl RedbMaintenanceStorage {
     /// The receipt evidence of a conversion: the exact `Succeeded` receipt
     /// joined, or, only on explicit acceptance with no promotion receipt of
     /// any kind present, `AbsentAccepted`. Anything else refuses.
-    fn conversion_receipt_evidence(
+    pub(in crate::maintenance) fn conversion_receipt_evidence(
         &self,
         record: &Record,
         accept_missing_receipt: bool,
@@ -418,11 +418,14 @@ impl RedbMaintenanceStorage {
             .find(|receipt| receipt.request_id() == record.attempt().request_id())
             .filter(|receipt| receipt.monotonically_extends(record.attempt()))
             .ok_or_else(corrupt)?;
-        if inventory
-            .receipts()
-            .iter()
-            .any(|other| !other.is_terminal())
-        {
+        // Every other attempt must be terminal, and none may be another
+        // promotion's success: that promotion is unreconciled against this
+        // store, which the conversion host (WP-956) does not check itself.
+        if inventory.receipts().iter().any(|other| {
+            !other.is_terminal()
+                || (other.request_id() != record.attempt().request_id()
+                    && other.phase() == Phase::Succeeded)
+        }) {
             return Err(corrupt());
         }
         if attempt.phase() != Phase::Succeeded {

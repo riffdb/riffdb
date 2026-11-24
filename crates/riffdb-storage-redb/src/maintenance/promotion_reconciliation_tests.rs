@@ -5,6 +5,8 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 #[path = "promotion_maintenance_tests.rs"]
 mod maintenance_owner;
+#[path = "promotion_retired_join_tests.rs"]
+mod retired_join;
 
 #[test]
 fn committed_promotion_discovery_joins_physical_cutover_and_external_attempt() {
