@@ -11098,6 +11098,14 @@ behavior:
   refusal, never an offered upgrade.
 - `CVT-014`: After the switch the V3 leg check MUST prove that the default leg
   creates only catalog V3 stores.
+- `CVT-015`: On catalog V3 a lossless `riffdb follower switchover`, then a
+  second one, MUST each commit a Promotion transaction with exactly start,
+  control and success at the three administration sequences after the applied
+  head, no inheritance fact, the history incarnation unchanged, a continuous
+  anchor and a control record referencing the fact that minted the incarnation;
+  a later failover promotion of the same store MUST write the inheritance fact
+  naming the catalog origin and four items; and every store MUST restart and
+  pass cold validation.
 
 ### 24.5.9 Snapshot-consistent symbolic export
 

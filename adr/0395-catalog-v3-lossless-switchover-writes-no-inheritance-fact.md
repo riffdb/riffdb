@@ -1,11 +1,11 @@
 ---
 adr: "0395"
 title: Catalog V3 Lossless Switchover Writes No Inheritance Fact
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-23
-accepted: null
-acceptance: null
+accepted: 2026-11-24
+acceptance: 'maintainer, in session, 2026-11-24: exact text accepted as it stands at 09139004d'
 requires: [ADR-0325, ADR-0326, ADR-0353, ADR-0384, ADR-0387]
 amends:
   - ADR-0326 decisions 1, 11, 15 and 18 by writing the inheritance fact, and allocating four administration items, only for a promotion that mints a new history incarnation; a lossless switchover writes no fact and allocates three (decisions 1 and 2).
@@ -13,7 +13,7 @@ amends:
   - ADR-0325 decision 2 by adding one optional field, 17, to the never-written `StoredPromotionAdministrationV2` (family 78, revision 2), present only on a lossless switchover (decision 3).
   - ADR-0384 decision 5 by reading "promotion" there as a promotion that mints a new history incarnation (decision 1).
 supersedes: []
-requirements: [REP-005, REP-011, STO-012]
+requirements: [REP-005, REP-011, STO-012, CVT-015]
 packages: [WP-968]
 # No deferred obligation: no proof exists before building. The planned proof
 # is pending requirement CVT-015, owned by WP-968 and worded in decision 6;
