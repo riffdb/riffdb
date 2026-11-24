@@ -253,3 +253,23 @@ where an archive's shipped frontier is read; that a dry run leaves redb files
 byte-identical; that no post-cut reader needs a pre-cut history row; whether
 v0.2.5's v1 marker decoder accepts an epoch-2 identity before refusing it. The
 extent-scanner question is moot: no journal file survives step (ii).
+
+## 16. Conversion-intake premise probes (WP-969, 2026-11-24)
+
+Run against `riffdbd` built from v0.2.5 (`9aff4ad80`) by
+`scripts/build-previous-binaries`, pinned in
+`fixtures/compatibility/previous-binaries-v1.json`, by
+`tests/storage_recovery/conversion_intake.rs`
+(`premise_probes_over_a_store_written_by_v025`). The pinned daemon bootstraps
+a capability through the public API, deploys a partition-streamable contract,
+commits 41 commands and stops cleanly. **P** rows ran; **R** rows are read at
+tag v0.2.5.
+
+| Premise | Result | Evidence |
+|---|---|---|
+| current code reads a v0.2.5 store's bytes correctly | holds, behind a registry gate | **P**: the ordinary current open refuses with `IncompatibleFormat` before reading any row, because no admission in `ensure_current_storage_format` or `IdentityRegistryAdmissionV1` names v0.2.5's final record-registry digest (`356e4768…`); stub resolution refuses for the same reason. With that one META row relabelled on a copy, the current library recovers the journal, finds no structural finding, validates catalog history and closes Clean, and the current daemon serves the entity and all 40 replayed events identically to v0.2.5. Envelopes decode because storage format V2 keys them by compact tag and revision, not schema hash. The host therefore needs its own admission of the v0.2.5 digest (the epoch-1 reader of decision 19(b)). |
+| v0.2.5 opens a hydrated, journal-free Standard store | holds | **P**: a clean stop leaves 41 `COMMITS` and 53 `HISTORY` stubs; after hydration none remains, the journal files and locator snapshot are removed in the fixed order and the directory synced, and v0.2.5 starts and serves byte-identical entity and replay data. |
+| a copy of a stopped store's files behaves as the original | holds | **P**: the original and a file copy (directories with their modes, since `.riffreplication` must stay private), each hydrated and made journal-free, have identical rows in every table and serve identically under v0.2.5. |
+| no store reaching v0.2.5 is catalog V1 | **false** | **R**: v0.2.5 activates any store without V3 history on start (`startup.rs` `v3_activation_required` → `PendingV3Activation` → `changelog_v3_activation::stage_validated`, `ChangelogLineageV3::new` = catalog V1). Its `release-pairs-v1.json` upgrades writer 0 (pre-manifest) and writers 1–4 offline. Stores are created active at catalog V2 only since `d5bf8de25` (2026-09-20); every tagged release creates V2, but `poc-v0.1.0` and pre-2026-09-20 builds do not. Decision 7's V1 branch therefore applies. |
+| where the archive's shipped frontier is read | outside the store | **R**: the configured archive directory's `CURRENT` manifest (`RedbArchiveRepository::position()`: the head manifest's `covered()`, else the base backup's fence), bound to `<backup_root>/<archive.backup()>`. `RedbArchiveRepository::open` locks and recovers, so the host needs a read-only `CURRENT` reader. |
+| where projection and derived-provider checkpoints are read | sidecar and store | **R**: projection frontiers in `<database>.derived`, table `PROJECTION_FRONTIER`; columnar derived-provider controls in the store's `COLUMNAR_PROJECTION_CONTROLS`; derived source pins are process-local only. |

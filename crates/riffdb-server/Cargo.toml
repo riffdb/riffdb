@@ -171,6 +171,11 @@ name = "storage_conversion_host"
 path = "../../tests/storage_recovery/storage_conversion_host.rs"
 required-features = ["test-fixtures"]
 
+[[test]]
+name = "conversion_intake"
+path = "../../tests/storage_recovery/conversion_intake.rs"
+required-features = ["test-fixtures"]
+
 [[bin]]
 name = "riffdbd"
 path = "src/main.rs"

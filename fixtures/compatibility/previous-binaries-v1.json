@@ -1,0 +1,18 @@
+{
+  "schema": "riffdb.previous-binaries/v1",
+  "decision": "ADR-0384",
+  "binaries": [
+    {
+      "name": "v0.2.5",
+      "commit": "9aff4ad80b875e4f18073612ec00091520c4615b",
+      "release": "0.2.5",
+      "format": {"epoch": 1, "writer": 5, "catalog": 2}
+    },
+    {
+      "name": "previous-main",
+      "commit": "b73795654bb0e64671c59676b1a17c167da98c6c",
+      "release": "main",
+      "format": {"epoch": 2, "writer": 2, "catalog": 2}
+    }
+  ]
+}
