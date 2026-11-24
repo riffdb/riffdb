@@ -402,7 +402,7 @@ pub(crate) async fn served(client: &mut RiffDbClient, operator: &Operator) -> Se
                         }],
                         selected_fields: vec!["matter_id".to_owned(), "amount".to_owned()],
                     }),
-                    after_event_id: after.clone(),
+                    after_event_id: after,
                     page: Some(v1::PageRequest {
                         limit: Some(10),
                         cursor: None,

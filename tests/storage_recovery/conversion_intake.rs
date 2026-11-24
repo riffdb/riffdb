@@ -66,8 +66,11 @@ fn copy_store(from: &Fixture, to: &Fixture) {
     }
 }
 
+/// Every row of every table, keyed by table name, as raw key and value bytes.
+type LogicalContent = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
+
 /// Every row of every table of the last durable engine commit.
-fn logical_content(database: &Path) -> BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>> {
+fn logical_content(database: &Path) -> LogicalContent {
     use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _};
     let database = redb::Builder::new().open_read_only(database).unwrap();
     let read = database.begin_read().unwrap();
