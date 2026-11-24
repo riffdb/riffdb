@@ -36990,67 +36990,91 @@ work_packages:
     status: complete
     completed_at: '2026-11-23'
     requirements_satisfied: [REC-001, REC-004, STO-012, PRT-008]
-    evidence: ./scripts/acceptance --wp WP-956 (1104 of 1105 nextest tests pass; the
-      zero_downtime_evolution campaign and the handbook TypeScript step need tsc, absent
-      on the build host); tests/storage_recovery/storage_conversion_host.rs
+    evidence: ./scripts/acceptance --wp WP-956; tests/storage_recovery/storage_conversion_host.rs
       (real riffdbd and riffdbd-storage-conversion-fixture processes over a store created
-      and seeded by the production daemon and its server.toml - a live store refused
-      store_in_use by both binaries; an unknown and an invalid alias, a foreign fixture
-      marker, a ledger without a marker, a corrupt .riffdb-format-v2 marker and a plan the
-      store no longer matches each refused with the whole data and backup tree
-      byte-identical; a server.toml naming another capability key file refused by the
-      complete validator; the production registry reporting nothing to convert from a
-      flag and from RIFFDB_CONFIG with no byte changed; an abort at each of the nine phase
-      edges, including a cut after each of two commit steps, completed by a rerun to
-      exactly the uncut state, with the marker absent through preparation and present
-      before the first commit, the database, format marker and journal byte-identical
-      throughout and the daemon starting on the result; PRT-008, REC-001, REC-004 and
-      STO-012 tagged; RED, with the production hook disabled the live-store case failed
-      with RDB-CONFIG-0001 unknown riffdbd option); the same target passes under the
-      catalog V3 leg configuration; unit tests in daemon_storage_conversion.rs (leading
-      flag only, raised-marker refusal, one closed report line)
+      and seeded by the production daemon and its server.toml, every host bounded by a
+      deadline with a kill - a live store refused store_in_use by both binaries; a daemon
+      started while the host is paused holding the owner refused, then the host completing;
+      an absent store refused no_store by a read-only probe with no backup tree created;
+      an unknown and an invalid alias, a ledger without a plan, a corrupt .riffdb-format-v2
+      marker (naming current=unknown binary=alpha-E.W), an unreadable promotion receipt
+      ledger read through the held owner and another capability key file each refused with
+      the whole tree byte-identical; the production registry reporting nothing to convert
+      from a flag and from RIFFDB_CONFIG; an abort at each of fifteen phase edges of two
+      conversions completed by a rerun to exactly the uncut state, with the fence marker
+      (an ambiguous inventory only the registry marker classifies) absent through both
+      preparations and present before the first commit, fixture-b committing only after
+      fixture-a, the database, format marker and journal byte-identical, a daemon refused
+      while the fence stands and starting once the conversion files are removed; a rerun
+      after the marker step preparing again; a refusal before the first commit restoring
+      the marker and the daemon starting; a refusal after a commit reporting a partly
+      converted store and changing nothing; progress out of registry order refused).
+      RED, each with the reviewed defect reintroduced - no prepare rerun or restore under
+      a raised marker (the rerun did not reach preparation), no read-only probe (the
+      backup tree was created), no order check (the out-of-order store was converted), the
+      unchanged-store message after a commit (the refusal claimed the store was not
+      changed), an inventory the preflight refuses refused generically (every rerun after
+      the marker step refused foreign_format), and earlier the production hook disabled
+      (RDB-CONFIG-0001 unknown riffdbd option). GREEN, all eight tests pass, also under the
+      catalog V3 leg configuration; unit tests in daemon_storage_conversion.rs (leading flag
+      only, registry-order progress, one closed report line)
     decision: riffdbd --convert-storage <ALIAS> [start args] resolves the start
       arguments with the daemon's resolver, builds the start-up validation inputs from the
-      configured key files, takes the database's exclusive maintenance owner, decides the
-      format inventory, the registry marker's state and every conversion's assessment
-      without changing a byte, then prepares every pending conversion, raises the
-      registry's marker once and commits each conversion in registry order under a
-      marker it re-reads before each step. The production registry is empty.
+      configured key files, refuses an absent store read-only, takes the database's
+      exclusive maintenance owner and lends it to every conversion and the marker step,
+      decides the format inventory, the registry marker's classification of it and every
+      conversion's assessment without changing a byte, then, while no commit has landed,
+      prepares every conversion and raises the marker, and commits each unfinished
+      conversion in registry order under a marker it re-reads before each step,
+      re-assessing it afterwards. Until the first commit lands any refusal or failure
+      restores the original marker. The production registry is empty.
     decisions_taken:
     - The host is a sibling module of the daemon (daemon_storage_conversion.rs); the
-      registry is a marker step plus an ordered slice of conversions, each conversion
-      split into a read-only assess, an idempotent prepare and an idempotent commit. The
-      marker step's key (AllPrepared) and the commit's key (RaisedMarker) have private
-      constructors that only the host's run order reaches, so no conversion can raise
-      the marker before preparation or commit before the marker step.
-    - Preparation runs only while the marker is as found; once raised, a rerun goes
-      straight to the commits. A conversion that reports itself complete under the
-      original marker is refused as a foreign inventory.
-    - The fixture conversion is registered only by a separate
+      registry is a marker step (state, raise, restore) plus an ordered slice of
+      conversions, each split into a read-only assess, an idempotent prepare and an
+      idempotent commit. The keys AllPrepared (raise), Uncommitted (restore) and
+      RaisedMarker (commit) have private constructors that only the host's run order
+      reaches.
+    - The held RedbMaintenanceStorage owner is passed to state, raise, restore, assess,
+      prepare and commit; no conversion acquires custody of its own. The fixture reads the
+      promotion receipt ledger through it.
+    - Assessments are Pending, Committing or Complete. Progress must be Complete*, at most
+      one Committing, then Pending*, and any commit under the original marker is foreign.
+      While every assessment is Pending a rerun prepares again even under a raised marker
+      (ADR-0384 decision 10), and a refusal or failure there restores the marker. After a
+      commit no restore runs and the refusal says an earlier run partly converted the
+      store. Each commit is followed by a fresh assessment that must be Complete.
+    - The inventory the ordinary preflight refuses is kept typed (FormatInventory::Refused)
+      and handed to the registry marker, which may classify it as a raised intermediate
+      inventory (ADR-0384 decision 13); otherwise the refusal names the typed current and
+      binary identities (AFC-003).
+    - WP-976 interface - ConversionOptions (passed unchanged to every conversion phase) is
+      where dry_run and accept_missing_promotion_receipt are added, and ConversionTarget
+      carries the target database path separately from the owner's configured store, so a
+      dry run converts a scratch copy under the same owner without rework.
+    - The fixture conversions are registered only by a separate
       riffdbd-storage-conversion-fixture binary (required-features test-fixtures), so
-      riffdbd built with test-fixtures still runs the empty production registry. Its
-      durable state is three sibling files (plan, marker, ledger of three bounded steps),
-      each replaced atomically; its assessment runs RedbOfflineIntegrityScrub over a
-      private copy with the host's inputs, the complete validator a start's inputs
-      drive, so a refused assessment leaves the store byte-identical.
-    - A refusal names a fixed step and reason token and fixed remedy text and says the
-      store was not changed; a failure after the first change says the store is partly
-      converted and names the rerun. The report is one JSON line with schema
-      riffdbd-storage-conversion/v1. Exit status 1 for both, 2 for an invalid
-      invocation.
+      riffdbd built with test-fixtures still runs the empty production registry. The
+      fixture marker writes a fixture .riffdb-format-v1 fence beside the current marker;
+      each conversion keeps a plan and a three-step ledger, each file replaced atomically;
+      assessment runs RedbOfflineIntegrityScrub over a private copy with the host's inputs.
+    - A refusal names a fixed step and reason token and fixed remedy text and says whether
+      the store was unchanged, the marker restored, or partly converted earlier; a failure
+      after a change names the rerun. The report is one JSON line with schema
+      riffdbd-storage-conversion/v1. Exit status 1 for both, 2 for an invalid invocation.
     - store_in_use covers any failure to take the exclusive maintenance owner; the
       storage crate does not distinguish a held lock from an unavailable backup root,
-      and the remedy text names both.
-    - The host does not reconcile promotion temporaries or read the receipt ledger; the
-      conversions that need them (WP-976) do so in their own assessment.
+      and the remedy text names both. Taking the owner creates the backup root's
+      .maintenance directory as a start does; only the absent-store case is probed first.
     - riffdbd-storage-conversion-fixture is added to the catalog V3 leg's witness
-      binaries.
+      binaries and the workspace policy's fixture binaries.
     known_limitations:
-    - Restoring the original marker after a failure between the marker step and the first
-      commit (ADR-0384 decision 10 (iv)) belongs to the production marker step of
-      WP-976; the host gives the marker step no restore hook yet.
+    - A starting daemon reconciles a pending follower attachment intent (reading the role
+      state file and possibly removing the intent file) before it takes the exclusive
+      owner, so those files are outside the host's custody until the daemon is refused;
+      the handbook says to run the host only with every daemon of the node stopped.
     - The dry run (ADR-0384 decision 9) and --accept-missing-promotion-receipt are added
-      by WP-976 with the conversions that use them.
+      by WP-976 through ConversionOptions and ConversionTarget.
 - id: WP-957
   name: Input-bound outcome recovery and reaction re-execution for uncertain commands
   tier: guarantee

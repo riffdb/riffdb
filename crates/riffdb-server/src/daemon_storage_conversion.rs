@@ -1,5 +1,5 @@
 //! The stopped-node storage conversion host of `riffdbd` (`ADR-0379` decision
-//! 12, `ADR-0384` decision 7).
+//! 12, `ADR-0384` decisions 7, 10 and 13).
 //!
 //! `riffdbd --convert-storage <ALIAS> [start arguments]` resolves the start
 //! arguments with the daemon's own configuration resolver (flags, then
@@ -7,21 +7,30 @@
 //! validation inputs from the configured digest key files as a start does, and
 //! takes the database's exclusive maintenance owner, which a running daemon
 //! holds for its whole life. It therefore reaches exactly the files a start of
-//! that database would use and cannot run against a live store.
+//! that database would use and cannot run against a live store. The held
+//! owner is lent to every registered conversion and to the marker step, so
+//! they act under the same custody and never acquire it again.
 //!
 //! The run has a fixed order, enforced by the types below:
 //!
-//! 1. **Decide.** The durable-format inventory, the registered marker's state
-//!    and every registered conversion's assessment are read without changing
-//!    any byte. Every refusal is decided here, so a refused run leaves the
-//!    store as it found it.
-//! 2. **Prepare.** Each pending conversion prepares in registry order, under
-//!    the markers as found. Preparation is durable and idempotent.
-//! 3. **Mark.** Only after every pending conversion has prepared, the
-//!    registered marker step runs once ([`AllPrepared`] is its only key).
-//! 4. **Commit.** Each pending conversion commits in registry order, each
-//!    commit under a [`RaisedMarker`] that re-reads the marker before every
-//!    durable step and refuses a marker that is not raised.
+//! 1. **Decide.** The durable-format inventory, the registered marker's
+//!    classification of it (which may accept an intermediate inventory the
+//!    ordinary preflight refuses) and every registered conversion's assessment
+//!    are read without changing any byte.
+//! 2. **Prepare.** While no conversion has committed, each conversion
+//!    prepares in registry order: on the first run under the markers as
+//!    found, and on a rerun again, whether or not an earlier run raised the
+//!    marker. Preparation is durable and idempotent.
+//! 3. **Mark.** Only after every conversion has prepared, the registered
+//!    marker step runs ([`AllPrepared`] is its only key).
+//! 4. **Commit.** Each unfinished conversion commits in registry order under a
+//!    [`RaisedMarker`] that re-reads the marker before every durable step, and
+//!    is assessed again afterwards; it must then report itself complete.
+//!
+//! A refusal, or a failure, from the marker step until the first conversion
+//! commit lands restores the original marker ([`Uncommitted`] is its only
+//! key), so no row has changed and the previous binary opens the store again.
+//! After a commit has landed the only way forward is the rerun.
 //!
 //! The host owns no marker and no conversion of its own: the registry supplies
 //! both. The production registry is empty, so on a current store the host
@@ -29,6 +38,7 @@
 //! every other inventory. No configuration, flag or decoded byte selects, skips
 //! or reorders a conversion.
 use super::*;
+use riffdb_storage_api::{DurableFormatIdentity, current_durable_format_manifest};
 use riffdb_storage_redb::{
     RedbDurableFormatPreflight, RedbDurableFormatPreflightError, preflight_durable_format_path,
 };
@@ -54,16 +64,50 @@ pub(crate) fn edge(point: &'static str) {
     }
 }
 
+/// The durable-format marker inventory of the target, read without opening
+/// the engine. An inventory the ordinary preflight refuses is kept, typed, so
+/// a registered marker may recognise it as an intermediate rerun inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FormatInventory {
+    /// The ordinary preflight classified the inventory.
+    Classified(RedbDurableFormatPreflight),
+    /// The ordinary preflight refused the inventory.
+    Refused(RedbDurableFormatPreflightError),
+}
+
+impl FormatInventory {
+    /// The typed current identity, when one was decoded (`AFC-003`).
+    fn current_identity(self) -> Option<DurableFormatIdentity> {
+        match self {
+            Self::Classified(RedbDurableFormatPreflight::InitializeCurrent) => None,
+            Self::Classified(RedbDurableFormatPreflight::OpenCurrent) => {
+                Some(current_durable_format_manifest().identity())
+            }
+            Self::Classified(RedbDurableFormatPreflight::OnlineCompatibleAdvance {
+                current,
+                ..
+            }) => Some(current.identity()),
+            Self::Classified(RedbDurableFormatPreflight::OfflineUpgradeRequired {
+                current,
+                ..
+            }) => Some(current),
+            Self::Refused(error) => error.current_identity(),
+        }
+    }
+}
+
 /// Whether a registered conversion still has work on this store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConversionAssessment {
-    /// The conversion has prepared or committed nothing yet, or only part.
+    /// No commit of the conversion has landed; preparation may be repeated.
     Pending,
+    /// Some but not all commits of the conversion have landed.
+    Committing,
     /// Every commit of the conversion is durable; a rerun does nothing.
     Complete,
 }
 
-/// The registered marker's state, decided without changing a byte.
+/// The registered marker's classification of the inventory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConversionMarkerState {
     /// The marker as the store had it before any conversion ran.
@@ -71,6 +115,23 @@ pub(crate) enum ConversionMarkerState {
     /// The marker step has completed; conversions may commit.
     Raised,
 }
+
+/// What the run converts: the target database path, which for a real run is
+/// the owner's configured database and for a dry run (`ADR-0384` decision 9)
+/// a scratch copy, its inventory and the marker's classification of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ConversionTarget<'a> {
+    pub(crate) database: &'a Path,
+    pub(crate) inventory: FormatInventory,
+    pub(crate) marker: ConversionMarkerState,
+}
+
+/// Operator options of one run, passed unchanged to every conversion. The
+/// dry run and the explicit acceptance of a missing promotion receipt of
+/// `ADR-0384` decisions 9 and 12 are added here by WP-976; no option selects,
+/// skips or reorders a conversion.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ConversionOptions {}
 
 /// A refusal decided before any byte changed. `reason` is a fixed token and
 /// `remedy` fixed text; neither carries a path, identity or stored value.
@@ -86,8 +147,7 @@ impl ConversionRefusal {
     }
 }
 
-/// A failure after the run began changing the store. The run is resumable:
-/// every step is idempotent, so the same command completes it.
+/// A failure after the run began changing the store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ConversionFault {
     class: &'static str,
@@ -99,22 +159,30 @@ impl ConversionFault {
     }
 }
 
-/// Proof that every pending conversion of this run has prepared. Only the
-/// host constructs it, after its preparation loop.
+/// Proof that every conversion of this run has prepared. Only the host
+/// constructs it, after its preparation loop.
 pub(crate) struct AllPrepared(());
 
-/// Proof that the marker step completed in this run or an earlier one. Only
-/// the host constructs it, after reading the raised marker back.
+/// Proof that no conversion commit has landed. Only the host constructs it,
+/// from assessments that are all pending, before its first commit.
+pub(crate) struct Uncommitted(());
+
+/// Proof that the marker was raised and read back. Only the host constructs
+/// it, after classifying the inventory again.
 pub(crate) struct RaisedMarker<'a> {
     marker: &'a dyn ConversionMarker,
     database: &'a Path,
 }
 
 impl RaisedMarker<'_> {
-    /// Re-reads the marker. A conversion calls this before each durable
-    /// commit step, so no commit lands under a marker that is not raised.
-    pub(crate) fn verify(&self) -> Result<(), ConversionFault> {
-        if self.marker.state(self.database) == Ok(ConversionMarkerState::Raised) {
+    /// Re-reads the inventory and the marker. A conversion calls this before
+    /// each durable commit step, so no commit lands under a marker that is not
+    /// raised.
+    pub(crate) fn verify(&self, owner: &RedbMaintenanceStorage) -> Result<(), ConversionFault> {
+        let state = decide_inventory(self.database)
+            .ok()
+            .map(|inventory| self.marker.state(owner, self.database, inventory));
+        if state == Some(Ok(ConversionMarkerState::Raised)) {
             Ok(())
         } else {
             Err(ConversionFault::new("marker_not_current"))
@@ -122,16 +190,35 @@ impl RaisedMarker<'_> {
     }
 }
 
-/// The marker step a registry carries: the one change that makes the store
+/// The marker step a registry carries: the change that makes the store
 /// unreadable by the previous writer, made after preparation and before the
-/// first commit.
+/// first commit, and undone on any stop before the first commit lands.
 pub(crate) trait ConversionMarker: Sync {
-    /// Decides the marker's state without changing a byte; an inventory the
+    /// Classifies the inventory without changing a byte; an inventory the
     /// marker does not recognise is a refusal.
-    fn state(&self, database: &Path) -> Result<ConversionMarkerState, ConversionRefusal>;
+    fn state(
+        &self,
+        owner: &RedbMaintenanceStorage,
+        database: &Path,
+        inventory: FormatInventory,
+    ) -> Result<ConversionMarkerState, ConversionRefusal>;
 
-    /// Durably raises the marker. Idempotent.
-    fn raise(&self, database: &Path, prepared: &AllPrepared) -> Result<(), ConversionFault>;
+    /// Durably raises the marker. Idempotent, including over a partly raised
+    /// marker left by a cut run.
+    fn raise(
+        &self,
+        owner: &mut RedbMaintenanceStorage,
+        database: &Path,
+        prepared: &AllPrepared,
+    ) -> Result<(), ConversionFault>;
+
+    /// Durably restores the original marker. Idempotent.
+    fn restore(
+        &self,
+        owner: &mut RedbMaintenanceStorage,
+        database: &Path,
+        uncommitted: &Uncommitted,
+    ) -> Result<(), ConversionFault>;
 }
 
 /// One registered conversion. Each phase is idempotent and bounded by the
@@ -140,20 +227,35 @@ pub(crate) trait StorageConversion: Sync {
     /// Fixed name reported for this conversion.
     fn name(&self) -> &'static str;
 
-    /// Reads the store and decides every refusal of this conversion without
+    /// Reads the target and decides every refusal of this conversion without
     /// changing a byte.
     fn assess(
         &self,
-        database: &Path,
-        format: RedbDurableFormatPreflight,
+        owner: &mut RedbMaintenanceStorage,
+        target: ConversionTarget<'_>,
         inputs: &StartupValidationInputs,
+        options: &ConversionOptions,
     ) -> Result<ConversionAssessment, ConversionRefusal>;
 
-    /// Durable, idempotent preparation under the markers as found.
-    fn prepare(&self, database: &Path) -> Result<(), ConversionFault>;
+    /// Durable, idempotent preparation. It runs before the marker step, and
+    /// again on a rerun while no commit of any conversion has landed.
+    fn prepare(
+        &self,
+        owner: &mut RedbMaintenanceStorage,
+        target: ConversionTarget<'_>,
+        inputs: &StartupValidationInputs,
+        options: &ConversionOptions,
+    ) -> Result<(), ConversionFault>;
 
     /// Durable, idempotent commits under the raised marker.
-    fn commit(&self, database: &Path, marker: &RaisedMarker<'_>) -> Result<(), ConversionFault>;
+    fn commit(
+        &self,
+        owner: &mut RedbMaintenanceStorage,
+        target: ConversionTarget<'_>,
+        marker: &RaisedMarker<'_>,
+        inputs: &StartupValidationInputs,
+        options: &ConversionOptions,
+    ) -> Result<(), ConversionFault>;
 }
 
 /// The conversions a binary runs, in their fixed order, and the marker step
@@ -240,6 +342,19 @@ pub(crate) fn early_storage_conversion_from_env(registry: &ConversionRegistry) -
     })
 }
 
+/// What a refused run left behind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefusedStore {
+    /// Nothing changed in this run or any earlier one.
+    Unchanged,
+    /// An earlier run raised the marker and no commit had landed; this run
+    /// restored the original marker.
+    MarkerRestored,
+    /// An earlier run committed part of the conversion; this run changed
+    /// nothing.
+    PartlyConverted,
+}
+
 /// Why a run ended without completing.
 enum ConversionStop {
     Configuration(ServerConfigError),
@@ -247,13 +362,29 @@ enum ConversionStop {
         alias: Option<DatabaseAlias>,
         step: &'static str,
         refusal: ConversionRefusal,
+        identity: Option<FormatInventory>,
+        store: RefusedStore,
     },
     Interrupted {
         alias: DatabaseAlias,
         phase: &'static str,
         conversion: &'static str,
         fault: ConversionFault,
+        restored: bool,
     },
+}
+
+fn render_identity(identity: Option<DurableFormatIdentity>) -> String {
+    identity.map_or_else(
+        || "unknown".to_owned(),
+        |identity| {
+            format!(
+                "alpha-{}.{}",
+                identity.epoch().get(),
+                identity.writer().get()
+            )
+        },
+    )
 }
 
 impl fmt::Display for ConversionStop {
@@ -264,28 +395,52 @@ impl fmt::Display for ConversionStop {
                 alias,
                 step,
                 refusal,
+                identity,
+                store,
             } => {
                 formatter.write_str("riffdbd storage conversion refused")?;
                 if let Some(alias) = alias {
                     write!(formatter, " database_alias={}", alias.as_str())?;
                 }
-                write!(
-                    formatter,
-                    " step={step} reason={}: {}; the store was not changed",
-                    refusal.reason, refusal.remedy
-                )
+                write!(formatter, " step={step} reason={}", refusal.reason)?;
+                if let Some(inventory) = identity {
+                    write!(
+                        formatter,
+                        " current={} binary={}",
+                        render_identity(inventory.current_identity()),
+                        render_identity(Some(current_durable_format_manifest().identity()))
+                    )?;
+                }
+                write!(formatter, ": {}; ", refusal.remedy)?;
+                formatter.write_str(match store {
+                    RefusedStore::Unchanged => "the store was not changed",
+                    RefusedStore::MarkerRestored => {
+                        "an earlier run had raised the conversion marker and no conversion had committed, so the original marker was restored and the store is as it was before any conversion"
+                    }
+                    RefusedStore::PartlyConverted => {
+                        "this run changed nothing, but an earlier run already partly converted the store, which only a rerun of this binary completes"
+                    }
+                })
             }
             Self::Interrupted {
                 alias,
                 phase,
                 conversion,
                 fault,
-            } => write!(
-                formatter,
-                "riffdbd storage conversion stopped database_alias={} phase={phase} conversion={conversion} class={}; the store is partly converted: run the same command again to complete it",
-                alias.as_str(),
-                fault.class
-            ),
+                restored,
+            } => {
+                write!(
+                    formatter,
+                    "riffdbd storage conversion stopped database_alias={} phase={phase} conversion={conversion} class={}; ",
+                    alias.as_str(),
+                    fault.class
+                )?;
+                formatter.write_str(if *restored {
+                    "no conversion had committed and the original marker was restored; run the same command again"
+                } else {
+                    "the store is partly converted: run the same command again to complete it"
+                })
+            }
         }
     }
 }
@@ -298,6 +453,8 @@ fn convert(
         alias: alias.cloned(),
         step,
         refusal: ConversionRefusal::new(reason, remedy),
+        identity: None,
+        store: RefusedStore::Unchanged,
     };
     let alias = request
         .alias
@@ -354,139 +511,332 @@ fn convert(
             "the configured digest key inventory is not a valid start-up inventory",
         )
     })?;
+    let path = database.database_path();
+    // A read-only probe before custody, so an absent store is refused without
+    // the owner creating anything in the backup root; decided again below.
+    decide_inventory(path).map_err(|refusal| ConversionStop::Refused {
+        alias: Some(alias.clone()),
+        step: "format",
+        refusal,
+        identity: None,
+        store: RefusedStore::Unchanged,
+    })?;
     // A running daemon holds this owner for its whole life; the host holds it
     // until it exits, so no daemon can start against the store meanwhile.
-    let owner = RedbMaintenanceStorage::acquire_for_startup_recovery(
-        database.database_path(),
-        database.backup_root(),
-    )
-    .map_err(|_| {
-        refused(
-            Some(&alias),
-            "exclusive_owner",
-            "store_in_use",
-            "a running riffdbd or another maintenance owner holds this database, or its backup root is unavailable; stop the daemon and run the conversion again",
-        )
-    })?;
-    let report = run_registry(&alias, database.database_path(), &inputs, registry);
+    let mut owner =
+        RedbMaintenanceStorage::acquire_for_startup_recovery(path, database.backup_root())
+            .map_err(|_| {
+                refused(
+                    Some(&alias),
+                    "exclusive_owner",
+                    "store_in_use",
+                    "a running riffdbd or another maintenance owner holds this database, or its backup root is unavailable; stop the daemon and run the conversion again",
+                )
+            })?;
+    edge("owner-held");
+    let report = Run {
+        alias: &alias,
+        owner: &mut owner,
+        database: path,
+        inputs: &inputs,
+        options: &ConversionOptions::default(),
+    }
+    .execute(registry);
     drop(owner);
     report
 }
 
-fn run_registry(
-    alias: &DatabaseAlias,
-    database: &Path,
-    inputs: &StartupValidationInputs,
-    registry: &ConversionRegistry,
-) -> Result<String, ConversionStop> {
-    let refused = |step, refusal| ConversionStop::Refused {
-        alias: Some(alias.clone()),
-        step,
-        refusal,
-    };
-    // 1. Decide, changing nothing.
-    let format = decide_format(database).map_err(|refusal| refused("format", refusal))?;
-    let Some(marker) = registry.marker else {
-        return if format == RedbDurableFormatPreflight::OpenCurrent {
-            Ok(report(alias, "none", &[]))
-        } else {
-            Err(refused(
-                "format",
-                ConversionRefusal::new(
-                    "no_conversion",
-                    "this binary registers no conversion for this store; start riffdbd normally, or use the binary its release notes name",
-                ),
-            ))
-        };
-    };
-    let marker_state = marker
-        .state(database)
-        .map_err(|refusal| refused("marker", refusal))?;
-    let mut assessments = Vec::with_capacity(registry.conversions.len());
-    for conversion in registry.conversions {
-        assessments.push(
-            conversion
-                .assess(database, format, inputs)
-                .map_err(|refusal| refused(conversion.name(), refusal))?,
-        );
-    }
-    if marker_state == ConversionMarkerState::Original
-        && assessments.contains(&ConversionAssessment::Complete)
-    {
-        return Err(refused(
-            "marker",
-            ConversionRefusal::new(
-                "foreign_inventory",
-                "a conversion is complete under the original marker; this store was not converted by this binary",
-            ),
-        ));
-    }
-    edge("assessed");
-    let interrupted = |phase, conversion, fault| ConversionStop::Interrupted {
-        alias: alias.clone(),
-        phase,
-        conversion,
-        fault,
-    };
-    // 2. Prepare and 3. mark, only while the marker is as found.
-    if marker_state == ConversionMarkerState::Original {
-        for conversion in registry.conversions {
-            conversion
-                .prepare(database)
-                .map_err(|fault| interrupted("prepare", conversion.name(), fault))?;
-            edge("prepared");
-        }
-        marker
-            .raise(database, &AllPrepared(()))
-            .map_err(|fault| interrupted("marker", "marker", fault))?;
-        edge("marked");
-    }
-    let raised = RaisedMarker { marker, database };
-    raised
-        .verify()
-        .map_err(|fault| interrupted("marker", "marker", fault))?;
-    // 4. Commit, in registry order.
-    let mut outcomes = Vec::with_capacity(registry.conversions.len());
-    for (conversion, assessment) in registry.conversions.iter().zip(assessments) {
-        let outcome = if assessment == ConversionAssessment::Pending {
-            conversion
-                .commit(database, &raised)
-                .map_err(|fault| interrupted("commit", conversion.name(), fault))?;
-            edge("committed");
-            "converted"
-        } else {
-            "already_converted"
-        };
-        outcomes.push((conversion.name(), outcome));
-    }
-    Ok(report(
-        alias,
-        match marker_state {
-            ConversionMarkerState::Original => "raised",
-            ConversionMarkerState::Raised => "already_raised",
-        },
-        &outcomes,
-    ))
-}
-
-/// The durable-format inventory, read without opening the engine. An absent
-/// store and an inventory the binary cannot classify are refusals.
-fn decide_format(database: &Path) -> Result<RedbDurableFormatPreflight, ConversionRefusal> {
+/// The durable-format inventory, read without opening the engine. Only an
+/// absent store or unreadable inventory is refused here.
+fn decide_inventory(database: &Path) -> Result<FormatInventory, ConversionRefusal> {
     match preflight_durable_format_path(database) {
         Ok(RedbDurableFormatPreflight::InitializeCurrent) => Err(ConversionRefusal::new(
             "no_store",
             "the configured database does not exist; there is nothing to convert",
         )),
-        Ok(format) => Ok(format),
+        Ok(format) => Ok(FormatInventory::Classified(format)),
         Err(RedbDurableFormatPreflightError::Unavailable) => Err(ConversionRefusal::new(
             "format_unavailable",
             "the database and its format markers could not be read",
         )),
-        Err(_) => Err(ConversionRefusal::new(
-            "foreign_format",
-            "the database's format marker inventory is unknown, ambiguous or corrupt; use the binary that wrote it",
-        )),
+        Err(error) => Ok(FormatInventory::Refused(error)),
     }
+}
+
+const FOREIGN_FORMAT: ConversionRefusal = ConversionRefusal::new(
+    "foreign_format",
+    "the database's format marker inventory is unknown, ambiguous or corrupt, and no registered conversion recognises it; use the binary that wrote it",
+);
+
+/// One run under the held owner.
+struct Run<'a> {
+    alias: &'a DatabaseAlias,
+    owner: &'a mut RedbMaintenanceStorage,
+    database: &'a Path,
+    inputs: &'a StartupValidationInputs,
+    options: &'a ConversionOptions,
+}
+
+impl<'a> Run<'a> {
+    fn refused(
+        &self,
+        step: &'static str,
+        refusal: ConversionRefusal,
+        identity: Option<FormatInventory>,
+        store: RefusedStore,
+    ) -> ConversionStop {
+        ConversionStop::Refused {
+            alias: Some(self.alias.clone()),
+            step,
+            refusal,
+            identity,
+            store,
+        }
+    }
+
+    fn interrupted(
+        &self,
+        phase: &'static str,
+        conversion: &'static str,
+        fault: ConversionFault,
+        restored: bool,
+    ) -> ConversionStop {
+        ConversionStop::Interrupted {
+            alias: self.alias.clone(),
+            phase,
+            conversion,
+            fault,
+            restored,
+        }
+    }
+
+    /// Classifies the inventory under the held owner.
+    fn target(
+        &self,
+        marker: &dyn ConversionMarker,
+    ) -> Result<ConversionTarget<'a>, ConversionStop> {
+        let inventory = decide_inventory(self.database)
+            .map_err(|refusal| self.refused("format", refusal, None, RefusedStore::Unchanged))?;
+        let state = marker
+            .state(&*self.owner, self.database, inventory)
+            .map_err(|refusal| {
+                self.refused("marker", refusal, Some(inventory), RefusedStore::Unchanged)
+            })?;
+        Ok(ConversionTarget {
+            database: self.database,
+            inventory,
+            marker: state,
+        })
+    }
+
+    /// Restores the original marker, then reports `stop`; a failed restore
+    /// is reported in its place.
+    fn restore_then(
+        &mut self,
+        marker: &dyn ConversionMarker,
+        stop: impl FnOnce(&Self) -> ConversionStop,
+    ) -> ConversionStop {
+        match marker.restore(self.owner, self.database, &Uncommitted(())) {
+            Ok(()) => {
+                edge("restored");
+                stop(self)
+            }
+            Err(fault) => self.interrupted("marker_restore", "marker", fault, false),
+        }
+    }
+
+    fn execute(mut self, registry: &ConversionRegistry) -> Result<String, ConversionStop> {
+        // 1. Decide, changing nothing.
+        let Some(marker) = registry.marker else {
+            let inventory = decide_inventory(self.database).map_err(|refusal| {
+                self.refused("format", refusal, None, RefusedStore::Unchanged)
+            })?;
+            return match inventory {
+                FormatInventory::Classified(RedbDurableFormatPreflight::OpenCurrent) => {
+                    Ok(report(self.alias, "none", &[]))
+                }
+                FormatInventory::Refused(_) => Err(self.refused(
+                    "format",
+                    FOREIGN_FORMAT,
+                    Some(inventory),
+                    RefusedStore::Unchanged,
+                )),
+                FormatInventory::Classified(_) => Err(self.refused(
+                    "format",
+                    ConversionRefusal::new(
+                        "no_conversion",
+                        "this binary registers no conversion for this store; start riffdbd normally, or use the binary its release notes name",
+                    ),
+                    Some(inventory),
+                    RefusedStore::Unchanged,
+                )),
+            };
+        };
+        let target = self.target(marker)?;
+        let found_raised = target.marker != ConversionMarkerState::Original;
+        let mut assessments = Vec::with_capacity(registry.conversions.len());
+        for conversion in registry.conversions {
+            match conversion.assess(self.owner, target, self.inputs, self.options) {
+                Ok(assessment) => assessments.push(assessment),
+                Err(refusal) => {
+                    return Err(self.refuse_under(
+                        marker,
+                        found_raised,
+                        &assessments,
+                        conversion.name(),
+                        refusal,
+                    ));
+                }
+            }
+        }
+        // Conversions commit in order, so completed ones precede at most one
+        // committing one, which precedes pending ones; anything else, or a
+        // commit under the original marker, was not written by this binary.
+        let committed = assessments
+            .iter()
+            .any(|assessment| *assessment != ConversionAssessment::Pending);
+        if !commit_order_is_valid(&assessments) || (committed && !found_raised) {
+            return Err(self.refused(
+                "marker",
+                ConversionRefusal::new(
+                    "foreign_inventory",
+                    "the conversions' progress is not one this binary writes; this store was not converted by this binary",
+                ),
+                Some(target.inventory),
+                if committed {
+                    RefusedStore::PartlyConverted
+                } else {
+                    RefusedStore::Unchanged
+                },
+            ));
+        }
+        edge("assessed");
+        // 2. Prepare and 3. mark, while no commit has landed.
+        if !committed {
+            for conversion in registry.conversions {
+                if let Err(fault) =
+                    conversion.prepare(self.owner, target, self.inputs, self.options)
+                {
+                    return Err(self.stop_uncommitted(
+                        marker,
+                        found_raised,
+                        "prepare",
+                        conversion.name(),
+                        fault,
+                    ));
+                }
+                edge("prepared");
+            }
+            if let Err(fault) = marker.raise(self.owner, target.database, &AllPrepared(())) {
+                return Err(self.stop_uncommitted(marker, true, "marker", "marker", fault));
+            }
+            edge("marked");
+        }
+        let raised = RaisedMarker {
+            marker,
+            database: self.database,
+        };
+        if let Err(fault) = raised.verify(&*self.owner) {
+            return Err(if committed {
+                self.interrupted("marker", "marker", fault, false)
+            } else {
+                self.stop_uncommitted(marker, true, "marker", "marker", fault)
+            });
+        }
+        let target = self.target(marker)?;
+        // 4. Commit, in registry order, each followed by a fresh assessment.
+        let mut outcomes = Vec::with_capacity(registry.conversions.len());
+        for (conversion, assessment) in registry.conversions.iter().zip(assessments) {
+            let outcome = if assessment == ConversionAssessment::Complete {
+                "already_converted"
+            } else {
+                conversion
+                    .commit(self.owner, target, &raised, self.inputs, self.options)
+                    .map_err(|fault| self.interrupted("commit", conversion.name(), fault, false))?;
+                edge("committed");
+                if conversion.assess(self.owner, target, self.inputs, self.options)
+                    != Ok(ConversionAssessment::Complete)
+                {
+                    return Err(self.interrupted(
+                        "commit",
+                        conversion.name(),
+                        ConversionFault::new("commit_incomplete"),
+                        false,
+                    ));
+                }
+                "converted"
+            };
+            outcomes.push((conversion.name(), outcome));
+        }
+        Ok(report(
+            self.alias,
+            if found_raised {
+                "already_raised"
+            } else {
+                "raised"
+            },
+            &outcomes,
+        ))
+    }
+
+    /// A refusal from an assessment: before any commit has landed under a
+    /// raised marker it restores the original marker.
+    fn refuse_under(
+        &mut self,
+        marker: &dyn ConversionMarker,
+        found_raised: bool,
+        earlier: &[ConversionAssessment],
+        step: &'static str,
+        refusal: ConversionRefusal,
+    ) -> ConversionStop {
+        if earlier
+            .iter()
+            .any(|assessment| *assessment != ConversionAssessment::Pending)
+        {
+            // A later conversion's state is not known; restoring could undo
+            // nothing that has committed, so leave the store to the rerun.
+            return self.refused(step, refusal, None, RefusedStore::PartlyConverted);
+        }
+        if found_raised {
+            self.restore_then(marker, |run| {
+                run.refused(step, refusal, None, RefusedStore::MarkerRestored)
+            })
+        } else {
+            self.refused(step, refusal, None, RefusedStore::Unchanged)
+        }
+    }
+
+    /// A failure before the first commit: the marker, if raised in this run
+    /// or an earlier one, is restored.
+    fn stop_uncommitted(
+        &mut self,
+        marker: &dyn ConversionMarker,
+        raised: bool,
+        phase: &'static str,
+        conversion: &'static str,
+        fault: ConversionFault,
+    ) -> ConversionStop {
+        if raised {
+            self.restore_then(marker, |run| {
+                run.interrupted(phase, conversion, fault, true)
+            })
+        } else {
+            self.interrupted(phase, conversion, fault, false)
+        }
+    }
+}
+
+/// Completed conversions, then at most one committing, then pending ones.
+fn commit_order_is_valid(assessments: &[ConversionAssessment]) -> bool {
+    let rank = |assessment: &ConversionAssessment| match assessment {
+        ConversionAssessment::Complete => 0,
+        ConversionAssessment::Committing => 1,
+        ConversionAssessment::Pending => 2,
+    };
+    assessments.windows(2).all(|pair| {
+        rank(&pair[0]) < rank(&pair[1])
+            || (rank(&pair[0]) == rank(&pair[1]) && pair[0] != ConversionAssessment::Committing)
+    })
 }
 
 fn report(alias: &DatabaseAlias, marker: &str, outcomes: &[(&str, &str)]) -> String {
@@ -504,6 +854,7 @@ fn report(alias: &DatabaseAlias, marker: &str, outcomes: &[(&str, &str)]) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ConversionAssessment::{Committing, Complete, Pending};
 
     fn request(arguments: &[&str]) -> Option<Result<ConversionRequest, &'static str>> {
         conversion_request(arguments.iter().map(OsString::from))
@@ -535,38 +886,26 @@ mod tests {
         );
     }
 
-    struct FixedMarker(ConversionMarkerState);
-
-    impl ConversionMarker for FixedMarker {
-        fn state(&self, _: &Path) -> Result<ConversionMarkerState, ConversionRefusal> {
-            Ok(self.0)
-        }
-        fn raise(&self, _: &Path, _: &AllPrepared) -> Result<(), ConversionFault> {
-            Ok(())
-        }
-    }
-
     #[test]
-    fn a_raised_marker_refuses_a_commit_once_the_marker_is_not_current() {
-        let original = FixedMarker(ConversionMarkerState::Original);
-        let raised = FixedMarker(ConversionMarkerState::Raised);
-        let path = Path::new("store.redb");
-        assert_eq!(
-            RaisedMarker {
-                marker: &original,
-                database: path,
-            }
-            .verify(),
-            Err(ConversionFault::new("marker_not_current"))
-        );
-        assert_eq!(
-            RaisedMarker {
-                marker: &raised,
-                database: path,
-            }
-            .verify(),
-            Ok(())
-        );
+    fn conversions_finish_in_registry_order() {
+        for valid in [
+            &[][..],
+            &[Pending, Pending],
+            &[Complete, Pending],
+            &[Complete, Committing, Pending],
+            &[Complete, Complete],
+            &[Committing],
+        ] {
+            assert!(commit_order_is_valid(valid), "{valid:?}");
+        }
+        for invalid in [
+            &[Pending, Complete][..],
+            &[Pending, Committing],
+            &[Committing, Committing],
+            &[Committing, Complete],
+        ] {
+            assert!(!commit_order_is_valid(invalid), "{invalid:?}");
+        }
     }
 
     #[test]
@@ -577,8 +916,8 @@ mod tests {
             "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[]}"
         );
         assert_eq!(
-            report(&alias, "raised", &[("fixture", "converted")]),
-            "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"fixture\",\"outcome\":\"converted\"}]}"
+            report(&alias, "raised", &[("fixture-a", "converted")]),
+            "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"converted\"}]}"
         );
     }
 }

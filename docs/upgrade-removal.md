@@ -233,13 +233,21 @@ root and digest key files a start of that database would use:
 riffdbd --convert-storage default --config /etc/riffdb/server.toml
 ```
 
-The host takes the database's exclusive maintenance owner, which a running
-`riffdbd` holds for its whole life, so it refuses a live store. It reads the
-durable-format marker inventory without opening the engine and decides every
-refusal before it changes any byte. A conversion prepares under the markers as
-found, the marker changes only after every registered conversion has prepared,
-and conversions commit only under the changed marker. Every step is
-idempotent: after an interruption, run the same command again.
+Before it takes any custody the host checks, read-only, that the configured
+database exists. It then takes the database's exclusive maintenance owner,
+which a running `riffdbd` holds for its whole life, so it refuses a live store,
+and a daemon started while the host runs is refused in turn. Taking the owner
+creates the backup root's `.maintenance` directory if no daemon has created it
+yet, as a start does. Under the owner the host reads the durable-format marker
+inventory without opening the engine, lets the registered conversions classify
+it (an interrupted conversion leaves intermediate inventories that only they
+recognise), and decides every refusal before it changes any byte. A conversion
+prepares under the markers as found, the marker changes only after every
+registered conversion has prepared, and conversions commit only under the
+changed marker. Until the first conversion commit lands, a rerun prepares
+again, and a refusal or failure restores the original marker, so the previous
+binary opens the store again. After that, every step is idempotent and the
+same command completes the conversion.
 
 **This release registers no conversion.** On a store of this binary's format
 the host prints one line and changes nothing:
@@ -248,22 +256,40 @@ the host prints one line and changes nothing:
 {"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"none","conversions":[]}
 ```
 
-Any other store is refused. A refusal prints one
-`riffdbd storage conversion refused ... step=<step> reason=<reason>: <remedy>; the store was not changed`
-line to standard error and exits with status 1:
+Any other store is refused. A refusal prints one line to standard error and
+exits with status 1:
+
+```text
+riffdbd storage conversion refused database_alias=<alias> step=<step> reason=<reason> [current=<identity> binary=<identity>]: <remedy>; <state>
+```
+
+Format refusals name the store's current format identity (or `unknown`) and
+the binary's. `<state>` is `the store was not changed`; or, when an earlier
+interrupted run had raised the conversion marker and nothing had committed,
+that the original marker was restored; or, when an earlier run had already
+committed part of a conversion, that this run changed nothing and only a rerun
+of the same binary completes it.
 
 | `reason` | Meaning |
 | --- | --- |
 | `invalid_database_alias`, `unknown_database_alias` | The alias is not a valid alias of the configuration. |
 | `digest_keys`, `digest_key_inventory`, `clock` | The start-up validation inputs could not be built as a start builds them. |
-| `store_in_use` | A running `riffdbd` or another maintenance owner holds the database. |
+| `store_in_use` | A running `riffdbd` or another maintenance owner holds the database, or its backup root is unavailable. |
 | `no_store` | The configured database does not exist. |
 | `foreign_format`, `format_unavailable` | The format marker inventory is unknown, ambiguous, corrupt or unreadable. |
 | `no_conversion` | The store is not of this binary's format and no registered conversion accepts it. |
 
-Configuration errors print the usual `RDB-CONFIG-0001` line. An invalid
-invocation (`--convert-storage` without an alias, or given twice) exits with
-status 2.
+A failure after the run has changed the store prints
+`riffdbd storage conversion stopped ... phase=<phase> conversion=<name> class=<class>`
+and names the rerun. Configuration errors print the usual `RDB-CONFIG-0001`
+line. An invalid invocation (`--convert-storage` without an alias, or given
+twice) exits with status 2.
+
+Run the host only while every daemon of the node is stopped. A daemon that
+is starting reconciles a pending follower attachment intent (reading the
+replication role state file and possibly removing the intent file) before it
+takes the exclusive owner, so those files are outside the host's custody
+until the daemon has been refused.
 
 ### Offline Backup-Bound Upgrade Procedure
 
