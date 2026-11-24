@@ -353,6 +353,7 @@ impl RiffDbService {
                 true,
                 instance.row_format(),
                 compensation_pin(&instance, invocation),
+                plan_declared_compensation(&service, &bundle, saga_plan, &instance, invocation)?,
             )
             .await?;
             match outcome {
@@ -1792,6 +1793,7 @@ async fn advance_saga_loop_with_catalog(
             pending_is_freshly_prepared,
             current.row_format(),
             compensation_pin(&current, &invocation),
+            plan_declared_compensation(service, &bundle, saga_plan, &current, &invocation)?,
         )
         .await?;
         // ADR-0378: the saga moved on while this executor's step was in
@@ -2301,6 +2303,62 @@ enum StepExecutionOutcome {
     DeniedUnderPin(String),
 }
 
+/// The compensation the pinned saga plan declares for the step a pending
+/// compensation undoes, with its input derived again from the saga's start
+/// input and ledger outcomes (`ADR-0381` decision 3). The authorizer compares
+/// it with the stored pending invocation, so a pending invocation the plan
+/// does not declare is never run under the pinned grant. `None` for a forward
+/// step, a V1 row, or a step the plan gives no compensation.
+fn plan_declared_compensation(
+    service: &RiffDbServiceInner,
+    bundle: &ValidatedContractBundle,
+    saga_plan: &SagaPlanV1,
+    current: &StoredSagaInstanceV2,
+    invocation: &PendingStepInvocationV1,
+) -> ServiceResult<Option<riffdb_auth::SagaCompensationDeclaration>> {
+    if current.row_format() != SagaRowFormatV1::V2
+        || invocation.direction() != SagaStepDirectionV1::Compensate
+    {
+        return Ok(None);
+    }
+    let Some(compensation) = saga_plan
+        .steps()
+        .get(usize::from(invocation.step_index()))
+        .and_then(|step| step.compensation())
+    else {
+        return Ok(None);
+    };
+    let CanonicalValue::Record(saga_input_record) =
+        decode_canonical_value(current.saga_input_bytes()).map_err(|_| {
+            service.internal_failure(
+                ServiceOperationV1::ExecuteCommand,
+                InternalDefect::LowerIntegrity,
+            )
+        })?
+    else {
+        return Err(service.internal_failure(
+            ServiceOperationV1::ExecuteCommand,
+            InternalDefect::LowerIntegrity,
+        ));
+    };
+    let derived = build_pending_step_invocation(
+        service,
+        bundle,
+        saga_plan,
+        current,
+        &saga_input_record,
+        current.step_ledger(),
+        invocation.step_index(),
+        SagaStepDirectionV1::Compensate,
+        compensation,
+    )?;
+    Ok(Some(riffdb_auth::SagaCompensationDeclaration::new(
+        derived.command_id(),
+        derived.command_plan_hash(),
+        derived.input_bytes().to_vec(),
+    )))
+}
+
 /// The capability pinned on the step a pending compensation undoes.
 fn compensation_pin(
     current: &StoredSagaInstanceV2,
@@ -2435,6 +2493,7 @@ async fn execute_or_resolve_saga_step(
     pending_is_freshly_prepared: bool,
     row_format: SagaRowFormatV1,
     compensation_pin: Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>,
+    plan_compensation: Option<riffdb_auth::SagaCompensationDeclaration>,
 ) -> ServiceResult<StepExecutionOutcome> {
     // `ADR-0381` decisions 3 and 6: on a V2 row a compensating step is
     // authorized under the capability pinned on the step it undoes, checked
@@ -2595,16 +2654,22 @@ async fn execute_or_resolve_saga_step(
         invocation.step_index(),
         invocation.direction(),
     );
-    let compensation_authority = pinned_compensation.then(|| {
-        riffdb_auth::SagaCompensationAuthority::new(
+    // `ADR-0381` decision 3: the declaration is derived from the pinned saga
+    // plan, never copied from the stored pending invocation it is checked
+    // against.
+    let compensation_authority = if pinned_compensation {
+        let Some(declaration) = plan_compensation else {
+            return Ok(blocked_authority(
+                "pending compensation is not declared by the pinned saga plan",
+            ));
+        };
+        Some(riffdb_auth::SagaCompensationAuthority::new(
             step_fence,
-            riffdb_auth::SagaCompensationDeclaration::new(
-                invocation.command_id(),
-                invocation.command_plan_hash(),
-                invocation.input_bytes().to_vec(),
-            ),
-        )
-    });
+            declaration,
+        ))
+    } else {
+        None
+    };
     let decision = match &compensation_authority {
         Some(authority) => service
             .providers
@@ -2735,20 +2800,36 @@ async fn execute_or_resolve_saga_step(
                 agent_session_policy: service.identity.agent_session_policy(),
             }),
         };
-    let targets = crate::ServiceAuditTargetMap::execute_command(
-        invocation.contract_lineage().clone(),
-        invocation.contract_version(),
-        invocation.command_id(),
-    )
+    // A compensating commit's audit row carries the discriminator naming the
+    // saga, step, pinned capability and revision it ran under, which may
+    // since be revoked or expired, and its principal names that capability
+    // (`ADR-0381` decision 10).
+    let targets = match (pinned_compensation, compensation_pin) {
+        (true, Some((capability_id, capability_revision))) => {
+            crate::ServiceAuditTargetMap::compensating_command(
+                invocation.contract_lineage().clone(),
+                invocation.contract_version(),
+                invocation.command_id(),
+                riffdb_types::SagaCompensationAuditTargetV1::new(
+                    saga_id,
+                    invocation.step_index(),
+                    capability_id,
+                    capability_revision,
+                ),
+            )
+        }
+        _ => crate::ServiceAuditTargetMap::execute_command(
+            invocation.contract_lineage().clone(),
+            invocation.contract_version(),
+            invocation.command_id(),
+        ),
+    }
     .map_err(|_| {
         service.internal_failure(
             ServiceOperationV1::ExecuteCommand,
             InternalDefect::ProofMismatch,
         )
     })?;
-    // A compensating commit's audit principal names the pinned capability and
-    // revision it ran under, which may since be revoked or expired
-    // (`ADR-0381` decision 10).
     let audit_authority = match (pinned_compensation, compensation_pin) {
         (true, Some((capability_id, capability_revision))) => SagaStepAuthority::new(
             step_fence,

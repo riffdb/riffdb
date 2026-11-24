@@ -27,7 +27,26 @@ const COMMAND_AUDIT_LOCATOR: &str = "riffdb.storage.v1.StoredCommandAuditLocator
 pub fn encode_command_capsule_v1(
     value: &StoredCommandCapsuleV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
+    // Only the V8 successor carries the compensation discriminator; dropping
+    // it here would lose audit evidence (`ADR-0381` decision 10).
+    if value.saga_compensation_audit_target().is_some() {
+        return Err(DurableCodecError::invariant());
+    }
     encode_message(COMMAND_CAPSULE, &command_capsule_to_proto(value))
+}
+
+/// The frozen V2 audit targets of a capsule base. The compensation
+/// discriminator is carried beside the base by `StoredCommandCapsuleV8`, which
+/// is the only identity selected for a capsule that has it.
+fn base_audit_targets(
+    started: &StoredServiceAuditRecordV1,
+) -> impl Iterator<Item = &riffdb_types::ServiceAuditTargetV1> {
+    started.targets().as_slice().iter().filter(|target| {
+        !matches!(
+            target,
+            riffdb_types::ServiceAuditTargetV1::SagaCompensation(_)
+        )
+    })
 }
 
 pub(super) fn command_capsule_to_proto(
@@ -90,10 +109,7 @@ fn command_audit_to_proto(
         operation: i32::from(started.operation().tag()),
         principal: started.principal().map(audit_principal_to_proto),
         ingress: i32::from(started.ingress().tag()),
-        targets: started
-            .targets()
-            .as_slice()
-            .iter()
+        targets: base_audit_targets(started)
             .map(audit::target_to_proto_v2)
             .collect::<Result<Vec<_>, _>>()
             .expect("checked command capsule excludes follower audit targets"),
@@ -160,7 +176,7 @@ fn command_audit_bytes_for_seal(
         append_message_field(&mut audit_bytes, 3, &audit_principal_to_proto(principal))?;
     }
     append_varint_field(&mut audit_bytes, 4, u64::from(started.ingress().tag()));
-    for target in started.targets().as_slice() {
+    for target in base_audit_targets(started) {
         append_message_field(&mut audit_bytes, 5, &audit::target_to_proto_v2(target)?)?;
     }
     if let Some(approval_id) = started.approval_id() {
@@ -282,6 +298,16 @@ pub(super) fn capsule_from_canonical_proto(
     value: wire::StoredCommandCapsuleV1,
     events: Vec<StoredDurableEventV1>,
 ) -> Result<StoredCommandCapsuleV1, DurableCodecError> {
+    capsule_from_canonical_proto_with_compensation(value, events, None)
+}
+
+/// Reconstructs a capsule whose successor identity carries the compensation
+/// discriminator beside the frozen V2 base targets (`ADR-0381` decision 10).
+pub(super) fn capsule_from_canonical_proto_with_compensation(
+    value: wire::StoredCommandCapsuleV1,
+    events: Vec<StoredDurableEventV1>,
+    compensation: Option<riffdb_types::SagaCompensationAuditTargetV1>,
+) -> Result<StoredCommandCapsuleV1, DurableCodecError> {
     let sequence =
         CommitSequence::new(value.commit_sequence).ok_or_else(DurableCodecError::corrupt)?;
     let provenance_id = ProvenanceId::from_bytes(fixed(value.provenance_id.clone())?)
@@ -378,11 +404,18 @@ pub(super) fn capsule_from_canonical_proto(
         .into_iter()
         .map(audit::target_from_proto_v2)
         .collect::<Result<Vec<_>, _>>()?;
-    let targets = ServiceAuditTargetsV1::new(raw_targets.clone())
+    let base_targets = ServiceAuditTargetsV1::new(raw_targets.clone())
         .map_err(|_| DurableCodecError::corrupt())?;
-    if targets.as_slice() != raw_targets {
+    if base_targets.as_slice() != raw_targets {
         return Err(DurableCodecError::corrupt());
     }
+    let targets = match compensation {
+        None => base_targets,
+        Some(target) => ServiceAuditTargetsV1::new(raw_targets.into_iter().chain(std::iter::once(
+            riffdb_types::ServiceAuditTargetV1::SagaCompensation(target),
+        )))
+        .map_err(|_| DurableCodecError::corrupt())?,
+    };
     let request_id = RequestId::from_bytes(fixed(audit.request_id)?)
         .map_err(|_| DurableCodecError::corrupt())?;
     let operation = audit::operation_from_proto(audit.operation)?;

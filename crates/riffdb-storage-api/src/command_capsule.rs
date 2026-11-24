@@ -60,14 +60,25 @@ impl StoredCommandCapsuleV1 {
             && started_audit.targets() == terminal_audit.targets()
             && started_audit.approval_id() == terminal_audit.approval_id();
 
-        // Follower targets address administrative registration, never a command.
-        // Frozen command capsules embed V2 audit targets and cannot encode them.
-        let has_follower_target = started_audit
-            .targets()
-            .as_slice()
+        // Follower targets address administrative registration, never a command,
+        // and an abandon runs no command. Frozen command capsules embed V2 audit
+        // targets; the one compensation discriminator a successor capsule adds
+        // (`ADR-0381` decision 10) belongs only to a single executed command.
+        let targets = started_audit.targets().as_slice();
+        let has_unencodable_target = targets.iter().any(|target| {
+            matches!(
+                target,
+                ServiceAuditTargetV1::ReplicationFollower(_) | ServiceAuditTargetV1::SagaAbandon(_)
+            )
+        });
+        let compensation_targets = targets
             .iter()
-            .any(|target| matches!(target, ServiceAuditTargetV1::ReplicationFollower(_)));
-        if has_follower_target
+            .filter(|target| matches!(target, ServiceAuditTargetV1::SagaCompensation(_)))
+            .count();
+        if has_unencodable_target
+            || compensation_targets > 1
+            || (compensation_targets == 1
+                && started_audit.operation() != riffdb_types::ServiceOperationV1::ExecuteCommand)
             || outcome.commit_sequence() != sequence
             || outcome.admission_request_id() != commit.admission_request_id()
             || outcome.plan() != commit.plan()
@@ -139,6 +150,22 @@ impl StoredCommandCapsuleV1 {
     #[must_use]
     pub const fn commit(&self) -> &StoredCommitRecordV1 {
         &self.commit
+    }
+
+    /// The compensation audit discriminator (`ADR-0381` decision 10), present
+    /// only for a compensating commit that ran under a pinned grant.
+    #[must_use]
+    pub fn saga_compensation_audit_target(
+        &self,
+    ) -> Option<&riffdb_types::SagaCompensationAuditTargetV1> {
+        self.started_audit
+            .targets()
+            .as_slice()
+            .iter()
+            .find_map(|target| match target {
+                ServiceAuditTargetV1::SagaCompensation(value) => Some(value),
+                _ => None,
+            })
     }
 
     /// Borrows the exactly reconstructed Started audit view.

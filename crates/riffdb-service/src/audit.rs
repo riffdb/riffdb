@@ -351,6 +351,29 @@ impl ServiceAuditTargetMap {
         version_and_command(lineage, version, command_id)
     }
 
+    /// Targets for a compensating saga step that runs under the pinned grant
+    /// of its forward step: the command targets plus the discriminator naming
+    /// the saga, step, capability and revision (`ADR-0381` decision 10). Only
+    /// a catalog V3 store runs pinned compensation, so only it writes this.
+    pub(crate) fn compensating_command(
+        lineage: ContractLineage,
+        version: ContractVersion,
+        command_id: CommandId,
+        compensation: riffdb_types::SagaCompensationAuditTargetV1,
+    ) -> Result<ServiceAuditTargetsV1, ServiceAuditTargetsError> {
+        ServiceAuditTargetsV1::new([
+            ServiceAuditTargetV1::ContractVersion {
+                lineage: lineage.clone(),
+                version,
+            },
+            ServiceAuditTargetV1::Command {
+                lineage,
+                command_id,
+            },
+            ServiceAuditTargetV1::SagaCompensation(compensation),
+        ])
+    }
+
     /// Targets for command-outcome resolution selected before lookup.
     pub(crate) fn resolve_command_outcome(
         lineage: ContractLineage,

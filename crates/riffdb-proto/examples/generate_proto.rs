@@ -93,6 +93,7 @@ const STORAGE_SOURCES: &[&str] = &[
     "riffdb/storage/v1/service_audit_v3.proto",
     "riffdb/storage/v1/service_audit_v4.proto",
     "riffdb/storage/v1/service_audit_v5.proto",
+    "riffdb/storage/v1/saga_compensation_command_authority_v8.proto",
     "riffdb/storage/v1/replication_administration_v1.proto",
     "riffdb/storage/v1/primary_fence_v1.proto",
     "riffdb/storage/v1/promotion_administration_v1.proto",
@@ -171,6 +172,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/service_audit_v3.proto",
     "riffdb/storage/v1/service_audit_v4.proto",
     "riffdb/storage/v1/service_audit_v5.proto",
+    "riffdb/storage/v1/saga_compensation_command_authority_v8.proto",
     "riffdb/storage/v1/replication_administration_v1.proto",
     "riffdb/storage/v1/primary_fence_v1.proto",
     "riffdb/storage/v1/validated_prefix_checkpoint_v1.proto",
@@ -892,6 +894,16 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
         "service_audit_v5.proto",
         "ServiceAuditRecordV5",
         PayloadBound::Admission,
+    ),
+    durable(
+        "saga_compensation_command_authority_v8.proto",
+        "StoredCommandCapsuleV8",
+        PayloadBound::EnvelopeMaximum,
+    ),
+    durable(
+        "saga_compensation_command_authority_v8.proto",
+        "StoredCommandSegmentV7",
+        PayloadBound::EnvelopeMaximum,
     ),
 ];
 
@@ -1637,7 +1649,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let transition_records = durable_registry
-        .get(121..127)
+        .get(121..129)
         .ok_or_else(|| io::Error::other("durable catalog transition registry is incomplete"))?;
     let transition_roles = [
         (
@@ -1652,6 +1664,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("ServiceAuditRecordV4", "durable-service-audit-v4"),
         ("StoredProjectionStateV2", "durable-projection-state-v2"),
         ("ServiceAuditRecordV5", "durable-service-audit-v5"),
+        ("StoredCommandCapsuleV8", "durable-command-capsule-v8"),
+        ("StoredCommandSegmentV7", "durable-command-segment-v7"),
     ];
     for (record, (expected_name, stem)) in transition_records.iter().zip(transition_roles) {
         if record.name != expected_name {
@@ -2448,9 +2462,9 @@ struct BuiltDurableRecord {
 fn build_durable_registry(
     storage: &FileDescriptorSet,
 ) -> Result<Vec<BuiltDurableRecord>, Box<dyn Error>> {
-    if DURABLE_RECORDS.len() != 127 {
+    if DURABLE_RECORDS.len() != 129 {
         return Err(
-            io::Error::other("readable durable registry must contain exactly 127 records").into(),
+            io::Error::other("readable durable registry must contain exactly 129 records").into(),
         );
     }
     if storage.file.len() != STORAGE_SOURCES.len()
@@ -2474,9 +2488,9 @@ fn build_durable_registry(
         .iter()
         .map(|file| file.enum_type.len())
         .sum::<usize>();
-    if message_count != 239 || enum_count != 32 {
+    if message_count != 242 || enum_count != 32 {
         return Err(io::Error::other(format!(
-            "storage schema must contain exactly 239 messages and 32 enums; found {message_count} messages and {enum_count} enums"
+            "storage schema must contain exactly 242 messages and 32 enums; found {message_count} messages and {enum_count} enums"
         ))
         .into());
     }
@@ -2648,6 +2662,8 @@ fn durable_readable_registry_fixture(
         "ServiceAuditRecordV4",
         "StoredProjectionStateV2",
         "ServiceAuditRecordV5",
+        "StoredCommandCapsuleV8",
+        "StoredCommandSegmentV7",
     ];
     if completion.name != "StoredRecordRegistryV3"
         || source_records.len() != expected_tail.len()

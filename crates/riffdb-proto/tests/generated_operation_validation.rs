@@ -173,8 +173,8 @@ fn generated_adapters_reproduce_frozen_public_fixtures_byte_for_byte() {
 #[test]
 fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     assert_eq!(riffdb_proto::GENERATED_OPERATION_REGISTRY_VERSION, 1);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 63);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 63);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 64);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 64);
     let stream = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[60];
     assert_eq!((stream.tag, stream.operation), (0x3d, "StreamChangelog"));
     assert_eq!(
@@ -223,6 +223,17 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
         (recovery.request_bytes, recovery.response_bytes),
         (8 * 1024 * 1024, 4 * 1024 * 1024)
     );
+    // The operator abandon of a stuck saga (`ADR-0381` decision 9).
+    let abandon = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[63];
+    assert_eq!((abandon.tag, abandon.operation), (0x40, "AbandonSaga"));
+    assert_eq!(
+        (abandon.request, abandon.response),
+        (
+            "riffdb.v1.AbandonSagaRequest",
+            "riffdb.v1.AbandonSagaResponse"
+        )
+    );
+    assert_eq!((abandon.request_fields, abandon.response_fields), (3, 2));
     for (index, entry) in riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES
         .iter()
         .enumerate()

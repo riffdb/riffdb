@@ -145,3 +145,49 @@ pub(super) const SERVICE_AUDIT_V5_RECORD_SCHEMA: RecordSchema<'static> = RecordS
 .with_compact_identity(22, 5);
 readable_message!(v1::ServiceAuditRecordV5, SERVICE_AUDIT_V5_RECORD_SCHEMA);
 writable_message!(v1::ServiceAuditRecordV5);
+
+/// The command capsule that adds only the compensation audit discriminator
+/// (`ADR-0381` decision 10); only a catalog V3 store writes it, and only for a
+/// compensating commit that ran under a pinned grant.
+pub(super) const COMMAND_CAPSULE_V8_RECORD_SCHEMA: RecordSchema<'static> =
+    RecordSchema::new_current(
+        "riffdb.storage.v1.StoredCommandCapsuleV8",
+        SchemaHash::from_bytes(*include_bytes!(
+            "../fixtures/durable-command-capsule-v8-schema-hash.bin"
+        )),
+        u32::from_be_bytes({
+            let bounds = *include_bytes!("../fixtures/durable-command-capsule-v8-record-bound.bin");
+            [bounds[0], bounds[1], bounds[2], bounds[3]]
+        }) as usize,
+        u32::from_be_bytes({
+            let bounds = *include_bytes!("../fixtures/durable-command-capsule-v8-record-bound.bin");
+            [bounds[4], bounds[5], bounds[6], bounds[7]]
+        }) as usize,
+        preflight_payload::<127>,
+        validate_payload::<127, v1::StoredCommandCapsuleV8>,
+    )
+    .with_compact_identity(54, 7);
+readable_message!(v1::StoredCommandCapsuleV8, COMMAND_CAPSULE_V8_RECORD_SCHEMA);
+writable_message!(v1::StoredCommandCapsuleV8);
+
+/// The command segment whose members are V8 capsules (`ADR-0381` decision 10).
+pub(super) const COMMAND_SEGMENT_V7_RECORD_SCHEMA: RecordSchema<'static> =
+    RecordSchema::new_current(
+        "riffdb.storage.v1.StoredCommandSegmentV7",
+        SchemaHash::from_bytes(*include_bytes!(
+            "../fixtures/durable-command-segment-v7-schema-hash.bin"
+        )),
+        u32::from_be_bytes({
+            let bounds = *include_bytes!("../fixtures/durable-command-segment-v7-record-bound.bin");
+            [bounds[0], bounds[1], bounds[2], bounds[3]]
+        }) as usize,
+        u32::from_be_bytes({
+            let bounds = *include_bytes!("../fixtures/durable-command-segment-v7-record-bound.bin");
+            [bounds[4], bounds[5], bounds[6], bounds[7]]
+        }) as usize,
+        preflight_payload::<128>,
+        validate_payload::<128, v1::StoredCommandSegmentV7>,
+    )
+    .with_compact_identity(55, 7);
+readable_message!(v1::StoredCommandSegmentV7, COMMAND_SEGMENT_V7_RECORD_SCHEMA);
+writable_message!(v1::StoredCommandSegmentV7);

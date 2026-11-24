@@ -295,6 +295,7 @@ fn saga_compensation_pin(
         || pending.input_bytes() != declared.input_bytes()
         || pending.delegated_actor_id() != saga.delegated_actor_id()
         || pending.contract_lineage() != saga.contract_lineage()
+        || pending.contract_version() != saga.contract_version()
         || pending.contract_bundle_hash() != saga.contract_bundle_hash()
         || pending.tenant_scope() != saga.tenant_scope()
         || saga

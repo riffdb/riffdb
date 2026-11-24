@@ -8,6 +8,7 @@ mod fence_permission;
 mod malformed_semantic;
 mod migration;
 mod relationships;
+mod saga_compensation_capsule;
 mod sample;
 mod source_command_read;
 mod variants;

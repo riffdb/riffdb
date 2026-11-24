@@ -79,6 +79,7 @@ fn source_census_uses_real_generated_sizes_for_every_new_historical_root() {
     check!(v1::StoredCommandCapsuleV5);
     check!(v1::StoredCommandCapsuleV6);
     check!(v1::StoredCommandCapsuleV7);
+    check!(v1::StoredCommandCapsuleV8);
     check!(v1::StoredCommitRecordV1);
     check!(v1::StoredCommitRecordV2);
     check!(v1::StoredCommitRecordV3);

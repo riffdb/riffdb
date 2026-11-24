@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package riffdb.storage.v1;
+
+import "riffdb/storage/v1/command_capsule_v1.proto";
+import "riffdb/storage/v1/command_segment_v1.proto";
+import "riffdb/storage/v1/entity_transitions_v4.proto";
+import "riffdb/storage/v1/event_policy_command_authority_v5.proto";
+import "riffdb/storage/v1/service_audit_v5.proto";
+
+// Successor command authority for ADR-0381 decision 10. It adds only the audit
+// discriminator of a compensating commit that ran under the pinned grant of
+// the named capability and revision. The frozen V2 audit targets of the base
+// cannot carry it. Only a catalog V3 store writes this identity, and only for
+// a capsule that carries the discriminator; every other capsule keeps its
+// least-sufficient earlier identity byte for byte.
+message StoredCommandCapsuleV8 {
+  StoredCommandCapsuleV1 base = 1;
+  repeated StoredDurableEventVariantV1 events = 2;
+  repeated StoredIndexGenerationTransitionV1 index_generation_transitions = 3;
+  bytes canonical_service_values = 4;
+  repeated StoredCommittedEntityTransitionV1 entity_transitions = 5;
+  // Canonical inner payload as in StoredCommandCapsuleV7; empty when absent.
+  bytes command_prefix_evidence = 6;
+  // Required on a standalone capsule; a segment member without it is a
+  // capsule sealed beside one that has it.
+  SagaCompensationAuditTargetV1 saga_compensation = 7;
+}
+
+message StoredCommandSegmentBodyV7 {
+  bytes database_id = 1;
+  uint64 history_incarnation = 2;
+  bytes predecessor_segment_hash = 3;
+  uint64 first_commit_sequence = 4;
+  uint64 last_commit_sequence = 5;
+  uint64 first_administration_sequence = 6;
+  uint64 last_administration_sequence = 7;
+  repeated StoredCommandCapsuleV8 commands = 8;
+  CommandSegmentManifestV1 manifest = 9;
+}
+
+message StoredCommandSegmentV7 {
+  StoredCommandSegmentBodyV7 body = 1;
+  bytes segment_digest = 2;
+}

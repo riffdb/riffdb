@@ -29,6 +29,42 @@ pub const fn is_saga_audit_target(target: &ServiceAuditTargetV1) -> bool {
     )
 }
 
+/// Encodes the compensation discriminator shared by the V5 audit record and
+/// the V8 command capsule (`ADR-0381` decision 10).
+pub(super) fn saga_compensation_to_proto(
+    value: &SagaCompensationAuditTargetV1,
+) -> wire::SagaCompensationAuditTargetV1 {
+    wire::SagaCompensationAuditTargetV1 {
+        saga_id: value.saga_id().as_bytes().to_vec(),
+        step_index: u32::from(value.step_index()),
+        capability_id: value.capability_id().as_bytes().to_vec(),
+        capability_revision: value.capability_revision().get(),
+    }
+}
+
+/// Decodes the compensation discriminator, refusing an out-of-range step, a
+/// malformed identity or a zero revision.
+pub(super) fn saga_compensation_from_proto(
+    value: wire::SagaCompensationAuditTargetV1,
+) -> Result<SagaCompensationAuditTargetV1, DurableCodecError> {
+    let saga_id =
+        SagaId::from_bytes(fixed(value.saga_id)?).map_err(|_| DurableCodecError::corrupt())?;
+    let step_index = u16::try_from(value.step_index).map_err(|_| DurableCodecError::corrupt())?;
+    if usize::from(step_index) >= riffdb_types::MAX_SAGA_STEPS_V1 {
+        return Err(DurableCodecError::corrupt());
+    }
+    let capability_id = CapabilityId::from_bytes(fixed(value.capability_id)?)
+        .map_err(|_| DurableCodecError::corrupt())?;
+    let revision = std::num::NonZeroU64::new(value.capability_revision)
+        .ok_or_else(DurableCodecError::corrupt)?;
+    Ok(SagaCompensationAuditTargetV1::new(
+        saga_id,
+        step_index,
+        capability_id,
+        revision,
+    ))
+}
+
 fn target_to_proto_v4(
     value: &ServiceAuditTargetV1,
 ) -> Result<wire::ServiceAuditTargetV4, DurableCodecError> {
@@ -36,12 +72,7 @@ fn target_to_proto_v4(
     use wire::service_audit_target_v4::Target as New;
     let target = match value {
         ServiceAuditTargetV1::SagaCompensation(value) => {
-            New::SagaCompensation(wire::SagaCompensationAuditTargetV1 {
-                saga_id: value.saga_id().as_bytes().to_vec(),
-                step_index: u32::from(value.step_index()),
-                capability_id: value.capability_id().as_bytes().to_vec(),
-                capability_revision: value.capability_revision().get(),
-            })
+            New::SagaCompensation(saga_compensation_to_proto(value))
         }
         ServiceAuditTargetV1::SagaAbandon(value) => {
             New::SagaAbandon(wire::SagaAbandonAuditTargetV1 {
@@ -81,17 +112,7 @@ fn target_from_proto_v4(
     use wire::service_audit_target_v4::Target as New;
     let old = match require(value.target)? {
         New::SagaCompensation(value) => {
-            let saga_id = SagaId::from_bytes(fixed(value.saga_id)?)
-                .map_err(|_| DurableCodecError::corrupt())?;
-            let step_index =
-                u16::try_from(value.step_index).map_err(|_| DurableCodecError::corrupt())?;
-            let capability_id = CapabilityId::from_bytes(fixed(value.capability_id)?)
-                .map_err(|_| DurableCodecError::corrupt())?;
-            let revision = std::num::NonZeroU64::new(value.capability_revision)
-                .ok_or_else(DurableCodecError::corrupt)?;
-            return Ok(ServiceAuditTargetV1::SagaCompensation(
-                SagaCompensationAuditTargetV1::new(saga_id, step_index, capability_id, revision),
-            ));
+            return saga_compensation_from_proto(value).map(ServiceAuditTargetV1::SagaCompensation);
         }
         New::SagaAbandon(value) => {
             let saga_id = SagaId::from_bytes(fixed(value.saga_id)?)

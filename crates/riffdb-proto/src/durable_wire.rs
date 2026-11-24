@@ -30,6 +30,8 @@ const MAX_COMMAND_ITEMS: usize = 4_096;
 const MAX_COMMAND_INDEX_TRANSITIONS: usize = 65_535;
 const MAX_COMMAND_SEGMENT_COMMANDS: usize = 256;
 const MAX_COMMAND_PREFIX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SAGA_ABANDON_REASON_BYTES: usize = riffdb_types::MAX_SAGA_ABANDON_REASON_BYTES_V1;
+const MAX_SAGA_STEPS: usize = riffdb_types::MAX_SAGA_STEPS_V1;
 const MAX_COMMAND_SEGMENT_INDEX_ENTRIES: usize = 65_535;
 const MAX_CONFLICT_HASHES: usize = 2_046;
 const MAX_PACKED_ITEMS: usize = 65_535 + 19;
@@ -505,6 +507,26 @@ shape!(COMMAND_SEGMENT_V6: StoredCommandSegmentV6 [
     message(1, &COMMAND_SEGMENT_BODY_V6),
     fixed_bytes(2, 32),
 ]);
+// ADR-0381 decision 10: V7 plus only the compensation audit discriminator.
+shape!(COMMAND_CAPSULE_V8: StoredCommandCapsuleV8 [
+    message(1, &COMMAND_CAPSULE_V1),
+    repeated_message(2, MAX_COMMAND_ITEMS, &DURABLE_EVENT_VARIANT_V1),
+    repeated_message(3, MAX_COMMAND_INDEX_TRANSITIONS, &INDEX_GENERATION_TRANSITION_V1),
+    bytes(4, MAX_DOCUMENT_BYTES),
+    repeated_message(5, MAX_COMMAND_ITEMS, &COMMITTED_ENTITY_TRANSITION_V1),
+    bytes(6, MAX_COMMAND_PREFIX_BYTES),
+    message(7, &SAGA_COMPENSATION_AUDIT_TARGET),
+]);
+shape!(COMMAND_SEGMENT_BODY_V7: StoredCommandSegmentBodyV7 [
+    fixed_bytes(1, 16),
+    fixed_bytes(3, 32),
+    repeated_message(8, MAX_COMMAND_SEGMENT_COMMANDS, &COMMAND_CAPSULE_V8),
+    message(9, &COMMAND_SEGMENT_MANIFEST_V1),
+]);
+shape!(COMMAND_SEGMENT_V7: StoredCommandSegmentV7 [
+    message(1, &COMMAND_SEGMENT_BODY_V7),
+    fixed_bytes(2, 32),
+]);
 shape!(VALIDATED_PREFIX_CHECKPOINT_V2 [
     message(1, &ROOT_VALIDATED_PREFIX_CHECKPOINT),
     fixed_bytes(5, 32),
@@ -822,6 +844,38 @@ shape!(SERVICE_AUDIT_V3 [
     message(3, &TIMESTAMP),
     message(6, &AUDIT_PRINCIPAL),
     repeated_message(8, 16, &SERVICE_AUDIT_TARGET_V3),
+    string(9, MAX_TEXT_ID_BYTES),
+    message(10, &SERVICE_AUDIT_LINK),
+]);
+// ADR-0381 decisions 9 and 10: the saga audit targets and their record.
+shape!(SAGA_COMPENSATION_AUDIT_TARGET: SagaCompensationAuditTargetV1 [
+    fixed_bytes(1, 16),
+    fixed_bytes(3, 16),
+]);
+shape!(SAGA_ABANDON_AUDIT_TARGET [
+    fixed_bytes(1, 16),
+    string(2, MAX_SAGA_ABANDON_REASON_BYTES),
+    packed_varints(3, MAX_SAGA_STEPS),
+]);
+shape!(SERVICE_AUDIT_TARGET_V4 [
+    string(1, MAX_TEXT_ID_BYTES),
+    message(2, &CONTRACT_VERSION_TARGET),
+    message(3, &ENTITY_TYPE_TARGET),
+    message(4, &COMMAND_TARGET),
+    message(5, &PROJECTION_TARGET),
+    message(6, &INDEX_TARGET),
+    fixed_bytes(8, 16),
+    fixed_bytes(9, 16),
+    message(10, &EVENT_CONSUMER_AUDIT_TARGET),
+    message(11, &REPLICATION_FOLLOWER_AUDIT_TARGET),
+    message(12, &SAGA_COMPENSATION_AUDIT_TARGET),
+    message(13, &SAGA_ABANDON_AUDIT_TARGET),
+]);
+shape!(SERVICE_AUDIT_V5 [
+    fixed_bytes(2, 16),
+    message(3, &TIMESTAMP),
+    message(6, &AUDIT_PRINCIPAL),
+    repeated_message(8, 16, &SERVICE_AUDIT_TARGET_V4),
     string(9, MAX_TEXT_ID_BYTES),
     message(10, &SERVICE_AUDIT_LINK),
 ]);
@@ -1156,7 +1210,7 @@ mod catalog_fencing;
 #[path = "durable_wire_native_transition.rs"]
 mod native_transition;
 
-const ROOTS: [&Shape; 126] = [
+const ROOTS: [&Shape; 129] = [
     &ROOT_EMPTY,
     &ROOT_DATABASE_ID,
     &ROOT_OPTIONAL_UNIT_FIELD_TWO,
@@ -1294,6 +1348,9 @@ const ROOTS: [&Shape; 126] = [
     &EVENT_CONSUMER_V2,
     &SERVICE_AUDIT_V3,
     &PROJECTION_STATE_V2,
+    &SERVICE_AUDIT_V5,
+    &COMMAND_CAPSULE_V8,
+    &COMMAND_SEGMENT_V7,
 ];
 
 pub(crate) fn payload(record_index: usize, input: &[u8]) -> Result<(), DurablePreflightError> {
@@ -1466,6 +1523,7 @@ fn allocation_shape_for(
         "riffdb.storage.v1.StoredCommandSegmentV4" => &COMMAND_SEGMENT_V4,
         "riffdb.storage.v1.StoredCommandSegmentV5" => &COMMAND_SEGMENT_V5,
         "riffdb.storage.v1.StoredCommandSegmentV6" => &COMMAND_SEGMENT_V6,
+        "riffdb.storage.v1.StoredCommandSegmentV7" => &COMMAND_SEGMENT_V7,
         "riffdb.storage.v1.StoredCommandCapsuleV1" if include_historical => &COMMAND_CAPSULE_V1,
         "riffdb.storage.v1.StoredCommandCapsuleV2" if include_historical => &COMMAND_CAPSULE_V2,
         "riffdb.storage.v1.StoredCommandCapsuleV3" if include_historical => &COMMAND_CAPSULE_V3,
@@ -1473,6 +1531,7 @@ fn allocation_shape_for(
         "riffdb.storage.v1.StoredCommandCapsuleV5" if include_historical => &COMMAND_CAPSULE_V5,
         "riffdb.storage.v1.StoredCommandCapsuleV6" if include_historical => &COMMAND_CAPSULE_V6,
         "riffdb.storage.v1.StoredCommandCapsuleV7" if include_historical => &COMMAND_CAPSULE_V7,
+        "riffdb.storage.v1.StoredCommandCapsuleV8" if include_historical => &COMMAND_CAPSULE_V8,
         "riffdb.storage.v1.StoredCommitRecordV1" if include_historical => &COMMIT,
         "riffdb.storage.v1.StoredCommitRecordV2" if include_historical => &COMMIT_V2,
         "riffdb.storage.v1.StoredCommitRecordV3" if include_historical => &COMMIT_V3,
@@ -1537,7 +1596,11 @@ fn inspect_locator_allocations(
     if std::ptr::eq(shape, &COMMITTED_ENTITY_TRANSITION_V1) {
         add(&mut result.semantic_entity_transitions, 1)?;
     }
-    if std::ptr::eq(shape, &SERVICE_AUDIT_TARGET_V2) {
+    // A capsule V8 compensation discriminator is one more semantic target in
+    // each reconstructed audit view.
+    if std::ptr::eq(shape, &SERVICE_AUDIT_TARGET_V2)
+        || std::ptr::eq(shape, &SAGA_COMPENSATION_AUDIT_TARGET)
+    {
         add(&mut result.semantic_audit_targets, 1)?;
     }
     if std::ptr::eq(shape, &DURABLE_EVENT) || std::ptr::eq(shape, &DURABLE_EVENT_V2) {
@@ -1580,14 +1643,18 @@ fn inspect_locator_allocations(
                     || (std::ptr::eq(shape, &COMMAND_CAPSULE_V3) && field.number == 2)
                     || ((std::ptr::eq(shape, &COMMAND_CAPSULE_V5)
                         || std::ptr::eq(shape, &COMMAND_CAPSULE_V6)
-                        || std::ptr::eq(shape, &COMMAND_CAPSULE_V7))
+                        || std::ptr::eq(shape, &COMMAND_CAPSULE_V7)
+                        || std::ptr::eq(shape, &COMMAND_CAPSULE_V8))
                         && field.number == 4);
                 if canonical {
                     let bound = riffdb_types::inspect_canonical_decode_capacity_v1(field.bytes)
                         .map_err(|_| DurablePreflightError::Malformed)?;
                     add(&mut result.canonical_heap_bytes, bound.owned_heap_bytes())?;
                 }
-                if std::ptr::eq(shape, &COMMAND_CAPSULE_V7) && field.number == 6 {
+                if (std::ptr::eq(shape, &COMMAND_CAPSULE_V7)
+                    || std::ptr::eq(shape, &COMMAND_CAPSULE_V8))
+                    && field.number == 6
+                {
                     add(&mut result.prefix_work_bytes, prefix_work(field.bytes)?)?;
                 }
             }
