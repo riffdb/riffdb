@@ -693,19 +693,28 @@ impl CheckpointRegistryAdmissionV1<'_> {
     fn permits_inactive(&self) -> bool {
         matches!(self, Self::Current(_) | Self::RegistryCompletion)
     }
-    fn accepts_known(&self, registry: riffdb_types::SchemaHash) -> bool {
-        self.accepts_active(registry) || (self.permits_inactive() && registry == PRE_V3_REGISTRY)
+    fn accepts_known(
+        &self,
+        registry: riffdb_types::SchemaHash,
+        database: riffdb_types::DatabaseId,
+    ) -> bool {
+        self.accepts_active(registry, database)
+            || (self.permits_inactive() && registry == PRE_V3_REGISTRY)
     }
-    fn accepts_active(&self, registry: riffdb_types::SchemaHash) -> bool {
+    fn accepts_active(
+        &self,
+        registry: riffdb_types::SchemaHash,
+        database: riffdb_types::DatabaseId,
+    ) -> bool {
         match self {
             Self::Current(_) => {
                 registry == current_record_registry_digest()
-                    || crate::conversion_admission::admits(&registry)
+                    || crate::conversion_admission::admits(&registry, database)
                     || registry == crate::store::PRE_COMPLETION_REGISTRY
             }
             Self::RegistryCompletion => {
                 registry == current_record_registry_digest()
-                    || crate::conversion_admission::admits(&registry)
+                    || crate::conversion_admission::admits(&registry, database)
                     || registry == crate::store::PRE_COMPLETION_REGISTRY
                     || registry == crate::store::PRE_SOURCE_CUT_REGISTRY
             }
@@ -816,7 +825,10 @@ fn validate_root_evidence(
     let registry = *decode_record_registry_digest(&root_read(reader, META_RECORD_REGISTRY)?)
         .map_err(codec_error)?
         .value();
-    if !admission.accepts_known(registry) {
+    let database = *decode_database_identity_v1(&root_read(reader, META_DATABASE_ID)?)
+        .map_err(codec_error)?
+        .value();
+    if !admission.accepts_known(registry, database) {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
     let mut present = 0;
@@ -844,7 +856,10 @@ fn validate_root_evidence(
         }
         return Ok(None);
     }
-    if !admission.accepts_active(registry) || present != required || !reader.holds_present() {
+    if !admission.accepts_active(registry, database)
+        || present != required
+        || !reader.holds_present()
+    {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
     if !reader.history_present() {
@@ -873,9 +888,6 @@ fn validate_root_evidence(
     )?)
     .map_err(codec_error)?
     .value();
-    let database = *decode_database_identity_v1(&root_read(reader, META_DATABASE_ID)?)
-        .map_err(codec_error)?
-        .value();
     let incarnation = *decode_history_incarnation_v1(&root_read(reader, META_HISTORY_INCARNATION)?)
         .map_err(codec_error)?
         .value();

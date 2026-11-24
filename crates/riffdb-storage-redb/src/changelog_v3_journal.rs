@@ -90,10 +90,11 @@ fn has_metadata_roots(
             .map_err(crate::error::codec_error)?
             .value()
             == riffdb_storage_api::proto_codec::current_record_registry_digest()
-            || crate::conversion_admission::admits(
+            || crate::conversion_admission::admits_meta(
                 riffdb_storage_api::proto_codec::decode_record_registry_digest(registry.value())
                     .map_err(crate::error::codec_error)?
                     .value(),
+                meta,
             )
         {
             return Ok(true);

@@ -3176,7 +3176,7 @@ impl RedbStore {
                     .map_err(crate::error::codec_error)?;
                 if observed.value()
                     == &riffdb_storage_api::proto_codec::current_record_registry_digest()
-                    || crate::conversion_admission::admits(observed.value())
+                    || crate::conversion_admission::admits_meta(observed.value(), &metadata)
                 {
                     RegistryMigration::Current
                 } else if observed.value() == &PRE_COMPLETION_REGISTRY

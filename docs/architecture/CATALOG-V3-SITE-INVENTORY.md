@@ -279,10 +279,25 @@ tag v0.2.5.
 The host implements these premises as follows (WP-969):
 
 - **v0.2.5 registry admission.** `conversion_admission` admits exactly
-  v0.2.5's final record-registry digest, only after the conversion intake
-  has classified an epoch-1 store in the host process. The release daemon
-  still refuses an unconverted v0.2.5 store (`start_refused` in
+  v0.2.5's final record-registry digest through a per-database token. Only
+  the conversion intake can mint the token, because its custody proof has a
+  private constructor. The intake mints it for the `META` database identity
+  of the epoch-1 store it has classified, and the store's conversion handle
+  owns it. The journal root check, checkpoint roots, identity read, storage
+  format check and startup scan admit the digest only for a transaction
+  whose `META` identity has a live token. Dropping the token revokes the
+  admission. A second database opened in the same process stays refused
+  (`a_second_database_in_the_process_is_refused_while_a_token_lives`). The
+  release daemon, which never holds a token, still refuses an unconverted
+  v0.2.5 store (`start_refused` in
   `the_host_prepares_a_v025_store_that_v025_still_serves`).
+- **Clean-close and validated-prefix gates.** These need no admission. The
+  clean-close certificate and the validated-prefix checkpoint are fast
+  paths of a `Startup`-purpose open only (`startup.rs`
+  `begin_structural_evidence_for_history`). The host's step (iii) validates
+  with the `OfflineIntegrityScrub` purpose, which always walks the store
+  completely. So the host has no dirty-start fallback to avoid, and
+  admitting the digest at those gates would only widen the admission.
 - **Archive frontier.** The intake reads the `CURRENT` manifest without a
   lock, recovery or temporary-file cleanup, or else the base backup's tail.
 - **Hydration margin (decision 9), measured.** A v0.2.5 store with 31

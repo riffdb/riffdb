@@ -75,7 +75,7 @@ pub use staged::{
     RedbPrivateArchiveRestoreCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
     RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedPrivateArchiveRestore,
 };
-pub(crate) use store::PromotionValidationBinding;
+pub(crate) use store::{IntakeCustody, PromotionValidationBinding};
 mod retained_publication;
 pub use store::{
     CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,

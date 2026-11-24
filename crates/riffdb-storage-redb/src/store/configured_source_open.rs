@@ -124,17 +124,20 @@ enum IdentityRegistryAdmissionV1<'owner> {
     OwnedBackup(&'owner crate::backup::OwnedBackupReadOnlyV1),
 }
 impl IdentityRegistryAdmissionV1<'_> {
-    fn accepts(&self, observed: &SchemaHash) -> bool {
+    fn accepts<T>(&self, observed: &SchemaHash, meta: &T) -> bool
+    where
+        T: ReadableTable<&'static str, &'static [u8]>,
+    {
         match self {
             Self::Current(_) => {
                 observed == &riffdb_storage_api::proto_codec::current_record_registry_digest()
-                    || crate::conversion_admission::admits(observed)
+                    || crate::conversion_admission::admits_meta(observed, meta)
                     || observed == &PRE_COMPLETION_REGISTRY
                     || observed == &crate::changelog_v3_activation::PRE_V3_REGISTRY
             }
             Self::SourceRecovery => {
                 observed == &riffdb_storage_api::proto_codec::current_record_registry_digest()
-                    || crate::conversion_admission::admits(observed)
+                    || crate::conversion_admission::admits_meta(observed, meta)
                     || observed == &PRE_COMPLETION_REGISTRY
                     || observed == &PRE_SOURCE_CUT_REGISTRY
                     || observed == &crate::changelog_v3_activation::PRE_V3_REGISTRY
@@ -200,7 +203,7 @@ where
             META_RECORD_REGISTRY => {
                 let observed = decode_record_registry_digest(value.value())
                     .map_err(crate::error::codec_error)?;
-                if !admission.accepts(observed.value()) {
+                if !admission.accepts(observed.value(), table) {
                     return Err(storage_error(StorageErrorKind::IncompatibleFormat));
                 }
             }

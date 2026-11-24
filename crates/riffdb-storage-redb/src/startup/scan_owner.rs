@@ -175,9 +175,13 @@ impl RetainedRegistryAdmissionV1<'_> {
     pub(super) fn startup() -> Self {
         Self::Startup(std::marker::PhantomData)
     }
-    pub(super) fn accepts(&self, registry: riffdb_types::SchemaHash) -> bool {
+    pub(super) fn accepts(
+        &self,
+        registry: riffdb_types::SchemaHash,
+        database: riffdb_types::DatabaseId,
+    ) -> bool {
         match self {
-            Self::Startup(_) => startup_registry_is_supported(registry),
+            Self::Startup(_) => startup_registry_is_supported(registry, database),
             #[cfg(unix)]
             Self::OfflineWriter4(owner) => registry == owner.original_registry(),
         }

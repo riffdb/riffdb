@@ -52,6 +52,7 @@ use archive_receipts::{archive_receipt_file_name, read_archive_receipt_file};
 mod conversion_intake;
 #[path = "inspection_engine.rs"]
 mod inspection_engine;
+pub(crate) use conversion_intake::IntakeCustody;
 pub use conversion_intake::{
     CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
     ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,

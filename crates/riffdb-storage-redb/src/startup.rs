@@ -597,9 +597,9 @@ const ADDITIVE_STRUCTURAL_TABLE_COUNT: usize =
     EXISTING_ADDITIVE_STRUCTURAL_TABLE_COUNT + source_validation::SOURCE_PHASES;
 const STARTUP_TABLE_COUNT: usize = STRUCTURAL_TABLE_COUNT + ADDITIVE_STRUCTURAL_TABLE_COUNT;
 
-fn startup_registry_is_supported(digest: riffdb_types::SchemaHash) -> bool {
+fn startup_registry_is_supported(digest: riffdb_types::SchemaHash, database: DatabaseId) -> bool {
     digest == riffdb_storage_api::proto_codec::current_record_registry_digest()
-        || crate::conversion_admission::admits(&digest)
+        || crate::conversion_admission::admits(&digest, database)
         || digest == crate::changelog_v3_activation::PRE_V3_REGISTRY
         || digest == riffdb_types::SchemaHash::from_bytes(PRE_VECTOR_EVIDENCE_REGISTRY_DIGEST)
         || digest == riffdb_types::SchemaHash::from_bytes(PRE_VECTOR_OBSERVATION_REGISTRY_DIGEST)
@@ -3264,7 +3264,7 @@ fn read_retained_metadata_with_admission(
         META_RECORD_REGISTRY,
         codec::decode_record_registry_digest,
     )?;
-    if !admission.accepts(registry) {
+    if !admission.accepts(registry, database_id) {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
     let history_incarnation = required_meta_value(
@@ -3546,7 +3546,7 @@ fn inspect_meta_row_with_admission(
         META_FORMAT_VERSION => decoded(codec::decode_storage_format_version_v1(value))
             .is_ok_and(|version| version == riffdb_storage_api::StorageFormatVersion::V2),
         META_RECORD_REGISTRY => decoded(codec::decode_record_registry_digest(value))
-            .is_ok_and(|digest| admission.accepts(digest)),
+            .is_ok_and(|digest| admission.accepts(digest, database_id)),
         META_DATABASE_ID => decoded(codec::decode_database_identity_v1(value))
             .is_ok_and(|identity| identity == database_id),
         META_APPLICATION_SEQUENCE => {

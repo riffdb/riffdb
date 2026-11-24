@@ -108,6 +108,22 @@ pub struct ConversionStoreV1<'owner> {
     owner: &'owner RedbMaintenanceStorage,
     database: PathBuf,
     parent: PinnedDirectory,
+    /// The v0.2.5 registry admission for this store's database, set by
+    /// [`ConversionStoreV1::assess`] for an epoch-1 store and revoked when
+    /// the store drops.
+    admission: std::sync::OnceLock<crate::conversion_admission::ConversionAdmission>,
+}
+
+/// Proof that a caller is the conversion intake: its field is private to this
+/// module, so only the intake can mint a v0.2.5 registry admission.
+#[derive(Debug)]
+pub(crate) struct IntakeCustody(());
+
+impl IntakeCustody {
+    #[cfg(test)]
+    pub(crate) const fn for_test() -> Self {
+        Self(())
+    }
 }
 
 impl RedbMaintenanceStorage {
@@ -119,6 +135,7 @@ impl RedbMaintenanceStorage {
             owner: self,
             database: self.database_file.clone(),
             parent: PinnedDirectory::open(parent)?,
+            admission: std::sync::OnceLock::new(),
         };
         self.verify_path_custody()?;
         Ok(store)
@@ -126,6 +143,29 @@ impl RedbMaintenanceStorage {
 }
 
 impl ConversionStoreV1<'_> {
+    /// Mints this store's v0.2.5 registry admission for the database identity
+    /// its `META` records, once; later opens of the same store reuse it.
+    fn admit_v025_registry(&self, read: &redb::ReadTransaction) -> Result<(), StorageError> {
+        if self.admission.get().is_some() {
+            return Ok(());
+        }
+        let meta = read.open_table(crate::layout::META).map_err(table_error)?;
+        let value = meta
+            .get(crate::layout::META_DATABASE_ID)
+            .map_err(crate::error::precommit_storage_error)?
+            .ok_or_else(corrupt)?;
+        let database = *riffdb_storage_api::proto_codec::decode_database_identity_v1(value.value())
+            .map_err(crate::error::codec_error)?
+            .value();
+        let _ = self.admission.set(
+            crate::conversion_admission::ConversionAdmission::for_database(
+                &IntakeCustody(()),
+                database,
+            ),
+        );
+        Ok(())
+    }
+
     /// The database file this target converts.
     pub fn database(&self) -> &Path {
         &self.database
@@ -141,14 +181,14 @@ impl ConversionStoreV1<'_> {
         accept_missing_promotion_receipt: bool,
     ) -> Result<ConversionIntakeV1, StorageError> {
         self.owner.verify_path_custody()?;
-        if epoch_one {
-            crate::conversion_admission::enter_conversion_process();
-        }
         let name = self.database.file_name().ok_or_else(invariant)?;
         let file = self.parent.open_file_read_write(name)?.into_std();
         let engine = super::inspection_engine::InspectionEngine::open(&file)?;
         let engine_repaired = engine.is_repairing();
         let read = engine.begin_read()?;
+        if epoch_one {
+            self.admit_v025_registry(&read)?;
+        }
         let _resolver =
             crate::history_stub::HistoryResolver::register_beside(&self.database, &read);
         let mut intake = ConversionIntakeV1 {
@@ -848,6 +888,7 @@ impl RedbMaintenanceStorage {
             owner: self,
             database: scratch.join(name),
             parent: directory,
+            admission: std::sync::OnceLock::new(),
         };
         for (name, _) in &siblings {
             match copy_entry(&data_directory.join(name), &scratch.join(name)) {
