@@ -270,10 +270,10 @@ the binary's. `<state>` is `the store was not changed`; or, when an earlier
 interrupted run had raised the conversion marker and nothing had committed,
 that the original marker was restored; or, when an earlier run had already
 committed part of a conversion, that this run changed nothing and only a rerun
-of the same binary completes it. When the refused conversion is the first one
-and an earlier run raised the marker, its own progress cannot be known, so the
-marker is left raised and the refusal says so; resolve the refusal and run the
-same command again.
+of the same binary completes it. Whether a commit has landed is read from each
+conversion's own record, separately from the checks that refused; only when
+that record cannot be read is a raised marker left raised, and the refusal
+says so. Resolve the refusal and run the same command again.
 
 | `reason` | Meaning |
 | --- | --- |

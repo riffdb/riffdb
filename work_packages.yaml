@@ -37010,8 +37010,9 @@ work_packages:
       the marker and the daemon starting, and a cut just after the restore leaving it
       durable; a commit fault before anything landed restoring the marker and the daemon
       starting; a refusal of fixture-a while fixture-b has committed a step leaving the
-      marker raised; a refusal of the first conversion under a raised marker leaving it
-      raised and saying its progress is not known; a partly raised fence beside a commit
+      marker raised; a refusal of the first conversion under a raised marker with nothing
+      landed restoring the marker and the daemon starting; an unreadable fixture-a ledger
+      leaving the marker raised and saying progress is not known; a partly raised fence beside a commit
       refused foreign_inventory and, without the commit, raised again by the rerun; the
       refused daemon start in the race leaving the tree byte-identical; a refusal after a
       commit reporting a partly converted store and changing nothing; progress out of
@@ -37025,7 +37026,8 @@ work_packages:
       (RDB-CONFIG-0001 unknown riffdbd option). Second review - every commit fault reported
       partly converted with the fence left (N1), the marker restored while fixture-b had
       committed (N2), and a partly raised fence beside a commit reaching the commit phase
-      (N3). GREEN, all eleven tests pass, also under the
+      (N3). Third review - the first conversion refused under a raised marker with nothing
+      landed left the marker raised. GREEN, all eleven tests pass, also under the
       catalog V3 leg configuration; unit tests in daemon_storage_conversion.rs (leading flag
       only, registry-order progress, one closed report line)
     decision: riffdbd --convert-storage <ALIAS> [start args] resolves the start
@@ -37053,13 +37055,15 @@ work_packages:
       While every assessment is Pending a rerun prepares again even under a raised marker
       (ADR-0384 decision 10), and a refusal or failure there restores the marker. A commit
       fault before any commit landed re-assesses the conversion and restores when it is
-      still Pending (decision 10 (iv) counts a landed commit, not an attempted one). Every
-      conversion is assessed before a refusal is decided; a refusal restores only when
-      every assessed conversion is Pending and a Pending one precedes the first refused
-      one, since a refused first conversion may itself have committed - then the marker
-      is left raised and the refusal says its progress is not known. After a commit no
-      restore runs and the refusal says an earlier run partly converted the store. Each
-      commit is followed by a fresh assessment that must be Complete.
+      still Pending (decision 10 (iv) counts a landed commit, not an attempted one). A
+      refusal under a raised marker reads every conversion's progress through
+      StorageConversion::progress, a read-only call that cannot refuse and reports only
+      whether a commit of that conversion has landed (for ADR-0384, the V2ToV3 cut fact or
+      catalog V3). It restores exactly when every progress is Pending, reports a partly
+      converted store otherwise, and leaves the marker raised only when a progress cannot
+      be read. The first refusal ends the assessments. Under the original marker a refusal
+      changes nothing. Each commit is followed by a fresh assessment that must be
+      Complete.
     - The marker contract requires every inventory a cut raise leaves between the
       original and the completed marker to be classified PartlyRaised. The host restores
       or raises it again while nothing has committed, refuses it beside a landed commit as

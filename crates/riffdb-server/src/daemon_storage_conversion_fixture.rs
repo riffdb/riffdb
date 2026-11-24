@@ -290,6 +290,21 @@ impl StorageConversion for FixtureConversion {
         })
     }
 
+    fn progress(
+        &self,
+        _owner: &RedbMaintenanceStorage,
+        target: ConversionTarget<'_>,
+    ) -> Result<ConversionAssessment, ConversionFault> {
+        let ledger = read_fixture_file(&sibling(target.database, self.ledger))
+            .map_err(|()| ConversionFault::new("fixture_progress"))?;
+        Ok(match ledger.map(|bytes| ledger_steps(&bytes)) {
+            None => ConversionAssessment::Pending,
+            Some(None) => return Err(ConversionFault::new("fixture_progress")),
+            Some(Some(STEPS)) => ConversionAssessment::Complete,
+            Some(Some(_)) => ConversionAssessment::Committing,
+        })
+    }
+
     fn prepare(
         &self,
         _owner: &mut RedbMaintenanceStorage,

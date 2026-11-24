@@ -821,9 +821,9 @@ fn a_commit_fault_before_anything_lands_restores_the_marker() {
 }
 
 // req: PRT-008
-/// A refusal restores the marker only when no conversion can have committed:
-/// every conversion is assessed first, and a refused conversion with no
-/// pending one before it may itself have committed.
+/// A refusal restores the marker exactly when no commit of any conversion
+/// has landed, read from every conversion's progress, and leaves it raised
+/// only when a progress cannot be read.
 #[test]
 fn a_refusal_restores_only_when_no_conversion_can_have_committed() {
     let fixture = stopped_seeded_primary();
@@ -854,8 +854,8 @@ fn a_refusal_restores_only_when_no_conversion_can_have_committed() {
     fs::write(sibling(&database, A_PLAN), plan).unwrap();
     assert!(host(FIXTURE_HOST, "default", &config, &[]).status.success());
 
-    // fixture-a, the first conversion, refused under a raised marker: its
-    // own progress is unknown, so nothing is restored.
+    // fixture-a, the first conversion, refused under a raised marker with
+    // nothing landed: the original marker is restored.
     remove_fixture_files(&database);
     assert_cut(
         &host(
@@ -867,14 +867,38 @@ fn a_refusal_restores_only_when_no_conversion_can_have_committed() {
         "marked",
     );
     fs::write(sibling(&database, A_PLAN), mismatch).unwrap();
-    let before = snapshot(fixture.root());
     assert_refused(
         &host(FIXTURE_HOST, "default", &config, &[]),
         "fixture-a",
         "fixture_plan_mismatch",
+        RESTORED,
+    );
+    assert!(!exists(&database, FENCE), "the original marker is restored");
+    let mut process = fixture.start("primary", None);
+    stop(&mut process);
+
+    // A progress that cannot be read leaves the marker raised.
+    remove_fixture_files(&database);
+    assert_cut(
+        &host(
+            FIXTURE_HOST,
+            "default",
+            &config,
+            &[("RIFFDB_TEST_CONVERSION_CUT", "marked")],
+        ),
+        "marked",
+    );
+    fs::create_dir(sibling(&database, A_LEDGER)).unwrap();
+    let before = snapshot(fixture.root());
+    assert_refused(
+        &host(FIXTURE_HOST, "default", &config, &[]),
+        "fixture-a",
+        "foreign_inventory",
         LEFT_RAISED,
     );
     assert_eq!(snapshot(fixture.root()), before);
+    assert!(exists(&database, FENCE));
+    fs::remove_dir(sibling(&database, A_LEDGER)).unwrap();
 }
 
 // req: PRT-008
