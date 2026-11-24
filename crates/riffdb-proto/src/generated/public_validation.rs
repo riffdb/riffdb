@@ -12203,6 +12203,73 @@ impl_public_message!(v1::RetireFollowerRequest, MAX_PUBLIC_REQUEST_BYTES, 3, &[]
 impl_public_message!(v1::RegisterFollowerResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_follower_response, validate_register_follower_response);
 impl_public_message!(v1::RetireFollowerResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_follower_response, validate_retire_follower_response);
 
+// Operator saga abandon (ADR-0381 decision 9).
+const MAX_ABANDON_SAGA_REASON_BYTES: usize = riffdb_types::MAX_SAGA_ABANDON_REASON_BYTES_V1;
+const MAX_ABANDON_SAGA_STEPS: usize = riffdb_types::MAX_SAGA_STEPS_V1;
+const MAX_ABANDON_SAGA_PRINCIPAL_BYTES: usize = 256;
+fn preflight_abandon_saga(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 3, &[], &[], &[], &[])
+}
+fn preflight_abandoned_saga(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(
+        input,
+        7,
+        &[7],
+        &[],
+        &[NestedRule { field: 6, preflight: preflight_timestamp }],
+        &[RepeatedRule { field: 7, maximum: MAX_ABANDON_SAGA_STEPS, wire: RepeatedWire::PackableVarint }],
+    )
+}
+fn preflight_abandon_saga_response(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(
+        input,
+        2,
+        &[],
+        &[&[1, 2]],
+        &[NestedRule { field: 1, preflight: preflight_unit }, NestedRule { field: 2, preflight: preflight_abandoned_saga }],
+        &[],
+    )
+}
+fn validate_abandon_saga(message: &v1::AbandonSagaRequest) -> Result<(), PublicWireError> {
+    request_id(&message.request_id)?;
+    if !valid_uuid(&message.saga_id, riffdb_types::SagaId::from_bytes) {
+        return Err(PublicWireError::InvalidUuidV7);
+    }
+    if message.reason.trim().is_empty() || message.reason.len() > MAX_ABANDON_SAGA_REASON_BYTES {
+        return Err(PublicWireError::InvalidValue);
+    }
+    Ok(())
+}
+fn validate_abandon_saga_response(message: &v1::AbandonSagaResponse) -> Result<(), PublicWireError> {
+    match message.result.as_ref().ok_or(PublicWireError::MissingRequiredField)? {
+        v1::abandon_saga_response::Result::NotFound(_) => Ok(()),
+        v1::abandon_saga_response::Result::Abandoned(saga) => {
+            if !valid_uuid(&saga.saga_id, riffdb_types::SagaId::from_bytes)
+                || !valid_uuid(&saga.operator_capability_id, riffdb_types::CapabilityId::from_bytes)
+                || saga.revision == 0
+            {
+                return Err(PublicWireError::InvalidIdentity);
+            }
+            if saga.operator_principal_id.is_empty()
+                || saga.operator_principal_id.len() > MAX_ABANDON_SAGA_PRINCIPAL_BYTES
+                || saga.reason.trim().is_empty()
+                || saga.reason.len() > MAX_ABANDON_SAGA_REASON_BYTES
+                || saga.uncompensated_steps.len() > MAX_ABANDON_SAGA_STEPS
+                || saga.uncompensated_steps.windows(2).any(|pair| pair[0] >= pair[1])
+                || saga
+                    .uncompensated_steps
+                    .iter()
+                    .any(|step| usize::try_from(*step).map_or(true, |step| step >= MAX_ABANDON_SAGA_STEPS))
+            {
+                return Err(PublicWireError::InvalidValue);
+            }
+            validate_timestamp(saga.abandoned_at.as_ref())
+        }
+    }
+}
+impl_public_message!(v1::AbandonSagaRequest, MAX_PUBLIC_REQUEST_BYTES, 3, &[], &[], preflight_abandon_saga, validate_abandon_saga);
+impl_public_message!(v1::AbandonSagaResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_abandon_saga_response, validate_abandon_saga_response);
+
 #[cfg(test)]
 mod application_reimport_tests {
     use super::*;
@@ -12554,7 +12621,7 @@ impl_public_message!(v1::DemotePrimaryToFollowerResponse, MAX_PUBLIC_RESPONSE_BY
 /// Registry schema version used for this generated validation inventory.
 pub const GENERATED_OPERATION_REGISTRY_VERSION: u32 = 1;
 /// Number of public semantic operations covered by generated validation.
-pub const GENERATED_PUBLIC_OPERATION_COUNT: usize = 63;
+pub const GENERATED_PUBLIC_OPERATION_COUNT: usize = 64;
 /// Descriptor-checked registry row used by generated validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GeneratedPublicValidationMessage {
@@ -12640,6 +12707,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 61, operation: "StreamChangelog", request: "riffdb.v1.StreamChangelogRequest", request_fields: 14, response: "riffdb.v1.StreamChangelogResponse", response_fields: 7, request_bytes: 1024, response_bytes: 33555456 },
     GeneratedPublicValidationMessage { tag: 62, operation: "PromoteFollower", request: "riffdb.v1.PromoteFollowerRequest", request_fields: 6, response: "riffdb.v1.PromoteFollowerResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 63, operation: "RecoverCommandOutcome", request: "riffdb.v1.ExecuteCommandRequest", request_fields: 4, response: "riffdb.v1.GetOutcomeResponse", response_fields: 2, request_bytes: 8388608, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 64, operation: "AbandonSaga", request: "riffdb.v1.AbandonSagaRequest", request_fields: 3, response: "riffdb.v1.AbandonSagaResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
 ];
 /// Descriptor-checked audit-exempt maintenance declaration (ADR-0203).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
