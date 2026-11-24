@@ -251,12 +251,48 @@ or failure restores the original marker, so the previous binary opens the
 store again. After that, every step is idempotent and the same command
 completes the conversion.
 
-**This release registers no conversion.** On a store of this binary's format
-the host prints one line and changes nothing:
+**This build registers the first half of the catalog conversion** (ADR-0384
+decisions 7 to 10 (iii)), and no marker change or cut yet. It accepts a store
+written by v0.2.5 (epoch 1, writer 5) or by a main build (epoch 2, writer 1
+or 2). It refuses every other inventory, including epoch 2 writer 3, as
+`foreign_format` before opening the engine. Under the owner it then:
+
+1. decides eligibility from reads only, refusing with the reasons below;
+2. prepares the store under its unchanged markers:
+   - recovers the journal to the tail;
+   - hydrates every `COMMITS` and `HISTORY` stub and verifies none
+     remains;
+   - removes the journal files and the locator snapshot;
+   - syncs the directory;
+3. completely validates the predecessor.
+
+Each prepared state is one the binary that wrote the store still opens and
+serves. The run then prints:
 
 ```text
-{"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"none","conversions":[]}
+{"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"none","conversions":[{"name":"catalog-v3","outcome":"prepared"}]}
 ```
+
+The store is still the predecessor's catalog. Rerunning repeats the three
+steps. A store created under catalog V3 has nothing to convert and gets
+`"conversions":[]`. The release daemon itself still refuses a v0.2.5 store.
+
+Two host flags may follow the alias, before the start arguments:
+
+- `--accept-missing-promotion-receipt` accepts a promoted store whose backup
+  root holds no promotion receipt.
+- `--dry-run <SCRATCH_DIR>` runs the same steps on a copy, prints a
+  `riffdbd-storage-conversion-dry-run/v1` line and deletes the copy:
+  - It holds the original's owner throughout and never opens the original's
+    engine.
+  - The line reports the catalog, the copied and final bytes, the
+    legacy-control and retired-registration counts, and the promotion
+    receipt join.
+  - It refuses a scratch directory that is missing, inside the data
+    directory or not empty.
+  - It refuses a filesystem with less than the copied bytes plus one more
+    journal-file length of free space. That refusal prints
+    `reason=insufficient_scratch_space required_bytes=<n>`.
 
 Any other store is refused. A refusal prints one line to standard error and
 exits with status 1:
@@ -283,12 +319,22 @@ says so. Resolve the refusal and run the same command again.
 | `no_store` | The configured database does not exist. |
 | `foreign_format`, `format_unavailable` | The format marker inventory is unknown, ambiguous, corrupt or unreadable. |
 | `no_conversion` | The store is not of this binary's format and no registered conversion accepts it. |
+| `attached_follower`, `fenced_store` | The store is not converted: empty its data directory and bootstrap it from the converted primary. |
+| `live_registrations` (`registrations=<n>`), `legacy_holds` (`holds=<n>`) | Retire every follower with `riffdb follower retire` on the old primary first. |
+| `archive_behind` (`unshipped=<n>`), `projection_behind` (`projections=<n>`), `derived_provider_behind` (`providers=<n>`) | Start the old binary until the archive, projection or provider catches up (or remove that projection or provider), then stop it. |
+| `online_migration_in_flight`, `open_maintenance_receipt`, `unresolved_promotion` | Complete or abort the operation with the old binary first. |
+| `promotion_receipt_contradicts`, `promotion_receipt_missing` | The backup root does not belong to the store, or lacks the promotion receipt (`--accept-missing-promotion-receipt`). |
+| `store_unreadable` | The store could not be read under the owner. |
+| `scratch_unavailable`, `scratch_inside_data_directory`, `scratch_not_empty`, `insufficient_scratch_space`, `copy_failed` | The dry run's scratch directory cannot hold the copy. |
 
 A failure after the run has changed the store prints
 `riffdbd storage conversion stopped ... phase=<phase> conversion=<name> class=<class>`
 and names the rerun. Configuration errors print the usual `RDB-CONFIG-0001`
-line. An invalid invocation (`--convert-storage` without an alias, or given
-twice) exits with status 2.
+line. An invalid invocation (`--convert-storage` without an alias, a host flag
+given twice or after the start arguments, or `--dry-run` without a
+directory) exits with status 2. A stop during preparation or validation reads
+`... phase=prepare|validate conversion=catalog-v3 class=<class>; no marker was
+changed ...`, and the same command completes it.
 
 Run the host only while every daemon of the node is stopped. A daemon that
 is starting reconciles a pending follower attachment intent (reading the

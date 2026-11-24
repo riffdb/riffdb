@@ -259,8 +259,10 @@ extent-scanner question is moot: no journal file survives step (ii).
 Run against `riffdbd` built from v0.2.5 (`9aff4ad80`) by
 `scripts/build-previous-binaries`, pinned in
 `fixtures/compatibility/previous-binaries-v1.json`, by
-`tests/storage_recovery/conversion_intake.rs`
-(`premise_probes_over_a_store_written_by_v025`). The pinned daemon bootstraps
+`tests/storage_recovery/conversion_intake.rs` (first as a probe with the
+registry row relabelled on a copy; the probe was then replaced by the host's
+own admission and `the_host_prepares_a_v025_store_that_v025_still_serves`).
+The pinned daemon bootstraps
 a capability through the public API, deploys a partition-streamable contract,
 commits 41 commands and stops cleanly. **P** rows ran; **R** rows are read at
 tag v0.2.5.
@@ -272,4 +274,34 @@ tag v0.2.5.
 | a copy of a stopped store's files behaves as the original | holds | **P**: the original and a file copy (directories with their modes, since `.riffreplication` must stay private), each hydrated and made journal-free, have identical rows in every table and serve identically under v0.2.5. |
 | no store reaching v0.2.5 is catalog V1 | **false** | **R**: v0.2.5 activates any store without V3 history on start (`startup.rs` `v3_activation_required` → `PendingV3Activation` → `changelog_v3_activation::stage_validated`, `ChangelogLineageV3::new` = catalog V1). Its `release-pairs-v1.json` upgrades writer 0 (pre-manifest) and writers 1–4 offline. Stores are created active at catalog V2 only since `d5bf8de25` (2026-09-20); every tagged release creates V2, but `poc-v0.1.0` and pre-2026-09-20 builds do not. Decision 7's V1 branch therefore applies. |
 | where the archive's shipped frontier is read | outside the store | **R**: the configured archive directory's `CURRENT` manifest (`RedbArchiveRepository::position()`: the head manifest's `covered()`, else the base backup's fence), bound to `<backup_root>/<archive.backup()>`. `RedbArchiveRepository::open` locks and recovers, so the host needs a read-only `CURRENT` reader. |
-| where projection and derived-provider checkpoints are read | sidecar and store | **R**: projection frontiers in `<database>.derived`, table `PROJECTION_FRONTIER`; columnar derived-provider controls in the store's `COLUMNAR_PROJECTION_CONTROLS`; derived source pins are process-local only. |
+| where projection and derived-provider checkpoints are read | sidecar and store | **R**: projection frontiers in `<database>.derived`, table `PROJECTION_FRONTIER`; columnar derived-provider controls in the store's `COLUMNAR_PROJECTION_CONTROLS` (the sidecar also creates an empty table of that name, which the intake does not read); derived source pins are process-local only. |
+
+The host implements these premises as follows (WP-969):
+
+- **v0.2.5 registry admission.** `conversion_admission` admits exactly
+  v0.2.5's final record-registry digest, only after the conversion intake
+  has classified an epoch-1 store in the host process. The release daemon
+  still refuses an unconverted v0.2.5 store (`start_refused` in
+  `the_host_prepares_a_v025_store_that_v025_still_serves`).
+- **Archive frontier.** The intake reads the `CURRENT` manifest without a
+  lock, recovery or temporary-file cleanup, or else the base backup's tail.
+- **Hydration margin (decision 9), measured.** A v0.2.5 store with 31
+  commits, killed mid-life, copied 432,607,432 bytes, of which 432,021,504
+  are journal files. Almost all of that is the preallocated length of the
+  active journal. Recovery, hydration and journal removal left 577,650 bytes,
+  less than the copied non-journal files, so hydration added no net bytes
+  (`the_dry_run_prepares_a_copy_and_never_changes_the_original`). The dry run
+  therefore requires the copied bytes plus 100% of the journal files' lengths
+  (`CONVERSION_HYDRATION_MARGIN_PERCENT`). This overstates by about the
+  preallocated journal length: a small store asks for roughly twice its
+  journal capacity of scratch space.
+- **Sub-step (c) removal order (open).** A cut after the first removal
+  leaves the store without its active journal but with `sealed.N` and the
+  locator snapshot. v0.2.5 serves that store identically but fails its clean
+  stop (`graph_shutdown`). Once it has served it, v0.2.5 has written a fresh
+  active journal beside the old sealed extent, and the host's recovery refuses
+  the store as corrupt, so a rerun cannot complete. Removing `sealed.N` and
+  the locator snapshot before the active journal gave states that v0.2.5
+  serves and stops cleanly, and that a rerun completes. Decision 10 (ii)(c)
+  fixes the opposite order; the conflict is with the maintainer, and the
+  process-cut test covers only the sub-step boundaries until it is decided.
