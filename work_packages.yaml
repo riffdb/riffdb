@@ -36795,6 +36795,22 @@ work_packages:
   - An existing admission, fence, or promotion record or frozen vector changes.
   - Any verify-first item in ADR-0379 Consequences proves false.
   - A reconciled-open mode, lazy retirement, or other stop-gap for unretired promoted stores is added.
+  closure:
+    status: complete
+    completed_at: '2026-11-24'
+    requirements_satisfied:
+    - PRT-001
+    evidence: ./scripts/acceptance --wp WP-952; ./scripts/check-catalog-v3-leg (crates/riffdb-storage-redb/tests/promotion_retirement.rs)
+    decision: Implemented ADR-0379 decisions 2 to 6, 8, 10, 12 and 13 and the storage half of decision 11. StoredPromotionRetirementAdministrationV1 (family 87) on attribution 36 has its registry role, bounds and frozen vectors. The retirement receipt writer is a step for reconcile_committed_promotion, and the pre-cut and post-cut conversion steps serve ADR-0384. Retired discovery and the retired ledger join run at start and at maintenance reopen. RDB-LOG-0307 and the receipt-loss acknowledgement record with its storage method are in place. AuditByRequest inspection and lifecycle reciprocity accept exactly one matching retirement, proven on synthetic rows in a V3 store; the test was red with the validators unextended.
+    decisions_taken:
+    - The retirement timestamp is the promotion attempt's timestamp; the durable_format writer is unchanged; the ReconciledPromotion open mode is kept.
+    - retire_validated_promotion takes a ValidatedPromotionSourceV1 that only maintenance code can construct; WP-968 constructs it after the complete validation in reconcile_committed_promotion.
+    - The post-cut conversion step refuses while any journal file exists. The lost-ledger acceptance is refused whenever any receipt is present, and it writes the acknowledgement record.
+    - With nothing in the ledger to reconcile, start-up probes for a retired promotion by discovery only. A store whose discovery fails takes the ordinary path unchanged, so corrupt-target staged recovery is preserved; a store discovered as retired always takes the strict ledger join.
+    - The record-registry digest change regenerated the durable-format manifest, the fixture inventories and the journal-frame goldens built from live stores.
+    known_limitations:
+    - The promotion_receipt health component and the audited acknowledgement command are WP-995. Until then, the finding is RDB-LOG-0307 only, and the acknowledgement record is written only by the conversion's lost-ledger acceptance.
+    - Discovery of converted stores through the cut fact is WP-976; proofs that need a real catalog V3 promotion are WP-968.
 - id: WP-953
   name: Cutover compose and commit, prepared marker, and proposal encodings
   tier: guarantee
