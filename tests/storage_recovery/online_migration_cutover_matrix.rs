@@ -1512,23 +1512,26 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
 
     // WP-969, `ADR-0384` decision 8: the conversion host refuses the stopped
     // store while this migration is in flight, naming completion or abort on
-    // the binary that started it, and changes no byte.
-    let original = conversion_host_cli::snapshot(fixture.root.path());
-    let text = conversion_host_cli::assert_refused(
-        &conversion_host_cli::convert(
-            Path::new(env!("CARGO_BIN_EXE_riffdbd")),
-            &fixture.config("primary"),
-            &[],
-            &[],
-        ),
-        "intake",
-        "online_migration_in_flight",
-    );
-    assert!(text.contains("old binary"), "{text}");
-    conversion_host_cli::assert_same_bytes(
-        &original,
-        &conversion_host_cli::snapshot(fixture.root.path()),
-    );
+    // the binary that started it, and changes no byte. The catalog V3 leg
+    // creates a catalog V3 store, which the host has nothing to convert.
+    if !cfg!(riffdb_catalog_v3_leg) {
+        let original = conversion_host_cli::snapshot(fixture.root.path());
+        let text = conversion_host_cli::assert_refused(
+            &conversion_host_cli::convert(
+                Path::new(env!("CARGO_BIN_EXE_riffdbd")),
+                &fixture.config("primary"),
+                &[],
+                &[],
+            ),
+            "intake",
+            "online_migration_in_flight",
+        );
+        assert!(text.contains("old binary"), "{text}");
+        conversion_host_cli::assert_same_bytes(
+            &original,
+            &conversion_host_cli::snapshot(fixture.root.path()),
+        );
+    }
 
     // Boot real `riffdbd`: `reconcile_and_spawn_online_migration_if_active` must resume CatchingUp -> CuttingOver -> Succeeded!
     let mut resumed_primary = fixture.start("primary", None);
@@ -1557,12 +1560,14 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
     // A completed online migration is not in flight: its terminal receipt,
     // retained stage records and sync rows do not refuse, and the store is
     // prepared for the catalog conversion.
-    conversion_host_cli::assert_prepared(&conversion_host_cli::convert(
-        Path::new(env!("CARGO_BIN_EXE_riffdbd")),
-        &fixture.config("primary"),
-        &[],
-        &[],
-    ));
+    if !cfg!(riffdb_catalog_v3_leg) {
+        conversion_host_cli::assert_prepared(&conversion_host_cli::convert(
+            Path::new(env!("CARGO_BIN_EXE_riffdbd")),
+            &fixture.config("primary"),
+            &[],
+            &[],
+        ));
+    }
 }
 
 /// A real daemon whose online migration worker is parked inside the
