@@ -272,7 +272,7 @@ tag v0.2.5.
 | current code reads a v0.2.5 store's bytes correctly | holds, behind a registry gate | **P**: the ordinary current open refuses with `IncompatibleFormat` before reading any row, because no admission in `ensure_current_storage_format` or `IdentityRegistryAdmissionV1` names v0.2.5's final record-registry digest (`356e4768…`); stub resolution refuses for the same reason. With that one META row relabelled on a copy, the current library recovers the journal, finds no structural finding, validates catalog history and closes Clean, and the current daemon serves the entity and all 40 replayed events identically to v0.2.5. Envelopes decode because storage format V2 keys them by compact tag and revision, not schema hash. The host therefore needs its own admission of the v0.2.5 digest (the epoch-1 reader of decision 19(b)). |
 | v0.2.5 opens a hydrated, journal-free Standard store | holds | **P**: a clean stop leaves 41 `COMMITS` and 53 `HISTORY` stubs; after hydration none remains, the journal files and locator snapshot are removed in the fixed order and the directory synced, and v0.2.5 starts and serves byte-identical entity and replay data. |
 | a copy of a stopped store's files behaves as the original | holds | **P**: the original and a file copy (directories with their modes, since `.riffreplication` must stay private), each hydrated and made journal-free, have identical rows in every table and serve identically under v0.2.5. |
-| no store reaching v0.2.5 is catalog V1 | **false** | **R**: v0.2.5 activates any store without V3 history on start (`startup.rs` `v3_activation_required` → `PendingV3Activation` → `changelog_v3_activation::stage_validated`, `ChangelogLineageV3::new` = catalog V1). Its `release-pairs-v1.json` upgrades writer 0 (pre-manifest) and writers 1–4 offline. Stores are created active at catalog V2 only since `d5bf8de25` (2026-09-20); every tagged release creates V2, but `poc-v0.1.0` and pre-2026-09-20 builds do not. Decision 7's V1 branch therefore applies. |
+| no store reaching v0.2.5 is catalog V1 | **false** | **R**: v0.2.5 activates any store without V3 history on start (`startup.rs` `v3_activation_required` → `PendingV3Activation` → `changelog_v3_activation::stage_validated`, `ChangelogLineageV3::new` = catalog V1). Its `release-pairs-v1.json` upgrades writer 0 (pre-manifest) and writers 1–4 offline. Stores are created active at catalog V2 only since `d5bf8de25` (2026-09-20); every tagged release creates V2, but `poc-v0.1.0` and pre-2026-09-20 builds do not. Decision 7's V1 branch therefore applies, unless no released store can reach it (see "Catalog V1 path, run" below). |
 | where the archive's shipped frontier is read | outside the store | **R**: the configured archive directory's `CURRENT` manifest (`RedbArchiveRepository::position()`: the head manifest's `covered()`, else the base backup's fence), bound to `<backup_root>/<archive.backup()>`. `RedbArchiveRepository::open` locks and recovers, so the host needs a read-only `CURRENT` reader. |
 | where projection and derived-provider checkpoints are read | sidecar and store | **R**: projection frontiers in `<database>.derived`, table `PROJECTION_FRONTIER`; columnar derived-provider controls in the store's `COLUMNAR_PROJECTION_CONTROLS` (the sidecar also creates an empty table of that name, which the intake does not read); derived source pins are process-local only. |
 
@@ -308,3 +308,40 @@ The host implements these premises as follows (WP-969):
   removal, over stores killed by v0.2.5 and by the previous main build. At
   each cut, the writer starts, serves the store identically and stops
   cleanly, and a host rerun completes.
+- **Catalog V1 path, run.** `poc-v0.1.0`'s own daemon and CLI, given its
+  release demo inputs (pinned in `fixtures/compatibility/poc-v0.1.0/`),
+  bootstrap a capability, deploy `LegalSpend`, commit two commands and
+  publish an offline backup that reaches `succeeded`. Two things in the
+  released binaries then stop the documented upgrade:
+  1. The poc reopens the store after publishing the backup, before it
+     returns to readiness, and commits. The stopped store then differs from
+     the backup's `database.redb` in about 190 bytes. v0.2.5's `storage
+     upgrade` compares whole-file SHA-256 and refuses
+     ("does not exactly match the closed predecessor database").
+  2. Even on a byte copy of the backup artifact, v0.2.5 writes its Accepted
+     receipt and then fails closed. `classify_table_names` rejects the poc
+     layout as `CorruptData`. The poc store lacks 22 tables that the oldest
+     layout v0.2.5 accepts still has, among them `contract_migrations`,
+     `event_consumers`, `query_modules` and `audit_by_request`.
+  So no released binary chain produces a catalog V1 store. The decision on
+  the V1 branch is pending human review.
+- **Promotions on catalog V1.** Absent. v0.2.5's only promotion cutover
+  writer (`promotion_cutover_store.rs`) and its fence writers refuse a
+  lineage that is not catalog V2. `poc-v0.1.0` has no promotion. The intake's
+  `promotion_cutover::current_record` reads no record from a V1 lineage.
+- **Holds written by owners other than followers.** No v0.2.5 or main code
+  writes an archive acknowledgement hold. Bootstrap writes a legacy hold only
+  during an open bootstrap or attach, which the intake refuses anyway. An
+  archive-configured v0.2.5 store is refused only as `archive_behind`, never
+  as `legacy_holds`. Under the test harness, v0.2.5's collector shipped no
+  frame across eight starts, so the drained archive is proved with stores
+  written by this tree, not with v0.2.5.
+- **Completed online migrations.** Each operation keeps one sync row, its
+  latest event, so a completed migration keeps its `Cutover` row for good.
+  The intake treats a `Cutover` row as in flight only when no `Complete`
+  receipt exists for that operation, and treats a `Prepare` row as always in
+  flight.
+- **Archive comparison.** A clean close appends a control transaction after
+  the collector stops, and the old binary never ships it. The intake
+  therefore compares the archive's dual frontier with the tail's.
+  `unshipped` counts application commits plus administration transactions.
