@@ -37956,6 +37956,52 @@ work_packages:
   - Catalog V2 recovery or validation code becomes reachable from the running server.
   - A journal file is removed before every stub is hydrated and verified.
   - A premise probe fails.
+  closure:
+    status: complete
+    completed_at: '2026-11-24'
+    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-006, CVT-007]
+    evidence: ./scripts/acceptance --wp WP-969; tests/storage_recovery/conversion_intake.rs
+      (v0.2.5-written stores through its own daemon and CLI - prepared and still served,
+      pruned, live and retired registrations, an archive bound to an unshipped base backup,
+      a running daemon, process cuts at every step (ii) removal, the dry run with its space
+      refusal); tests/replication_follower/conversion_refusals.rs (attached follower and its
+      primary's legacy hold, fenced primary, unresolved, joined and missing promotion receipts,
+      an open maintenance receipt left by a crash, lagging derived providers, a drained
+      archive); tests/storage_recovery/online_migration_cutover_matrix.rs (online migration
+      in flight refused, completed migration prepared); tests/storage_recovery/storage_conversion_host.rs;
+      conversion_admission unit tests (a second database in the process stays refused while
+      a token lives); docs/architecture/CATALOG-V3-SITE-INVENTORY.md section 16 (probes)
+    decision: The host's intake decides decision 8 from read transactions and read-only
+      readers under the held owner, recovers and hydrates under the markers as found in
+      ADR-0396's removal order, and re-decides every refusal at step (iii) on the recovered
+      store before the complete predecessor validation and promotion receipt join.
+    decisions_taken:
+    - v0.2.5's final registry digest is admitted host-only through a per-database token that
+      only the intake can mint and that dropping revokes; there is no process-wide switch.
+    - An archive's shipped position is read from CURRENT without lock or recovery, else from
+      its base backup's verified artifact; archives compare by dual frontier, since a clean
+      close appends an unshipped control transaction, and archive_behind counts application
+      commits plus administration transactions.
+    - A Cutover sync row is in flight only without a Complete receipt for its operation.
+    - A promoted store is recovered and validated through its committed promotion binding
+      (ADR-0379 decision 12).
+    - Clean-close and validated-prefix gates take no admission; the host's validation is the
+      complete offline integrity scrub, which uses neither fast path.
+    hazards:
+    - "Scratch margin: a 31-commit v0.2.5 store killed mid-life copied 432,607,432 bytes, of
+      which 432,021,504 were preallocated journal files, and hydration added no net bytes;
+      the dry run requires the copied bytes plus 100% of journal bytes, so a small store asks
+      for about twice its journal capacity of scratch space."
+    - "Catalog V1: no released binary chain produces a catalog V1 store. Every release from
+      v0.1.0 to v0.2.5 creates catalog V2 natively (changelog_v3_activation.rs:61-69), and
+      poc-v0.1.0 cannot reach v0.2.5 (its post-backup commit defeats the exact backup match,
+      and v0.2.5's classify_table_names rejects its layout). Whether the intake keeps or
+      refuses the V1 branch is with the maintainer; V1 promotions are provably absent."
+    - Under the harness v0.2.5's archive collector shipped no frame, so the drained-archive
+      case is proved on stores written by this tree.
+    - zero_downtime_evolution campaigns 3 and 4 fail with outcome_unknown at the follower
+      switchover on the catalog V3 leg identically on main and this branch (all five
+      campaigns are on the leg's pending list); the default leg passes on both.
 
 - id: WP-970
   name: Switch production to catalog V3 and refuse uncut stores
