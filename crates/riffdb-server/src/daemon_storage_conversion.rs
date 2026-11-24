@@ -112,6 +112,10 @@ pub(crate) enum ConversionAssessment {
 pub(crate) enum ConversionMarkerState {
     /// The marker as the store had it before any conversion ran.
     Original,
+    /// A raise was cut part-way (`ADR-0384` decision 13's fence without the
+    /// rewritten marker). It is restored or raised again like a raised
+    /// marker, but no conversion commits under it.
+    PartlyRaised,
     /// The marker step has completed; conversions may commit.
     Raised,
 }
@@ -195,7 +199,12 @@ impl RaisedMarker<'_> {
 /// first commit, and undone on any stop before the first commit lands.
 pub(crate) trait ConversionMarker: Sync {
     /// Classifies the inventory without changing a byte; an inventory the
-    /// marker does not recognise is a refusal.
+    /// marker does not recognise is a refusal. Every inventory a cut `raise`
+    /// can leave between the original and the completed marker MUST be
+    /// reported as [`ConversionMarkerState::PartlyRaised`], never as
+    /// `Original` or `Raised`: the host then restores or raises it again
+    /// while no commit has landed, refuses it beside a landed commit, and
+    /// [`RaisedMarker::verify`] accepts only `Raised`.
     fn state(
         &self,
         owner: &RedbMaintenanceStorage,
@@ -204,7 +213,8 @@ pub(crate) trait ConversionMarker: Sync {
     ) -> Result<ConversionMarkerState, ConversionRefusal>;
 
     /// Durably raises the marker. Idempotent, including over a partly raised
-    /// marker left by a cut run.
+    /// marker left by a cut run; only its last durable step may make `state`
+    /// report `Raised`.
     fn raise(
         &self,
         owner: &mut RedbMaintenanceStorage,
@@ -212,7 +222,8 @@ pub(crate) trait ConversionMarker: Sync {
         prepared: &AllPrepared,
     ) -> Result<(), ConversionFault>;
 
-    /// Durably restores the original marker. Idempotent.
+    /// Durably restores the original marker from a raised or partly raised
+    /// one. Idempotent.
     fn restore(
         &self,
         owner: &mut RedbMaintenanceStorage,
@@ -353,6 +364,9 @@ enum RefusedStore {
     /// An earlier run committed part of the conversion; this run changed
     /// nothing.
     PartlyConverted,
+    /// An earlier run raised the marker and a refused conversion's own
+    /// progress is not known; this run changed nothing.
+    MarkerLeftRaised,
 }
 
 /// Why a run ended without completing.
@@ -419,6 +433,9 @@ impl fmt::Display for ConversionStop {
                     }
                     RefusedStore::PartlyConverted => {
                         "this run changed nothing, but an earlier run already partly converted the store, which only a rerun of this binary completes"
+                    }
+                    RefusedStore::MarkerLeftRaised => {
+                        "this run changed nothing; an earlier run raised the conversion marker and whether a conversion had committed is not known, so the marker was left raised and only a rerun of this binary completes the conversion"
                     }
                 })
             }
@@ -674,28 +691,37 @@ impl<'a> Run<'a> {
         };
         let target = self.target(marker)?;
         let found_raised = target.marker != ConversionMarkerState::Original;
-        let mut assessments = Vec::with_capacity(registry.conversions.len());
+        // Every conversion is assessed before any refusal is decided, so a
+        // refusal knows the progress of every conversion it can.
+        let mut assessed = Vec::with_capacity(registry.conversions.len());
+        let mut first_refusal = None;
         for conversion in registry.conversions {
             match conversion.assess(self.owner, target, self.inputs, self.options) {
-                Ok(assessment) => assessments.push(assessment),
+                Ok(assessment) => assessed.push(Some(assessment)),
                 Err(refusal) => {
-                    return Err(self.refuse_under(
-                        marker,
-                        found_raised,
-                        &assessments,
-                        conversion.name(),
-                        refusal,
-                    ));
+                    assessed.push(None);
+                    first_refusal.get_or_insert((conversion.name(), refusal));
                 }
             }
         }
+        if let Some((step, refusal)) = first_refusal {
+            return Err(self.refuse_under(marker, found_raised, &assessed, step, refusal));
+        }
+        let assessments: Vec<ConversionAssessment> = assessed.into_iter().flatten().collect();
         // Conversions commit in order, so completed ones precede at most one
         // committing one, which precedes pending ones; anything else, or a
         // commit under the original marker, was not written by this binary.
         let committed = assessments
             .iter()
             .any(|assessment| *assessment != ConversionAssessment::Pending);
-        if !commit_order_is_valid(&assessments) || (committed && !found_raised) {
+        if !commit_order_is_valid(&assessments)
+            || (committed
+                && [
+                    ConversionMarkerState::Original,
+                    ConversionMarkerState::PartlyRaised,
+                ]
+                .contains(&target.marker))
+        {
             return Err(self.refused(
                 "marker",
                 ConversionRefusal::new(
@@ -743,16 +769,41 @@ impl<'a> Run<'a> {
                 self.stop_uncommitted(marker, true, "marker", "marker", fault)
             });
         }
-        let target = self.target(marker)?;
+        let target = match self.target(marker) {
+            Ok(target) => target,
+            Err(stop) if committed => return Err(stop),
+            Err(_) => {
+                return Err(self.stop_uncommitted(
+                    marker,
+                    true,
+                    "marker",
+                    "marker",
+                    ConversionFault::new("marker_not_current"),
+                ));
+            }
+        };
         // 4. Commit, in registry order, each followed by a fresh assessment.
         let mut outcomes = Vec::with_capacity(registry.conversions.len());
+        let mut landed = committed;
         for (conversion, assessment) in registry.conversions.iter().zip(assessments) {
             let outcome = if assessment == ConversionAssessment::Complete {
                 "already_converted"
             } else {
-                conversion
-                    .commit(self.owner, target, &raised, self.inputs, self.options)
-                    .map_err(|fault| self.interrupted("commit", conversion.name(), fault, false))?;
+                if let Err(fault) =
+                    conversion.commit(self.owner, target, &raised, self.inputs, self.options)
+                {
+                    // Decision 10 (iv): until a commit has landed, not merely
+                    // begun, the original marker is restored.
+                    let still_pending = !landed
+                        && conversion.assess(self.owner, target, self.inputs, self.options)
+                            == Ok(ConversionAssessment::Pending);
+                    return Err(if still_pending {
+                        self.stop_uncommitted(marker, true, "commit", conversion.name(), fault)
+                    } else {
+                        self.interrupted("commit", conversion.name(), fault, false)
+                    });
+                }
+                landed = true;
                 edge("committed");
                 if conversion.assess(self.owner, target, self.inputs, self.options)
                     != Ok(ConversionAssessment::Complete)
@@ -779,30 +830,41 @@ impl<'a> Run<'a> {
         ))
     }
 
-    /// A refusal from an assessment: before any commit has landed under a
-    /// raised marker it restores the original marker.
+    /// A refusal from an assessment, decided after every conversion was
+    /// assessed (`None` for a refused one). Under a raised marker it restores
+    /// the original marker only when no conversion can have committed: every
+    /// assessed conversion is pending, and a pending conversion precedes the
+    /// first refused one, since conversions commit in registry order.
     fn refuse_under(
         &mut self,
         marker: &dyn ConversionMarker,
         found_raised: bool,
-        earlier: &[ConversionAssessment],
+        assessed: &[Option<ConversionAssessment>],
         step: &'static str,
         refusal: ConversionRefusal,
     ) -> ConversionStop {
-        if earlier
+        if assessed
             .iter()
+            .flatten()
             .any(|assessment| *assessment != ConversionAssessment::Pending)
         {
-            // A later conversion's state is not known; restoring could undo
-            // nothing that has committed, so leave the store to the rerun.
             return self.refused(step, refusal, None, RefusedStore::PartlyConverted);
         }
-        if found_raised {
+        if !found_raised {
+            return self.refused(step, refusal, None, RefusedStore::Unchanged);
+        }
+        let proven_uncommitted = assessed
+            .iter()
+            .position(Option::is_none)
+            .is_none_or(|refused| {
+                assessed[..refused].contains(&Some(ConversionAssessment::Pending))
+            });
+        if proven_uncommitted {
             self.restore_then(marker, |run| {
                 run.refused(step, refusal, None, RefusedStore::MarkerRestored)
             })
         } else {
-            self.refused(step, refusal, None, RefusedStore::Unchanged)
+            self.refused(step, refusal, None, RefusedStore::MarkerLeftRaised)
         }
     }
 

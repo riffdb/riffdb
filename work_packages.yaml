@@ -37000,22 +37000,32 @@ work_packages:
       marker (naming current=unknown binary=alpha-E.W), an unreadable promotion receipt
       ledger read through the held owner and another capability key file each refused with
       the whole tree byte-identical; the production registry reporting nothing to convert
-      from a flag and from RIFFDB_CONFIG; an abort at each of fifteen phase edges of two
+      from a flag and from RIFFDB_CONFIG; an abort at each of seventeen phase edges of two
       conversions completed by a rerun to exactly the uncut state, with the fence marker
       (an ambiguous inventory only the registry marker classifies) absent through both
       preparations and present before the first commit, fixture-b committing only after
       fixture-a, the database, format marker and journal byte-identical, a daemon refused
       while the fence stands and starting once the conversion files are removed; a rerun
       after the marker step preparing again; a refusal before the first commit restoring
-      the marker and the daemon starting; a refusal after a commit reporting a partly
-      converted store and changing nothing; progress out of registry order refused).
+      the marker and the daemon starting, and a cut just after the restore leaving it
+      durable; a commit fault before anything landed restoring the marker and the daemon
+      starting; a refusal of fixture-a while fixture-b has committed a step leaving the
+      marker raised; a refusal of the first conversion under a raised marker leaving it
+      raised and saying its progress is not known; a partly raised fence beside a commit
+      refused foreign_inventory and, without the commit, raised again by the rerun; the
+      refused daemon start in the race leaving the tree byte-identical; a refusal after a
+      commit reporting a partly converted store and changing nothing; progress out of
+      registry order refused).
       RED, each with the reviewed defect reintroduced - no prepare rerun or restore under
       a raised marker (the rerun did not reach preparation), no read-only probe (the
       backup tree was created), no order check (the out-of-order store was converted), the
       unchanged-store message after a commit (the refusal claimed the store was not
       changed), an inventory the preflight refuses refused generically (every rerun after
       the marker step refused foreign_format), and earlier the production hook disabled
-      (RDB-CONFIG-0001 unknown riffdbd option). GREEN, all eight tests pass, also under the
+      (RDB-CONFIG-0001 unknown riffdbd option). Second review - every commit fault reported
+      partly converted with the fence left (N1), the marker restored while fixture-b had
+      committed (N2), and a partly raised fence beside a commit reaching the commit phase
+      (N3). GREEN, all eleven tests pass, also under the
       catalog V3 leg configuration; unit tests in daemon_storage_conversion.rs (leading flag
       only, registry-order progress, one closed report line)
     decision: riffdbd --convert-storage <ALIAS> [start args] resolves the start
@@ -37041,9 +37051,20 @@ work_packages:
     - Assessments are Pending, Committing or Complete. Progress must be Complete*, at most
       one Committing, then Pending*, and any commit under the original marker is foreign.
       While every assessment is Pending a rerun prepares again even under a raised marker
-      (ADR-0384 decision 10), and a refusal or failure there restores the marker. After a
-      commit no restore runs and the refusal says an earlier run partly converted the
-      store. Each commit is followed by a fresh assessment that must be Complete.
+      (ADR-0384 decision 10), and a refusal or failure there restores the marker. A commit
+      fault before any commit landed re-assesses the conversion and restores when it is
+      still Pending (decision 10 (iv) counts a landed commit, not an attempted one). Every
+      conversion is assessed before a refusal is decided; a refusal restores only when
+      every assessed conversion is Pending and a Pending one precedes the first refused
+      one, since a refused first conversion may itself have committed - then the marker
+      is left raised and the refusal says its progress is not known. After a commit no
+      restore runs and the refusal says an earlier run partly converted the store. Each
+      commit is followed by a fresh assessment that must be Complete.
+    - The marker contract requires every inventory a cut raise leaves between the
+      original and the completed marker to be classified PartlyRaised. The host restores
+      or raises it again while nothing has committed, refuses it beside a landed commit as
+      foreign, and RaisedMarker::verify accepts only Raised. The fixture raise is two-step
+      (fenced, then raised) to exercise it.
     - The inventory the ordinary preflight refuses is kept typed (FormatInventory::Refused)
       and handed to the registry marker, which may classify it as a raised intermediate
       inventory (ADR-0384 decision 13); otherwise the refusal names the typed current and

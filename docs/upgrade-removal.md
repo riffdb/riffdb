@@ -244,10 +244,12 @@ it (an interrupted conversion leaves intermediate inventories that only they
 recognise), and decides every refusal before it changes any byte. A conversion
 prepares under the markers as found, the marker changes only after every
 registered conversion has prepared, and conversions commit only under the
-changed marker. Until the first conversion commit lands, a rerun prepares
-again, and a refusal or failure restores the original marker, so the previous
-binary opens the store again. After that, every step is idempotent and the
-same command completes the conversion.
+changed marker. Until the first conversion commit lands (a commit that fails
+before any of its work is durable has not landed), a rerun prepares again and
+completes a marker change that an interruption left half done, and a refusal
+or failure restores the original marker, so the previous binary opens the
+store again. After that, every step is idempotent and the same command
+completes the conversion.
 
 **This release registers no conversion.** On a store of this binary's format
 the host prints one line and changes nothing:
@@ -268,7 +270,10 @@ the binary's. `<state>` is `the store was not changed`; or, when an earlier
 interrupted run had raised the conversion marker and nothing had committed,
 that the original marker was restored; or, when an earlier run had already
 committed part of a conversion, that this run changed nothing and only a rerun
-of the same binary completes it.
+of the same binary completes it. When the refused conversion is the first one
+and an earlier run raised the marker, its own progress cannot be known, so the
+marker is left raised and the refusal says so; resolve the refusal and run the
+same command again.
 
 | `reason` | Meaning |
 | --- | --- |

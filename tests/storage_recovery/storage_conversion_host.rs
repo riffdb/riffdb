@@ -46,9 +46,12 @@ const ALREADY_CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\
 const UNCHANGED: &str = "the store was not changed";
 const RESTORED: &str = "the original marker was restored";
 const PARTLY: &str = "an earlier run already partly converted the store";
+const LEFT_RAISED: &str = "whether a conversion had committed is not known";
+/// The fence bytes of the first step of the fixture's two-step raise.
+const PARTIAL_FENCE: &[u8] = b"riffdb-conversion-fixture-fence/v1\nstate=fenced\n";
 /// Every phase edge of the host and of both fixture conversions, in run
 /// order, with the occurrence of a repeated edge after `#`.
-const CUTS: [&str; 15] = [
+const CUTS: [&str; 17] = [
     "owner-held",
     "assessed",
     "fixture-plan-staged",
@@ -56,6 +59,8 @@ const CUTS: [&str; 15] = [
     "fixture-plan-staged#2",
     "prepared#2",
     "fixture-marker-staged",
+    "fixture-marker-fenced",
+    "fixture-marker-staged#2",
     "marked",
     "fixture-ledger-staged",
     "fixture-step-committed",
@@ -464,7 +469,10 @@ fn fixture_conversion_is_idempotent_across_a_process_cut_in_each_phase() {
             "fixture-plan-staged" => (false, (false, false), (0, 0)),
             "prepared" | "fixture-plan-staged#2" => (false, (true, false), (0, 0)),
             "prepared#2" | "fixture-marker-staged" => (false, (true, true), (0, 0)),
-            "marked" | "fixture-ledger-staged" => (true, (true, true), (0, 0)),
+            "fixture-marker-fenced"
+            | "fixture-marker-staged#2"
+            | "marked"
+            | "fixture-ledger-staged" => (true, (true, true), (0, 0)),
             "fixture-step-committed" => (true, (true, true), (1, 0)),
             "fixture-step-committed#2" => (true, (true, true), (2, 0)),
             "committed" | "fixture-ledger-staged#4" => (true, (true, true), (3, 0)),
@@ -512,6 +520,23 @@ fn a_rerun_before_any_commit_prepares_again_and_a_refusal_restores_the_marker() 
     assert_converted(
         &host(FIXTURE_HOST, "default", &config, &[]),
         "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"already_raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"converted\"},{\"name\":\"fixture-b\",\"outcome\":\"converted\"}]}",
+    );
+
+    // A cut just after the restore leaves the original marker durable.
+    remove_fixture_files(&database);
+    assert_cut(&cut("marked"), "marked");
+    fs::write(
+        sibling(&database, B_PLAN),
+        b"riffdb-conversion-fixture-plan/v1\n",
+    )
+    .unwrap();
+    assert_cut(&cut("restored"), "restored");
+    assert!(!exists(&database, FENCE), "the restore was durable");
+    assert_refused(
+        &host(FIXTURE_HOST, "default", &config, &[]),
+        "fixture-b",
+        "fixture_plan_mismatch",
+        UNCHANGED,
     );
 
     // Raised, nothing committed, then a refusal: the marker is restored and
@@ -741,7 +766,13 @@ fn a_daemon_start_is_refused_while_the_host_holds_the_owner() {
         .expect("the host pauses holding the owner");
     assert_eq!(line, "riffdb-conversion-paused-v1\towner-held");
 
+    let held = snapshot(fixture.root());
     assert_daemon_start_refused(&fixture);
+    assert_eq!(
+        snapshot(fixture.root()),
+        held,
+        "the refused start changed nothing"
+    );
     assert!(!exists(&database, FENCE));
 
     child.stdin.take().unwrap().write_all(b"resume\n").unwrap();
@@ -753,5 +784,135 @@ fn a_daemon_start_is_refused_while_the_host_holds_the_owner() {
             .unwrap()
             .trim_end(),
         CONVERTED
+    );
+}
+
+// req: PRT-008
+/// `ADR-0384` decision 10 (iv): a commit fault before any conversion commit
+/// has landed restores the original marker, so the previous binary opens the
+/// store; the rerun then completes.
+#[test]
+fn a_commit_fault_before_anything_lands_restores_the_marker() {
+    let fixture = stopped_seeded_primary();
+    let root = fixture.root().to_path_buf();
+    let database = fixture.database("primary");
+    let config = config_args(&fixture.config("primary"));
+    let original = snapshot(&root);
+    let failed = host(
+        FIXTURE_HOST,
+        "default",
+        &config,
+        &[("RIFFDB_TEST_CONVERSION_FAIL", "first-ledger")],
+    );
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    let diagnostics = stderr(&failed);
+    assert!(
+        diagnostics.contains("phase=commit conversion=fixture-a class=fixture_injected")
+            && diagnostics.contains(RESTORED),
+        "{diagnostics}"
+    );
+    assert!(!exists(&database, FENCE), "the original marker is restored");
+    assert_eq!(ledger_steps(&database, A_LEDGER), 0);
+    remove_fixture_files(&database);
+    assert_eq!(snapshot(&root), original);
+    let mut process = fixture.start("primary", None);
+    stop(&mut process);
+    assert_converted(&host(FIXTURE_HOST, "default", &config, &[]), CONVERTED);
+}
+
+// req: PRT-008
+/// A refusal restores the marker only when no conversion can have committed:
+/// every conversion is assessed first, and a refused conversion with no
+/// pending one before it may itself have committed.
+#[test]
+fn a_refusal_restores_only_when_no_conversion_can_have_committed() {
+    let fixture = stopped_seeded_primary();
+    let database = fixture.database("primary");
+    let config = config_args(&fixture.config("primary"));
+    let mismatch = b"riffdb-conversion-fixture-plan/v1\n";
+
+    // fixture-a refused while fixture-b has committed a step.
+    assert_cut(
+        &host(
+            FIXTURE_HOST,
+            "default",
+            &config,
+            &[("RIFFDB_TEST_CONVERSION_CUT", "fixture-step-committed#4")],
+        ),
+        "fixture-b first step",
+    );
+    let plan = fs::read(sibling(&database, A_PLAN)).unwrap();
+    fs::write(sibling(&database, A_PLAN), mismatch).unwrap();
+    let before = snapshot(fixture.root());
+    assert_refused(
+        &host(FIXTURE_HOST, "default", &config, &[]),
+        "fixture-a",
+        "fixture_plan_mismatch",
+        PARTLY,
+    );
+    assert_eq!(snapshot(fixture.root()), before, "the marker stays raised");
+    fs::write(sibling(&database, A_PLAN), plan).unwrap();
+    assert!(host(FIXTURE_HOST, "default", &config, &[]).status.success());
+
+    // fixture-a, the first conversion, refused under a raised marker: its
+    // own progress is unknown, so nothing is restored.
+    remove_fixture_files(&database);
+    assert_cut(
+        &host(
+            FIXTURE_HOST,
+            "default",
+            &config,
+            &[("RIFFDB_TEST_CONVERSION_CUT", "marked")],
+        ),
+        "marked",
+    );
+    fs::write(sibling(&database, A_PLAN), mismatch).unwrap();
+    let before = snapshot(fixture.root());
+    assert_refused(
+        &host(FIXTURE_HOST, "default", &config, &[]),
+        "fixture-a",
+        "fixture_plan_mismatch",
+        LEFT_RAISED,
+    );
+    assert_eq!(snapshot(fixture.root()), before);
+}
+
+// req: PRT-008
+/// A marker left partly raised by a cut two-step raise is completed by the
+/// rerun while nothing has committed, and refused when a commit is present.
+#[test]
+fn a_partly_raised_marker_is_raised_again_or_refused_under_commits() {
+    let fixture = stopped_seeded_primary();
+    let database = fixture.database("primary");
+    let config = config_args(&fixture.config("primary"));
+    assert_cut(
+        &host(
+            FIXTURE_HOST,
+            "default",
+            &config,
+            &[("RIFFDB_TEST_CONVERSION_CUT", "fixture-marker-fenced")],
+        ),
+        "fenced",
+    );
+    assert_eq!(fs::read(sibling(&database, FENCE)).unwrap(), PARTIAL_FENCE);
+    // A commit beside a partly raised marker was not written by this binary.
+    fs::write(
+        sibling(&database, A_LEDGER),
+        b"riffdb-conversion-fixture-ledger/v1\nstep=1\n",
+    )
+    .unwrap();
+    let before = snapshot(fixture.root());
+    assert_refused(
+        &host(FIXTURE_HOST, "default", &config, &[]),
+        "marker",
+        "foreign_inventory",
+        PARTLY,
+    );
+    assert_eq!(snapshot(fixture.root()), before);
+    // Without it the rerun prepares again and completes the raise.
+    fs::remove_file(sibling(&database, A_LEDGER)).unwrap();
+    assert_converted(
+        &host(FIXTURE_HOST, "default", &config, &[]),
+        "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"already_raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"converted\"},{\"name\":\"fixture-b\",\"outcome\":\"converted\"}]}",
     );
 }

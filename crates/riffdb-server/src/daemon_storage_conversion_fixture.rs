@@ -4,11 +4,15 @@
 //! They exercise every phase of the conversion host without changing the
 //! store's database file, `.riffdb-format-v2` marker or journal.
 //!
-//! - The marker step models `ADR-0384` decision 13's fence: it writes a
-//!   fixture `.riffdb-format-v1` beside the current `.riffdb-format-v2`. The
-//!   ordinary preflight refuses that pair as ambiguous, so a daemon refuses
-//!   the store while it is raised, and only this marker classifies it, as the
-//!   raised intermediate inventory. Restoring removes the fence.
+//! - The marker step models `ADR-0384` decision 13's two-step raise: it
+//!   writes a fixture `.riffdb-format-v1` fence beside the current
+//!   `.riffdb-format-v2`, then rewrites the fence as raised. The ordinary
+//!   preflight refuses that pair as ambiguous, so a daemon refuses the store
+//!   once the fence exists, and only this marker classifies it: partly raised
+//!   after the first step, raised after the second. Restoring removes the
+//!   fence.
+//! - `RIFFDB_TEST_CONVERSION_FAIL=first-ledger` makes the first ledger step
+//!   of a conversion stage its bytes and then fail before they land.
 //! - Two conversions, `fixture-a` then `fixture-b`, each keep a plan and a
 //!   ledger of three bounded commit steps in sibling files of the database,
 //!   each file replaced atomically. Assessment reads the promotion receipt
@@ -31,7 +35,8 @@ use std::path::{Path, PathBuf};
 
 const FENCE_SUFFIX: &str = ".riffdb-format-v1";
 const STAGING_SUFFIX: &str = ".staging";
-const FENCE_BYTES: &[u8] = b"riffdb-conversion-fixture-fence/v1\n";
+const PARTIAL_FENCE_BYTES: &[u8] = b"riffdb-conversion-fixture-fence/v1\nstate=fenced\n";
+const FENCE_BYTES: &[u8] = b"riffdb-conversion-fixture-fence/v1\nstate=raised\n";
 const PLAN_HEADER: &str = "riffdb-conversion-fixture-plan/v1\n";
 const LEDGER_HEADER: &str = "riffdb-conversion-fixture-ledger/v1\n";
 /// The fixed number of bounded commit steps of each conversion.
@@ -178,6 +183,10 @@ impl ConversionMarker for FixtureMarker {
                 Some(bytes),
                 FormatInventory::Refused(RedbDurableFormatPreflightError::AmbiguousInventory),
             ) if bytes == FENCE_BYTES => Ok(ConversionMarkerState::Raised),
+            (
+                Some(bytes),
+                FormatInventory::Refused(RedbDurableFormatPreflightError::AmbiguousInventory),
+            ) if bytes == PARTIAL_FENCE_BYTES => Ok(ConversionMarkerState::PartlyRaised),
             _ => Err(ConversionRefusal::new(
                 "foreign_format",
                 "the format marker inventory is neither the original nor the conversion fixture's raised one",
@@ -191,11 +200,10 @@ impl ConversionMarker for FixtureMarker {
         database: &Path,
         _prepared: &AllPrepared,
     ) -> Result<(), ConversionFault> {
-        publish(
-            &sibling(database, FENCE_SUFFIX),
-            FENCE_BYTES,
-            "fixture-marker-staged",
-        )
+        let fence = sibling(database, FENCE_SUFFIX);
+        publish(&fence, PARTIAL_FENCE_BYTES, "fixture-marker-staged")?;
+        edge("fixture-marker-fenced");
+        publish(&fence, FENCE_BYTES, "fixture-marker-staged")
     }
 
     fn restore(
@@ -237,7 +245,7 @@ impl StorageConversion for FixtureConversion {
                 ConversionMarkerState::Original,
                 FormatInventory::Classified(RedbDurableFormatPreflight::OpenCurrent),
             ) | (
-                ConversionMarkerState::Raised,
+                ConversionMarkerState::PartlyRaised | ConversionMarkerState::Raised,
                 FormatInventory::Refused(RedbDurableFormatPreflightError::AmbiguousInventory),
             )
         );
@@ -315,6 +323,12 @@ impl StorageConversion for FixtureConversion {
         };
         for step in current + 1..=STEPS {
             marker.verify(owner)?;
+            if step == 1
+                && std::env::var("RIFFDB_TEST_CONVERSION_FAIL").as_deref() == Ok("first-ledger")
+            {
+                fs::write(staging(&path), ledger_bytes(step)).map_err(io_fault)?;
+                return Err(ConversionFault::new("fixture_injected"));
+            }
             publish(&path, &ledger_bytes(step), "fixture-ledger-staged")?;
             edge("fixture-step-committed");
         }
