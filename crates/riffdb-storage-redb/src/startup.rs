@@ -2490,7 +2490,9 @@ fn inspect_application_installation_campaign_row(
         ) {
             Ok(saga) => saga,
             Err(riffdb_types::SagaInstanceErrorV1::LegacyFormatRequiresConversion) => {
-                return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+                return Err(StorageError::incompatible_format(
+                    riffdb_storage_api::FormatRemedy::ConvertStorage,
+                ));
             }
             Err(_) => return Err(corrupt()),
         };

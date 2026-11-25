@@ -616,6 +616,72 @@ fn shutdown_census_observes_retention_after_the_lane_joins() -> TestResult<()> {
     Ok(())
 }
 
+/// The refusal line `docs/upgrade-removal.md` quotes: a catalog V3 store with a
+/// `.sagalog` beside it refuses to start with the closed `convert_storage`
+/// remedy naming the offline conversion, and no path or stored value
+/// (`ADR-0381` decision 11). A catalog V2 store reads its `.sagalog`, so the
+/// proof runs on the catalog V3 leg only.
+// req: SGC-011
+#[test]
+fn catalog_v3_store_with_a_sagalog_refuses_start_naming_the_offline_conversion() -> TestResult<()> {
+    if !riffdb_storage_redb::CATALOG_V3_LEG {
+        return Ok(());
+    }
+    let temporary = TemporaryDirectory::new()?;
+    let database_path = temporary.path().join("riffdb.redb");
+    let capability_keys_path = temporary.path().join("capability.keys");
+    let idempotency_keys_path = temporary.path().join("idempotency.keys");
+    write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+    write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+    let mut process = ServerProcess::spawn(
+        &database_path,
+        &capability_keys_path,
+        &idempotency_keys_path,
+    )?;
+    process.wait_for_ready_address()?;
+    process.shutdown_cleanly()?;
+
+    // Any log: no release writes one beside a catalog V3 store.
+    write_protected_file(&temporary.path().join("riffdb.redb.sagalog"), b"RDBSAGA1")?;
+    let mut process = ServerProcess::spawn(
+        &database_path,
+        &capability_keys_path,
+        &idempotency_keys_path,
+    )?;
+    let status = process.wait_for_exit(PROCESS_START_TIMEOUT)?;
+    assert!(!status.success(), "riffdbd started beside a .sagalog");
+    let lines = process.stderr_lines();
+    // The default start logs the refusal as the structured failure event, the
+    // line `docs/upgrade-removal.md` quotes.
+    let expected = concat!(
+        "[server] server lifecycle failed ",
+        r#"{"cause":"startup","class":"IncompatibleFormat","#,
+        r#""diagnostic":"stop the node and rerun the offline storage conversion: "#,
+        r#"riffdbd --convert-storage <ALIAS>","#,
+        r#""fix":"stop_the_node_and_rerun_riffdbd_convert_storage","#,
+        r#""remedy":"convert_storage"}"#,
+    );
+    let failure = lines
+        .iter()
+        .find(|line| line.contains("RDB-LOG-0004"))
+        .unwrap_or_else(|| panic!("no failure event: {lines:?}"));
+    assert!(
+        failure.ends_with(&format!("RDB-LOG-0004 {expected}")),
+        "the documented refusal event differs: {failure}"
+    );
+    for private in [
+        temporary.path().to_string_lossy().as_ref(),
+        "riffdb.redb",
+        ".sagalog",
+    ] {
+        assert!(
+            !failure.contains(private),
+            "the refusal names {private}: {failure}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn startup_census_observer_waits_after_readiness_for_stderr_delivery() -> TestResult<()> {
     let (ready_sender, ready) = mpsc::sync_channel(1);
@@ -4164,6 +4230,21 @@ impl ServerProcess {
                 }
                 Err(test_failure("riffdbd clean shutdown timed out"))
             }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err(test_failure("riffdbd process reaper disconnected"))
+            }
+        }
+    }
+
+    /// Waits for the daemon to exit on its own, returning its status.
+    fn wait_for_exit(&mut self, deadline: Duration) -> TestResult<ExitStatus> {
+        match self.exited.recv_timeout(deadline) {
+            Ok(result) => {
+                self.exit_observed = true;
+                self.join_threads()?;
+                Ok(result?)
+            }
+            Err(RecvTimeoutError::Timeout) => Err(test_failure("riffdbd did not exit")),
             Err(RecvTimeoutError::Disconnected) => {
                 Err(test_failure("riffdbd process reaper disconnected"))
             }

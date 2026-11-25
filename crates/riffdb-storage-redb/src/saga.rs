@@ -360,6 +360,18 @@ pub(crate) fn saga_wal_path(database_path: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// A `.sagalog` at `wal_path` beside a catalog V3 store is the typed format
+/// refusal naming the offline conversion (`ADR-0381` decision 11).
+fn refuse_saga_log(wal_path: &Path) -> Result<(), StorageError> {
+    match std::fs::symlink_metadata(wal_path) {
+        Ok(_) => Err(saga_decode_error(
+            SagaInstanceErrorV1::LegacyFormatRequiresConversion,
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
+    }
+}
+
 struct SagaMemoryState {
     sagas_by_id: BTreeMap<SagaId, StoredSagaInstanceV2>,
     index: SagaIndexState,
@@ -404,13 +416,7 @@ fn build_saga_memory_state(
     // any it finds. On a catalog V3 store one is the typed format refusal
     // naming that conversion (`ADR-0381` decision 11).
     if format == SagaRowFormatV1::V2 {
-        return match std::fs::symlink_metadata(&wal_path) {
-            Ok(_) => Err(saga_decode_error(
-                SagaInstanceErrorV1::LegacyFormatRequiresConversion,
-            )),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(state),
-            Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
-        };
+        return refuse_saga_log(&wal_path).map(|()| state);
     }
     for saga in read_legacy_saga_log(database_path)? {
         if saga.row_format() != format {
@@ -642,6 +648,16 @@ impl RedbOperationalPorts {
     fn load_saga_memory_state(&self) -> Result<SagaMemoryState, StorageError> {
         let format = self.saga_row_format()?;
         build_saga_memory_state(&self.begin_composite_read()?, self.database_path(), format)
+    }
+
+    /// Refuses, at start-up, a catalog V3 store with a `.sagalog` beside it,
+    /// with the typed format error naming the offline conversion (`ADR-0381`
+    /// decision 11), before any saga is read. A catalog V2 store reads its log.
+    pub fn refuse_legacy_saga_log(&self) -> Result<(), StorageError> {
+        if self.saga_row_format()? != SagaRowFormatV1::V2 {
+            return Ok(());
+        }
+        refuse_saga_log(&saga_wal_path(self.database_path()))
     }
 
     /// The saga row layout this store holds, from its declared catalog.

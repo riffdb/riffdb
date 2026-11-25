@@ -97,13 +97,15 @@ never a storage error, peer-controlled raw text, credential, or backtrace.
 
 A daemon that finds stored data in a format it does not read refuses with the
 closed storage class `IncompatibleFormat`. When a supported procedure makes the
-store readable, the refusal also carries a closed remedy. The startup line and
-the structured `failure` log event (`class`, `remedy` and `fix` attributes)
-name it, with no path, alias or stored value.
+store readable, the refusal also carries a closed remedy. The structured
+failure event (`RDB-LOG-0004`) names it in its `remedy` attribute, gives the
+operator action as a snake_case `fix` token and as prose in `diagnostic`, and
+names no path, alias or stored value. When operational logging cannot start,
+the plain startup refusal line carries the same remedy and prose.
 
 | Remedy | Raised for | Operator action |
 |---|---|---|
-| `convert_storage` | A V1 saga row, a V1 saga journal frame, or a `.sagalog` file on a catalog V3 store (`ADR-0381`). | Stop the node and rerun `riffdbd --convert-storage <ALIAS>`. See [Upgrade and Removal](../upgrade-removal.md). |
+| `convert_storage` | A V1 saga row, a V1 saga journal frame, or a `.sagalog` file on a catalog V3 store (`ADR-0381`). | `fix` is `stop_the_node_and_rerun_riffdbd_convert_storage`: stop the node and rerun `riffdbd --convert-storage <ALIAS>`. See [Upgrade and Removal](../upgrade-removal.md). |
 
 An `IncompatibleFormat` refusal without a remedy has no in-place repair; see
 [Upgrade and Removal](../upgrade-removal.md) for supported formats.

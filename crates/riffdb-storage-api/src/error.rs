@@ -66,6 +66,15 @@ impl FormatRemedy {
         }
     }
 
+    /// Stable snake_case token of the operator action, as structured log
+    /// `fix` attributes carry it.
+    #[must_use]
+    pub const fn fix(self) -> &'static str {
+        match self {
+            Self::ConvertStorage => "stop_the_node_and_rerun_riffdbd_convert_storage",
+        }
+    }
+
     /// Stable, public-safe operator guidance naming the remedy.
     #[must_use]
     pub const fn safe_message(self) -> &'static str {

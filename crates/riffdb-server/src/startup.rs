@@ -730,6 +730,9 @@ fn complete_ready_redb_startup(
     let operational_ports = timed(StartupStage::PortActivation, || {
         dormant_ports.into_operational_after_catalog_validation()
     })?;
+    // An old saga format the start can see without reading every saga: a
+    // `.sagalog` beside a catalog V3 store (`ADR-0381` decision 11).
+    operational_ports.refuse_legacy_saga_log()?;
     Ok(CheckedRedbStartup {
         database_id,
         retained_metadata,

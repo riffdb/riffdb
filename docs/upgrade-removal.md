@@ -298,18 +298,24 @@ until the daemon has been refused.
 
 **Saga rows on catalog V3 stores.** A catalog V3 store holds saga rows only in
 the `riffdb.saga.instance/v2` encoding, which records the capability that
-authorised each step (`ADR-0381`). A V1 saga row or saga journal frame, or a
-`.sagalog` file beside the database, on a catalog V3 store is refused at
-start-up and on read with a typed `IncompatibleFormat` storage error naming
-this offline conversion; it is never treated as "not a saga". The error carries
-the closed remedy `convert_storage`, and the refusal line reads:
+authorised each step (`ADR-0381`). On a catalog V3 store, a V1 saga row or
+saga journal frame, or a `.sagalog` file beside the database, is a typed
+`IncompatibleFormat` storage error naming this offline conversion; it is never
+treated as "not a saga". A `.sagalog` stops the daemon at start-up. A V1 row
+stops it at start-up when the start validates every table (after an unclean
+stop whose validation checkpoint it cannot use); otherwise the row, like a V1
+journal frame, is refused when a saga is first read. The error carries the
+closed remedy `convert_storage`, and the daemon's failure event reads:
 
 ```text
-riffdbd startup validation refused the database class=IncompatibleFormat remedy=convert_storage: stop the node and rerun the offline storage conversion: riffdbd --convert-storage <ALIAS>
+RDB-LOG-0004 [server] server lifecycle failed {"cause":"startup","class":"IncompatibleFormat","diagnostic":"stop the node and rerun the offline storage conversion: riffdbd --convert-storage <ALIAS>","fix":"stop_the_node_and_rerun_riffdbd_convert_storage","remedy":"convert_storage"}
 ```
 
-It names no path, alias or stored value. Rerun the conversion above for that
-database alias. A catalog V2
+When operational logging cannot start, the same refusal is the plain line
+`riffdbd startup validation refused the database class=IncompatibleFormat
+remedy=convert_storage: stop the node and rerun the offline storage conversion:
+riffdbd --convert-storage <ALIAS>`. Neither names a path, alias or stored value.
+Rerun the conversion above for that database alias. A catalog V2
 store keeps its V1 saga rows unchanged. The saga conversion that rewrites V1
 rows and folds the `.sagalog` is not registered in this release.
 

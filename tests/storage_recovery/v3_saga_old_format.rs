@@ -12,6 +12,7 @@ use riffdb_storage_api::{
 };
 
 const FRAME_PATH: &str = "RIFFDB_SAGA_OLD_FORMAT_FRAME_PATH";
+const DIRTY_ROW_PATH: &str = "RIFFDB_SAGA_OLD_FORMAT_DIRTY_ROW_PATH";
 
 /// The saga every proof writes: no ledger, so its V1 and V2 encodings carry
 /// the same facts.
@@ -32,10 +33,16 @@ fn open_refusal(
     path: &Path,
     saga_id: riffdb_types::SagaId,
 ) -> Option<(StorageErrorKind, Option<FormatRemedy>)> {
-    open_error(path, saga_id).map(|error| (error.kind(), error.remedy()))
+    open_error(path, Some(saga_id)).map(|error| (error.kind(), error.remedy()))
 }
 
-fn open_error(path: &Path, saga_id: riffdb_types::SagaId) -> Option<StorageError> {
+/// The refusal of the startup structural scan alone: open, structural
+/// evidence, catalog validation and activation, with no saga read.
+fn startup_refusal(path: &Path) -> Option<(StorageErrorKind, Option<FormatRemedy>)> {
+    open_error(path, None).map(|error| (error.kind(), error.remedy()))
+}
+
+fn open_error(path: &Path, saga_id: Option<riffdb_types::SagaId>) -> Option<StorageError> {
     let digest_key = DigestKeyId::new(1).expect("digest key ID");
     let inputs = StartupValidationInputs::new(
         Timestamp::new(1_700_000_000, 0).expect("startup timestamp"),
@@ -80,7 +87,7 @@ fn open_error(path: &Path, saga_id: riffdb_types::SagaId) -> Option<StorageError
     if let Err(error) = ports.wait_for_exact_locator_fixture_completion() {
         return Some(error);
     }
-    ports.read_saga(saga_id).err()
+    saga_id.and_then(|saga_id| ports.read_saga(saga_id).err())
 }
 
 /// The stored saga row bytes, read straight from the engine.
@@ -190,7 +197,7 @@ fn a_sagalog_beside_a_catalog_v3_store_is_the_typed_format_error() {
         "a .sagalog on a catalog V3 store names the offline conversion"
     );
     // The operator-facing text names the conversion and nothing stored.
-    let refusal = open_error(&path.0, saga().saga_id())
+    let refusal = open_error(&path.0, Some(saga().saga_id()))
         .expect("refused")
         .to_string();
     assert!(
@@ -198,4 +205,66 @@ fn a_sagalog_beside_a_catalog_v3_store_is_the_typed_format_error() {
         "{refusal}"
     );
     assert!(!refusal.contains(".sagalog"), "{refusal}");
+}
+
+#[test]
+fn saga_old_format_dirty_row_crash_child() {
+    let Some(path) = std::env::var_os(DIRTY_ROW_PATH) else {
+        return;
+    };
+    let ports = open_operational_completed_fixture(RedbStore::open(Path::new(&path)).unwrap());
+    assert!(ports.write_legacy_saga_rows_for_test());
+    assert!(matches!(
+        ports.admit_or_get_saga(&saga()).unwrap(),
+        SagaAdmissionStorageOutcomeV1::Admitted(_)
+    ));
+    ports
+        .shared_ports()
+        .flush_journal_checkpoint_for_online_cutover()
+        .unwrap();
+    // No clean close: the next open runs the full structural scan.
+    std::process::abort();
+}
+
+/// A clean close or a verified checkpoint lets the next start skip the
+/// campaign table, so the V1 row above is refused at its first read. When
+/// the start falls back to full validation (a crash, then a checkpoint it must
+/// ignore) the structural scan reads every campaign row and must itself give
+/// the format refusal and its remedy, before any saga is read.
+#[test]
+fn an_old_format_saga_row_after_a_crash_is_refused_by_the_startup_scan() {
+    let path = TestDatabasePath::new("saga-old-format-dirty-row");
+    install_fixture(&path.0);
+    let child = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("v3_command_receipts::saga_old_format::saga_old_format_dirty_row_crash_child")
+        .env(DIRTY_ROW_PATH, &path.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_child_aborted(child.status, "dirty old-format row");
+    let row = stored_row(&path.0, saga().saga_id()).expect("the checkpoint folded the row");
+    assert!(contains(&row, b"riffdb.saga.instance/v1"));
+    // A checkpoint the startup must ignore (fail closed) makes it walk every
+    // table, the campaign table included.
+    rewrite_checkpoint(&path.0, |original| {
+        riffdb_storage_api::StoredValidatedPrefixCheckpointV1::new(
+            original.database_id(),
+            original.history_incarnation(),
+            riffdb_types::SchemaHash::from_bytes([0x5c; 32]),
+            original.checkpoint_commit_sequence(),
+            original.audit_sequence_bound(),
+            original.counts(),
+            original.entity_chain_fingerprint(),
+            original.retained(),
+            original.previous_checkpoint_hash(),
+            0,
+        )
+        .expect("rehash wrong digest")
+    });
+    assert_eq!(
+        startup_refusal(&path.0),
+        CONVERT_STORAGE,
+        "the startup structural scan names the offline conversion"
+    );
 }
