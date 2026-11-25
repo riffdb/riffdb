@@ -39573,3 +39573,31 @@ work_packages:
   human_review_triggers:
   - The acknowledgement is exposed on MCP or an application SDK surface.
   - The finding lowers readiness, or an acknowledgement lifts a contradictory-receipt fence.
+- id: WP-996
+  name: Primary fence attribution closed shape in retained-chain validation
+  tier: guarantee
+  depends_on: [WP-952]
+  objective: Enforce the closed shape of the PrimaryFence changelog attribution wherever retained history is validated, as WP-952 did for attribution 36. A receipt under PrimaryFence attribution must carry exactly the fence record's canonical receipt mutations, and an ordinary service audit row or any other mutation committed under that attribution is corruption at start-up inspection, scrub and write validation. The gap was found by the WP-952 review on 2026-11-25 and exists on main; the maintainer chose a follow-up package. Confirm first that the accepted fence records (ADR-0325 and those it names) define the closed shape; if they do not, stop and request a record.
+  requirements: []
+  required_adrs: [ADR-0325, ADR-0384]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - Validation in the retained-chain walk that every PrimaryFence-attributed receipt equals its fence record's canonical receipt, checked inline as the walk meets it, on both catalog legs.
+  - Corruption plants beside PRT-001's, including an ordinary service audit row under PrimaryFence attribution and altered fence mutations, each refused at the public boundary and each shown RED against the current validator.
+  - Existing fence, promotion and conversion tests unchanged and passing on both legs.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-996
+  - ./scripts/check-catalog-v3-leg
+  - ./scripts/check-adr-obligations
+  - ./scripts/ci-all
+  exit_gate: Every retained-chain validation path refuses a PrimaryFence-attributed receipt that is not the fence record's canonical receipt, with boundary tests RED then GREEN on both legs, and no valid fenced store is refused.
+  standing_design_tests:
+    interface_safety: No public surface changes; validation only fails closed on bytes no writer produces.
+    scale: Constant work per fence receipt during the existing walk.
+  human_review_triggers:
+  - A valid fenced or promoted store is refused.
+  - The fence record format or attribution set changes.
