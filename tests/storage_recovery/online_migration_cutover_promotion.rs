@@ -989,6 +989,252 @@ async fn an_online_migration_on_a_promoted_primary_ends_terminal_and_survives_re
     cluster.fixture.stop(&mut cluster.primary);
 }
 
+/// The last application commit `role` reports.
+async fn last_commit(fixture: &ClusterFixture, role: &str, meta: &CallMetadata) -> Option<u64> {
+    fixture
+        .client(role)
+        .await
+        .stats(
+            v1::StatsRequest {
+                request_id: next_request_id(),
+            },
+            meta,
+        )
+        .await
+        .expect("statistics")
+        .last_commit_sequence
+}
+
+/// The operation as `role` reports it once it is terminal there, reduced to
+/// what an exactly-once application fixes.
+async fn applied_on(
+    cluster: &MidBackfillCluster,
+    role: &str,
+) -> (Vec<u8>, Vec<u8>, i32, i32, i32, u64) {
+    cluster.terminal_online_phase_on(role).await;
+    let operation = cluster
+        .operation_on(role)
+        .await
+        .expect("operation status")
+        .expect("the operation is retained");
+    (
+        operation.operation_id,
+        operation.input_hash,
+        operation.kind,
+        operation.phase,
+        operation.online_phase,
+        operation.changed_rows,
+    )
+}
+
+// After a catalog V3 promotion an online migration completes on the promoted
+// primary while a follower seeded from it replicates it, and re-applying the
+// same operation on the primary, before and after either node restarts,
+// completes on the original receipt: no second application on the primary
+// or on its follower, whose contract version, application frontier and
+// retained migration sync event stay exactly the primary's.
+// req: PRT-003, CVT-005, MIG-022, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_same_operation_reapply_completes_once_on_the_promoted_primary_and_its_follower() {
+    let mut cluster =
+        MidBackfillCluster::start_with("promoted-reapply-follower", None, "", false).await;
+    let fence_operation = cluster.fence_primary().await;
+    let promoted = cluster
+        .promote_follower(&fence_operation, false)
+        .await
+        .expect("promote the caught-up follower");
+    // The former primary is retired; its port serves a new follower whose
+    // store, sidecars and runtime role live in their own directory.
+    cluster.fixture.stop(&mut cluster.primary);
+    let root = cluster.fixture.root.path().to_path_buf();
+    let node = root.join("reapply-follower");
+    fs::create_dir(&node).expect("follower directory");
+    fs::create_dir(root.join("reapply-follower-backups")).expect("backups");
+    let hold = [2_u8; 16];
+    let mut control = cluster.fixture.client("follower").await;
+    let Some(v1::register_follower_response::Result::Receipt(_)) = control
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: next_request_id(),
+                target: Some(v1::ReplicationFollowerTarget {
+                    database_id: cluster.target.database_id.clone(),
+                    history_incarnation: promoted.history_incarnation,
+                    leadership_epoch: promoted.leadership_epoch,
+                    hold_id: hold.to_vec(),
+                }),
+                hold_budget_sequences: 4096,
+                expires_at_application_sequence: None,
+            },
+            &cluster.admin,
+        )
+        .await
+        .expect("register the new follower")
+        .result
+    else {
+        panic!("new follower registration receipt");
+    };
+    drop(control);
+    let database_id = riffdb_types::DatabaseId::from_bytes(
+        cluster
+            .target
+            .database_id
+            .clone()
+            .try_into()
+            .expect("database id"),
+    )
+    .expect("database id");
+    let config = cluster
+        .fixture
+        .render_config("primary")
+        .replace(
+            &format!("{:?}", cluster.fixture.database("primary")),
+            &format!("{:?}", node.join("follower.redb")),
+        )
+        .replace(
+            &format!("{:?}", cluster.fixture.backups("primary")),
+            &format!("{:?}", root.join("reapply-follower-backups")),
+        )
+        .replace(
+            &format!("{:?}", cluster.fixture.projections("primary")),
+            &format!("{:?}", root.join("reapply-follower-projections")),
+        )
+        + &format!(
+            r#"
+[server.replication_source]
+endpoint = {endpoint:?}
+trust_root = {trust:?}
+server_name = "127.0.0.1"
+credential_file = {credential:?}
+database = "default"
+database_id = "{database_id}"
+history_incarnation = {incarnation}
+leadership_epoch = {epoch}
+hold_id = "{hold}"
+"#,
+            endpoint = cluster.fixture.endpoint("follower"),
+            trust = root.join("ca.crt"),
+            credential = root.join("replication.token"),
+            incarnation = promoted.history_incarnation,
+            epoch = promoted.leadership_epoch,
+            hold = "02".repeat(16),
+        );
+    fs::write(cluster.fixture.config("primary"), config).expect("new follower config");
+    cluster.primary = cluster.fixture.start("primary", Some("follower"));
+
+    let mut primary = cluster.fixture.client("follower").await;
+    let accepted = primary
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("online migration accepted on the promoted primary");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    drop(primary);
+    let applied = applied_on(&cluster, "follower").await;
+    let version = MidBackfillCluster::contract_version_after(applied.4);
+
+    // Re-apply the same operation, then check both nodes, at each restart.
+    for restart in [None, Some("follower"), Some("primary")] {
+        match restart {
+            Some("follower") => {
+                cluster.fixture.stop(&mut cluster.follower);
+                cluster.follower = cluster
+                    .fixture
+                    .start_backfill_held_follower(&cluster.hold_dir);
+            }
+            Some(_) => {
+                cluster.fixture.stop(&mut cluster.primary);
+                cluster.primary = cluster.fixture.start("primary", Some("follower"));
+            }
+            None => {}
+        }
+        let before = last_commit(&cluster.fixture, "follower", &cluster.admin).await;
+        let again = cluster
+            .fixture
+            .client("follower")
+            .await
+            .apply_contract_migration(
+                apply_request(&cluster.artifacts, cluster.operation),
+                &cluster.app,
+            )
+            .await
+            .expect("the same operation re-applies");
+        assert!(
+            [
+                v1::ContractMigrationStartDisposition::Terminal as i32,
+                v1::ContractMigrationStartDisposition::AlreadyApplied as i32,
+            ]
+            .contains(&again.disposition),
+            "{restart:?}: a re-apply completes on the original receipt, got {}",
+            again.disposition
+        );
+        assert_eq!(
+            last_commit(&cluster.fixture, "follower", &cluster.admin).await,
+            before,
+            "{restart:?}: a re-apply commits nothing"
+        );
+        assert_eq!(
+            applied_on(&cluster, "follower").await,
+            applied,
+            "{restart:?}"
+        );
+        // The follower applied the operation exactly as the primary did, and
+        // reaches the primary's application frontier and nothing past it.
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        while last_commit(&cluster.fixture, "primary", &cluster.admin).await != before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{restart:?}: the follower never reached the primary's frontier"
+            );
+            tokio::task::yield_now().await;
+        }
+        // The follower applies a replicated cutover after its own local
+        // backfill, so its contract switches once that completes.
+        let mut follower = cluster.fixture.client("primary").await;
+        while active_contract_version(&mut follower, &cluster.app).await != version {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{restart:?}: the follower never applied the operation"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            last_commit(&cluster.fixture, "primary", &cluster.admin).await,
+            before,
+            "{restart:?}: the follower applied nothing past the primary"
+        );
+    }
+    cluster.fixture.stop(&mut cluster.primary);
+    cluster.fixture.stop(&mut cluster.follower);
+    // A follower serves no operation status, so its store is read once both
+    // have stopped: it holds the primary's one sync event for the operation,
+    // the cutover of a completed migration or the abort of any other end.
+    let retained = cluster.retained_sync_event("follower");
+    assert_eq!(
+        riffdb_storage_redb::read_online_migration_sync_event_fixture(
+            &node.join("follower.redb"),
+            cluster.operation,
+        )
+        .expect("read the follower's sync event"),
+        retained
+    );
+    if applied.4 == v1::OnlineContractMigrationPhase::Complete as i32 {
+        assert!(matches!(
+            retained,
+            Some(riffdb_storage_api::OnlineMigrationReplicationEventV1::Cutover(_))
+        ));
+    } else {
+        assert!(matches!(
+            retained,
+            Some(riffdb_storage_api::OnlineMigrationReplicationEventV1::Abort(_))
+        ));
+    }
+}
+
 // The previous primary's unfinished migration reaches a follower as a
 // replicated `Prepare`. Promotion abandons that migration, and nothing would
 // ever finish the row: it would pin retention at its anchor for good. The

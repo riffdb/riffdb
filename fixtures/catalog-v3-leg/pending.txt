@@ -9,7 +9,6 @@
 
 # WP-968
 riffdb-testkit-server::zero_downtime_evolution campaign_1
-riffdb-testkit-server::zero_downtime_evolution campaign_3
 
 # WP-978: removes the online epoch upgrade (ADR-0384 decisions 7 and 19).
 # These tests are deleted with the feature; no earlier package clears them.
