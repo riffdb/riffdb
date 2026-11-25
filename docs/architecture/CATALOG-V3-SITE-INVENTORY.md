@@ -272,7 +272,7 @@ tag v0.2.5.
 | current code reads a v0.2.5 store's bytes correctly | holds, behind a registry gate | **P**: the ordinary current open refuses with `IncompatibleFormat` before reading any row, because no admission in `ensure_current_storage_format` or `IdentityRegistryAdmissionV1` names v0.2.5's final record-registry digest (`356e4768…`); stub resolution refuses for the same reason. With that one META row relabelled on a copy, the current library recovers the journal, finds no structural finding, validates catalog history and closes Clean, and the current daemon serves the entity and all 40 replayed events identically to v0.2.5. Envelopes decode because storage format V2 keys them by compact tag and revision, not schema hash. The host therefore needs its own admission of the v0.2.5 digest (the epoch-1 reader of decision 19(b)). |
 | v0.2.5 opens a hydrated, journal-free Standard store | holds | **P**: a clean stop leaves 41 `COMMITS` and 53 `HISTORY` stubs; after hydration none remains, the journal files and locator snapshot are removed in the fixed order and the directory synced, and v0.2.5 starts and serves byte-identical entity and replay data. |
 | a copy of a stopped store's files behaves as the original | holds | **P**: the original and a file copy (directories with their modes, since `.riffreplication` must stay private), each hydrated and made journal-free, have identical rows in every table and serve identically under v0.2.5. |
-| no store reaching v0.2.5 is catalog V1 | **false** | **R**: v0.2.5 activates any store without V3 history on start (`startup.rs` `v3_activation_required` → `PendingV3Activation` → `changelog_v3_activation::stage_validated`, `ChangelogLineageV3::new` = catalog V1). Its `release-pairs-v1.json` upgrades writer 0 (pre-manifest) and writers 1–4 offline. Stores are created active at catalog V2 only since `d5bf8de25` (2026-09-20); every tagged release creates V2, but `poc-v0.1.0` and pre-2026-09-20 builds do not. Decision 7's V1 branch therefore applies, unless no released store can reach it (see "Catalog V1 path, run" below). |
+| no store reaching v0.2.5 is catalog V1 | **false** | **R**: v0.2.5 activates any store without V3 history on start (`startup.rs` `v3_activation_required` → `PendingV3Activation` → `changelog_v3_activation::stage_validated`, `ChangelogLineageV3::new` = catalog V1). Its `release-pairs-v1.json` upgrades writer 0 (pre-manifest) and writers 1–4 offline. Stores are created active at catalog V2 only since `d5bf8de25` (2026-09-20); every tagged release creates V2, but `poc-v0.1.0` and pre-2026-09-20 builds do not. Whether a released store can reach it was then run (see "Catalog V1 path, run" below): none can, so the host refuses catalog V1 as unknown bytes. |
 | where the archive's shipped frontier is read | outside the store | **R**: the configured archive directory's `CURRENT` manifest (`RedbArchiveRepository::position()`: the head manifest's `covered()`, else the base backup's fence), bound to `<backup_root>/<archive.backup()>`. `RedbArchiveRepository::open` locks and recovers, so the host needs a read-only `CURRENT` reader. |
 | where projection and derived-provider checkpoints are read | sidecar and store | **R**: projection frontiers in `<database>.derived`, table `PROJECTION_FRONTIER`; columnar derived-provider controls in the store's `COLUMNAR_PROJECTION_CONTROLS` (the sidecar also creates an empty table of that name, which the intake does not read); derived source pins are process-local only. |
 
@@ -323,9 +323,19 @@ The host implements these premises as follows (WP-969):
   removal, over stores killed by v0.2.5 and by the previous main build. At
   each cut, the writer starts, serves the store identically and stops
   cleanly, and a host rerun completes.
-- **Catalog V1 path, run.** `poc-v0.1.0`'s own daemon and CLI, given its
-  release demo inputs (pinned in `fixtures/compatibility/poc-v0.1.0/`),
-  bootstrap a capability, deploy `LegalSpend`, commit two commands and
+- **Catalog V1 path, run.** Every released tag was checked with
+  `git show <tag>:path`: `poc-v0.1.0` (`c37919d5f`, 2026-07-28), `v0.1.0`
+  (`2ba567d7d`, 2026-11-05), `v0.2.0` (`fc72da6e3`), `v0.2.1` (`b17348347`),
+  `v0.2.2` (`641d8b990`), `v0.2.3` (`6463fdba9`), `v0.2.4` (`26eb4ec12`) and
+  `v0.2.5` (`9aff4ad80`, 2026-11-14); the `clients/go/runtime` tags name the
+  same commits. Every tag from `v0.1.0` creates catalog V2 natively
+  (`changelog_v3_activation.rs` `stage_new_source`, lines 61 to 69, stages
+  `AuthoritativeStateCatalogV2`). V1 arises only when v0.2.5 activates a
+  store without V3 history (`startup_v3_activation.rs:75`
+  `install_compatible_history` → `ChangelogLineageV3::new`, which
+  `history.rs:25-35` defaults to V1), and `poc-v0.1.0`, which has no
+  changelog code, is the only release whose stores lack that history. Its
+  own daemon and CLI, given its release demo inputs, bootstrap a capability, deploy `LegalSpend`, commit two commands and
   publish an offline backup that reaches `succeeded`. Two things in the
   released binaries then stop the documented upgrade:
   1. The poc reopens the store after publishing the backup, before it
@@ -338,12 +348,18 @@ The host implements these premises as follows (WP-969):
      layout as `CorruptData`. The poc store lacks 22 tables that the oldest
      layout v0.2.5 accepts still has, among them `contract_migrations`,
      `event_consumers`, `query_modules` and `audit_by_request`.
-  So no released binary chain produces a catalog V1 store. The decision on
-  the V1 branch is pending human review.
-- **Promotions on catalog V1.** Absent. v0.2.5's only promotion cutover
-  writer (`promotion_cutover_store.rs`) and its fence writers refuse a
-  lineage that is not catalog V2. `poc-v0.1.0` has no promotion. The intake's
-  `promotion_cutover::current_record` reads no record from a V1 lineage.
+  So no released binary chain produces a catalog V1 store, and the host
+  implements decision 7's other branch: the intake decides the catalog
+  first and refuses catalog V1, like any digest other than V2 or V3, as
+  AFC-012's unknown format (`step=intake reason=foreign_format`), before any
+  step and with every byte unchanged
+  (`a_catalog_v1_store_is_refused_as_an_unknown_format_with_every_byte_unchanged`,
+  on a synthetic V1 store). There is no V1 predecessor validation; the
+  legacy-controls commitment accepts catalog V2 only.
+- **Promotions on catalog V1.** Absent, so none is accepted. v0.2.5's only
+  promotion cutover writer (`promotion_cutover_store.rs:91`) and its fence
+  writers refuse a lineage that is not catalog V2, and `poc-v0.1.0` has no
+  promotion.
 - **Holds written by owners other than followers.** No v0.2.5 or main code
   writes an archive acknowledgement hold. Bootstrap writes a legacy hold only
   during an open bootstrap or attach, which the intake refuses anyway. An

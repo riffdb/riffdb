@@ -258,7 +258,10 @@ written by v0.2.5 (epoch 1, writer 5) or by a main build (epoch 2, writer 1
 or 2). It refuses every other inventory, including epoch 2 writer 3, as
 `foreign_format` before opening the engine. Under the owner it then:
 
-1. decides eligibility from reads only, refusing with the reasons below;
+1. decides eligibility from reads only, refusing with the reasons below. It
+   reads the store's authoritative catalog first and refuses any catalog
+   other than V2 as `foreign_format` at the `intake` step; no released binary
+   writes a catalog V1 store;
 2. prepares the store under its unchanged markers:
    - recovers the journal to the tail;
    - hydrates every `COMMITS` and `HISTORY` stub and verifies none
@@ -319,7 +322,7 @@ says so. Resolve the refusal and run the same command again.
 | `digest_keys`, `digest_key_inventory`, `clock` | The start-up validation inputs could not be built as a start builds them. |
 | `store_in_use` | A running `riffdbd` or another maintenance owner holds the database, or its backup root is unavailable. |
 | `no_store` | The configured database does not exist. |
-| `foreign_format`, `format_unavailable` | The format marker inventory is unknown, ambiguous, corrupt or unreadable. |
+| `foreign_format`, `format_unavailable` | The format marker inventory, or at the `intake` step the store's authoritative catalog, is unknown, ambiguous, corrupt or unreadable. |
 | `no_conversion` | The store is not of this binary's format and no registered conversion accepts it. |
 | `attached_follower`, `fenced_store` | The store is not converted: empty its data directory and bootstrap it from the converted primary. |
 | `live_registrations` (`registrations=<n>`), `legacy_holds` (`holds=<n>`) | Retire every follower with `riffdb follower retire` on the old primary first. |

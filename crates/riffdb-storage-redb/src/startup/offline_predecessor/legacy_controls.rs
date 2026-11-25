@@ -42,16 +42,13 @@ pub(super) fn attest_after_complete_original_validation(
 /// ADR-0326 decision 7's legacy-controls commitment over `read`, which the
 /// caller has completely validated, at `history`'s tail. Shared by the cut's
 /// backup-bound predecessor phase and the conversion host (`ADR-0384`
-/// decision 10 (iii)), which accepts a catalog V1 lineage as decision 7 allows.
+/// decision 10 (iii)); both accept a catalog V2 lineage only.
 pub(crate) fn attest_on_validated_read(
     read: &ReadTransaction,
     history: riffdb_storage_api::ChangelogHistoryStateV3,
     check_cancellation: &dyn Fn() -> Result<(), StorageError>,
 ) -> Result<AttestedLegacyControlsV1, StorageError> {
-    let predecessor_catalog = history.lineage().catalog_digest();
-    if predecessor_catalog != AuthoritativeStateCatalogV2.digest()
-        && predecessor_catalog != riffdb_storage_api::AuthoritativeStateCatalogV1.digest()
-    {
+    if history.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest() {
         return Err(corrupt());
     }
     let lineage = history.lineage();
@@ -118,7 +115,7 @@ pub(crate) fn attest_on_validated_read(
         // Original validated old-incarnation facts remain historical bytes.
         // They must name this database and fixed V2 catalog, never foreign data.
         if original.database_id() != lineage.database_id()
-            || original.catalog_digest() != predecessor_catalog
+            || original.catalog_digest() != AuthoritativeStateCatalogV2.digest()
         {
             return Err(corrupt());
         }

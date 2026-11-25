@@ -37967,7 +37967,7 @@ work_packages:
       refusal); tests/replication_follower/conversion_refusals.rs (attached follower and its
       primary's legacy hold, fenced primary, unresolved, joined and missing promotion receipts,
       an open maintenance receipt left by a crash, lagging derived providers, a drained
-      archive); tests/storage_recovery/online_migration_cutover_matrix.rs (online migration
+      archive), and conversion_intake.rs's synthetic catalog V1 store refused as unknown; tests/storage_recovery/online_migration_cutover_matrix.rs (online migration
       in flight refused, completed migration prepared); tests/storage_recovery/storage_conversion_host.rs;
       conversion_admission unit tests (a second database in the process stays refused while
       a token lives); docs/architecture/CATALOG-V3-SITE-INVENTORY.md section 16 (probes)
@@ -37992,11 +37992,15 @@ work_packages:
       which 432,021,504 were preallocated journal files, and hydration added no net bytes;
       the dry run requires the copied bytes plus 100% of journal bytes, so a small store asks
       for about twice its journal capacity of scratch space."
-    - "Catalog V1: no released binary chain produces a catalog V1 store. Every release from
-      v0.1.0 to v0.2.5 creates catalog V2 natively (changelog_v3_activation.rs:61-69), and
-      poc-v0.1.0 cannot reach v0.2.5 (its post-backup commit defeats the exact backup match,
-      and v0.2.5's classify_table_names rejects its layout). Whether the intake keeps or
-      refuses the V1 branch is with the maintainer; V1 promotions are provably absent."
+    - "Catalog V1 is refused (decision 7's probe branch): no released binary chain produces a
+      catalog V1 store. Tags checked: poc-v0.1.0 c37919d5f, v0.1.0 2ba567d7d, v0.2.0
+      fc72da6e3, v0.2.1 b17348347, v0.2.2 641d8b990, v0.2.3 6463fdba9, v0.2.4 26eb4ec12,
+      v0.2.5 9aff4ad80. Every tag from v0.1.0 creates catalog V2 natively
+      (changelog_v3_activation.rs:61-69); only v0.2.5's activation of a store without V3
+      history writes V1, and poc-v0.1.0, the one release without it, cannot reach v0.2.5
+      (its post-backup commit defeats the exact backup match, and v0.2.5's
+      classify_table_names rejects its layout). V1 promotions do not exist. The intake
+      refuses V1 as AFC-012's unknown format before any step, every byte unchanged."
     - Under the harness v0.2.5's archive collector shipped no frame, so the drained-archive
       case is proved on stores written by this tree.
     - zero_downtime_evolution campaigns 3 and 4 fail with outcome_unknown at the follower

@@ -22,8 +22,6 @@ use std::sync::Arc;
 /// The authoritative catalog of a store the conversion inspects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConversionCatalogV1 {
-    /// Catalog V1: activated by v0.2.5 from a store created before catalog V2.
-    V1,
     /// Catalog V2: created by every tagged release and by main until the cut.
     V2,
     /// Catalog V3: created fresh; there is nothing to convert.
@@ -197,14 +195,16 @@ impl ConversionStoreV1<'_> {
             engine_repaired,
             promotion_receipt_joined: None,
         };
-        if crate::follower_lifecycle::is_attached(&read)? {
-            intake.refusal = Some(ConversionIntakeRefusalV1::AttachedFollower);
-            return Ok(intake);
-        }
+        // The catalog is decided first: an unknown one, catalog V1 included,
+        // is AFC-012's unknown-format refusal before any other read decides.
         let history =
             crate::changelog_v3_roots::read_checkpoint_roots(&read)?.ok_or_else(corrupt)?;
         intake.catalog = catalog_of(&history)?;
         if intake.catalog == ConversionCatalogV1::V3 {
+            return Ok(intake);
+        }
+        if crate::follower_lifecycle::is_attached(&read)? {
+            intake.refusal = Some(ConversionIntakeRefusalV1::AttachedFollower);
             return Ok(intake);
         }
         intake.refusal = self.first_refusal(
@@ -455,11 +455,23 @@ impl ConversionStoreV1<'_> {
 
 const MAX_INTAKE_CONTROLS: u64 = 4096;
 
+/// The store's authoritative catalog. Only V2 is converted and V3 needs
+/// nothing; every other digest is an incompatible format, which the host
+/// reports as AFC-012's unknown-format refusal with nothing changed.
+///
+/// Catalog V1 is refused here as `ADR-0384` decision 7 directs when its
+/// probe finds no store reaching v0.2.5 can be V1. The probe (WP-969,
+/// `docs/architecture/CATALOG-V3-SITE-INVENTORY.md` section 16): every
+/// tag from v0.1.0 to v0.2.5 creates catalog V2 natively; only v0.2.5's
+/// activation of a store without V3 history could write V1, and the one
+/// release without that history, poc-v0.1.0, cannot reach v0.2.5 (its
+/// post-backup commit defeats the exact backup match and its table layout
+/// is refused as corrupt). V1 promotions therefore do not exist either:
+/// v0.2.5's promotion cutover and fence writers require catalog V2 and
+/// poc-v0.1.0 has no promotion.
 fn catalog_of(history: &ChangelogHistoryStateV3) -> Result<ConversionCatalogV1, StorageError> {
     let digest = history.lineage().catalog_digest();
-    if digest == riffdb_storage_api::AuthoritativeStateCatalogV1.digest() {
-        Ok(ConversionCatalogV1::V1)
-    } else if digest == riffdb_storage_api::AuthoritativeStateCatalogV2.digest() {
+    if digest == riffdb_storage_api::AuthoritativeStateCatalogV2.digest() {
         Ok(ConversionCatalogV1::V2)
     } else if digest == riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
         Ok(ConversionCatalogV1::V3)

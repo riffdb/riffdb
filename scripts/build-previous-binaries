@@ -3,9 +3,9 @@
 # every entry of fixtures/compatibility/previous-binaries-v1.json, from its
 # exact commit, with default features and `--locked`, into a cache keyed by
 # commit. Each entry names its binaries: `riffdbd` (package riffdb-server) and
-# optionally the `riffdb` CLI (package riffdb-cli), which builds the catalog V1
-# fixture path (poc-v0.1.0 creates, v0.2.5's `riffdb storage upgrade`
-# upgrades). A cached binary is reused; nothing else is rebuilt.
+# optionally the `riffdb` CLI (package riffdb-cli), which the v0.2.5 fixtures
+# use for pruning and compaction. A cached binary is reused; nothing else is
+# rebuilt.
 #
 # Usage:
 #   scripts/build-previous-binaries            build every missing binary

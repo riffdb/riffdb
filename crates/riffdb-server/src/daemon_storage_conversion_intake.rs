@@ -175,7 +175,6 @@ fn fault(error: &StorageError) -> ConversionFault {
 
 fn catalog_token(catalog: ConversionCatalogV1) -> &'static str {
     match catalog {
-        ConversionCatalogV1::V1 => "v1",
         ConversionCatalogV1::V2 => "v2",
         ConversionCatalogV1::V3 => "v3",
     }

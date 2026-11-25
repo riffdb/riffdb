@@ -20,6 +20,7 @@ use host_cli::{
     logical_content, snapshot, stderr, stdout,
 };
 use previous_binaries::{Pinned, bootstrap, commit_workload, served, start, start_refused};
+use riffdb_storage_api::AuthoritativeStateCatalogV1;
 use riffdb_storage_redb::{
     CONVERSION_HYDRATION_MARGIN_PERCENT, conversion_dry_run_required_bytes,
     history_stub_census_fixture,
@@ -269,6 +270,57 @@ async fn the_host_prepares_a_v025_store_that_v025_still_serves() {
     assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
     assert_eq!(marker_files(&database), markers);
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
+}
+
+// req: AFC-012, AFC-014
+/// No released binary chain produces a catalog V1 store (`ADR-0384`
+/// decision 7's probe, recorded in the site inventory's section 16), so the
+/// host refuses one as AFC-012's unknown format at intake, before any step:
+/// a synthetic catalog V1 store keeps every byte.
+#[test]
+fn a_catalog_v1_store_is_refused_as_an_unknown_format_with_every_byte_unchanged() {
+    let fixture = Fixture::new();
+    let database = fixture.database("primary");
+    let mut store = riffdb_storage_redb::RedbStore::open(&database).unwrap();
+    let identity =
+        riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x69; 10])
+            .unwrap();
+    riffdb_storage_redb::initialize_legacy_database_fixture(&mut store, identity).unwrap();
+    drop(store);
+    // This tree's start installs the store's V3 history on catalog V1, the
+    // shape the probe found no released binary chain reaches, and then
+    // refuses to serve it.
+    start_refused(Path::new(RIFFDBD), &fixture.config("primary"));
+    assert_eq!(
+        catalog_digest(&database),
+        AuthoritativeStateCatalogV1.digest()
+    );
+    let before = snapshot(fixture.root());
+
+    let output = convert(Path::new(RIFFDBD), &fixture.config("primary"), &[], &[]);
+    assert_refused(&output, "intake", "foreign_format");
+    assert_same_bytes(&before, &snapshot(fixture.root()));
+    // A rerun decides the same, still before any step.
+    let output = convert(Path::new(RIFFDBD), &fixture.config("primary"), &[], &[]);
+    assert_refused(&output, "intake", "foreign_format");
+    assert_same_bytes(&before, &snapshot(fixture.root()));
+}
+
+/// The catalog digest of the store's V3 history, after a repairing open that
+/// leaves it cleanly closed.
+fn catalog_digest(database: &Path) -> [u8; 32] {
+    use redb::{ReadableDatabase as _, TableDefinition};
+    let key = riffdb_storage_api::AuthoritativeNamespaceV1::ChangelogHistoryState
+        .metadata_key()
+        .unwrap();
+    let engine = redb::Database::open(database).unwrap();
+    let read = engine.begin_read().unwrap();
+    let meta = read
+        .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
+        .unwrap();
+    let row = meta.get(key).unwrap().unwrap();
+    let history = riffdb_storage_api::decode_changelog_history_state_v3(row.value()).unwrap();
+    history.value().lineage().catalog_digest()
 }
 
 // req: CVT-007, REC-001, REC-004
