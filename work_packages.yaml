@@ -37912,6 +37912,7 @@ work_packages:
   - fixtures/**
   - release/**
   - scripts/**
+  - .github/workflows/ci.yml
   deliverables:
   - Probe report for the three premises, recorded in the inventory page.
   - Fixtures written by the v0.2.5 binary and by the previous main build, pruned and unpruned, promoted, with retired and live followers, fenced, follower, with an online migration in flight and with an unshipped archive tail.
