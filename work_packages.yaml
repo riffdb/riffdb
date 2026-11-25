@@ -39540,7 +39540,7 @@ work_packages:
 - id: WP-995
   name: Promotion receipt health component and audited loss acknowledgement
   tier: guarantee
-  depends_on: [WP-952]
+  depends_on: [WP-952, WP-968]
   objective: Implement the public half of ADR-0379 decision 11, split from WP-952 on 2026-11-24. Authenticated health reports a promotion_receipt component, degraded with reason promotion_receipt_missing without lowering readiness, and acknowledged while a matching acknowledgement record is present. An authenticated, audited administrative command writes that record through WP-952's storage method, on the administration gRPC surface and CLI only, not MCP and not the application SDK surface. Prove PRT-005 with real daemons.
   requirements: [REP-005, PRT-005]
   required_adrs: [ADR-0379, ADR-0384]
