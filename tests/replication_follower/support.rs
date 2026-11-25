@@ -291,7 +291,17 @@ hold_id = {hold_hex:?}
     }
 
     pub(super) fn start(&self, name: &str, mode: Option<&str>) -> ChildProcessController {
-        let process = self.spawn(name, mode);
+        self.start_binary(Path::new(env!("CARGO_BIN_EXE_riffdbd")), name, mode)
+    }
+
+    /// [`Self::start`] with `binary`, such as a pinned earlier `riffdbd`.
+    pub(super) fn start_binary(
+        &self,
+        binary: &Path,
+        name: &str,
+        mode: Option<&str>,
+    ) -> ChildProcessController {
+        let process = self.spawn_binary(binary, name, mode);
         // Debug recovery on hosted runners can exceed 30s after a populated
         // primary is killed. This bounds fixture startup, not a product SLA.
         let readiness = process
@@ -329,7 +339,16 @@ hold_id = {hold_hex:?}
     }
 
     pub(super) fn spawn(&self, name: &str, mode: Option<&str>) -> ChildProcessController {
-        let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))
+        self.spawn_binary(Path::new(env!("CARGO_BIN_EXE_riffdbd")), name, mode)
+    }
+
+    fn spawn_binary(
+        &self,
+        binary: &Path,
+        name: &str,
+        mode: Option<&str>,
+    ) -> ChildProcessController {
+        let mut spec = ChildProcessSpec::new(binary)
             .unwrap()
             .clear_environment()
             .arg("--config")

@@ -37964,10 +37964,11 @@ work_packages:
       (v0.2.5-written stores through its own daemon and CLI - prepared and still served,
       pruned, live and retired registrations, an archive bound to an unshipped base backup,
       a running daemon, process cuts at every step (ii) removal, the dry run with its space
-      refusal); tests/replication_follower/conversion_refusals.rs (attached follower and its
-      primary's legacy hold, fenced primary, unresolved, joined and missing promotion receipts,
-      an open maintenance receipt left by a crash, lagging derived providers, a drained
-      archive), and conversion_intake.rs's synthetic catalog V1 store refused as unknown; tests/storage_recovery/online_migration_cutover_matrix.rs (online migration
+      refusal); tests/replication_follower/conversion_refusals.rs over pinned previous-main
+      stores (attached follower and its primary's legacy hold, live and retired registrations,
+      lagging derived providers) and conversion_refusals_current_tree.rs (fenced primary,
+      unresolved, joined and missing promotion receipts, an open maintenance receipt left by
+      a crash, a drained archive), and conversion_intake.rs's synthetic catalog V1 store refused as unknown; tests/storage_recovery/online_migration_cutover_matrix.rs (online migration
       in flight refused, completed migration prepared); tests/storage_recovery/storage_conversion_host.rs;
       conversion_admission unit tests (a second database in the process stays refused while
       a token lives); docs/architecture/CATALOG-V3-SITE-INVENTORY.md section 16 (probes)

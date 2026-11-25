@@ -38,9 +38,6 @@ const BUDGET_CONTRACT: &str = include_str!("../grpc/fixtures/budget_streamable.r
 /// One pinned earlier binary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Pinned {
-    /// The proof-of-concept release: no durable-format marker; v0.2.5's
-    /// `riffdb storage upgrade` and first start make its store catalog V1.
-    PocV010,
     /// The only released line, v0.2.5: epoch 1, writer 5, catalog V2.
     V025,
     /// The main commit before WP-969: epoch 2, writer 2, catalog V2.
@@ -50,7 +47,6 @@ pub(crate) enum Pinned {
 impl Pinned {
     const fn name(self) -> &'static str {
         match self {
-            Self::PocV010 => "poc-v0.1.0",
             Self::V025 => "v0.2.5",
             Self::PreviousMain => "previous-main",
         }
@@ -291,6 +287,76 @@ fn request_id() -> Vec<u8> {
 /// budget contract, as an operator of the binary that serves `client` would.
 pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Operator {
     use v1::capability_permission::Permission;
+    let scoped = |stable_id| v1::LineageScopedStableId {
+        contract_lineage: CONTRACT_LINEAGE.to_owned(),
+        stable_id,
+    };
+    let operator = bootstrap_capability(
+        client,
+        scratch,
+        "conversion-intake-operator",
+        vec![
+            Permission::DeployContract(v1::Unit {}),
+            Permission::InvokeCommand(scoped(1)),
+            Permission::InvokeCommand(scoped(2)),
+            Permission::ReadEntity(scoped(1)),
+            Permission::ReadCommit(v1::Unit {}),
+            Permission::ReadHealth(v1::Unit {}),
+            Permission::AdministerCapabilities(v1::Unit {}),
+        ],
+        vec![v1::EntityFieldVisibility {
+            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+            entity_type_id: 1,
+            field_ids: vec![1, 2, 3, 4, 5],
+            secret_field_ids: Vec::new(),
+        }],
+    )
+    .await;
+    client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id(),
+                source: BUDGET_CONTRACT.to_owned(),
+                expected_active_version: None,
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: None,
+            },
+            &operator.metadata,
+        )
+        .await
+        .expect("deploy the budget contract");
+    operator
+}
+
+/// Bootstraps the first capability over the public API, as an administrator
+/// of the binary that serves `client` would: administers capabilities and
+/// deploys, reads contracts, health and statistics. Deploys nothing.
+pub(crate) async fn bootstrap_administrator(client: &mut RiffDbClient, scratch: &Path) -> Operator {
+    use v1::capability_permission::Permission;
+    bootstrap_capability(
+        client,
+        scratch,
+        "replication-test-admin",
+        vec![
+            Permission::ReadContract(v1::Unit {}),
+            Permission::DeployContract(v1::Unit {}),
+            Permission::ReadHealth(v1::Unit {}),
+            Permission::ReadStatistics(v1::Unit {}),
+            Permission::AdministerCapabilities(v1::Unit {}),
+        ],
+        Vec::new(),
+    )
+    .await
+}
+
+async fn bootstrap_capability(
+    client: &mut RiffDbClient,
+    scratch: &Path,
+    principal: &str,
+    permissions: Vec<v1::capability_permission::Permission>,
+    field_visibility: Vec<v1::EntityFieldVisibility>,
+) -> Operator {
     let path = scratch.join("bootstrap.credential");
     let generated = generate_bootstrap_credential(1_700_000_000_000, &SystemEntropy).unwrap();
     protected(&path, generated.render_document().expose_secret());
@@ -299,18 +365,11 @@ pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Oper
     let token = std::str::from_utf8(credential.token().expose_secret())
         .unwrap()
         .to_owned();
-    let scoped = |stable_id| v1::LineageScopedStableId {
-        contract_lineage: CONTRACT_LINEAGE.to_owned(),
-        stable_id,
-    };
-    let permission = |permission| v1::CapabilityPermission {
-        permission: Some(permission),
-    };
     let request = v1::CreateCapabilityRequest {
         request_id: request_id(),
         mode: v1::CapabilityCreateMode::Bootstrap as i32,
         capability_id: credential.capability_id().into_bytes().to_vec(),
-        principal_id: "conversion-intake-operator".to_owned(),
+        principal_id: principal.to_owned(),
         actor_kind: v1::ActorKind::Human as i32,
         requested_lifetime_seconds: 3_600,
         audiences: vec!["replication-process-test".to_owned()],
@@ -321,21 +380,13 @@ pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Oper
             partition_scope: Some(v1::PartitionScope {
                 scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
             }),
-            permissions: vec![
-                permission(Permission::DeployContract(v1::Unit {})),
-                permission(Permission::InvokeCommand(scoped(1))),
-                permission(Permission::InvokeCommand(scoped(2))),
-                permission(Permission::ReadEntity(scoped(1))),
-                permission(Permission::ReadCommit(v1::Unit {})),
-                permission(Permission::ReadHealth(v1::Unit {})),
-                permission(Permission::AdministerCapabilities(v1::Unit {})),
-            ],
-            field_visibility: vec![v1::EntityFieldVisibility {
-                contract_lineage: CONTRACT_LINEAGE.to_owned(),
-                entity_type_id: 1,
-                field_ids: vec![1, 2, 3, 4, 5],
-                secret_field_ids: Vec::new(),
-            }],
+            permissions: permissions
+                .into_iter()
+                .map(|permission| v1::CapabilityPermission {
+                    permission: Some(permission),
+                })
+                .collect(),
+            field_visibility,
             max_scan_rows: 100,
             approval_required: Vec::new(),
             row_policy: None,
@@ -350,20 +401,6 @@ pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Oper
         .await
         .expect("bootstrap the first capability");
     let metadata = CallMetadata::authenticated(BearerCredential::new(&token).unwrap());
-    client
-        .deploy_contract(
-            v1::DeployContractRequest {
-                request_id: request_id(),
-                source: BUDGET_CONTRACT.to_owned(),
-                expected_active_version: None,
-                expected_active_bundle_hash: Vec::new(),
-                expected_candidate_bundle_hash: Vec::new(),
-                retire_serving_versions_before: None,
-            },
-            &metadata,
-        )
-        .await
-        .expect("deploy the budget contract");
     Operator { metadata, token }
 }
 
