@@ -36864,6 +36864,7 @@ work_packages:
   - adr/README.md
   - adr/0381-saga-compensation-runs-under-the-recorded-saga-delegation.md
   - scripts/generate-operation-adapters
+  - .config/nextest.toml
   - proto/**
   - crates/**
   - clients/**
