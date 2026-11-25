@@ -265,6 +265,7 @@ pub(crate) fn stage_empty_v3<'engine>(
             predecessor_cut: None,
             stamps,
             administration,
+            anchor_control: administration,
             key: audit_key,
             role: ControlRoleV1::CatalogOrigin,
             encoded: origin_bytes.as_bytes(),

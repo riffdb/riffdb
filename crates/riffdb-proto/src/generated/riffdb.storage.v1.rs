@@ -4169,6 +4169,10 @@ pub struct StoredPromotionAdministrationV2 {
     pub ingress: i32,
     #[prost(bytes = "vec", tag = "16")]
     pub published_catalog_digest: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "17")]
+    pub incarnation_fact: ::core::option::Option<
+        stored_source_inheritance_administration_v1::OriginReference,
+    >,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredPromotionRetirementAdministrationV1 {

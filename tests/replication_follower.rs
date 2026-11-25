@@ -56,6 +56,16 @@ mod refused_start;
 mod retire_gate;
 #[path = "replication_follower/support.rs"]
 mod support;
+// Catalog V3 promotion layouts (ADR-0395): compiled for the catalog V3 leg
+// only until WP-970 removes the leg (ADR-0384 decision 6).
+#[cfg(riffdb_catalog_v3_leg)]
+#[path = "replication_follower/switchover_lineage.rs"]
+mod switchover_lineage;
+// Real-daemon retirement of catalog V3 promotions (ADR-0379), with process
+// cuts from test fixtures.
+#[cfg(all(riffdb_catalog_v3_leg, feature = "test-fixtures"))]
+#[path = "replication_follower/retired_promotion.rs"]
+mod retired_promotion;
 #[path = "replication_follower/vector_prefix.rs"]
 mod vector_prefix;
 #[path = "replication_follower/workload.rs"]

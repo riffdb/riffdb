@@ -3,6 +3,41 @@ use super::{ReplicationPromotionPhaseV1, ReplicationPromotionReceiptV1};
 use crate::{AdministrationSequenceAllocator, StorageValueError};
 use riffdb_types::{AdministrationSequence, DualFrontier, ServiceIngressKindV1, Timestamp};
 
+/// Fixed reference to the Audit fact that minted a lineage's history
+/// incarnation (ADR-0395 decision 3): the catalog origin or cut fact, or the
+/// inheritance fact of the restore or promotion that minted it. A decoded
+/// reference is a lookup key only; the native owner reads the named fact and
+/// checks its digest, database and incarnation before it confers anything.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PromotionIncarnationFactReferenceV1 {
+    administration_sequence: AdministrationSequence,
+    canonical_envelope_digest: [u8; 32],
+}
+
+impl PromotionIncarnationFactReferenceV1 {
+    /// Reconstructs the stored lookup fields without verifying the fact.
+    #[must_use]
+    pub const fn new(
+        administration_sequence: AdministrationSequence,
+        canonical_envelope_digest: [u8; 32],
+    ) -> Self {
+        Self {
+            administration_sequence,
+            canonical_envelope_digest,
+        }
+    }
+    /// Canonical administration key of the minting fact.
+    #[must_use]
+    pub const fn administration_sequence(self) -> AdministrationSequence {
+        self.administration_sequence
+    }
+    /// SHA-256 over the referenced fact's complete canonical envelope.
+    #[must_use]
+    pub const fn canonical_envelope_digest(self) -> [u8; 32] {
+        self.canonical_envelope_digest
+    }
+}
+
 /// New-lineage administration evidence for one exact cutover. The storage owner
 /// must atomically persist this value, its start/success service-audit records,
 /// the checked lineage stamp and Promotion anchor, after independently proving
@@ -17,6 +52,7 @@ pub struct StoredPromotionAdministrationV1 {
     timestamp: Timestamp,
     ingress: ServiceIngressKindV1,
     inheritance_sequence: Option<AdministrationSequence>,
+    incarnation_fact: Option<PromotionIncarnationFactReferenceV1>,
     started_sequence: AdministrationSequence,
     administration_sequence: AdministrationSequence,
     succeeded_sequence: AdministrationSequence,
@@ -26,9 +62,12 @@ pub struct StoredPromotionAdministrationV1 {
 
 impl StoredPromotionAdministrationV1 {
     /// Derives the closed assignment from the checked selection catalog: V2
-    /// keeps start/control/success, while V3 additionally reserves inheritance
-    /// first. Callers cannot select counters, RPO, incarnation or epoch; the
-    /// native owner must also verify the actual allocator and source closure.
+    /// keeps start/control/success; V3 additionally reserves inheritance first
+    /// for a promotion that mints an incarnation. A V3 lossless switchover
+    /// needs the reference to its incarnation's minting fact, which only the
+    /// native owner derives, so it is refused here (ADR-0395 decision 3).
+    /// Callers cannot select counters, RPO, incarnation or epoch; the native
+    /// owner must also verify the actual allocator and source closure.
     pub fn new(
         attempt: ReplicationPromotionReceiptV1,
         timestamp: Timestamp,
@@ -46,7 +85,7 @@ impl StoredPromotionAdministrationV1 {
         let selection = attempt.selection().ok_or(StorageValueError::InvalidShape)?;
         let catalog = selection.published_lineage().catalog_digest();
         if catalog == crate::AuthoritativeStateCatalogV3.digest() {
-            return Self::new_catalog_bound(attempt, timestamp, ingress);
+            return Self::new_catalog_bound(attempt, timestamp, ingress, None);
         }
         if catalog != crate::AuthoritativeStateCatalogV2.digest() {
             return Err(StorageValueError::IdentityMismatch);
@@ -74,6 +113,7 @@ impl StoredPromotionAdministrationV1 {
             timestamp,
             ingress,
             inheritance_sequence: None,
+            incarnation_fact: None,
             started_sequence: *started_sequence,
             administration_sequence: *administration_sequence,
             succeeded_sequence: *succeeded_sequence,
@@ -82,13 +122,19 @@ impl StoredPromotionAdministrationV1 {
         })
     }
 
-    /// Derives the closed V3 inheritance/start/control/success allocation.
-    /// The separate inheritance Audit fact and complete source closure must be
-    /// checked and persisted by the native owner in the same Promotion commit.
+    /// Derives the closed V3 allocation from the checked selection alone
+    /// (ADR-0395 decision 2): a promotion whose published incarnation is
+    /// higher than its source's allocates inheritance, start, control and
+    /// success and carries no incarnation-fact reference; a lossless
+    /// switchover keeps the incarnation, allocates start, control and success
+    /// and must carry the reference. The separate inheritance Audit fact,
+    /// the reference's target and complete source closure must be checked and
+    /// persisted by the native owner in the same Promotion commit.
     pub fn new_catalog_bound(
         attempt: ReplicationPromotionReceiptV1,
         timestamp: Timestamp,
         ingress: ServiceIngressKindV1,
+        incarnation_fact: Option<PromotionIncarnationFactReferenceV1>,
     ) -> Result<Self, StorageValueError> {
         if attempt.phase() != ReplicationPromotionPhaseV1::CutoverPending
             || attempt.is_terminal()
@@ -101,16 +147,19 @@ impl StoredPromotionAdministrationV1 {
         }
         let selection = attempt.selection().ok_or(StorageValueError::InvalidShape)?;
         let catalog = crate::AuthoritativeStateCatalogV3.digest();
+        let source = selection.evidence().source_history().lineage();
         if selection.published_lineage().catalog_digest() != catalog
-            || selection
-                .evidence()
-                .source_history()
-                .lineage()
-                .catalog_digest()
-                != catalog
+            || source.catalog_digest() != catalog
             || selection.evidence().fence().lineage().catalog_digest() != catalog
         {
             return Err(StorageValueError::IdentityMismatch);
+        }
+        let keeps_incarnation =
+            selection.published_lineage().history_incarnation() == source.history_incarnation();
+        if keeps_incarnation != selection.is_lossless_switchover()
+            || keeps_incarnation != incarnation_fact.is_some()
+        {
+            return Err(StorageValueError::InvalidShape);
         }
         let applied = selection.applied().frontier();
         let first = match applied.administration() {
@@ -120,38 +169,42 @@ impl StoredPromotionAdministrationV1 {
             None => AdministrationSequence::first(),
         };
         let allocation = AdministrationSequenceAllocator::next(first)
-            .allocate_consecutive(4)
+            .allocate_consecutive(if keeps_incarnation { 3 } else { 4 })
             .map_err(|_| StorageValueError::SizeOverflow)?;
-        let [
-            inheritance_sequence,
-            started_sequence,
-            administration_sequence,
-            succeeded_sequence,
-        ] = allocation.assigned()
-        else {
-            return Err(StorageValueError::InvalidShape);
-        };
+        let (inheritance_sequence, started_sequence, administration_sequence, succeeded_sequence) =
+            match allocation.assigned() {
+                [started, control, succeeded] if keeps_incarnation => {
+                    (None, *started, *control, *succeeded)
+                }
+                [inheritance, started, control, succeeded] if !keeps_incarnation => {
+                    (Some(*inheritance), *started, *control, *succeeded)
+                }
+                _ => return Err(StorageValueError::InvalidShape),
+            };
         Ok(Self {
             attempt,
             timestamp,
             ingress,
-            inheritance_sequence: Some(*inheritance_sequence),
-            started_sequence: *started_sequence,
-            administration_sequence: *administration_sequence,
-            succeeded_sequence: *succeeded_sequence,
-            covered_frontier: DualFrontier::new(applied.application(), Some(*succeeded_sequence)),
+            inheritance_sequence,
+            incarnation_fact,
+            started_sequence,
+            administration_sequence,
+            succeeded_sequence,
+            covered_frontier: DualFrontier::new(applied.application(), Some(succeeded_sequence)),
             next_administration: allocation.next(),
         })
     }
 
-    /// Reconstructs only a checked V3 four-item control assignment.
+    /// Reconstructs only a checked V3 control assignment: the stored control
+    /// sequence must equal the one the selection's derived count implies.
     pub fn from_catalog_bound_canonical_parts(
         administration_sequence: AdministrationSequence,
         attempt: ReplicationPromotionReceiptV1,
         timestamp: Timestamp,
         ingress: ServiceIngressKindV1,
+        incarnation_fact: Option<PromotionIncarnationFactReferenceV1>,
     ) -> Result<Self, StorageValueError> {
-        let value = Self::new_catalog_bound(attempt, timestamp, ingress)?;
+        let value = Self::new_catalog_bound(attempt, timestamp, ingress, incarnation_fact)?;
         if value.administration_sequence != administration_sequence {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -193,6 +246,13 @@ impl StoredPromotionAdministrationV1 {
     #[must_use]
     pub const fn inheritance_sequence(&self) -> Option<AdministrationSequence> {
         self.inheritance_sequence
+    }
+
+    /// The fact that minted this lineage's incarnation, present exactly on a
+    /// catalog V3 lossless switchover (ADR-0395 decision 3).
+    #[must_use]
+    pub const fn incarnation_fact(&self) -> Option<PromotionIncarnationFactReferenceV1> {
+        self.incarnation_fact
     }
 
     /// New-lineage normal service-audit start, immediately before this control row.

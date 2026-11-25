@@ -8,7 +8,7 @@ use riffdb_storage_api::{
     CapabilityLifecycleV1, CapabilityReader, PrimaryFenceRequestV1,
     ReplicationPromotionFailureV1 as Failure, ReplicationPromotionPhaseV1 as Phase,
     ReplicationPromotionReceiptV1 as Receipt, ReplicationPromotionSelectionV1 as Selection,
-    ReplicationPromotionStepV1 as Step, StoredPromotionAdministrationV1,
+    ReplicationPromotionStepV1 as Step,
 };
 use riffdb_storage_redb::RedbBootstrapReceiverRepository;
 
@@ -260,8 +260,11 @@ pub(super) async fn await_retry(
                 .map_err(|_| Failure::StorageUnavailable)?;
             edge("selected");
             phase(&mut pending.owner, &mut attempt, Phase::CutoverPending)?;
-            let record = StoredPromotionAdministrationV1::new(attempt.clone(), timestamp, ingress)
-                .map_err(|_| Failure::CounterExhausted)?;
+            let record = pending
+                .owner
+                .ordinary_ref()
+                .promotion_record(attempt.clone(), timestamp, ingress)
+                .map_err(|error| super::promotion::promotion_record_failure(&error))?;
             let mut result = PromoteFollowerResult::from_committed_record(&record, false)
                 .ok_or(Failure::FenceInvalid)?;
             if record.attempt().request().lossless_switchover() {

@@ -37913,6 +37913,33 @@ work_packages:
   - A V3 promotion is discovered or reconciled by a path that returns nothing for V3.
   - The frozen three-item promotion vectors change.
   - A promotion is reported complete before its retirement on V3.
+  closure:
+    status: complete
+    completed_at: '2026-11-25'
+    requirements_satisfied:
+    - CVT-015
+    - CVT-003
+    - CVT-005
+    - REP-011
+    - PRT-001
+    - PRT-002
+    - PRT-003
+    - PRT-004
+    evidence: ./scripts/acceptance --wp WP-968; ./scripts/check-catalog-v3-leg; tests/replication_follower/switchover_lineage.rs (two real switchovers and a failover, CVT-015, CVT-003, REP-011, and PRT-001's accepted A to B to A chain at source open and in the offline scrub); tests/replication_follower/retired_promotion.rs (PRT-002 process cuts in a live daemon, PRT-004 ledger intact, lost and contradictory, and a follower seeded from the promoted primary); tests/storage_recovery/online_migration_cutover_promotion.rs (PRT-003); retired_join_probe_keeps_an_existing_committed_join in crates/riffdb-storage-redb/src/maintenance/promotion_reconciliation_tests.rs on both legs.
+    decision: Implemented ADR-0384 decision 5 for promotion and both demotion cutovers, ADR-0326 decision 15 as amended by ADR-0395, and ADR-0379's retirement as the last step of a catalog V3 promotion. A V3 failover writes its inheritance fact, start, control and success in one transaction; a lossless switchover writes start, control and success with field 17 naming the fact that minted the incarnation. reconcile_committed_promotion validates completely, records Succeeded, retires and opens the retired source in the same owner; a retired promotion is not validated again. Every WP-968 entry left the V3 pending list except zero_downtime_evolution campaign_1 and campaign_3, which need tsc; the WP-978 online_format_upgrade entries passed on the V3 leg and left it as the list rule requires.
+    decisions_taken:
+    - RedbMaintenanceStorage::promotion_record builds the control record for both daemon paths, so the field 17 reference comes from the store and no caller supplies it; sequence exhaustion maps to CounterExhausted.
+    - A quorum-certificate fence of a catalog V3 lineage takes the catalog-bound record, as the fence writer already did. The V3 quorum and auto-failover tests were red before this.
+    - The promotion inheritance fact uses the selection commitment domain riffdb/source-inheritance-selection/promotion/v1, and its original origin is read from the minting fact of the predecessor incarnation.
+    - The cold origin context names the anchor's control row (anchor_control), so a promotion anchor's frontier is its success row while the head is the minting fact. The reviewed pin of native_source_fresh.rs changed for that one field.
+    - reconcile_committed_promotion is idempotent on a retired V3 promotion; it rejoins the retirement and opens the retired source.
+    - The reconciliation crash edges are available under test-fixtures, as the retirement edges were, so the real-daemon cut tests use them.
+    - The replication follower fixture gained per-node data directories, since runtime role state is kept per data directory and two nodes sharing one directory overwrote each other's role (found by the switchover test, a fixture defect).
+    - The field 17 proto change changed the promotion schema hash, so the durable-format manifest, fixture inventories, registries, descriptors, the catalog-bound wire vectors' stored envelopes and the journal-frame goldens were regenerated, and the durable_schema import and optional-field expectations gained the new field; the canonical record bytes of the frozen failover vector are unchanged.
+    known_limitations:
+    - PRT-001's accepted store cases are proven on stores written by real daemons in tests/replication_follower/switchover_lineage.rs and retired_promotion.rs, not in crates/riffdb-storage-redb/tests/promotion_retirement.rs, because a storage integration test cannot run a promotion. WP-952's validate_retirement_receipt accepted them unchanged, so there was no red.
+    - PRT-003's re-apply is proven on the promoted primary only; a follower of the promoted primary applying the same operation again is not exercised.
+    - zero_downtime_evolution campaign_1 and campaign_3 stay on the V3 pending list; they need tsc, which this environment lacks, so the list is not yet empty.
 
 - id: WP-969
   name: Conversion intake, typed refusals, journal hydration and predecessor validation

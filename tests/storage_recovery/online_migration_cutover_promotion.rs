@@ -717,7 +717,7 @@ async fn a_follower_behind_a_pending_cutover_elects_on_time_when_its_primary_sto
 // migration is admitted and then run as an offline one, which takes the new
 // primary out of service. This test stops at the migration having left its
 // snapshot in a phase that is neither failed nor aborted.
-// req: MIG-022, REP-005
+// req: MIG-022, REP-005, PRT-003
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promoted_primary_runs_an_online_migration_online_and_keeps_serving() {
     let mut cluster =
@@ -916,7 +916,9 @@ impl MidBackfillCluster {
 // active, and the node restarts as a primary. When storage refuses the
 // migration's private stage the driver fails the migration closed instead of
 // ending its worker with the receipt still claiming progress.
-// req: MIG-020, MIG-022, REP-005
+// On catalog V3 the promotion is retired before readiness (ADR-0379), and a
+// re-apply of the same operation after restart completes on its receipt.
+// req: MIG-020, MIG-022, REP-005, PRT-003, CVT-005
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_online_migration_on_a_promoted_primary_ends_terminal_and_survives_restart() {
     let mut cluster =
@@ -964,6 +966,22 @@ async fn an_online_migration_on_a_promoted_primary_ends_terminal_and_survives_re
     assert_eq!(
         active_contract_version(&mut restarted, &cluster.app).await,
         version
+    );
+    let again = restarted
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("the same operation re-applies on the restarted primary");
+    assert!(
+        [
+            v1::ContractMigrationStartDisposition::Terminal as i32,
+            v1::ContractMigrationStartDisposition::AlreadyApplied as i32,
+        ]
+        .contains(&again.disposition),
+        "a re-apply completes on the original receipt, got {}",
+        again.disposition
     );
     exec_save_row(&mut restarted, &cluster.app, Some(version), 7_004, 41).await;
     drop(restarted);

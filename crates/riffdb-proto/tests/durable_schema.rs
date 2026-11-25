@@ -297,7 +297,8 @@ fn storage_source_import_and_type_inventory_is_exact() {
                     "riffdb/storage/v1/common.proto",
                     "riffdb/storage/v1/audit.proto",
                     "riffdb/storage/v1/primary_fence_v2.proto",
-                    "riffdb/storage/v1/changelog_history_state_v3.proto"
+                    "riffdb/storage/v1/changelog_history_state_v3.proto",
+                    "riffdb/storage/v1/source_inheritance_administration_v1.proto"
                 ]
             ),
             (
@@ -1703,6 +1704,7 @@ fn semantic_optional_wire_presence_is_exact() {
         "StoredPrimaryFenceAdministrationV1.approval_id",
         "StoredPrimaryFenceAdministrationV2.approval_id",
         "StoredPromotionAdministrationV2.approval_id",
+        "StoredPromotionAdministrationV2.incarnation_fact",
         "StoredPromotionAdministrationV1.approval_id",
         "StoredEventConsumerV1.checkpoint",
         "StoredEntityChainStateV1.entity_version",

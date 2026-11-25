@@ -912,7 +912,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "native_source_fresh.rs",
-        "ca37d69ee4f122479c4fe792587d1a4ebf88ca3262c408bb9b330944052108b3",
+        "71310d608634f05f1e7a5d2ca93f16d2ecbcf55d21ebfa6cc707dc3dc68c6a9c",
     ),
     (
         "source_usage_fresh.rs",

@@ -350,7 +350,7 @@ async fn scenario(profile: &str, abort: Option<&str>) {
         root.join("follower-backups"),
     )
     .unwrap();
-    let record = owner.discover_committed_promotion().unwrap().unwrap();
+    let record = super::support::current_promotion(&owner).unwrap();
     assert_eq!(record.attempt().selection(), Some(&selection));
     assert_eq!(
         record.attempt().request_id().as_bytes().as_slice(),

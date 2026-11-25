@@ -129,6 +129,8 @@ impl PreparedRestoreAnchor {
                 current.lineage().history_incarnation()
                     == riffdb_storage_api::HISTORY_INCARNATION_INITIAL
             }
+            // A promotion wrote this anchor, never a restore.
+            recipe::AnchorControlV1::Promotion { .. } => false,
         };
         if admitted {
             Ok(())
@@ -305,6 +307,9 @@ impl PreparedRestoreAnchor {
                     }
                     original_origin
                 }
+                // A promoted predecessor (ADR-0395 decision 3): the minting
+                // fact was checked against the anchor's incarnation by digest.
+                recipe::AnchorControlV1::Promotion { original_origin } => original_origin,
             }
         };
         let first = match frontier.administration() {

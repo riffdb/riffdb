@@ -3,24 +3,34 @@ use super::{
     AdministrationSequence, ApprovalId, CanonicalStoredEnvelopeV1, ChangelogLineageV3,
     DurableCodecError, EncodedPageItem, Failure, LeadershipEpochV1,
     MAX_REPLICATION_PROMOTION_STEPS_V1, PROMOTION_V2, Phase, PrimaryFenceSourceEvidenceV1,
-    Promotion, Receipt, ReplicationPromotionOperationId, Request, RequestId, Selection,
-    ServiceIngressKindV1, Step, audit_principal_from_proto, audit_principal_to_proto,
-    catalog_fencing_require_v3, catalog_fencing_v2_from_wire, catalog_fencing_v2_to_wire,
-    catalog_fencing_v3_digest, decode_message, decode_position, encode_message, encode_position,
-    fixed, history_from_wire, history_to_wire, require, timestamp_from_proto, timestamp_to_proto,
-    wire,
+    Promotion, PromotionIncarnationFactReferenceV1, Receipt, ReplicationPromotionOperationId,
+    Request, RequestId, Selection, ServiceIngressKindV1, Step, audit_principal_from_proto,
+    audit_principal_to_proto, catalog_fencing_require_v3, catalog_fencing_v2_from_wire,
+    catalog_fencing_v2_to_wire, catalog_fencing_v3_digest, decode_message, decode_position,
+    encode_message, encode_position, fixed, history_from_wire, history_to_wire, require,
+    timestamp_from_proto, timestamp_to_proto, wire,
 };
 
 /// Encodes a complete catalog-V3 cutover, preserving all prior semantic checks.
 pub fn encode_promotion_administration_v2(
     value: &Promotion,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    if value.inheritance_sequence().is_none() {
-        return Err(DurableCodecError::corrupt());
-    }
     let attempt = value.attempt();
     let selection = attempt.selection().ok_or_else(DurableCodecError::corrupt)?;
     let published = selection.published_lineage();
+    // ADR-0395 decision 3: an inheritance item exactly when the incarnation
+    // changes, and the minting-fact reference exactly when it does not.
+    let keeps_incarnation = published.history_incarnation()
+        == selection
+            .evidence()
+            .source_history()
+            .lineage()
+            .history_incarnation();
+    if value.inheritance_sequence().is_some() == keeps_incarnation
+        || value.incarnation_fact().is_some() != keeps_incarnation
+    {
+        return Err(DurableCodecError::corrupt());
+    }
     catalog_fencing_require_v3(published)?;
     catalog_fencing_require_v3(selection.evidence().source_history().lineage())?;
     catalog_fencing_require_v3(selection.evidence().fence().lineage())?;
@@ -57,6 +67,12 @@ pub fn encode_promotion_administration_v2(
             attempt_steps: steps,
             ingress: i32::from(value.ingress().tag()),
             published_catalog_digest: published.catalog_digest().to_vec(),
+            incarnation_fact: value.incarnation_fact().map(|reference| {
+                wire::stored_source_inheritance_administration_v1::OriginReference {
+                    administration_sequence: reference.administration_sequence().get(),
+                    canonical_envelope_digest: reference.canonical_envelope_digest().to_vec(),
+                }
+            }),
         },
     )
 }
@@ -133,12 +149,23 @@ pub fn decode_promotion_administration_v2(
             .ok()
             .and_then(ServiceIngressKindV1::from_tag)
             .ok_or_else(DurableCodecError::corrupt)?;
+        let incarnation_fact = value
+            .incarnation_fact
+            .map(|reference| {
+                Ok::<_, DurableCodecError>(PromotionIncarnationFactReferenceV1::new(
+                    AdministrationSequence::new(reference.administration_sequence)
+                        .ok_or_else(DurableCodecError::corrupt)?,
+                    fixed(reference.canonical_envelope_digest)?,
+                ))
+            })
+            .transpose()?;
         Promotion::from_catalog_bound_canonical_parts(
             AdministrationSequence::new(value.administration_sequence)
                 .ok_or_else(DurableCodecError::corrupt)?,
             attempt,
             timestamp_from_proto(require(value.timestamp)?)?,
             ingress,
+            incarnation_fact,
         )
         .map_err(|_| DurableCodecError::corrupt())
     })

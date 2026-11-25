@@ -129,7 +129,13 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         if matches!(placement, Placement::InitialCutover)
-            && before != crate::promotion_cutover::history(record)?
+            && before
+                != crate::promotion_cutover::history_in(
+                    record,
+                    &transaction
+                        .open_table(crate::layout::AUDIT)
+                        .map_err(table_error)?,
+                )?
         {
             return Err(corrupt());
         }

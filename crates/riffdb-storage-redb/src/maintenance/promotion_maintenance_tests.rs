@@ -101,8 +101,10 @@ fn promoted_backup_private_authorization_never_grants_source_open() {
     let sealed = stage.seal_after_validation(id).unwrap();
     // A refused writable engine open may still change backend bookkeeping.
     // Check that refusal after sealing, without presenting those changed bytes
-    // as the unchanged private authorization candidate.
-    assert!(crate::RedbStore::open(&path).is_err());
+    // as the unchanged private authorization candidate. A copy of a retired
+    // catalog V3 promotion opens as an ordinary source (ADR-0379
+    // consequences); the private authorization still grants nothing.
+    assert_eq!(crate::RedbStore::open(&path).is_ok(), crate::CATALOG_V3_LEG);
     drop(sealed);
 }
 
@@ -751,8 +753,12 @@ fn owned_materialization_preserves_promoted_backup_without_source_admission() {
     assert!(!scope.join("other-target.redb").exists());
     drop(closed);
     crate::maintenance::probe_restore_custody(&primary, false);
-    assert!(
-        crate::RedbStore::open(&primary).is_err(),
-        "a complete private proof cannot reconcile the promoted source's external authority"
+    // A copy of a retired catalog V3 promotion opens as an ordinary source
+    // (ADR-0379 consequences); otherwise the private proof cannot reconcile
+    // the promoted source's external authority.
+    assert_eq!(
+        crate::RedbStore::open(&primary).is_ok(),
+        crate::CATALOG_V3_LEG,
+        "only a retired promotion opens without its external authority"
     );
 }

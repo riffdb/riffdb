@@ -25,10 +25,10 @@ use crate::{
 use redb::{Durability, ReadTransaction, ReadableTable, WriteTransaction};
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N,
-    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2, AuthoritativeTransactionV3,
-    ChangelogAttributionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-    ReplicationAuthorityClassV1, ReplicationFollowerStateV3, ReplicationSourceHoldIdV1,
-    ReplicationTransferV1, proto_codec::*,
+    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3,
+    ChangelogHistoryStateV3, ChangelogLineageV3, ReplicationAuthorityClassV1,
+    ReplicationFollowerStateV3, ReplicationSourceHoldIdV1, ReplicationTransferV1, proto_codec::*,
 };
 
 impl RedbMaintenanceStorage {
@@ -442,6 +442,7 @@ static DEMOTION_JOURNAL_REPLAYS: std::sync::Mutex<Vec<std::path::PathBuf>> =
 /// A lossless switchover `Promotion` anchor receipt, checked from its bytes
 /// alone: no store state is needed to refuse a malformed or non-canonical one.
 struct SwitchoverAnchor {
+    record: riffdb_storage_api::StoredPromotionAdministrationV1,
     receipt: AuthoritativeTransactionV3,
     handoff: ChangelogHistoryPointV3,
     point: ChangelogHistoryPointV3,
@@ -449,7 +450,10 @@ struct SwitchoverAnchor {
 
 impl SwitchoverAnchor {
     fn decode(new_lineage: ChangelogLineageV3, encoded: &[u8]) -> Result<Self, StorageError> {
-        if new_lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest() {
+        let catalog = new_lineage.catalog_digest();
+        if catalog != AuthoritativeStateCatalogV2.digest()
+            && catalog != AuthoritativeStateCatalogV3.digest()
+        {
             return Err(corrupt());
         }
         let receipt = AuthoritativeTransactionV3::decode(encoded).map_err(|_| corrupt())?;
@@ -477,7 +481,7 @@ impl SwitchoverAnchor {
             .find_map(|mutation| {
                 mutation
                     .value()
-                    .and_then(|bytes| decode_promotion_administration_v1(bytes).ok())
+                    .and_then(|bytes| decode_promotion_administration(bytes).ok())
                     .map(|decoded| decoded.value().clone())
             })
             .ok_or_else(corrupt)?;
@@ -493,10 +497,37 @@ impl SwitchoverAnchor {
         }
         let point = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt())?;
         Ok(Self {
+            record,
             receipt,
             handoff,
             point,
         })
+    }
+
+    /// A catalog V3 switchover's field 17 must name the fact that minted the
+    /// incarnation, as this store's own retained Audit rows resolve it from
+    /// the source history's anchor (ADR-0395 decision 3); the decoded
+    /// reference alone confers nothing. Catalog V2 carries no reference.
+    fn verify_incarnation_fact(&self, read: &ReadTransaction) -> Result<(), StorageError> {
+        let selection = self.record.attempt().selection().ok_or_else(corrupt)?;
+        let source = selection.evidence().source_history();
+        if source.lineage().catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+            return Ok(());
+        }
+        let audit = read.open_table(AUDIT).map_err(table_error)?;
+        let fact = crate::native_source_fresh::inheritance::read_minting_fact(
+            &audit,
+            source.anchor(),
+            &riffdb_types::ProjectionSourceWorkingBudgetV1::new(),
+        )
+        .map_err(|_| corrupt())?;
+        if fact.database_id != source.lineage().database_id()
+            || fact.history_incarnation != source.lineage().history_incarnation()
+            || self.record.incarnation_fact() != Some(fact.reference)
+        {
+            return Err(corrupt());
+        }
+        Ok(())
     }
 
     /// The store's roots must be the predecessor epoch of `new_lineage` and
@@ -510,7 +541,7 @@ impl SwitchoverAnchor {
             || before.lineage().history_incarnation() != new_lineage.history_incarnation()
             || before.lineage().leadership_epoch().checked_next()
                 != Some(new_lineage.leadership_epoch())
-            || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
+            || before.lineage().catalog_digest() != new_lineage.catalog_digest()
             || self.handoff.sequence() > before.tail().sequence()
             || self.handoff.frontier().application() != before.tail().frontier().application()
         {
@@ -660,6 +691,7 @@ fn plan_demotion(
         return Err(corrupt());
     }
     anchor.admits(before, new_lineage)?;
+    anchor.verify_incarnation_fact(read)?;
     let tables = table_inventory(read)?;
     let handoff = anchor.handoff;
 
@@ -775,6 +807,7 @@ fn plan_anchor_advance(
     let before = crate::changelog_v3_roots::read_checkpoint_roots_for_registry_completion(read)?
         .ok_or_else(corrupt)?;
     anchor.admits(before, new_lineage)?;
+    anchor.verify_incarnation_fact(read)?;
     let tables = table_inventory(read)?;
     let handoff = anchor.handoff;
 

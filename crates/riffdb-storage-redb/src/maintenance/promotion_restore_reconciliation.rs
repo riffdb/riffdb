@@ -244,6 +244,14 @@ fn restore_history(read: &redb::ReadTransaction) -> Result<ChangelogHistoryState
     if crate::follower_lifecycle::is_attached(read)? {
         return Err(corrupt());
     }
+    if history.lineage().catalog_digest()
+        == riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+    {
+        // A catalog V3 Restore anchor is reconstructed from the exact
+        // inheritance fact its frontier names, through the sole restore
+        // recipe (ADR-0326 decisions 13 and 14).
+        return restore_history_v3(read, history);
+    }
     // The original anchor row may have been pruned. Reconstruct its canonical
     // empty Restore transaction from the retained lineage and covered frontier,
     // and require its exact hash and point instead of trusting a phase label.
@@ -262,6 +270,46 @@ fn restore_history(read: &redb::ReadTransaction) -> Result<ChangelogHistoryState
         history.lineage().catalog_digest(),
     )
     .map_err(|_| corrupt())?;
+    if ChangelogHistoryPointV3::from_receipt(&anchor).map_err(|_| corrupt())? != history.anchor() {
+        return Err(corrupt());
+    }
+    Ok(history)
+}
+
+fn restore_history_v3(
+    read: &redb::ReadTransaction,
+    history: ChangelogHistoryStateV3,
+) -> Result<ChangelogHistoryStateV3, StorageError> {
+    use crate::native_source_fresh::inheritance;
+    let administration = history
+        .anchor()
+        .frontier()
+        .administration()
+        .ok_or_else(corrupt)?;
+    let audit = read.open_table(crate::layout::AUDIT).map_err(table_error)?;
+    let encoded = audit
+        .get(crate::keys::encode_audit_key(administration).as_slice())
+        .map_err(|_| corrupt())?
+        .ok_or_else(corrupt)?;
+    if encoded.value().len() > inheritance::INHERITANCE_CAP {
+        return Err(corrupt());
+    }
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    let decoded = riffdb_storage_api::proto_codec::decode_source_inheritance_admitted_v1(
+        encoded.value(),
+        &budget,
+    )
+    .map_err(|_| corrupt())?;
+    let fact = decoded.value();
+    let parts = fact.parts();
+    if parts.administration_sequence != administration
+        || parts.successor_lineage != history.lineage()
+    {
+        return Err(corrupt());
+    }
+    // Only a Restore fact is admitted; the recipe refuses any other cause.
+    let anchor =
+        inheritance::restore_anchor_receipt(fact, encoded.value()).map_err(|_| corrupt())?;
     if ChangelogHistoryPointV3::from_receipt(&anchor).map_err(|_| corrupt())? != history.anchor() {
         return Err(corrupt());
     }

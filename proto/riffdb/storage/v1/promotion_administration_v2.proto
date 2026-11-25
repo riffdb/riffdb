@@ -4,6 +4,7 @@ import "riffdb/storage/v1/common.proto";
 import "riffdb/storage/v1/audit.proto";
 import "riffdb/storage/v1/primary_fence_v2.proto";
 import "riffdb/storage/v1/changelog_history_state_v3.proto";
+import "riffdb/storage/v1/source_inheritance_administration_v1.proto";
 
 // Proposed family 78/revision 2. Fence, source history and published catalog
 // agree exactly; the exclusive checked cutover alone grants authority.
@@ -24,4 +25,9 @@ message StoredPromotionAdministrationV2 {
   bytes attempt_steps = 14;
   ServiceIngressKindV1 ingress = 15;
   bytes published_catalog_digest = 16;
+  // ADR-0395 decision 3: required exactly when the published incarnation
+  // equals the source's (a lossless switchover), refused otherwise. It names
+  // the fact that minted the incarnation: the catalog origin or cut fact, or
+  // the inheritance fact of the restore or promotion that minted it.
+  optional StoredSourceInheritanceAdministrationV1.OriginReference incarnation_fact = 17;
 }

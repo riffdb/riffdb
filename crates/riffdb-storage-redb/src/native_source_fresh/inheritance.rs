@@ -193,12 +193,57 @@ pub(crate) fn restore_anchor_receipt(
     fact: &SourceInheritanceAdministrationV1,
     fact_encoded: &[u8],
 ) -> Result<AuthoritativeTransactionV3, StorageError> {
+    let parts = fact.parts();
+    if parts.cause != SourceInheritanceCauseV1::Restore {
+        return Err(value_error(()));
+    }
+    let administration = parts.administration_sequence;
+    let admin_before = scalar_result(encode_administration_sequence_allocator_v1(
+        AdministrationSequenceAllocator::Next(administration),
+    ))?;
+    let admin_after = scalar_result(encode_administration_sequence_allocator_v1(
+        administration
+            .checked_next()
+            .map_or(AdministrationSequenceAllocator::Exhausted, |next| {
+                AdministrationSequenceAllocator::Next(next)
+            }),
+    ))?;
+    let mut mutations = inheritance_anchor_mutations(fact, fact_encoded)?;
+    mutations.push(
+        AuthoritativeMutationV3::replace(
+            namespace(META_ADMINISTRATION_SEQUENCE)?,
+            META_ADMINISTRATION_SEQUENCE.as_bytes(),
+            &admin_before,
+            &admin_after,
+        )
+        .map_err(value_error)?,
+    );
+    mutations.sort_unstable_by(|left, right| {
+        (left.namespace(), left.key()).cmp(&(right.namespace(), right.key()))
+    });
+    AuthoritativeTransactionV3::new_for_catalog(
+        parts.anchor_binding,
+        ChangelogAttributionV3::RestoreAnchor,
+        mutations,
+        parts.successor_lineage.catalog_digest(),
+    )
+    .map_err(value_error)
+}
+
+/// The mutations every new-incarnation anchor carries for its inheritance fact
+/// (ADR-0326 decisions 13 to 15): the fact's Audit put, the incarnation stamp,
+/// the source allocator at `Next(1)` and, when the predecessor carries one
+/// naming another incarnation, the rebound retention watermark. Each preimage
+/// is the fact's exact predecessor scalar, which must name the predecessor
+/// lineage's incarnation. The administration allocator is the caller's, since
+/// restore allocates one item and promotion four. Unsorted.
+pub(crate) fn inheritance_anchor_mutations(
+    fact: &SourceInheritanceAdministrationV1,
+    fact_encoded: &[u8],
+) -> Result<Vec<AuthoritativeMutationV3>, StorageError> {
     use AuthoritativeNamespaceV1 as Old;
     let parts = fact.parts();
-    if parts.cause != SourceInheritanceCauseV1::Restore
-        || fact_encoded.is_empty()
-        || fact_encoded.len() > INHERITANCE_CAP
-    {
+    if fact_encoded.is_empty() || fact_encoded.len() > INHERITANCE_CAP {
         return Err(value_error(()));
     }
     let lineage = parts.successor_lineage;
@@ -230,17 +275,6 @@ pub(crate) fn restore_anchor_receipt(
     {
         return Err(value_error(()));
     }
-    let administration = parts.administration_sequence;
-    let admin_before = scalar_result(encode_administration_sequence_allocator_v1(
-        AdministrationSequenceAllocator::Next(administration),
-    ))?;
-    let admin_after = scalar_result(encode_administration_sequence_allocator_v1(
-        administration
-            .checked_next()
-            .map_or(AdministrationSequenceAllocator::Exhausted, |next| {
-                AdministrationSequenceAllocator::Next(next)
-            }),
-    ))?;
     let incarnation_after = scalar_result(encode_history_incarnation_v1(incarnation))?;
     let source_after = scalar_result(encode_projection_checkpoint_ordinal_allocator_v1(
         &ProjectionCheckpointOrdinalAllocatorV1::initial(incarnation).map_err(value_error)?,
@@ -249,12 +283,7 @@ pub(crate) fn restore_anchor_receipt(
         AuthoritativeMutationV3::replace(namespace(key)?, key.as_bytes(), before, after)
             .map_err(value_error)
     };
-    let mut mutations = Vec::with_capacity(5);
-    mutations.push(replace(
-        META_ADMINISTRATION_SEQUENCE,
-        &admin_before,
-        &admin_after,
-    )?);
+    let mut mutations = Vec::with_capacity(9);
     mutations.push(replace(
         META_HISTORY_INCARNATION,
         incarnation_before.as_bytes(),
@@ -274,36 +303,221 @@ pub(crate) fn restore_anchor_receipt(
             &after,
         )?);
     }
-    let audit_key = crate::keys::encode_audit_key(administration);
+    let audit_key = crate::keys::encode_audit_key(parts.administration_sequence);
     mutations.push(
         AuthoritativeMutationV3::put(Old::Audit, audit_key.as_slice(), None, fact_encoded)
             .map_err(value_error)?,
     );
-    mutations.sort_unstable_by(|left, right| {
-        (left.namespace(), left.key()).cmp(&(right.namespace(), right.key()))
-    });
-    AuthoritativeTransactionV3::new_for_catalog(
-        parts.anchor_binding,
-        ChangelogAttributionV3::RestoreAnchor,
-        mutations,
-        lineage.catalog_digest(),
-    )
-    .map_err(value_error)
+    Ok(mutations)
+}
+
+const PROMOTION_SELECTION_DOMAIN: &[u8] = b"riffdb/source-inheritance-selection/promotion/v1";
+
+/// Fixed commitment to the immutable promotion selection a failover consumed
+/// (ADR-0326 decision 11): the exact authenticated fence record, the drained
+/// applied point, the source history, the published lineage and the RPO, all
+/// of which the external attempt fixed before any mutation. It carries no
+/// wall-clock time, path or external receipt bytes, so a retry reconstructs
+/// the same commitment.
+pub(crate) fn promotion_selection_commitment(
+    selection: &ReplicationPromotionSelectionV1,
+) -> Result<SourceInheritanceSelectionCommitmentV1, StorageError> {
+    let fence = selection
+        .evidence()
+        .encode_fence_record()
+        .map_err(value_error)?;
+    let history = encode_changelog_history_state_v3(selection.evidence().source_history())
+        .map_err(codec_error)?;
+    let applied = selection.applied();
+    let published = selection.published_lineage();
+    let mut hash = Sha256::new();
+    hash.update(PROMOTION_SELECTION_DOMAIN);
+    hash.update([0]);
+    hash.update([2]); // Promotion cause.
+    hash.update(selection.request().operation_id().as_bytes());
+    for bytes in [fence.as_slice(), history.as_bytes()] {
+        hash.update(
+            u64::try_from(bytes.len())
+                .map_err(value_error)?
+                .to_be_bytes(),
+        );
+        hash.update(bytes);
+    }
+    hash.update(applied.sequence().get().to_be_bytes());
+    hash.update(applied.history_hash());
+    hash.update(
+        applied
+            .frontier()
+            .application()
+            .map_or(0, |sequence| sequence.get())
+            .to_be_bytes(),
+    );
+    hash.update(
+        applied
+            .frontier()
+            .administration()
+            .map_or(0, AdministrationSequence::get)
+            .to_be_bytes(),
+    );
+    hash.update(published.history_incarnation().to_be_bytes());
+    hash.update(published.leadership_epoch().get().to_be_bytes());
+    hash.update(selection.application_rpo().to_be_bytes());
+    Ok(SourceInheritanceSelectionCommitmentV1::from_bytes(
+        hash.finalize().into(),
+    ))
+}
+
+/// The fact that minted the incarnation of a catalog V3 anchor, found from the
+/// anchor alone (ADR-0395 decision 3): the catalog origin or cut fact, or the
+/// inheritance fact of the restore or promotion that minted it.
+pub(crate) struct MintingFactV1 {
+    /// The fixed reference a switchover control record carries in field 17.
+    pub(crate) reference: PromotionIncarnationFactReferenceV1,
+    /// The original catalog-origin fact the minting fact names or is.
+    pub(crate) original_origin: NativeCatalogOriginReferenceV1,
+    /// The database and incarnation the minting fact created; a switchover
+    /// keeps them under a later epoch.
+    pub(crate) database_id: riffdb_types::DatabaseId,
+    pub(crate) history_incarnation: u64,
+}
+
+/// Resolves the minting fact of `anchor`'s incarnation with at most four point
+/// reads, however many switchovers preceded it: the row the anchor's frontier
+/// names is a catalog origin or an inheritance fact, which is itself the
+/// minting fact, or a promotion's success row, whose control record is the
+/// row before it and names the fact (a failover's own inheritance fact, or a
+/// switchover's copied field 17). Every named fact is read and checked by its
+/// exact digest; the original origin is verified the same way. A decoded
+/// reference alone confers nothing. Grants no source authority.
+pub(crate) fn read_minting_fact(
+    audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    anchor: ChangelogHistoryPointV3,
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<MintingFactV1, StorageError> {
+    let administration = anchor
+        .frontier()
+        .administration()
+        .ok_or_else(|| value_error(()))?;
+    let row = |sequence: AdministrationSequence| -> Result<Vec<u8>, StorageError> {
+        let encoded = audit
+            .get(crate::keys::encode_audit_key(sequence).as_slice())
+            .map_err(precommit_storage_error)?
+            .ok_or_else(|| value_error(()))?;
+        if encoded.value().len() > INHERITANCE_CAP {
+            return Err(value_error(()));
+        }
+        Ok(encoded.value().to_vec())
+    };
+    let named = row(administration)?;
+    let fact = match riffdb_proto::envelope::inspect_readable_record_role_v1(&named) {
+        Ok(
+            "riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
+            | "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1",
+        ) => minting_fact_at(administration, &named, budget)?,
+        _ => {
+            // A promotion anchor covers exactly through its success row.
+            let control_sequence = AdministrationSequence::new(administration.get() - 1)
+                .ok_or_else(|| value_error(()))?;
+            let control = crate::promotion_cutover::decode_control(&row(control_sequence)?)?
+                .ok_or_else(|| value_error(()))?;
+            let selection = control
+                .attempt()
+                .selection()
+                .ok_or_else(|| value_error(()))?;
+            if control.succeeded_sequence() != administration
+                || selection.published_lineage().catalog_digest()
+                    != AuthoritativeStateCatalogV3.digest()
+            {
+                return Err(value_error(()));
+            }
+            let (sequence, expected) =
+                match (control.incarnation_fact(), control.inheritance_sequence()) {
+                    (Some(reference), None) => (
+                        reference.administration_sequence(),
+                        Some(reference.canonical_envelope_digest()),
+                    ),
+                    (None, Some(inheritance)) => (inheritance, None),
+                    _ => return Err(value_error(())),
+                };
+            let encoded = row(sequence)?;
+            let fact = minting_fact_at(sequence, &encoded, budget)?;
+            if expected.is_some_and(|digest| digest != fact.reference.canonical_envelope_digest()) {
+                return Err(value_error(()));
+            }
+            let published = selection.published_lineage();
+            if fact.database_id != published.database_id()
+                || fact.history_incarnation != published.history_incarnation()
+            {
+                return Err(value_error(()));
+            }
+            fact
+        }
+    };
+    verify_original_origin(audit, fact.original_origin, budget)?;
+    Ok(fact)
+}
+
+/// Decodes the catalog fact `encoded` at `sequence` as a minting fact.
+fn minting_fact_at(
+    sequence: AdministrationSequence,
+    encoded: &[u8],
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<MintingFactV1, StorageError> {
+    let digest: [u8; 32] = Sha256::digest(encoded).into();
+    let decoded = decode_native_control_audit_admitted_v1(encoded, budget)
+        .map_err(source_decode_error)?
+        .ok_or_else(|| value_error(()))?;
+    let fact = match decoded.value() {
+        StoredAdministrationAuditRecordV1::NativeCatalogTransition(origin) => {
+            let parts = origin.value().parts();
+            if origin.administration_sequence() != sequence {
+                return Err(value_error(()));
+            }
+            MintingFactV1 {
+                reference: PromotionIncarnationFactReferenceV1::new(sequence, digest),
+                original_origin: NativeCatalogOriginReferenceV1::new(
+                    sequence,
+                    NativeCatalogOriginEnvelopeDigestV1::from_bytes(digest),
+                ),
+                database_id: parts.database_id,
+                history_incarnation: parts.publication_binding.history_incarnation,
+            }
+        }
+        StoredAdministrationAuditRecordV1::SourceInheritance(inheritance) => {
+            let parts = inheritance.value().parts();
+            if parts.administration_sequence != sequence {
+                return Err(value_error(()));
+            }
+            MintingFactV1 {
+                reference: PromotionIncarnationFactReferenceV1::new(sequence, digest),
+                original_origin: parts.original_origin,
+                database_id: parts.successor_lineage.database_id(),
+                history_incarnation: parts.successor_lineage.history_incarnation(),
+            }
+        }
+        _ => return Err(value_error(())),
+    };
+    Ok(fact)
 }
 
 /// What a catalog V3 anchor control row names: the original catalog origin
-/// itself, or an inheritance fact that carries a reference to it.
+/// itself, an inheritance fact that carries a reference to it, or a
+/// promotion's success row, whose minting fact carries or is that reference.
 pub(crate) enum AnchorControlV1 {
     Origin(NativeCatalogOriginReferenceV1),
     Inheritance {
         original_origin: NativeCatalogOriginReferenceV1,
         successor_lineage: ChangelogLineageV3,
     },
+    Promotion {
+        original_origin: NativeCatalogOriginReferenceV1,
+    },
 }
 
 /// Classifies the control row at a V3 anchor's administration frontier and
 /// verifies the original origin row it names by exact digest. Bounded: two
-/// Audit rows. Grants no source authority.
+/// Audit rows, or for a promotion anchor the minting-fact walk of
+/// [`read_minting_fact`]. Grants no source authority.
 pub(crate) fn read_anchor_control(
     audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
     anchor: ChangelogHistoryPointV3,
@@ -320,6 +534,17 @@ pub(crate) fn read_anchor_control(
         .ok_or_else(|| value_error(()))?;
     if encoded.value().len() > INHERITANCE_CAP {
         return Err(value_error(()));
+    }
+    if !matches!(
+        riffdb_proto::envelope::inspect_readable_record_role_v1(encoded.value()),
+        Ok("riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
+            | "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1")
+    ) {
+        drop(encoded);
+        let minted = read_minting_fact(audit, anchor, budget)?;
+        return Ok(AnchorControlV1::Promotion {
+            original_origin: minted.original_origin,
+        });
     }
     let decoded = decode_native_control_audit_admitted_v1(encoded.value(), budget)
         .map_err(source_decode_error)?
@@ -353,7 +578,8 @@ pub(crate) fn read_anchor_control(
         AnchorControlV1::Origin(reference) => *reference,
         AnchorControlV1::Inheritance {
             original_origin, ..
-        } => *original_origin,
+        }
+        | AnchorControlV1::Promotion { original_origin } => *original_origin,
     };
     verify_original_origin(audit, original, budget)?;
     Ok(control)

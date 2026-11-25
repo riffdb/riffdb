@@ -35,18 +35,34 @@ fn pending(history: ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1 {
             Some(AdministrationSequence::first()),
         ),
     );
-    let fence = StoredPrimaryFenceAdministrationV1::new(
-        AdministrationSequence::new(2).unwrap(),
-        Timestamp::new(1234, 0).unwrap(),
-        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10]).unwrap(),
-        RequestId::from_unix_milliseconds_and_random(1234, [4; 10]).unwrap(),
-        principal.clone(),
-        None,
-        target,
-        history.anchor().sequence(),
-        observed,
-    )
-    .unwrap();
+    // The fence binds the store's own catalog: V2 on the default leg, V3 on
+    // the catalog V3 leg.
+    macro_rules! fence {
+        ($constructor:path $(, $lineage:expr)?) => {
+            $constructor(
+                $($lineage,)?
+                AdministrationSequence::new(2).unwrap(),
+                Timestamp::new(1234, 0).unwrap(),
+                ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10])
+                    .unwrap(),
+                RequestId::from_unix_milliseconds_and_random(1234, [4; 10]).unwrap(),
+                principal.clone(),
+                None,
+                target,
+                history.anchor().sequence(),
+                observed,
+            )
+            .unwrap()
+        };
+    }
+    let fence = if lineage.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
+        fence!(
+            StoredPrimaryFenceAdministrationV1::new_catalog_bound,
+            lineage
+        )
+    } else {
+        fence!(StoredPrimaryFenceAdministrationV1::new)
+    };
     let fenced = ChangelogHistoryPointV3::new(
         observed.sequence().checked_next().unwrap(),
         [5; 32],
@@ -195,7 +211,12 @@ fn promotion_cutover_atomically_stamps_lineage_audit_and_complete_anchor() {
             .iter()
             .filter(|m| m.namespace() == AuthoritativeNamespaceV1::Audit)
             .count(),
-        3
+        // A catalog V3 failover also writes its inheritance fact first.
+        if record.inheritance_sequence().is_some() {
+            4
+        } else {
+            3
+        }
     );
     let audit = read.open_table(crate::layout::AUDIT).unwrap();
     let control = audit
@@ -394,7 +415,8 @@ fn promotion_audit_binding_survives_physical_anchor_reclamation() {
     let (path, mut owner, record, _) = fixture(&scope);
     owner.apply_promotion_cutover(&record).unwrap();
     let database = redb::Database::open(&path).unwrap();
-    let original = crate::promotion_cutover::history(&record).unwrap();
+    let original =
+        crate::promotion_cutover::stored_history(&database.begin_read().unwrap(), &record);
     // An isolated valid later no-op receipt and reclamation preserve the original
     // anchor hash. Production reclamation still has its independent hold checks.
     let receipt = AuthoritativeTransactionV3::new_for_catalog(
@@ -475,7 +497,7 @@ fn promotion_audit_binding_survives_physical_anchor_reclamation() {
         audit
             .insert(
                 crate::keys::encode_audit_key(changed.administration_sequence()).as_slice(),
-                proto_codec::encode_promotion_administration_v1(&changed)
+                proto_codec::encode_promotion_administration(&changed)
                     .unwrap()
                     .as_bytes(),
             )

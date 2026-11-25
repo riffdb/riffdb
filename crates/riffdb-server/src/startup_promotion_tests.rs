@@ -40,18 +40,34 @@ fn pending(history: ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1 {
             Some(AdministrationSequence::first()),
         ),
     );
-    let fence = StoredPrimaryFenceAdministrationV1::new(
-        AdministrationSequence::new(2).unwrap(),
-        Timestamp::new(1234, 0).unwrap(),
-        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10]).unwrap(),
-        RequestId::from_unix_milliseconds_and_random(1234, [4; 10]).unwrap(),
-        principal.clone(),
-        None,
-        target,
-        history.anchor().sequence(),
-        observed,
-    )
-    .unwrap();
+    // The fence binds the store's own catalog: V2 on the default leg, V3 on
+    // the catalog V3 leg.
+    macro_rules! fence {
+        ($constructor:path $(, $lineage:expr)?) => {
+            $constructor(
+                $($lineage,)?
+                AdministrationSequence::new(2).unwrap(),
+                Timestamp::new(1234, 0).unwrap(),
+                ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10])
+                    .unwrap(),
+                RequestId::from_unix_milliseconds_and_random(1234, [4; 10]).unwrap(),
+                principal.clone(),
+                None,
+                target,
+                history.anchor().sequence(),
+                observed,
+            )
+            .unwrap()
+        };
+    }
+    let fence = if lineage.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
+        fence!(
+            StoredPrimaryFenceAdministrationV1::new_catalog_bound,
+            lineage
+        )
+    } else {
+        fence!(StoredPrimaryFenceAdministrationV1::new)
+    };
     let fenced = ChangelogHistoryPointV3::new(
         observed.sequence().checked_next().unwrap(),
         [5; 32],
@@ -224,9 +240,13 @@ fn promoted_startup_joins_ordinary_proofs_and_seeds_the_new_lineage() {
             drop(snapshot);
             drop(publications);
             drop(checked);
-            assert!(
-                RedbStore::open(owner.configured_database_file()).is_err(),
-                "ordinary open must still require exact promotion reconciliation"
+            // Catalog V2 keeps requiring exact promotion reconciliation;
+            // catalog V3 retired the promotion as its last step, so the
+            // ordinary open admits the store (ADR-0379 decisions 4 and 5).
+            assert_eq!(
+                RedbStore::open(owner.configured_database_file()).is_ok(),
+                riffdb_storage_redb::CATALOG_V3_LEG,
+                "only a retired promotion opens without reconciliation"
             );
         }
     }

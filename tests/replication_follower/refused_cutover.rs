@@ -467,8 +467,18 @@ fn lossless_anchor(fixture: &Fixture, fenced: &Fenced) -> Anchor {
             ReplicationPromotionPhaseV1::CutoverPending,
         ))
         .unwrap();
-    let record =
-        StoredPromotionAdministrationV1::new(attempt, now(), ServiceIngressKindV1::Grpc).unwrap();
+    drop(receipts);
+    drop(snapshot);
+    drop(ports);
+    // The native owner derives the record: on catalog V3 a switchover carries
+    // a reference to the fact that minted its incarnation (ADR-0395).
+    let record = RedbMaintenanceStorage::open_for_promotion_recovery(
+        copy.path().join("primary.redb"),
+        copy.path().join("backups"),
+    )
+    .unwrap()
+    .promotion_record(attempt, now(), ServiceIngressKindV1::Grpc)
+    .unwrap();
     let (_, receipt) =
         riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record).unwrap();
     Anchor {

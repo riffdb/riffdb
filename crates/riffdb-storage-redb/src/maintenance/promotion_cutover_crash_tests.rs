@@ -63,7 +63,7 @@ fn promotion_cutover_process_crashes_keep_one_complete_lineage_and_pending_recei
         assert_eq!(
             after,
             if edge == "committed" {
-                crate::promotion_cutover::history(&record).unwrap()
+                crate::promotion_cutover::stored_history(&database.begin_read().unwrap(), &record)
             } else {
                 before
             }
@@ -89,10 +89,10 @@ fn promotion_cutover_process_crashes_keep_one_complete_lineage_and_pending_recei
         std::fs::remove_dir_all(scope.join("backups/.maintenance/replication_promotion")).unwrap();
         assert!(crate::RedbStore::open(&path).is_err());
         let database = redb::Database::open(&path).unwrap();
+        let read = database.begin_read().unwrap();
         assert_eq!(
-            crate::changelog_v3_roots::validate_retained_history(&database.begin_read().unwrap())
-                .unwrap(),
-            Some(crate::promotion_cutover::history(&record).unwrap())
+            crate::changelog_v3_roots::validate_retained_history(&read).unwrap(),
+            Some(crate::promotion_cutover::stored_history(&read, &record))
         );
     }
 }

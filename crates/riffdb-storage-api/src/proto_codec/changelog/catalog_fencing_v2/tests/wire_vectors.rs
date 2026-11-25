@@ -25,6 +25,11 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "promotion",
             encode_promotion_administration_v2(&promotion(false)).unwrap(),
         ),
+        // ADR-0395 decision 4: the one revision-2 switchover vector.
+        (
+            "promotion-switchover",
+            encode_promotion_administration_v2(&switchover(false)).unwrap(),
+        ),
     ];
     fn hex(bytes: &[u8]) -> String {
         let mut result = String::with_capacity(bytes.len() * 2);
@@ -64,6 +69,10 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "promotion" => assert_eq!(
                 decode_promotion_administration(&legacy).unwrap().value(),
                 &promotion(false)
+            ),
+            "promotion-switchover" => assert_eq!(
+                decode_promotion_administration(&legacy).unwrap().value(),
+                &switchover(false)
             ),
             _ => unreachable!("closed synthetic case inventory"),
         }

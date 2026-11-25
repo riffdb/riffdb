@@ -221,7 +221,7 @@ fn verify_retry_audit(fixture: &Fixture, receipt: &v1::FollowerPromotionReceipt)
         path.parent().unwrap().join("follower-backups"),
     )
     .unwrap();
-    let record = owner.discover_committed_promotion().unwrap().unwrap();
+    let record = super::support::current_promotion(&owner).unwrap();
     let before = owner.promotion_receipts().unwrap();
     assert_eq!(
         before.receipts().len(),

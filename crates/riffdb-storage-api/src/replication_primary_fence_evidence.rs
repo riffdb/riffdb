@@ -99,17 +99,34 @@ impl PrimaryFenceSourceEvidenceV1 {
                     .ok_or(StorageValueError::SizeOverflow)?,
             ),
         };
-        let fence = StoredPrimaryFenceAdministrationV1::new(
-            next_administration,
-            timestamp,
-            request.fence_operation_id(),
-            request_id,
-            principal,
-            None,
-            request.target(),
-            request.generation(),
-            observed,
-        )?;
+        // The synthesized fence binds the follower's own catalog: a catalog V3
+        // lineage takes the catalog-bound record (ADR-0384 decision 5).
+        let fence = if lineage.catalog_digest() == crate::AuthoritativeStateCatalogV3.digest() {
+            StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+                lineage,
+                next_administration,
+                timestamp,
+                request.fence_operation_id(),
+                request_id,
+                principal,
+                None,
+                request.target(),
+                request.generation(),
+                observed,
+            )?
+        } else {
+            StoredPrimaryFenceAdministrationV1::new(
+                next_administration,
+                timestamp,
+                request.fence_operation_id(),
+                request_id,
+                principal,
+                None,
+                request.target(),
+                request.generation(),
+                observed,
+            )?
+        };
         let synthetic_tail = ChangelogHistoryPointV3::new(
             observed
                 .sequence()

@@ -1,7 +1,7 @@
 //! Exact committed recovery. No path here can perform a new promotion cutover.
 use super::*;
 use crate::error::{codec_error, precommit_storage_error, table_error, transaction_error};
-use crate::promotion_cutover::{corrupt, history, validate_record};
+use crate::promotion_cutover::{corrupt, history_in, validate_record};
 use redb::ReadableDatabase;
 use riffdb_storage_api::{
     ChangelogPublicationPort, ReplicationPromotionPhaseV1 as Phase,
@@ -188,7 +188,12 @@ impl PromotionValidationBinding {
         };
         let binding = Self { record };
         binding.validate(read)?;
-        let lineage = history(&binding.record)?.lineage();
+        let lineage = binding
+            .record
+            .attempt()
+            .selection()
+            .ok_or_else(corrupt)?
+            .published_lineage();
         if manifest.database_id() != lineage.database_id()
             || manifest.history_incarnation() != Some(lineage.history_incarnation())
         {
@@ -216,7 +221,7 @@ impl PromotionValidationBinding {
     pub(crate) fn validate(&self, read: &redb::ReadTransaction) -> Result<(), StorageError> {
         let retained =
             crate::changelog_v3_roots::read_checkpoint_roots(read)?.ok_or_else(corrupt)?;
-        let expected = history(&self.record)?;
+        let expected = self.history(read)?;
         if retained.lineage() != expected.lineage()
             || retained.anchor() != expected.anchor()
             || crate::follower_lifecycle::is_attached(read)?
@@ -229,7 +234,8 @@ impl PromotionValidationBinding {
             return Err(corrupt());
         }
         let audit = read.open_table(crate::layout::AUDIT).map_err(table_error)?;
-        let encoded = encode_promotion_administration_v1(&self.record).map_err(codec_error)?;
+        // Catalog V2 writes promotion revision 1 and catalog V3 revision 2.
+        let encoded = encode_promotion_administration(&self.record).map_err(codec_error)?;
         if audit
             .get(crate::keys::encode_audit_key(self.record.administration_sequence()).as_slice())
             .map_err(precommit_storage_error)?
@@ -252,9 +258,20 @@ impl PromotionValidationBinding {
         )
     }
 
+    /// The initial history state of this promotion's anchor, reconstructed
+    /// from the store's retained Audit rows (a catalog V3 promotion that mints
+    /// an incarnation needs its inheritance fact).
+    pub(crate) fn history(
+        &self,
+        read: &redb::ReadTransaction,
+    ) -> Result<riffdb_storage_api::ChangelogHistoryStateV3, StorageError> {
+        let audit = read.open_table(crate::layout::AUDIT).map_err(table_error)?;
+        history_in(&self.record, &audit)
+    }
+
     fn require_initial_cutover(&self, read: &redb::ReadTransaction) -> Result<(), StorageError> {
         self.validate(read)?;
-        if crate::changelog_v3_roots::read_checkpoint_roots(read)? != Some(history(&self.record)?) {
+        if crate::changelog_v3_roots::read_checkpoint_roots(read)? != Some(self.history(read)?) {
             return Err(corrupt());
         }
         let meta = read.open_table(crate::layout::META).map_err(table_error)?;
@@ -550,6 +567,14 @@ impl RedbMaintenanceStorage {
     /// then durably publishes the remaining external phases. A succeeded retry
     /// checks the original authority and preserves subsequent source history.
     ///
+    /// On catalog V3 the retirement is the last step of promotion (`ADR-0379`
+    /// decision 4): an unretired promotion is always validated completely in
+    /// this process, even when its receipt already reads `Succeeded`, then
+    /// retired while its roots are still exactly the initial cutover state,
+    /// and the store is opened through the retired promotion's ordinary
+    /// source open. A crash between the `Succeeded` receipt and the retirement
+    /// therefore revalidates and retires on the next start.
+    ///
     /// The returned store remains dormant: server composition must complete its
     /// normal catalog/structural proof join before acquiring operational ports.
     pub fn reconcile_committed_promotion(
@@ -569,6 +594,28 @@ impl RedbMaintenanceStorage {
         let binding = Arc::new(PromotionValidationBinding {
             record: record.clone(),
         });
+        let retires = record
+            .attempt()
+            .selection()
+            .ok_or_else(corrupt)?
+            .published_lineage()
+            .catalog_digest()
+            == riffdb_storage_api::AuthoritativeStateCatalogV3.digest();
+        let validates = retires || attempt.phase() != Phase::Succeeded;
+        // A retry over a catalog V3 promotion that already holds its exact
+        // retirement takes the retired join and the ordinary source open, as
+        // every later start does; it never validates or retires again.
+        if retires && let PromotionDiscoveryV1::Retired(retired) = self.discover_promotion()? {
+            if retired.control() != record {
+                return Err(corrupt());
+            }
+            let joined = self.join_retired(*retired)?;
+            if joined.receipt != RetiredPromotionReceiptV1::Present {
+                self.reconciled_promotion = None;
+                return Err(corrupt());
+            }
+            return self.open_retired_promotion_source(profile, publication);
+        }
         // Every refusal of the authority join is decided on the store as found,
         // before the marker advance or any receipt write, so a refused start
         // leaves the store and its siblings exactly as they were.
@@ -583,7 +630,7 @@ impl RedbMaintenanceStorage {
                     &read,
                 );
                 binding.validate(&read)?;
-                if attempt.phase() != Phase::Succeeded {
+                if validates {
                     binding.require_initial_cutover(&read)?;
                     for path in [
                         crate::journal::journal_path(&self.database_file),
@@ -608,7 +655,7 @@ impl RedbMaintenanceStorage {
             self.persist_promotion_receipt(&attempt)?;
         }
         edge("committed-receipt");
-        if attempt.phase() != Phase::Succeeded {
+        if validates {
             // A decoded Validated phase is never substituted for a new complete
             // walk after interruption. No journal or local writer exists here.
             crate::startup::validate_committed_promotion(
@@ -628,9 +675,11 @@ impl RedbMaintenanceStorage {
                 self.persist_promotion_receipt(&attempt)?;
             }
             edge("validated-receipt");
-            attempt
-                .advance(Step::Phase(Phase::Succeeded))
-                .map_err(value_error)?;
+            if attempt.phase() != Phase::Succeeded {
+                attempt
+                    .advance(Step::Phase(Phase::Succeeded))
+                    .map_err(value_error)?;
+            }
         }
         // Re-establish file and parent durability for an uncertain identical
         // publication too, before constructing a source-capable store.
@@ -638,6 +687,26 @@ impl RedbMaintenanceStorage {
         self.verify_promotion_files(&file, &marker)?;
         edge("succeeded-receipt");
         cancelled(&cancellation)?;
+        if retires {
+            // The complete source validation above passed in this process,
+            // under this exclusive owner, on the initial cutover roots.
+            self.retire_validated_promotion(super::ValidatedPromotionSourceV1 {
+                record: record.clone(),
+            })?;
+            self.verify_promotion_files(&file, &marker)?;
+            edge("retired");
+            drop((file, marker));
+            let joined = self.join_retired_promotion()?.ok_or_else(corrupt)?;
+            if joined.promotion.control() != record
+                || joined.receipt != RetiredPromotionReceiptV1::Present
+            {
+                self.reconciled_promotion = None;
+                return Err(corrupt());
+            }
+            let store = self.open_retired_promotion_source(profile, publication)?;
+            edge("source-opened");
+            return Ok(store);
+        }
         let store = crate::RedbStore::open_reconciled_promotion(
             &self.database_file,
             &file,
@@ -711,7 +780,8 @@ fn cancelled(cancellation: &AtomicBool) -> Result<(), StorageError> {
 }
 
 fn edge(_name: &str) {
-    #[cfg(test)]
+    // Process cuts for real-daemon tests too (ADR-0379 decision 10, PRT-002).
+    #[cfg(any(test, feature = "test-fixtures"))]
     if std::env::var("RIFFDB_PROMOTION_RECONCILIATION_CRASH_EDGE")
         .ok()
         .as_deref()

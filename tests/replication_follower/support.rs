@@ -55,6 +55,9 @@ pub(super) struct Fixture {
     follower: ReservedPort,
     /// Further follower daemons, by name, for multi-voter clusters.
     peers: Vec<(String, ReservedPort)>,
+    /// Each node's store in its own data directory, so per-directory runtime
+    /// role state (`replication-role-state-v1.json`) is never shared.
+    node_directories: bool,
 }
 
 impl Fixture {
@@ -65,6 +68,20 @@ impl Fixture {
     /// A fixture with the primary, the follower and one further follower
     /// daemon per name in `peers`, each on its own reserved port.
     pub(super) fn with_peers(peers: &[&str]) -> Self {
+        Self::build(peers, false)
+    }
+
+    /// A two-node fixture whose nodes keep separate data directories, as real
+    /// deployments do, for drills that persist runtime roles on both nodes.
+    #[cfg_attr(
+        not(riffdb_catalog_v3_leg),
+        allow(dead_code, reason = "the switchover drill runs on catalog V3")
+    )]
+    pub(super) fn with_node_directories(peers: &[&str]) -> Self {
+        Self::build(peers, true)
+    }
+
+    fn build(peers: &[&str], node_directories: bool) -> Self {
         let root = ScratchDir::new("replication-process").unwrap();
         let reservation_root = root
             .path()
@@ -93,6 +110,7 @@ impl Fixture {
             primary,
             follower,
             peers,
+            node_directories,
         };
         for (name, bytes) in [
             ("capability.keys", CAPABILITY_KEYS),
@@ -119,6 +137,9 @@ impl Fixture {
             .chain(fixture.peers.iter().map(|(name, _)| name.as_str()))
             .collect::<Vec<_>>();
         for name in names {
+            if node_directories {
+                fs::create_dir(fixture.root.path().join(name)).unwrap();
+            }
             fs::create_dir(fixture.root.path().join(format!("{name}-backups"))).unwrap();
             fs::write(fixture.config(name), fixture.document(name)).unwrap();
         }
@@ -151,6 +172,9 @@ impl Fixture {
     }
 
     pub(super) fn database(&self, name: &str) -> PathBuf {
+        if self.node_directories {
+            return self.root.path().join(name).join(format!("{name}.redb"));
+        }
         self.root.path().join(format!("{name}.redb"))
     }
 
@@ -291,7 +315,7 @@ hold_id = {hold_hex:?}
     }
 
     pub(super) fn start(&self, name: &str, mode: Option<&str>) -> ChildProcessController {
-        self.start_binary(Path::new(env!("CARGO_BIN_EXE_riffdbd")), name, mode)
+        self.start_with_env(name, mode, &[])
     }
 
     /// [`Self::start`] with `binary`, such as a pinned earlier `riffdbd`.
@@ -301,7 +325,33 @@ hold_id = {hold_hex:?}
         name: &str,
         mode: Option<&str>,
     ) -> ChildProcessController {
-        let process = self.spawn_binary(binary, name, mode);
+        self.start_binary_with_env(binary, name, mode, &[])
+    }
+
+    /// Starts node `name` with the given extra environment and waits for
+    /// ordinary readiness.
+    pub(super) fn start_with_env(
+        &self,
+        name: &str,
+        mode: Option<&str>,
+        environment: &[(&str, &str)],
+    ) -> ChildProcessController {
+        self.start_binary_with_env(
+            Path::new(env!("CARGO_BIN_EXE_riffdbd")),
+            name,
+            mode,
+            environment,
+        )
+    }
+
+    fn start_binary_with_env(
+        &self,
+        binary: &Path,
+        name: &str,
+        mode: Option<&str>,
+        environment: &[(&str, &str)],
+    ) -> ChildProcessController {
+        let process = self.spawn_binary(binary, name, mode, environment);
         // Debug recovery on hosted runners can exceed 30s after a populated
         // primary is killed. This bounds fixture startup, not a product SLA.
         let readiness = process
@@ -339,7 +389,23 @@ hold_id = {hold_hex:?}
     }
 
     pub(super) fn spawn(&self, name: &str, mode: Option<&str>) -> ChildProcessController {
-        self.spawn_binary(Path::new(env!("CARGO_BIN_EXE_riffdbd")), name, mode)
+        self.spawn_with_env(name, mode, &[])
+    }
+
+    /// Spawns node `name` with the given extra environment, such as a
+    /// test-fixtures crash edge.
+    pub(super) fn spawn_with_env(
+        &self,
+        name: &str,
+        mode: Option<&str>,
+        environment: &[(&str, &str)],
+    ) -> ChildProcessController {
+        self.spawn_binary(
+            Path::new(env!("CARGO_BIN_EXE_riffdbd")),
+            name,
+            mode,
+            environment,
+        )
     }
 
     fn spawn_binary(
@@ -347,6 +413,7 @@ hold_id = {hold_hex:?}
         binary: &Path,
         name: &str,
         mode: Option<&str>,
+        environment: &[(&str, &str)],
     ) -> ChildProcessController {
         let mut spec = ChildProcessSpec::new(binary)
             .unwrap()
@@ -360,6 +427,9 @@ hold_id = {hold_hex:?}
             spec = spec
                 .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
                 .unwrap();
+        }
+        for (key, value) in environment {
+            spec = spec.env(key, value).unwrap();
         }
         if let Some(mode) = mode {
             spec = spec.arg("--mode").unwrap().arg(mode).unwrap();
@@ -732,4 +802,24 @@ impl Drop for Fixture {
             eprintln!("replication-native-failure-evidence-kept");
         }
     }
+}
+
+/// The current lineage's promotion control record. A catalog V3 promotion is
+/// retired as its last step (ADR-0379 decision 4), so on the catalog V3 leg
+/// the record must be found retired; on catalog V2 it stays unretired.
+pub(super) fn current_promotion(
+    owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+) -> Option<StoredPromotionAdministrationV1> {
+    use riffdb_storage_redb::PromotionDiscoveryV1 as Found;
+    let (record, retired) = match owner.discover_promotion().unwrap() {
+        Found::None => return None,
+        Found::Unretired(record) => (*record, false),
+        Found::Retired(retired) => (retired.control().clone(), true),
+    };
+    assert_eq!(
+        retired,
+        riffdb_storage_redb::CATALOG_V3_LEG,
+        "a catalog V3 promotion is retired before it is ready; catalog V2 never retires one"
+    );
+    Some(record)
 }

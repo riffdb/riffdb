@@ -344,7 +344,7 @@ async fn promoted_restart(
         root.join("follower-backups"),
     )
     .unwrap();
-    let recovered = owner.discover_committed_promotion().unwrap();
+    let recovered = super::support::current_promotion(&owner);
     if exercise_restore {
         assert!(
             recovered.is_none(),
@@ -551,7 +551,7 @@ async fn maintain_after_restored_restart(
     );
 }
 
-async fn maintenance_terminal(
+pub(super) async fn maintenance_terminal(
     client: &mut riffdb_client_rust::RiffDbClient,
     metadata: &CallMetadata,
     operation_id: &[u8],

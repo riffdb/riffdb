@@ -251,14 +251,50 @@ fn current_record_and_lineage(
         .map(|record| (record, lineage)))
 }
 
-/// Reconstructs every new administration row and secondary index. The lineage
-/// stamp and watermark rebind establish the anchor's initial snapshot through
-/// the existing offline stamp path; they are not predecessor-lineage replay.
+/// Reconstructs every new administration row and secondary index of a
+/// promotion whose anchor carries no inheritance fact: a catalog V2 promotion
+/// or a catalog V3 lossless switchover. A catalog V3 promotion that mints an
+/// incarnation needs its exact inheritance fact; see [`receipt_with`].
 pub(crate) fn receipt(record: &Record) -> Result<AuthoritativeTransactionV3, StorageError> {
+    receipt_with(record, None)
+}
+
+/// [`receipt`] for a promotion read from a store: a catalog V3 promotion that
+/// mints an incarnation reconstructs its anchor from the inheritance fact
+/// retained at its inheritance sequence (ADR-0326 decision 15).
+pub(crate) fn receipt_in(
+    record: &Record,
+    audit: &impl PointRead,
+) -> Result<AuthoritativeTransactionV3, StorageError> {
+    match record.inheritance_sequence() {
+        None => receipt_with(record, None),
+        Some(sequence) => {
+            let fact = audit
+                .point(crate::keys::encode_audit_key(sequence).as_slice())?
+                .ok_or_else(corrupt)?;
+            receipt_with(record, Some(&fact))
+        }
+    }
+}
+
+/// The closed Promotion anchor recipe. Catalog V2 and a catalog V3 lossless
+/// switchover write start, control and success with their request-index rows
+/// and the administration allocator. A catalog V3 promotion that mints an
+/// incarnation also writes its inheritance fact `fact` first and attributes
+/// every stamp the new incarnation changes: the incarnation, the source
+/// allocator at `Next(1)` and a rebound watermark (ADR-0326 decisions 13 and
+/// 15, ADR-0325 decision 9). The lineage stamp and watermark rebind establish
+/// the anchor's initial snapshot; they are not predecessor-lineage replay.
+pub(crate) fn receipt_with(
+    record: &Record,
+    fact: Option<&[u8]>,
+) -> Result<AuthoritativeTransactionV3, StorageError> {
     let selection = record.attempt().selection().ok_or_else(corrupt)?;
     let lineage = selection.published_lineage();
-    let mut mutations = Vec::with_capacity(6);
-    let control = encode_promotion_administration_v1(record).map_err(codec_error)?;
+    let catalog_v3 =
+        lineage.catalog_digest() == riffdb_storage_api::AuthoritativeStateCatalogV3.digest();
+    let mut mutations = Vec::with_capacity(12);
+    let control = encode_promotion_administration(record).map_err(codec_error)?;
     mutations.push(
         Mutation::put(
             N::Audit,
@@ -297,8 +333,13 @@ pub(crate) fn receipt(record: &Record) -> Result<AuthoritativeTransactionV3, Sto
             .map_err(|_| corrupt())?,
         );
     }
+    // The allocator preimage is the first item this promotion assigns: its
+    // inheritance fact when it mints an incarnation, else its start.
+    let first = record
+        .inheritance_sequence()
+        .unwrap_or(record.started_sequence());
     let before = encode_administration_sequence_allocator_v1(
-        riffdb_storage_api::AdministrationSequenceAllocator::next(record.started_sequence()),
+        riffdb_storage_api::AdministrationSequenceAllocator::next(first),
     )
     .map_err(codec_error)?;
     let after = encode_administration_sequence_allocator_v1(record.next_administration())
@@ -312,7 +353,6 @@ pub(crate) fn receipt(record: &Record) -> Result<AuthoritativeTransactionV3, Sto
         )
         .map_err(|_| corrupt())?,
     );
-    mutations.sort_by(|a, b| (a.namespace(), a.key()).cmp(&(b.namespace(), b.key())));
     let (predecessor, sequence, prior_history_hash) = if selection.is_lossless_switchover() {
         (
             Some(selection.applied().sequence()),
@@ -330,21 +370,60 @@ pub(crate) fn receipt(record: &Record) -> Result<AuthoritativeTransactionV3, Sto
             [0; 32],
         )
     };
+    let binding = AuthoritativeTransactionBindingV3 {
+        database_id: lineage.database_id(),
+        history_incarnation: lineage.history_incarnation(),
+        predecessor,
+        sequence,
+        predecessor_frontier: selection.applied().frontier(),
+        covered_frontier: record.covered_frontier(),
+        prior_history_hash,
+    };
+    match (catalog_v3 && record.inheritance_sequence().is_some(), fact) {
+        (true, Some(encoded)) => {
+            mutations.extend(inheritance_mutations(record, binding, encoded)?);
+        }
+        (false, None) => {}
+        _ => return Err(corrupt()),
+    }
+    mutations.sort_by(|a, b| (a.namespace(), a.key()).cmp(&(b.namespace(), b.key())));
     AuthoritativeTransactionV3::new_for_catalog(
-        AuthoritativeTransactionBindingV3 {
-            database_id: lineage.database_id(),
-            history_incarnation: lineage.history_incarnation(),
-            predecessor,
-            sequence,
-            predecessor_frontier: selection.applied().frontier(),
-            covered_frontier: record.covered_frontier(),
-            prior_history_hash,
-        },
+        binding,
         ChangelogAttributionV3::Promotion,
         mutations,
         lineage.catalog_digest(),
     )
     .map_err(|_| corrupt())
+}
+
+/// Checks that `encoded` is exactly the inheritance fact of `record`'s
+/// promotion anchor `binding` and returns the anchor mutations it carries.
+fn inheritance_mutations(
+    record: &Record,
+    binding: AuthoritativeTransactionBindingV3,
+    encoded: &[u8],
+) -> Result<Vec<Mutation>, StorageError> {
+    use crate::native_source_fresh::inheritance;
+    let selection = record.attempt().selection().ok_or_else(corrupt)?;
+    if encoded.is_empty() || encoded.len() > inheritance::INHERITANCE_CAP {
+        return Err(corrupt());
+    }
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    let decoded = decode_source_inheritance_admitted_v1(encoded, &budget).map_err(|_| corrupt())?;
+    let fact = decoded.value();
+    let parts = fact.parts();
+    if parts.cause != riffdb_storage_api::SourceInheritanceCauseV1::Promotion
+        || Some(parts.administration_sequence) != record.inheritance_sequence()
+        || parts.successor_lineage != selection.published_lineage()
+        || parts.predecessor_history.lineage() != selection.evidence().source_history().lineage()
+        || parts.predecessor_history.tail() != selection.applied()
+        || parts.anchor_binding != binding
+        || parts.authorized_selection != inheritance::promotion_selection_commitment(selection)?
+        || !parts.witnesses.is_empty()
+    {
+        return Err(corrupt());
+    }
+    inheritance::inheritance_anchor_mutations(fact, encoded).map_err(|_| corrupt())
 }
 
 /// Canonical reconstruction of the complete immutable retirement receipt
@@ -472,8 +551,54 @@ pub fn encode_committed_promotion_anchor_receipt(
     Ok((point, encoded))
 }
 
-pub(crate) fn history(record: &Record) -> Result<ChangelogHistoryStateV3, StorageError> {
-    let point = ChangelogHistoryPointV3::from_receipt(&receipt(record)?).map_err(|_| corrupt())?;
+/// Test oracle: the initial cutover history of `record` in the store `read`
+/// sees (a catalog V3 failover needs its retained inheritance fact).
+#[cfg(test)]
+pub(crate) fn stored_history(
+    read: &redb::ReadTransaction,
+    record: &Record,
+) -> ChangelogHistoryStateV3 {
+    history_in(record, &read.open_table(crate::layout::AUDIT).unwrap()).unwrap()
+}
+
+/// Test oracle: the history a reconciled promotion leaves. Catalog V3 retires
+/// the promotion as its last step (ADR-0379 decision 4), one transaction past
+/// the anchor; catalog V2 keeps the initial cutover roots.
+#[cfg(test)]
+pub(crate) fn reconciled_history(
+    read: &redb::ReadTransaction,
+    record: &Record,
+) -> ChangelogHistoryStateV3 {
+    let initial = stored_history(read, record);
+    if initial.lineage().catalog_digest()
+        != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+    {
+        return initial;
+    }
+    let audit = read.open_table(crate::layout::AUDIT).unwrap();
+    let index = read.open_table(crate::layout::AUDIT_BY_REQUEST).unwrap();
+    let retirement = retirement_of(record, &audit, &index)
+        .unwrap()
+        .expect("a reconciled catalog V3 promotion is retired");
+    initial
+        .advance(&retirement_receipt(&retirement).unwrap())
+        .unwrap()
+}
+
+/// [`history`] for a promotion read from a store (see [`receipt_in`]).
+pub(crate) fn history_in(
+    record: &Record,
+    audit: &impl PointRead,
+) -> Result<ChangelogHistoryStateV3, StorageError> {
+    history_of(record, &receipt_in(record, audit)?)
+}
+
+/// The initial history state a promotion's anchor receipt establishes.
+pub(crate) fn history_of(
+    record: &Record,
+    receipt: &AuthoritativeTransactionV3,
+) -> Result<ChangelogHistoryStateV3, StorageError> {
+    let point = ChangelogHistoryPointV3::from_receipt(receipt).map_err(|_| corrupt())?;
     ChangelogHistoryStateV3::new(
         record
             .attempt()
@@ -496,7 +621,8 @@ pub(crate) fn validate_record(
     indexes: &impl PointRead,
     receipts: &impl ReceiptRead,
 ) -> Result<(), StorageError> {
-    let expected = history(record)?;
+    let anchor = receipt_in(record, audit)?;
+    let expected = history_of(record, &anchor)?;
     if expected.lineage().database_id() != retained.lineage().database_id()
         || (
             expected.lineage().history_incarnation(),
@@ -551,8 +677,7 @@ pub(crate) fn validate_record(
         }
         if retained.minimum_resume() == retained.anchor()
             && let Some(actual) = receipts.receipt(retained.anchor().sequence(), None)?
-            && actual.encode().map_err(|_| corrupt())?
-                != receipt(record)?.encode().map_err(|_| corrupt())?
+            && actual.encode().map_err(|_| corrupt())? != anchor.encode().map_err(|_| corrupt())?
         {
             return Err(corrupt());
         }
@@ -590,11 +715,12 @@ impl PromotionValidation {
             .peek_compact_record_type(encoded)
             .is_some_and(|record_type| {
                 record_type != "riffdb.storage.v1.StoredPromotionAdministrationV1"
+                    && record_type != "riffdb.storage.v1.StoredPromotionAdministrationV2"
             })
         {
             return Ok(());
         }
-        let decoded = match decode_promotion_administration_v1(encoded) {
+        let decoded = match decode_promotion_administration(encoded) {
             Ok(decoded) => decoded,
             Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
                 return Ok(());
@@ -606,7 +732,7 @@ impl PromotionValidation {
             return Err(corrupt());
         }
         validate_record(record, retained, audit, indexes, receipts)?;
-        if history(record)?.lineage() == retained.lineage() {
+        if history_in(record, audit)?.lineage() == retained.lineage() {
             if self.current {
                 return Err(corrupt());
             }

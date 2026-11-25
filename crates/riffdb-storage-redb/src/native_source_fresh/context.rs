@@ -70,7 +70,12 @@ impl LineageStampsV1 {
 
 #[derive(Clone, Copy)]
 struct ControlHeadV1 {
+    /// The catalog fact that minted the current incarnation.
     administration: AdministrationSequence,
+    /// The row the current anchor's administration frontier names: the head
+    /// fact itself, or for a promotion anchor its success row, which sits
+    /// above the head (ADR-0395 decision 3).
+    anchor_control: AdministrationSequence,
     key: [u8; 9],
     role: ControlRoleV1,
     canonical_artifact: [u8; 32],
@@ -167,7 +172,8 @@ impl OriginContextCellV1 {
                 != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
             || !origin_binding
             || value.original_publication_point.frontier().administration()
-                != Some(value.head.administration)
+                != Some(value.head.anchor_control)
+            || value.head.anchor_control < value.head.administration
             || value.predecessor_cut.is_some()
         {
             return Err(corrupt());
@@ -268,6 +274,9 @@ pub(super) struct CheckedOriginPostimagesV1<'bytes> {
     pub(super) predecessor_cut: Option<ChangelogHistoryStateV3>,
     pub(super) stamps: LineageStampsV1,
     pub(super) administration: AdministrationSequence,
+    /// The row the anchor's frontier names; equals `administration` except
+    /// for a promotion anchor, whose success row follows its minting fact.
+    pub(super) anchor_control: AdministrationSequence,
     pub(super) key: [u8; 9],
     pub(super) role: ControlRoleV1,
     pub(super) encoded: &'bytes [u8],
@@ -283,6 +292,7 @@ pub(super) fn prepare<'engine, T>(
         predecessor_cut,
         stamps,
         administration,
+        anchor_control,
         key,
         role,
         encoded,
@@ -290,7 +300,8 @@ pub(super) fn prepare<'engine, T>(
     let maximum = role.maximum();
     if encoded.is_empty()
         || encoded.len() > maximum
-        || anchor.frontier().administration() != Some(administration)
+        || anchor.frontier().administration() != Some(anchor_control)
+        || anchor_control < administration
     {
         return Err(corrupt());
     }
@@ -308,6 +319,7 @@ pub(super) fn prepare<'engine, T>(
         stamps,
         head: ControlHeadV1 {
             administration,
+            anchor_control,
             key,
             role,
             canonical_artifact: digest(encoded),

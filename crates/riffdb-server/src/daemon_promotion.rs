@@ -11,7 +11,7 @@ use riffdb_storage_api::{
     CapabilityLifecycleV1, CapabilityReader, PrimaryFenceRequestV1,
     ReplicationPromotionFailureV1 as Failure, ReplicationPromotionPhaseV1 as Phase,
     ReplicationPromotionReceiptV1 as Receipt, ReplicationPromotionSelectionV1 as Selection,
-    ReplicationPromotionStepV1 as Step, StoredPromotionAdministrationV1,
+    ReplicationPromotionStepV1 as Step,
 };
 use riffdb_types::ServiceIngressKindV1;
 
@@ -523,8 +523,16 @@ async fn execute(
         .persist_promotion_receipt(attempt)
         .map_err(|_| Failure::StorageUnavailable)?;
     phase(&owner, attempt, Phase::CutoverPending)?;
-    let record = StoredPromotionAdministrationV1::new(attempt.clone(), timestamp, ingress)
-        .map_err(|_| Failure::CounterExhausted)?;
+    // The native owner derives the exact control record, including a catalog
+    // V3 switchover's reference to its incarnation's minting fact.
+    let record = owner
+        .write()
+        .map_err(|_| Failure::StorageUnavailable)?
+        .ordinary_mut()
+        .map_err(|_| Failure::StorageUnavailable)?
+        .ordinary_ref()
+        .promotion_record(attempt.clone(), timestamp, ingress)
+        .map_err(|error| promotion_record_failure(&error))?;
     let mut result = PromoteFollowerResult::from_committed_record(&record, false)
         .ok_or(Failure::FenceInvalid)?;
     if record.attempt().request().lossless_switchover() {
@@ -659,6 +667,16 @@ fn lossless_fence_applied(evidence: &riffdb_storage_api::PrimaryFenceSourceEvide
     evidence.application_rpo() == 0
         && applied.sequence() > fence.observed().sequence()
         && applied.frontier().administration() >= Some(fence.administration_sequence())
+}
+
+/// An attempt whose record the allocator cannot assign is exhausted, as
+/// before; any other failure to derive the record leaves the store unchanged.
+pub(crate) fn promotion_record_failure(error: &StorageError) -> Failure {
+    if error.kind() == riffdb_storage_api::StorageErrorKind::SequenceExhausted {
+        Failure::CounterExhausted
+    } else {
+        Failure::StorageUnavailable
+    }
 }
 
 fn phase(

@@ -5,16 +5,62 @@ use crate::{
     changelog_v3_write::{apply_mutation, check_predecessor, table_inventory},
     error::{codec_error, commit_error, precommit_storage_error, table_error, transaction_error},
     layout::META,
-    promotion_cutover::{corrupt, history, receipt},
+    promotion_cutover::{corrupt, history_of, receipt_with},
 };
 use redb::{Durability, ReadableTable};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV2, ChangelogHistoryStateV3,
+    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2,
+    AuthoritativeStateCatalogV3, ChangelogHistoryStateV3, NativeTransitionEnvelopeBytesV1,
     ReplicationAuthorityClassV1, ReplicationFollowerStateV3, ReplicationPrimaryAdmissionV1,
-    ReplicationTransferV1, StoredPromotionAdministrationV1, proto_codec::*,
+    ReplicationPromotionReceiptV1, ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
+    SourceInheritanceAdministrationV1, SourceInheritanceCauseV1,
+    SourceInheritancePredecessorScalarsV1, StoredPromotionAdministrationV1, proto_codec::*,
 };
+use riffdb_types::{ProjectionSourceWorkingBudgetV1, ServiceIngressKindV1, Timestamp};
 
 impl RedbMaintenanceStorage {
+    /// The exact control record of a promotion attempt whose selection is
+    /// recorded, derived by this native owner (ADR-0395 decision 3). A catalog
+    /// V3 lossless switchover carries a reference to the fact that minted its
+    /// incarnation, read from this store's Audit rows at the source history's
+    /// anchor and checked by digest; every other promotion's record is a pure
+    /// function of the attempt. No caller supplies the item count or the
+    /// reference. Reads only; grants no cutover. A record the attempt cannot
+    /// assign, such as one past the administration allocator, is reported as
+    /// `SequenceExhausted`.
+    pub fn promotion_record(
+        &self,
+        attempt: ReplicationPromotionReceiptV1,
+        timestamp: Timestamp,
+        ingress: ServiceIngressKindV1,
+    ) -> Result<StoredPromotionAdministrationV1, StorageError> {
+        let selection = attempt.selection().ok_or_else(corrupt)?;
+        let published = selection.published_lineage();
+        if published.catalog_digest() != AuthoritativeStateCatalogV3.digest()
+            || !selection.is_lossless_switchover()
+        {
+            return StoredPromotionAdministrationV1::new(attempt, timestamp, ingress)
+                .map_err(|_| storage_error(StorageErrorKind::SequenceExhausted));
+        }
+        self.verify_path_custody()?;
+        let (file, marker) = self.open_admissible_promotion_files()?;
+        let reference = {
+            let engine = InspectionEngine::open(&file)?;
+            self.verify_admissible_promotion_files(&file, &marker)?;
+            let read = engine.begin_read()?;
+            let audit = read.open_table(crate::layout::AUDIT).map_err(table_error)?;
+            switchover_reference(&audit, selection)?
+        };
+        self.verify_admissible_promotion_files(&file, &marker)?;
+        StoredPromotionAdministrationV1::new_catalog_bound(
+            attempt,
+            timestamp,
+            ingress,
+            Some(reference),
+        )
+        .map_err(|_| storage_error(StorageErrorKind::SequenceExhausted))
+    }
+
     /// Storage-internal cutover only: the server must already own fresh policy,
     /// authenticated source proof and a drained receiver with all readers closed.
     /// Decoded attempt metadata provides none of those capabilities. This owner
@@ -74,7 +120,7 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
-        let inspected = inspect_cutover(&inspection, &self.database_file, record)?;
+        let (inspected, fact) = inspect_cutover(&inspection, &self.database_file, record)?;
         // create_file consumes an already pinned existing file. It cannot create
         // or follow a substituted database pathname.
         let database = inspection.into_writable(&file)?;
@@ -97,9 +143,10 @@ impl RedbMaintenanceStorage {
         edge("roots-read");
         edge("follower-checked");
         let tables = table_inventory(&transaction)?;
-        let receipt = receipt(record)?;
+        let receipt = receipt_with(record, fact.as_deref())?;
         edge("receipt-built");
-        let after = history(record)?;
+        let after = history_of(record, &receipt)?;
+        let catalog_v3 = after.lineage().catalog_digest() == AuthoritativeStateCatalogV3.digest();
         // Predecessor checks stay with the writes they guard.
         for mutation in receipt.mutations() {
             if !tables.contains(mutation.namespace().table()) {
@@ -114,17 +161,31 @@ impl RedbMaintenanceStorage {
             .map_err(codec_error)?;
         let detached = encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached())
             .map_err(codec_error)?;
-        let admission = encode_replication_primary_admission_v1(
-            &ReplicationPrimaryAdmissionV1::active(after.lineage()).map_err(|_| corrupt())?,
-        )
+        // Catalog V3 writes Active admission revision 2 (ADR-0325 decision 9).
+        let admission = if catalog_v3 {
+            encode_replication_primary_admission(
+                &ReplicationPrimaryAdmissionV1::active_catalog_bound(after.lineage())
+                    .map_err(|_| corrupt())?,
+            )
+        } else {
+            encode_replication_primary_admission_v1(
+                &ReplicationPrimaryAdmissionV1::active(after.lineage()).map_err(|_| corrupt())?,
+            )
+        }
         .map_err(codec_error)?;
         let epoch =
             encode_leadership_epoch_v1(after.lineage().leadership_epoch()).map_err(codec_error)?;
         edge("preflight");
-        crate::backup::stamp_incarnation_metadata(
-            &transaction,
-            after.lineage().history_incarnation(),
-        )?;
+        // A catalog V3 anchor attributes every stamp it changes in its own
+        // mutations: a promotion that mints an incarnation carries the
+        // incarnation, source allocator and watermark stamps, and a lossless
+        // switchover changes none (ADR-0395 decision 2).
+        if !catalog_v3 {
+            crate::backup::stamp_incarnation_metadata(
+                &transaction,
+                after.lineage().history_incarnation(),
+            )?;
+        }
         edge("incarnation");
         for mutation in receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
@@ -208,24 +269,43 @@ impl RedbMaintenanceStorage {
 }
 
 /// Decides every refusal of a promotion cutover on a read transaction and
-/// returns the inspected history roots the write phase binds to.
+/// returns the inspected history roots the write phase binds to and, for a
+/// catalog V3 promotion that mints an incarnation, its encoded inheritance fact.
 fn inspect_cutover(
     engine: &InspectionEngine,
     path: &Path,
     record: &StoredPromotionAdministrationV1,
-) -> Result<ChangelogHistoryStateV3, StorageError> {
+) -> Result<(ChangelogHistoryStateV3, Option<Vec<u8>>), StorageError> {
     engine.validate_follower_open(path)?;
     let transaction = engine.begin_read()?;
     let before =
         crate::changelog_v3_roots::validate_retained_history_for_registry_completion(&transaction)?
             .ok_or_else(corrupt)?;
     let selected = record.attempt().selection().ok_or_else(corrupt)?;
+    let catalog = before.lineage().catalog_digest();
     if before.lineage() != selected.evidence().source_history().lineage()
         || before.tail() != selected.applied()
-        || before.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
+        || (catalog != AuthoritativeStateCatalogV2.digest()
+            && catalog != AuthoritativeStateCatalogV3.digest())
     {
         return Err(corrupt());
     }
+    let fact = if catalog != AuthoritativeStateCatalogV3.digest() {
+        None
+    } else if selected.is_lossless_switchover() {
+        // The reference is copied or derived from the predecessor anchor and
+        // its target read and checked here; a decoded reference alone confers
+        // nothing (ADR-0395 decision 3).
+        let audit = transaction
+            .open_table(crate::layout::AUDIT)
+            .map_err(table_error)?;
+        if record.incarnation_fact() != Some(switchover_reference(&audit, selected)?) {
+            return Err(corrupt());
+        }
+        None
+    } else {
+        Some(promotion_inheritance_fact(&transaction, before, record)?)
+    };
     {
         let meta = transaction.open_table(META).map_err(table_error)?;
         let follower = decode_replication_follower_state_v3(
@@ -290,15 +370,138 @@ fn inspect_cutover(
             }
         }
     }
-    let receipt = receipt(record)?;
-    history(record)?;
+    let receipt = receipt_with(record, fact.as_deref())?;
+    history_of(record, &receipt)?;
     for mutation in receipt.mutations() {
         if !tables.contains(mutation.namespace().table()) {
             return Err(corrupt());
         }
         check_predecessor(&transaction, mutation)?;
     }
-    Ok(before)
+    Ok((before, fact))
+}
+
+/// The field-17 reference of a catalog V3 lossless switchover: the fact that
+/// minted the source history's incarnation, resolved from its anchor with at
+/// most four point reads and checked by digest (ADR-0395 decision 3).
+fn switchover_reference(
+    audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    selection: &riffdb_storage_api::ReplicationPromotionSelectionV1,
+) -> Result<riffdb_storage_api::PromotionIncarnationFactReferenceV1, StorageError> {
+    let source = selection.evidence().source_history();
+    let fact = crate::native_source_fresh::inheritance::read_minting_fact(
+        audit,
+        source.anchor(),
+        &ProjectionSourceWorkingBudgetV1::new(),
+    )
+    .map_err(|_| corrupt())?;
+    if fact.database_id != source.lineage().database_id()
+        || fact.history_incarnation != source.lineage().history_incarnation()
+    {
+        return Err(corrupt());
+    }
+    Ok(fact.reference)
+}
+
+/// The promotion inheritance fact of a catalog V3 failover (ADR-0326 decisions
+/// 11 to 15, ADR-0395 decision 1), built from the store as found: the exact
+/// predecessor history, the original catalog origin reached from its anchor,
+/// the selection commitment, an empty witness list and the exact predecessor
+/// scalars. Any populated projection source namespace refuses before a write,
+/// since no source is published yet (ADR-0384 decision 5).
+fn promotion_inheritance_fact(
+    transaction: &redb::ReadTransaction,
+    before: ChangelogHistoryStateV3,
+    record: &StoredPromotionAdministrationV1,
+) -> Result<Vec<u8>, StorageError> {
+    use crate::native_source_fresh::inheritance as recipe;
+    use redb::ReadableTableMetadata as _;
+    let selection = record.attempt().selection().ok_or_else(corrupt)?;
+    let budget = ProjectionSourceWorkingBudgetV1::new();
+    let read = |key: &str| -> Result<Option<Box<[u8]>>, StorageError> {
+        let meta = transaction.open_table(META).map_err(table_error)?;
+        Ok(meta
+            .get(key)
+            .map_err(precommit_storage_error)?
+            .map(|value| Box::<[u8]>::from(value.value())))
+    };
+    let source_allocator = read("projection_checkpoint_ordinal/v1")?.ok_or_else(corrupt)?;
+    let incarnation = read(crate::layout::META_HISTORY_INCARNATION)?.ok_or_else(corrupt)?;
+    let registry = read(crate::layout::META_RECORD_REGISTRY)?.ok_or_else(corrupt)?;
+    let watermark = read(crate::layout::META_RETENTION_WATERMARK)?;
+    for namespace in [
+        AuthoritativeNamespaceV3::ProjectionSourceRows,
+        AuthoritativeNamespaceV3::ProjectionSourceObjects,
+        AuthoritativeNamespaceV3::ProjectionSourceRoots,
+        AuthoritativeNamespaceV3::ProjectionSourceMaintenance,
+    ] {
+        match transaction.open_table(redb::TableDefinition::<&[u8], &[u8]>::new(
+            namespace.table(),
+        )) {
+            Ok(table) => {
+                if !table.is_empty().map_err(precommit_storage_error)? {
+                    return Err(storage_error(StorageErrorKind::Unavailable));
+                }
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(table_error(error)),
+        }
+    }
+    let original_origin = {
+        let audit = transaction
+            .open_table(crate::layout::AUDIT)
+            .map_err(table_error)?;
+        let minted =
+            recipe::read_minting_fact(&audit, before.anchor(), &budget).map_err(|_| corrupt())?;
+        if minted.database_id != before.lineage().database_id()
+            || minted.history_incarnation != before.lineage().history_incarnation()
+        {
+            return Err(corrupt());
+        }
+        minted.original_origin
+    };
+    // The anchor binding is the promotion receipt's own, without recursion.
+    let binding = riffdb_storage_api::AuthoritativeTransactionBindingV3 {
+        database_id: selection.published_lineage().database_id(),
+        history_incarnation: selection.published_lineage().history_incarnation(),
+        predecessor: None,
+        sequence: riffdb_storage_api::ChangelogTransactionSequence::new(1).ok_or_else(corrupt)?,
+        predecessor_frontier: selection.applied().frontier(),
+        covered_frontier: record.covered_frontier(),
+        prior_history_hash: [0; 32],
+    };
+    let fact = SourceInheritanceAdministrationV1::new(SourceInheritanceAdministrationPartsV1 {
+        administration_sequence: record.inheritance_sequence().ok_or_else(corrupt)?,
+        cause: SourceInheritanceCauseV1::Promotion,
+        predecessor_history: before,
+        successor_lineage: selection.published_lineage(),
+        anchor_binding: binding,
+        original_origin,
+        authorized_selection: recipe::promotion_selection_commitment(selection)?,
+        witnesses: Box::new([]),
+        predecessor_scalars: SourceInheritancePredecessorScalarsV1 {
+            source_allocator: Some(
+                NativeTransitionEnvelopeBytesV1::new(source_allocator).map_err(|_| corrupt())?,
+            ),
+            incarnation: Some(
+                NativeTransitionEnvelopeBytesV1::new(incarnation).map_err(|_| corrupt())?,
+            ),
+            registry: Some(NativeTransitionEnvelopeBytesV1::new(registry).map_err(|_| corrupt())?),
+            watermark: watermark
+                .map(NativeTransitionEnvelopeBytesV1::new)
+                .transpose()
+                .map_err(|_| corrupt())?,
+        },
+    })
+    .map_err(|_| corrupt())?;
+    let fact = budget
+        .reserve(recipe::inheritance_work_bound()?)
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+        .settle_owned_value(fact)
+        .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    let encoded = encode_source_inheritance_admitted_v1(&fact, &budget)
+        .map_err(recipe::source_decode_error)?;
+    Ok(encoded.as_bytes().to_vec())
 }
 
 fn key(namespace: N) -> Result<&'static str, StorageError> {
