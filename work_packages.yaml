@@ -36907,7 +36907,8 @@ work_packages:
     requirements_satisfied: [SEC-001, WF-005, WF-013, REC-001, TXN-042, SGC-001, SGC-002,
       SGC-003, SGC-004, SGC-005, SGC-006, SGC-007, SGC-008, SGC-009, SGC-010, SGC-011, WF-015]
     evidence: ./scripts/acceptance --wp WP-954 and ./scripts/check-catalog-v3-leg; the
-      multi_version_coexistence binary passes on both legs. On the catalog V3 leg
+      multi_version_coexistence and saga_authority_boundary binaries pass on both legs. On
+      the catalog V3 leg
       tests/service/saga_authority_boundary.rs drives the real daemon through the NoHandler,
       DeniedUnderPin and OutcomeNotSuccess parks (a non-success outcome and a failed
       compensation execution), and through operator AbandonSaga. Abandon is refused while

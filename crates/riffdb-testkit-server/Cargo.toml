@@ -230,6 +230,11 @@ path = "../../tests/service/multi_version_coexistence.rs"
 harness = false
 
 [[test]]
+name = "saga_authority_boundary"
+path = "../../tests/service/saga_authority_boundary_main.rs"
+harness = false
+
+[[test]]
 name = "zero_downtime_evolution"
 path = "../../tests/zero_downtime_evolution/main.rs"
 harness = false
