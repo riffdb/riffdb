@@ -14,6 +14,12 @@
       "commit": "b73795654bb0e64671c59676b1a17c167da98c6c",
       "release": "main",
       "bins": ["riffdbd"],
+      "fixture_bins": [
+        "riffdbd-maintenance-fixture",
+        "riffdbd-archive-fixture",
+        "riffdbd-online-cutover-fixture",
+        "riffdbd-promotion-recovery-fixture"
+      ],
       "format": {"epoch": 2, "writer": 2, "catalog": 2}
     }
   ]

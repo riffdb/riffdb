@@ -20,11 +20,6 @@ mod columnar_reads;
 mod conversion_host_cli;
 #[path = "replication_follower/conversion_refusals.rs"]
 mod conversion_refusals;
-// These refusal fixtures are catalog V2 stores this tree writes; the catalog
-// V3 leg creates catalog V3 stores, which the conversion host leaves alone.
-#[cfg(not(riffdb_catalog_v3_leg))]
-#[path = "replication_follower/conversion_refusals_current_tree.rs"]
-mod conversion_refusals_current_tree;
 #[path = "replication_follower/exact_reads.rs"]
 mod exact_reads;
 #[path = "replication_follower/export.rs"]

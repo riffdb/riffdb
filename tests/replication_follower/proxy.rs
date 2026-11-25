@@ -22,6 +22,7 @@ type ResumeCheck = (ChangelogHistoryPointV3, bool, oneshot::Sender<bool>);
 enum Target {
     FrameAfter(u64),
     Attachment,
+    FenceEvidence,
 }
 
 struct Trap {
@@ -65,6 +66,25 @@ impl ReplicationService for Relay {
                 actual.is_some_and(|position| matches_position(position, expected))
                     && (!require_attachment || request.get_ref().attachment.is_some()),
             );
+        }
+        let fence_trap = {
+            let mut control = self.control.lock().unwrap();
+            if request.get_ref().fence_evidence.is_some()
+                && matches!(
+                    control.trap.as_ref().map(|trap| &trap.target),
+                    Some(Target::FenceEvidence)
+                )
+            {
+                control.trap.take()
+            } else {
+                None
+            }
+        };
+        if let Some(trap) = fence_trap {
+            let _ = trap.entered.send(());
+            trap.release
+                .await
+                .map_err(|_| Status::cancelled("test fence evidence interrupted"))?;
         }
         let attachment_trap = {
             let mut control = self.control.lock().unwrap();
@@ -240,6 +260,11 @@ impl Proxy {
     }
     pub(super) fn hold_attachment(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.hold(Target::Attachment)
+    }
+    /// Holds the next fence-evidence request, such as a promotion's direct
+    /// fence proof, before it reaches the source.
+    pub(super) fn hold_fence_evidence(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(Target::FenceEvidence)
     }
     /// A frame on the attachment response proves the real source accepted the
     /// handoff. Process readiness alone does not establish that source action.

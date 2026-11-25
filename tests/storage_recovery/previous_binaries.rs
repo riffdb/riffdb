@@ -72,9 +72,15 @@ impl Pinned {
         self.cached("riffdbd")
     }
 
-    /// The cached `riffdb` CLI, pinned for v0.2.5 only.
+    /// The cached `riffdb` CLI, where the entry pins one.
     pub(crate) fn cli(self) -> PathBuf {
         self.cached("riffdb")
+    }
+
+    /// The cached test-fixture daemon `name` (`fixture_bins`), built from the
+    /// same commit with `--features test-fixtures`.
+    pub(crate) fn fixture(self, name: &str) -> PathBuf {
+        self.cached(&format!("test-fixtures/{name}"))
     }
 
     fn cached(self, name: &str) -> PathBuf {
@@ -295,6 +301,7 @@ pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Oper
         client,
         scratch,
         "conversion-intake-operator",
+        "replication-process-test",
         vec![
             Permission::DeployContract(v1::Unit {}),
             Permission::InvokeCommand(scoped(1)),
@@ -331,13 +338,19 @@ pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Oper
 
 /// Bootstraps the first capability over the public API, as an administrator
 /// of the binary that serves `client` would: administers capabilities and
-/// deploys, reads contracts, health and statistics. Deploys nothing.
-pub(crate) async fn bootstrap_administrator(client: &mut RiffDbClient, scratch: &Path) -> Operator {
+/// deploys, reads contracts, health and statistics, for `audience`. Deploys
+/// nothing.
+pub(crate) async fn bootstrap_administrator(
+    client: &mut RiffDbClient,
+    scratch: &Path,
+    audience: &str,
+) -> Operator {
     use v1::capability_permission::Permission;
     bootstrap_capability(
         client,
         scratch,
         "replication-test-admin",
+        audience,
         vec![
             Permission::ReadContract(v1::Unit {}),
             Permission::DeployContract(v1::Unit {}),
@@ -354,6 +367,7 @@ async fn bootstrap_capability(
     client: &mut RiffDbClient,
     scratch: &Path,
     principal: &str,
+    audience: &str,
     permissions: Vec<v1::capability_permission::Permission>,
     field_visibility: Vec<v1::EntityFieldVisibility>,
 ) -> Operator {
@@ -372,7 +386,7 @@ async fn bootstrap_capability(
         principal_id: principal.to_owned(),
         actor_kind: v1::ActorKind::Human as i32,
         requested_lifetime_seconds: 3_600,
-        audiences: vec!["replication-process-test".to_owned()],
+        audiences: vec![audience.to_owned()],
         grant: Some(v1::CapabilityGrant {
             tenant_scope: Some(v1::TenantScope {
                 scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),

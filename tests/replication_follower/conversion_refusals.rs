@@ -1,15 +1,18 @@
 //! Conversion intake refusals of `riffdbd --convert-storage` (`ADR-0384`
-//! decision 8, WP-969) over replication states only a running cluster
-//! reaches. Stores are written by the pinned previous main build (epoch 2,
-//! writer 2, catalog V2, `scripts/build-previous-binaries`), so every leg
-//! converts the same predecessor: v0.2.5 cannot attach a follower to, fence,
-//! or promote a store under this harness.
+//! decision 8, WP-969) over replication and maintenance states only a running
+//! cluster reaches. Every store is written by the pinned previous main build
+//! (epoch 2, writer 2, catalog V2, `scripts/build-previous-binaries`): its
+//! `riffdbd`, or that commit's test-fixture daemons where a state needs a
+//! deterministic abort or observation hook. So every leg converts the same
+//! predecessor: v0.2.5 cannot attach a follower to, fence, or promote a store
+//! under this harness.
 // req: CVT-006
 use super::conversion_host_cli::{
-    assert_prepared, assert_refused, assert_same_bytes, convert, snapshot, stderr, stdout,
+    assert_prepared, assert_refused, assert_same_bytes, convert, repaired_logical_content,
+    snapshot, stderr, stdout,
 };
 use super::previous_binaries::{Pinned, bootstrap_administrator};
-use super::{support::*, workload};
+use super::{primary_fence, proxy, support::*, workload};
 use riffdb_client_rust::{CallMetadata, v1};
 use riffdb_storage_api::ChangelogLineageV3;
 use riffdb_testkit_server::process::ChildProcessController;
@@ -56,7 +59,7 @@ async fn previous_primary(
     let lineage = lineage_of(&fixture.database("primary"));
     let primary = start_previous(fixture, "primary", None);
     let mut client = fixture.client("primary").await;
-    let admin = bootstrap_administrator(&mut client, fixture.root())
+    let admin = bootstrap_administrator(&mut client, fixture.root(), "replication-process-test")
         .await
         .metadata;
     (primary, lineage, admin)
@@ -65,7 +68,7 @@ async fn previous_primary(
 /// One host run over `config`. A follower's configuration names its source,
 /// which the daemon's own resolver admits only with `--mode follower`; the
 /// host takes the same start arguments as the daemon.
-pub(super) fn host(config: &Path, arguments: &[&OsStr]) -> std::process::Output {
+fn host(config: &Path, arguments: &[&OsStr]) -> std::process::Output {
     let mut all = arguments.to_vec();
     if config.ends_with("follower.toml") {
         all.extend([OsStr::new("--mode"), OsStr::new("follower")]);
@@ -73,7 +76,7 @@ pub(super) fn host(config: &Path, arguments: &[&OsStr]) -> std::process::Output 
     convert(Path::new(RIFFDBD), config, &all, &[])
 }
 
-pub(super) fn dry_run(config: &Path, extra: &[&OsStr]) -> String {
+fn dry_run(config: &Path, extra: &[&OsStr]) -> String {
     let scratch = tempfile::tempdir().unwrap();
     let mut arguments = vec![OsStr::new("--dry-run"), scratch.path().as_os_str()];
     arguments.extend_from_slice(extra);
@@ -195,6 +198,480 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
     let report = dry_run(&fixture.config("primary"), &[]);
     assert!(report.contains("\"retired_registrations\":1,"), "{report}");
     assert_prepared(&host(&fixture.config("primary"), &[]));
+}
+
+// req: REP-005, REC-001
+/// A registered follower attached and its primary was fenced, all by the
+/// pinned previous main build; the follower's public live promotion was
+/// interrupted once its attempt was durable, and the host refuses that store
+/// as an attached follower. A retry in the previous build's recovery mode
+/// aborts right after its cutover commits: the host refuses the promoted store
+/// as an unresolved promotion, naming the old binary's retry. The next retry
+/// of the same operation succeeds, which resolves the earlier attempts that
+/// build leaves open (`ADR-0384` decision 8): the host refuses the fenced
+/// primary as fenced, and the dry run joins the promoted store's record to the
+/// succeeded receipt. With the receipt gone the host refuses it as missing
+/// unless the operator accepts that with `--accept-missing-promotion-receipt`,
+/// and then prepares it. No refusal changes logical content or any other file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
+    use riffdb_client_rust::BearerCredential;
+    use riffdb_testkit_server::process::ChildProcessSpec;
+    use std::os::unix::process::ExitStatusExt as _;
+    let fixture = Fixture::new();
+    let (mut primary, lineage, admin) = previous_primary(&fixture).await;
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    workload::deploy(&mut client, &admin).await;
+    let fence_token = primary_fence::create_fence_capability(&mut client, &admin).await;
+    let target = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let Some(v1::register_follower_response::Result::Receipt(registered)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: request_id(220),
+                target: Some(target.clone()),
+                hold_budget_sequences: 100,
+                expires_at_application_sequence: None,
+            },
+            &admin,
+        )
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("registered follower");
+    };
+    let relay = proxy::Proxy::start(fixture.channel("primary").await).await;
+    let attached = relay.observe_attached_frame();
+    fixture.configure_follower_via(lineage, &replication, relay.endpoint());
+    let mut follower = start_previous(&fixture, "follower", Some("follower"));
+    tokio::time::timeout(std::time::Duration::from_secs(30), attached)
+        .await
+        .unwrap()
+        .unwrap();
+    let fenced = client
+        .fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: request_id(221),
+                operation_id: request_id(222),
+                target: Some(target.clone()),
+                registration_generation: registered.registration_generation,
+            },
+            &CallMetadata::authenticated(BearerCredential::new(&fence_token).unwrap()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        fenced.result,
+        Some(v1::fence_replication_primary_response::Result::Receipt(_))
+    ));
+    drop(client);
+    let request = |seed| v1::PromoteFollowerRequest {
+        request_id: request_id(seed),
+        operation_id: request_id(223),
+        fence_operation_id: request_id(222),
+        target: Some(target.clone()),
+        registration_generation: registered.registration_generation,
+        lossless_switchover: false,
+    };
+
+    // The relay holds the live promotion's fence proof, which it requests
+    // only after its attempt is durable; the follower is killed there, so the
+    // promotion is interrupted and its receipt is not terminal.
+    let (held, release) = relay.hold_fence_evidence();
+    let mut promoting = fixture.client("follower").await;
+    let (first, caller) = (request(224), admin.clone());
+    let interrupted = tokio::spawn(async move { promoting.promote_follower(first, &caller).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), held)
+        .await
+        .unwrap()
+        .unwrap();
+    let receipts = fixture
+        .root()
+        .join("follower-backups")
+        .join(".maintenance")
+        .join("replication_promotion");
+    let receipt_files = |receipts: &Path| {
+        fs::read_dir(receipts).map_or(0, |entries| {
+            entries
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .path()
+                        .to_string_lossy()
+                        .ends_with(".receipt-v1")
+                })
+                .count()
+        })
+    };
+    assert_eq!(receipt_files(&receipts), 1);
+    follower.kill(std::time::Duration::from_secs(30)).unwrap();
+    assert!(interrupted.await.unwrap().is_err());
+    drop(release);
+    relay.shutdown().await;
+
+    // Before its cutover the interrupted store is still an attached follower.
+    // The killed follower's engine needs repair, which the intake's ordinary
+    // repairing open may write; its logical content and every other file stay.
+    let database = fixture.database("follower");
+    let unchanged_but_the_engine = |refusal: &str| {
+        let mut original = snapshot(fixture.root());
+        original.remove(&database);
+        let rows = repaired_logical_content(&database);
+        let text = assert_refused(&host(&fixture.config("follower"), &[]), "intake", refusal);
+        let mut after = snapshot(fixture.root());
+        after.remove(&database);
+        assert_same_bytes(&original, &after);
+        assert!(
+            rows == repaired_logical_content(&database),
+            "logical content changed"
+        );
+        text
+    };
+    unchanged_but_the_engine("attached_follower");
+
+    // The previous main build restarts the follower in its restricted retry
+    // mode against the real primary. A retry of the same operation that
+    // aborts right after its cutover commits leaves a promoted store whose
+    // receipt is not terminal.
+    fixture.configure_follower(lineage, &replication);
+    let retry = |abort: bool| {
+        let spec = ChildProcessSpec::new(
+            Pinned::PreviousMain.fixture("riffdbd-promotion-recovery-fixture"),
+        )
+        .unwrap()
+        .clear_environment();
+        let spec = if abort {
+            spec.env("RIFFDB_PROMOTION_ABORT", "cutover-committed")
+                .unwrap()
+        } else {
+            spec
+        };
+        let spec = spec
+            .arg("--config")
+            .unwrap()
+            .arg(fixture.config("follower"))
+            .unwrap()
+            .arg("--mode")
+            .unwrap()
+            .arg("follower")
+            .unwrap();
+        let process = ChildProcessController::spawn(&spec).unwrap();
+        let readiness = process
+            .wait_for_readiness("riffdb", std::time::Duration::from_secs(60))
+            .unwrap();
+        (process, readiness)
+    };
+    let (mut aborted, _) = retry(true);
+    let mut promoting = fixture.client("follower").await;
+    assert!(
+        promoting
+            .promote_follower(request(225), &admin)
+            .await
+            .is_err(),
+        "an aborted cutover cannot claim a completed handoff"
+    );
+    drop(promoting);
+    let exit = aborted
+        .wait_for_exit(std::time::Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(exit.status.signal(), Some(6), "the cutover boundary aborts");
+
+    let text = unchanged_but_the_engine("unresolved_promotion");
+    assert!(
+        text.contains("retry that operation with the old binary"),
+        "{text}"
+    );
+
+    // The exact retry completes the promotion and serves the new lineage. Its
+    // succeeded receipt resolves the operation's earlier attempts, which the
+    // previous build leaves open (`ADR-0384` decision 8).
+    let (mut promoted, readiness) = retry(false);
+    let mut promoting = fixture.client("follower").await;
+    let receipt = promoting
+        .promote_follower(request(226), &admin)
+        .await
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(
+        receipt.history_incarnation,
+        lineage.history_incarnation() + 1
+    );
+    if !readiness.starts_with("riffdbd-ready-v1\t") {
+        promoted
+            .wait_for_readiness("riffdbd-ready-v1\t", std::time::Duration::from_secs(60))
+            .unwrap();
+    }
+    drop(promoting);
+    stop(&mut promoted);
+    stop(&mut primary);
+
+    let original = snapshot(fixture.root());
+    let text = assert_refused(
+        &host(&fixture.config("primary"), &[]),
+        "intake",
+        "fenced_store",
+    );
+    assert!(!text.is_empty());
+    assert_same_bytes(&original, &snapshot(fixture.root()));
+
+    let report = dry_run(&fixture.config("follower"), &[]);
+    assert!(
+        report.contains("\"promotion_receipt\":\"joined\""),
+        "{report}"
+    );
+
+    let mut removed = 0;
+    for entry in fs::read_dir(&receipts).unwrap() {
+        let path = entry.unwrap().path();
+        if path.to_string_lossy().ends_with(".receipt-v1") {
+            fs::remove_file(path).unwrap();
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 2);
+    let original = snapshot(fixture.root());
+    let text = assert_refused(
+        &host(&fixture.config("follower"), &[]),
+        "intake",
+        "promotion_receipt_missing",
+    );
+    assert!(
+        text.contains("--accept-missing-promotion-receipt"),
+        "{text}"
+    );
+    assert_same_bytes(&original, &snapshot(fixture.root()));
+    let accept = OsStr::new("--accept-missing-promotion-receipt");
+    let report = dry_run(&fixture.config("follower"), &[accept]);
+    assert!(
+        report.contains("\"promotion_receipt\":\"accepted_missing\""),
+        "{report}"
+    );
+    assert_prepared(&host(&fixture.config("follower"), &[accept]));
+}
+
+// req: REC-001
+/// The maintenance fixture aborts the daemon right after an offline backup's
+/// drain, leaving a non-terminal maintenance receipt and a store whose engine
+/// needs repair after the crash. The host repairs nothing it keeps: it refuses
+/// the open receipt, naming the old binary, with every byte unchanged. A
+/// restart of the writer finishes the backup, and the store is then prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_maintenance_receipt_left_by_a_crash_is_refused() {
+    use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
+    use std::os::unix::process::ExitStatusExt as _;
+    let fixture = Fixture::new();
+    let (mut primary, _, admin) = previous_primary(&fixture).await;
+    stop(&mut primary);
+    let spec = ChildProcessSpec::new(Pinned::PreviousMain.fixture("riffdbd-maintenance-fixture"))
+        .unwrap()
+        .clear_environment()
+        .env("RIFFDB_TEST_MAINTENANCE_POINT", "drain")
+        .unwrap()
+        .arg("--config")
+        .unwrap()
+        .arg(fixture.config("primary"))
+        .unwrap();
+    let mut armed = ChildProcessController::spawn(&spec).unwrap();
+    armed
+        .wait_for_readiness("riffdbd-ready-v1\t", std::time::Duration::from_secs(60))
+        .unwrap();
+    let mut client = fixture.client("primary").await;
+    workload::deploy(&mut client, &admin).await;
+    let operation_id = request_id(146);
+    let _ = client
+        .create_offline_backup(
+            v1::CreateOfflineBackupRequest {
+                request_id: request_id(147),
+                operation_id: operation_id.clone(),
+                backup_name: "interrupted".into(),
+            },
+            &admin,
+        )
+        .await;
+    let exit = armed
+        .wait_for_exit(std::time::Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(
+        exit.status.signal(),
+        Some(6),
+        "armed maintenance must abort"
+    );
+    drop(client);
+
+    // The intake's ordinary repairing engine open may rewrite the crashed
+    // database file's allocator state; decision 8's "nothing changed" is its
+    // markers and logical content, and every other file's bytes.
+    let database = fixture.database("primary");
+    let mut original = snapshot(fixture.root());
+    original.remove(&database);
+    let rows = repaired_logical_content(&database);
+    let text = assert_refused(
+        &host(&fixture.config("primary"), &[]),
+        "intake",
+        "open_maintenance_receipt",
+    );
+    assert!(text.contains("old binary"), "{text}");
+    let mut after = snapshot(fixture.root());
+    after.remove(&database);
+    assert_same_bytes(&original, &after);
+    assert!(
+        rows == repaired_logical_content(&database),
+        "logical content changed"
+    );
+
+    primary = start_previous(&fixture, "primary", None);
+    let mut client = fixture.client("primary").await;
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            if let Ok(response) = client
+                .get_offline_maintenance_operation(
+                    v1::GetOfflineMaintenanceOperationRequest {
+                        request_id: riffdb_client_rust::generate_request_id()
+                            .unwrap()
+                            .into_bytes()
+                            .to_vec(),
+                        operation_id: operation_id.clone(),
+                    },
+                    &admin,
+                )
+                .await
+                && let Some(v1::get_offline_maintenance_operation_response::Result::Found(found)) =
+                    response.result
+                && (found.phase == v1::OfflineMaintenancePhase::Succeeded as i32
+                    || found.phase == v1::OfflineMaintenancePhase::FailedClosed as i32)
+            {
+                return found;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.phase,
+        v1::OfflineMaintenancePhase::Succeeded as i32
+    );
+    drop(client);
+    stop(&mut primary);
+    assert_prepared(&host(&fixture.config("primary"), &[]));
+}
+
+// req: CVT-006
+/// The archive's shipped frontier is read from its `CURRENT` manifest: a
+/// primary whose archive collector confirmed every commit after its base
+/// backup is not refused for its archive, nor for any source hold the archive
+/// owner might have written, and is prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drained_archive_is_not_refused() {
+    use riffdb_client_rust::{
+        AttemptBudget, BackupNameV1, CreateOfflineBackup, generate_offline_maintenance_operation_id,
+    };
+    use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
+    use std::os::unix::fs::DirBuilderExt as _;
+    let fixture = Fixture::new();
+    let (mut primary, _, admin) = previous_primary(&fixture).await;
+    let mut client = fixture.client("primary").await;
+    workload::deploy(&mut client, &admin).await;
+    let metadata = workload::authority_with_seed(&mut client, &admin, 4).await;
+    let baseline = CreateOfflineBackup::new(
+        generate_offline_maintenance_operation_id().unwrap(),
+        BackupNameV1::new("baseline").unwrap(),
+    );
+    client
+        .create_offline_backup_with_retry(&baseline, AttemptBudget::new(1).unwrap(), &admin)
+        .await
+        .unwrap();
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            if let Ok(response) = client
+                .get_offline_maintenance_operation(
+                    v1::GetOfflineMaintenanceOperationRequest {
+                        request_id: riffdb_client_rust::generate_request_id()
+                            .unwrap()
+                            .into_bytes()
+                            .to_vec(),
+                        operation_id: baseline.operation_id().into_bytes().to_vec(),
+                    },
+                    &admin,
+                )
+                .await
+                && let Some(v1::get_offline_maintenance_operation_response::Result::Found(found)) =
+                    response.result
+                && (found.phase == v1::OfflineMaintenancePhase::Succeeded as i32
+                    || found.phase == v1::OfflineMaintenancePhase::FailedClosed as i32)
+            {
+                return found;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal.phase,
+        v1::OfflineMaintenancePhase::Succeeded as i32
+    );
+    drop(client);
+    stop(&mut primary);
+
+    let archive = fixture.root().join("archive");
+    fs::DirBuilder::new().mode(0o700).create(&archive).unwrap();
+    let config = fixture.config("primary");
+    let mut document = fs::read_to_string(&config).unwrap();
+    document.push_str(&format!(
+        "\n[[maintenance.archives]]\nname = 'daily'\npath = '{}'\nencryption = 'unencrypted'\nbackup = 'baseline'\n",
+        archive.display()
+    ));
+    fs::write(&config, document).unwrap();
+    let spec = ChildProcessSpec::new(Pinned::PreviousMain.fixture("riffdbd-archive-fixture"))
+        .unwrap()
+        .clear_environment()
+        .arg("--config")
+        .unwrap()
+        .arg(&config)
+        .unwrap();
+    let mut collecting = ChildProcessController::spawn(&spec).unwrap();
+    collecting
+        .wait_for_readiness("riffdbd-ready-v1\t", std::time::Duration::from_secs(60))
+        .unwrap();
+    let mut app = riffdb_ticketdesk::TicketDeskClient::new(
+        fixture.application_client().await,
+        metadata,
+        AttemptBudget::new(2).unwrap(),
+    );
+    for index in 1..=3 {
+        let created = app
+            .create_organization(riffdb_ticketdesk::CreateOrganizationInput {
+                organization_id: format!("018f0000-0000-7000-8000-0000000000{index:02}"),
+                name: format!("archived {index}"),
+                idempotency_key: format!("archived-{index}"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.commit_sequence, Some(index));
+    }
+    for commit in [2, 3] {
+        collecting
+            .wait_for_readiness(
+                &format!("riffdb-archive-collected-v1\tcommit={commit}"),
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+    }
+    drop(app);
+    stop(&mut collecting);
+    assert!(archive.join("CURRENT").exists());
+    let report = dry_run(&config, &[]);
+    assert!(report.contains("\"outcome\":\"prepared\""), "{report}");
+    assert_prepared(&host(&config, &[]));
 }
 
 // req: CVT-006, PRJ-004

@@ -313,6 +313,10 @@ mod promotion_mid_backfill;
 #[path = "conversion_host_cli.rs"]
 mod conversion_host_cli;
 
+#[allow(dead_code)]
+#[path = "previous_binaries.rs"]
+mod previous_binaries;
+
 // A start refused at the durable format preflight prints the typed
 // RDB-FORMAT-0101 refusal even with operational logging on: the start failure
 // record RDB-LOG-0004 carries the same refusal text, which names the binary's
@@ -1414,7 +1418,7 @@ async fn real_daemon_live_delta_violation_aborts_to_failed_closed_and_follower_d
     fixture.stop(&mut primary);
 }
 
-// req: MIG-022, CVT-006
+// req: MIG-022
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daemon_restart() {
     let fixture = ClusterFixture::new("catching-up-restart");
@@ -1510,29 +1514,6 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
         .expect("CatchingUp");
     }
 
-    // WP-969, `ADR-0384` decision 8: the conversion host refuses the stopped
-    // store while this migration is in flight, naming completion or abort on
-    // the binary that started it, and changes no byte. The catalog V3 leg
-    // creates a catalog V3 store, which the host has nothing to convert.
-    if !cfg!(riffdb_catalog_v3_leg) {
-        let original = conversion_host_cli::snapshot(fixture.root.path());
-        let text = conversion_host_cli::assert_refused(
-            &conversion_host_cli::convert(
-                Path::new(env!("CARGO_BIN_EXE_riffdbd")),
-                &fixture.config("primary"),
-                &[],
-                &[],
-            ),
-            "intake",
-            "online_migration_in_flight",
-        );
-        assert!(text.contains("old binary"), "{text}");
-        conversion_host_cli::assert_same_bytes(
-            &original,
-            &conversion_host_cli::snapshot(fixture.root.path()),
-        );
-    }
-
     // Boot real `riffdbd`: `reconcile_and_spawn_online_migration_if_active` must resume CatchingUp -> CuttingOver -> Succeeded!
     let mut resumed_primary = fixture.start("primary", None);
     let mut resumed_client = fixture.client("primary").await;
@@ -1556,18 +1537,116 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
         Some(vec![66, 132])
     );
     fixture.stop(&mut resumed_primary);
+}
 
-    // A completed online migration is not in flight: its terminal receipt,
-    // retained stage records and sync rows do not refuse, and the store is
-    // prepared for the catalog conversion.
-    if !cfg!(riffdb_catalog_v3_leg) {
-        conversion_host_cli::assert_prepared(&conversion_host_cli::convert(
-            Path::new(env!("CARGO_BIN_EXE_riffdbd")),
-            &fixture.config("primary"),
-            &[],
-            &[],
-        ));
+// req: CVT-006
+/// WP-969, `ADR-0384` decision 8, on a store the pinned previous main build
+/// writes: its online contract migration, parked in the snapshot stage by
+/// that commit's online-cutover fixture daemon and then killed, is in flight.
+/// The conversion host refuses the store, naming completion or abort on the
+/// old binary, and changes no logical content and no other file. The previous
+/// main build resumes the migration to completion; a completed migration does
+/// not refuse, and the store is prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_online_migration_in_flight_is_refused_until_the_previous_build_completes_it() {
+    use conversion_host_cli::{
+        assert_prepared, assert_refused, assert_same_bytes, convert, repaired_logical_content,
+        snapshot,
+    };
+    use previous_binaries::{Pinned, bootstrap_administrator};
+    let fixture = ClusterFixture::new("conversion-migration-in-flight");
+    let barrier_dir = fixture.root.path().join("cutover-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+    let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+    let migration =
+        compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1"),
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2"),
+        migration,
+    )
+    .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let mut primary = fixture.start_binary(
+        &Pinned::PreviousMain.fixture("riffdbd-online-cutover-fixture"),
+        &[
+            ("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR", barrier_dir.as_path()),
+            ("RIFFDB_CUTOVER_PAUSE_IN_SNAPSHOT", Path::new("1")),
+        ],
+    );
+    let mut client = fixture.client("primary").await;
+    let admin_meta = bootstrap_administrator(&mut client, fixture.root.path(), AUDIENCE)
+        .await
+        .metadata;
+    deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+    let app_meta = create_union_capability(
+        &mut client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &v1_bundle,
+        &v2_bundle,
+        0x93,
+    )
+    .await;
+    for id in 1..=10_u64 {
+        exec_save_row(&mut client, &app_meta, Some(1), id, (id * 3) as i64).await;
     }
+    let operation = operation_id(0x94);
+    let apply = client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: operation.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app_meta,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&barrier_dir, "reached.SnapshotStageCopy").await;
+    drop(client);
+    primary.kill(RPC_TIMEOUT).expect("kill the parked daemon");
+
+    // The killed engine needs repair, which the intake's ordinary repairing
+    // open may write; its logical content and every other file stay.
+    let database = fixture.database("primary");
+    let mut original = snapshot(fixture.root.path());
+    original.remove(&database);
+    let rows = repaired_logical_content(&database);
+    let riffdbd = Path::new(env!("CARGO_BIN_EXE_riffdbd"));
+    let text = assert_refused(
+        &convert(riffdbd, &fixture.config("primary"), &[], &[]),
+        "intake",
+        "online_migration_in_flight",
+    );
+    assert!(text.contains("old binary"), "{text}");
+    let mut after = snapshot(fixture.root.path());
+    after.remove(&database);
+    assert_same_bytes(&original, &after);
+    assert!(
+        rows == repaired_logical_content(&database),
+        "logical content changed"
+    );
+
+    let mut resumed = fixture.start_binary(&Pinned::PreviousMain.binary(), &[]);
+    let mut client = fixture.client("primary").await;
+    let terminal = wait_for_migration_terminal(&mut client, &app_meta, operation).await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    drop(client);
+    fixture.stop(&mut resumed);
+    assert_prepared(&convert(riffdbd, &fixture.config("primary"), &[], &[]));
 }
 
 /// A real daemon whose online migration worker is parked inside the
@@ -3178,6 +3257,27 @@ hold_id = "01010101010101010101010101010101"
         let ready = proc
             .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
             .expect("riffdbd ready");
+        assert!(ready.starts_with("riffdbd-ready-v1\t"));
+        proc
+    }
+
+    /// Starts `binary`, such as a pinned earlier build or its fixture daemon,
+    /// as the primary with `envs`.
+    fn start_binary(&self, binary: &Path, envs: &[(&str, &Path)]) -> ChildProcessController {
+        let mut spec = ChildProcessSpec::new(binary)
+            .expect("pinned bin")
+            .clear_environment()
+            .arg("--config")
+            .expect("arg")
+            .arg(self.config("primary"))
+            .expect("config arg");
+        for (name, value) in envs {
+            spec = spec.env(name, value).expect("env");
+        }
+        let proc = ChildProcessController::spawn(&spec).expect("spawn pinned riffdbd");
+        let ready = proc
+            .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+            .expect("pinned riffdbd ready");
         assert!(ready.starts_with("riffdbd-ready-v1\t"));
         proc
     }
