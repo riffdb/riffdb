@@ -3,9 +3,9 @@
 //! cluster reaches. Every store is written by the pinned previous main build
 //! (epoch 2, writer 2, catalog V2, `scripts/build-previous-binaries`): its
 //! `riffdbd`, or that commit's test-fixture daemons where a state needs a
-//! deterministic abort or observation hook. So every leg converts the same
-//! predecessor: v0.2.5 cannot attach a follower to, fence, or promote a store
-//! under this harness.
+//! deterministic abort or observation hook, which v0.2.5 has no pinned build
+//! of. v0.2.5-written attached, fenced and promoted stores are converted in
+//! `tests/storage_recovery/online_migration_cutover_matrix.rs`.
 // req: CVT-006
 use super::conversion_host_cli::{
     assert_prepared, assert_refused, assert_same_bytes, convert, repaired_logical_content,
@@ -205,11 +205,12 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
 /// pinned previous main build; the follower's public live promotion was
 /// interrupted once its attempt was durable, and the host refuses that store
 /// as an attached follower. A retry in the previous build's recovery mode
-/// aborts right after its cutover commits: the host refuses the promoted store
-/// as an unresolved promotion, naming the old binary's retry. The next retry
-/// of the same operation succeeds, which resolves the earlier attempts that
-/// build leaves open (`ADR-0384` decision 8): the host refuses the fenced
-/// primary as fenced, and the dry run joins the promoted store's record to the
+/// aborts right after its cutover commits, after a request of the same
+/// operation that the retry host does not admit was denied: the host refuses
+/// the promoted store as an unresolved promotion, naming the old binary's
+/// retry, since a denied attempt decides nothing. The next retry of the same
+/// operation succeeds, which resolves the earlier attempts that build leaves
+/// open (`ADR-0384` decision 8): the host refuses the fenced primary as fenced, and the dry run joins the promoted store's record to the
 /// succeeded receipt. With the receipt gone the host refuses it as missing
 /// unless the operator accepts that with `--accept-missing-promotion-receipt`,
 /// and then prepares it. No refusal changes logical content or any other file.
@@ -370,6 +371,13 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
     };
     let (mut aborted, _) = retry(true);
     let mut promoting = fixture.client("follower").await;
+    // The retry host admits only the frozen request: another request of the
+    // same operation is denied, and its receipt records the denial. A denied
+    // attempt decides nothing, so it resolves no open sibling.
+    let mut denied = request(230);
+    denied.lossless_switchover = true;
+    assert!(promoting.promote_follower(denied, &admin).await.is_err());
+    assert_eq!(receipt_files(&receipts), 2);
     assert!(
         promoting
             .promote_follower(request(225), &admin)
@@ -436,7 +444,7 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
             removed += 1;
         }
     }
-    assert_eq!(removed, 2);
+    assert_eq!(removed, 3);
     let original = snapshot(fixture.root());
     let text = assert_refused(
         &host(&fixture.config("follower"), &[]),

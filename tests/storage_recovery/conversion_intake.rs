@@ -899,3 +899,43 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
     );
     assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
 }
+
+// req: CVT-006
+/// `ADR-0384` decision 7 admits epoch 2 only as main's writers 1 and 2. A
+/// previous main store whose `.riffdb-format-v2` marker names writer 3, a
+/// writer no predecessor build has, is refused at the format step as a
+/// foreign format, naming the marker's identity, and no byte changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_epoch_two_store_of_an_unknown_writer_is_refused() {
+    use riffdb_storage_api::{
+        DurableFormatMarker, DurableFormatWriter, decode_durable_format_marker,
+        encode_durable_format_marker,
+    };
+    let (fixture, _, _) = written_by(Pinned::PreviousMain, 3, false).await;
+    let mut marker = fixture.database("primary").into_os_string();
+    marker.push(".riffdb-format-v2");
+    let written = decode_durable_format_marker(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(
+        (
+            written.storage_epoch().get(),
+            written.active_writer_version().get()
+        ),
+        (2, 2)
+    );
+    let relabelled = DurableFormatMarker::new(
+        written.storage_epoch(),
+        written.physical_layout_version(),
+        written.min_reader_version(),
+        DurableFormatWriter::new(3),
+    );
+    fs::write(&marker, encode_durable_format_marker(relabelled)).unwrap();
+
+    let before = snapshot(fixture.root());
+    let text = assert_refused(
+        &convert(Path::new(RIFFDBD), &fixture.config("primary"), &[], &[]),
+        "format",
+        "foreign_format",
+    );
+    assert!(text.contains(" current=alpha-2.3 "), "{text}");
+    assert_same_bytes(&before, &snapshot(fixture.root()));
+}

@@ -1669,19 +1669,21 @@ fn stopped_lineage(database: &Path) -> ChangelogLineageV3 {
         .lineage()
 }
 
-// req: CVT-006, MIG-023, REP-005
-/// A follower attached to a primary, both the pinned previous main build,
-/// applies the primary's completed online migration: its store holds the
-/// replicated `Cutover` sync row, written in the same transaction as the
-/// cutover's active catalog, and no local migration receipt. Once promoted it
-/// is a primary whose migration is complete, so the host prepares it.
+/// A registered follower attached to a primary, both the `pinned` build; with
+/// `migrate` it applies the primary's completed online migration. With
+/// `promote` the primary is then fenced and the follower promoted, and the
+/// promoted store's configuration no longer names a source, as an operator
+/// leaves a promoted primary. Both daemons are stopped.
 #[cfg(feature = "test-fixtures")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
-    use conversion_host_cli::{assert_prepared, convert};
-    use previous_binaries::{Pinned, bootstrap_administrator};
-    let fixture = ClusterFixture::new("conversion-promoted-after-migration");
-    let previous = Pinned::PreviousMain.binary();
+async fn previous_cluster(
+    pinned: previous_binaries::Pinned,
+    label: &str,
+    migrate: bool,
+    promote: bool,
+) -> ClusterFixture {
+    use previous_binaries::bootstrap_administrator;
+    let fixture = ClusterFixture::new(label);
+    let previous = pinned.binary();
     let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
     let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
     let migration =
@@ -1748,35 +1750,24 @@ async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
     let mut follower = fixture.start_binary_as(&previous, "follower", Some("follower"), &[]);
     let mut follower_client = fixture.client("follower").await;
     wait_until_entity_present(&mut follower_client, &app, 1, 10, &[2]).await;
-
-    let operation = operation_id(0x96);
-    let apply = client
-        .apply_contract_migration(
-            v1::ApplyContractMigrationRequest {
-                request_id: next_request_id(),
-                operation_id: operation.as_bytes().to_vec(),
-                candidate_bundle: cand_bytes,
-                migration_bundle: mig_bytes,
-                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
-                    as i32,
-                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
-                offline: false,
-            },
+    if migrate {
+        apply_online_migration(
+            &mut client,
+            &mut follower_client,
             &app,
+            cand_bytes,
+            mig_bytes,
+            &plan,
         )
-        .await
-        .expect("ApplyContractMigration accepted online");
-    assert_eq!(
-        apply.disposition,
-        v1::ContractMigrationStartDisposition::Accepted as i32
-    );
-    let terminal = wait_for_migration_terminal(&mut client, &app, operation).await;
-    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
-    // A row written under contract v2 after the cutover reaches the follower
-    // only after the cutover frame did.
-    exec_save_row(&mut client, &app, Some(2), 100, 7).await;
-    wait_until_entity_present(&mut follower_client, &app, 1, 100, &[2]).await;
+        .await;
+    }
     drop(follower_client);
+    if !promote {
+        drop(client);
+        fixture.stop(&mut follower);
+        fixture.stop(&mut primary);
+        return fixture;
+    }
 
     let fence_operation = next_request_id();
     let fenced = client
@@ -1823,8 +1814,138 @@ async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
         .split_once("\n[server.replication_source]")
         .expect("source section");
     fs::write(fixture.config("follower"), primary_config).expect("promoted config");
+    fixture
+}
+
+/// Applies the online migration on `client`'s primary, waits until it
+/// succeeds, and waits until a row written under the successor reaches the
+/// follower, which it does only after the cutover frame did.
+#[cfg(feature = "test-fixtures")]
+async fn apply_online_migration(
+    client: &mut RiffDbClient,
+    follower_client: &mut RiffDbClient,
+    app: &CallMetadata,
+    cand_bytes: Vec<u8>,
+    mig_bytes: Vec<u8>,
+    plan: &ValidatedMigrationPlan,
+) {
+    let operation = operation_id(0x96);
+    let apply = client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: operation.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            app,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    let terminal = wait_for_migration_terminal(client, app, operation).await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    // A row written under contract v2 after the cutover reaches the follower
+    // only after the cutover frame did.
+    exec_save_row(client, app, Some(2), 100, 7).await;
+    wait_until_entity_present(follower_client, app, 1, 100, &[2]).await;
+}
+
+// req: CVT-006, MIG-023, REP-005
+/// A follower attached to a primary, both the pinned previous main build,
+/// applies the primary's completed online migration: its store holds the
+/// replicated `Cutover` sync row, written in the same transaction as the
+/// cutover's active catalog, and no local migration receipt. Once promoted it
+/// is a primary whose migration is complete, so the host prepares it.
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
+    use conversion_host_cli::{assert_prepared, convert};
+    let fixture = previous_cluster(
+        previous_binaries::Pinned::PreviousMain,
+        "conversion-promoted-after-migration",
+        true,
+        true,
+    )
+    .await;
     let riffdbd = Path::new(env!("CARGO_BIN_EXE_riffdbd"));
     assert_prepared(&convert(riffdbd, &fixture.config("follower"), &[], &[]));
+}
+
+// req: CVT-006, REP-005
+/// Two followers, each written by the pinned previous main build, are
+/// promoted in two clusters. When one promoted store's backup root holds the
+/// other's promotion receipts, which include no attempt of its own committed
+/// promotion, the host refuses it as contradicting its promotion record,
+/// naming the backup root that belongs to it, and changes no byte. With its
+/// own receipts restored the store is prepared.
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backup_root_from_another_promotion_contradicts_the_promotion_record() {
+    use conversion_host_cli::{
+        assert_prepared, assert_refused, assert_same_bytes, convert, snapshot,
+    };
+    use previous_binaries::Pinned;
+    let own = previous_cluster(Pinned::PreviousMain, "conversion-receipt-own", false, true).await;
+    let other = previous_cluster(
+        Pinned::PreviousMain,
+        "conversion-receipt-other",
+        false,
+        true,
+    )
+    .await;
+    let receipts = |fixture: &ClusterFixture| {
+        fixture
+            .backups("follower")
+            .join(".maintenance")
+            .join("replication_promotion")
+    };
+    let files = |directory: &Path| {
+        let mut files = fs::read_dir(directory)
+            .expect("promotion receipts")
+            .map(|entry| entry.expect("receipt entry").path())
+            .filter(|path| path.to_string_lossy().ends_with(".receipt-v1"))
+            .map(|path| {
+                let bytes = fs::read(&path).expect("read receipt");
+                (path.file_name().expect("receipt name").to_owned(), bytes)
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    let mine = files(&receipts(&own));
+    let theirs = files(&receipts(&other));
+    assert_eq!((mine.len(), theirs.len()), (1, 1));
+    assert_ne!(mine[0].0, theirs[0].0);
+    let put = |set: &[(std::ffi::OsString, Vec<u8>)], unset: &[(std::ffi::OsString, Vec<u8>)]| {
+        for (name, _) in unset {
+            fs::remove_file(receipts(&own).join(name)).expect("remove receipt");
+        }
+        for (name, bytes) in set {
+            fs::write(receipts(&own).join(name), bytes).expect("write receipt");
+        }
+    };
+    put(&theirs, &mine);
+
+    let riffdbd = Path::new(env!("CARGO_BIN_EXE_riffdbd"));
+    let original = snapshot(own.root.path());
+    let output = convert(riffdbd, &own.config("follower"), &[], &[]);
+    let text = assert_refused(&output, "intake", "promotion_receipt_contradicts");
+    assert!(
+        text.contains("restore the backup root that belongs to this store"),
+        "{text}"
+    );
+    assert_same_bytes(&original, &snapshot(own.root.path()));
+
+    put(&mine, &theirs);
+    assert_prepared(&convert(riffdbd, &own.config("follower"), &[], &[]));
 }
 
 /// A real daemon whose online migration worker is parked inside the
@@ -4288,4 +4409,46 @@ fn reserve_non_ephemeral_listener(
             reservation: reservation_root.join(format!("ephemeral-{port}-{}", std::process::id())),
         },
     )
+}
+
+// req: CVT-006, REP-002, REP-005
+/// v0.2.5 attaches, fences and promotes as main does, so its replicated
+/// stores meet the same refusals. A registered follower attached to its
+/// primary, both v0.2.5, is refused as an attached follower and the primary
+/// for its live registration; once the primary is fenced and the follower
+/// promoted, the fenced primary is refused as fenced and the promoted store is
+/// prepared. No refusal changes a byte.
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v025_attached_fenced_and_promoted_stores_meet_the_same_refusals() {
+    use conversion_host_cli::{
+        assert_prepared, assert_refused, assert_same_bytes, convert, snapshot,
+    };
+    use previous_binaries::Pinned;
+    let riffdbd = Path::new(env!("CARGO_BIN_EXE_riffdbd"));
+    let refused = |fixture: &ClusterFixture, role: &str, arguments: &[&str], reason: &str| {
+        let arguments = arguments
+            .iter()
+            .map(std::ffi::OsStr::new)
+            .collect::<Vec<_>>();
+        let original = snapshot(fixture.root.path());
+        let output = convert(riffdbd, &fixture.config(role), &arguments, &[]);
+        let text = assert_refused(&output, "intake", reason);
+        assert_same_bytes(&original, &snapshot(fixture.root.path()));
+        text
+    };
+
+    let attached = previous_cluster(Pinned::V025, "conversion-v025-attached", false, false).await;
+    refused(
+        &attached,
+        "follower",
+        &["--mode", "follower"],
+        "attached_follower",
+    );
+    let text = refused(&attached, "primary", &[], "live_registrations");
+    assert!(text.contains(" registrations=1:"), "{text}");
+
+    let promoted = previous_cluster(Pinned::V025, "conversion-v025-promoted", false, true).await;
+    refused(&promoted, "primary", &[], "fenced_store");
+    assert_prepared(&convert(riffdbd, &promoted.config("follower"), &[], &[]));
 }
