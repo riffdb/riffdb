@@ -28,6 +28,12 @@ cargo fmt --all -- --check
 cargo fmt --manifest-path xtask/Cargo.toml -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warnings
+# ADR-0384 "Earlier binaries in CI": fetch exactly the pinned commits a
+# shallow clone lacks and build each pinned earlier binary once, with
+# --locked, into the cache keyed by commit and features, before any test that
+# starts one; those tests fail when a binary is missing.
+./scripts/build-previous-binaries --fetch
+./scripts/build-previous-binaries
 # ADR-0298: one process per test (nextest's ci profile, with its per-test
 # limits and RAM test scratch), and the doctests nextest does not run.
 cargo nextest run --locked --workspace --all-features --profile ci

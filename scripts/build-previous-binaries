@@ -16,6 +16,10 @@
 #                                              riffdbd) of NAME, building it
 #                                              first if missing
 #   scripts/build-previous-binaries --dir      print the cache directory
+#   scripts/build-previous-binaries --fetch    fetch each pinned commit this
+#                                              clone lacks from `origin`, one
+#                                              commit deep (CI's checkout is
+#                                              shallow), and nothing else
 #
 # The cache is `$RIFFDB_PREVIOUS_BINARIES_DIR`, or
 # `${XDG_CACHE_HOME:-$HOME/.cache}/riffdb/previous-binaries`. The default-
@@ -113,6 +117,17 @@ build() {
     fi
 }
 
+fetch() {
+    local name commit bins fixture_bins
+    while read -r name commit bins fixture_bins; do
+        if ! git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null; then
+            echo "build-previous-binaries: fetching $name ($commit)" >&2
+            git -C "$root" fetch --no-tags --depth=1 origin "$commit"
+        fi
+        git -C "$root" cat-file -e "$commit^{commit}"
+    done < <(entries)
+}
+
 lookup() {
     local wanted="$1" bin="${2:-riffdbd}" name commit bins fixture_bins
     while read -r name commit bins fixture_bins; do
@@ -148,8 +163,11 @@ case "${1:-}" in
     --dir)
         echo "$cache"
         ;;
+    --fetch)
+        fetch
+        ;;
     *)
-        echo "usage: scripts/build-previous-binaries [--path NAME [BIN] | --dir]" >&2
+        echo "usage: scripts/build-previous-binaries [--path NAME [BIN] | --dir | --fetch]" >&2
         exit 2
         ;;
 esac
