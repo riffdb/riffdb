@@ -1216,7 +1216,6 @@ fn available_bytes(directory: &Path) -> Result<u64, StorageError> {
 mod promotion_rule_tests {
     use super::{AttemptOutcome as O, promotion_unresolved};
 
-    // req: REP-005, REC-001
     /// An open attempt refuses until an attempt of the same operation succeeds
     /// or fails closed; a denial, or another operation's outcome, never
     /// resolves it.

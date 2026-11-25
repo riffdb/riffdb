@@ -262,7 +262,25 @@ async fn the_host_prepares_a_v025_store_that_v025_still_serves() {
     );
     let hydrated = history_stub_census_fixture(&database).unwrap();
     assert_eq!((hydrated.commits.0, hydrated.history.0), (0, 0));
-    assert_same_logical_rows(&before, &logical_content(&database));
+    let after = logical_content(&database);
+    assert_same_logical_rows(&before, &after);
+    // STO-012: the store's durable operational metadata keeps exactly its
+    // categories, every value byte for byte.
+    let categories = before["meta"]
+        .iter()
+        .map(|(key, _)| String::from_utf8_lossy(key).into_owned())
+        .collect::<Vec<_>>();
+    for category in [
+        "record_registry/v2",
+        "capability_bootstrap/v1",
+        "history_incarnation/v1",
+    ] {
+        assert!(
+            categories.iter().any(|key| key == category),
+            "{categories:?}"
+        );
+    }
+    assert_eq!(before["meta"], after["meta"]);
     start_refused(Path::new(RIFFDBD), &config);
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
 
