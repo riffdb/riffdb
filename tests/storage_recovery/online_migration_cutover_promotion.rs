@@ -97,7 +97,10 @@ impl ClusterFixture {
     }
 }
 
-async fn create_fence_capability(client: &mut RiffDbClient, admin: &CallMetadata) -> CallMetadata {
+pub(super) async fn create_fence_capability(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+) -> CallMetadata {
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {

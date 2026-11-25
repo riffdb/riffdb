@@ -375,9 +375,14 @@ The host implements these premises as follows (WP-969):
   (`ADR-0384` decision 8).
 - **Completed online migrations.** Each operation keeps one sync row, its
   latest event, so a completed migration keeps its `Cutover` row for good.
-  The intake treats a `Cutover` row as in flight only when no `Complete`
-  receipt exists for that operation, and treats a `Prepare` row as always in
-  flight.
+  The cutover commit writes that row, the active catalog and the
+  operation's `Complete` journal row in one transaction, so the store itself
+  proves the cutover. The intake treats a `Cutover` row as in flight only when
+  the operation's journal row is not `Complete`, whatever the local receipts
+  say: a promoted follower holds the replicated row and no receipt. A
+  `Prepare` row and a local receipt that is not terminal are always in
+  flight; a primary's post-cutover cleanup (its in-memory source hold, its
+  stage directory) is left to the old binary by the latter.
 - **Archive comparison.** A clean close appends a control transaction after
   the collector stops, and the old binary never ships it. The intake
   therefore compares the archive's dual frontier with the tail's.

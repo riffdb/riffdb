@@ -370,11 +370,17 @@ impl ConversionStoreV1<'_> {
     /// `Cutover` row for good: that row is in flight only while no receipt of
     /// the same operation is `Complete`. A `Prepare` row is always in flight,
     /// since only the old binary's start replaces it with an `Abort`.
+    /// Whether an online contract migration is in flight: a local receipt
+    /// that is not terminal, a `Prepare` sync row, or a `Cutover` sync row
+    /// whose cutover the store does not show committed. The cutover commit
+    /// writes the `Cutover` row, the active catalog and the operation's
+    /// `Complete` journal row in one transaction, so a `Cutover` row beside
+    /// that journal row is a completed migration whatever the local receipts
+    /// say; a promoted follower holds it with no receipt at all.
     fn online_migration_in_flight(
         &self,
         read: &redb::ReadTransaction,
     ) -> Result<bool, StorageError> {
-        let mut completed = std::collections::BTreeSet::new();
         let root = self
             .owner
             .backup_root
@@ -395,12 +401,8 @@ impl ConversionStoreV1<'_> {
                     if let Some(receipt) =
                         super::online_migration_store::read_online_receipt_in(&entry.path())?
                     {
-                        let phase = receipt.current_phase();
-                        if !phase.is_terminal() {
+                        if !receipt.current_phase().is_terminal() {
                             return Ok(true);
-                        }
-                        if phase == riffdb_storage_api::OnlineMigrationPhaseV1::Complete {
-                            completed.insert(receipt.operation_id().into_bytes());
                         }
                     }
                 }
@@ -418,11 +420,10 @@ impl ConversionStoreV1<'_> {
             let (_, value) = row.map_err(precommit_storage_error)?;
             let event = OnlineMigrationReplicationEventV1::decode_canonical(value.value())
                 .map_err(|_| corrupt())?;
-            let operation = event.operation_id().into_bytes();
             match event {
                 OnlineMigrationReplicationEventV1::Prepare(_) => return Ok(true),
-                OnlineMigrationReplicationEventV1::Cutover(_)
-                    if !completed.contains(&operation) =>
+                OnlineMigrationReplicationEventV1::Cutover(cutover)
+                    if !cutover_committed(&table, cutover.operation_id())? =>
                 {
                     return Ok(true);
                 }
@@ -531,6 +532,29 @@ fn source_holds(read: &redb::ReadTransaction) -> Result<(u64, u64), StorageError
         }
     }
     Ok((live, legacy))
+}
+
+/// Whether the store's journal row for `operation` is the `Complete` row its
+/// cutover commit writes; anything else leaves the cutover undecided.
+fn cutover_committed<T>(
+    journal: &T,
+    operation: riffdb_types::ContractMigrationOperationId,
+) -> Result<bool, StorageError>
+where
+    T: redb::ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let key = crate::keys::encode_contract_migration_operation_key(operation);
+    let Some(value) = journal
+        .get(key.as_slice())
+        .map_err(precommit_storage_error)?
+    else {
+        return Ok(false);
+    };
+    let row = riffdb_storage_api::proto_codec::decode_contract_migration_journal_v1(value.value())
+        .map_err(crate::error::codec_error)?
+        .into_parts()
+        .0;
+    Ok(row.step() == riffdb_storage_api::ContractMigrationJournalStepV1::Complete)
 }
 
 /// Columnar derived-provider checkpoints in the store, behind the tail.

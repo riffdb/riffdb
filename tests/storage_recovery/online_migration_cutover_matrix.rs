@@ -1649,6 +1649,184 @@ async fn an_online_migration_in_flight_is_refused_until_the_previous_build_compl
     assert_prepared(&convert(riffdbd, &fixture.config("primary"), &[], &[]));
 }
 
+/// The lineage of the cleanly stopped store at `database`, read only.
+fn stopped_lineage(database: &Path) -> ChangelogLineageV3 {
+    use redb::{ReadableDatabase as _, TableDefinition};
+    let key = riffdb_storage_api::AuthoritativeNamespaceV1::ChangelogHistoryState
+        .metadata_key()
+        .expect("history key");
+    let engine = redb::Builder::new()
+        .open_read_only(database)
+        .expect("read-only open");
+    let read = engine.begin_read().expect("read");
+    let meta = read
+        .open_table(TableDefinition::<&str, &[u8]>::new("meta"))
+        .expect("meta");
+    let row = meta.get(key).expect("history row").expect("history");
+    riffdb_storage_api::decode_changelog_history_state_v3(row.value())
+        .expect("decode history")
+        .value()
+        .lineage()
+}
+
+// req: CVT-006, MIG-023, REP-005
+/// A follower attached to a primary, both the pinned previous main build,
+/// applies the primary's completed online migration: its store holds the
+/// replicated `Cutover` sync row, written in the same transaction as the
+/// cutover's active catalog, and no local migration receipt. Once promoted it
+/// is a primary whose migration is complete, so the host prepares it.
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
+    use conversion_host_cli::{assert_prepared, convert};
+    use previous_binaries::{Pinned, bootstrap_administrator};
+    let fixture = ClusterFixture::new("conversion-promoted-after-migration");
+    let previous = Pinned::PreviousMain.binary();
+    let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+    let migration =
+        compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1"),
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2"),
+        migration,
+    )
+    .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let mut primary = fixture.start_binary(&previous, &[]);
+    let mut client = fixture.client("primary").await;
+    let admin = bootstrap_administrator(&mut client, fixture.root.path(), AUDIENCE)
+        .await
+        .metadata;
+    deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+    let replication = fixture
+        .create_replication_capability(&mut client, &admin)
+        .await;
+    let fence = promotion_mid_backfill::create_fence_capability(&mut client, &admin).await;
+    let app = create_union_capability(
+        &mut client,
+        &admin,
+        GATE_A_LINEAGE,
+        &v1_bundle,
+        &v2_bundle,
+        0x95,
+    )
+    .await;
+    for id in 1..=10_u64 {
+        exec_save_row(&mut client, &app, Some(1), id, (id * 3) as i64).await;
+    }
+    drop(client);
+    fixture.stop(&mut primary);
+    let lineage = stopped_lineage(&fixture.database("primary"));
+    let mut primary = fixture.start_binary(&previous, &[]);
+    let mut client = fixture.client("primary").await;
+    let target = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let Some(v1::register_follower_response::Result::Receipt(registered)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: next_request_id(),
+                target: Some(target.clone()),
+                hold_budget_sequences: 4096,
+                expires_at_application_sequence: None,
+            },
+            &admin,
+        )
+        .await
+        .expect("register follower")
+        .result
+    else {
+        panic!("follower registration receipt");
+    };
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start_binary_as(&previous, "follower", Some("follower"), &[]);
+    let mut follower_client = fixture.client("follower").await;
+    wait_until_entity_present(&mut follower_client, &app, 1, 10, &[2]).await;
+
+    let operation = operation_id(0x96);
+    let apply = client
+        .apply_contract_migration(
+            v1::ApplyContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: operation.as_bytes().to_vec(),
+                candidate_bundle: cand_bytes,
+                migration_bundle: mig_bytes,
+                confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration
+                    as i32,
+                confirmed_migration_hash: plan.migration_bundle_hash().as_bytes().to_vec(),
+                offline: false,
+            },
+            &app,
+        )
+        .await
+        .expect("ApplyContractMigration accepted online");
+    assert_eq!(
+        apply.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    let terminal = wait_for_migration_terminal(&mut client, &app, operation).await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    // A row written under contract v2 after the cutover reaches the follower
+    // only after the cutover frame did.
+    exec_save_row(&mut client, &app, Some(2), 100, 7).await;
+    wait_until_entity_present(&mut follower_client, &app, 1, 100, &[2]).await;
+    drop(follower_client);
+
+    let fence_operation = next_request_id();
+    let fenced = client
+        .fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: next_request_id(),
+                operation_id: fence_operation.clone(),
+                target: Some(target.clone()),
+                registration_generation: registered.registration_generation,
+            },
+            &fence,
+        )
+        .await
+        .expect("fence the primary");
+    assert!(matches!(
+        fenced.result,
+        Some(v1::fence_replication_primary_response::Result::Receipt(_))
+    ));
+    drop(client);
+    let mut promoting = fixture.client("follower").await;
+    promoting
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: next_request_id(),
+                operation_id: next_request_id(),
+                fence_operation_id: fence_operation,
+                target: Some(target),
+                registration_generation: registered.registration_generation,
+                lossless_switchover: false,
+            },
+            &admin,
+        )
+        .await
+        .expect("promote the follower")
+        .receipt
+        .expect("promotion receipt");
+    drop(promoting);
+    fixture.stop(&mut follower);
+    fixture.stop(&mut primary);
+
+    // The promoted store is a primary now: the operator drops its source.
+    let config = fs::read_to_string(fixture.config("follower")).expect("follower config");
+    let (primary_config, _) = config
+        .split_once("\n[server.replication_source]")
+        .expect("source section");
+    fs::write(fixture.config("follower"), primary_config).expect("promoted config");
+    let riffdbd = Path::new(env!("CARGO_BIN_EXE_riffdbd"));
+    assert_prepared(&convert(riffdbd, &fixture.config("follower"), &[], &[]));
+}
+
 /// A real daemon whose online migration worker is parked inside the
 /// `Snapshotting` stage copy, where it cannot observe a stop request until the
 /// test releases it.
@@ -3264,13 +3442,31 @@ hold_id = "01010101010101010101010101010101"
     /// Starts `binary`, such as a pinned earlier build or its fixture daemon,
     /// as the primary with `envs`.
     fn start_binary(&self, binary: &Path, envs: &[(&str, &Path)]) -> ChildProcessController {
+        self.start_binary_as(binary, "primary", None, envs)
+    }
+
+    /// [`Self::start_binary`] as `role` in `mode`.
+    fn start_binary_as(
+        &self,
+        binary: &Path,
+        role: &str,
+        mode: Option<&str>,
+        envs: &[(&str, &Path)],
+    ) -> ChildProcessController {
         let mut spec = ChildProcessSpec::new(binary)
             .expect("pinned bin")
             .clear_environment()
             .arg("--config")
             .expect("arg")
-            .arg(self.config("primary"))
+            .arg(self.config(role))
             .expect("config arg");
+        if let Some(mode) = mode {
+            spec = spec
+                .arg("--mode")
+                .expect("mode")
+                .arg(mode)
+                .expect("mode val");
+        }
         for (name, value) in envs {
             spec = spec.env(name, value).expect("env");
         }
