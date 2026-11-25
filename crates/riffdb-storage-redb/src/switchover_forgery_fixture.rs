@@ -12,7 +12,6 @@ use riffdb_storage_api::{
     StorageError, StorageErrorKind, StoredPromotionAdministrationV1,
 };
 use riffdb_types::{AdministrationSequence, ProjectionSourceWorkingBudgetV1};
-use sha2::{Digest as _, Sha256};
 use std::path::Path;
 
 /// Audit rows a fixture copies at most; the drills write far fewer.
@@ -45,7 +44,7 @@ pub fn audit_row_digest_fixture(
     Ok(audit
         .get(crate::keys::encode_audit_key(sequence).as_slice())
         .map_err(precommit_storage_error)?
-        .map(|row| Sha256::digest(row.value()).into()))
+        .map(|row| crate::native_source_fresh::inheritance::canonical_envelope_digest(row.value())))
 }
 
 /// Runs the cold source open's anchor-control walk over a stopped store's

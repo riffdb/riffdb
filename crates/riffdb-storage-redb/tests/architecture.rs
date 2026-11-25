@@ -3001,6 +3001,12 @@ fn only_commit_durable_advances_a_root_an_operational_reader_can_select() {
         // Test-only synthetic promotion history (PRT-001), on a stopped
         // database with no journal sidecar.
         ("promotion_retirement_fixtures.rs", "commit_receipt"),
+        // Test-only forgery overlay (ADR-0395): a write to a private
+        // in-memory engine holding copied Audit rows, never a store.
+        (
+            "switchover_forgery_fixture.rs",
+            "resolve_anchor_control_fixture",
+        ),
         // Sidecar create for rebuildable derived state (ADR-0240). It is a
         // separate redb engine; operational readers of the primary never
         // select its roots, and command commits never wait on it.

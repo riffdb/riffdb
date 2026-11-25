@@ -474,6 +474,12 @@ fn minting_fact_named_by(
     Ok(fact)
 }
 
+/// SHA-256 over one complete canonical stored envelope, the digest a
+/// minting-fact or original-origin reference names.
+pub(crate) fn canonical_envelope_digest(encoded: &[u8]) -> [u8; 32] {
+    Sha256::digest(encoded).into()
+}
+
 /// Decodes the catalog fact `encoded` at `sequence` as a minting fact.
 fn minting_fact_at(
     sequence: AdministrationSequence,
