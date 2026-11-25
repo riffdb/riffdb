@@ -8,7 +8,11 @@
 # WP-967
 
 # WP-968
-riffdb-testkit-server::zero_downtime_evolution campaign_1
 
 # WP-978: removes the online epoch upgrade (ADR-0384 decisions 7 and 19).
 # These tests are deleted with the feature; no earlier package clears them.
+
+# WP-970: removes the catalog version negotiation (ADR-0384 decision 21,
+# REP-010). This campaign opens a catalog V2 stream and asserts the
+# negotiated versions 2 and 3, which a catalog V3 source refuses by design.
+riffdb-testkit-server::zero_downtime_evolution campaign_1
