@@ -421,13 +421,13 @@ pub(crate) fn retirement_receipt(
 
 /// The closed shape of attribution `PromotionRetirement` (ADR-0379 decision 3),
 /// checked for every such retained receipt whether or not the audit walk meets
-/// a retirement row: its Audit put decodes as a retirement, and the receipt is
-/// exactly that retirement's canonical receipt carried in the retained chain's
-/// incarnation. A retirement of an earlier epoch (a switchover and back keeps
-/// the incarnation) or of an earlier incarnation's promotion differs from its
-/// canonical receipt in no other field, and no retirement is of a later
-/// incarnation than the chain's. Returns the retired lineage, by which the
-/// retained walk orders receipts.
+/// a retirement row: its Audit put decodes as a retirement of the retained
+/// chain's database and incarnation at no later epoch than the chain's, and
+/// the receipt is exactly that retirement's canonical receipt. Writers retire
+/// a promotion only in its own lineage, and a switchover and back keeps the
+/// incarnation, so an earlier epoch is a retained earlier promotion; no writer
+/// rebinds a retirement into another incarnation. Returns the retired lineage,
+/// by which the retained walk orders receipts.
 pub(crate) fn validate_retirement_receipt(
     receipt: &AuthoritativeTransactionV3,
     retained: ChangelogHistoryStateV3,
@@ -447,20 +447,14 @@ pub(crate) fn validate_retirement_receipt(
         .map_err(|_| corrupt())?;
     let record = decoded.value();
     let lineage = record.lineage();
-    if lineage.history_incarnation() > retained.lineage().history_incarnation() {
+    let chain = retained.lineage();
+    if lineage.database_id() != chain.database_id()
+        || lineage.history_incarnation() != chain.history_incarnation()
+        || lineage.leadership_epoch() > chain.leadership_epoch()
+    {
         return Err(corrupt());
     }
-    let canonical = retirement_receipt(record)?;
-    let expected = AuthoritativeTransactionV3::new_for_catalog(
-        AuthoritativeTransactionBindingV3 {
-            history_incarnation: retained.lineage().history_incarnation(),
-            ..canonical.binding()
-        },
-        ChangelogAttributionV3::PromotionRetirement,
-        canonical.mutations().to_vec(),
-        lineage.catalog_digest(),
-    )
-    .map_err(|_| corrupt())?;
+    let expected = retirement_receipt(record)?;
     if receipt.encode().map_err(|_| corrupt())? != expected.encode().map_err(|_| corrupt())? {
         return Err(corrupt());
     }
@@ -746,3 +740,7 @@ pub fn inspect_stage_promotion_evidence(
         Err(_) => StagePromotionInspection::Ambiguous,
     }
 }
+
+#[cfg(test)]
+#[path = "promotion_retirement_receipt_tests.rs"]
+mod retirement_receipt_tests;

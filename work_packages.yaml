@@ -36748,9 +36748,9 @@ work_packages:
     discovery and ledger join (5, 8), the lost-receipt finding and
     acknowledgement (11), and the reconciliation and retirement steps that
     WP-968 and ADR-0384's conversion (WP-976) wire in (4, 12, 13). Proves
-    PRT-001 on synthetic rows in a V3 fixture store; every behaviour needing a
-    real V3 promotion is proved by WP-968. A promoted catalog V2 node keeps
-    today's behaviour.
+    PRT-001's refusals on synthetic rows in a V3 fixture store; its accepted
+    store cases and every behaviour needing a real V3 promotion are proved by
+    WP-968. A promoted catalog V2 node keeps today's behaviour.
   requirements: [REP-005, REC-001, REC-004, STO-012, MIG-021, MIG-022, PRT-001]
   required_adrs: [ADR-0379, ADR-0325, ADR-0384]
   allowed_paths:
@@ -36772,7 +36772,7 @@ work_packages:
   - RDB-LOG-0307 and the external acknowledgement record with its storage method; the health component and the audited acknowledgement command moved to WP-995 on 2026-11-24.
   - Pre-cut reconciliation and post-cut retirement steps for ADR-0384's conversion, with the lost-ledger acceptance; nothing written on catalog V2.
   - Extended AuditByRequest inspection and lifecycle reciprocity accepting exactly one matching retirement.
-  - A crates/riffdb-storage-redb/tests proof of PRT-001 on synthetic rows in a V3 fixture store, and compatibility fixtures.
+  - A crates/riffdb-storage-redb/tests proof of PRT-001's refusals on synthetic rows in a V3 fixture store, and compatibility fixtures; PRT-001's accepted store cases moved to WP-968 on 2026-11-25.
   - Handbook pages for the lost-receipt finding.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-952
@@ -36782,8 +36782,9 @@ work_packages:
   - ./scripts/check-requirement-coverage
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: The family 87 fixtures are human reviewed and PRT-001 is proven
-    by a tagged public-boundary test on the V3 leg.
+  exit_gate: The family 87 fixtures are human reviewed and PRT-001's refusals
+    are proven by tagged public-boundary tests on the V3 leg; its accepted store
+    cases are WP-968's, on a real catalog V3 promotion.
   standing_design_tests:
     interface_safety: No public surface can request, skip, forge, or revert a
       retirement, and acknowledging a lost receipt never lifts a fence.
@@ -36800,14 +36801,14 @@ work_packages:
     completed_at: '2026-11-24'
     requirements_satisfied:
     - PRT-001
-    evidence: ./scripts/acceptance --wp WP-952; ./scripts/check-catalog-v3-leg (crates/riffdb-storage-redb/tests/promotion_retirement.rs); tests/replication_follower/promoted_restart.rs (offline maintenance after a restored-promotion restart, red before the review fix); the retired join, acknowledgement frame and conversion evidence tests in crates/riffdb-storage-redb/src/maintenance/promotion_retired_join_tests.rs, on a synthetic control row on both legs; the probe test that needs a committed promotion is a WP-968 deliverable
-    decision: Implemented ADR-0379 decisions 2 to 6, 8, 10, 12 and 13 and the storage half of decision 11. StoredPromotionRetirementAdministrationV1 (family 87) on attribution 36 has its registry role, bounds and frozen vectors. The retirement receipt writer is a step for reconcile_committed_promotion, and the pre-cut and post-cut conversion steps serve ADR-0384. Retired discovery and the retired ledger join run at start and at maintenance reopen. RDB-LOG-0307 and the receipt-loss acknowledgement record with its storage method are in place. AuditByRequest inspection and lifecycle reciprocity accept exactly one matching retirement, proven on synthetic rows in a V3 store; the test was red with the validators unextended.
+    evidence: ./scripts/acceptance --wp WP-952; ./scripts/check-catalog-v3-leg (crates/riffdb-storage-redb/tests/promotion_retirement.rs, refusals only); the receipt and walk unit tests in crates/riffdb-storage-redb/src/promotion_retirement_receipt_tests.rs; tests/replication_follower/promoted_restart.rs (offline maintenance after a restored-promotion restart, red before the review fix); the retired join, acknowledgement frame and conversion evidence tests in crates/riffdb-storage-redb/src/maintenance/promotion_retired_join_tests.rs, on a synthetic control row on both legs; the probe test that needs a committed promotion is a WP-968 deliverable
+    decision: Implemented ADR-0379 decisions 2 to 6, 8, 10, 12 and 13 and the storage half of decision 11. StoredPromotionRetirementAdministrationV1 (family 87) on attribution 36 has its registry role, bounds and frozen vectors. The retirement receipt writer is a step for reconcile_committed_promotion, and the pre-cut and post-cut conversion steps serve ADR-0384. Retired discovery and the retired ledger join run at start and at maintenance reopen. RDB-LOG-0307 and the receipt-loss acknowledgement record with its storage method are in place. AuditByRequest inspection and lifecycle reciprocity accept exactly one matching retirement. PRT-001's refusals are proven on synthetic rows in a V3 store; its accepted store cases move to WP-968, since no V3 store built without a V3 promotion is past the first epoch, so none can hold a valid retirement.
     decisions_taken:
     - The retirement timestamp is the promotion attempt's timestamp; the durable_format writer is unchanged; the ReconciledPromotion open mode is kept.
     - retire_validated_promotion takes a ValidatedPromotionSourceV1 that only maintenance code can construct; WP-968 constructs it after the complete validation in reconcile_committed_promotion.
     - The post-cut conversion step refuses while any journal file exists. The lost-ledger acceptance is refused whenever any receipt is present, and it writes the acknowledgement record.
     - One discovery decides each start and maintenance reopen. The retired join replaces an owner's join only for a retired promotion, so a committed or restored promotion's join survives maintenance. With nothing in the ledger to reconcile, the lost-receipt probe runs after the maintenance reconciliation; a store whose discovery fails takes the ordinary path unchanged, so corrupt-target staged recovery is preserved, and a store discovered as retired always takes the strict ledger join.
-    - Every attribution-36 receipt is validated as the retained walk meets it. It must equal its decoded retirement's canonical receipt in every field but the history incarnation, which is the chain's; no retirement is of a later incarnation than the chain's. A lossless switchover keeps the incarnation, so one chain can hold several promotions' retirements; the walk bounds them to one per retired lineage, each later than the last, in fixed-size state. PRT-001's two-promotion case was red under the earlier one-per-chain bound. PrimaryFence's attribution has the same open gap and is left as it is.
+    - Every attribution-36 receipt is validated as the retained walk meets it. Its retirement must be of the chain's database and incarnation at no later epoch than the chain's, and the receipt must equal that retirement's canonical receipt exactly; no writer rebinds a retirement into another incarnation. A lossless switchover keeps the incarnation, so one chain can hold several promotions' retirements; the walk bounds them to one per retired lineage, each later than the last, in fixed-size state. A two-promotion store case was red under the earlier one-per-chain bound before it moved to WP-968; the unit tests hold the walk rule. The earlier-incarnation-rebound plant was accepted by the earlier validator, and the unit future-epoch case was red; the future-epoch store plant was already refused through its control row. PrimaryFence's attribution has the same open gap and is left as it is.
     - The conversion evidence refuses another request's Succeeded receipt itself; the WP-956 conversion host does not check promotion receipts. The post-cut step consumes its ReadyPromotionConversionV1.
     - The record-registry digest change regenerated the durable-format manifest, the fixture inventories and the journal-frame goldens built from live stores.
     known_limitations:
@@ -37876,7 +37877,7 @@ work_packages:
   tier: guarantee
   depends_on: [WP-966, WP-967, WP-952]
   objective: Implement ADR-0384 decision 5 for promotion and both demotion cutovers (moved from WP-966 on 2026-11-24, since demotion decodes the V3 switchover anchor), behind the V3 leg configuration. Promotion writes revision-2 records, the item sequence of ADR-0326 decision 15 as amended by ADR-0395 and the ADR-0379 retirement on a V3 lineage, and the promoted node is a full primary. Wires WP-952's retirement into V3 promotion completion and proves ADR-0379's behaviour with real daemons (PRT-002 to PRT-004; PRT-005 moved to WP-995 on 2026-11-24). Empties the V3 pending list.
-  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, REP-011, CVT-015, PRJ-004, CVT-003, CVT-005, PRT-002, PRT-003, PRT-004]
+  requirements: [AFC-013, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, REP-011, CVT-015, PRJ-004, CVT-003, CVT-005, PRT-001, PRT-002, PRT-003, PRT-004]
   required_adrs: [ADR-0384, ADR-0379, ADR-0324, ADR-0325, ADR-0326, ADR-0353, ADR-0395]
   allowed_paths:
   - work_packages.yaml
@@ -37895,6 +37896,7 @@ work_packages:
   - Both demotion cutovers on revision-2 records, with real daemons that switch over, demote and re-attach on the V3 leg (CVT-003's demote and re-attach clause).
   - The retirement record accepted for a V3 lineage, with frozen vectors unchanged.
   - Real-daemon promotion, promoted-restart and online-migration tests passing on the V3 leg, including retirement as the last step, crash around it, restart with and without the ledger and a same-operation re-apply on primary and follower.
+  - "Moved from WP-952 on 2026-11-25: PRT-001's accepted store cases in crates/riffdb-storage-redb/tests/promotion_retirement.rs, on a real catalog V3 promotion on the V3 leg: the single exact retirement accepted at source open and by the offline scrub, and a switchover and back (A to B, then B to A) whose one retained chain holds retirements at (N, e+1) and (N, e+2), both accepted. The WP-952 refusal cases stay green against these stores."
   - "Ported from WP-952 on 2026-11-24: retired_join_probe_keeps_an_existing_committed_join, which asserts that join_retired_promotion and acknowledge_promotion_receipt_loss (NoRetiredPromotion) on a store holding a committed, unretired promotion take no join and keep that promotion's reconciliation, run on a real V3 promotion on both legs."
   - An empty V3 pending list.
   acceptance_commands:

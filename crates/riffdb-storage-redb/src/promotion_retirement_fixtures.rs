@@ -3,11 +3,14 @@
 //! catalog V3 store with no journal sidecar.
 //!
 //! The store must already be at a later incarnation than its first. The
-//! planted promotion is a catalog V2 promotion of this store's database in the
-//! previous incarnation, so it is historical, as in a store converted by
-//! ADR-0384 and later restored, and its retirement carries that promotion's
-//! catalog V3 lineage. Its rows enter at the tail through complete receipts of
-//! the store's current lineage, so the retained history stays exact.
+//! planted promotion is a catalog V2 promotion of this store's database in an
+//! earlier incarnation, so it is historical, as in a store converted by
+//! ADR-0384 and later restored. Its rows enter at the tail through complete
+//! receipts of the store's current lineage, so the retained history stays
+//! exact. Every planted retirement is a refusal case: no store built without a
+//! catalog V3 promotion (WP-968) can hold a valid retirement, since a fresh or
+//! restored V3 store is at the first epoch and a retirement must be of the
+//! store's incarnation at no later epoch.
 use std::path::Path;
 
 use redb::{Database, Durability, ReadableDatabase};
@@ -40,23 +43,24 @@ use crate::layout::{AUDIT, META, META_ADMINISTRATION_SEQUENCE};
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PromotionRetirementPlantFixture {
-    /// No retirement: the promotion is unretired.
+    /// No retirement: the promotion is unretired, and the store is valid.
     None,
-    /// The exact single retirement.
-    Exact,
+    /// The historical promotion's exact retirement, its canonical receipt
+    /// rebound into the store's later incarnation. No writer does this: a
+    /// promotion is retired only in its own lineage.
+    EarlierIncarnationRebound,
     /// A retirement under another lineage (one epoch later).
     OtherLineage,
     /// A retirement that names the promotion's started audit as its control.
     OtherControlSequence,
     /// A retirement whose control digest is not the stored control row's.
     OtherDigest,
-    /// The exact retirement followed by a second retirement of the same row.
+    /// The rebound retirement followed by a second retirement of the same row.
     Second,
-    /// The exact retirement, then a promotion of the following incarnation
-    /// with its own exact retirement: one retained chain holding several
-    /// promotions' retirements, as a switchover and back leaves it. Needs a
-    /// store at incarnation 4 or later.
-    TwoPromotionsExact,
+    /// A promotion of the incarnation just before the store's, so published
+    /// in the store's incarnation one epoch above the store's lineage, with
+    /// its exact retirement: both are of a future epoch.
+    FutureEpoch,
     /// No retirement, but one ordinary service audit row committed under the
     /// closed retirement attribution.
     ServiceAuditUnderRetirementAttribution,
@@ -93,16 +97,16 @@ pub fn plant_promotion_retirement_fixture(
     {
         return Err(invalid());
     }
-    // A catalog V2 promotion publishes at the next incarnation, so the
-    // promotion of `back` incarnations before the store's is historical for
-    // `back` of at least 2.
-    let back = if plant == PromotionRetirementPlantFixture::TwoPromotionsExact {
-        3
-    } else {
-        2
-    };
-    let (control, encoded_control, history) =
-        plant_control(&database, history, synthetic_control(history, back, 0)?)?;
+    // A catalog V2 promotion publishes at the next incarnation, one epoch up:
+    // from two incarnations back it is historical, from one back it is of a
+    // future epoch of the store's incarnation.
+    let future = plant == PromotionRetirementPlantFixture::FutureEpoch;
+    let (control, encoded_control, history) = plant_control(
+        &database,
+        history,
+        synthetic_control(history, if future { 1 } else { 2 })?,
+        !future,
+    )?;
     let exact = StoredPromotionRetirementAdministrationV1::for_control(
         &control,
         encoded_control.as_bytes(),
@@ -110,22 +114,6 @@ pub fn plant_promotion_retirement_fixture(
         PromotionReceiptEvidenceV1::Joined,
     )
     .map_err(|_| invalid())?;
-    if plant == PromotionRetirementPlantFixture::TwoPromotionsExact {
-        // The next incarnation promoted again; both promotions' retirements
-        // stay in this one retained chain.
-        let history = commit_retirement(&database, history, &exact, true)?;
-        let (later, encoded_later, history) =
-            plant_control(&database, history, synthetic_control(history, 2, 0x10)?)?;
-        let retirement = StoredPromotionRetirementAdministrationV1::for_control(
-            &later,
-            encoded_later.as_bytes(),
-            history.tail(),
-            PromotionReceiptEvidenceV1::Joined,
-        )
-        .map_err(|_| invalid())?;
-        commit_retirement(&database, history, &retirement, true)?;
-        return Ok(control);
-    }
     let control_digest =
         StoredPromotionRetirementAdministrationV1::control_digest(encoded_control.as_bytes());
     let altered = |lineage: ChangelogLineageV3, control_sequence, digest| {
@@ -145,8 +133,9 @@ pub fn plant_promotion_retirement_fixture(
     let retirements = match plant {
         PromotionRetirementPlantFixture::None
         | PromotionRetirementPlantFixture::ServiceAuditUnderRetirementAttribution => Vec::new(),
-        PromotionRetirementPlantFixture::Exact
-        | PromotionRetirementPlantFixture::TwoPromotionsExact => vec![exact],
+        PromotionRetirementPlantFixture::EarlierIncarnationRebound
+        | PromotionRetirementPlantFixture::FutureEpoch
+        | PromotionRetirementPlantFixture::Second => vec![exact],
         PromotionRetirementPlantFixture::OtherLineage => {
             let lineage = exact.lineage();
             vec![altered(
@@ -172,17 +161,10 @@ pub fn plant_promotion_retirement_fixture(
             exact.control_sequence(),
             [0xa5; 32],
         )?],
-        PromotionRetirementPlantFixture::Second => vec![exact],
     };
     let mut history = history;
     for retirement in retirements {
-        history = commit_retirement(
-            &database,
-            history,
-            &retirement,
-            plant == PromotionRetirementPlantFixture::Exact
-                || plant == PromotionRetirementPlantFixture::Second,
-        )?;
+        history = commit_retirement(&database, history, &retirement)?;
     }
     if plant == PromotionRetirementPlantFixture::Second {
         let second = StoredPromotionRetirementAdministrationV1::from_canonical_parts(
@@ -200,7 +182,7 @@ pub fn plant_promotion_retirement_fixture(
             exact.receipt_evidence(),
         )
         .map_err(|_| invalid())?;
-        commit_retirement(&database, history, &second, false)?;
+        commit_retirement(&database, history, &second)?;
     }
     if plant == PromotionRetirementPlantFixture::ServiceAuditUnderRetirementAttribution {
         // An otherwise ordinary, self-consistent service audit row of another
@@ -260,11 +242,12 @@ pub fn plant_promotion_retirement_fixture(
 }
 
 /// Commits `control`'s rows and its service audits with their request index
-/// as one receipt at the tail.
+/// as one receipt at the tail, held to the writer's validation when `checked`.
 fn plant_control(
     database: &Database,
     history: ChangelogHistoryStateV3,
     control: StoredPromotionAdministrationV1,
+    checked: bool,
 ) -> Result<
     (
         StoredPromotionAdministrationV1,
@@ -310,19 +293,17 @@ fn plant_control(
         ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
         &puts,
         control.covered_frontier(),
-        true,
+        checked,
     )?;
     Ok((control, encoded_control, history))
 }
 
 /// A catalog V2 promotion of this database from `back` incarnations before
-/// the store's, published one epoch above the store's lineage, whose audits
-/// follow the store's administration head. `ids` distinguishes its operation,
-/// request and fence identities from another planted promotion's.
+/// the store's, published in the next incarnation one epoch above the store's
+/// lineage, whose audits follow the store's administration head.
 fn synthetic_control(
     history: ChangelogHistoryStateV3,
     back: u64,
-    ids: u8,
 ) -> Result<StoredPromotionAdministrationV1, StorageError> {
     let store = history.lineage();
     let head = history.tail().frontier();
@@ -354,29 +335,15 @@ fn synthetic_control(
     };
     let uuid = |last: u8| {
         [
-            0x01,
-            0x9b,
-            0xf6,
-            0xaa,
-            0xa6,
-            0x40,
-            0x7d,
-            0xe6,
-            0x89,
-            0xc9,
-            0x8a,
-            0x7f,
-            0x70,
-            0xbb,
-            0xbd,
-            last + ids,
+            0x01, 0x9b, 0xf6, 0xaa, 0xa6, 0x40, 0x7d, 0xe6, 0x89, 0xc9, 0x8a, 0x7f, 0x70, 0xbb,
+            0xbd, last,
         ]
     };
     let target = ReplicationFollowerAuditTargetV1::new(
         source.database_id(),
         source.history_incarnation(),
         source.leadership_epoch(),
-        ReplicationSourceHoldIdV1::new([0x52 + ids; 16]).ok_or_else(invalid)?,
+        ReplicationSourceHoldIdV1::new([0x52; 16]).ok_or_else(invalid)?,
     )
     .ok_or_else(invalid)?;
     let fence_id = ReplicationFenceOperationId::from_bytes(uuid(0x51)).map_err(|_| invalid())?;
@@ -453,10 +420,9 @@ fn commit_retirement(
     database: &Database,
     history: ChangelogHistoryStateV3,
     retirement: &StoredPromotionRetirementAdministrationV1,
-    checked: bool,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
-    // The retirement's closed mutations, bound at this store's tail: its own
-    // lineage is the historical promotion's, whose receipts a restore drops.
+    // The retirement's closed mutations rebound to this store's lineage and
+    // tail, which every writer's own validation refuses, so never checked.
     let closed = crate::promotion_cutover::retirement_receipt(retirement)?;
     let lineage = history.lineage();
     let tail = history.tail();
@@ -475,7 +441,7 @@ fn commit_retirement(
         lineage.catalog_digest(),
     )
     .map_err(|_| invalid())?;
-    commit_receipt(database, history, &receipt, checked)
+    commit_receipt(database, history, &receipt, false)
 }
 
 /// Commits `puts` (new rows) and the administration allocator advance to
@@ -557,9 +523,14 @@ fn commit_receipt(
     transaction
         .set_durability(Durability::Immediate)
         .map_err(|_| invalid())?;
-    if crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
-        != Some(history)
-    {
+    // A plant after a planted corruption checks only that the roots are still
+    // the tail it extends.
+    let before = if checked {
+        crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
+    } else {
+        crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
+    };
+    if before != Some(history) {
         return Err(invalid());
     }
     for mutation in receipt.mutations() {

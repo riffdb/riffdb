@@ -373,11 +373,9 @@ pub(crate) fn validate_retained_rows(
             let bytes = crate::history_stub::resolve_history_value(row.value())?;
             let receipt = riffdb_storage_api::AuthoritativeTransactionV3::decode(&bytes)
                 .map_err(|_| corrupt())?;
-            let retired = crate::promotion_cutover::validate_retirement_receipt(&receipt, history)?;
-            if retired.database_id() != history.lineage().database_id() {
-                return Err(corrupt());
-            }
-            retirements.observe(retired)
+            retirements.observe(crate::promotion_cutover::validate_retirement_receipt(
+                &receipt, history,
+            )?)
         };
     #[cfg(all(unix, not(test)))]
     {
