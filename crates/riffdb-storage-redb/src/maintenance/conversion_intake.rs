@@ -106,14 +106,13 @@ pub struct ConversionStoreV1<'owner> {
     owner: &'owner RedbMaintenanceStorage,
     database: PathBuf,
     parent: PinnedDirectory,
-    /// The v0.2.5 registry admission for this store's database, set by
-    /// [`ConversionStoreV1::assess`] for an epoch-1 store and revoked when
-    /// the store drops.
+    /// The predecessor registry admission for this store's database, set by
+    /// [`ConversionStoreV1::assess`] and revoked when the store drops.
     admission: std::sync::OnceLock<crate::conversion_admission::ConversionAdmission>,
 }
 
 /// Proof that a caller is the conversion intake: its field is private to this
-/// module, so only the intake can mint a v0.2.5 registry admission.
+/// module, so only the intake can mint a predecessor registry admission.
 #[derive(Debug)]
 pub(crate) struct IntakeCustody(());
 
@@ -141,13 +140,37 @@ impl RedbMaintenanceStorage {
 }
 
 impl ConversionStoreV1<'_> {
-    /// Mints this store's v0.2.5 registry admission for the database identity
-    /// its `META` records, once; later opens of the same store reuse it.
-    fn admit_v025_registry(&self, read: &redb::ReadTransaction) -> Result<(), StorageError> {
+    /// Decides the store's record registry against its predecessor's
+    /// (`ADR-0384` decision 7) and mints this store's admission of those
+    /// registries for the database identity its `META` records. A registry
+    /// the predecessor never wrote is an incompatible format: AFC-012's
+    /// unknown-format refusal, before any step. Read-only.
+    fn admit_predecessor_registry(
+        &self,
+        read: &redb::ReadTransaction,
+        epoch_one: bool,
+    ) -> Result<(), StorageError> {
+        use crate::conversion_admission::{ConversionAdmission, PredecessorRegistries};
+        let registries = if epoch_one {
+            PredecessorRegistries::V025
+        } else {
+            PredecessorRegistries::MainEpochTwo
+        };
+        let meta = read.open_table(crate::layout::META).map_err(table_error)?;
+        let registry = meta
+            .get(crate::layout::META_RECORD_REGISTRY)
+            .map_err(crate::error::precommit_storage_error)?
+            .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+        let registry =
+            *riffdb_storage_api::proto_codec::decode_record_registry_digest(registry.value())
+                .map_err(crate::error::codec_error)?
+                .value();
+        if !registries.admits(&registry) {
+            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        }
         if self.admission.get().is_some() {
             return Ok(());
         }
-        let meta = read.open_table(crate::layout::META).map_err(table_error)?;
         let value = meta
             .get(crate::layout::META_DATABASE_ID)
             .map_err(crate::error::precommit_storage_error)?
@@ -155,12 +178,11 @@ impl ConversionStoreV1<'_> {
         let database = *riffdb_storage_api::proto_codec::decode_database_identity_v1(value.value())
             .map_err(crate::error::codec_error)?
             .value();
-        let _ = self.admission.set(
-            crate::conversion_admission::ConversionAdmission::for_database(
-                &IntakeCustody(()),
-                database,
-            ),
-        );
+        let _ = self.admission.set(ConversionAdmission::for_database(
+            &IntakeCustody(()),
+            database,
+            registries,
+        ));
         Ok(())
     }
 
@@ -171,7 +193,9 @@ impl ConversionStoreV1<'_> {
 
     /// Decides decision 8's eligibility of the held store. The markers must
     /// already have been classified by the caller as a v0.2.5 or main store;
-    /// an epoch-1 store admits its v0.2.5 registry for this process.
+    /// a record registry that predecessor never wrote is an incompatible
+    /// format, and the store's own registry is admitted for this database
+    /// while the store lives.
     pub fn assess(
         &self,
         epoch_one: bool,
@@ -184,9 +208,7 @@ impl ConversionStoreV1<'_> {
         let engine = super::inspection_engine::InspectionEngine::open(&file)?;
         let engine_repaired = engine.is_repairing();
         let read = engine.begin_read()?;
-        if epoch_one {
-            self.admit_v025_registry(&read)?;
-        }
+        self.admit_predecessor_registry(&read, epoch_one)?;
         let _resolver =
             crate::history_stub::HistoryResolver::register_beside(&self.database, &read);
         let mut intake = ConversionIntakeV1 {

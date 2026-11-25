@@ -261,7 +261,10 @@ or 2). It refuses every other inventory, including epoch 2 writer 3, as
 1. decides eligibility from reads only, refusing with the reasons below. It
    reads the store's authoritative catalog first and refuses any catalog
    other than V2 as `foreign_format` at the `intake` step; no released binary
-   writes a catalog V1 store;
+   writes a catalog V1 store. It also refuses as `foreign_format` a record
+   registry the store's writer never wrote: an epoch-1 store must carry
+   v0.2.5's registry, and an epoch-2 store one of the registries main builds
+   wrote, listed in `fixtures/compatibility/main-record-registries-v1.txt`;
 2. prepares the store under its unchanged markers:
    - recovers the journal to the tail;
    - hydrates every `COMMITS` and `HISTORY` stub and verifies none

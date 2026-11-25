@@ -306,6 +306,117 @@ fn a_catalog_v1_store_is_refused_as_an_unknown_format_with_every_byte_unchanged(
     assert_same_bytes(&before, &snapshot(fixture.root()));
 }
 
+/// The record-registry digests `fixtures/compatibility/main-record-registries-v1.txt`
+/// lists, oldest first: every registry a main build wrote at epoch 2.
+fn main_registries() -> Vec<[u8; 32]> {
+    include_str!("../../fixtures/compatibility/main-record-registries-v1.txt")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let hex = line.split(' ').next().unwrap();
+            let mut digest = [0_u8; 32];
+            for (at, byte) in digest.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[2 * at..2 * at + 2], 16).unwrap();
+            }
+            digest
+        })
+        .collect()
+}
+
+/// Relabels the cleanly stopped store's record registry as `digest`, keeping
+/// the row's version and validation state: a synthetic store of a build that
+/// wrote that registry. The engine closes cleanly.
+fn relabel_registry(database: &Path, digest: [u8; 32]) {
+    use redb::{ReadableTable as _, TableDefinition};
+    use riffdb_storage_api::{
+        RecordRegistryValidation, StoredRecordRegistry, decode_record_registry,
+        encode_record_registry_v2, encode_record_registry_v3,
+    };
+    const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+    const KEY: &str = "record_registry/v2";
+    let digest = riffdb_types::SchemaHash::from_bytes(digest);
+    let engine = redb::Database::open(database).unwrap();
+    let write = engine.begin_write().unwrap();
+    {
+        let mut meta = write.open_table(META).unwrap();
+        let stored = *decode_record_registry(meta.get(KEY).unwrap().unwrap().value())
+            .unwrap()
+            .value();
+        let encoded = match stored.validation() {
+            RecordRegistryValidation::Legacy => encode_record_registry_v2(digest),
+            RecordRegistryValidation::Pending => {
+                encode_record_registry_v3(StoredRecordRegistry::pending(digest))
+            }
+            RecordRegistryValidation::Completed {
+                database_id,
+                history_incarnation,
+            } => encode_record_registry_v3(
+                StoredRecordRegistry::completed(digest, database_id, history_incarnation).unwrap(),
+            ),
+        }
+        .unwrap();
+        meta.insert(KEY, encoded.as_bytes()).unwrap();
+    }
+    write.commit().unwrap();
+}
+
+// req: AFC-013, CVT-006
+/// `ADR-0384` decision 7 accepts a store any main build wrote, so the host
+/// admits every record registry main wrote at epoch 2, writer 1 or 2
+/// (`main-record-registries-v1.txt`), not only the current one. A previous
+/// main store relabelled to each older listed registry is refused by the
+/// release daemon and prepared by the host, and keeps its registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previous_main_stores_at_each_older_listed_registry_are_prepared() {
+    let registries = main_registries();
+    let current = riffdb_storage_api::proto_codec::current_record_registry_digest();
+    let older = registries
+        .iter()
+        .copied()
+        .filter(|digest| *digest != *current.as_bytes())
+        .collect::<Vec<_>>();
+    assert!(!older.is_empty());
+    for digest in older {
+        let (fixture, _, _) = written_by(Pinned::PreviousMain, 3, false).await;
+        let config = fixture.config("primary");
+        relabel_registry(&fixture.database("primary"), digest);
+        start_refused(Path::new(RIFFDBD), &config);
+        assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+        start_refused(Path::new(RIFFDBD), &config);
+    }
+}
+
+// req: AFC-012, AFC-013, CVT-006
+/// A registry outside a store's predecessor's set is unknown bytes: an
+/// epoch-2 main store at a registry no main build wrote, and a v0.2.5
+/// epoch-1 store at a main build's registry, are each refused at intake as
+/// AFC-012's unknown format with every byte unchanged, and the release daemon
+/// refuses both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registry_its_predecessor_never_wrote_is_refused_as_unknown() {
+    let current = *riffdb_storage_api::proto_codec::current_record_registry_digest().as_bytes();
+    let unlisted = [0x5a; 32];
+    assert!(!main_registries().contains(&unlisted));
+    for (pinned, digest) in [
+        (Pinned::PreviousMain, unlisted),
+        (Pinned::V025, current),
+        (Pinned::V025, main_registries()[0]),
+    ] {
+        let (fixture, _, _) = written_by(pinned, 3, false).await;
+        let config = fixture.config("primary");
+        relabel_registry(&fixture.database("primary"), digest);
+        start_refused(Path::new(RIFFDBD), &config);
+        let before = snapshot(fixture.root());
+        assert_refused(
+            &convert(Path::new(RIFFDBD), &config, &[], &[]),
+            "intake",
+            "foreign_format",
+        );
+        assert_same_bytes(&before, &snapshot(fixture.root()));
+        start_refused(Path::new(RIFFDBD), &config);
+    }
+}
+
 /// The catalog digest of the store's V3 history, after a repairing open that
 /// leaves it cleanly closed.
 fn catalog_digest(database: &Path) -> [u8; 32] {
