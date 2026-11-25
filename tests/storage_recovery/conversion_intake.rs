@@ -442,17 +442,21 @@ fn catalog_digest(database: &Path) -> [u8; 32] {
 /// it, and a host rerun from the state that start leaves completes step (ii).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
-    // The cuts inside sub-step (c), after each removed file, wait for the
-    // decision on its removal order (ADR-0384 decision 10 (ii)(c)).
-    const CUTS: [&str; 5] = [
+    // A store killed mid-life holds a sealed extent, the locator snapshot
+    // and the active journal: (c) removes them in that order (`ADR-0396`),
+    // with a cut after each.
+    const CUTS: [&str; 8] = [
         "assessed",
         "recovered",
         "hydrated",
+        "journal-file-removed#1",
+        "journal-file-removed#2",
+        "journal-file-removed#3",
         "journal-free",
         "prepared",
     ];
     for (writer, other) in [
-        (Pinned::V025, PathBuf::from(RIFFDBD)),
+        (Pinned::V025, Pinned::PreviousMain.binary()),
         (Pinned::PreviousMain, Pinned::V025.binary()),
     ] {
         let (written, operator, expected) = written_by(writer, 30, true).await;
