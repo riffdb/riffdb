@@ -66,6 +66,11 @@ mod switchover_lineage;
 #[cfg(all(riffdb_catalog_v3_leg, feature = "test-fixtures"))]
 #[path = "replication_follower/retired_promotion.rs"]
 mod retired_promotion;
+// Process cuts around a switchover's commits and forged field-17
+// references (ADR-0395), from test fixtures.
+#[cfg(all(riffdb_catalog_v3_leg, feature = "test-fixtures"))]
+#[path = "replication_follower/switchover_cuts.rs"]
+mod switchover_cuts;
 #[path = "replication_follower/vector_prefix.rs"]
 mod vector_prefix;
 #[path = "replication_follower/workload.rs"]

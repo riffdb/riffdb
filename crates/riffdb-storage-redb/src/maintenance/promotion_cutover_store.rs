@@ -121,6 +121,7 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         let (inspected, fact) = inspect_cutover(&inspection, &self.database_file, record)?;
+        let catalog = inspected.lineage().catalog_digest();
         // create_file consumes an already pinned existing file. It cannot create
         // or follow a substituted database pathname.
         let database = inspection.into_writable(&file)?;
@@ -141,6 +142,14 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         edge("roots-read");
+        // The commit itself reads the referenced fact and checks it on this
+        // transaction (ADR-0395 decision 3), not only on the inspection.
+        if fact.is_none() && catalog == AuthoritativeStateCatalogV3.digest() {
+            let audit = transaction
+                .open_table(crate::layout::AUDIT)
+                .map_err(table_error)?;
+            check_switchover_reference(&audit, record)?;
+        }
         edge("follower-checked");
         let tables = table_inventory(&transaction)?;
         let receipt = receipt_with(record, fact.as_deref())?;
@@ -299,9 +308,7 @@ fn inspect_cutover(
         let audit = transaction
             .open_table(crate::layout::AUDIT)
             .map_err(table_error)?;
-        if record.incarnation_fact() != Some(switchover_reference(&audit, selected)?) {
-            return Err(corrupt());
-        }
+        check_switchover_reference(&audit, record)?;
         None
     } else {
         Some(promotion_inheritance_fact(&transaction, before, record)?)
@@ -379,6 +386,21 @@ fn inspect_cutover(
         check_predecessor(&transaction, mutation)?;
     }
     Ok((before, fact))
+}
+
+/// A catalog V3 lossless switchover record's field 17 must equal the
+/// reference this store's Audit rows derive for its selection.
+fn check_switchover_reference(
+    audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    record: &StoredPromotionAdministrationV1,
+) -> Result<(), StorageError> {
+    let selected = record.attempt().selection().ok_or_else(corrupt)?;
+    if !selected.is_lossless_switchover()
+        || record.incarnation_fact() != Some(switchover_reference(audit, selected)?)
+    {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 /// The field-17 reference of a catalog V3 lossless switchover: the fact that
@@ -512,7 +534,7 @@ fn edge(_name: &str) {
     if std::env::var_os("RIFFDB_PROMOTION_CUTOVER_TRACE").is_some() {
         eprintln!("promotion edge: {_name}");
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     if std::env::var("RIFFDB_PROMOTION_CUTOVER_CRASH_EDGE")
         .ok()
         .as_deref()

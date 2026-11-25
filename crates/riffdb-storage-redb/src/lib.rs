@@ -128,6 +128,8 @@ mod primary_admission_roots;
 mod primary_fence_write;
 mod projection_replay;
 mod promotion_cutover;
+#[cfg(feature = "test-fixtures")]
+mod switchover_forgery_fixture;
 #[doc(hidden)]
 pub use promotion_cutover::encode_committed_promotion_anchor_receipt;
 pub use promotion_cutover::{StagePromotionInspection, inspect_stage_promotion_evidence};
@@ -485,6 +487,12 @@ pub use store::{
     RedbCommitProfile, RedbDormantPorts, RedbDurabilityEpoch, RedbFollowerApplier,
     RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession, RedbFollowerStore,
     RedbOperationalPorts, RedbStore, last_repair_progress_basis_points,
+};
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use switchover_forgery_fixture::{
+    SwitchoverControlForgeryV1, audit_row_digest_fixture, forge_switchover_anchor_receipt_fixture,
+    resolve_anchor_control_fixture,
 };
 #[doc(hidden)]
 pub use validated_prefix::{

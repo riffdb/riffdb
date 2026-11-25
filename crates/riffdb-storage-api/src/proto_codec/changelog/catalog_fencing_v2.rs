@@ -174,6 +174,9 @@ pub fn decode_replication_primary_admission_v2(
 }
 #[path = "catalog_fencing_v2/promotion.rs"]
 mod promotion;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use promotion::shift_promotion_control_sequence_v2_fixture;
 pub use promotion::{decode_promotion_administration_v2, encode_promotion_administration_v2};
 #[path = "catalog_fencing_v2/dispatch.rs"]
 mod dispatch;

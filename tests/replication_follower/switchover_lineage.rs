@@ -19,10 +19,10 @@ use riffdb_storage_api::{
 };
 use riffdb_types::AdministrationSequence;
 
-const PRIMARY: &str = "primary";
-const FOLLOWER: &str = "follower";
+pub(super) const PRIMARY: &str = "primary";
+pub(super) const FOLLOWER: &str = "follower";
 
-fn target(
+pub(super) fn target(
     lineage: riffdb_storage_api::ChangelogLineageV3,
     epoch: u64,
     hold: u8,
@@ -35,7 +35,7 @@ fn target(
     }
 }
 
-async fn register(
+pub(super) async fn register(
     client: &mut RiffDbClient,
     admin: &CallMetadata,
     target: v1::ReplicationFollowerTarget,
@@ -60,29 +60,104 @@ async fn register(
     registered.registration_generation
 }
 
-/// One `riffdb follower switchover`: drain and demote `from`, promote `to`
-/// losslessly, register `from` on `to` and attach it at `S_handoff + 1`.
-#[allow(clippy::too_many_arguments)]
-async fn switchover(
+/// A primary `A` with one registered, attached follower `B`, both started
+/// with their own process environment.
+pub(super) struct Pair {
+    pub(super) a: riffdb_testkit_server::process::ChildProcessController,
+    pub(super) b: riffdb_testkit_server::process::ChildProcessController,
+    pub(super) lineage: riffdb_storage_api::ChangelogLineageV3,
+    pub(super) admin: CallMetadata,
+    pub(super) fence: CallMetadata,
+    pub(super) replication: String,
+    pub(super) generation: u64,
+}
+
+pub(super) async fn pair(
+    fixture: &Fixture,
+    a_environment: &[(&str, &str)],
+    b_environment: &[(&str, &str)],
+) -> Pair {
+    let mut a = fixture.start(PRIMARY, None);
+    stop(&mut a);
+    let (lineage, admin, _) = seed_primary(&fixture.database(PRIMARY));
+    let a = fixture.start_with_env(PRIMARY, None, a_environment);
+    let mut control = fixture.client(PRIMARY).await;
+    let replication = create_replication_capability(&mut control, &admin).await;
+    workload::deploy(&mut control, &admin).await;
+    let fence = CallMetadata::authenticated(
+        BearerCredential::new(&primary_fence::create_fence_capability(&mut control, &admin).await)
+            .unwrap(),
+    );
+    let first = target(lineage, lineage.leadership_epoch().get(), 1);
+    let generation = register(&mut control, &admin, first, 40).await;
+    drop(control);
+    fixture.configure_follower(lineage, &replication);
+    let b = fixture.start_with_env(FOLLOWER, Some("follower"), b_environment);
+    caught_up(fixture, PRIMARY, FOLLOWER, &admin).await;
+    Pair {
+        a,
+        b,
+        lineage,
+        admin,
+        fence,
+        replication,
+        generation,
+    }
+}
+
+/// Waits until `follower` has applied every commit `primary` reports.
+pub(super) async fn caught_up(
+    fixture: &Fixture,
+    primary: &str,
+    follower: &str,
+    admin: &CallMetadata,
+) {
+    let request = || v1::StatsRequest {
+        request_id: request_id(251),
+    };
+    let target = fixture
+        .client(primary)
+        .await
+        .stats(request(), admin)
+        .await
+        .unwrap()
+        .last_commit_sequence;
+    let mut reader = fixture.client(follower).await;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if reader
+                .stats(request(), admin)
+                .await
+                .is_ok_and(|stats| stats.last_commit_sequence >= target)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the follower applies the primary's commits");
+}
+
+/// Phase 1 of a switchover: drain and demote `from` to a fenced standby.
+pub(super) async fn prepare(
     fixture: &Fixture,
     from: &str,
-    to: &str,
-    admin: &CallMetadata,
     fence: &CallMetadata,
     current: v1::ReplicationFollowerTarget,
     generation: u64,
-    reattach_hold: u8,
     seed: u8,
-) -> (v1::FollowerPromotionReceipt, u64) {
-    let mut demoted = fixture.client(from).await;
+) -> v1::DemotePrimaryToFollowerRequest {
     let prepare = v1::DemotePrimaryToFollowerRequest {
         request_id: request_id(seed),
         fence_operation_id: request_id(seed + 1),
-        target: Some(current.clone()),
+        target: Some(current),
         registration_generation: generation,
         ..Default::default()
     };
-    let Some(v1::demote_primary_to_follower_response::Result::Receipt(handoff)) = demoted
+    let Some(v1::demote_primary_to_follower_response::Result::Receipt(handoff)) = fixture
+        .client(from)
+        .await
         .demote_primary_to_follower(prepare.clone(), fence)
         .await
         .unwrap()
@@ -91,30 +166,35 @@ async fn switchover(
         panic!("demotion handoff receipt")
     };
     assert!(!handoff.attached_as_follower);
-    let mut promoted = fixture.client(to).await;
-    let receipt = promoted
-        .promote_follower(
-            v1::PromoteFollowerRequest {
-                request_id: request_id(seed + 2),
-                operation_id: request_id(seed + 3),
-                fence_operation_id: request_id(seed + 1),
-                target: Some(current.clone()),
-                registration_generation: generation,
-                lossless_switchover: true,
-            },
-            admin,
-        )
-        .await
-        .unwrap()
-        .receipt
-        .unwrap();
-    let reattached = v1::ReplicationFollowerTarget {
-        leadership_epoch: receipt.leadership_epoch,
-        hold_id: vec![reattach_hold; 16],
-        ..current.clone()
-    };
-    let next_generation = register(&mut promoted, admin, reattached, seed + 4).await;
-    let complete = v1::DemotePrimaryToFollowerRequest {
+    prepare
+}
+
+/// The lossless promotion of a switchover begun by [`prepare`] at `seed`.
+pub(super) fn promotion(
+    current: v1::ReplicationFollowerTarget,
+    generation: u64,
+    seed: u8,
+) -> v1::PromoteFollowerRequest {
+    v1::PromoteFollowerRequest {
+        request_id: request_id(seed + 2),
+        operation_id: request_id(seed + 3),
+        fence_operation_id: request_id(seed + 1),
+        target: Some(current),
+        registration_generation: generation,
+        lossless_switchover: true,
+    }
+}
+
+/// The attachment of the demoted primary to `to` at the anchor of `receipt`.
+pub(super) fn attachment(
+    fixture: &Fixture,
+    to: &str,
+    prepare: v1::DemotePrimaryToFollowerRequest,
+    receipt: &v1::FollowerPromotionReceipt,
+    reattach_hold: u8,
+    seed: u8,
+) -> v1::DemotePrimaryToFollowerRequest {
+    v1::DemotePrimaryToFollowerRequest {
         request_id: request_id(seed + 5),
         new_source_endpoint: fixture.endpoint(to),
         new_source_server_name: "127.0.0.1".into(),
@@ -128,9 +208,20 @@ async fn switchover(
             .display()
             .to_string(),
         ..prepare
-    };
-    let Some(v1::demote_primary_to_follower_response::Result::Receipt(attached)) = demoted
-        .demote_primary_to_follower(complete, fence)
+    }
+}
+
+/// Sends phase 2 to `from` and requires it to report itself attached.
+pub(super) async fn attach(
+    fixture: &Fixture,
+    from: &str,
+    fence: &CallMetadata,
+    request: v1::DemotePrimaryToFollowerRequest,
+) {
+    let Some(v1::demote_primary_to_follower_response::Result::Receipt(attached)) = fixture
+        .client(from)
+        .await
+        .demote_primary_to_follower(request, fence)
         .await
         .unwrap()
         .result
@@ -138,7 +229,64 @@ async fn switchover(
         panic!("demotion attachment receipt")
     };
     assert!(attached.attached_as_follower);
+}
+
+/// One `riffdb follower switchover`: drain and demote `from`, promote `to`
+/// losslessly, register `from` on `to` and attach it at `S_handoff + 1`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn switchover(
+    fixture: &Fixture,
+    from: &str,
+    to: &str,
+    admin: &CallMetadata,
+    fence: &CallMetadata,
+    current: v1::ReplicationFollowerTarget,
+    generation: u64,
+    reattach_hold: u8,
+    seed: u8,
+) -> (v1::FollowerPromotionReceipt, u64) {
+    let prepared = prepare(fixture, from, fence, current.clone(), generation, seed).await;
+    let mut promoted = fixture.client(to).await;
+    let receipt = promoted
+        .promote_follower(promotion(current.clone(), generation, seed), admin)
+        .await
+        .unwrap()
+        .receipt
+        .unwrap();
+    let reattached = v1::ReplicationFollowerTarget {
+        leadership_epoch: receipt.leadership_epoch,
+        hold_id: vec![reattach_hold; 16],
+        ..current
+    };
+    let next_generation = register(&mut promoted, admin, reattached, seed + 4).await;
+    attach(
+        fixture,
+        from,
+        fence,
+        attachment(fixture, to, prepared, &receipt, reattach_hold, seed),
+    )
+    .await;
     (receipt, next_generation)
+}
+
+/// The replication role node `name` reports.
+pub(super) async fn role(
+    fixture: &Fixture,
+    name: &str,
+    admin: &CallMetadata,
+) -> v1::ReplicationRole {
+    let stats = fixture
+        .client(name)
+        .await
+        .stats(
+            v1::StatsRequest {
+                request_id: request_id(250),
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    v1::ReplicationRole::try_from(stats.replication.expect("replication statistics").role).unwrap()
 }
 
 /// The lossless anchor: one continuous Promotion transaction at
@@ -258,23 +406,17 @@ pub(super) fn scrub_passes(path: &std::path::Path) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does() {
     let fixture = Fixture::with_node_directories(&[]);
-    let mut a = fixture.start(PRIMARY, None);
-    stop(&mut a);
-    let (lineage, admin, _) = seed_primary(&fixture.database(PRIMARY));
-    a = fixture.start(PRIMARY, None);
-    let mut control = fixture.client(PRIMARY).await;
-    let replication = create_replication_capability(&mut control, &admin).await;
-    workload::deploy(&mut control, &admin).await;
-    let fence = CallMetadata::authenticated(
-        BearerCredential::new(&primary_fence::create_fence_capability(&mut control, &admin).await)
-            .unwrap(),
-    );
+    let Pair {
+        mut a,
+        mut b,
+        lineage,
+        admin,
+        fence,
+        generation,
+        ..
+    } = pair(&fixture, &[], &[]).await;
     let epoch = lineage.leadership_epoch().get();
     let first = target(lineage, epoch, 1);
-    let generation = register(&mut control, &admin, first.clone(), 40).await;
-    drop(control);
-    fixture.configure_follower(lineage, &replication);
-    let mut b = fixture.start(FOLLOWER, Some("follower"));
 
     // A to B, then B back to A: the same incarnation at two later epochs.
     let (one, generation) = switchover(
@@ -283,6 +425,25 @@ async fn catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does() {
     .await;
     assert_switchover_anchor(&one, lineage.history_incarnation());
     assert_eq!(one.leadership_epoch, epoch + 1);
+    // REP-011: the swapped roles are persisted. Both nodes restart under
+    // their original configuration, A's a primary's and B's a follower's,
+    // and come back as B the primary and A its follower.
+    assert_eq!(
+        role(&fixture, PRIMARY, &admin).await,
+        v1::ReplicationRole::Follower
+    );
+    stop(&mut a);
+    stop(&mut b);
+    b = fixture.start(FOLLOWER, Some("follower"));
+    a = fixture.start(PRIMARY, None);
+    assert_eq!(
+        role(&fixture, FOLLOWER, &admin).await,
+        v1::ReplicationRole::Primary
+    );
+    assert_eq!(
+        role(&fixture, PRIMARY, &admin).await,
+        v1::ReplicationRole::Follower
+    );
     let (two, generation) = switchover(
         &fixture,
         FOLLOWER,

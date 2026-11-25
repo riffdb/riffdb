@@ -186,6 +186,29 @@ async fn every_cut_around_the_retirement_converges_to_one_retired_ready_primary(
             Found::Unretired(_) => assert!(!retired, "{edge}: the retirement was durable"),
             Found::None => panic!("{edge}: the cutover is committed"),
         }
+        if !retired {
+            // PRT-002: readiness is absent until the retirement is durable.
+            // A restart cut again just before the retirement commits never
+            // reports readiness, and leaves the promotion unretired.
+            let mut cut =
+                fixture.spawn_with_env("follower", Some("follower"), &[(RETIREMENT, "audit")]);
+            assert!(
+                cut.wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+                    .is_err(),
+                "{edge}: no readiness before the retirement is durable"
+            );
+            let exit = cut
+                .wait_for_exit(std::time::Duration::from_secs(30))
+                .unwrap();
+            assert_eq!(exit.status.signal(), Some(6), "{edge}: the restart is cut");
+            assert!(
+                matches!(
+                    owner(&fixture).discover_promotion().unwrap(),
+                    Found::Unretired(_)
+                ),
+                "{edge}: still unretired"
+            );
+        }
         follower = fixture.start("follower", Some("follower"));
         request.request_id = request_id(185);
         let replay = promote(&fixture, &admin, request).await;

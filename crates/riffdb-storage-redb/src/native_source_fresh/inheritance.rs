@@ -382,7 +382,7 @@ pub(crate) struct MintingFactV1 {
 }
 
 /// Resolves the minting fact of `anchor`'s incarnation with at most four point
-/// reads, however many switchovers preceded it: the row the anchor's frontier
+/// reads (the anchor row, a control row, the fact and its original origin), however many switchovers preceded it: the row the anchor's frontier
 /// names is a catalog origin or an inheritance fact, which is itself the
 /// minting fact, or a promotion's success row, whose control record is the
 /// row before it and names the fact (a failover's own inheritance fact, or a
@@ -398,22 +398,39 @@ pub(crate) fn read_minting_fact(
         .frontier()
         .administration()
         .ok_or_else(|| value_error(()))?;
-    let row = |sequence: AdministrationSequence| -> Result<Vec<u8>, StorageError> {
-        let encoded = audit
-            .get(crate::keys::encode_audit_key(sequence).as_slice())
-            .map_err(precommit_storage_error)?
-            .ok_or_else(|| value_error(()))?;
-        if encoded.value().len() > INHERITANCE_CAP {
-            return Err(value_error(()));
-        }
-        Ok(encoded.value().to_vec())
-    };
-    let named = row(administration)?;
-    let fact = match riffdb_proto::envelope::inspect_readable_record_role_v1(&named) {
+    let named = audit_row(audit, administration)?;
+    minting_fact_named_by(audit, administration, &named, budget)
+}
+
+/// One bounded Audit row by sequence.
+fn audit_row(
+    audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    sequence: AdministrationSequence,
+) -> Result<Vec<u8>, StorageError> {
+    let encoded = audit
+        .get(crate::keys::encode_audit_key(sequence).as_slice())
+        .map_err(precommit_storage_error)?
+        .ok_or_else(|| value_error(()))?;
+    if encoded.value().len() > INHERITANCE_CAP {
+        return Err(value_error(()));
+    }
+    Ok(encoded.value().to_vec())
+}
+
+/// [`read_minting_fact`] from the anchor's already read control row `named`
+/// at `administration`.
+fn minting_fact_named_by(
+    audit: &impl redb::ReadableTable<&'static [u8], &'static [u8]>,
+    administration: AdministrationSequence,
+    named: &[u8],
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<MintingFactV1, StorageError> {
+    let row = |sequence: AdministrationSequence| audit_row(audit, sequence);
+    let fact = match riffdb_proto::envelope::inspect_readable_record_role_v1(named) {
         Ok(
             "riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
             | "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1",
-        ) => minting_fact_at(administration, &named, budget)?,
+        ) => minting_fact_at(administration, named, budget)?,
         _ => {
             // A promotion anchor covers exactly through its success row.
             let control_sequence = AdministrationSequence::new(administration.get() - 1)
@@ -540,8 +557,11 @@ pub(crate) fn read_anchor_control(
         Ok("riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1"
             | "riffdb.storage.v1.StoredSourceInheritanceAdministrationV1")
     ) {
+        // The anchor row already read is the promotion's success row; the
+        // walk reuses it, so the whole check stays within four point reads.
+        let named = encoded.value().to_vec();
         drop(encoded);
-        let minted = read_minting_fact(audit, anchor, budget)?;
+        let minted = minting_fact_named_by(audit, administration, &named, budget)?;
         return Ok(AnchorControlV1::Promotion {
             original_origin: minted.original_origin,
         });

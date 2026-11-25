@@ -102,6 +102,9 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
+        // The commit reads the minting fact and checks the reference on this
+        // transaction (ADR-0395 decision 3), not only on the inspection.
+        anchor.verify_incarnation_fact(&transaction.open_table(AUDIT).map_err(table_error)?)?;
         plan.rewind.apply(&transaction)?;
         let after = anchor.follower_state(new_lineage)?;
 
@@ -201,7 +204,9 @@ impl RedbMaintenanceStorage {
         self.verify_path_custody()?;
         self.require_pinned_store(&file)?;
         super::super::path_guard::check_admissible_marker(&mut marker)?;
+        edge("before-commit");
         transaction.commit().map_err(commit_error)?;
+        edge("committed");
 
         // Retire source journal sidecars, sealed extents, and source locator snapshots
         // now that COMMITS is inline and the database is an attached follower.
@@ -327,6 +332,9 @@ impl RedbMaintenanceStorage {
         {
             return Err(corrupt());
         }
+        // The commit reads the minting fact and checks the reference on this
+        // transaction (ADR-0395 decision 3), not only on the inspection.
+        anchor.verify_incarnation_fact(&transaction.open_table(AUDIT).map_err(table_error)?)?;
         plan.rewind.apply(&transaction)?;
 
         let after = anchor.follower_state(new_lineage)?;
@@ -508,15 +516,17 @@ impl SwitchoverAnchor {
     /// incarnation, as this store's own retained Audit rows resolve it from
     /// the source history's anchor (ADR-0395 decision 3); the decoded
     /// reference alone confers nothing. Catalog V2 carries no reference.
-    fn verify_incarnation_fact(&self, read: &ReadTransaction) -> Result<(), StorageError> {
+    fn verify_incarnation_fact(
+        &self,
+        audit: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    ) -> Result<(), StorageError> {
         let selection = self.record.attempt().selection().ok_or_else(corrupt)?;
         let source = selection.evidence().source_history();
         if source.lineage().catalog_digest() != AuthoritativeStateCatalogV3.digest() {
             return Ok(());
         }
-        let audit = read.open_table(AUDIT).map_err(table_error)?;
         let fact = crate::native_source_fresh::inheritance::read_minting_fact(
-            &audit,
+            audit,
             source.anchor(),
             &riffdb_types::ProjectionSourceWorkingBudgetV1::new(),
         )
@@ -691,7 +701,7 @@ fn plan_demotion(
         return Err(corrupt());
     }
     anchor.admits(before, new_lineage)?;
-    anchor.verify_incarnation_fact(read)?;
+    anchor.verify_incarnation_fact(&read.open_table(AUDIT).map_err(table_error)?)?;
     let tables = table_inventory(read)?;
     let handoff = anchor.handoff;
 
@@ -807,7 +817,7 @@ fn plan_anchor_advance(
     let before = crate::changelog_v3_roots::read_checkpoint_roots_for_registry_completion(read)?
         .ok_or_else(corrupt)?;
     anchor.admits(before, new_lineage)?;
-    anchor.verify_incarnation_fact(read)?;
+    anchor.verify_incarnation_fact(&read.open_table(AUDIT).map_err(table_error)?)?;
     let tables = table_inventory(read)?;
     let handoff = anchor.handoff;
 
@@ -929,4 +939,16 @@ fn plan_anchor_advance(
 
 fn dest_key(namespace: N) -> Result<&'static str, StorageError> {
     namespace.metadata_key().ok_or_else(corrupt)
+}
+
+/// A process cut around the demotion commit, for crash tests only.
+fn edge(_name: &str) {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if std::env::var("RIFFDB_DEMOTION_CUTOVER_CRASH_EDGE")
+        .ok()
+        .as_deref()
+        == Some(_name)
+    {
+        crate::hooks::abort_without_core_dump();
+    }
 }

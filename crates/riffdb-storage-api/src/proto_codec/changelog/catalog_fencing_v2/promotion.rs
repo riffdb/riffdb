@@ -15,6 +15,29 @@ use super::{
 pub fn encode_promotion_administration_v2(
     value: &Promotion,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
+    encode_message(PROMOTION_V2, &promotion_wire(value)?)
+}
+
+/// Test evidence only: the revision-2 promotion record `encoded` with its
+/// stored control sequence moved one row later, so that it implies the other
+/// item count. Every reader must refuse it (ADR-0395 decision 3).
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn shift_promotion_control_sequence_v2_fixture(
+    encoded: &[u8],
+) -> Result<Vec<u8>, DurableCodecError> {
+    let mut value = promotion_wire(decode_promotion_administration_v2(encoded)?.value())?;
+    value.administration_sequence = value
+        .administration_sequence
+        .checked_add(1)
+        .ok_or_else(DurableCodecError::corrupt)?;
+    Ok(encode_message(PROMOTION_V2, &value)?.as_bytes().to_vec())
+}
+
+/// The checked revision-2 wire form of `value`.
+fn promotion_wire(
+    value: &Promotion,
+) -> Result<wire::StoredPromotionAdministrationV2, DurableCodecError> {
     let attempt = value.attempt();
     let selection = attempt.selection().ok_or_else(DurableCodecError::corrupt)?;
     let published = selection.published_lineage();
@@ -48,33 +71,30 @@ pub fn encode_promotion_administration_v2(
             _ => Err(DurableCodecError::corrupt()),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    encode_message(
-        PROMOTION_V2,
-        &wire::StoredPromotionAdministrationV2 {
-            administration_sequence: value.administration_sequence().get(),
-            timestamp: Some(timestamp_to_proto(value.timestamp())),
-            promotion_operation_id: attempt.request().operation_id().as_bytes().to_vec(),
-            request_id: attempt.request_id().as_bytes().to_vec(),
-            principal: Some(audit_principal_to_proto(attempt.principal())),
-            approval_id: attempt.approval_id().map(|id| id.as_str().to_owned()),
-            attempted_at: Some(timestamp_to_proto(attempt.timestamp())),
-            fence: Some(catalog_fencing_v2_to_wire(selection.evidence().fence())),
-            applied: Some(encode_position(selection.applied())),
-            source_history: Some(history_to_wire(selection.evidence().source_history())),
-            published_incarnation: published.history_incarnation(),
-            published_epoch: published.leadership_epoch().get(),
-            application_rpo: selection.application_rpo(),
-            attempt_steps: steps,
-            ingress: i32::from(value.ingress().tag()),
-            published_catalog_digest: published.catalog_digest().to_vec(),
-            incarnation_fact: value.incarnation_fact().map(|reference| {
-                wire::stored_source_inheritance_administration_v1::OriginReference {
-                    administration_sequence: reference.administration_sequence().get(),
-                    canonical_envelope_digest: reference.canonical_envelope_digest().to_vec(),
-                }
-            }),
-        },
-    )
+    Ok(wire::StoredPromotionAdministrationV2 {
+        administration_sequence: value.administration_sequence().get(),
+        timestamp: Some(timestamp_to_proto(value.timestamp())),
+        promotion_operation_id: attempt.request().operation_id().as_bytes().to_vec(),
+        request_id: attempt.request_id().as_bytes().to_vec(),
+        principal: Some(audit_principal_to_proto(attempt.principal())),
+        approval_id: attempt.approval_id().map(|id| id.as_str().to_owned()),
+        attempted_at: Some(timestamp_to_proto(attempt.timestamp())),
+        fence: Some(catalog_fencing_v2_to_wire(selection.evidence().fence())),
+        applied: Some(encode_position(selection.applied())),
+        source_history: Some(history_to_wire(selection.evidence().source_history())),
+        published_incarnation: published.history_incarnation(),
+        published_epoch: published.leadership_epoch().get(),
+        application_rpo: selection.application_rpo(),
+        attempt_steps: steps,
+        ingress: i32::from(value.ingress().tag()),
+        published_catalog_digest: published.catalog_digest().to_vec(),
+        incarnation_fact: value.incarnation_fact().map(|reference| {
+            wire::stored_source_inheritance_administration_v1::OriginReference {
+                administration_sequence: reference.administration_sequence().get(),
+                canonical_envelope_digest: reference.canonical_envelope_digest().to_vec(),
+            }
+        }),
+    })
 }
 /// Revalidates exact catalog/lineage/RPO/phases and checked successor allocation.
 pub fn decode_promotion_administration_v2(

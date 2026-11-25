@@ -404,7 +404,7 @@ async fn scenario(profile: &str, abort: Option<&str>) {
     );
 }
 
-fn restricted(fixture: &Fixture, abort: Option<&str>) -> ChildProcessController {
+pub(super) fn restricted(fixture: &Fixture, abort: Option<&str>) -> ChildProcessController {
     let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-promotion-recovery-fixture"))
         .unwrap()
         .clear_environment()
