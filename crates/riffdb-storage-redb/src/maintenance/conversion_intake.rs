@@ -110,6 +110,9 @@ pub struct ConversionStoreV1<'owner> {
     /// The predecessor registry admission for this store's database, set by
     /// [`ConversionStoreV1::assess`] and revoked when the store drops.
     admission: std::sync::OnceLock<crate::conversion_admission::ConversionAdmission>,
+    /// For a dry run's copy, the scratch bytes it reserved: the copied bytes
+    /// plus the hydration estimate (`ADR-0384` decision 9).
+    reserved: Option<u64>,
 }
 
 /// Proof that a caller is the conversion intake: its field is private to this
@@ -134,6 +137,7 @@ impl RedbMaintenanceStorage {
             database: self.database_file.clone(),
             parent: PinnedDirectory::open(parent)?,
             admission: std::sync::OnceLock::new(),
+            reserved: None,
         };
         self.verify_path_custody()?;
         Ok(store)
@@ -394,10 +398,9 @@ impl ConversionStoreV1<'_> {
                     }
                     if let Some(receipt) =
                         super::online_migration_store::read_online_receipt_in(&entry.path())?
+                        && !receipt.current_phase().is_terminal()
                     {
-                        if !receipt.current_phase().is_terminal() {
-                            return Ok(true);
-                        }
+                        return Ok(true);
                     }
                 }
             }
@@ -929,7 +932,8 @@ impl RedbMaintenanceStorage {
     /// copied bytes plus the hydration estimate. The original is only read;
     /// its engine is never opened. A copy that still runs short is removed and
     /// refused with the same count. `available_limit` can only lower the space
-    /// observed.
+    /// observed. The caller seals the copy with
+    /// [`ConversionStoreV1::seal_dry_run_copy`] before converting it.
     pub fn begin_conversion_dry_run(
         &self,
         scratch: &Path,
@@ -976,6 +980,7 @@ impl RedbMaintenanceStorage {
             database: scratch.join(name),
             parent: directory,
             admission: std::sync::OnceLock::new(),
+            reserved: Some(required),
         };
         for (name, _) in &siblings {
             match copy_entry(&data_directory.join(name), &scratch.join(name)) {
@@ -990,8 +995,6 @@ impl RedbMaintenanceStorage {
                 }
             }
         }
-        copy.parent.sync()?;
-        self.verify_path_custody()?;
         Ok(Ok(copy))
     }
 }
@@ -1085,6 +1088,44 @@ fn copy_entry(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 impl ConversionStoreV1<'_> {
+    /// Syncs a dry run's copied entries into the scratch directory and checks
+    /// the original's custody again. On either failure the copy is discarded,
+    /// leaving the scratch directory empty, and the failure is returned.
+    pub fn seal_dry_run_copy(&self) -> Result<(), StorageError> {
+        let sealed = self
+            .parent
+            .sync()
+            .and_then(|()| self.owner.verify_path_custody());
+        if let Err(error) = sealed {
+            self.discard_copy()?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// For a dry run's copy, the bytes it reserved when the scratch filesystem
+    /// can no longer hold them: the bytes now in the scratch directory plus
+    /// the space still available there are less than the reservation
+    /// (`ADR-0384` decision 9, a filesystem that still runs short).
+    /// `available_limit` models the scratch filesystem's free space when the
+    /// copy began, so it can only lower the space observed. `None` for a store
+    /// that is not a dry run's copy, or one whose reservation still fits.
+    pub fn dry_run_space_short(
+        &self,
+        available_limit: Option<u64>,
+    ) -> Result<Option<u64>, StorageError> {
+        let Some(reserved) = self.reserved else {
+            return Ok(None);
+        };
+        let scratch = self.database.parent().ok_or_else(invariant)?;
+        let in_use = entry_bytes(scratch, 0)?;
+        let available = available_bytes(scratch)?;
+        let available = available_limit.map_or(available, |limit| {
+            limit.saturating_sub(in_use).min(available)
+        });
+        Ok((in_use.saturating_add(available) < reserved).then_some(reserved))
+    }
+
     /// Removes every file of a dry run's copy, leaving the scratch directory
     /// empty. Refused for the owner's configured database.
     pub fn discard_copy(&self) -> Result<(), StorageError> {

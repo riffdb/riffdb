@@ -300,7 +300,10 @@ Two host flags may follow the alias, before the start arguments:
     directory or not empty.
   - It refuses a filesystem with less than the copied bytes plus one more
     journal-file length of free space. That refusal prints
-    `reason=insufficient_scratch_space required_bytes=<n>`.
+    `reason=insufficient_scratch_space required_bytes=<n>`. A filesystem
+    that runs short later, during recovery, hydration or any later step on
+    the copy, gives the same refusal with the same count; the copy is
+    deleted either way.
 
 Any other store is refused. A refusal prints one line to standard error and
 exits with status 1:

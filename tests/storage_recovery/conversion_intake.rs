@@ -17,7 +17,7 @@ mod host_cli;
 
 use host_cli::{
     HOST_DEADLINE, LogicalContent, assert_prepared, assert_refused, assert_same_bytes, convert,
-    logical_content, snapshot, stderr, stdout,
+    convert_paused, logical_content, snapshot, stderr, stdout,
 };
 use previous_binaries::{Pinned, bootstrap, commit_workload, served, start, start_refused};
 use riffdb_storage_api::AuthoritativeStateCatalogV1;
@@ -938,4 +938,83 @@ async fn an_epoch_two_store_of_an_unknown_writer_is_refused() {
     );
     assert!(text.contains(" current=alpha-2.3 "), "{text}");
     assert_same_bytes(&before, &snapshot(fixture.root()));
+}
+
+// req: CVT-006
+/// `ADR-0384` decision 9: a scratch filesystem that still runs short fails the
+/// dry run with the refusal its space check gives. A killed v0.2.5 store needs
+/// recovery and hydration; the fixture host's scratch filesystem has room for
+/// the copy and the estimate, and then none from the copy on (so recovery
+/// runs short) or from recovery on (so hydration does). Each run is refused
+/// with the exact byte count the space check computed, the copy is deleted,
+/// and the original's bytes never change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scratch_filesystem_that_runs_short_mid_run_refuses_the_dry_run() {
+    let (fixture, _, _) = written_by(Pinned::V025, 30, true).await;
+    let config = fixture.config("primary");
+    let (copied, journal) = store_bytes(&fixture.database("primary"));
+    let required = conversion_dry_run_required_bytes(copied, journal).unwrap();
+    let original = snapshot(fixture.root());
+    let outside = tempfile::tempdir().unwrap();
+    let scratch = outside.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    for edge in ["copied", "recovered"] {
+        let output = convert(
+            Path::new(FIXTURE_HOST),
+            &config,
+            &[OsStr::new("--dry-run"), scratch.as_os_str()],
+            &[
+                ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+                ("RIFFDB_TEST_CONVERSION_SCRATCH_EXHAUSTED_AT", edge),
+            ],
+        );
+        let text = assert_refused(&output, "dry_run", "insufficient_scratch_space");
+        assert!(
+            text.contains(&format!(" required_bytes={required}:")),
+            "{edge}: {text}"
+        );
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "{edge}");
+        assert_same_bytes(&original, &snapshot(fixture.root()));
+    }
+}
+
+// req: CVT-006
+/// The dry run checks the original's custody again once its copy is written.
+/// The fixture host pauses there while the backup root's receipts directory
+/// is replaced, so the check fails: the host refuses the copy, deletes it,
+/// and leaves the scratch directory empty; the original's bytes, with the
+/// directory put back, never change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dry_run_whose_custody_breaks_after_the_copy_discards_it() {
+    let (fixture, _, _) = written_by(Pinned::PreviousMain, 3, false).await;
+    let config = fixture.config("primary");
+    let receipts = fixture
+        .root()
+        .join("primary-backups")
+        .join(".maintenance")
+        .join("receipts");
+    assert!(receipts.is_dir());
+    let moved = receipts.with_file_name("receipts.moved");
+    let original = snapshot(fixture.root());
+    let outside = tempfile::tempdir().unwrap();
+    let scratch = outside.path().join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let output = convert_paused(
+        Path::new(FIXTURE_HOST),
+        &config,
+        &[OsStr::new("--dry-run"), scratch.as_os_str()],
+        &[("RIFFDB_TEST_CONVERSION_REGISTRY", "production")],
+        "copy-written",
+        || {
+            assert!(fs::read_dir(&scratch).unwrap().count() > 0);
+            fs::rename(&receipts, &moved).unwrap();
+            fs::create_dir(&receipts).unwrap();
+        },
+    );
+    let text = assert_refused(&output, "dry_run", "copy_failed");
+    assert!(!text.is_empty());
+    assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+    fs::remove_dir(&receipts).unwrap();
+    fs::rename(&moved, &receipts).unwrap();
+    assert_same_bytes(&original, &snapshot(fixture.root()));
 }

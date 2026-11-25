@@ -36,6 +36,24 @@ pub(super) const CATALOG_CONVERSION: &str = "catalog-v3";
 const DRY_RUN_REPORT_SCHEMA: &str = "riffdbd-storage-conversion-dry-run/v1";
 
 static SCRATCH_LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// Set by a fixture binary at a chosen edge: from then on the dry run's
+/// scratch filesystem has no space left.
+static SCRATCH_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+
+/// The scratch space limit a dry run observes: none in a release binary.
+fn scratch_limit() -> Option<u64> {
+    if SCRATCH_EXHAUSTED.load(std::sync::atomic::Ordering::SeqCst) {
+        Some(0)
+    } else {
+        SCRATCH_LIMIT.get().copied()
+    }
+}
+
+/// Exhausts the scratch filesystem a fixture binary's dry run observes.
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn exhaust_scratch() {
+    SCRATCH_EXHAUSTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Lowers the scratch space a fixture binary's dry run observes.
 #[cfg(feature = "test-fixtures")]
@@ -215,7 +233,7 @@ impl Run<'_> {
                 Some(_) => report(self.alias, "none", &[(CATALOG_CONVERSION, "prepared")]),
             });
         };
-        let copy = match owner.begin_conversion_dry_run(scratch, SCRATCH_LIMIT.get().copied()) {
+        let copy = match owner.begin_conversion_dry_run(scratch, scratch_limit()) {
             Ok(Ok(copy)) => copy,
             Ok(Err(refusal)) => {
                 return Err(self.refused(
@@ -237,12 +255,48 @@ impl Run<'_> {
                 ));
             }
         };
+        edge("copy-written");
+        if copy.seal_dry_run_copy().is_err() {
+            return Err(self.refused(
+                "dry_run",
+                ConversionRefusal::new(
+                    "copy_failed",
+                    "the store could not be copied into the scratch directory; the original was not changed",
+                ),
+                None,
+                RefusedStore::Unchanged,
+            ));
+        }
         edge("copied");
         let copied = copy.store_bytes();
         let outcome = self
             .prepare(&copy, predecessor, inventory)
             .map(|prepared| (prepared, copy.store_bytes()));
+        // A scratch filesystem that ran short during recovery, hydration or
+        // any later step fails the dry run with the refusal its space check
+        // gives (`ADR-0384` decision 9), whatever the step reported.
+        let short = match &outcome {
+            Ok(_) | Err(ConversionStop::Unprepared { .. }) => {
+                copy.dry_run_space_short(scratch_limit()).ok().flatten()
+            }
+            Err(_) => None,
+        };
         let discarded = copy.discard_copy();
+        if let Some(required) = short {
+            if discarded.is_err() {
+                return Err(ConversionStop::Unprepared {
+                    alias: self.alias.clone(),
+                    phase: "dry_run_cleanup",
+                    fault: ConversionFault::new("unavailable"),
+                });
+            }
+            return Err(self.refused(
+                "dry_run",
+                dry_run_refusal(ConversionDryRunRefusalV1::InsufficientSpace { required }),
+                None,
+                RefusedStore::Unchanged,
+            ));
+        }
         let (prepared, final_bytes) = outcome?;
         if discarded.is_err() {
             return Err(ConversionStop::Unprepared {

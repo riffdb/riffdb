@@ -48,6 +48,8 @@ use std::ffi::OsString;
 mod intake;
 use intake::CATALOG_CONVERSION;
 #[cfg(feature = "test-fixtures")]
+pub(crate) use intake::exhaust_scratch;
+#[cfg(feature = "test-fixtures")]
 pub(crate) use intake::install_scratch_available_limit;
 
 /// The leading argument that selects the conversion host.

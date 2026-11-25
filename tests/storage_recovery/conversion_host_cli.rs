@@ -53,6 +53,98 @@ pub(crate) fn convert(
     }
 }
 
+/// One host run as [`convert`] whose fixture binary pauses at the first
+/// occurrence of `edge` (`RIFFDB_TEST_CONVERSION_PAUSE`): `action` runs while
+/// it is paused, and the run then resumes to its end.
+pub(crate) fn convert_paused(
+    binary: &Path,
+    config: &Path,
+    host_arguments: &[&OsStr],
+    environment: &[(&str, &str)],
+    edge: &str,
+    action: impl FnOnce(),
+) -> Output {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .arg("--convert-storage")
+        .arg("default")
+        .args(host_arguments)
+        .arg("--config")
+        .arg(config)
+        .env("RIFFDB_TEST_CONVERSION_PAUSE", edge)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("spawn the conversion host");
+    let mut out = child.stdout.take().expect("host stdout");
+    let stdout = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = out.read_to_end(&mut bytes);
+        bytes
+    });
+    let (lines, paused) = mpsc::channel();
+    let err = BufReader::new(child.stderr.take().expect("host stderr"));
+    let stderr = thread::spawn(move || {
+        let mut retained = Vec::new();
+        for line in err.lines().take(256) {
+            let line = line.unwrap_or_default();
+            let _ = lines.send(line.clone());
+            retained.extend_from_slice(line.as_bytes());
+            retained.push(b'\n');
+        }
+        retained
+    });
+    let expected = format!("riffdb-conversion-paused-v1\t{edge}");
+    loop {
+        let line = paused
+            .recv_timeout(HOST_DEADLINE)
+            .unwrap_or_else(|_| panic!("the host never paused at {edge}"));
+        if line == expected {
+            break;
+        }
+    }
+    action();
+    child
+        .stdin
+        .take()
+        .expect("host stdin")
+        .write_all(b"resume\n")
+        .expect("resume the host");
+    let pid = child.id();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = sender.send(child.wait());
+    });
+    let status = match receiver.recv_timeout(HOST_DEADLINE) {
+        Ok(status) => status.expect("wait for the conversion host"),
+        Err(_) => {
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .status();
+            panic!("the conversion host outlived its deadline");
+        }
+    };
+    let mut stderr = stderr.join().expect("host stderr reader");
+    let pause_line = format!("{expected}\n");
+    if let Some(at) = stderr
+        .windows(pause_line.len())
+        .position(|window| window == pause_line.as_bytes())
+    {
+        stderr.drain(at..at + pause_line.len());
+    }
+    Output {
+        status,
+        stdout: stdout.join().expect("host stdout reader"),
+        stderr,
+    }
+}
+
 pub(crate) fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout)
         .trim_end()

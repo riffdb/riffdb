@@ -167,6 +167,12 @@ pub mod test_fixtures {
     pub fn install_storage_conversion_scratch_limit(bytes: u64) -> bool {
         crate::daemon::storage_conversion::install_scratch_available_limit(bytes)
     }
+
+    /// Leaves the conversion host's dry run no scratch space from now on, as a
+    /// scratch filesystem that runs short mid-run (`ADR-0384` decision 9).
+    pub fn exhaust_storage_conversion_scratch() {
+        crate::daemon::storage_conversion::exhaust_scratch();
+    }
 }
 
 /// Verified administrative source connection used by follower composition.

@@ -8,7 +8,8 @@
 //! `RIFFDB_TEST_CONVERSION_REGISTRY=production` runs the production registry
 //! (the catalog conversion) instead of the fixture registry, and
 //! `RIFFDB_TEST_CONVERSION_SCRATCH_LIMIT=<bytes>` lowers the scratch space a
-//! dry run observes.
+//! dry run observes, and `RIFFDB_TEST_CONVERSION_SCRATCH_EXHAUSTED_AT=<edge>`
+//! leaves it none from the first occurrence of the edge on.
 use std::io::BufRead as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -17,6 +18,13 @@ static PAUSED: AtomicU32 = AtomicU32::new(0);
 
 fn main() -> std::process::ExitCode {
     if !riffdb_server::test_fixtures::install_storage_conversion_probe(|point| {
+        if std::env::var("RIFFDB_TEST_CONVERSION_SCRATCH_EXHAUSTED_AT")
+            .ok()
+            .as_deref()
+            == Some(point)
+        {
+            riffdb_server::test_fixtures::exhaust_storage_conversion_scratch();
+        }
         if let Ok(cut) = std::env::var("RIFFDB_TEST_CONVERSION_CUT") {
             let (edge, occurrence) = cut.split_once('#').map_or((cut.as_str(), 1), |(edge, n)| {
                 (edge, n.parse().expect("cut occurrence"))
