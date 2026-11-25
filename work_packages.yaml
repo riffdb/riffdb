@@ -38037,7 +38037,7 @@ work_packages:
       wrote under either writer, so a writer key would admit the same digests; a store of
       any other writer never reaches the mint (an epoch-2 writer-3 marker is refused at the
       format step).
-    - The previous-main pin is 6b8d3ea1f, main's head when WP-969 was last rebased and so the
+    - The previous-main pin is bd029f270, main's head when WP-969 was last rebased and so the
       parent of its first commit, as ADR-0384 requires. Its four test-fixture daemons and the
       riffdb CLI have the same definitions and hooks as at the earlier pin, and its registry
       (fda19027, after WP-952) is listed. Each later rebase re-pins to the new parent.
