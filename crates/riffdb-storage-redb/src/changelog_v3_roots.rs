@@ -407,27 +407,9 @@ pub(crate) fn validate_retained_rows(
     )
     .map_err(|_| corrupt())?;
     let mut first = true;
-    // Each attribution-36 receipt has its closed shape checked as the walk
-    // meets it (ADR-0379 decision 3), and is ordered by the lineage it retires.
-    let mut retirements = RetirementLineages::default();
-    let mut note_retirement =
-        |summary: &crate::changelog_v3::ValidatedReceiptSummaryV3| -> Result<(), StorageError> {
-            if summary.attribution()
-                != riffdb_storage_api::ChangelogAttributionV3::PromotionRetirement
-            {
-                return Ok(());
-            }
-            let row = table
-                .get(summary.binding().sequence.get().to_be_bytes().as_slice())
-                .map_err(precommit_storage_error)?
-                .ok_or_else(corrupt)?;
-            let bytes = crate::history_stub::resolve_history_value(row.value())?;
-            let receipt = riffdb_storage_api::AuthoritativeTransactionV3::decode(&bytes)
-                .map_err(|_| corrupt())?;
-            retirements.observe(crate::promotion_cutover::validate_retirement_receipt(
-                &receipt, history,
-            )?)
-        };
+    // Each attribution-34 and attribution-36 receipt has its closed shape
+    // checked as the walk meets it (ADR-0260 decision 2, ADR-0379 decision 3).
+    let mut closed = ClosedReceiptShapes::default();
     #[cfg(all(unix, not(test)))]
     {
         let _fs_cache_guard = crate::journal::ScopedValidateRowsFsCache::enter();
@@ -538,7 +520,7 @@ pub(crate) fn validate_retained_rows(
                 {
                     return Err(corrupt());
                 }
-                note_retirement(&summary)?;
+                closed.observe(&summary, history, table)?;
                 if first {
                     summary
                         .validate_terminal_receipt(covered)
@@ -559,7 +541,7 @@ pub(crate) fn validate_retained_rows(
         {
             return Err(corrupt());
         }
-        note_retirement(&summary)?;
+        closed.observe(&summary, history, table)?;
         if first {
             summary
                 .validate_terminal_receipt(covered)
@@ -573,6 +555,42 @@ pub(crate) fn validate_retained_rows(
         return Err(corrupt());
     }
     validate_source_holds(holds, history, table)
+}
+
+/// The closed-shape checks of one retained walk, made for each receipt under a
+/// closed attribution as the walk meets it, at constant work per receipt.
+#[derive(Default)]
+pub(crate) struct ClosedReceiptShapes {
+    retirements: RetirementLineages,
+}
+
+impl ClosedReceiptShapes {
+    /// Reads the complete receipt only under `PromotionRetirement` (36) or
+    /// `PrimaryFence` (34), each of which has exactly one canonical receipt.
+    pub(crate) fn observe(
+        &mut self,
+        summary: &crate::changelog_v3::ValidatedReceiptSummaryV3,
+        history: ChangelogHistoryStateV3,
+        receipts: &impl crate::source_validation_read::ReceiptRead,
+    ) -> Result<(), StorageError> {
+        use riffdb_storage_api::ChangelogAttributionV3 as A;
+        let attribution = summary.attribution();
+        if !matches!(attribution, A::PromotionRetirement | A::PrimaryFence) {
+            return Ok(());
+        }
+        let receipt = receipts
+            .receipt(summary.binding().sequence, None)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if attribution == A::PrimaryFence {
+            return crate::primary_fence_write::state::validate_retained_fence_receipt(
+                &receipt, history,
+            );
+        }
+        self.retirements
+            .observe(crate::promotion_cutover::validate_retirement_receipt(
+                &receipt, history,
+            )?)
+    }
 }
 
 /// The retirement receipts of one retained chain, at most one per retired

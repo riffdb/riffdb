@@ -446,7 +446,7 @@ fn commit_retirement(
 
 /// Commits `puts` (new rows) and the administration allocator advance to
 /// `covered` as one receipt under `attribution`.
-fn commit_rows(
+pub(crate) fn commit_rows(
     database: &Database,
     history: ChangelogHistoryStateV3,
     attribution: ChangelogAttributionV3,
@@ -457,7 +457,9 @@ fn commit_rows(
     let before = history.tail().frontier();
     let first = before
         .administration()
-        .and_then(AdministrationSequence::checked_next)
+        .map_or(Some(AdministrationSequence::first()), |head| {
+            head.checked_next()
+        })
         .ok_or_else(invalid)?;
     let last = covered.administration().ok_or_else(invalid)?;
     let allocator_before =
@@ -513,7 +515,7 @@ fn commit_rows(
     commit_receipt(database, history, &receipt, checked)
 }
 
-fn commit_receipt(
+pub(crate) fn commit_receipt(
     database: &Database,
     history: ChangelogHistoryStateV3,
     receipt: &AuthoritativeTransactionV3,

@@ -42,6 +42,7 @@ impl RetainedHistoryValidation {
                     {
                         return Err(corrupt());
                     }
+                    self.closed.observe(&summary, self.history, &source)?;
                     if self.first {
                         summary
                             .validate_terminal_receipt(self.covered)

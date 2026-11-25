@@ -83,6 +83,13 @@ mod error;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
 #[cfg(feature = "test-fixtures")]
+mod primary_fence_attribution_fixtures;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use primary_fence_attribution_fixtures::{
+    PrimaryFenceAttributionPlantFixture, plant_primary_fence_attribution_fixture,
+};
+#[cfg(feature = "test-fixtures")]
 mod promotion_retirement_fixtures;
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]

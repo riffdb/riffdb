@@ -276,6 +276,48 @@ pub(crate) fn validate_fence_receipt_with_admission(
     Ok(())
 }
 
+/// The closed shape of a receipt under the `PrimaryFence` attribution (WP-996),
+/// checked for every such retained receipt as the retained walk meets it,
+/// whether or not the audit census reaches a fence row: its one Audit put
+/// decodes as a fence of the retained chain's database and incarnation at no
+/// later epoch than the chain's, and the receipt is exactly that fence's
+/// canonical receipt (ADR-0260 decision 2), every mutation and preimage
+/// included. The only writer is the closed fence transaction, which commits a
+/// fence only in its own lineage, so an earlier epoch is a retained earlier
+/// leadership era and no fence is rebound into another incarnation.
+pub(crate) fn validate_retained_fence_receipt(
+    receipt: &AuthoritativeTransactionV3,
+    retained: ChangelogHistoryStateV3,
+) -> Result<(), StorageError> {
+    if receipt.attribution() != ChangelogAttributionV3::PrimaryFence {
+        return Err(corrupt());
+    }
+    let audit = riffdb_storage_api::AuthoritativeNamespaceV3::from(N::Audit);
+    let mut puts = receipt
+        .mutations()
+        .iter()
+        .filter(|mutation| mutation.namespace() == audit);
+    let (Some(put), None) = (puts.next(), puts.next()) else {
+        return Err(corrupt());
+    };
+    let decoded = decode_primary_fence_administration(put.value().ok_or_else(corrupt)?)
+        .map_err(|_| corrupt())?;
+    let record = decoded.value();
+    let lineage = record.lineage();
+    let chain = retained.lineage();
+    if lineage.database_id() != chain.database_id()
+        || lineage.history_incarnation() != chain.history_incarnation()
+        || lineage.leadership_epoch() > chain.leadership_epoch()
+    {
+        return Err(corrupt());
+    }
+    let expected = receipt::reconstruct(record)?;
+    if receipt.encode().map_err(|_| corrupt())? != expected.encode().map_err(|_| corrupt())? {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 fn key(namespace: N) -> Result<&'static str, StorageError> {
     namespace.metadata_key().ok_or_else(corrupt)
 }

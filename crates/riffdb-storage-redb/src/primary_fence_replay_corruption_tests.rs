@@ -240,7 +240,11 @@ fn fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evi
             }
         }
         write.commit().unwrap();
-        if case >= 8 {
+        if case == 9 {
+            // A fence receipt that is not its record's canonical receipt is
+            // refused by the retained walk itself (WP-996), before replay.
+            assert_chain_refused(&database);
+        } else if case >= 8 {
             assert_chain_and_registration(&database);
         }
         let before = snapshot(&database);
@@ -289,6 +293,27 @@ fn install_receipt(
             .insert(key, value.as_bytes())
             .unwrap();
     }
+}
+
+fn assert_chain_refused(database: &Database) {
+    let read = database.begin_read().unwrap();
+    let meta = read.open_table(META).unwrap();
+    let history = *decode_changelog_history_state_v3(
+        meta.get(N::ChangelogHistoryState.metadata_key().unwrap())
+            .unwrap()
+            .unwrap()
+            .value(),
+    )
+    .unwrap()
+    .value();
+    let holds = read.open_table(SOURCE_HOLDS).unwrap();
+    let receipts = read.open_table(HISTORY).unwrap();
+    assert_eq!(
+        crate::changelog_v3_roots::validate_retained_rows(history, &receipts, &holds)
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::CorruptData
+    );
 }
 
 fn assert_chain_and_registration(database: &Database) {

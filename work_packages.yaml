@@ -40038,6 +40038,20 @@ work_packages:
   human_review_triggers:
   - A valid fenced or promoted store is refused.
   - The fence record format or attribution set changes.
+  closure:
+    status: complete
+    completed_at: '2026-11-25'
+    requirements_satisfied: []
+    evidence: ./scripts/acceptance --wp WP-996; ./scripts/check-catalog-v3-leg (crates/riffdb-storage-redb/tests/primary_fence_attribution.rs, refusals at source open and in the offline scrub on a store of this build's recipe and of the catalog V3 recipe); the rule and walk unit tests in crates/riffdb-storage-redb/src/primary_fence_receipt_shape_tests.rs, including the paged walk the background scrub drives; the existing fence, promotion and conversion tests on both legs
+    decision: Every receipt under the PrimaryFence attribution (34) is validated as the retained walk meets it, in the complete walk (start-up inspection, offline scrub, write validation) and the paged walk (background scrub). Its one Audit put must decode as a fence of the chain's database and incarnation at no later epoch than the chain's, and the receipt must equal that fence's canonical receipt byte for byte (ADR-0260 decision 2's reconstruction, the receipt SPEC 13.5's durable primary fencing amendment commits with the record). The closed shape comes from those accepted texts; no record was added. Three plants, each one complete receipt at the tail of a genuine store, were accepted by the earlier validators at source open, in the offline scrub and by the paged walk, and are refused now; a store with only the ordinary service audit stays valid.
+    decisions_taken:
+    - The closed shape is the canonical reconstruction primary_fence_receipt::reconstruct already defines for the admission's point check (ADR-0260 decision 2), applied to every attribution-34 receipt. The lineage rule mirrors attribution 36 and FenceValidation's historical-fence rule; no per-lineage ordering of fences is added.
+    - One ClosedReceiptShapes walker in changelog_v3_roots checks attributions 34 and 36, reading the complete receipt only for those two attributions, and is used by validate_retained_rows and both forms of RetainedHistoryValidation. The paged walk had no attribution-36 check either, so PRT-001's service-audit plant passed the background scrub's walk; it is refused now, with a unit test red before the change.
+    - Case 9 of fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evidence asserted that a fence receipt with a substituted allocator preimage passed the retained walk before replay refused it. That receipt is the corruption this package closes, so the case now asserts the walk refuses it; the replay refusal assertion is unchanged.
+    - The plants use a fence of the store's previous incarnation, because a current-lineage fence row is already refused as stray or by the admission's point check; same-incarnation earlier-epoch shapes are proven on canonical receipts in the unit tests, since no fixture can raise a store's epoch.
+    - The promotion retirement fixture's commit_rows accepts a store with no administration head, so the plants run on default-leg catalog V2 stores.
+    known_limitations:
+    - Promoted-store acceptance of a retained fence receipt of an earlier epoch is proven only on canonical receipts until WP-968 builds a catalog V3 promotion.
 - id: WP-997
   name: Bind replication role state to one store per data directory
   tier: guarantee

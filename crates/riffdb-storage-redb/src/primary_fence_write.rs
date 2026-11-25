@@ -181,6 +181,15 @@ pub(crate) mod proof;
 #[path = "primary_fence_receipt.rs"]
 mod receipt;
 
+/// The fence record's one canonical receipt: the only receipt any writer
+/// commits under the closed `PrimaryFence` attribution (ADR-0260 decision 2).
+#[cfg(any(test, feature = "test-fixtures"))]
+pub(crate) fn canonical_receipt(
+    record: &StoredPrimaryFenceAdministrationV1,
+) -> Result<AuthoritativeTransactionV3, StorageError> {
+    receipt::reconstruct(record)
+}
+
 #[path = "primary_fence_state.rs"]
 pub(crate) mod state;
 
@@ -203,3 +212,7 @@ pub(crate) fn commit_fixture_fence(
 #[cfg(test)]
 #[path = "primary_fence_write_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "primary_fence_receipt_shape_tests.rs"]
+mod receipt_shape_tests;

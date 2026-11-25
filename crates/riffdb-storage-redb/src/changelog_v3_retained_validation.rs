@@ -45,6 +45,7 @@ pub(crate) struct RetainedHistoryValidation {
     registrations: RegistrationLinksValidation,
     fence: Option<FenceValidation>,
     promotion: PromotionValidation,
+    closed: crate::changelog_v3_roots::ClosedReceiptShapes,
     phase: Phase,
     qualification: Option<u64>,
     initial_pass_complete: bool,
@@ -125,6 +126,7 @@ impl RetainedHistoryValidation {
             registrations,
             fence,
             promotion: PromotionValidation::default(),
+            closed: Default::default(),
             // Existing full validation skips ancillary source checks for the
             // exact attached empty history admitted by read_checkpoint_roots.
             phase: if empty { Phase::Done } else { Phase::Receipts },
@@ -462,6 +464,7 @@ impl RetainedHistoryValidation {
             {
                 return Err(corrupt());
             }
+            self.closed.observe(&summary, self.history, &table)?;
             if self.first {
                 summary
                     .validate_terminal_receipt(self.covered)
