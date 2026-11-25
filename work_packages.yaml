@@ -36800,7 +36800,7 @@ work_packages:
     completed_at: '2026-11-24'
     requirements_satisfied:
     - PRT-001
-    evidence: ./scripts/acceptance --wp WP-952; ./scripts/check-catalog-v3-leg (crates/riffdb-storage-redb/tests/promotion_retirement.rs); tests/replication_follower/promoted_restart.rs (offline maintenance after a restored-promotion restart, red before the review fix); the retired join, acknowledgement frame and conversion evidence tests in crates/riffdb-storage-redb/src/maintenance/promotion_retired_join_tests.rs
+    evidence: ./scripts/acceptance --wp WP-952; ./scripts/check-catalog-v3-leg (crates/riffdb-storage-redb/tests/promotion_retirement.rs); tests/replication_follower/promoted_restart.rs (offline maintenance after a restored-promotion restart, red before the review fix); the retired join, acknowledgement frame and conversion evidence tests in crates/riffdb-storage-redb/src/maintenance/promotion_retired_join_tests.rs, on a synthetic control row on both legs; the probe test that needs a committed promotion is a WP-968 deliverable
     decision: Implemented ADR-0379 decisions 2 to 6, 8, 10, 12 and 13 and the storage half of decision 11. StoredPromotionRetirementAdministrationV1 (family 87) on attribution 36 has its registry role, bounds and frozen vectors. The retirement receipt writer is a step for reconcile_committed_promotion, and the pre-cut and post-cut conversion steps serve ADR-0384. Retired discovery and the retired ledger join run at start and at maintenance reopen. RDB-LOG-0307 and the receipt-loss acknowledgement record with its storage method are in place. AuditByRequest inspection and lifecycle reciprocity accept exactly one matching retirement, proven on synthetic rows in a V3 store; the test was red with the validators unextended.
     decisions_taken:
     - The retirement timestamp is the promotion attempt's timestamp; the durable_format writer is unchanged; the ReconciledPromotion open mode is kept.
@@ -37895,6 +37895,7 @@ work_packages:
   - Both demotion cutovers on revision-2 records, with real daemons that switch over, demote and re-attach on the V3 leg (CVT-003's demote and re-attach clause).
   - The retirement record accepted for a V3 lineage, with frozen vectors unchanged.
   - Real-daemon promotion, promoted-restart and online-migration tests passing on the V3 leg, including retirement as the last step, crash around it, restart with and without the ledger and a same-operation re-apply on primary and follower.
+  - "Ported from WP-952 on 2026-11-24: retired_join_probe_keeps_an_existing_committed_join, which asserts that join_retired_promotion and acknowledge_promotion_receipt_loss (NoRetiredPromotion) on a store holding a committed, unretired promotion take no join and keep that promotion's reconciliation, run on a real V3 promotion on both legs."
   - An empty V3 pending list.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-968

@@ -1,14 +1,31 @@
-//! The retired ledger join's receipt matrix and the receipt-loss
-//! acknowledgement frame (ADR-0379 decisions 8 and 11), driven on the
-//! exclusive owner without a catalog V3 promotion: the join reads only the
-//! external ledger and the acknowledgement beside it.
+//! The retired ledger join's receipt matrix, the receipt-loss acknowledgement
+//! frame and the conversion's receipt evidence (ADR-0379 decisions 8, 11 and
+//! 13). These read only the external ledger and the acknowledgement beside
+//! it, so the retired promotion is a synthetic control row planted in a
+//! genuine store of either test leg and handed to `join_retired` as
+//! discovered, with its `Succeeded` receipt written to the ledger directly.
 // req: REP-005, REC-001
 use super::*;
 use riffdb_storage_api::proto_codec::encode_promotion_administration;
 use riffdb_storage_api::{PromotionReceiptEvidenceV1, StoredPromotionRetirementAdministrationV1};
 
-/// A committed, reconciled promotion whose ledger receipt is `Succeeded`, and
-/// the exact retirement of its control row at the observed tail.
+/// `attempt` advanced through the committed phases to `Succeeded`.
+fn succeeded(attempt: &ReplicationPromotionReceiptV1) -> ReplicationPromotionReceiptV1 {
+    let mut receipt = attempt.clone();
+    for phase in [
+        ReplicationPromotionPhaseV1::CutoverCommitted,
+        ReplicationPromotionPhaseV1::Validated,
+        ReplicationPromotionPhaseV1::Succeeded,
+    ] {
+        receipt
+            .advance(ReplicationPromotionStepV1::Phase(phase))
+            .unwrap();
+    }
+    receipt
+}
+
+/// A promotion's control row in a genuine store, its `Succeeded` ledger
+/// receipt, and the exact retirement of that control row.
 fn retired(
     scope: &crate::test_path::ScopedDirectory,
 ) -> (
@@ -16,9 +33,33 @@ fn retired(
     StoredPromotionAdministrationV1,
     StoredPromotionRetirementAdministrationV1,
 ) {
-    let (path, mut owner, record, _) = fixture(scope);
-    owner.apply_promotion_cutover(&record).unwrap();
-    drop(reconcile(&mut owner, &record).unwrap());
+    let path = scope.join("source.redb");
+    {
+        let mut store = crate::RedbStore::open(&path).unwrap();
+        let id = DatabaseId::from_unix_milliseconds_and_random(1234, [3; 10]).unwrap();
+        crate::initialize_projection_source_database_fixture(&mut store, id).unwrap();
+    }
+    crate::stamp_history_incarnation(&path, 3).unwrap();
+    let record = crate::plant_promotion_retirement_fixture(
+        &path,
+        crate::PromotionRetirementPlantFixture::None,
+    )
+    .unwrap();
+    let mut owner =
+        RedbMaintenanceStorage::open_for_promotion_recovery(&path, scope.join("backups")).unwrap();
+    let attempt = record.attempt();
+    owner
+        .persist_promotion_receipt(&ReplicationPromotionReceiptV1::attempted(
+            attempt.request(),
+            attempt.request_id(),
+            attempt.principal().clone(),
+            attempt.approval_id().cloned(),
+            attempt.timestamp(),
+        ))
+        .unwrap();
+    owner
+        .persist_promotion_receipt(&succeeded(attempt))
+        .unwrap();
     let observed = {
         let database = redb::Database::open(&path).unwrap();
         let read = database.begin_read().unwrap();
@@ -125,6 +166,11 @@ fn retired_join_reports_present_missing_and_acknowledged_receipts() {
 fn retired_join_refuses_a_contradictory_receipt_and_revokes_the_join() {
     let scope = crate::test_path::ScopedDirectory::new("retired-join-contradiction");
     let (mut owner, record, retirement) = retired(&scope);
+    assert!(
+        owner.reconcile().is_err(),
+        "a Succeeded receipt with no join fences"
+    );
+    owner.join_retired(promotion(&record, &retirement)).unwrap();
     assert!(owner.reconcile().is_ok());
     let later = riffdb_types::Timestamp::new(
         retirement.timestamp().seconds() + 1,
@@ -154,22 +200,6 @@ fn retired_join_refuses_a_contradictory_receipt_and_revokes_the_join() {
             .is_err()
     );
     assert!(owner.reconcile().is_err());
-}
-
-#[test]
-fn retired_join_probe_keeps_an_existing_committed_join() {
-    let scope = crate::test_path::ScopedDirectory::new("retired-join-keeps");
-    let (mut owner, _, _) = retired(&scope);
-    assert!(owner.reconcile().is_ok());
-    // The store holds an unretired promotion: the probe takes no join and
-    // must leave the committed promotion's reconciliation in place.
-    assert!(owner.join_retired_promotion().unwrap().is_none());
-    assert!(owner.reconcile().is_ok());
-    assert_eq!(
-        owner.acknowledge_promotion_receipt_loss().unwrap(),
-        PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion
-    );
-    assert!(owner.reconcile().is_ok());
 }
 
 #[test]
