@@ -39724,3 +39724,30 @@ work_packages:
   human_review_triggers:
   - A valid fenced or promoted store is refused.
   - The fence record format or attribution set changes.
+- id: WP-997
+  name: Bind replication role state to one store per data directory
+  tier: guarantee
+  depends_on: [WP-968]
+  objective: ADR-0353 decision 1 persists runtime role transitions in <data_dir>/replication-role-state-v1.json, which assumes one daemon and one store per data directory. Nothing enforces that. role_state_path is keyed only by the alias in the database file's directory, and load_verified_role_state checks schema, alias and CRC only, so two daemons whose database files share a directory silently read and overwrite each other's role. The WP-968 review found this on 2026-11-25 when a switchover drill broke. Make the daemon fail closed on that layout using standard practice, an exclusive data-directory lock or a role state bound to its store's identity, so a role state written for another store is never applied. Prefer a fix inside ADR-0353 decision 1. If the role-state format must change, stop and request a record.
+  requirements: []
+  required_adrs: [ADR-0353]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/**
+  - tests/**
+  - docs/**
+  deliverables:
+  - Startup refuses, with a typed operator error and nothing changed, when another daemon owns the data directory or when the role state belongs to another store.
+  - Real-daemon tests, RED then GREEN, covering two daemons configured over one data directory and a role state copied in from another store.
+  - Handbook note in the operations pages on one store per data directory.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-997
+  - ./scripts/check-catalog-v3-leg
+  - ./scripts/ci-all
+  exit_gate: No daemon applies a role state written by or for another store, and two daemons cannot share a data directory, proven by real-daemon tests on both legs.
+  standing_design_tests:
+    interface_safety: Misconfiguration fails closed at startup; no flag bypasses the check.
+    scale: Constant startup cost.
+  human_review_triggers:
+  - The role-state file format changes.
+  - A valid single-daemon layout, including Helm StatefulSets, is refused.
