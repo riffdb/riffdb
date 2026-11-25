@@ -47,24 +47,76 @@ impl StorageErrorKind {
     }
 }
 
+/// The closed operator remedy an [`StorageErrorKind::IncompatibleFormat`]
+/// refusal names (`ADR-0381` decision 11). It carries no path, alias or
+/// stored value, only which supported procedure brings the store current.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FormatRemedy {
+    /// The store holds a format only the offline storage conversion reads:
+    /// stop the node and rerun `riffdbd --convert-storage <ALIAS>`.
+    ConvertStorage,
+}
+
+impl FormatRemedy {
+    /// Stable symbolic name, for structured logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConvertStorage => "convert_storage",
+        }
+    }
+
+    /// Stable, public-safe operator guidance naming the remedy.
+    #[must_use]
+    pub const fn safe_message(self) -> &'static str {
+        match self {
+            Self::ConvertStorage => {
+                "stop the node and rerun the offline storage conversion: riffdbd --convert-storage <ALIAS>"
+            }
+        }
+    }
+}
+
 /// A safe failure crossing the semantic storage boundary.
 #[derive(Clone, Eq, PartialEq)]
 pub struct StorageError {
     kind: StorageErrorKind,
     incident_id: Option<IncidentId>,
+    remedy: Option<FormatRemedy>,
 }
 
 impl StorageError {
     /// Constructs a closed storage failure with optional opaque correlation.
     #[must_use]
     pub const fn new(kind: StorageErrorKind, incident_id: Option<IncidentId>) -> Self {
-        Self { kind, incident_id }
+        Self {
+            kind,
+            incident_id,
+            remedy: None,
+        }
+    }
+
+    /// An [`StorageErrorKind::IncompatibleFormat`] refusal naming the closed
+    /// remedy that makes the store readable again.
+    #[must_use]
+    pub const fn incompatible_format(remedy: FormatRemedy) -> Self {
+        Self {
+            kind: StorageErrorKind::IncompatibleFormat,
+            incident_id: None,
+            remedy: Some(remedy),
+        }
     }
 
     /// Returns the closed failure kind.
     #[must_use]
     pub const fn kind(&self) -> StorageErrorKind {
         self.kind
+    }
+
+    /// The operator remedy an incompatible-format refusal names, if any.
+    #[must_use]
+    pub const fn remedy(&self) -> Option<FormatRemedy> {
+        self.remedy
     }
 
     /// Returns the optional opaque incident identity.
@@ -80,6 +132,7 @@ impl fmt::Debug for StorageError {
             .debug_struct("StorageError")
             .field("kind", &self.kind)
             .field("incident_id", &self.incident_id)
+            .field("remedy", &self.remedy)
             .finish()
     }
 }
@@ -87,6 +140,9 @@ impl fmt::Debug for StorageError {
 impl fmt::Display for StorageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.kind.safe_message())?;
+        if let Some(remedy) = self.remedy {
+            write!(formatter, "; {}", remedy.safe_message())?;
+        }
         if let Some(incident_id) = self.incident_id {
             write!(formatter, " (incident {incident_id})")?;
         }

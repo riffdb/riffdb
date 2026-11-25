@@ -209,11 +209,10 @@ pub(crate) fn saga_row_format_from_meta(
 
 /// Maps a saga row decode failure. An old-format row on a catalog V3 store is
 /// the typed `IncompatibleFormat`, never "not a saga" (`ADR-0381` decision
-/// 11); [`SagaInstanceErrorV1::LegacyFormatRequiresConversion`] names the
-/// offline conversion.
+/// 11), and it names the offline conversion as its closed remedy.
 fn saga_decode_error(error: SagaInstanceErrorV1) -> StorageError {
     if error == SagaInstanceErrorV1::LegacyFormatRequiresConversion {
-        storage_error(StorageErrorKind::IncompatibleFormat)
+        StorageError::incompatible_format(riffdb_storage_api::FormatRemedy::ConvertStorage)
     } else {
         storage_error(StorageErrorKind::CorruptData)
     }

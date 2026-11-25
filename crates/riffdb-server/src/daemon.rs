@@ -598,10 +598,20 @@ pub fn riffdbd_main() -> ExitCode {
             // it leaks nothing the lifecycle kind does not already.
             if let DaemonError::Startup(ref startup) = error {
                 match startup {
-                    RedbStartupError::Storage(storage) => eprintln!(
-                        "riffdbd startup validation refused the database class={:?}",
-                        storage.kind()
-                    ),
+                    // A closed remedy (`ADR-0381` decision 11) names only the
+                    // supported procedure, never a path, alias or stored value.
+                    RedbStartupError::Storage(storage) => match storage.remedy() {
+                        Some(remedy) => eprintln!(
+                            "riffdbd startup validation refused the database class={:?} remedy={}: {}",
+                            storage.kind(),
+                            remedy.as_str(),
+                            remedy.safe_message()
+                        ),
+                        None => eprintln!(
+                            "riffdbd startup validation refused the database class={:?}",
+                            storage.kind()
+                        ),
+                    },
                     RedbStartupError::Integrity(reason) => eprintln!(
                         "riffdbd startup validation refused the database integrity={reason:?}"
                     ),
@@ -672,6 +682,9 @@ fn test_failure_evidence(error: &DaemonError) -> String {
         DaemonError::Startup(RedbStartupError::Storage(storage)) => {
             use std::fmt::Write as _;
             let _ = write!(evidence, " class={:?}", storage.kind());
+            if let Some(remedy) = storage.remedy() {
+                let _ = write!(evidence, " remedy={}", remedy.as_str());
+            }
         }
         DaemonError::Startup(RedbStartupError::Integrity(reason)) => {
             use std::fmt::Write as _;

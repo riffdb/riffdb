@@ -1,12 +1,14 @@
 //! `ADR-0381` decision 11 at the store boundary: on a catalog V3 store an
 //! old-format saga row, an old-format journal saga frame, and any `.sagalog`
-//! are each the typed `IncompatibleFormat` naming the offline conversion,
-//! never "not a saga" and never silently skipped.
+//! are each the typed `IncompatibleFormat` carrying the closed remedy
+//! `FormatRemedy::ConvertStorage`, which names the offline conversion
+//! (`riffdbd --convert-storage`); never "not a saga" and never silently skipped.
 // req: SGC-011
 
 use super::*;
 use riffdb_storage_api::{
-    SagaAdmissionStorageOutcomeV1, SagaCoordinationRepository, StorageErrorKind,
+    FormatRemedy, SagaAdmissionStorageOutcomeV1, SagaCoordinationRepository, StorageError,
+    StorageErrorKind,
 };
 
 const FRAME_PATH: &str = "RIFFDB_SAGA_OLD_FORMAT_FRAME_PATH";
@@ -17,10 +19,23 @@ fn saga() -> riffdb_types::StoredSagaInstanceV2 {
     super::saga_journal::saga_instance(riffdb_types::SagaRevision::first())
 }
 
+/// The refusal every old saga format on a catalog V3 store must give.
+const CONVERT_STORAGE: Option<(StorageErrorKind, Option<FormatRemedy>)> = Some((
+    StorageErrorKind::IncompatibleFormat,
+    Some(FormatRemedy::ConvertStorage),
+));
+
 /// Opens `path` through the production startup path (structural evidence,
 /// catalog validation, activation) and reads `saga_id`, returning the first
-/// refusal.
-fn open_refusal(path: &Path, saga_id: riffdb_types::SagaId) -> Option<StorageErrorKind> {
+/// refusal's kind and remedy.
+fn open_refusal(
+    path: &Path,
+    saga_id: riffdb_types::SagaId,
+) -> Option<(StorageErrorKind, Option<FormatRemedy>)> {
+    open_error(path, saga_id).map(|error| (error.kind(), error.remedy()))
+}
+
+fn open_error(path: &Path, saga_id: riffdb_types::SagaId) -> Option<StorageError> {
     let digest_key = DigestKeyId::new(1).expect("digest key ID");
     let inputs = StartupValidationInputs::new(
         Timestamp::new(1_700_000_000, 0).expect("startup timestamp"),
@@ -31,11 +46,11 @@ fn open_refusal(path: &Path, saga_id: riffdb_types::SagaId) -> Option<StorageErr
     );
     let store = match RedbStore::open(path) {
         Ok(store) => store,
-        Err(error) => return Some(error.kind()),
+        Err(error) => return Some(error),
     };
     let mut session = match store.begin_structural_evidence(inputs) {
         Ok(session) => session,
-        Err(error) => return Some(error.kind()),
+        Err(error) => return Some(error),
     };
     let limit = EvidencePageLimit::new(64).expect("page limit");
     let mut cursor =
@@ -44,7 +59,7 @@ fn open_refusal(path: &Path, saga_id: riffdb_types::SagaId) -> Option<StorageErr
         match session.read_structural_evidence(cursor, limit) {
             Ok(StructuralEvidencePage::Page { next, .. }) => cursor = next,
             Ok(StructuralEvidencePage::ExactEnd(end)) => break end,
-            Err(error) => return Some(error.kind()),
+            Err(error) => return Some(error),
         }
     };
     let (_, historical) = validate_catalog_history(&mut session)
@@ -55,17 +70,17 @@ fn open_refusal(path: &Path, saga_id: riffdb_types::SagaId) -> Option<StorageErr
         Ok(StructuralOpenOutcome::MigrationRequired(_)) => {
             panic!("a current catalog V3 store needs no index migration")
         }
-        Err(error) => return Some(error.kind()),
+        Err(error) => return Some(error),
     };
     let (_, _, _, dormant) = opened.into_parts();
     let ports = match dormant.into_operational_after_catalog_validation() {
         Ok(ports) => ports,
-        Err(error) => return Some(error.kind()),
+        Err(error) => return Some(error),
     };
     if let Err(error) = ports.wait_for_exact_locator_fixture_completion() {
-        return Some(error.kind());
+        return Some(error);
     }
-    ports.read_saga(saga_id).err().map(|error| error.kind())
+    ports.read_saga(saga_id).err()
 }
 
 /// The stored saga row bytes, read straight from the engine.
@@ -112,7 +127,7 @@ fn an_old_format_saga_row_on_a_catalog_v3_store_is_the_typed_format_error() {
     assert!(!contains(&row, b"riffdb.saga.instance/v2"));
     assert_eq!(
         open_refusal(&path.0, saga.saga_id()),
-        Some(StorageErrorKind::IncompatibleFormat),
+        CONVERT_STORAGE,
         "a V1 row on a catalog V3 store names the offline conversion"
     );
 }
@@ -156,7 +171,7 @@ fn an_old_format_journal_saga_frame_on_a_catalog_v3_store_is_the_typed_format_er
     );
     assert_eq!(
         open_refusal(&path.0, saga.saga_id()),
-        Some(StorageErrorKind::IncompatibleFormat),
+        CONVERT_STORAGE,
         "replaying a V1 saga frame on a catalog V3 store names the offline conversion"
     );
 }
@@ -171,7 +186,16 @@ fn a_sagalog_beside_a_catalog_v3_store_is_the_typed_format_error() {
     std::fs::write(PathBuf::from(log), b"RDBSAGA1").unwrap();
     assert_eq!(
         open_refusal(&path.0, saga().saga_id()),
-        Some(StorageErrorKind::IncompatibleFormat),
+        CONVERT_STORAGE,
         "a .sagalog on a catalog V3 store names the offline conversion"
     );
+    // The operator-facing text names the conversion and nothing stored.
+    let refusal = open_error(&path.0, saga().saga_id())
+        .expect("refused")
+        .to_string();
+    assert!(
+        refusal.contains("riffdbd --convert-storage <ALIAS>"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains(".sagalog"), "{refusal}");
 }

@@ -93,6 +93,21 @@ Internal sources and panic details remain in bounded structured tracing with an
 incident ID. A public response may carry that incident ID for correlation, but
 never a storage error, peer-controlled raw text, credential, or backtrace.
 
+## Storage format refusals
+
+A daemon that finds stored data in a format it does not read refuses with the
+closed storage class `IncompatibleFormat`. When a supported procedure makes the
+store readable, the refusal also carries a closed remedy. The startup line and
+the structured `failure` log event (`class`, `remedy` and `fix` attributes)
+name it, with no path, alias or stored value.
+
+| Remedy | Raised for | Operator action |
+|---|---|---|
+| `convert_storage` | A V1 saga row, a V1 saga journal frame, or a `.sagalog` file on a catalog V3 store (`ADR-0381`). | Stop the node and rerun `riffdbd --convert-storage <ALIAS>`. See [Upgrade and Removal](../upgrade-removal.md). |
+
+An `IncompatibleFormat` refusal without a remedy has no in-place repair; see
+[Upgrade and Removal](../upgrade-removal.md) for supported formats.
+
 ## Unknown outcome
 
 `OutcomeUnknown` means bounded retry and outcome resolution could not establish

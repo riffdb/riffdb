@@ -389,6 +389,10 @@ impl OperationalEvent<'_> {
                     error
                 {
                     attributes["class"] = json!(format!("{:?}", source.kind()));
+                    if let Some(remedy) = source.remedy() {
+                        attributes["remedy"] = json!(remedy.as_str());
+                        attributes["fix"] = json!(remedy.safe_message());
+                    }
                 }
                 if let DaemonError::Startup(crate::startup::RedbStartupError::Format(refusal)) =
                     error

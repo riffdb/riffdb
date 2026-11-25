@@ -36931,8 +36931,10 @@ work_packages:
       revoked-capability cancel that reaches Compensated and lets retire-before succeed.
       tests/storage_recovery/v3_saga_compensation_crash.rs cuts a pinned compensating
       commit and an abandon at every engine and journal crash point.
-      tests/storage_recovery/v3_saga_old_format.rs gives the typed IncompatibleFormat for
-      a V1 saga row, a V1 saga journal frame and a .sagalog on a catalog V3 store, and
+      tests/storage_recovery/v3_saga_old_format.rs gives the typed IncompatibleFormat
+      with the closed remedy FormatRemedy::ConvertStorage, whose operator text names
+      riffdbd --convert-storage, for a V1 saga row, a V1 saga journal frame and a
+      .sagalog on a catalog V3 store (each RED with the remedy removed), and
       tests/storage_recovery/v3_saga_capsule_catalog.rs refuses the V8 capsule on a
       catalog V2 store (RED with the guard disabled). crates/riffdb-storage-redb/tests/
       architecture.rs proves SGC-006 on the store side. The capability table is written
@@ -36970,9 +36972,7 @@ work_packages:
       outcome_not_success).
     known_limitations: AuthorityUnderivable is reachable only through the WP-976 offline
       conversion, so its proof is the golden row and the conversion unit tests here; WP-976
-      proves the registered conversion. The IncompatibleFormat refusal of an old saga
-      format is the storage error kind alone; the operator remedy is documented in
-      docs/upgrade-removal.md. Adding the three durable identities changes the record
+      proves the registered conversion. Adding the three durable identities changes the record
       registry digest, so the catalog V2 journal frame golden changes in its history hash
       and checksum only.
 - id: WP-955
