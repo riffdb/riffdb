@@ -421,13 +421,17 @@ pub(crate) fn retirement_receipt(
 
 /// The closed shape of attribution `PromotionRetirement` (ADR-0379 decision 3),
 /// checked for every such retained receipt whether or not the audit walk meets
-/// a retirement row: its Audit put decodes as a retirement and its mutations
-/// are exactly that retirement's canonical receipt mutations. A retirement of
-/// the retained lineage is also bound exactly as its canonical receipt.
+/// a retirement row: its Audit put decodes as a retirement, and the receipt is
+/// exactly that retirement's canonical receipt carried in the retained chain's
+/// incarnation. A retirement of an earlier epoch (a switchover and back keeps
+/// the incarnation) or of an earlier incarnation's promotion differs from its
+/// canonical receipt in no other field, and no retirement is of a later
+/// incarnation than the chain's. Returns the retired lineage, by which the
+/// retained walk orders receipts.
 pub(crate) fn validate_retirement_receipt(
     receipt: &AuthoritativeTransactionV3,
     retained: ChangelogHistoryStateV3,
-) -> Result<(), StorageError> {
+) -> Result<riffdb_storage_api::ChangelogLineageV3, StorageError> {
     if receipt.attribution() != ChangelogAttributionV3::PromotionRetirement {
         return Err(corrupt());
     }
@@ -442,15 +446,25 @@ pub(crate) fn validate_retirement_receipt(
     let decoded = decode_promotion_retirement_administration_v1(put.value().ok_or_else(corrupt)?)
         .map_err(|_| corrupt())?;
     let record = decoded.value();
-    let expected = retirement_receipt(record)?;
-    if receipt.mutations() != expected.mutations()
-        || (record.lineage() == retained.lineage()
-            && receipt.encode().map_err(|_| corrupt())?
-                != expected.encode().map_err(|_| corrupt())?)
-    {
+    let lineage = record.lineage();
+    if lineage.history_incarnation() > retained.lineage().history_incarnation() {
         return Err(corrupt());
     }
-    Ok(())
+    let canonical = retirement_receipt(record)?;
+    let expected = AuthoritativeTransactionV3::new_for_catalog(
+        AuthoritativeTransactionBindingV3 {
+            history_incarnation: retained.lineage().history_incarnation(),
+            ..canonical.binding()
+        },
+        ChangelogAttributionV3::PromotionRetirement,
+        canonical.mutations().to_vec(),
+        lineage.catalog_digest(),
+    )
+    .map_err(|_| corrupt())?;
+    if receipt.encode().map_err(|_| corrupt())? != expected.encode().map_err(|_| corrupt())? {
+        return Err(corrupt());
+    }
+    Ok(lineage)
 }
 
 /// Encodes the canonical `AuthoritativeTransactionV3` anchor receipt and point

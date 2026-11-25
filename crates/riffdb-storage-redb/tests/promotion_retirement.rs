@@ -76,7 +76,13 @@ fn planted(root: &TestRoot, plant: Plant) -> PathBuf {
             DatabaseInitializationResult::Installed(id) if id == database_id
         ));
     }
-    riffdb_storage_redb::stamp_history_incarnation(&path, 3)
+    // Two planted promotions come from two earlier incarnations.
+    let incarnation = if plant == Plant::TwoPromotionsExact {
+        4
+    } else {
+        3
+    };
+    riffdb_storage_redb::stamp_history_incarnation(&path, incarnation)
         .expect("a later incarnation, under which the promotion is historical");
     riffdb_storage_redb::plant_promotion_retirement_fixture(&path, plant)
         .expect("plant the synthetic promotion and its retirement rows");
@@ -135,7 +141,9 @@ fn scrub_passes(path: &Path) -> bool {
 // req: PRT-001
 #[test]
 fn exactly_one_matching_retirement_after_the_succeeded_audit_is_accepted() {
-    for plant in [Plant::None, Plant::Exact] {
+    // TwoPromotionsExact: a lossless switchover keeps the incarnation, so one
+    // retained chain can hold several promotions' retirements, one each.
+    for plant in [Plant::None, Plant::Exact, Plant::TwoPromotionsExact] {
         let root = TestRoot::new("accepted");
         let path = planted(&root, plant);
         assert_eq!(

@@ -356,19 +356,28 @@ pub(crate) fn validate_retained_rows(
     )
     .map_err(|_| corrupt())?;
     let mut first = true;
-    // One promotion per lineage, so at most one retirement receipt in its
-    // retained history (ADR-0379 decision 3); its closed shape is checked
-    // after the chain.
-    let mut retirement: Option<riffdb_storage_api::ChangelogTransactionSequence> = None;
+    // Each attribution-36 receipt has its closed shape checked as the walk
+    // meets it (ADR-0379 decision 3), and is ordered by the lineage it retires.
+    let mut retirements = RetirementLineages::default();
     let mut note_retirement =
         |summary: &crate::changelog_v3::ValidatedReceiptSummaryV3| -> Result<(), StorageError> {
             if summary.attribution()
-                == riffdb_storage_api::ChangelogAttributionV3::PromotionRetirement
-                && retirement.replace(summary.binding().sequence).is_some()
+                != riffdb_storage_api::ChangelogAttributionV3::PromotionRetirement
             {
+                return Ok(());
+            }
+            let row = table
+                .get(summary.binding().sequence.get().to_be_bytes().as_slice())
+                .map_err(precommit_storage_error)?
+                .ok_or_else(corrupt)?;
+            let bytes = crate::history_stub::resolve_history_value(row.value())?;
+            let receipt = riffdb_storage_api::AuthoritativeTransactionV3::decode(&bytes)
+                .map_err(|_| corrupt())?;
+            let retired = crate::promotion_cutover::validate_retirement_receipt(&receipt, history)?;
+            if retired.database_id() != history.lineage().database_id() {
                 return Err(corrupt());
             }
-            Ok(())
+            retirements.observe(retired)
         };
     #[cfg(all(unix, not(test)))]
     {
@@ -514,17 +523,32 @@ pub(crate) fn validate_retained_rows(
     if first || covered != history {
         return Err(corrupt());
     }
-    if let Some(sequence) = retirement {
-        let row = table
-            .get(sequence.get().to_be_bytes().as_slice())
-            .map_err(precommit_storage_error)?
-            .ok_or_else(corrupt)?;
-        let bytes = crate::history_stub::resolve_history_value(row.value())?;
-        let receipt = riffdb_storage_api::AuthoritativeTransactionV3::decode(&bytes)
-            .map_err(|_| corrupt())?;
-        crate::promotion_cutover::validate_retirement_receipt(&receipt, history)?;
-    }
     validate_source_holds(holds, history, table)
+}
+
+/// The retirement receipts of one retained chain, at most one per retired
+/// lineage. A lossless switchover keeps the incarnation and retirements
+/// replicate as history (ADR-0379 decision 7), so one chain can hold several
+/// promotions' retirements; each promotion raises the epoch, so each retires
+/// a later lineage than the one before it. Fixed-size state for any chain.
+#[derive(Default)]
+pub(crate) struct RetirementLineages(Option<(u64, u64)>);
+
+impl RetirementLineages {
+    pub(crate) fn observe(
+        &mut self,
+        retired: riffdb_storage_api::ChangelogLineageV3,
+    ) -> Result<(), StorageError> {
+        let key = (
+            retired.history_incarnation(),
+            retired.leadership_epoch().get(),
+        );
+        if self.0.is_some_and(|last| last >= key) {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        self.0 = Some(key);
+        Ok(())
+    }
 }
 
 /// Full-validation-only, bounded source population from the SAME read pin as

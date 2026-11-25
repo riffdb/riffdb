@@ -52,6 +52,11 @@ pub enum PromotionRetirementPlantFixture {
     OtherDigest,
     /// The exact retirement followed by a second retirement of the same row.
     Second,
+    /// The exact retirement, then a promotion of the following incarnation
+    /// with its own exact retirement: one retained chain holding several
+    /// promotions' retirements, as a switchover and back leaves it. Needs a
+    /// store at incarnation 4 or later.
+    TwoPromotionsExact,
     /// No retirement, but one ordinary service audit row committed under the
     /// closed retirement attribution.
     ServiceAuditUnderRetirementAttribution,
@@ -88,46 +93,16 @@ pub fn plant_promotion_retirement_fixture(
     {
         return Err(invalid());
     }
-    let control = synthetic_control(history)?;
-    let encoded_control = encode_promotion_administration(&control).map_err(codec_error)?;
-    let mut puts = vec![(
-        N::Audit,
-        crate::keys::encode_audit_key(control.administration_sequence()).to_vec(),
-        encoded_control.as_bytes().to_vec(),
-    )];
-    for row in control.service_audits().map_err(|_| invalid())? {
-        puts.push((
-            N::Audit,
-            crate::keys::encode_audit_key(row.administration_sequence()).to_vec(),
-            encode_service_audit_record_v3(&row)
-                .map_err(codec_error)?
-                .as_bytes()
-                .to_vec(),
-        ));
-        puts.push((
-            N::AuditByRequest,
-            crate::keys::encode_audit_by_request_key(
-                row.request_id(),
-                row.administration_sequence(),
-            )
-            .to_vec(),
-            encode_service_audit_request_index_v1(StoredServiceAuditRequestIndexV1::new(
-                row.request_id(),
-                row.administration_sequence(),
-            ))
-            .map_err(codec_error)?
-            .as_bytes()
-            .to_vec(),
-        ));
-    }
-    let history = commit_rows(
-        &database,
-        history,
-        ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
-        &puts,
-        control.covered_frontier(),
-        true,
-    )?;
+    // A catalog V2 promotion publishes at the next incarnation, so the
+    // promotion of `back` incarnations before the store's is historical for
+    // `back` of at least 2.
+    let back = if plant == PromotionRetirementPlantFixture::TwoPromotionsExact {
+        3
+    } else {
+        2
+    };
+    let (control, encoded_control, history) =
+        plant_control(&database, history, synthetic_control(history, back, 0)?)?;
     let exact = StoredPromotionRetirementAdministrationV1::for_control(
         &control,
         encoded_control.as_bytes(),
@@ -135,6 +110,22 @@ pub fn plant_promotion_retirement_fixture(
         PromotionReceiptEvidenceV1::Joined,
     )
     .map_err(|_| invalid())?;
+    if plant == PromotionRetirementPlantFixture::TwoPromotionsExact {
+        // The next incarnation promoted again; both promotions' retirements
+        // stay in this one retained chain.
+        let history = commit_retirement(&database, history, &exact, true)?;
+        let (later, encoded_later, history) =
+            plant_control(&database, history, synthetic_control(history, 2, 0x10)?)?;
+        let retirement = StoredPromotionRetirementAdministrationV1::for_control(
+            &later,
+            encoded_later.as_bytes(),
+            history.tail(),
+            PromotionReceiptEvidenceV1::Joined,
+        )
+        .map_err(|_| invalid())?;
+        commit_retirement(&database, history, &retirement, true)?;
+        return Ok(control);
+    }
     let control_digest =
         StoredPromotionRetirementAdministrationV1::control_digest(encoded_control.as_bytes());
     let altered = |lineage: ChangelogLineageV3, control_sequence, digest| {
@@ -154,7 +145,8 @@ pub fn plant_promotion_retirement_fixture(
     let retirements = match plant {
         PromotionRetirementPlantFixture::None
         | PromotionRetirementPlantFixture::ServiceAuditUnderRetirementAttribution => Vec::new(),
-        PromotionRetirementPlantFixture::Exact => vec![exact],
+        PromotionRetirementPlantFixture::Exact
+        | PromotionRetirementPlantFixture::TwoPromotionsExact => vec![exact],
         PromotionRetirementPlantFixture::OtherLineage => {
             let lineage = exact.lineage();
             vec![altered(
@@ -267,10 +259,70 @@ pub fn plant_promotion_retirement_fixture(
     Ok(control)
 }
 
-/// A catalog V2 promotion of this database, published one epoch above the
-/// store's lineage, whose audits follow the store's administration head.
+/// Commits `control`'s rows and its service audits with their request index
+/// as one receipt at the tail.
+fn plant_control(
+    database: &Database,
+    history: ChangelogHistoryStateV3,
+    control: StoredPromotionAdministrationV1,
+) -> Result<
+    (
+        StoredPromotionAdministrationV1,
+        CanonicalStoredEnvelopeV1,
+        ChangelogHistoryStateV3,
+    ),
+    StorageError,
+> {
+    let encoded_control = encode_promotion_administration(&control).map_err(codec_error)?;
+    let mut puts = vec![(
+        N::Audit,
+        crate::keys::encode_audit_key(control.administration_sequence()).to_vec(),
+        encoded_control.as_bytes().to_vec(),
+    )];
+    for row in control.service_audits().map_err(|_| invalid())? {
+        puts.push((
+            N::Audit,
+            crate::keys::encode_audit_key(row.administration_sequence()).to_vec(),
+            encode_service_audit_record_v3(&row)
+                .map_err(codec_error)?
+                .as_bytes()
+                .to_vec(),
+        ));
+        puts.push((
+            N::AuditByRequest,
+            crate::keys::encode_audit_by_request_key(
+                row.request_id(),
+                row.administration_sequence(),
+            )
+            .to_vec(),
+            encode_service_audit_request_index_v1(StoredServiceAuditRequestIndexV1::new(
+                row.request_id(),
+                row.administration_sequence(),
+            ))
+            .map_err(codec_error)?
+            .as_bytes()
+            .to_vec(),
+        ));
+    }
+    let history = commit_rows(
+        database,
+        history,
+        ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+        &puts,
+        control.covered_frontier(),
+        true,
+    )?;
+    Ok((control, encoded_control, history))
+}
+
+/// A catalog V2 promotion of this database from `back` incarnations before
+/// the store's, published one epoch above the store's lineage, whose audits
+/// follow the store's administration head. `ids` distinguishes its operation,
+/// request and fence identities from another planted promotion's.
 fn synthetic_control(
     history: ChangelogHistoryStateV3,
+    back: u64,
+    ids: u8,
 ) -> Result<StoredPromotionAdministrationV1, StorageError> {
     let store = history.lineage();
     let head = history.tail().frontier();
@@ -279,7 +331,7 @@ fn synthetic_control(
         store.database_id(),
         store
             .history_incarnation()
-            .checked_sub(2)
+            .checked_sub(back)
             .filter(|i| *i > 0)
             .ok_or_else(invalid)?,
         store.leadership_epoch(),
@@ -302,15 +354,29 @@ fn synthetic_control(
     };
     let uuid = |last: u8| {
         [
-            0x01, 0x9b, 0xf6, 0xaa, 0xa6, 0x40, 0x7d, 0xe6, 0x89, 0xc9, 0x8a, 0x7f, 0x70, 0xbb,
-            0xbd, last,
+            0x01,
+            0x9b,
+            0xf6,
+            0xaa,
+            0xa6,
+            0x40,
+            0x7d,
+            0xe6,
+            0x89,
+            0xc9,
+            0x8a,
+            0x7f,
+            0x70,
+            0xbb,
+            0xbd,
+            last + ids,
         ]
     };
     let target = ReplicationFollowerAuditTargetV1::new(
         source.database_id(),
         source.history_incarnation(),
         source.leadership_epoch(),
-        ReplicationSourceHoldIdV1::new([0x52; 16]).ok_or_else(invalid)?,
+        ReplicationSourceHoldIdV1::new([0x52 + ids; 16]).ok_or_else(invalid)?,
     )
     .ok_or_else(invalid)?;
     let fence_id = ReplicationFenceOperationId::from_bytes(uuid(0x51)).map_err(|_| invalid())?;
