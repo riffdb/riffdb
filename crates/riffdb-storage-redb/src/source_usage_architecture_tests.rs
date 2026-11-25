@@ -925,7 +925,8 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     (
         // Renewed for `RedbWriteAccess::require_catalog_v3_saga_rows`
         // (ADR-0381): it reads the store's cached saga row format and opens
-        // no write table.
+        // no write table. Renewed again for the conversion host's registry
+        // admission (WP-969), which adds no durable write.
         "store.rs",
         "e79093c4b90a2db05bc703ab89fc3b7cdaa56d8ddec57aa78de1cb695d3493a1",
     ),
