@@ -344,81 +344,25 @@ impl fmt::Debug for SagaStepAuthority {
     }
 }
 
-/// The compensation the server derived for one pending compensating step from
-/// the saga's pinned compiled plan, its start input and its ledger
-/// (`ADR-0381` decision 3). The authorizer compares it with the stored
-/// pending invocation; it is never read from a request.
-#[derive(Clone, Eq, PartialEq)]
-pub struct SagaCompensationDeclaration {
-    command_id: riffdb_types::CommandId,
-    command_plan_hash: riffdb_types::PlanHash,
-    input_bytes: Vec<u8>,
-}
-
-impl SagaCompensationDeclaration {
-    /// Binds the declared compensation command, its plan hash and the input
-    /// derived for it.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn new(
-        command_id: riffdb_types::CommandId,
-        command_plan_hash: riffdb_types::PlanHash,
-        input_bytes: Vec<u8>,
-    ) -> Self {
-        Self {
-            command_id,
-            command_plan_hash,
-            input_bytes,
-        }
-    }
-
-    /// The compensating command the pinned plan declares for the step.
-    #[must_use]
-    pub const fn command_id(&self) -> riffdb_types::CommandId {
-        self.command_id
-    }
-
-    /// The plan hash of that command in the pinned contract version.
-    #[must_use]
-    pub const fn command_plan_hash(&self) -> riffdb_types::PlanHash {
-        self.command_plan_hash
-    }
-
-    /// The canonical input derived from the saga input and ledger outcomes.
-    #[must_use]
-    pub fn input_bytes(&self) -> &[u8] {
-        &self.input_bytes
-    }
-}
-
-impl fmt::Debug for SagaCompensationDeclaration {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("SagaCompensationDeclaration([REDACTED])")
-    }
-}
-
 /// The authority a compensating saga step is checked under (`ADR-0381`
-/// decision 3): only the saga identity and executor fence, and the
-/// server-derived declaration. The authorizer loads the saga row and the
-/// capability pinned on the step it undoes itself; nothing else in this value
-/// is trusted, and no caller can supply or change a pin through it.
+/// decision 3): only the saga identity and executor fence. The authorizer
+/// loads the saga row and the capability pinned on the step it undoes, and
+/// derives the declared compensation from the row's pinned plan, start input
+/// and ledger itself. Nothing else is carried, so no caller can supply a pin
+/// or a declaration through it.
 ///
 /// Distinct from [`SagaStepAuthority`]: it never authorizes a forward step.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SagaCompensationAuthority {
     step_fence: SagaStepFence,
-    declaration: SagaCompensationDeclaration,
 }
 
 impl SagaCompensationAuthority {
-    /// Binds one compensating step attempt to its fence and declaration.
-    #[doc(hidden)]
+    /// Names one compensating step attempt by its fence. The fence grants
+    /// nothing the stored row does not already admit.
     #[must_use]
-    pub const fn new(step_fence: SagaStepFence, declaration: SagaCompensationDeclaration) -> Self {
-        Self {
-            step_fence,
-            declaration,
-        }
+    pub const fn new(step_fence: SagaStepFence) -> Self {
+        Self { step_fence }
     }
 
     /// The durable saga instance identity.
@@ -431,12 +375,6 @@ impl SagaCompensationAuthority {
     #[must_use]
     pub const fn step_fence(&self) -> SagaStepFence {
         self.step_fence
-    }
-
-    /// The server-derived declared compensation.
-    #[must_use]
-    pub const fn declaration(&self) -> &SagaCompensationDeclaration {
-        &self.declaration
     }
 }
 

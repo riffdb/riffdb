@@ -21,6 +21,9 @@ pub(crate) const SAGA_STEP_BARRIER_DIR_ENV: &str = "RIFFDB_TEST_SAGA_STEP_BARRIE
 
 const HOLD_LIMIT: Duration = Duration::from_secs(60);
 
+/// Exit status of a daemon the barrier ended at an armed process cut.
+pub(crate) const CRASH_EXIT_CODE: i32 = 86;
+
 fn publish_marker(dir: &Path, name: &str) {
     let pending = dir.join(format!("{name}.pending"));
     fs::write(&pending, b"1").expect("write pending barrier marker");
@@ -113,6 +116,28 @@ fn observe(dir: &Path, event: &SagaStepProbeEvent) -> SagaStepProbeAction {
                 Some(SagaStepCommandOutcome::Other) | None => "other",
             };
             publish_marker(dir, &format!("result.{step}.{outcome}"));
+            SagaStepProbeAction::Continue
+        }
+        // A process cut: the daemon ends without any shutdown, as a crash
+        // leaves it, once per armed marker.
+        SagaStepTestPoint::CompensatingStepCommitted => {
+            if claim_marker(
+                dir,
+                &format!("crash-after-commit.{step}"),
+                &format!("crashed-after-commit.{step}"),
+            ) {
+                std::process::exit(CRASH_EXIT_CODE);
+            }
+            SagaStepProbeAction::Continue
+        }
+        SagaStepTestPoint::AbandonApplied => {
+            if claim_marker(
+                dir,
+                &format!("crash-after-abandon.{saga_hex}"),
+                &format!("crashed-after-abandon.{saga_hex}"),
+            ) {
+                std::process::exit(CRASH_EXIT_CODE);
+            }
             SagaStepProbeAction::Continue
         }
         SagaStepTestPoint::BlockedStepDrop => {
@@ -246,6 +271,97 @@ impl SagaStepBarrier {
         );
     }
 
+    /// Ends the daemon once the compensating step's command has committed
+    /// and before `AdvanceSagaStep` records it.
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) fn crash_after_compensating_commit(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!(
+                "crash-after-commit.{}",
+                Self::compensating(saga_id, step_index)
+            ),
+        );
+    }
+
+    /// Ends the daemon once an abandon's transition is durable and before
+    /// its terminal audit row is appended.
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) fn crash_after_abandon(&self, saga_id: &str) {
+        publish_marker(
+            &self.dir,
+            &format!("crash-after-abandon.{}", saga_hex_from_uuid(saga_id)),
+        );
+    }
+
+    /// Arms the detached-submission fault for one compensating step: the
+    /// prepared command is withheld and the saga parks `CompensationFailed`
+    /// with `DeniedUnderPin`, as a denial before commit does.
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) fn detach_compensating_step(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!("detach.{}", Self::compensating(saga_id, step_index)),
+        );
+    }
+
+    /// Waits until the compensating step's command was detached.
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) async fn wait_compensating_step_detached(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+    ) -> Result<(), String> {
+        self.wait_for(&format!(
+            "reached-detach.{}",
+            Self::compensating(saga_id, step_index)
+        ))
+        .await
+    }
+
+    /// Submits the detached compensating step command.
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) fn submit_detached_compensating_step(&self, saga_id: &str, step_index: u16) {
+        publish_marker(
+            &self.dir,
+            &format!(
+                "release-detached.{}",
+                Self::compensating(saga_id, step_index)
+            ),
+        );
+    }
+
+    /// Waits until a command of the compensating step reported `outcome`.
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) async fn wait_compensating_step_result(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+        outcome: &str,
+    ) -> Result<(), String> {
+        self.wait_for(&format!(
+            "result.{}.{outcome}",
+            Self::compensating(saga_id, step_index)
+        ))
+        .await
+    }
+
+    /// Whether a command of the compensating step has reported `outcome`.
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) fn compensating_step_reported(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+        outcome: &str,
+    ) -> bool {
+        self.dir
+            .join(format!(
+                "result.{}.{outcome}",
+                Self::compensating(saga_id, step_index)
+            ))
+            .exists()
+    }
+
     /// Arms the detached-submission fault for one forward step: the prepared
     /// command is withheld and the saga is recorded `BlockedAuthority`.
     pub(crate) fn detach_forward_step(&self, saga_id: &str, step_index: u16) {
@@ -289,6 +405,28 @@ impl SagaStepBarrier {
             Self::forward(saga_id, step_index)
         ))
         .await
+    }
+
+    /// Waits until a command of the forward step was refused, by the writer's
+    /// fence recheck (`superseded`) or before it (`other`).
+    #[cfg(riffdb_catalog_v3_leg)]
+    pub(crate) async fn wait_forward_step_refused(
+        &self,
+        saga_id: &str,
+        step_index: u16,
+    ) -> Result<(), String> {
+        let step = Self::forward(saga_id, step_index);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !["superseded", "other"]
+            .iter()
+            .any(|outcome| self.dir.join(format!("result.{step}.{outcome}")).exists())
+        {
+            if Instant::now() >= deadline {
+                return Err(format!("timed out waiting for the refusal of {step}"));
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
     }
 
     /// Whether a command of the forward step has reported `outcome`.

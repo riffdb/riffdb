@@ -1415,6 +1415,17 @@ impl ApplicationInstallationCampaignRepository for SharedRedbOperationalPorts {
 }
 
 impl riffdb_storage_api::SagaCoordinationRepository for SharedRedbOperationalPorts {
+    fn read_command_commit_capability(
+        &self,
+        request_id: riffdb_types::RequestId,
+    ) -> Result<Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>, StorageError> {
+        self.with_saga(|ports| {
+            riffdb_storage_api::SagaCoordinationRepository::read_command_commit_capability(
+                ports, request_id,
+            )
+        })
+    }
+
     fn admit_or_get_saga(
         &self,
         instance: &riffdb_types::StoredSagaInstanceV2,

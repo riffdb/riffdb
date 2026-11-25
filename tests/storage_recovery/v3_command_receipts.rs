@@ -7,11 +7,17 @@ mod archive_sink_crash;
 mod prefix_predecessors;
 #[path = "v3_private_archive_prefix.rs"]
 mod private_archive_prefix;
+#[cfg(not(riffdb_catalog_v3_leg))]
+#[path = "v3_saga_capsule_catalog.rs"]
+mod saga_capsule_catalog;
 #[cfg(riffdb_catalog_v3_leg)]
 #[path = "v3_saga_compensation_crash.rs"]
 mod saga_compensation_crash;
 #[path = "v3_saga_journal.rs"]
 mod saga_journal;
+#[cfg(riffdb_catalog_v3_leg)]
+#[path = "v3_saga_old_format.rs"]
+mod saga_old_format;
 #[path = "v3_saga_step_fence.rs"]
 mod saga_step_fence;
 

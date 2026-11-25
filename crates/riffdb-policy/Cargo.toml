@@ -14,6 +14,7 @@ test-fixtures = []
 riffdb-observability = { version = "0.2.5", path = "../riffdb-observability", default-features = false }
 riffdb-auth = { version = "0.2.5", path = "../riffdb-auth", default-features = false }
 riffdb-contract-ir = { version = "0.2.5", path = "../riffdb-contract-ir", default-features = false }
+riffdb-invariant = { version = "0.2.5", path = "../riffdb-invariant", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 
 [dev-dependencies]

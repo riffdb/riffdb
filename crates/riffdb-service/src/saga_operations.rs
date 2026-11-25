@@ -1,6 +1,5 @@
 //! Fenced multi-step durable saga orchestration and step recovery (`ADR-0334`).
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,14 +11,14 @@ use riffdb_commit::{
     CommandIdempotencyPlanSelection,
 };
 use riffdb_contract_ir::{
-    BindingId, ExecutionClass, ExprId, FieldSchema, OutcomeSchema, RecordSchema, RecordTypeRef,
-    RoleSchemaV1, SagaBranchTransitionV1, SagaCommandCallPlanV1, SagaOutcomeEffectClassV1,
-    SagaPlanV1, SagaTerminalOutcomePlanV1, ValueType, ValueTypeTag, saga_step_outcome_field_id,
+    ExecutionClass, ExprId, FieldSchema, OutcomeSchema, RecordSchema, RecordTypeRef, RoleSchemaV1,
+    SagaBranchTransitionV1, SagaCommandCallPlanV1, SagaOutcomeEffectClassV1, SagaPlanV1,
+    SagaTerminalOutcomePlanV1, ValueType,
 };
 use riffdb_errors::{
     PublicError, ValidationCode, ValidationIssue, ValidationIssues, ValidationPath,
 };
-use riffdb_invariant::{ExpressionValueSource, derive_input_command_facts, evaluate_expression};
+use riffdb_invariant::derive_input_command_facts;
 use riffdb_policy::{CommandExecutionClass, Decision, OperationRequest, UntrustedInvocationClaims};
 use riffdb_types::{
     CanonicalRecord, CanonicalString, CanonicalValue, CommandId, CommittedSagaStepRecordV1,
@@ -29,9 +28,8 @@ use riffdb_types::{
     SagaRetainedAuthorityV1, SagaRevision, SagaRowFormatV1, SagaStepDirectionV1,
     SagaStepEffectDispositionV1, SagaStepFence, SagaTerminalOutcomeRecordV1, ServiceIngressKindV1,
     ServiceOperationV1, StoredSagaInstancePartsV2, StoredSagaInstanceV2, Timestamp,
-    compute_saga_partition_hash, decode_canonical_value, derive_saga_step_idempotency_key,
-    derive_saga_step_idempotency_uuid, encode_canonical_command_input, encode_canonical_record,
-    format_saga_delegated_actor_id,
+    compute_saga_partition_hash, decode_canonical_value, derive_saga_step_idempotency_uuid,
+    encode_canonical_record, format_saga_delegated_actor_id,
 };
 
 use crate::command_operations::{
@@ -181,9 +179,36 @@ async fn abandon_saga_impl(
     if !authorize_existing_saga(&service, context, &current).await? {
         return Err(PublicError::authorization_denied().into());
     }
-    // A replay after an uncertain outcome returns the recorded abandon and
-    // writes nothing.
-    if current.abandon_record().is_some() {
+    // A replay returns the recorded abandon. When it retries the request
+    // whose transition is durable but whose terminal audit row was never
+    // written (a crash between the two), it appends that `Succeeded` row:
+    // storage admits a terminal row only for this request's open `Started`
+    // row with the same operator and targets, so it is written exactly once
+    // and any other replay writes nothing.
+    if let Some(record) = current.abandon_record() {
+        let target = riffdb_types::SagaAbandonAuditTargetV1::new(
+            current.saga_id(),
+            record.reason(),
+            record.uncompensated_steps().to_vec(),
+        )
+        .map_err(|_| invalid_saga_request(ValidationCode::InvalidValue))?;
+        let targets = riffdb_types::ServiceAuditTargetsV1::new([
+            riffdb_types::ServiceAuditTargetV1::SagaAbandon(target),
+        ])
+        .map_err(|_| {
+            service.internal_failure(
+                ServiceOperationV1::AbandonSaga,
+                InternalDefect::ProofMismatch,
+            )
+        })?;
+        service
+            .complete_saga_administration_audit(
+                context,
+                ServiceOperationV1::AbandonSaga,
+                riffdb_types::ServiceAuditPhaseV1::Succeeded,
+                targets,
+            )
+            .await?;
         let result = GetSagaResult::Found(Box::new(SagaInstanceView::from_stored(&current)));
         ensure_response_budget(&result)?;
         return Ok(result);
@@ -268,6 +293,13 @@ async fn abandon_saga_impl(
     .await
     .map_err(map_wait_error)?
     .map_err(|error| map_saga_port_error(&service, error));
+    #[cfg(feature = "test-fixtures")]
+    if matches!(outcome, Ok(SagaCasOutcomeV1::Applied(_))) {
+        crate::saga_test_probe::observe_saga(
+            crate::saga_test_probe::SagaStepTestPoint::AbandonApplied,
+            current.saga_id(),
+        );
+    }
     let (phase, result) = match outcome {
         Ok(SagaCasOutcomeV1::Applied(applied)) => (
             riffdb_types::ServiceAuditPhaseV1::Succeeded,
@@ -353,7 +385,7 @@ impl RiffDbService {
                 true,
                 instance.row_format(),
                 compensation_pin(&instance, invocation),
-                plan_declared_compensation(&service, &bundle, saga_plan, &instance, invocation)?,
+                &bundle,
             )
             .await?;
             match outcome {
@@ -1793,7 +1825,7 @@ async fn advance_saga_loop_with_catalog(
             pending_is_freshly_prepared,
             current.row_format(),
             compensation_pin(&current, &invocation),
-            plan_declared_compensation(service, &bundle, saga_plan, &current, &invocation)?,
+            &bundle,
         )
         .await?;
         // ADR-0378: the saga moved on while this executor's step was in
@@ -1803,6 +1835,16 @@ async fn advance_saga_loop_with_catalog(
         // under the same idempotency identity.
         if matches!(step_outcome, StepExecutionOutcome::Superseded) {
             break;
+        }
+        #[cfg(feature = "test-fixtures")]
+        if invocation.direction() == SagaStepDirectionV1::Compensate
+            && matches!(step_outcome, StepExecutionOutcome::Committed { .. })
+        {
+            crate::saga_test_probe::observe(
+                crate::saga_test_probe::SagaStepTestPoint::CompensatingStepCommitted,
+                current.saga_id(),
+                &invocation,
+            );
         }
         #[cfg(feature = "test-fixtures")]
         let step_outcome = if pending_is_freshly_prepared
@@ -2084,6 +2126,8 @@ async fn park_saga_compensation(
     }
 }
 
+/// One step's invocation, by the single derivation the compensation
+/// authorizer also uses (`ADR-0381` decision 3).
 #[allow(clippy::too_many_arguments)]
 fn build_pending_step_invocation(
     service: &RiffDbServiceInner,
@@ -2096,110 +2140,15 @@ fn build_pending_step_invocation(
     direction: SagaStepDirectionV1,
     call_plan: &SagaCommandCallPlanV1,
 ) -> ServiceResult<PendingStepInvocationV1> {
-    let command_plan = bundle
-        .bundle()
-        .commands()
-        .iter()
-        .find(|cmd| cmd.command_id() == call_plan.command_id())
-        .ok_or_else(|| {
-            service.internal_failure(
-                ServiceOperationV1::ExecuteCommand,
-                InternalDefect::ProofMismatch,
-            )
-        })?;
-    let idempotency_field = command_plan.idempotency_input().ok_or_else(|| {
-        service.internal_failure(
-            ServiceOperationV1::ExecuteCommand,
-            InternalDefect::ProofMismatch,
-        )
-    })?;
-    let step_idempotency_key =
-        derive_saga_step_idempotency_key(current.saga_id(), step_index, direction).map_err(
-            |_| {
-                service.internal_failure(
-                    ServiceOperationV1::ExecuteCommand,
-                    InternalDefect::ProofMismatch,
-                )
-            },
-        )?;
-    let step_idempotency_uuid =
-        derive_saga_step_idempotency_uuid(current.saga_id(), step_index, direction);
-
-    let mut fields = BTreeMap::new();
-    for arg in call_plan.arguments() {
-        let value = evaluate_saga_expression(
-            service,
-            bundle,
-            saga_plan,
-            saga_input_record,
-            step_ledger,
-            arg.expression(),
-        )?;
-        fields.insert(arg.field_id(), value);
-    }
-
-    let idem_declared = command_plan
-        .input()
-        .record()
-        .field(idempotency_field)
-        .ok_or_else(|| {
-            service.internal_failure(
-                ServiceOperationV1::ExecuteCommand,
-                InternalDefect::ProofMismatch,
-            )
-        })?;
-    let idem_value = if idem_declared.value_type().tag() == ValueTypeTag::Uuid {
-        CanonicalValue::Uuid(step_idempotency_uuid)
-    } else {
-        CanonicalValue::String(
-            CanonicalString::new(step_idempotency_key.expose_secret()).map_err(|_| {
-                service.internal_failure(
-                    ServiceOperationV1::ExecuteCommand,
-                    InternalDefect::ProofMismatch,
-                )
-            })?,
-        )
-    };
-    fields.insert(idempotency_field, idem_value);
-
-    let mut ordered_fields = Vec::with_capacity(command_plan.input().record().fields().len());
-    for declared in command_plan.input().record().fields() {
-        if let Some(val) = fields.remove(&declared.id()) {
-            ordered_fields.push((declared.id(), val));
-        } else if declared.value_type().is_optional() {
-            ordered_fields.push((declared.id(), CanonicalValue::Null));
-        } else {
-            return Err(service.internal_failure(
-                ServiceOperationV1::ExecuteCommand,
-                InternalDefect::ProofMismatch,
-            ));
-        }
-    }
-    let step_record = CanonicalRecord::new(ordered_fields).map_err(|_| {
-        service.internal_failure(
-            ServiceOperationV1::ExecuteCommand,
-            InternalDefect::ProofMismatch,
-        )
-    })?;
-    let canonical_input_bytes = encode_canonical_command_input(&step_record).map_err(|_| {
-        service.internal_failure(
-            ServiceOperationV1::ExecuteCommand,
-            InternalDefect::ProofMismatch,
-        )
-    })?;
-
-    PendingStepInvocationV1::new(
+    riffdb_policy::derive_saga_step_invocation(
+        bundle.bundle(),
+        saga_plan,
+        current,
+        saga_input_record,
+        step_ledger,
         step_index,
         direction,
-        call_plan.command_id(),
-        current.contract_lineage().clone(),
-        current.contract_version(),
-        current.contract_bundle_hash(),
-        command_plan.plan_hash(),
-        canonical_input_bytes,
-        current.tenant_scope().clone(),
-        current.delegated_actor_id().clone(),
-        step_idempotency_key,
+        call_plan,
     )
     .map_err(|_| {
         service.internal_failure(
@@ -2217,58 +2166,12 @@ fn evaluate_saga_expression(
     step_ledger: &[CommittedSagaStepRecordV1],
     expr_id: ExprId,
 ) -> ServiceResult<CanonicalValue> {
-    struct SagaEvalSource<'a> {
-        bundle: &'a ValidatedContractBundle,
-        saga_plan: &'a SagaPlanV1,
-        saga_input_record: &'a CanonicalRecord,
-        step_ledger: &'a [CommittedSagaStepRecordV1],
-    }
-
-    impl ExpressionValueSource for SagaEvalSource<'_> {
-        fn input_field(&self, field: FieldId) -> Option<CanonicalValue> {
-            lookup_record_field(self.saga_input_record, field)
-        }
-
-        fn bound_field(&self, binding: BindingId, field: FieldId) -> Option<CanonicalValue> {
-            let step_index = u16::try_from(binding.get().checked_sub(1)?).ok()?;
-            let step_plan = self.saga_plan.step(step_index)?;
-            let entry = self.step_ledger.iter().rev().find(|record| {
-                record.step_index() == step_index
-                    && record.direction() == SagaStepDirectionV1::Forward
-            })?;
-            let cmd_plan = self
-                .bundle
-                .bundle()
-                .commands()
-                .iter()
-                .find(|cmd| cmd.command_id() == step_plan.forward_command().command_id())?;
-            let outcome_schema = cmd_plan
-                .outcomes()
-                .iter()
-                .find(|o| o.id() == entry.outcome_id())?;
-            let CanonicalValue::Record(outcome_record) =
-                decode_canonical_value(entry.outcome_payload_bytes()).ok()?
-            else {
-                return None;
-            };
-            for field_schema in outcome_schema.payload().fields() {
-                if saga_step_outcome_field_id(cmd_plan, field_schema.name()) == Some(field) {
-                    return lookup_record_field(&outcome_record, field_schema.id());
-                }
-            }
-            None
-        }
-    }
-
-    evaluate_expression(
-        saga_plan.expressions(),
+    riffdb_policy::evaluate_saga_expression(
+        bundle.bundle(),
+        saga_plan,
+        saga_input_record,
+        step_ledger,
         expr_id,
-        &SagaEvalSource {
-            bundle,
-            saga_plan,
-            saga_input_record,
-            step_ledger,
-        },
     )
     .map_err(|_| {
         service.internal_failure(
@@ -2278,18 +2181,13 @@ fn evaluate_saga_expression(
     })
 }
 
-fn lookup_record_field(record: &CanonicalRecord, field_id: FieldId) -> Option<CanonicalValue> {
-    record
-        .fields()
-        .binary_search_by_key(&field_id, |(candidate, _)| *candidate)
-        .ok()
-        .map(|idx| record.fields()[idx].1.clone())
-}
-
 enum StepExecutionOutcome {
     Committed {
         outcome_id: OutcomeId,
         outcome_record: CanonicalRecord,
+        /// The authority the step's own commit was admitted under, which a
+        /// forward entry on a V2 row is pinned to (`ADR-0381` decision 2).
+        commit_pin: riffdb_types::StepAuthorityPinV1,
     },
     ExecutionFailed(riffdb_types::ExecutionFailureCode),
     BlockedAuthority(String),
@@ -2301,62 +2199,6 @@ enum StepExecutionOutcome {
     /// A compensating step was denied under its pin before anything
     /// committed (`ADR-0381` decision 7).
     DeniedUnderPin(String),
-}
-
-/// The compensation the pinned saga plan declares for the step a pending
-/// compensation undoes, with its input derived again from the saga's start
-/// input and ledger outcomes (`ADR-0381` decision 3). The authorizer compares
-/// it with the stored pending invocation, so a pending invocation the plan
-/// does not declare is never run under the pinned grant. `None` for a forward
-/// step, a V1 row, or a step the plan gives no compensation.
-fn plan_declared_compensation(
-    service: &RiffDbServiceInner,
-    bundle: &ValidatedContractBundle,
-    saga_plan: &SagaPlanV1,
-    current: &StoredSagaInstanceV2,
-    invocation: &PendingStepInvocationV1,
-) -> ServiceResult<Option<riffdb_auth::SagaCompensationDeclaration>> {
-    if current.row_format() != SagaRowFormatV1::V2
-        || invocation.direction() != SagaStepDirectionV1::Compensate
-    {
-        return Ok(None);
-    }
-    let Some(compensation) = saga_plan
-        .steps()
-        .get(usize::from(invocation.step_index()))
-        .and_then(|step| step.compensation())
-    else {
-        return Ok(None);
-    };
-    let CanonicalValue::Record(saga_input_record) =
-        decode_canonical_value(current.saga_input_bytes()).map_err(|_| {
-            service.internal_failure(
-                ServiceOperationV1::ExecuteCommand,
-                InternalDefect::LowerIntegrity,
-            )
-        })?
-    else {
-        return Err(service.internal_failure(
-            ServiceOperationV1::ExecuteCommand,
-            InternalDefect::LowerIntegrity,
-        ));
-    };
-    let derived = build_pending_step_invocation(
-        service,
-        bundle,
-        saga_plan,
-        current,
-        &saga_input_record,
-        current.step_ledger(),
-        invocation.step_index(),
-        SagaStepDirectionV1::Compensate,
-        compensation,
-    )?;
-    Ok(Some(riffdb_auth::SagaCompensationDeclaration::new(
-        derived.command_id(),
-        derived.command_plan_hash(),
-        derived.input_bytes().to_vec(),
-    )))
 }
 
 /// The capability pinned on the step a pending compensation undoes.
@@ -2371,21 +2213,19 @@ fn compensation_pin(
 }
 
 /// Adds the authority pin to a ledger entry of a V2 row (`ADR-0381`
-/// decision 2): a forward entry is pinned to the capability and revision the
-/// executor submitted the step under (the row's retained authority), and a
-/// compensating entry carries the pin of the step it undid.
+/// decision 2): a forward entry is pinned to the capability and revision its
+/// own commit was admitted under (`commit_pin`), and a compensating entry
+/// carries the pin of the step it undid.
 fn pinned_ledger_entry(
     current: &StoredSagaInstanceV2,
     entry: CommittedSagaStepRecordV1,
+    commit_pin: riffdb_types::StepAuthorityPinV1,
 ) -> CommittedSagaStepRecordV1 {
     if current.row_format() != SagaRowFormatV1::V2 {
         return entry;
     }
     let pin = match entry.direction() {
-        SagaStepDirectionV1::Forward => riffdb_types::StepAuthorityPinV1::Pinned {
-            capability_id: current.retained_authority().capability_id(),
-            capability_revision: current.retained_authority().capability_revision(),
-        },
+        SagaStepDirectionV1::Forward => commit_pin,
         SagaStepDirectionV1::Compensate => current
             .committed_forward_step(entry.step_index())
             .and_then(CommittedSagaStepRecordV1::authority_pin)
@@ -2394,19 +2234,62 @@ fn pinned_ledger_entry(
     entry.with_authority_pin(pin)
 }
 
+/// The authority a committed step's own commit was admitted under
+/// (`ADR-0381` decision 2). An executor that prepared the invocation and
+/// received the commit uses the values it submitted. Any other executor, one
+/// that recovered the invocation, reads the principal from the audit lifecycle
+/// of the commit itself: the retained authority may have been replaced by a
+/// resume since the commit. No retained audit lifecycle gives `Underivable`,
+/// which fails closed. A read that cannot complete is `Err`, and the step
+/// stays retryable.
+async fn committed_step_pin(
+    service: &RiffDbServiceInner,
+    control: &RequestControl,
+    saga_id: SagaId,
+    invocation: &PendingStepInvocationV1,
+    retained_authority: &SagaRetainedAuthorityV1,
+    pending_is_freshly_prepared: bool,
+    row_format: SagaRowFormatV1,
+) -> ServiceResult<Result<riffdb_types::StepAuthorityPinV1, String>> {
+    let submitted = riffdb_types::StepAuthorityPinV1::Pinned {
+        capability_id: retained_authority.capability_id(),
+        capability_revision: retained_authority.capability_revision(),
+    };
+    if row_format != SagaRowFormatV1::V2
+        || invocation.direction() != SagaStepDirectionV1::Forward
+        || pending_is_freshly_prepared
+    {
+        return Ok(Ok(submitted));
+    }
+    let port = saga_port(service)?;
+    let request_id =
+        derive_step_request_id(saga_id, invocation.step_index(), invocation.direction())?;
+    Ok(
+        match port
+            .read_command_commit_capability(request_id, control)
+            .await
+        {
+            Ok(Some((capability_id, capability_revision))) => {
+                Ok(riffdb_types::StepAuthorityPinV1::Pinned {
+                    capability_id,
+                    capability_revision,
+                })
+            }
+            Ok(None) => Ok(riffdb_types::StepAuthorityPinV1::Underivable),
+            Err(_) => Err("committed step audit temporarily unavailable".to_owned()),
+        },
+    )
+}
+
 fn derive_step_request_id(
     saga_id: SagaId,
     step_index: u16,
     direction: SagaStepDirectionV1,
 ) -> ServiceResult<RequestId> {
-    let mask = derive_saga_step_idempotency_uuid(saga_id, step_index, direction);
-    let mut bytes = saga_id.into_bytes();
-    for i in 6..16 {
-        bytes[i] ^= mask[i];
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x70;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    RequestId::from_bytes(bytes).map_err(|_| PublicError::storage_unavailable().into())
+    // The one derivation the offline conversion also uses to find a step
+    // commit's audit rows (`ADR-0381` decision 12).
+    riffdb_types::derive_saga_step_request_id(saga_id, step_index, direction)
+        .map_err(|_| PublicError::storage_unavailable().into())
 }
 
 /// Why a pending invocation's durable outcome could not be observed.
@@ -2493,7 +2376,7 @@ async fn execute_or_resolve_saga_step(
     pending_is_freshly_prepared: bool,
     row_format: SagaRowFormatV1,
     compensation_pin: Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>,
-    plan_compensation: Option<riffdb_auth::SagaCompensationDeclaration>,
+    pinned_bundle: &ValidatedContractBundle,
 ) -> ServiceResult<StepExecutionOutcome> {
     // `ADR-0381` decisions 3 and 6: on a V2 row a compensating step is
     // authorized under the capability pinned on the step it undoes, checked
@@ -2521,9 +2404,24 @@ async fn execute_or_resolve_saga_step(
     if !pending_is_freshly_prepared {
         match lookup_pending_invocation_outcome(service, control, saga_id, invocation).await {
             Ok(Some(AuthoritativeOutcomeSnapshot::Journaled { result, .. })) => {
+                let commit_pin = match committed_step_pin(
+                    service,
+                    control,
+                    saga_id,
+                    invocation,
+                    retained_authority,
+                    pending_is_freshly_prepared,
+                    row_format,
+                )
+                .await?
+                {
+                    Ok(pin) => pin,
+                    Err(reason) => return Ok(StepExecutionOutcome::RetryableTransient(reason)),
+                };
                 return Ok(StepExecutionOutcome::Committed {
                     outcome_id: result.outcome_id(),
                     outcome_record: result.value().clone(),
+                    commit_pin,
                 });
             }
             Ok(Some(AuthoritativeOutcomeSnapshot::ExecutionFailed { code, .. })) => {
@@ -2654,27 +2552,17 @@ async fn execute_or_resolve_saga_step(
         invocation.step_index(),
         invocation.direction(),
     );
-    // `ADR-0381` decision 3: the declaration is derived from the pinned saga
-    // plan, never copied from the stored pending invocation it is checked
-    // against.
-    let compensation_authority = if pinned_compensation {
-        let Some(declaration) = plan_compensation else {
-            return Ok(blocked_authority(
-                "pending compensation is not declared by the pinned saga plan",
-            ));
-        };
-        Some(riffdb_auth::SagaCompensationAuthority::new(
-            step_fence,
-            declaration,
-        ))
-    } else {
-        None
-    };
+    // `ADR-0381` decision 3: the authority names only the saga and fence;
+    // the policy derives the declared compensation from the pinned bundle
+    // and the stored row itself.
+    let compensation_authority =
+        pinned_compensation.then(|| riffdb_auth::SagaCompensationAuthority::new(step_fence));
     let decision = match &compensation_authority {
-        Some(authority) => service
-            .providers
-            .policy
-            .authorize_saga_compensation(authority, operation.clone()),
+        Some(authority) => service.providers.policy.authorize_saga_compensation(
+            authority,
+            pinned_bundle.bundle(),
+            operation.clone(),
+        ),
         None => service
             .providers
             .policy
@@ -2788,6 +2676,7 @@ async fn execute_or_resolve_saga_step(
             Some(authority) => Box::new(SagaCompensationPostEvaluationCommandAuthorizer {
                 policy: Arc::clone(&service.providers.policy),
                 authority,
+                pinned_bundle: pinned_bundle.clone(),
                 request: operation,
                 claims: empty_claims,
                 agent_session_policy: service.identity.agent_session_policy(),
@@ -2906,8 +2795,10 @@ async fn execute_or_resolve_saga_step(
                 step_command_outcome_class(completion.as_ref()),
             );
         }));
-        return Ok(StepExecutionOutcome::BlockedAuthority(
-            "saga step command denied by current capability or policy".to_owned(),
+        // Recorded as a denial: `BlockedAuthority` for a forward step, and
+        // `DeniedUnderPin` for a pinned compensation (decision 7).
+        return Ok(blocked_authority(
+            "saga step command denied by current capability or policy",
         ));
     }
     let receipt = match permit.submit(preparation) {
@@ -2926,14 +2817,34 @@ async fn execute_or_resolve_saga_step(
         step_command_outcome_class(Some(&completion)),
     );
     match completion {
-        Ok(CoordinatorCommandResult::Committed(committed)) => Ok(StepExecutionOutcome::Committed {
-            outcome_id: committed.stored_outcome().declared_outcome().outcome_id(),
-            outcome_record: committed
-                .stored_outcome()
-                .declared_outcome()
-                .value()
-                .clone(),
-        }),
+        Ok(CoordinatorCommandResult::Committed(committed)) => {
+            // A recovered invocation may receive the replay of a commit that
+            // an earlier authority made, so only a fresh one trusts its own
+            // submission.
+            let commit_pin = match committed_step_pin(
+                service,
+                control,
+                saga_id,
+                invocation,
+                retained_authority,
+                pending_is_freshly_prepared,
+                row_format,
+            )
+            .await?
+            {
+                Ok(pin) => pin,
+                Err(reason) => return Ok(StepExecutionOutcome::RetryableTransient(reason)),
+            };
+            Ok(StepExecutionOutcome::Committed {
+                outcome_id: committed.stored_outcome().declared_outcome().outcome_id(),
+                outcome_record: committed
+                    .stored_outcome()
+                    .declared_outcome()
+                    .value()
+                    .clone(),
+                commit_pin,
+            })
+        }
         Ok(CoordinatorCommandResult::ExecutionFailed(failed)) => {
             Ok(StepExecutionOutcome::ExecutionFailed(failed.code()))
         }
@@ -3003,6 +2914,7 @@ async fn advance_saga_step(
         StepExecutionOutcome::Committed {
             outcome_id,
             outcome_record,
+            commit_pin,
         } => {
             let outcome_payload_bytes = encode_canonical_record(&outcome_record).map_err(|_| {
                 service.internal_failure(
@@ -3070,7 +2982,7 @@ async fn advance_saga_step(
                             InternalDefect::ProofMismatch,
                         )
                     })?;
-                    ledger.push(pinned_ledger_entry(current, ledger_entry));
+                    ledger.push(pinned_ledger_entry(current, ledger_entry, commit_pin));
 
                     if current.cancel_requested() {
                         let (next_status, next_step, next_lease) = if let Some(comp_idx) =
@@ -3263,7 +3175,8 @@ async fn advance_saga_step(
                                 {
                                     let mut parts = current.to_parts();
                                     parts.revision = next_revision;
-                                    parts.lifecycle_status = SagaLifecycleStatusV1::AbortedUncompensated;
+                                    parts.lifecycle_status =
+                                        SagaLifecycleStatusV1::AbortedUncompensated;
                                     parts.current_step_index = step_index;
                                     parts.retry_count = 0;
                                     parts.next_wakeup_at = now;
@@ -3315,7 +3228,7 @@ async fn advance_saga_step(
                             InternalDefect::ProofMismatch,
                         )
                     })?;
-                    ledger.push(pinned_ledger_entry(current, ledger_entry));
+                    ledger.push(pinned_ledger_entry(current, ledger_entry, commit_pin));
 
                     if outcome_id == comp_cmd.success_outcome() {
                         let (next_status, next_step, next_lease, next_pending) =
@@ -3428,7 +3341,7 @@ async fn advance_saga_step(
             parts.diagnostic_reason = Some(reason);
             parts.updated_at = now;
             successor(parts)
-        },
+        }
         StepExecutionOutcome::ExecutionFailed(code) => match invocation.direction() {
             SagaStepDirectionV1::Forward => {
                 let reason = format!(
@@ -3466,8 +3379,9 @@ async fn advance_saga_step(
             SagaStepDirectionV1::Compensate => {
                 let reason = if current.row_format() == SagaRowFormatV1::V2 {
                     format!(
-                        "compensation of step {} cannot proceed: OutcomeNotSuccess: execution failed: {code:?}",
+                        "compensation of step {} cannot proceed: {}: execution failed: {code:?}",
                         invocation.step_index(),
+                        SagaCompensationStuckReasonV1::OutcomeNotSuccess.as_str(),
                     )
                 } else {
                     format!(
@@ -3478,10 +3392,7 @@ async fn advance_saga_step(
                 {
                     let mut parts = current.to_parts();
                     parts.revision = next_revision;
-                    park_compensation(
-                        &mut parts,
-                        SagaCompensationStuckReasonV1::OutcomeNotSuccess,
-                    );
+                    park_compensation(&mut parts, SagaCompensationStuckReasonV1::OutcomeNotSuccess);
                     parts.current_step_index = invocation.step_index();
                     parts.retry_count = 0;
                     parts.next_wakeup_at = now;

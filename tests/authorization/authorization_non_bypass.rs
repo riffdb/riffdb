@@ -596,6 +596,9 @@ fn transports_cannot_bypass_service_owned_authorization() {
             "riffdb-observability",
             "riffdb-auth",
             "riffdb-contract-ir",
+            // The pure expression evaluator: the compensation authorizer
+            // derives the declared compensation itself (`ADR-0381` decision 3).
+            "riffdb-invariant",
             "riffdb-types",
         ]
     );

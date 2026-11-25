@@ -36907,36 +36907,74 @@ work_packages:
     requirements_satisfied: [SEC-001, WF-005, WF-013, REC-001, TXN-042, SGC-001, SGC-002,
       SGC-003, SGC-004, SGC-005, SGC-006, SGC-007, SGC-008, SGC-009, SGC-010, SGC-011, WF-015]
     evidence: ./scripts/acceptance --wp WP-954 and ./scripts/check-catalog-v3-leg; the
-      multi_version_coexistence binary passes on both legs, and on the catalog V3 leg
-      tests/service/saga_authority_boundary.rs drives the real daemon through NoHandler,
-      DeniedUnderPin and OutcomeNotSuccess parks, operator AbandonSaga (refused while
-      compensation can run, idempotent on replay) and then reads the stopped store's
-      service audit, which holds one Started and Succeeded AbandonSaga pair per abandoned
-      saga with its reason and uncompensated steps, and compensating commits whose audit
-      rows carry the capsule V8 discriminator naming the pinned capability. The NoHandler
-      regression was RED with the park disabled (the cancelled saga stayed Compensating)
-      and is GREEN with it. tests/storage_recovery/v3_saga_compensation_crash.rs cuts a
-      pinned compensating commit and an abandon before and after the engine commit, after
-      acknowledgement and (abandon) inside the journal checkpoint; each recovers to exactly
-      one commit or one terminal row with the discriminator intact. Capsule V8, segment V7
+      multi_version_coexistence binary passes on both legs. On the catalog V3 leg
+      tests/service/saga_authority_boundary.rs drives the real daemon through the NoHandler,
+      DeniedUnderPin and OutcomeNotSuccess parks (a non-success outcome and a failed
+      compensation execution), and through operator AbandonSaga. Abandon is refused while
+      compensation can run and is idempotent on replay. The same file proves SGC-004 and
+      SGC-005. A pending compensation that the plan does not declare, forged offline into
+      the stored row, is refused under the pin; RED with the declared-compensation check
+      disabled (the forged compensation committed). A compensation authorized under one
+      fence and released after a resume is refused by the post-evaluation twin; RED with
+      the twin's fence check disabled (the writer superseded it instead). It proves
+      SGC-010 with process cuts of the daemon. One cut falls between a pinned compensating
+      commit and AdvanceSagaStep, with the pinned capability revoked; recovery resolves
+      through the outcome lookup to one ledger entry and Compensated, and the stopped
+      store's audit holds exactly one committed compensation under that capability.
+      Another cut falls between the abandon transition and its Succeeded audit; the replay
+      completes the audit exactly once, RED without the completion (Started only). The
+      decision 2 pin is proven by the same file. A step committed under one capability and
+      recovered after a resume by a renewed capability is compensated under the committing
+      capability; RED when the pin was taken from the retained authority (the renewed one).
+      The stopped store's audit rows carry the capsule V8 discriminator naming the pinned
+      capability. tests/service/multi_version_coexistence.rs carries the SGC-001 tag on the
+      revoked-capability cancel that reaches Compensated and lets retire-before succeed.
+      tests/storage_recovery/v3_saga_compensation_crash.rs cuts a pinned compensating
+      commit and an abandon at every engine and journal crash point.
+      tests/storage_recovery/v3_saga_old_format.rs gives the typed IncompatibleFormat for
+      a V1 saga row, a V1 saga journal frame and a .sagalog on a catalog V3 store, and
+      tests/storage_recovery/v3_saga_capsule_catalog.rs refuses the V8 capsule on a
+      catalog V2 store (RED with the guard disabled). crates/riffdb-storage-redb/tests/
+      architecture.rs proves SGC-006 on the store side. The capability table is written
+      only by insert-once create and bootstrap and by the revoke of the record it read,
+      and nothing removes a row or drops the table. The record side is
+      crates/riffdb-storage-api/tests/capability_immutability.rs. Capsule V8, segment V7
       and audit V5 are frozen by crates/riffdb-proto/tests/saga_compensation_capsule_v8.rs
-      and fixtures/proto/durable-saga-compensation-v8-wire-vectors.txt; V2 row goldens and
-      the V1 to V2 conversion are frozen in crates/riffdb-types/tests/saga_row_golden.rs.
+      and fixtures/proto/durable-saga-compensation-v8-wire-vectors.txt; the V2 row goldens
+      and the V1 row are frozen by crates/riffdb-types/tests/saga_row_golden.rs and listed
+      in the durable fixture inventory. The conversion functions (pin derivation, the
+      .sagalog fold and remove_legacy_saga_log) are unit-tested in
+      crates/riffdb-storage-redb/src/saga_conversion.rs.
     decisions_taken: ADR-0381 decision 10 is option A (maintainer, 2026-11-24) - capsule V8
       (tag 54 revision 7) and segment V7 (tag 55 revision 7) add only the discriminator and
-      are written only for a pinned compensation, which exists only on a catalog V3 store;
-      every other capsule keeps its earlier identity byte for byte, and earlier identities
-      refuse the discriminator. Decision 3 - the compensation declaration the authorizer
-      compares is derived again from the pinned saga plan, the start input and the ledger,
-      never copied from the stored pending invocation. scripts/generate-operation-adapters
+      are written only for a pinned compensation; the store refuses one unless its catalog
+      is V3. Every other capsule keeps its earlier identity byte for byte, and earlier
+      identities refuse the discriminator. Decision 3 - the authorizer is given only the
+      saga id and the executor fence; riffdb-policy derives the declared compensation
+      itself from the pinned plan, the start input and the ledger
+      (riffdb_policy::derive_saga_step_invocation, which the service also uses to prepare
+      steps), so riffdb-policy now depends on the pure riffdb-invariant evaluator. Decision
+      2 - an executor that prepared the step and received its commit pins the authority it
+      submitted; any recovering executor pins the principal of the step commit's own
+      audit lifecycle, read by the step's request id, because a resume may have replaced
+      the retained authority since the commit. No retained lifecycle pins Underivable.
+      The service and the conversion derive the step request id with the one function
+      riffdb_types::derive_saga_step_request_id. The twin refuses a superseded
+      compensation before the writer's fence recheck, so the boundary test expects the
+      refusal class other, not superseded. The NoHandler regression cannot be RED against
+      the code before this package, which has no V2 saga row, no CompensationFailed state
+      and no AbandonSaga for the test to compile against; it was RED with the park
+      disabled (the cancelled saga stayed Compensating). scripts/generate-operation-adapters
       derives the operation count from the registry (maintainer path widening, 5f9cd30f8).
-      diagnostic_reason names a stuck reason by its stable symbolic name (no_handler).
+      diagnostic_reason names a stuck reason by its stable symbolic name (no_handler,
+      outcome_not_success).
     known_limitations: AuthorityUnderivable is reachable only through the WP-976 offline
-      conversion, so its public-boundary proof is the golden row and the conversion test.
-      No storage guard refuses a V8 capsule on a catalog V2 store; the guarantee is
-      transitive through the V2 saga row, which only a catalog V3 store holds. Adding the
-      three durable identities changes the record registry digest, so the catalog V2
-      journal frame golden changes in its history hash and checksum only.
+      conversion, so its proof is the golden row and the conversion unit tests here; WP-976
+      proves the registered conversion. The IncompatibleFormat refusal of an old saga
+      format is the storage error kind alone; the operator remedy is documented in
+      docs/upgrade-removal.md. Adding the three durable identities changes the record
+      registry digest, so the catalog V2 journal frame golden changes in its history hash
+      and checksum only.
 - id: WP-955
   name: Offline contract apply activates at follower quorum
   tier: guarantee

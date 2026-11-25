@@ -471,6 +471,15 @@ pub trait SagaCoordinationPort: Send + Sync {
         control: &'a RequestControl,
     ) -> PortFuture<'a, SagaDropPendingOutcomeV1, SagaPortError>;
 
+    /// The capability id and revision on the audit lifecycle of the command
+    /// committed under `request_id`, or `None` when none is retained
+    /// (`ADR-0381` decision 2).
+    fn read_command_commit_capability<'a>(
+        &'a self,
+        request_id: riffdb_types::RequestId,
+        control: &'a RequestControl,
+    ) -> PortFuture<'a, Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>, SagaPortError>;
+
     /// Signals the background saga worker that claimable saga work is ready.
     fn notify_work(&self) {}
 }

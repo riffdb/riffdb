@@ -1,4 +1,4 @@
-// req: WF-005, WF-011, WF-012, WF-013, WF-015, ID-001, TXN-001, SGC-001, SGC-002, SGC-003, SGC-007, SGC-008, SGC-009
+// req: WF-005, WF-011, WF-012, WF-013, WF-015, ID-001, TXN-001, SGC-002, SGC-003, SGC-004, SGC-005, SGC-007, SGC-008, SGC-009
 
 //! Saga resume and cancel authority rules at the public boundary: a real
 //! `riffdbd` (`Standard` / `CoordinatorDurability::Group`), verified-TLS gRPC,
@@ -339,6 +339,37 @@ impl Fixture<'_> {
         }))
     }
 
+    /// Connects every client again after the daemon was restarted.
+    #[cfg(riffdb_catalog_v3_leg)]
+    async fn reconnect(&mut self) -> TestResult<()> {
+        let (reader, reader_meta) = self
+            .ws
+            .connect_app_client(&self.app.credential_path)
+            .await?;
+        self.reader = reader;
+        self.reader_meta = reader_meta;
+        self.sagas = RiffDbClient::connect_verified_tls(&self.ws.tls_config()?).await?;
+        Ok(())
+    }
+
+    /// Awaits a terminal saga across a restart, where the crashed executor's
+    /// lease must expire before another executor claims the saga.
+    #[cfg(riffdb_catalog_v3_leg)]
+    async fn terminal_after_restart(
+        &mut self,
+        saga_id: &str,
+        caller: &CallMetadata,
+    ) -> TestResult<ClientSagaInstanceView> {
+        // Bounded: the saga worker lease is 30 seconds.
+        for _ in 0..8 {
+            let view = self.settled(saga_id, caller).await?;
+            if view.status.is_terminal() {
+                return Ok(view);
+            }
+        }
+        Err(format!("saga {saga_id} did not terminate after the restart").into())
+    }
+
     async fn balance(&mut self, organization: u32, account: u32) -> TestResult<i64> {
         let result = execute_grpc_query(
             &mut self.reader,
@@ -502,6 +533,41 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
         cancel_with_no_handler_parks_no_handler_and_abandon_ends_it(&mut fixture).await?;
         denied_compensation_parks_and_resume_retries_the_same_identity(&mut fixture).await?;
         non_success_compensation_parks_and_abandon_records_the_step(&mut fixture).await?;
+        failed_compensation_parks_outcome_not_success(&mut fixture).await?;
+    }
+
+    #[cfg(riffdb_catalog_v3_leg)]
+    {
+        a_compensation_superseded_after_evaluation_is_refused_by_the_twin(&mut fixture).await?;
+        a_recovered_step_is_pinned_to_its_commit_not_the_resumed_authority(&mut fixture).await?;
+        let (forged_saga, forged_owner) = park_a_compensation_to_forge(&mut fixture).await?;
+
+        // Process cut between a pinned compensating commit and its ledger
+        // advance, with the pinned capability revoked.
+        let compensation_cut = cut_a_pinned_compensation_before_its_advance(&mut fixture).await?;
+        server.wait_for_barrier_crash()?;
+        server = spawn_coexistence_server(ws, &server_opts)?;
+        fixture.reconnect().await?;
+        a_cut_compensation_recovers_through_its_outcome_once(&mut fixture, &compensation_cut)
+            .await?;
+
+        // Process cut between the abandon transition and its terminal audit.
+        let abandon_cut = cut_an_abandon_before_its_terminal_audit(&mut fixture).await?;
+        server.wait_for_barrier_crash()?;
+        server = spawn_coexistence_server(ws, &server_opts)?;
+        fixture.reconnect().await?;
+        a_replayed_abandon_completes_its_audit(&mut fixture, &abandon_cut).await?;
+
+        server.shutdown()?;
+        forge_pending_compensation(ws, &forged_saga)?;
+        server = spawn_coexistence_server(ws, &server_opts)?;
+        fixture.reconnect().await?;
+        a_pending_compensation_the_plan_does_not_declare_is_refused(
+            &mut fixture,
+            &forged_saga,
+            &forged_owner,
+        )
+        .await?;
     }
 
     eprintln!("[saga_authority_boundary] scenarios passed; stopping the server");
@@ -512,17 +578,16 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
     Ok(())
 }
 
-/// Reads every service-audit record from the stopped server's database.
+/// Opens the stopped server's database through its validated startup path.
 #[cfg(riffdb_catalog_v3_leg)]
-fn stopped_service_audits(
+fn stopped_store_ports(
     ws: &TestWorkspace,
-) -> TestResult<Vec<riffdb_storage_api::StoredServiceAuditRecordV1>> {
+) -> TestResult<riffdb_storage_redb::RedbOperationalPorts> {
     use riffdb_storage_api::{
-        AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
         EvidencePageLimit, ReadableCapabilityDigestInventory, ReadableDigestKey,
-        ReadableIdempotencyDigestInventory, StartupValidationInputs, StorageScanLimit,
-        StoredAdministrationAuditRecordV1, StructuralEvidenceCursor, StructuralEvidenceOpen as _,
-        StructuralEvidencePage, StructuralEvidenceSession as _, StructuralOpenOutcome,
+        ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
+        StructuralEvidenceOpen as _, StructuralEvidencePage, StructuralEvidenceSession as _,
+        StructuralOpenOutcome,
     };
     use riffdb_types::{DigestKeyId, Timestamp};
 
@@ -558,6 +623,20 @@ fn stopped_service_audits(
         .3
         .into_operational_after_catalog_validation()?;
     ports.wait_for_exact_locator_fixture_completion()?;
+    Ok(ports)
+}
+
+/// Reads every service-audit record from the stopped server's database.
+#[cfg(riffdb_catalog_v3_leg)]
+fn stopped_service_audits(
+    ws: &TestWorkspace,
+) -> TestResult<Vec<riffdb_storage_api::StoredServiceAuditRecordV1>> {
+    use riffdb_storage_api::{
+        AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
+        StorageScanLimit, StoredAdministrationAuditRecordV1,
+    };
+
+    let ports = stopped_store_ports(ws)?;
     let mut after = None;
     let mut service = Vec::new();
     // Bounded: this store holds at most a few thousand administration records.
@@ -595,7 +674,12 @@ fn assert_saga_audit_rows(ws: &TestWorkspace) -> TestResult<()> {
     };
 
     let records = stopped_service_audits(ws)?;
-    for (saga, uncompensated) in [(620_u32, vec![0_u16]), (621, vec![0]), (622, vec![0])] {
+    for (saga, uncompensated) in [
+        (620_u32, vec![0_u16]),
+        (621, vec![0]),
+        (622, vec![0]),
+        (626, vec![0]),
+    ] {
         let saga_id = uuid_bytes_for_saga(&uuid_str(saga));
         let abandons = records
             .iter()
@@ -650,6 +734,38 @@ fn assert_saga_audit_rows(ws: &TestWorkspace) -> TestResult<()> {
     assert!(
         !committed.is_empty(),
         "a pinned compensating commit is audited with its discriminator"
+    );
+    // The step recovered after a resume replaced the retained authority is
+    // pinned to the capability its commit ran under, so its compensation runs
+    // under that capability, not the resuming one (`ADR-0381` decision 2).
+    let repinned = uuid_bytes_for_saga(&uuid_str(627));
+    let repinned_commits = committed
+        .iter()
+        .filter(|(_, target)| target.saga_id().as_bytes() == &repinned && target.step_index() == 0)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        repinned_commits.len(),
+        1,
+        "saga 627 compensates step 1 once"
+    );
+    assert_eq!(
+        repinned_commits[0].1.capability_id().as_bytes(),
+        &uuid_bytes_for_saga(&uuid_str(9_627)),
+        "the pin is the committing capability, not the resuming one"
+    );
+    // The compensation cut before its advance committed exactly once, under
+    // the revoked capability pinned on step 1.
+    let cut_saga = uuid_bytes_for_saga(&uuid_str(625));
+    let cut_commits = committed
+        .iter()
+        .filter(|(_, target)| target.saga_id().as_bytes() == &cut_saga)
+        .collect::<Vec<_>>();
+    assert_eq!(cut_commits.len(), 1, "the cut compensation commits once");
+    assert_eq!(cut_commits[0].1.step_index(), 0);
+    assert_eq!(
+        cut_commits[0].1.capability_id().as_bytes(),
+        &uuid_bytes_for_saga(&uuid_str(9_625)),
+        "it ran under the revoked capability pinned on step 1"
     );
     for (record, target) in committed {
         assert!(matches!(record.link(), ServiceAuditLinkV1::Command { .. }));
@@ -1883,6 +1999,542 @@ async fn submit_dropped_detached_step(fixture: &Fixture<'_>, saga_id: &str) -> T
     Ok(())
 }
 
+/// `ADR-0381` decision 2: step 1 commits under the owner's first capability
+/// and the saga is parked with the invocation still pending, as a recovering
+/// executor leaves it. A resume by a renewed capability of the same principal
+/// replaces the retained authority, and the re-driven step resolves through
+/// its outcome lookup. Step 2 then finds no account and the plan compensates
+/// step 1. The forward entry is pinned to the capability its own commit was
+/// audited under, never the resuming one, so the compensation runs under the
+/// first capability (asserted on the audit rows after shutdown).
+#[cfg(riffdb_catalog_v3_leg)]
+async fn a_recovered_step_is_pinned_to_its_commit_not_the_resumed_authority(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let both = [ORG_A, ORG_B];
+    let committing_capability_id = uuid_str(9_627);
+    let resuming_capability_id = uuid_str(9_628);
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "repin-owner",
+            file_stem: "repin-owner",
+            organizations: Some(&both),
+            capability_id: Some(&committing_capability_id),
+        })
+        .await?;
+    let renewed = fixture
+        .capability(SagaCapability {
+            principal_id: "repin-owner",
+            file_stem: "repin-owner-renewed",
+            organizations: Some(&both),
+            capability_id: Some(&resuming_capability_id),
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let saga_id = uuid_str(627);
+    fixture.barrier.block_forward_step_after_commit(&saga_id, 0);
+    // Account 99 of org_b does not exist, so step 2 returns AccountMissing
+    // and the plan compensates step 1.
+    let mut input = Fixture::saga_input("repin", 51, 52);
+    input.insert("account_b".to_owned(), app_uuid(99));
+    let started = fixture
+        .sagas
+        .start_saga(
+            "CrossOrgCredit",
+            Some(&saga_id),
+            input,
+            None,
+            budget(3),
+            &owner,
+        )
+        .await?;
+    assert_eq!(started.disposition, ClientSagaDisposition::Admitted);
+    fixture
+        .barrier
+        .wait_forward_step_blocked_after_commit(&saga_id, 0)
+        .await?;
+    let parked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (parked.status, parked.step_count),
+        (ClientSagaStatus::BlockedAuthority, 0),
+        "step 1 committed but is still pending: {parked:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 51);
+
+    fixture
+        .sagas
+        .resume_saga(&saga_id, budget(1), &renewed)
+        .await?
+        .ok_or("parked saga not found on resume")?;
+    let terminal = fixture.settled(&saga_id, &renewed).await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 3),
+        "the re-driven step resolves once, step 2 has no effect, and step 1 is \
+         compensated: {terminal:?}"
+    );
+    // The declared compensation credits org_a/acc_1 by delta_a once more.
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 102);
+    Ok(())
+}
+
+/// `ADR-0381` decision 4 at the public boundary (`SGC-005`, after
+/// evaluation): a compensating command prepared and authorized under one
+/// executor fence, released only after a resume moved the saga to a new
+/// fence, is refused by the post-evaluation twin before the writer's own
+/// fence recheck, and commits nothing. The re-driven compensation under the
+/// current fence then completes the saga.
+#[cfg(riffdb_catalog_v3_leg)]
+async fn a_compensation_superseded_after_evaluation_is_refused_by_the_twin(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "twin-owner",
+            file_stem: "twin-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(623);
+    fixture.barrier.detach_forward_step(&saga_id, 1);
+    fixture.barrier.detach_compensating_step(&saga_id, 0);
+    fixture.admit(&saga_id, "twin", 43, 44, &owner).await?;
+    fixture
+        .barrier
+        .wait_forward_step_detached(&saga_id, 1)
+        .await?;
+    let blocked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (blocked.status, blocked.step_count),
+        (ClientSagaStatus::BlockedAuthority, 1),
+        "{blocked:?}"
+    );
+    let cancelled = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &owner)
+        .await?
+        .ok_or("twin saga not found on cancel")?;
+    assert!(cancelled.cancel_requested);
+    // The compensation of step 1 is prepared and authorized under the
+    // current fence, then withheld: the saga parks as a denial would leave it.
+    fixture
+        .barrier
+        .wait_compensating_step_detached(&saga_id, 0)
+        .await?;
+    let stuck = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (stuck.status, stuck.step_count),
+        (ClientSagaStatus::CompensationFailed, 1),
+        "{stuck:?}"
+    );
+    // The dropped forward step's withheld command can never commit.
+    fixture.barrier.submit_detached_forward_step(&saga_id, 1);
+    fixture
+        .barrier
+        .wait_forward_step_refused(&saga_id, 1)
+        .await?;
+    assert!(
+        !fixture
+            .barrier
+            .forward_step_reported(&saga_id, 1, "committed")
+    );
+
+    // Resume moves the saga to a new fence and the re-driven compensation is
+    // held before it runs, so the withheld command is now the stale one.
+    fixture.barrier.hold_compensating_step(&saga_id, 0);
+    let resumed = fixture
+        .sagas
+        .resume_saga(&saga_id, budget(1), &owner)
+        .await?
+        .ok_or("twin saga not found on resume")?;
+    assert_eq!(resumed.status, ClientSagaStatus::Compensating);
+    assert!(resumed.fencing_token > stuck.fencing_token);
+    fixture
+        .barrier
+        .wait_compensating_step_held(&saga_id, 0)
+        .await?;
+    fixture
+        .barrier
+        .submit_detached_compensating_step(&saga_id, 0);
+    fixture
+        .barrier
+        .wait_compensating_step_result(&saga_id, 0, "other")
+        .await?;
+    for outcome in ["committed", "superseded"] {
+        assert!(
+            !fixture
+                .barrier
+                .compensating_step_reported(&saga_id, 0, outcome),
+            "the stale compensation must be refused by the twin, not {outcome}"
+        );
+    }
+    assert_eq!(
+        fixture.balance(ORG_A, 1).await?,
+        balance_a + 43,
+        "the stale compensation applied nothing"
+    );
+
+    fixture.barrier.release_compensating_step(&saga_id, 0);
+    let terminal = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "the current executor compensates exactly once: {terminal:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 86);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// Parks a saga `CompensationFailed` with `DeniedUnderPin` and its
+/// compensation of step 1 still pending: the owner's org A grant does not
+/// reach the org B account the compensation names.
+#[cfg(riffdb_catalog_v3_leg)]
+async fn park_a_compensation_to_forge(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<(String, CallMetadata)> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "forged-owner",
+            file_stem: "forged-owner",
+            organizations: Some(&[ORG_A]),
+            capability_id: None,
+        })
+        .await?;
+    let saga_id = uuid_str(624);
+    admit_probe(
+        fixture,
+        "CompensationProbe",
+        &saga_id,
+        "forged",
+        (45, 46),
+        Some((ORG_B, 2)),
+        &owner,
+    )
+    .await?;
+    let parked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(parked.status, ClientSagaStatus::BlockedAuthority);
+    fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &owner)
+        .await?
+        .ok_or("forged saga not found on cancel")?;
+    let stuck = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        (stuck.status, stuck.step_count),
+        (ClientSagaStatus::CompensationFailed, 1),
+        "{stuck:?}"
+    );
+    Ok((saga_id, owner))
+}
+
+/// Rewrites, in the stopped server's store, the pending compensation of a
+/// parked saga to credit the org A account the pinned grant does reach:
+/// a pending invocation the saga's pinned plan does not declare.
+#[cfg(riffdb_catalog_v3_leg)]
+fn forge_pending_compensation(ws: &TestWorkspace, saga_id: &str) -> TestResult<()> {
+    use riffdb_storage_api::SagaCoordinationRepository as _;
+    use riffdb_types::{
+        CanonicalRecord, CanonicalValue, PendingStepInvocationV1, SagaCasOutcomeV1,
+        SagaCompareExpectedV1, SagaId,
+    };
+
+    let ports = stopped_store_ports(ws)?;
+    let id = SagaId::from_bytes(uuid_bytes_for_saga(saga_id)).map_err(|_| "saga id")?;
+    let current = ports.read_saga(id)?.ok_or("parked saga")?;
+    let pending = current
+        .pending_invocation()
+        .ok_or("parked saga keeps its pending compensation")?;
+    let bundle = riffdb_contract_ir::ContractBundle::decode(&fs::read(
+        ws.app_dir.join("generated/riffdb.contract.bundle"),
+    )?)?;
+    let command = bundle
+        .commands()
+        .iter()
+        .find(|command| command.command_id() == pending.command_id())
+        .ok_or("pending command plan")?;
+    let field = |name: &str| {
+        command
+            .input()
+            .record()
+            .fields()
+            .iter()
+            .find(|field| field.name() == name)
+            .map(|field| field.id())
+            .ok_or(format!("CreditAccount input {name}"))
+    };
+    let (org_field, account_field) = (field("org_id")?, field("account_id")?);
+    let CanonicalValue::Record(input) =
+        riffdb_types::decode_canonical_value(pending.input_bytes()).map_err(|_| "input")?
+    else {
+        return Err("pending input is a record".into());
+    };
+    let forged_fields = input
+        .fields()
+        .iter()
+        .map(|(id, value)| {
+            if *id == org_field {
+                (*id, CanonicalValue::Uuid(uuid_bytes_for(ORG_A)))
+            } else if *id == account_field {
+                (*id, CanonicalValue::Uuid(uuid_bytes_for(1)))
+            } else {
+                (*id, value.clone())
+            }
+        })
+        .collect::<Vec<_>>();
+    let forged_input = riffdb_types::encode_canonical_command_input(
+        &CanonicalRecord::new(forged_fields).map_err(|_| "forged record")?,
+    )
+    .map_err(|_| "forged input")?;
+    assert_ne!(forged_input.as_slice(), pending.input_bytes());
+    let forged = PendingStepInvocationV1::new(
+        pending.step_index(),
+        pending.direction(),
+        pending.command_id(),
+        pending.contract_lineage().clone(),
+        pending.contract_version(),
+        pending.contract_bundle_hash(),
+        pending.command_plan_hash(),
+        forged_input,
+        pending.tenant_scope().clone(),
+        pending.delegated_actor_id().clone(),
+        pending.caller_idempotency_key().clone(),
+    )
+    .map_err(|_| "forged pending invocation")?;
+    let mut parts = current.to_parts();
+    parts.revision = current.revision().checked_next().ok_or("revision")?;
+    parts.pending_invocation = Some(forged);
+    let next = parts.build().map_err(|_| "forged row")?;
+    match ports.compare_and_swap_saga(
+        SagaCompareExpectedV1::fenced(current.revision(), current.fencing_token()),
+        &next,
+    )? {
+        SagaCasOutcomeV1::Applied(_) => Ok(()),
+        SagaCasOutcomeV1::Conflict(_) => Err("the stopped store changed under the forge".into()),
+    }
+}
+
+/// `ADR-0381` decision 3 at the public boundary (`SGC-004`, `SGC-005`
+/// before evaluation): the pin authorises only the compensation the pinned
+/// plan declares, with the input derived from the start input and ledger. A
+/// stored pending compensation that names an account the pinned grant does
+/// reach, but that the plan does not declare, is denied under the pin when a
+/// resume re-drives it, and nothing commits.
+#[cfg(riffdb_catalog_v3_leg)]
+async fn a_pending_compensation_the_plan_does_not_declare_is_refused(
+    fixture: &mut Fixture<'_>,
+    saga_id: &str,
+    owner: &CallMetadata,
+) -> TestResult<()> {
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let resumed = fixture
+        .sagas
+        .resume_saga(saga_id, budget(1), owner)
+        .await?
+        .ok_or("forged saga not found on resume")?;
+    assert_eq!(resumed.status, ClientSagaStatus::Compensating);
+    let restuck = fixture.settled(saga_id, owner).await?;
+    assert_eq!(
+        (restuck.status, restuck.step_count),
+        (ClientSagaStatus::CompensationFailed, 1),
+        "the undeclared compensation must be denied under the pin: {restuck:?}"
+    );
+    assert!(
+        restuck
+            .diagnostic_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("denied_under_pin")),
+        "{restuck:?}"
+    );
+    assert_eq!(
+        fixture.balance(ORG_A, 1).await?,
+        balance_a,
+        "the undeclared compensation applied nothing"
+    );
+    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
+    Ok(())
+}
+
+/// A saga cut by a process crash, and the balances before it.
+#[cfg(riffdb_catalog_v3_leg)]
+struct SagaCut {
+    saga_id: String,
+    observer: CallMetadata,
+    balance_a: i64,
+    balance_b: i64,
+}
+
+/// Parks a saga with step 1 committed under a capability that is then
+/// revoked, cancels it, and ends the daemon once the compensation of step 1,
+/// running under the revoked pin, has committed and before `AdvanceSagaStep`
+/// records it.
+#[cfg(riffdb_catalog_v3_leg)]
+async fn cut_a_pinned_compensation_before_its_advance(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<SagaCut> {
+    let revoked_capability_id = uuid_str(9_625);
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "cut-owner",
+            file_stem: "cut-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: Some(&revoked_capability_id),
+        })
+        .await?;
+    let observer = fixture.reader_meta.clone();
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(625);
+    park_on_step_two_by_revocation(
+        fixture,
+        &saga_id,
+        "cut",
+        (47, 48),
+        &owner,
+        &revoked_capability_id,
+        &observer,
+    )
+    .await?;
+    fixture.barrier.crash_after_compensating_commit(&saga_id, 0);
+    // The cancel may itself drive the compensation into the cut, so its
+    // reply is not awaited for success.
+    let _ = fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &observer)
+        .await;
+    Ok(SagaCut {
+        saga_id,
+        observer,
+        balance_a,
+        balance_b,
+    })
+}
+
+/// `SGC-010` for a pinned compensation (`ADR-0381`, `ADR-0378`): after the
+/// restart the recovering executor finds the committed compensation through
+/// its outcome lookup under the same identity, with the pinned capability
+/// still revoked, records exactly one compensating ledger entry and ends the
+/// saga `Compensated`; the compensation applied once.
+#[cfg(riffdb_catalog_v3_leg)]
+async fn a_cut_compensation_recovers_through_its_outcome_once(
+    fixture: &mut Fixture<'_>,
+    cut: &SagaCut,
+) -> TestResult<()> {
+    let terminal = fixture
+        .terminal_after_restart(&cut.saga_id, &cut.observer)
+        .await?;
+    assert_eq!(
+        (terminal.status, terminal.step_count),
+        (ClientSagaStatus::Compensated, 2),
+        "one forward and exactly one compensating entry: {terminal:?}"
+    );
+    assert_eq!(
+        fixture.balance(ORG_A, 1).await?,
+        cut.balance_a + 2 * 47,
+        "the forward step and its compensation each applied once"
+    );
+    assert_eq!(fixture.balance(ORG_B, 2).await?, cut.balance_b);
+    Ok(())
+}
+
+/// Parks a saga `CompensationFailed` and ends the daemon once the
+/// orchestrator's abandon transition is durable and before its `Succeeded`
+/// audit row is appended.
+#[cfg(riffdb_catalog_v3_leg)]
+async fn cut_an_abandon_before_its_terminal_audit(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<SagaCut> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "abandon-cut-owner",
+            file_stem: "abandon-cut-owner",
+            organizations: Some(&[ORG_A]),
+            capability_id: None,
+        })
+        .await?;
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let balance_b = fixture.balance(ORG_B, 2).await?;
+    let saga_id = uuid_str(626);
+    admit_probe(
+        fixture,
+        "CompensationProbe",
+        &saga_id,
+        "abandon-cut",
+        (49, 50),
+        Some((ORG_B, 2)),
+        &owner,
+    )
+    .await?;
+    let parked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(parked.status, ClientSagaStatus::BlockedAuthority);
+    fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &owner)
+        .await?
+        .ok_or("abandon-cut saga not found on cancel")?;
+    let stuck = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(stuck.status, ClientSagaStatus::CompensationFailed);
+    fixture.barrier.crash_after_abandon(&saga_id);
+    let orchestrator = fixture.reader_meta.clone();
+    assert!(
+        abandon(
+            fixture,
+            7_160,
+            &saga_id,
+            "operator accepted the uncompensated effects",
+            &orchestrator,
+        )
+        .await
+        .is_err(),
+        "the daemon ends before the abandon replies"
+    );
+    Ok(SagaCut {
+        saga_id,
+        observer: owner,
+        balance_a,
+        balance_b,
+    })
+}
+
+/// `SGC-010` for abandon (`ADR-0381` decision 9): the transition survived
+/// the cut, and the orchestrator's retry of the same request returns the
+/// recorded abandon and appends the missing `Succeeded` audit row; a second
+/// retry writes nothing (the audit rows are checked once the server stops).
+#[cfg(riffdb_catalog_v3_leg)]
+async fn a_replayed_abandon_completes_its_audit(
+    fixture: &mut Fixture<'_>,
+    cut: &SagaCut,
+) -> TestResult<()> {
+    let view = fixture.view(&cut.saga_id, &cut.observer).await?;
+    assert_eq!(
+        view.status,
+        ClientSagaStatus::AbortedUncompensated,
+        "the abandon transition is durable before the cut: {view:?}"
+    );
+    let orchestrator = fixture.reader_meta.clone();
+    for _ in 0..2 {
+        let replayed = abandoned(
+            abandon(
+                fixture,
+                7_160,
+                &cut.saga_id,
+                "operator accepted the uncompensated effects",
+                &orchestrator,
+            )
+            .await,
+            "abandon retried after the cut",
+        )?;
+        assert_eq!(replayed.uncompensated_steps, vec![0]);
+    }
+    assert_eq!(fixture.balance(ORG_A, 1).await?, cut.balance_a + 49);
+    assert_eq!(fixture.balance(ORG_B, 2).await?, cut.balance_b);
+    Ok(())
+}
+
 /// Calls the administration `AbandonSaga` RPC.
 #[cfg(riffdb_catalog_v3_leg)]
 async fn abandon(
@@ -2190,6 +2842,96 @@ async fn denied_compensation_parks_and_resume_retries_the_same_identity(
     assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 33);
     assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
     abandon_parked_saga(fixture, &saga_id, &owner, 7_120, &[0]).await?;
+    Ok(())
+}
+
+/// A compensating command whose execution fails (checked arithmetic overflows
+/// on the account it credits) parks the saga `CompensationFailed` with the
+/// symbolic reason `outcome_not_success`, as a non-success outcome does
+/// (`ADR-0381` decision 7).
+#[cfg(riffdb_catalog_v3_leg)]
+async fn failed_compensation_parks_outcome_not_success(
+    fixture: &mut Fixture<'_>,
+) -> TestResult<()> {
+    let owner = fixture
+        .capability(SagaCapability {
+            principal_id: "failed-owner",
+            file_stem: "failed-owner",
+            organizations: Some(&[ORG_A, ORG_B]),
+            capability_id: None,
+        })
+        .await?;
+    let opened = execute_grpc_command(
+        &mut fixture.reader,
+        &fixture.reader_meta,
+        ApplicationCommand::new(
+            "OpenAccount".to_owned(),
+            Some(1),
+            BTreeMap::from([
+                (
+                    "req_key".to_owned(),
+                    ApplicationValue::String("authority-open-a7".to_owned()),
+                ),
+                ("org_id".to_owned(), app_uuid(ORG_A)),
+                ("account_id".to_owned(), app_uuid(7)),
+                ("balance".to_owned(), ApplicationValue::I64(i64::MAX - 10)),
+                (
+                    "label".to_owned(),
+                    ApplicationValue::String("near-max".to_owned()),
+                ),
+                (
+                    "state".to_owned(),
+                    ApplicationValue::Enum("Open".to_owned()),
+                ),
+            ]),
+        )?,
+        3,
+    )
+    .await?;
+    assert_eq!(opened.outcome.as_deref(), Some("Opened"));
+    let balance_a = fixture.balance(ORG_A, 1).await?;
+    let saga_id = uuid_str(628);
+    fixture.barrier.detach_forward_step(&saga_id, 1);
+    // The compensation credits org_a/acc_7 by delta_a, which overflows.
+    admit_probe(
+        fixture,
+        "CompensationProbe",
+        &saga_id,
+        "failed",
+        (53, 54),
+        Some((ORG_A, 7)),
+        &owner,
+    )
+    .await?;
+    fixture
+        .barrier
+        .wait_forward_step_detached(&saga_id, 1)
+        .await?;
+    let parked = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(parked.status, ClientSagaStatus::BlockedAuthority);
+    fixture
+        .sagas
+        .cancel_saga(&saga_id, budget(1), &owner)
+        .await?
+        .ok_or("failed saga not found on cancel")?;
+    let stuck = fixture.settled(&saga_id, &owner).await?;
+    assert_eq!(
+        stuck.status,
+        ClientSagaStatus::CompensationFailed,
+        "{stuck:?}"
+    );
+    assert_eq!(
+        stuck.diagnostic_reason.as_deref(),
+        Some(
+            "compensation of step 0 cannot proceed: outcome_not_success: execution failed: \
+             ArithmeticFault"
+        ),
+        "the reason is the symbolic name: {stuck:?}"
+    );
+    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 53);
+    assert_eq!(fixture.balance(ORG_A, 7).await?, i64::MAX - 10);
+    submit_dropped_detached_step(fixture, &saga_id).await?;
+    abandon_parked_saga(fixture, &saga_id, &owner, 7_170, &[0]).await?;
     Ok(())
 }
 

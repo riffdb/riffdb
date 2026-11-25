@@ -9362,6 +9362,18 @@ impl Drop for RedbDurabilityEpoch {
 }
 
 impl RedbWriteAccess {
+    /// Refuses unless this store's catalog is V3, the only one whose saga rows
+    /// are V2 and whose pinned compensations write the V8 capsule
+    /// (`ADR-0381` decisions 1 and 10).
+    pub(crate) fn require_catalog_v3_saga_rows(&self) -> Result<(), StorageError> {
+        match crate::saga::saga_row_format_for_shared(&self.shared)? {
+            riffdb_types::SagaRowFormatV1::V2 => Ok(()),
+            riffdb_types::SagaRowFormatV1::V1 => {
+                Err(storage_error(StorageErrorKind::InvariantViolation))
+            }
+        }
+    }
+
     pub(crate) fn service_audit_sequences(
         &self,
         request_id: riffdb_types::RequestId,

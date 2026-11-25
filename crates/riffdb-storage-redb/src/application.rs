@@ -224,6 +224,13 @@ fn capsulate_command_rows(
     }
     let wire_version = riffdb_storage_api::command_segment_wire_version_v1(&capsules);
     let access = &core.access;
+    // `ADR-0381` decisions 1 and 10: only a pinned compensation carries the
+    // discriminator that selects the V8 capsule, and only a catalog V3 store
+    // runs one. A catalog V2 store never writes the identity its predecessor
+    // binaries cannot read.
+    if wire_version == riffdb_storage_api::CommandCapsuleWireVersionV1::V8 {
+        access.require_catalog_v3_saga_rows()?;
+    }
     let (capsules, prepared_capsules) =
         access.prepare_command_segment_capsules(capsules, wire_version)?;
     let segment = build_command_segment(access, capsules)?;

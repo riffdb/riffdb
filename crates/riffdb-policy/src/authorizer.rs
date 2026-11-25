@@ -594,9 +594,15 @@ where
     /// evaluated with the binding of the pinned revision. The capability's
     /// lifecycle and expiry are not read, and the role-wide command allowance
     /// forward steps use plays no part.
+    ///
+    /// The declared compensation is derived here, from `bundle` (which must
+    /// be the saga's pinned bundle) and the row's start input and ledger, and
+    /// compared with the stored pending invocation. Nothing in `authority`
+    /// beyond the saga id and fence is trusted.
     pub fn authorize_saga_compensation(
         &self,
         authority: &SagaCompensationAuthority,
+        bundle: &riffdb_contract_ir::ContractBundle,
         request: OperationRequest,
     ) -> Result<Decision, AuthorizationError> {
         let deny = |code: PolicyCode| {
@@ -616,6 +622,9 @@ where
                 ));
                 AuthorizationError::CurrentCapabilityUnavailable
             })?;
+        if !pending_compensation_is_declared(bundle, resolution.saga()) {
+            return deny(PolicyCode::DelegationExceedsAuthority);
+        }
         let pinned = resolution.pinned();
         let row_policy_authority = match (
             pinned.row_policy_principal_binding(),
@@ -1407,6 +1416,29 @@ fn validate_current_for_operation(
         ServiceOperationV1::GetActiveContract | ServiceOperationV1::DescribeContract => Ok(()),
         _ => Err(PolicyCode::DelegationExceedsAuthority),
     }
+}
+
+/// The plan half of `ADR-0381` decision 3: `bundle` is the saga's pinned
+/// bundle, and the stored pending compensation is exactly the one its plan
+/// declares for the step, with the input derived from the row's start input
+/// and ledger.
+fn pending_compensation_is_declared(
+    bundle: &riffdb_contract_ir::ContractBundle,
+    saga: &riffdb_types::StoredSagaInstanceV2,
+) -> bool {
+    if bundle.bundle_hash() != saga.contract_bundle_hash()
+        || bundle.lineage() != saga.contract_lineage()
+        || bundle.contract_version() != saga.contract_version()
+    {
+        return false;
+    }
+    let (Some(pending), Ok(Some(declared))) = (
+        saga.pending_invocation(),
+        crate::saga_derivation::declared_compensation(bundle, saga),
+    ) else {
+        return false;
+    };
+    pending == &declared
 }
 
 /// The grant half of `ADR-0381` decision 3 over the pinned capability's

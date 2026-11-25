@@ -1234,6 +1234,19 @@ impl RedbOperationalPorts {
     pub fn mutation_gate_is_held_for_test(&self) -> Result<bool, StorageError> {
         self.shared.mutation_gate.is_busy()
     }
+
+    /// Fixture-only writer fault: before this store's first saga access, makes
+    /// its saga writer encode V1 rows, the rows and journal frames a catalog
+    /// V2 binary writes, whatever catalog the store declares. Proofs use it to
+    /// put an old-format row or frame on a catalog V3 store. Returns `false`
+    /// when the saga layout was already resolved. Normal builds omit it.
+    #[doc(hidden)]
+    pub fn write_legacy_saga_rows_for_test(&self) -> bool {
+        self.saga_coordinator()
+            .row_format
+            .set(SagaRowFormatV1::V1)
+            .is_ok()
+    }
 }
 
 fn saga_inputs_match_for_idempotent_replay(
@@ -1268,6 +1281,13 @@ fn saga_inputs_match_for_idempotent_replay(
 }
 
 impl SagaCoordinationRepository for RedbOperationalPorts {
+    fn read_command_commit_capability(
+        &self,
+        request_id: riffdb_types::RequestId,
+    ) -> Result<Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>, StorageError> {
+        self.command_commit_capability(request_id)
+    }
+
     fn admit_or_get_saga(
         &self,
         instance: &StoredSagaInstanceV2,

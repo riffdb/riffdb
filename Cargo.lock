@@ -2247,6 +2247,7 @@ version = "0.2.5"
 dependencies = [
  "riffdb-auth",
  "riffdb-contract-ir",
+ "riffdb-invariant",
  "riffdb-observability",
  "riffdb-storage-api",
  "riffdb-testkit",

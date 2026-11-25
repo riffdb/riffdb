@@ -378,7 +378,10 @@ still commits once before it is compensated.
 The rules above, from **Whose authority compensation runs under** on, describe
 a catalog V2 store. On a catalog V3 store (`ADR-0381`) each committed step
 records the capability and revision that authorised it, and compensation runs
-under that record instead of the saga's current capability:
+under that record instead of the saga's current capability. The record is the
+capability the step's own commit was audited under. A step whose commit is
+found again after a restart or a resume is recorded with that capability, even
+when a resume has since given the saga a renewed one:
 
 - A compensating step is authorised against the stored grant and principal
   facts of the capability pinned on the step it undoes. That capability may
@@ -420,6 +423,14 @@ partition scope `all` and no row policy. A scoped principal, even the saga's
 owner, is refused with `AuthorizationDenied`. Abandon is refused with a
 validation error for any saga that is not `CompensationFailed`, because its
 compensation can still run. The reason must be 1 to 1,024 bytes.
+
+Abandon, the four reasons above and compensation under the pinned capability
+exist only on a store whose catalog is V3. On a catalog V2 store every saga
+keeps the earlier behaviour: compensation runs under the retained authority, a
+compensation that cannot proceed parks the saga `BlockedAuthority`, and
+abandon is refused with the same validation error for every saga until the
+store is converted to catalog V3 (see the saga rows note in
+[upgrade and removal](../upgrade-removal.md)).
 
 Abandon runs no command. In one fenced transition it ends the saga as
 `AbortedUncompensated` and records:

@@ -288,6 +288,11 @@ fn render_fixture_inventory(
         "fixtures/compatibility/journal-frame-v6-saga.hex",
         "fixtures/compatibility/journal-frame-v6-saga-catalog-v3.hex",
         "fixtures/storage/writer-3-native-commands-and-backup.sparsehex",
+        // `ADR-0381` decision 11: the frozen V2 saga rows and the V1 row kept
+        // as conversion input.
+        "fixtures/storage/saga-instance-v1.hex",
+        "fixtures/storage/saga-instance-v2-abandoned.hex",
+        "fixtures/storage/saga-instance-v2-stuck.hex",
         "fixtures/compatibility/journal-extent-header-v3.hex",
         "fixtures/compatibility/journal-extent-header-v4.hex",
         "fixtures/compatibility/journal-sealed-footer-v1.hex",

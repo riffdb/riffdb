@@ -365,6 +365,7 @@ pub trait CurrentPolicyPort: Send + Sync {
     fn authorize_saga_compensation(
         &self,
         _authority: &riffdb_auth::SagaCompensationAuthority,
+        _bundle: &riffdb_contract_ir::ContractBundle,
         _request: OperationRequest,
     ) -> Result<Decision, AuthorizationError> {
         Err(AuthorizationError::CurrentCapabilityUnavailable)
@@ -503,9 +504,10 @@ where
     fn authorize_saga_compensation(
         &self,
         authority: &riffdb_auth::SagaCompensationAuthority,
+        bundle: &riffdb_contract_ir::ContractBundle,
         request: OperationRequest,
     ) -> Result<Decision, AuthorizationError> {
-        CurrentAuthorizer::authorize_saga_compensation(self, authority, request)
+        CurrentAuthorizer::authorize_saga_compensation(self, authority, bundle, request)
     }
 
     fn authorize_application_export(

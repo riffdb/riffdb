@@ -384,6 +384,7 @@ impl<S: CapabilityReader + Send + Sync> CurrentPolicyPort for ServerCurrentPolic
     fn authorize_saga_compensation(
         &self,
         authority: &riffdb_auth::SagaCompensationAuthority,
+        bundle: &riffdb_contract_ir::ContractBundle,
         request: OperationRequest,
     ) -> Result<Decision, AuthorizationError> {
         let resolver = CapabilityReaderCurrentResolver::new(&self.storage);
@@ -395,7 +396,7 @@ impl<S: CapabilityReader + Send + Sync> CurrentPolicyPort for ServerCurrentPolic
             self.environment.clone(),
         )
         .with_trusted_audience_catalog(&self.trusted_audiences);
-        authorizer.authorize_saga_compensation(authority, request)
+        authorizer.authorize_saga_compensation(authority, bundle, request)
     }
 
     fn authorize_contract_migration(

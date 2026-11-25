@@ -1082,6 +1082,14 @@ impl riffdb_storage_api::ReactiveModuleRepository for RedbSharedPorts {
 }
 
 impl SagaCoordinationRepository for RedbSharedPorts {
+    fn read_command_commit_capability(
+        &self,
+        request_id: riffdb_types::RequestId,
+    ) -> Result<Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>, StorageError> {
+        self.operational()
+            .read_command_commit_capability(request_id)
+    }
+
     fn admit_or_get_saga(
         &self,
         instance: &StoredSagaInstanceV2,

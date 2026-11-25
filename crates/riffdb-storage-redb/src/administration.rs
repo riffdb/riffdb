@@ -3040,6 +3040,45 @@ where
     Ok(lifecycle)
 }
 
+impl RedbOperationalPorts {
+    /// The capability and revision on the audit lifecycle of the command
+    /// committed under `request_id`, or `None` when no completed command
+    /// lifecycle with a principal is retained under it (`ADR-0381` decision
+    /// 2). It reads through a write access that it aborts, so it sees every
+    /// journaled and command-owned audit row and writes nothing.
+    pub(crate) fn command_commit_capability(
+        &self,
+        request_id: RequestId,
+    ) -> Result<Option<(riffdb_types::CapabilityId, NonZeroU64)>, StorageError> {
+        let access = if self.standard_writer_journal_enabled() {
+            self.begin_deferred_service_audit_write()?
+        } else {
+            self.begin_attributed_write(
+                riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+            )?
+        };
+        let lifecycle = access
+            .service_audit_sequences_for(&BTreeSet::from([request_id]))
+            .and_then(|sequences| {
+                service_lifecycle_in_access(
+                    &access,
+                    request_id,
+                    sequences.get(&request_id).map(Vec::as_slice).unwrap_or(&[]),
+                )
+            });
+        access.abort()?;
+        Ok(match lifecycle? {
+            Some(ServiceLifecycle::Started {
+                record,
+                terminal: true,
+            }) if record.operation() == ServiceOperationV1::ExecuteCommand => record
+                .principal()
+                .map(|principal| (principal.capability_id(), principal.capability_revision())),
+            _ => None,
+        })
+    }
+}
+
 fn service_lifecycle_in_access(
     access: &RedbWriteAccess,
     request_id: RequestId,

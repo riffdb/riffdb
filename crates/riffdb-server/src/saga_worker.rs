@@ -94,6 +94,11 @@ impl fmt::Debug for SagaWorkNotification {
 pub(crate) struct ServerSagaCoordinator {
     admit: BlockingPortExecutor<StoredSagaInstanceV2, SagaAdmissionStorageOutcomeV1, SagaPortError>,
     read: BlockingPortExecutor<SagaId, Option<StoredSagaInstanceV2>, SagaPortError>,
+    commit_capability: BlockingPortExecutor<
+        riffdb_types::RequestId,
+        Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>,
+        SagaPortError,
+    >,
     cas: BlockingPortExecutor<
         (SagaCompareExpectedV1, StoredSagaInstanceV2),
         SagaCasOutcomeV1,
@@ -124,6 +129,7 @@ impl ServerSagaCoordinator {
     ) -> Self {
         let admit_storage = storage.clone();
         let read_storage = storage.clone();
+        let capability_storage = storage.clone();
         let drop_storage = storage.clone();
         let cas_storage = storage;
         Self {
@@ -164,6 +170,11 @@ impl ServerSagaCoordinator {
             }),
             read: driver.executor(move |saga_id| {
                 read_storage.read_saga(saga_id).map_err(map_storage_error)
+            }),
+            commit_capability: driver.executor(move |request_id| {
+                capability_storage
+                    .read_command_commit_capability(request_id)
+                    .map_err(map_storage_error)
             }),
             cas: driver.executor(move |(expected, replacement)| {
                 cas_storage
@@ -240,6 +251,24 @@ impl SagaCoordinationPort for ServerSagaCoordinator {
             let permit = permit.map_err(|_| SagaPortError::Unavailable)?;
             permit
                 .submit((expected_revision, next, pending))
+                .map_err(|_| SagaPortError::Unavailable)?
+                .completion()
+                .await
+                .map_err(|_| SagaPortError::Unavailable)?
+        })
+    }
+
+    fn read_command_commit_capability(
+        &self,
+        request_id: riffdb_types::RequestId,
+        control: &RequestControl,
+    ) -> PortFuture<'_, Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>, SagaPortError>
+    {
+        let permit = self.commit_capability.reserve(control);
+        Box::pin(async move {
+            let permit = permit.map_err(|_| SagaPortError::Unavailable)?;
+            permit
+                .submit(request_id)
                 .map_err(|_| SagaPortError::Unavailable)?
                 .completion()
                 .await

@@ -1417,6 +1417,17 @@ impl MultiDbServer {
         }
         Ok(())
     }
+
+    /// Waits for the daemon to end at a process cut the saga barrier armed.
+    #[cfg(riffdb_catalog_v3_leg)]
+    fn wait_for_barrier_crash(&mut self) -> TestResult<()> {
+        let mut controller = self.controller.take().ok_or("riffdbd is not running")?;
+        let exit = controller.wait_for_exit(Duration::from_secs(30))?;
+        if exit.status.code() != Some(saga_step_barrier::CRASH_EXIT_CODE) {
+            return Err(format!("riffdbd did not end at the barrier cut: {}", exit.status).into());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for MultiDbServer {
@@ -1547,15 +1558,19 @@ async fn account_balance(
     }
 }
 
-/// `ADR-0378` obligation `blocked-saga-terminates`.
+// req: SGC-001
+/// `ADR-0378` obligation `blocked-saga-terminates`, and on a catalog V3 store
+/// `SGC-001` (`ADR-0381`).
 ///
 /// `scope_blocked` sagas are parked on a step their live, org_a-scoped
 /// capability can never be authorized for, with step 1 committed; each owner
 /// cancels its own. `revoked` is parked the same way because its capability
-/// was revoked; a no-wider capability of the same owner cancels it and
-/// becomes the authority its compensation runs under. One cancel each drops
-/// the blocked step. The sagas then terminate without ever running the
-/// dropped step, and `retire-before` stops refusing.
+/// was revoked; a capability of the same owner cancels it. On a catalog V2
+/// store cancel rebinds the saga to that no-wider capability; on a catalog V3
+/// store cancel changes no authority and the compensation runs under the
+/// revoked capability pinned on step 1. One cancel each drops the blocked
+/// step. The sagas then terminate without ever running the dropped step, and
+/// `retire-before` stops refusing.
 #[allow(clippy::too_many_arguments)]
 async fn a_blocked_authority_saga_terminates_after_cancel_and_unblocks_retire_before(
     ws: &TestWorkspace,

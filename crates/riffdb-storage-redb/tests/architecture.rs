@@ -3180,3 +3180,115 @@ fn imports_catalog_crate(source: &str) -> bool {
         .match_indices("riffdb_catalog")
         .any(|(index, name)| !source[index + name.len()..].starts_with('_'))
 }
+
+/// Production sources of the adapter: test modules and test-only files are
+/// left out, so a test fixture that seeds the table is not a store operation.
+fn production_sources() -> Vec<(PathBuf, String)> {
+    let mut paths = Vec::new();
+    collect_rust_sources(&crate_root().join("src"), &mut paths);
+    paths.sort();
+    paths
+        .into_iter()
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            name != "tests.rs" && !name.ends_with("_tests.rs")
+        })
+        .map(|path| {
+            let source = without_whitespace(&production_source(&path));
+            (path, source)
+        })
+        .collect()
+}
+
+/// Whether the statement that ends at `prefix` binds a mutable table.
+fn binds_mutably(prefix: &str) -> bool {
+    let statement_start = prefix.rfind([';', '{']).map_or(0, |start| start + 1);
+    prefix[statement_start..].contains("letmut")
+}
+
+#[test]
+// req: SGC-006
+fn no_store_operation_deletes_or_rewrites_a_capability_record() {
+    // `ADR-0381` decision 1. The record codec admits only the active record
+    // and its revoked post-image (`capability_immutability`); this guard
+    // closes the store side. The capability table is opened for writing in
+    // exactly three owners: create and bootstrap insert once and refuse an
+    // existing row, and revoke replaces the row only with the revoked
+    // post-image of the exact record it read. Nothing removes a row, clears
+    // the table or drops it.
+    let owner_open = "letmuttable=transaction.open_table(CAPABILITIES)";
+    let mut owners = Vec::new();
+    for (path, source) in production_sources() {
+        assert!(
+            !source.contains("delete_table(CAPABILITIES)")
+                && !source.contains("delete_table(crate::layout::CAPABILITIES)"),
+            "{} drops the capability table",
+            path.display()
+        );
+        for (index, _) in source.match_indices(owner_open) {
+            let block = &source[index..];
+            let block = block.split_once('}').map_or(block, |(block, _)| block);
+            owners.push((path.clone(), block.to_owned()));
+        }
+        for name in [
+            "open_table(CAPABILITIES)",
+            "open_table(crate::layout::CAPABILITIES)",
+        ] {
+            for (index, _) in source.match_indices(name) {
+                let prefix = &source[..index];
+                if prefix.ends_with("letmuttable=transaction.") {
+                    continue;
+                }
+                assert!(
+                    !binds_mutably(prefix),
+                    "{} opens the capability table for writing outside the owners",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_eq!(
+        owners.len(),
+        3,
+        "exactly create, bootstrap and revoke write capability rows: {owners:?}"
+    );
+    let mut insert_once = 0;
+    let mut revoke = 0;
+    for (path, block) in &owners {
+        assert!(
+            [
+                ".remove(",
+                ".retain(",
+                ".extract_if(",
+                ".pop_first(",
+                ".pop_last("
+            ]
+            .iter()
+            .all(|removal| !block.contains(removal)),
+            "{} removes a capability row",
+            path.display()
+        );
+        assert_eq!(
+            block.matches(".insert(").count(),
+            1,
+            "{} writes one capability row",
+            path.display()
+        );
+        if block.contains(".is_some(){returnErr(invariant());") {
+            insert_once += 1;
+        } else if block.contains(".ok_or_else(invariant)?;")
+            && block.contains("ifprior!=record{returnErr(invariant());")
+        {
+            revoke += 1;
+        } else {
+            panic!(
+                "{}: a capability write that is neither insert-once nor the revoke of the record it read: {block}",
+                path.display()
+            );
+        }
+    }
+    assert_eq!((insert_once, revoke), (2, 1));
+}

@@ -1903,6 +1903,36 @@ impl RiffDbServiceInner {
         .map_err(|_| PublicError::storage_unavailable().into())
     }
 
+    /// Appends the terminal row of a saga administration request whose
+    /// transition is already durable. Storage refuses it unless this request
+    /// has an open `Started` row with the same principal and targets, so a
+    /// refusal means it is already complete (or was never started) and
+    /// nothing is written.
+    pub(crate) async fn complete_saga_administration_audit(
+        &self,
+        context: &RequestContext,
+        operation: ServiceOperationV1,
+        phase: ServiceAuditPhaseV1,
+        targets: ServiceAuditTargetsV1,
+    ) -> ServiceResult<()> {
+        match self
+            .append_audit(
+                context,
+                operation,
+                phase,
+                targets,
+                None,
+                ServiceAuditLinkV1::None,
+                AuditAppendControl::Terminal,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(failure) if failure.cause() == AuditFailureCause::RequestConflict => Ok(()),
+            Err(_) => Err(PublicError::storage_unavailable().into()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn append_audit(
         &self,

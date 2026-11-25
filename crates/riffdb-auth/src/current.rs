@@ -223,9 +223,17 @@ pub struct SagaCompensationResolution {
     saga_name: String,
     delegated_actor_id: ActorId,
     command_id: riffdb_types::CommandId,
+    saga: riffdb_types::StoredSagaInstanceV2,
 }
 
 impl SagaCompensationResolution {
+    /// The stored saga row the pin and pending compensation were read from.
+    /// The authorizer derives the declared compensation from it.
+    #[must_use]
+    pub const fn saga(&self) -> &riffdb_types::StoredSagaInstanceV2 {
+        &self.saga
+    }
+
     /// The pinned capability, its revision the pinned one.
     #[must_use]
     pub const fn pinned(&self) -> &CurrentCapability {
@@ -278,7 +286,6 @@ fn saga_compensation_pin(
 ) -> Option<(CapabilityId, std::num::NonZeroU64)> {
     use riffdb_types::{SagaRowFormatV1, SagaStepDirectionV1, SagaStepEffectDispositionV1};
     let fence = authority.step_fence();
-    let declared = authority.declaration();
     if saga.saga_id() != authority.saga_id()
         || saga.row_format() != SagaRowFormatV1::V2
         || saga.lifecycle_status().is_terminal()
@@ -290,9 +297,6 @@ fn saga_compensation_pin(
     let pending = saga.pending_invocation()?;
     if pending.direction() != SagaStepDirectionV1::Compensate
         || pending.step_index() != fence.step_index()
-        || pending.command_id() != declared.command_id()
-        || pending.command_plan_hash() != declared.command_plan_hash()
-        || pending.input_bytes() != declared.input_bytes()
         || pending.delegated_actor_id() != saga.delegated_actor_id()
         || pending.contract_lineage() != saga.contract_lineage()
         || pending.contract_version() != saga.contract_version()
@@ -436,6 +440,7 @@ where
             saga_name: saga.saga_name().to_owned(),
             delegated_actor_id: saga.delegated_actor_id().clone(),
             command_id,
+            saga,
         })
     }
 }
@@ -871,14 +876,13 @@ mod tests {
         saga: &riffdb_types::StoredSagaInstanceV2,
         step: u16,
         direction: riffdb_types::SagaStepDirectionV1,
-        command: riffdb_types::CommandId,
-        plan_hash: riffdb_types::PlanHash,
-        input: Vec<u8>,
     ) -> SagaCompensationAuthority {
-        SagaCompensationAuthority::new(
-            riffdb_types::SagaStepFence::new(saga.saga_id(), saga.fencing_token(), step, direction),
-            crate::SagaCompensationDeclaration::new(command, plan_hash, input),
-        )
+        SagaCompensationAuthority::new(riffdb_types::SagaStepFence::new(
+            saga.saga_id(),
+            saga.fencing_token(),
+            step,
+            direction,
+        ))
     }
 
     fn revoked_and_expired(keys: &CapabilityDigestKeyProvider) -> StoredCapabilityRecordV1 {
@@ -911,9 +915,6 @@ mod tests {
                 &saga,
                 0,
                 riffdb_types::SagaStepDirectionV1::Compensate,
-                riffdb_types::CommandId::first(),
-                plan(0x77),
-                vec![9, 9],
             ))
             .expect("pinned compensation resolves");
         assert_eq!(resolution.pinned().capability_id(), capability_id());
@@ -928,6 +929,7 @@ mod tests {
         );
         assert_eq!(resolution.command_id(), riffdb_types::CommandId::first());
         assert_eq!(resolution.saga_name(), "PlaceOrder");
+        assert_eq!(resolution.saga(), &saga);
         assert_eq!(
             format!("{resolution:?}"),
             "SagaCompensationResolution([REDACTED])"
@@ -955,70 +957,24 @@ mod tests {
                 .resolve_saga_compensation(&authority)
                 .is_err()
         };
-        let declared = |step, direction, command, plan_hash, input| {
-            compensation_authority(&saga, step, direction, command, plan_hash, input)
-        };
-        let other_command = riffdb_types::CommandId::new(2).expect("command two");
         let compensate = SagaStepDirectionV1::Compensate;
         let record = || revoked_and_expired(&keys);
-        // Another input, command, plan, step, or a forward step.
+        // Another step, or a forward step. The declared command and input
+        // are derived by the authorizer from the row, never carried here.
         for authority in [
-            declared(
-                0,
-                compensate,
-                riffdb_types::CommandId::first(),
-                plan(0x77),
-                vec![9, 8],
-            ),
-            declared(0, compensate, other_command, plan(0x77), vec![9, 9]),
-            declared(
-                0,
-                compensate,
-                riffdb_types::CommandId::first(),
-                plan(0x78),
-                vec![9, 9],
-            ),
-            declared(
-                1,
-                compensate,
-                riffdb_types::CommandId::first(),
-                plan(0x77),
-                vec![9, 9],
-            ),
-            declared(
-                0,
-                SagaStepDirectionV1::Forward,
-                riffdb_types::CommandId::first(),
-                plan(0x77),
-                vec![9, 9],
-            ),
+            compensation_authority(&saga, 1, compensate),
+            compensation_authority(&saga, 0, SagaStepDirectionV1::Forward),
         ] {
             assert!(refused(&saga, record(), authority));
         }
-        let valid = || {
-            compensation_authority(
-                &saga,
-                0,
-                compensate,
-                riffdb_types::CommandId::first(),
-                plan(0x77),
-                vec![9, 9],
-            )
-        };
+        let valid = || compensation_authority(&saga, 0, compensate);
         // A stale fence.
-        let stale = SagaCompensationAuthority::new(
-            riffdb_types::SagaStepFence::new(
-                saga.saga_id(),
-                saga.fencing_token().checked_next().expect("token"),
-                0,
-                compensate,
-            ),
-            crate::SagaCompensationDeclaration::new(
-                riffdb_types::CommandId::first(),
-                plan(0x77),
-                vec![9, 9],
-            ),
-        );
+        let stale = SagaCompensationAuthority::new(riffdb_types::SagaStepFence::new(
+            saga.saga_id(),
+            saga.fencing_token().checked_next().expect("token"),
+            0,
+            compensate,
+        ));
         assert!(refused(&saga, record(), stale));
         // An underivable pin, or a row with the step already compensated.
         assert!(refused(

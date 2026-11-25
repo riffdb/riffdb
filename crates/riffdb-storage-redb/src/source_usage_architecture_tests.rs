@@ -923,8 +923,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "80649cfff6eb2e7e2d76a0147f5504187b15c3d85b57dcf5a32fae3c957f7d1d",
     ),
     (
+        // Renewed for `RedbWriteAccess::require_catalog_v3_saga_rows`
+        // (ADR-0381): it reads the store's cached saga row format and opens
+        // no write table.
         "store.rs",
-        "75bdebf4b98eab980e045fa08a986201e7c515e5fbd5fa9352fee9b10b63a027",
+        "708d671ccc09731d00de9d39b9b6a04ab32a56265cd4d15190fbdf9ab3d114a9",
     ),
     (
         "store/initialization.rs",

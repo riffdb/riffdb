@@ -300,8 +300,10 @@ until the daemon has been refused.
 the `riffdb.saga.instance/v2` encoding, which records the capability that
 authorised each step (`ADR-0381`). A V1 saga row or saga journal frame, or a
 `.sagalog` file beside the database, on a catalog V3 store is refused at
-start-up and on read with a typed `IncompatibleFormat` storage error naming
-this offline conversion; it is never treated as "not a saga". A catalog V2
+start-up and on read with a typed `IncompatibleFormat` storage error; it is
+never treated as "not a saga". The error is the storage error kind alone and
+does not name a conversion: the remedy is the offline conversion described
+here, run from a backup of the catalog V2 store. A catalog V2
 store keeps its V1 saga rows unchanged. The saga conversion that rewrites V1
 rows and folds the `.sagalog` is not registered in this release.
 

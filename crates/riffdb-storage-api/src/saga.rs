@@ -64,4 +64,13 @@ pub trait SagaCoordinationRepository {
         max_claims: usize,
         cursor_partition_hash: u64,
     ) -> Result<Vec<StoredSagaInstanceV2>, StorageError>;
+
+    /// The capability id and revision on the audit lifecycle of the command
+    /// committed under `request_id`, or `None` when none is retained
+    /// (`ADR-0381` decision 2: a forward step recovered through its outcome
+    /// lookup is pinned from its own commit's audit principal). Reads only.
+    fn read_command_commit_capability(
+        &self,
+        request_id: riffdb_types::RequestId,
+    ) -> Result<Option<(riffdb_types::CapabilityId, std::num::NonZeroU64)>, StorageError>;
 }

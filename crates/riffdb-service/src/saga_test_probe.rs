@@ -39,6 +39,14 @@ pub enum SagaStepTestPoint {
     /// between its read and its drop. Honours
     /// [`SagaStepProbeAction::DropUnavailable`].
     BlockedStepDrop,
+    /// A compensating step command committed and `AdvanceSagaStep` has not
+    /// been written. The action is ignored; a fixture may end the process
+    /// here to cut between the commit and the ledger advance.
+    CompensatingStepCommitted,
+    /// `AbandonSaga`'s fenced transition is durable and its terminal audit
+    /// row has not been appended. Saga-level: the step fields are zero and
+    /// `Forward`. The action is ignored; a fixture may end the process here.
+    AbandonApplied,
 }
 
 /// What the fixture observer asks the executor to do at a point.
@@ -115,6 +123,19 @@ pub(crate) fn observe(
             command_outcome: None,
         })
     })
+}
+
+/// Observes a saga-level point that names no step.
+pub(crate) fn observe_saga(point: SagaStepTestPoint, saga_id: SagaId) {
+    if let Some(probe) = PROBE.get() {
+        probe(&SagaStepProbeEvent {
+            point,
+            saga_id,
+            step_index: 0,
+            direction: SagaStepDirectionV1::Forward,
+            command_outcome: None,
+        });
+    }
 }
 
 pub(crate) fn observe_completion(

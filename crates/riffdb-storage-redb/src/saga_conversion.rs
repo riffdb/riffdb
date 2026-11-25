@@ -218,3 +218,232 @@ pub fn remove_legacy_saga_log(database_path: &Path) -> Result<(), StorageError> 
         .and_then(|directory| directory.sync_all())
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use redb::ReadableDatabase;
+    use riffdb_storage_api::AuditPrincipalV1;
+    use riffdb_types::{
+        ActorId, ActorKind, Audience, CapabilityId, ContractBundleHash, ContractLineage,
+        ContractVersion, DatabaseId, Environment, HashDomain, IdempotencyKey, PlanHash,
+        SagaFencingToken, SagaId, SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision,
+        SagaStepDirectionV1, StepAuthorityPinV1, StoredSagaInstanceV2, TenantScope, Timestamp,
+        format_saga_delegated_actor_id, hash,
+    };
+
+    use super::{
+        derive_saga_step_authority_pin, encode_saga_row_for_conversion, read_sagas_for_conversion,
+        remove_legacy_saga_log,
+    };
+
+    fn uuid(seed: u8) -> [u8; 16] {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70 | (seed & 0x0f);
+        bytes[8] = 0x80 | (seed & 0x3f);
+        bytes
+    }
+
+    fn capability(seed: u8) -> CapabilityId {
+        CapabilityId::from_bytes(uuid(seed)).expect("capability")
+    }
+
+    fn revision(value: u64) -> NonZeroU64 {
+        NonZeroU64::new(value).expect("revision")
+    }
+
+    fn retained(seed: u8) -> SagaRetainedAuthorityV1 {
+        SagaRetainedAuthorityV1::new(
+            capability(seed),
+            revision(2),
+            ActorId::new("user:alice").expect("actor"),
+            ActorKind::Human,
+            Audience::new("riffdb:OrderDesk").expect("audience"),
+            TenantScope::Global,
+            Timestamp::new(1_700_000_000, 0).expect("time"),
+        )
+    }
+
+    fn principal(seed: u8) -> AuditPrincipalV1 {
+        AuditPrincipalV1::new(
+            ActorId::new("user:alice").expect("actor"),
+            ActorKind::Human,
+            capability(seed),
+            revision(5),
+        )
+    }
+
+    /// A saga row at `revisions` successive revisions past the first.
+    fn saga(seed: u8, revisions: u8) -> StoredSagaInstanceV2 {
+        let lineage = ContractLineage::new("OrderDesk").expect("lineage");
+        let delegated = format_saga_delegated_actor_id(&lineage, "PlaceOrder", "CheckoutService")
+            .expect("delegated");
+        let now = Timestamp::new(1_700_000_000, 0).expect("time");
+        let mut row = StoredSagaInstanceV2::new(
+            SagaId::from_bytes(uuid(seed)).expect("saga"),
+            DatabaseId::from_bytes(uuid(1)).expect("database"),
+            Environment::new("prod").expect("environment"),
+            TenantScope::Global,
+            lineage,
+            ContractVersion::new(1).expect("version"),
+            ContractBundleHash::from_bytes([0x11; 32]),
+            PlanHash::from_bytes([0x22; 32]),
+            "PlaceOrder",
+            "CheckoutService",
+            delegated,
+            7,
+            IdempotencyKey::new(format!("saga-{seed}")).expect("key"),
+            retained(0x21),
+            SagaRevision::first(),
+            SagaFencingToken::first(),
+            SagaLifecycleStatusV1::RunningForward,
+            0,
+            false,
+            0,
+            now,
+            None,
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+            None,
+            now,
+            now,
+        )
+        .expect("saga row");
+        for _ in 0..revisions {
+            let mut parts = row.to_parts();
+            parts.revision = parts.revision.checked_next().expect("next revision");
+            row = StoredSagaInstanceV2::from_parts(parts).expect("next row");
+        }
+        row
+    }
+
+    fn sagalog_frame(row: &StoredSagaInstanceV2) -> Vec<u8> {
+        let (_, payload) = encode_saga_row_for_conversion(row).expect("encode");
+        let mut frame = b"RDBSAGA1".to_vec();
+        frame.extend_from_slice(&u32::try_from(payload.len()).expect("len").to_le_bytes());
+        frame.extend_from_slice(hash(HashDomain::CanonicalValue, &payload).as_bytes());
+        frame.extend_from_slice(&payload);
+        frame
+    }
+
+    // req: SGC-012
+    #[test]
+    fn the_pin_prefers_the_step_commit_principal_then_the_retained_authority() {
+        let retained = retained(0x21);
+        let committed = principal(0x31);
+        let pinned =
+            |capability_id: CapabilityId, capability_revision| StepAuthorityPinV1::Pinned {
+                capability_id,
+                capability_revision,
+            };
+        // The commit's own principal, when its record exists.
+        assert_eq!(
+            derive_saga_step_authority_pin(Some(&committed), &retained, |_| Ok(true)),
+            Ok(pinned(capability(0x31), revision(5)))
+        );
+        // A principal naming a missing record falls back to the retained one.
+        assert_eq!(
+            derive_saga_step_authority_pin(Some(&committed), &retained, |id| Ok(
+                id == capability(0x21)
+            )),
+            Ok(pinned(capability(0x21), revision(2)))
+        );
+        // No retained audit row: the retained authority.
+        assert_eq!(
+            derive_saga_step_authority_pin(None, &retained, |_| Ok(true)),
+            Ok(pinned(capability(0x21), revision(2)))
+        );
+        // No evidence names an existing record.
+        assert_eq!(
+            derive_saga_step_authority_pin(Some(&committed), &retained, |_| Ok(false)),
+            Ok(StepAuthorityPinV1::Underivable)
+        );
+        assert_eq!(
+            derive_saga_step_authority_pin(None, &retained, |_| Ok(false)),
+            Ok(StepAuthorityPinV1::Underivable)
+        );
+    }
+
+    #[test]
+    fn the_conversion_derives_the_step_request_id_the_executor_audits() {
+        // The service derives the step command's request id with the same
+        // function, so the conversion finds that command's audit rows.
+        let saga_id = SagaId::from_bytes(uuid(0x41)).expect("saga");
+        let forward =
+            riffdb_types::derive_saga_step_request_id(saga_id, 1, SagaStepDirectionV1::Forward)
+                .expect("forward");
+        let compensate =
+            riffdb_types::derive_saga_step_request_id(saga_id, 1, SagaStepDirectionV1::Compensate)
+                .expect("compensate");
+        assert_ne!(forward, compensate);
+        assert_eq!(
+            forward,
+            riffdb_types::derive_saga_step_request_id(saga_id, 1, SagaStepDirectionV1::Forward)
+                .expect("stable")
+        );
+    }
+
+    // req: SGC-012
+    #[test]
+    fn the_sagalog_fold_keeps_the_higher_revision_and_removal_is_idempotent() {
+        let scope = crate::test_path::ScopedDirectory::new("saga-conversion");
+        let path = scope.join("db.redb");
+        let database = redb::Database::create(&path).expect("database");
+        let row_newer = saga(0x51, 3);
+        let row_only = saga(0x52, 1);
+        let logged_newer = saga(0x53, 4);
+        {
+            let write = database.begin_write().expect("write");
+            {
+                let mut table = write
+                    .open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
+                    .expect("table");
+                for row in [&saga(0x53, 1), &row_newer, &row_only] {
+                    let (key, value) = encode_saga_row_for_conversion(row).expect("encode");
+                    table
+                        .insert(key.as_slice(), value.as_slice())
+                        .expect("insert");
+                }
+            }
+            write.commit().expect("commit");
+        }
+        let log_only = saga(0x54, 0);
+        let mut log = Vec::new();
+        for row in [&saga(0x51, 2), &logged_newer, &log_only] {
+            log.extend_from_slice(&sagalog_frame(row));
+        }
+        let log_path = crate::saga::saga_wal_path(&path);
+        std::fs::write(&log_path, &log).expect("write sagalog");
+
+        let read = database.begin_read().expect("read");
+        let folded = read_sagas_for_conversion(&read, &path).expect("fold");
+        let revisions = folded
+            .values()
+            .map(|row| (row.saga_id(), row.revision()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            revisions,
+            vec![
+                (row_newer.saga_id(), row_newer.revision()),
+                (row_only.saga_id(), row_only.revision()),
+                (logged_newer.saga_id(), logged_newer.revision()),
+                (log_only.saga_id(), log_only.revision()),
+            ],
+            "each saga keeps the higher revision of its row and its log frame"
+        );
+        assert_eq!(folded[&logged_newer.saga_id()], logged_newer);
+
+        remove_legacy_saga_log(&path).expect("remove");
+        assert!(!log_path.exists());
+        remove_legacy_saga_log(&path).expect("a second removal is a no-op");
+        assert_eq!(
+            read_sagas_for_conversion(&read, &path)
+                .expect("fold without a log")
+                .len(),
+            3
+        );
+    }
+}
