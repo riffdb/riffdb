@@ -109,12 +109,12 @@ fn intake_refusal(refusal: ConversionIntakeRefusalV1) -> ConversionRefusal {
         .with_detail("unshipped", unshipped),
         R::ProjectionBehind { count } => ConversionRefusal::new(
             "projection_behind",
-            "a projection checkpoint is behind the tail; start the old binary until it catches up, or remove that projection, since the conversion deletes the history it would catch up from; then stop it and run the conversion again",
+            "a projection checkpoint is behind the tail; start the old binary until it catches up, or detach that projection with the old binary's `riffdb retention projection-detach`, which the conversion then skips as retention does; then run the conversion again",
         )
         .with_detail("projections", count),
         R::DerivedProviderBehind { count } => ConversionRefusal::new(
             "derived_provider_behind",
-            "a derived-provider checkpoint is behind the tail; start the old binary until it catches up, or remove that provider, since the conversion deletes the history it would catch up from; then stop it and run the conversion again",
+            "a derived-provider checkpoint is behind the tail; start the old binary with that provider configured until it catches up, stop it and run the conversion again; the conversion deletes the history it would catch up from",
         )
         .with_detail("providers", count),
         R::OnlineMigrationInFlight => ConversionRefusal::new(

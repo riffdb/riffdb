@@ -277,7 +277,7 @@ impl ConversionStoreV1<'_> {
             Some(sequence) => FrontierPosition::AppliedThrough(sequence),
             None => FrontierPosition::BeforeFirst,
         };
-        let behind = self.projections_behind(application_tail)?;
+        let behind = self.projections_behind(read, application_tail)?;
         if behind > 0 {
             return Ok(Some(R::ProjectionBehind { count: behind }));
         }
@@ -324,52 +324,46 @@ impl ConversionStoreV1<'_> {
         Ok(None)
     }
 
-    /// Projection checkpoints in the `<database>.derived` sidecar, read-only;
-    /// a sidecar needing allocator repair is repaired like the store.
-    fn projections_behind(&self, tail: FrontierPosition) -> Result<u64, StorageError> {
+    /// Projection checkpoints behind the application tail, in the store's own
+    /// `PROJECTION_FRONTIER` and in the `<database>.derived` sidecar's, as
+    /// retention reads them: a projection detached from the retention minimum
+    /// (`riffdb retention projection-detach`) is skipped, since retention
+    /// already prunes the history it would catch up from. Read-only; a
+    /// sidecar needing allocator repair is repaired like the store.
+    fn projections_behind(
+        &self,
+        read: &redb::ReadTransaction,
+        tail: FrontierPosition,
+    ) -> Result<u64, StorageError> {
+        let detached =
+            crate::retention::detached_projection_ids(&crate::retention::load_holds(read)?);
+        let mut behind = match read.open_table(crate::layout::PROJECTION_FRONTIER) {
+            Ok(table) => projection_controls_behind(&table, &detached, tail)?,
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
+            Err(error) => return Err(table_error(error)),
+        };
         let sidecar = crate::store::derived_store_path(&self.database);
         let Some(name) = sidecar.file_name() else {
             return Err(invariant());
         };
         if self.parent.regular_file_length(name)?.is_none() {
-            return Ok(0);
+            return Ok(behind);
         }
         let file = self.parent.open_file_read_write(name)?.into_std();
         let engine = super::inspection_engine::InspectionEngine::open(&file)?;
-        let read = engine.begin_read()?;
-        let table = match read.open_table(crate::layout::PROJECTION_FRONTIER) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(0),
-            Err(error) => return Err(table_error(error)),
-        };
-        if table.len().map_err(precommit_storage_error)? > MAX_INTAKE_CONTROLS {
-            return Err(limit_exceeded());
-        }
-        let mut behind = 0u64;
-        for row in table.iter().map_err(precommit_storage_error)? {
-            let (_, value) = row.map_err(precommit_storage_error)?;
-            let control =
-                riffdb_storage_api::proto_codec::decode_projection_control_v1(value.value())
-                    .map_err(crate::error::codec_error)?;
-            let control = control.value();
-            let positions = [control.published(), control.candidate()];
-            if positions
-                .iter()
-                .flatten()
-                .any(|position| position.frontier() < tail)
-            {
-                behind = behind.checked_add(1).ok_or_else(limit_exceeded)?;
+        let derived = engine.begin_read()?;
+        match derived.open_table(crate::layout::PROJECTION_FRONTIER) {
+            Ok(table) => {
+                behind = behind
+                    .checked_add(projection_controls_behind(&table, &detached, tail)?)
+                    .ok_or_else(limit_exceeded)?;
             }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(table_error(error)),
         }
         Ok(behind)
     }
 
-    /// A non-terminal online contract migration receipt, or a `Prepare` or
-    /// `Cutover` sync row (ADR-0380 decision 19). Each operation keeps one
-    /// sync row, its latest event, so a migration that completed leaves its
-    /// `Cutover` row for good: that row is in flight only while no receipt of
-    /// the same operation is `Complete`. A `Prepare` row is always in flight,
-    /// since only the old binary's start replaces it with an `Abort`.
     /// Whether an online contract migration is in flight: a local receipt
     /// that is not terminal, a `Prepare` sync row, or a `Cutover` sync row
     /// whose cutover the store does not show committed. The cutover commit
@@ -532,6 +526,39 @@ fn source_holds(read: &redb::ReadTransaction) -> Result<(u64, u64), StorageError
         }
     }
     Ok((live, legacy))
+}
+
+/// The attached projection controls in `table` whose published or candidate
+/// checkpoint is behind `tail`.
+fn projection_controls_behind<T>(
+    table: &T,
+    detached: &std::collections::BTreeSet<String>,
+    tail: FrontierPosition,
+) -> Result<u64, StorageError>
+where
+    T: redb::ReadableTable<&'static [u8], &'static [u8]>,
+{
+    if table.len().map_err(precommit_storage_error)? > MAX_INTAKE_CONTROLS {
+        return Err(limit_exceeded());
+    }
+    let mut behind = 0u64;
+    for row in table.iter().map_err(precommit_storage_error)? {
+        let (_, value) = row.map_err(precommit_storage_error)?;
+        let control = riffdb_storage_api::proto_codec::decode_projection_control_v1(value.value())
+            .map_err(crate::error::codec_error)?;
+        let control = control.value();
+        if detached.contains(&control.identity().projection_id().get().to_string()) {
+            continue;
+        }
+        if [control.published(), control.candidate()]
+            .iter()
+            .flatten()
+            .any(|position| position.frontier() < tail)
+        {
+            behind = behind.checked_add(1).ok_or_else(limit_exceeded)?;
+        }
+    }
+    Ok(behind)
 }
 
 /// Whether the store's journal row for `operation` is the `Complete` row its

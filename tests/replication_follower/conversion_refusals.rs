@@ -740,7 +740,7 @@ async fn a_lagging_derived_provider_is_refused_until_it_catches_up() {
     let reason = "derived_provider_behind";
     let text = assert_refused(&host(&config, &[]), "intake", reason);
     assert!(
-        text.contains(" providers=2:") && text.contains("or remove that provider"),
+        text.contains(" providers=2:") && text.contains("with that provider configured"),
         "{text}"
     );
     assert_same_bytes(&original, &snapshot(fixture.root()));
@@ -772,4 +772,209 @@ async fn a_lagging_derived_provider_is_refused_until_it_catches_up() {
         assert_refused(&output, "intake", reason);
     }
     panic!("the derived providers never caught up under their writer");
+}
+
+const BUDGET_PROJECTION_CONTRACT: &str = include_str!("../../contracts/examples/budget.riff");
+
+/// Deploys the budget contract (one `BudgetUtilizationDaily` projection,
+/// projection 1), creates a writer that may invoke its commands and query the
+/// projection, and commits the budget the allocations draw on.
+async fn budget_projection_writer(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    admin: &CallMetadata,
+) -> CallMetadata {
+    use riffdb_client_rust::generated::legal_spend::{Amount, CONTRACT_LINEAGE, CreateBudget};
+    use riffdb_client_rust::{AttemptBudget, BearerCredential, generate_request_id};
+    use v1::capability_permission::Permission;
+    let request_id = || generate_request_id().unwrap().into_bytes().to_vec();
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id(),
+                source: BUDGET_PROJECTION_CONTRACT.into(),
+                ..Default::default()
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        deployed.result,
+        Some(v1::deploy_contract_response::Result::Activated(_))
+    ));
+    let scoped = |stable_id| v1::LineageScopedStableId {
+        contract_lineage: CONTRACT_LINEAGE.into(),
+        stable_id,
+    };
+    let response = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: request_id(),
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: capability_id(9).as_bytes().to_vec(),
+                principal_id: "projection-writer".into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 3600,
+                audiences: vec!["replication-process-test".into()],
+                grant: Some(v1::CapabilityGrant {
+                    tenant_scope: Some(v1::TenantScope {
+                        scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+                    }),
+                    partition_scope: Some(v1::PartitionScope {
+                        scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+                    }),
+                    permissions: [
+                        Permission::InvokeCommand(scoped(1)),
+                        Permission::InvokeCommand(scoped(2)),
+                        Permission::QueryProjection(scoped(1)),
+                    ]
+                    .into_iter()
+                    .map(|permission| v1::CapabilityPermission {
+                        permission: Some(permission),
+                    })
+                    .collect(),
+                    max_scan_rows: 100,
+                    ..Default::default()
+                }),
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    let Some(v1::create_capability_response::Result::Normal(normal)) = response.result else {
+        panic!("normal capability required")
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
+        panic!("new capability required")
+    };
+    let writer = CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap());
+    client
+        .execute_generated(
+            &CreateBudget {
+                idempotency_key: "projection-base".into(),
+                organization_id: [0x31; 16],
+                fiscal_year: 2027,
+                approved_amount: Amount::from_minor_units(1_000_000).unwrap(),
+            },
+            AttemptBudget::new(1).unwrap(),
+            &writer,
+        )
+        .await
+        .unwrap();
+    writer
+}
+
+/// Commits one allocation, whose event the projection aggregates, and waits
+/// until the projection has applied it. Returns its commit sequence.
+async fn allocate_projected(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    writer: &CallMetadata,
+    index: u64,
+) -> u64 {
+    use riffdb_client_rust::generated::legal_spend::{AllocateBudget, Amount};
+    use riffdb_client_rust::{AttemptBudget, generate_request_id};
+    let sequence = client
+        .execute_generated(
+            &AllocateBudget {
+                idempotency_key: format!("projection-allocate-{index}"),
+                organization_id: [0x31; 16],
+                fiscal_year: 2027,
+                matter_id: u128::from(index).to_be_bytes(),
+                amount: Amount::from_minor_units(1).unwrap(),
+            },
+            AttemptBudget::new(1).unwrap(),
+            writer,
+        )
+        .await
+        .unwrap()
+        .response()
+        .commit_sequence;
+    let started = std::time::Instant::now();
+    loop {
+        let result = client
+            .query_projection(
+                v1::QueryProjectionRequest {
+                    request_id: generate_request_id().unwrap().into_bytes().to_vec(),
+                    contract: Some(v1::ContractSelection {
+                        selection: Some(v1::contract_selection::Selection::Active(v1::Unit {})),
+                    }),
+                    projection_id: 1,
+                    leading_components: Vec::new(),
+                    required_sequence: Some(sequence),
+                    wait_nanos: 5_000_000_000,
+                    page: Some(v1::PageRequest {
+                        limit: Some(10),
+                        cursor: None,
+                    }),
+                },
+                writer,
+            )
+            .await
+            .unwrap()
+            .result
+            .expect("projection query result");
+        match result {
+            v1::query_projection_response::Result::Ready(_) => return sequence,
+            v1::query_projection_response::Result::WaitTimedOut(_) => assert!(
+                started.elapsed() < std::time::Duration::from_secs(60),
+                "the projection never applied through {sequence}"
+            ),
+            other => panic!("the projection was not served at {sequence}: {other:?}"),
+        }
+    }
+}
+
+// req: CVT-006, PRJ-004
+/// The budget contract's projection applies the first allocation; its
+/// `<database>.derived` sidecar is then put back to that copy after two more
+/// allocations, as a writer killed before the sidecar caught up leaves it. The
+/// host refuses the store with one lagging projection, naming the old
+/// binary's `riffdb retention projection-detach`, and changes no byte. Once
+/// the old CLI detaches the projection from the retention minimum, the host
+/// skips it as retention does, and the store is prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lagging_projection_is_refused_until_it_is_detached() {
+    let fixture = Fixture::new();
+    let (mut primary, _, admin) = previous_primary(&fixture).await;
+    let config = fixture.config("primary");
+    let mut client = fixture.client("primary").await;
+    let writer = budget_projection_writer(&mut client, &admin).await;
+    allocate_projected(&mut client, &writer, 0).await;
+    drop(client);
+    stop(&mut primary);
+    let mut sidecar = fixture.database("primary").into_os_string();
+    sidecar.push(".derived");
+    let sidecar = PathBuf::from(sidecar);
+    let behind = fs::read(&sidecar).expect("the projection keeps a derived sidecar");
+
+    primary = start_previous(&fixture, "primary", None);
+    let mut client = fixture.client("primary").await;
+    for index in 1..3 {
+        allocate_projected(&mut client, &writer, index).await;
+    }
+    drop(client);
+    stop(&mut primary);
+    fs::write(&sidecar, behind).unwrap();
+
+    let original = snapshot(fixture.root());
+    let text = assert_refused(&host(&config, &[]), "intake", "projection_behind");
+    assert!(
+        text.contains(" projections=1:") && text.contains("riffdb retention projection-detach"),
+        "{text}"
+    );
+    assert_same_bytes(&original, &snapshot(fixture.root()));
+
+    let detached = std::process::Command::new(Pinned::PreviousMain.cli())
+        .args(["retention", "projection-detach", "--database-path"])
+        .arg(fixture.database("primary"))
+        .args([
+            "--projection-id",
+            "1",
+            "--reason",
+            "the conversion deletes its catch-up history",
+        ])
+        .output()
+        .unwrap();
+    assert!(detached.status.success(), "{}", stderr(&detached));
+    assert_prepared(&host(&config, &[]));
 }

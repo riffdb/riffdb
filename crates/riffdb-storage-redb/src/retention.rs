@@ -1145,7 +1145,7 @@ fn follower_acknowledgement_minimum(
     Ok(minimum)
 }
 
-fn detached_projection_ids(holds: &StoredRetentionHoldsV1) -> BTreeSet<String> {
+pub(crate) fn detached_projection_ids(holds: &StoredRetentionHoldsV1) -> BTreeSet<String> {
     holds
         .holds()
         .iter()

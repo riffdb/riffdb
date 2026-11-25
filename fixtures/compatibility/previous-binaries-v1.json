@@ -13,7 +13,7 @@
       "name": "previous-main",
       "commit": "b73795654bb0e64671c59676b1a17c167da98c6c",
       "release": "main",
-      "bins": ["riffdbd"],
+      "bins": ["riffdbd", "riffdb"],
       "fixture_bins": [
         "riffdbd-maintenance-fixture",
         "riffdbd-archive-fixture",
