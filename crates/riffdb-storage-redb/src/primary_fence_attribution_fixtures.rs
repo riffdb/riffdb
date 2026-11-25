@@ -102,6 +102,9 @@ pub fn plant_primary_fence_attribution_fixture(
     Ok(())
 }
 
+/// One Audit row's key and stored bytes.
+type AuditRow = (Vec<u8>, Vec<u8>);
+
 /// One denied service audit and its request index at the next administration
 /// sequence, as one receipt under `attribution`. Returns the audit row.
 fn commit_service_audit(
@@ -110,7 +113,7 @@ fn commit_service_audit(
     attribution: ChangelogAttributionV3,
     seed: u8,
     checked: bool,
-) -> Result<((Vec<u8>, Vec<u8>), ChangelogHistoryStateV3), StorageError> {
+) -> Result<(AuditRow, ChangelogHistoryStateV3), StorageError> {
     let head = history.tail().frontier();
     let sequence = head
         .administration()
@@ -172,7 +175,7 @@ fn commit_service_audit(
 fn commit_rebound_fence(
     database: &Database,
     history: ChangelogHistoryStateV3,
-    extra: Option<(Vec<u8>, Vec<u8>)>,
+    extra: Option<AuditRow>,
 ) -> Result<(), StorageError> {
     let store = history.lineage();
     let head = history.tail().frontier();
