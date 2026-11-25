@@ -183,29 +183,45 @@ fn any_other_mutation_under_the_fence_attribution_is_refused() {
 }
 
 /// The complete walk and the paged walk the background scrub drives, over
-/// one pinned read of `path`.
+/// pinned reads of `path`. The paged walk runs in both of its forms: over a
+/// checkpoint root, and over a composite view of that root (the source pin a
+/// live Standard store captures); the two must decide alike.
 #[cfg(feature = "test-fixtures")]
 fn walks(path: &std::path::Path) -> (Result<bool, StorageErrorKind>, Result<(), StorageErrorKind>) {
+    use crate::source_validation_pin::ValidationSource;
     use redb::ReadableDatabase;
     use riffdb_storage_api::EvidencePageLimit;
     let database = redb::Database::open(path).unwrap();
     let complete =
         crate::changelog_v3_roots::validate_retained_history(&database.begin_read().unwrap())
             .map(|history| history.is_some());
-    let root = crate::checkpoint_root::CheckpointRootOwner::new(
-        crate::checkpoint_root::CheckpointRoot::new(database.begin_read().unwrap(), 0).unwrap(),
-    );
-    let mut walk = crate::changelog_v3_retained_validation::RetainedHistoryValidation::new(root)
-        .unwrap()
-        .unwrap();
-    let paged = loop {
-        match walk.advance(EvidencePageLimit::new(1).unwrap()) {
-            Ok(true) => break Ok(()),
-            Ok(false) => {}
-            Err(error) => break Err(error.kind()),
+    let root = || {
+        crate::checkpoint_root::CheckpointRootOwner::new(
+            crate::checkpoint_root::CheckpointRoot::new(database.begin_read().unwrap(), 0).unwrap(),
+        )
+    };
+    let paged = |source: ValidationSource| {
+        let mut walk =
+            crate::changelog_v3_retained_validation::RetainedHistoryValidation::new_source(source)
+                .unwrap()
+                .unwrap();
+        loop {
+            match walk.advance(EvidencePageLimit::new(1).unwrap()) {
+                Ok(true) => break Ok(()),
+                Ok(false) => {}
+                Err(error) => break Err(error.kind()),
+            }
         }
     };
-    (complete.map_err(|error| error.kind()), paged)
+    let checkpoint = paged(ValidationSource::Checkpoint(root()));
+    let view = riffdb_types::OwnedCapacitySharedV1::new(
+        crate::composite_view::RedbCompositeViewBuilder::from_root(root(), [0; 32])
+            .unwrap()
+            .freeze(),
+    );
+    let composite = paged(ValidationSource::Composite(view));
+    assert_eq!(checkpoint, composite, "the paged walk's two forms agree");
+    (complete.map_err(|error| error.kind()), composite)
 }
 
 /// A genuine store of the catalog V3 source recipe at a later incarnation.
