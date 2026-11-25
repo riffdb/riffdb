@@ -18,6 +18,9 @@ riffdb-invariant = { version = "0.2.5", path = "../riffdb-invariant", default-fe
 riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features = false }
 
 [dev-dependencies]
+# Compiles the saga contract the derivation and declared-compensation unit
+# tests run against; never a production dependency.
+riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler", default-features = false }
 riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api", default-features = false }
 # serde exists here ONLY so the compile-fail doctest can prove SecretValue
 # is unserializable; it is not a production dependency of the policy crate.

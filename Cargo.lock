@@ -2246,6 +2246,7 @@ name = "riffdb-policy"
 version = "0.2.5"
 dependencies = [
  "riffdb-auth",
+ "riffdb-contract-compiler",
  "riffdb-contract-ir",
  "riffdb-invariant",
  "riffdb-observability",

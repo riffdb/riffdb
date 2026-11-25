@@ -4204,3 +4204,99 @@ mod tests {
         );
     }
 }
+
+/// The plan half of `ADR-0381` decision 3, over a compiled saga contract.
+#[cfg(test)]
+mod pending_compensation_declaration_tests {
+    use riffdb_contract_ir::ContractBundle;
+
+    use super::pending_compensation_is_declared;
+    use crate::saga_derivation::tests::{
+        bundle, declared_saga, forward_pending_saga, mismatched_input_saga, no_pending_saga,
+        saga_declared_by, variant_bundle,
+    };
+
+    // req: SGC-004
+    #[test]
+    fn the_declared_compensation_is_declared() {
+        let bundle = bundle();
+        assert!(pending_compensation_is_declared(
+            &bundle,
+            &declared_saga(&bundle)
+        ));
+    }
+
+    // req: SGC-004
+    #[test]
+    fn an_undeclared_pending_invocation_is_refused() {
+        let bundle = bundle();
+        assert!(
+            !pending_compensation_is_declared(&bundle, &no_pending_saga(&bundle)),
+            "no pending invocation declares nothing"
+        );
+        assert!(
+            !pending_compensation_is_declared(&bundle, &forward_pending_saga(&bundle)),
+            "the forward invocation is not the declared compensation"
+        );
+    }
+
+    /// `other` declares the very compensation the saga holds, so only the
+    /// pinned identity check can refuse it.
+    fn assert_only_the_pin_refuses(pinned: &ContractBundle, other: &ContractBundle) {
+        let saga = saga_declared_by(pinned, other);
+        assert_eq!(
+            crate::saga_derivation::declared_compensation(other, &saga)
+                .unwrap()
+                .as_ref(),
+            saga.pending_invocation(),
+            "the other bundle declares the held compensation"
+        );
+        assert!(!pending_compensation_is_declared(other, &saga));
+        assert!(!pending_compensation_is_declared(
+            other,
+            &declared_saga(pinned)
+        ));
+    }
+
+    // req: SGC-004
+    #[test]
+    fn a_bundle_with_another_hash_is_refused() {
+        let pinned = bundle();
+        let other = variant_bundle(
+            "        field balance: i64\n",
+            "        field balance: i64\n        field note: i64\n",
+        );
+        assert_eq!(other.lineage(), pinned.lineage());
+        assert_eq!(other.contract_version(), pinned.contract_version());
+        assert_ne!(other.bundle_hash(), pinned.bundle_hash());
+        assert_only_the_pin_refuses(&pinned, &other);
+    }
+
+    // req: SGC-004
+    #[test]
+    fn a_bundle_of_another_version_is_refused() {
+        let pinned = bundle();
+        let version = variant_bundle("version 1", "version 2");
+        assert_ne!(version.contract_version(), pinned.contract_version());
+        assert_only_the_pin_refuses(&pinned, &version);
+    }
+
+    // req: SGC-004
+    #[test]
+    fn a_bundle_of_another_lineage_is_refused() {
+        let pinned = bundle();
+        let lineage = variant_bundle("contract PolicySagaProbe", "contract PolicySagaOther");
+        assert_ne!(lineage.lineage(), pinned.lineage());
+        assert_only_the_pin_refuses(&pinned, &lineage);
+    }
+
+    // req: SGC-004
+    #[test]
+    fn a_compensation_derived_from_another_input_is_refused() {
+        let bundle = bundle();
+        assert!(!pending_compensation_is_declared(
+            &bundle,
+            &mismatched_input_saga(&bundle)
+        ));
+    }
+}
