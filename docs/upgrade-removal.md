@@ -330,7 +330,7 @@ says so. Resolve the refusal and run the same command again.
 | `attached_follower`, `fenced_store` | The store is not converted: empty its data directory and bootstrap it from the converted primary. |
 | `live_registrations` (`registrations=<n>`), `legacy_holds` (`holds=<n>`) | Retire every follower with `riffdb follower retire` on the old primary first. |
 | `archive_behind` (`unshipped=<n>`), `projection_behind` (`projections=<n>`), `derived_provider_behind` (`providers=<n>`) | Start the old binary until the archive, projection or provider catches up (or remove that projection or provider), then stop it. An archive's count is the application commits and administration transactions it has not shipped; before its first frame the archive has shipped its base backup. |
-| `online_migration_in_flight`, `open_maintenance_receipt`, `unresolved_promotion` | Complete or abort the operation with the old binary first. A completed online migration does not refuse. |
+| `online_migration_in_flight`, `open_maintenance_receipt`, `unresolved_promotion` | Complete or abort the operation with the old binary first. A completed online migration does not refuse; a promotion attempt left open by an interruption does not refuse once a retry of the same operation succeeded or failed closed. |
 | `promotion_receipt_contradicts`, `promotion_receipt_missing` | The backup root does not belong to the store, or lacks the promotion receipt (`--accept-missing-promotion-receipt`). |
 | `store_unreadable` | The store could not be read under the owner. |
 | `scratch_unavailable`, `scratch_inside_data_directory`, `scratch_not_empty`, `insufficient_scratch_space`, `copy_failed` | The dry run's scratch directory cannot hold the copy. |

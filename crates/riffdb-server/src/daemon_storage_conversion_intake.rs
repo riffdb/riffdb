@@ -127,7 +127,7 @@ fn intake_refusal(refusal: ConversionIntakeRefusalV1) -> ConversionRefusal {
         ),
         R::UnresolvedPromotionOrFence => ConversionRefusal::new(
             "unresolved_promotion",
-            "a promotion or fence is unresolved; start the old binary so it reconciles the promotion, stop it and run the conversion again",
+            "a promotion operation has no attempt that succeeded or failed closed; retry that operation with the old binary until it does, stop it and run the conversion again",
         ),
         R::PromotionReceiptContradicts => ConversionRefusal::new(
             "promotion_receipt_contradicts",

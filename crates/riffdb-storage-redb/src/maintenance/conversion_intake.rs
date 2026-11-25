@@ -67,7 +67,8 @@ pub enum ConversionIntakeRefusalV1 {
     /// An offline maintenance receipt (backup, restore, archive, retirement,
     /// scrub, offline contract migration or native publication) is not terminal.
     OpenMaintenanceReceipt,
-    /// A promotion receipt is not terminal, or a primary fence is unresolved.
+    /// A promotion operation has a receipt that is not terminal and no
+    /// attempt that succeeded or failed closed (`ADR-0384` decision 8).
     UnresolvedPromotionOrFence,
     /// The committed promotion's receipt does not join its control row.
     PromotionReceiptContradicts,
@@ -291,11 +292,12 @@ impl ConversionStoreV1<'_> {
             return Ok(Some(R::OpenMaintenanceReceipt));
         }
         let (inventory, _) = self.owner.read_promotion_inventory()?;
-        if inventory
+        let attempts = inventory
             .receipts()
             .iter()
-            .any(|receipt| !receipt.is_terminal())
-        {
+            .map(|receipt| (receipt.request().operation_id(), attempt_outcome(receipt)))
+            .collect::<Vec<_>>();
+        if promotion_unresolved(&attempts) {
             return Ok(Some(R::UnresolvedPromotionOrFence));
         }
         if let Some(record) = crate::promotion_cutover::current_record(read)? {
@@ -1064,6 +1066,42 @@ impl ConversionStoreV1<'_> {
     }
 }
 
+/// What one promotion attempt's receipt says about its operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttemptOutcome {
+    /// Not terminal: the attempt may have been interrupted at any step.
+    Open,
+    /// Succeeded or failed closed: the operation's outcome is decided.
+    Resolving,
+    /// Terminal without deciding the operation, such as an authorization
+    /// denial before any step.
+    Other,
+}
+
+fn attempt_outcome(receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1) -> AttemptOutcome {
+    use riffdb_storage_api::ReplicationPromotionStepV1 as Step;
+    match receipt.steps().last() {
+        Some(Step::FailedClosed(_) | Step::Phase(ReplicationPromotionPhaseV1::Succeeded)) => {
+            AttemptOutcome::Resolving
+        }
+        _ if receipt.is_terminal() => AttemptOutcome::Other,
+        _ => AttemptOutcome::Open,
+    }
+}
+
+/// `ADR-0384` decision 8: a non-terminal promotion receipt refuses the store
+/// only while no attempt of the same operation succeeded or failed closed. The
+/// previous build never closes an interrupted attempt's receipt once a retry
+/// of its operation decides it, so that retry resolves it.
+fn promotion_unresolved<K: PartialEq>(attempts: &[(K, AttemptOutcome)]) -> bool {
+    attempts.iter().any(|(operation, outcome)| {
+        *outcome == AttemptOutcome::Open
+            && !attempts.iter().any(|(sibling, outcome)| {
+                sibling == operation && *outcome == AttemptOutcome::Resolving
+            })
+    })
+}
+
 fn available_bytes(directory: &Path) -> Result<u64, StorageError> {
     #[cfg(unix)]
     {
@@ -1079,5 +1117,34 @@ fn available_bytes(directory: &Path) -> Result<u64, StorageError> {
     {
         let _ = directory;
         Err(storage_error(StorageErrorKind::Unavailable))
+    }
+}
+
+#[cfg(test)]
+mod promotion_rule_tests {
+    use super::{AttemptOutcome as O, promotion_unresolved};
+
+    // req: REP-005, REC-001
+    /// An open attempt refuses until an attempt of the same operation succeeds
+    /// or fails closed; a denial, or another operation's outcome, never
+    /// resolves it.
+    #[test]
+    fn an_open_attempt_is_resolved_only_by_a_decided_sibling() {
+        assert!(!promotion_unresolved::<u8>(&[]));
+        assert!(promotion_unresolved(&[(1, O::Open)]));
+        assert!(!promotion_unresolved(&[(1, O::Open), (1, O::Resolving)]));
+        assert!(!promotion_unresolved(&[
+            (1, O::Resolving),
+            (1, O::Open),
+            (1, O::Open)
+        ]));
+        assert!(promotion_unresolved(&[(1, O::Open), (1, O::Other)]));
+        assert!(promotion_unresolved(&[(1, O::Open), (2, O::Resolving)]));
+        assert!(promotion_unresolved(&[
+            (1, O::Open),
+            (1, O::Resolving),
+            (2, O::Open)
+        ]));
+        assert!(!promotion_unresolved(&[(1, O::Other), (2, O::Resolving)]));
     }
 }

@@ -366,7 +366,13 @@ The host implements these premises as follows (WP-969):
   archive-configured v0.2.5 store is refused only as `archive_behind`, never
   as `legacy_holds`. Under the test harness, v0.2.5's collector shipped no
   frame across eight starts, so the drained archive is proved with stores
-  written by this tree, not with v0.2.5.
+  written by the pinned previous main build's archive fixture, not with
+  v0.2.5.
+- **Promotion attempts left open.** The previous main build never closes an
+  interrupted promotion attempt's receipt, even after a retry of the same
+  operation succeeds. The intake therefore refuses a non-terminal receipt
+  only while no receipt of the same operation succeeded or failed closed
+  (`ADR-0384` decision 8).
 - **Completed online migrations.** Each operation keeps one sync row, its
   latest event, so a completed migration keeps its `Cutover` row for good.
   The intake treats a `Cutover` row as in flight only when no `Complete`
