@@ -928,7 +928,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // no write table. Renewed again for the conversion host's registry
         // admission (WP-969), which adds no durable write.
         "store.rs",
-        "e79093c4b90a2db05bc703ab89fc3b7cdaa56d8ddec57aa78de1cb695d3493a1",
+        "427e621c50093e35cca03818ae92cfb8825cb2b444dfb20af056a8622b3672c7",
     ),
     (
         "store/initialization.rs",
