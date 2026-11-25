@@ -499,6 +499,20 @@ async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
                 stderr(&output)
             );
             assert_eq!(marker_files(&database), markers, "{writer:?} {cut}");
+            // (c) removes exactly three journal files, so the cuts after the
+            // first, second and third leave two, one and none of them: a cut
+            // follows every removal.
+            if let Some(removed) = cut.strip_prefix("journal-file-removed#") {
+                let left = journal_files(&database)
+                    .into_iter()
+                    .filter(|file| file.exists())
+                    .count();
+                assert_eq!(
+                    left,
+                    3 - removed.parse::<usize>().unwrap(),
+                    "{writer:?} {cut}"
+                );
+            }
             start_refused(&other, &config);
             serves(&writer.binary(), &fixture, &operator, &expected).await;
             assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));

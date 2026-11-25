@@ -37962,24 +37962,36 @@ work_packages:
     requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-006, CVT-007]
     evidence: ./scripts/acceptance --wp WP-969; ./scripts/check-catalog-v3-leg;
       tests/storage_recovery/conversion_intake.rs (v0.2.5-written stores through its own
-      daemon and CLI - prepared and still served, pruned, live and retired registrations, an
-      archive bound to an unshipped base backup, a running daemon, process cuts at every step
-      (ii) removal, the dry run with its space refusal; previous-main stores at each older
-      listed record registry prepared; unlisted epoch-2 and main-registry epoch-1 stores
-      refused as foreign_format and by the daemon; a synthetic catalog V1 store refused as
-      unknown); tests/replication_follower/conversion_refusals.rs, every store written only
-      by pinned previous-main binaries and its test-fixture daemons (attached follower and
-      its primary's legacy hold, live and retired registrations, lagging derived providers,
-      an open maintenance receipt left by a crash, a drained archive, and an interrupted live
-      promotion refused as attached follower, an aborted retry refused as unresolved, a
-      succeeded retry joined, then missing and accepted receipts, with the fenced primary
-      refused); tests/storage_recovery/online_migration_cutover_matrix.rs (an online
-      migration in flight under the pinned online-cutover fixture refused, then completed by
-      previous-main and prepared); tests/storage_recovery/storage_conversion_host.rs;
+      daemon and CLI - prepared and still served with every meta category byte-equal,
+      pruned, live and retired registrations, an archive bound to an unshipped base backup, a
+      running daemon; process cuts after assessment, recovery, hydration, each of the three
+      journal-file removals of a store killed mid-life (asserting two, one and none left),
+      the journal-free state and preparation, for stores of both pinned binaries with the
+      other pinned binary refusing each; the dry run with its space refusal before the copy,
+      the same refusal when the scratch runs short from the copy on and from recovery on,
+      and a copy discarded when custody breaks after it is written; previous-main stores at
+      each older listed record registry prepared; unlisted epoch-2 and main-registry epoch-1
+      stores refused as foreign_format and by the daemon; an epoch-2 writer-3 marker refused
+      at the format step; a synthetic catalog V1 store refused as unknown);
+      tests/replication_follower/conversion_refusals.rs, every store written only by pinned
+      previous-main binaries and its test-fixture daemons (attached follower and its
+      primary's legacy hold, live and retired registrations, lagging derived providers, a
+      lagging projection refused and then prepared once the old CLI detaches it, an open
+      maintenance receipt left by a crash, a drained archive, and an interrupted live
+      promotion refused as attached follower, a denied attempt and an aborted retry refused
+      as unresolved, a succeeded retry joined, then missing and accepted receipts, with the
+      fenced primary refused); tests/storage_recovery/online_migration_cutover_matrix.rs (an
+      online migration in flight under the pinned online-cutover fixture refused, then
+      completed by previous-main and prepared; a promoted previous-main follower that applied
+      a completed online migration prepared; a promoted store whose backup root holds another
+      promotion's receipts refused as promotion_receipt_contradicts; v0.2.5 attached,
+      fenced and promoted stores refused as attached_follower, live_registrations and
+      fenced_store, the promoted one prepared); tests/storage_recovery/storage_conversion_host.rs;
       conversion_admission unit tests (a second database in the process stays refused while
-      a token lives; the admitted registries equal the derived fixture); the promotion
-      sibling rule's unit test; scripts/generate-main-record-registries --check through
-      check-generated; docs/architecture/CATALOG-V3-SITE-INVENTORY.md section 16 (probes)
+      a token lives; the admitted registries equal the derived fixture);
+      scripts/generate-main-record-registries --check through check-generated; the CI
+      previous-binaries job and scripts/ci-all building the pinned binaries before any test
+      partition; docs/architecture/CATALOG-V3-SITE-INVENTORY.md section 16 (probes)
     decision: The host's intake decides decision 8 from read transactions and read-only
       readers under the held owner, recovers and hydrates under the markers as found in
       ADR-0396's removal order, and re-decides every refusal at step (iii) on the recovered
@@ -38005,7 +38017,29 @@ work_packages:
       its base backup's verified artifact; archives compare by dual frontier, since a clean
       close appends an unshipped control transaction, and archive_behind counts application
       commits plus administration transactions.
-    - A Cutover sync row is in flight only without a Complete receipt for its operation.
+    - A Cutover sync row is in flight only when the store's own journal row for its
+      operation is not Complete. The cutover commits that row with the successor catalog and
+      the sync row in one transaction, and replication carries it, so a promoted follower
+      proves its applied migration complete without a local receipt; a non-terminal local
+      receipt or a Prepare row still refuses.
+    - The intake reads projection checkpoints in the store's and the sidecar's
+      PROJECTION_FRONTIER and skips a projection detached by a ProjectionDetach retention
+      hold, as retention does; the old binary's riffdb retention projection-detach is that
+      refusal's alternative remedy. A lagging derived provider has one remedy, to start the old
+      binary with it configured until it catches up.
+    - A dry run reserves the copied bytes plus the hydration estimate; after the run on the
+      copy, a scratch filesystem whose free space plus the scratch bytes in use is below that
+      reservation fails it as insufficient_scratch_space with the same count (ADR-0384
+      decision 9). The copy's final sync and custody check discard the copy on failure.
+    - The predecessor registry admission is scoped by format epoch and DatabaseId, not by
+      writer. The marker step admits only epoch 1 writer 5 and epoch 2 writers 1 and 2
+      before any token is minted, and main's epoch-2 set is the union of every digest main
+      wrote under either writer, so a writer key would admit the same digests; a store of
+      any other writer never reaches the mint (an epoch-2 writer-3 marker is refused at the
+      format step).
+    - The previous-main pin is b73795654 rather than f2120c255. The three commits between
+      them (a package split and ADR-0396's proposal and acceptance) touch only adr/ and
+      work_packages.yaml, so the code and the record registry are identical.
     - A promoted store is recovered and validated through its committed promotion binding
       (ADR-0379 decision 12).
     - Clean-close and validated-prefix gates take no admission; the host's validation is the
@@ -38025,7 +38059,20 @@ work_packages:
       classify_table_names rejects its layout). V1 promotions do not exist. The intake
       refuses V1 as AFC-012's unknown format before any step, every byte unchanged."
     - The registry allow-list must be regenerated by every package that changes the record
-      registry (WP-952, WP-954); its --check fails until it is.
+      registry; its --check fails until it is. WP-954's digest is listed.
+    - "Step (ii)(a) recovers through RedbStore::recover_for_conversion, which calls the
+      ordinary source open (open_after_format_preflight, or open_reconciled_promotion for a
+      promoted store) that the running server also uses; it is not host-owned yet. A
+      host-only copy now would duplicate the catalog V2 recovery the running server still
+      needs. WP-978 removes the V2 running paths, after which that recovery remains only in
+      the conversion host, as ADR-0384 decision 19(b) requires."
+    - retired_policies counts every SOURCE_HOLDS row as a retired policy. That is correct
+      only because first_refusal has already refused live registrations and legacy holds; a
+      change to the refusal order must keep that check before the count.
+    - The mid-run space refusal is decided by measuring the scratch filesystem after the run
+      on the copy, since storage errors do not carry the I/O cause; a copy that outgrew its
+      reservation and then failed for another reason reports that failure, not the space
+      refusal.
     - zero_downtime_evolution campaigns 3 and 4 fail with outcome_unknown at the follower
       switchover on the catalog V3 leg identically on main and this branch (all five
       campaigns are on the leg's pending list); the default leg passes on both.

@@ -319,10 +319,15 @@ The host implements these premises as follows (WP-969):
 
   ADR-0396 (accepted 2026-11-24) reverses the order: sealed extents first,
   then the locator snapshot, then the active and working journal files.
-  `step_ii_process_cuts_leave_stores_their_writer_serves` cuts after every
-  removal, over stores killed by v0.2.5 and by the previous main build. At
-  each cut, the writer starts, serves the store identically and stops
-  cleanly, and a host rerun completes.
+  `step_ii_process_cuts_leave_stores_their_writer_serves` runs over stores
+  killed mid-life by v0.2.5 and by the previous main build. At (c) each holds
+  exactly three journal files, and the test cuts after the first, second and
+  third removal (`journal-file-removed#1` to `#3`), asserting that two, one
+  and none remain, as well as after assessment, recovery, hydration, the
+  journal-free state and preparation. At each cut the writer starts, serves
+  the store identically and stops cleanly, the other pinned binary refuses
+  it, and a host rerun completes. Under the original order the test fails at
+  the first removal's cut.
 - **Catalog V1 path, run.** Every released tag was checked with
   `git show <tag>:path`: `poc-v0.1.0` (`c37919d5f`, 2026-07-28), `v0.1.0`
   (`2ba567d7d`, 2026-11-05), `v0.2.0` (`fc72da6e3`), `v0.2.1` (`b17348347`),
