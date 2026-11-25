@@ -37898,14 +37898,14 @@ work_packages:
   - Real-daemon promotion, promoted-restart and online-migration tests passing on the V3 leg, including retirement as the last step, crash around it, restart with and without the ledger and a same-operation re-apply on primary and follower.
   - "Moved from WP-952 on 2026-11-25: PRT-001's accepted store cases, on stores written by real catalog V3 daemons on the V3 leg in tests/replication_follower/switchover_lineage.rs and tests/replication_follower/retired_promotion.rs: the single exact retirement accepted at source open and by the offline scrub, and a switchover and back (A to B, then B to A) whose one retained chain holds retirements at (N, e+1) and (N, e+2), both accepted. The WP-952 refusal cases stay green against these stores."
   - "Ported from WP-952 on 2026-11-24: retired_join_probe_keeps_an_existing_committed_join, which asserts that join_retired_promotion and acknowledge_promotion_receipt_loss (NoRetiredPromotion) on a store holding a committed, unretired promotion take no join and keep that promotion's reconciliation, run on a real V3 promotion on both legs."
-  - An empty V3 pending list.
+  - An empty WP-968 section of the V3 pending list.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-968
   - ./scripts/check-catalog-v3-leg
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: A catalog V3 follower is promoted, retired, restarted and completes an online contract migration, a V3 primary switches over, demotes and re-attaches with real daemons, and the V3 pending list is empty.
+  exit_gate: A catalog V3 follower is promoted, retired, restarted and completes an online contract migration, a V3 primary switches over, demotes and re-attaches with real daemons, and WP-968's own section of the V3 pending list is empty. The zero_downtime_evolution campaign_1 entry is WP-970's (ADR-0384 decision 21).
   standing_design_tests:
     interface_safety: No surface requests, skips or forges a promotion step.
     scale: One fixed-size inheritance fact per promotion.
@@ -37914,7 +37914,8 @@ work_packages:
   - The frozen three-item promotion vectors change.
   - A promotion is reported complete before its retirement on V3.
   closure:
-    status: partial
+    status: complete
+    completed_at: '2026-11-25'
     requirements_satisfied:
     - CVT-015
     - CVT-003
@@ -37922,9 +37923,10 @@ work_packages:
     - REP-011
     - PRT-001
     - PRT-002
+    - PRT-003
     - PRT-004
     evidence: ./scripts/acceptance --wp WP-968; ./scripts/check-catalog-v3-leg; tests/replication_follower/switchover_lineage.rs (two real switchovers and a failover, CVT-015, CVT-003, REP-011 with a restart after one switchover proving the persisted swapped roles, and PRT-001's accepted A to B to A chain at source open and in the offline scrub); tests/replication_follower/switchover_cuts.rs (a process cut just before and just after the switchover cutover commit and the demotion commit, each converging on restart with an exact retry that replays; a forged field-17 reference with a wrong digest, a wrong sequence or naming a non-minting row refused at the cutover commit, at the demotion and at the cold source open's anchor walk, and a stored control sequence implying four items refused there, each red with its check disabled; a failover, switchover and failover chain whose second inheritance fact takes its original origin from the first); tests/replication_follower/retired_promotion.rs (PRT-002 process cuts in a live daemon with no readiness before the retirement is durable, PRT-004 ledger intact, lost and contradictory, and a follower seeded from the promoted primary); tests/storage_recovery/online_migration_cutover_promotion.rs (PRT-003 on the promoted primary and on a follower of it, before and after either restarts); retired_join_probe_keeps_an_existing_committed_join in crates/riffdb-storage-redb/src/maintenance/promotion_reconciliation_tests.rs on both legs.
-    decision: Implemented ADR-0384 decision 5 for promotion and both demotion cutovers, ADR-0326 decision 15 as amended by ADR-0395, and ADR-0379's retirement as the last step of a catalog V3 promotion. A V3 failover writes its inheritance fact, start, control and success in one transaction; a lossless switchover writes start, control and success with field 17 naming the fact that minted the incarnation, and both the cutover commit and the demotion commit read that fact and check its digest, database and incarnation on their own write transaction. reconcile_committed_promotion validates completely, records Succeeded, retires and opens the retired source in the same owner; a retired promotion is not validated again. The package stays partial, with PRT-003 proven but not yet recorded as satisfied, because its exit gate needs an empty V3 pending list and zero_downtime_evolution campaign_1 cannot pass on catalog V3 before WP-970 (see known_limitations).
+    decision: Implemented ADR-0384 decision 5 for promotion and both demotion cutovers, ADR-0326 decision 15 as amended by ADR-0395, and ADR-0379's retirement as the last step of a catalog V3 promotion. A V3 failover writes its inheritance fact, start, control and success in one transaction; a lossless switchover writes start, control and success with field 17 naming the fact that minted the incarnation, and both the cutover commit and the demotion commit read that fact and check its digest, database and incarnation on their own write transaction. reconcile_committed_promotion validates completely, records Succeeded, retires and opens the retired source in the same owner; a retired promotion is not validated again. WP-968's section of the V3 pending list is empty; zero_downtime_evolution campaign_1 is WP-970's, approved on review on 2026-11-25.
     decisions_taken:
     - RedbMaintenanceStorage::promotion_record builds the control record for both daemon paths, so the field 17 reference comes from the store and no caller supplies it; sequence exhaustion maps to CounterExhausted.
     - A quorum-certificate fence of a catalog V3 lineage takes the catalog-bound record, as the fence writer already did. The V3 quorum and auto-failover tests were red before this.
@@ -37940,7 +37942,7 @@ work_packages:
     - The ten WP-978 online_format_upgrade entries passed on the V3 leg and left the pending list, as the list rule requires; WP-978 still deletes those tests with the feature.
     - zero_downtime_evolution campaign_3 passes on the V3 leg with the TypeScript toolchain installed and left the pending list.
     known_limitations:
-    - zero_downtime_evolution campaign_1 fails on the V3 leg with "stream_changelog refused with code 5". It opens a StreamChangelog bootstrap offering the catalog V2 digest and asserts the negotiated catalog versions 2 and 3, which a catalog V3 source refuses by design. ADR-0384 decision 21 gives the negotiation's removal and REP-010's tags to WP-970, so the entry is re-attributed to WP-970 in the pending list rather than removed, and WP-968's exit gate (an empty V3 pending list) cannot be met inside WP-968. Needs human review.
+    - zero_downtime_evolution campaign_1 fails on the V3 leg with "stream_changelog refused with code 5". It opens a StreamChangelog bootstrap offering the catalog V2 digest and asserts the negotiated catalog versions 2 and 3, which a catalog V3 source refuses by design. ADR-0384 decision 21 gives the negotiation's removal and REP-010's tags to WP-970, so the entry is re-attributed to WP-970 in the pending list and the exit gate names WP-968's own section; WP-970 carries a deliverable that it passes.
     hazards:
     - On a retired store whose promotion ledger is lost, reconcile_committed_promotion refuses as corrupt; the daemon's normal start-up path handles that store and restarts it, so only a direct caller of the owner sees the refusal.
     - A failover on a store converted by V2ToV3 fails its cold open until WP-976.
@@ -38134,6 +38136,7 @@ work_packages:
   - Fresh V3 as the only creation recipe and the new format identity, with manifest, release edges and version topology updated.
   - Completion-keyed open and the typed refusals for every uncut, incomplete or V2-backup case.
   - Removal of the catalog-version negotiation and the follower catalog field handling.
+  - zero_downtime_evolution campaign_1, re-attributed from WP-968 on 2026-11-25, passes on the V3 leg once the negotiation is removed and leaves the pending list.
   - upgrade-check and cargo riffdb upgrade reporting the conversion as the only action.
   - Tests that the pinned v0.2.5 and previous main binaries refuse a converted store, a Fresh V3 store and their backups without offering an upgrade, and that a converted store starts and commits.
   - Simulator, testkit and every harness on V3; leg configuration, pending list and V3 leg removed; the leg script kept as the default-leg V3 witness.
