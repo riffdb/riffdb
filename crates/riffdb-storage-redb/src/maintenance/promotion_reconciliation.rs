@@ -373,9 +373,12 @@ impl RedbMaintenanceStorage {
     /// Joins a retired promotion that [`Self::discover_promotion`] returned
     /// under this owner, so a caller that already discovered it does not open
     /// the inspection engine again. A successful join replaces this owner's
-    /// join and its standing finding; a refusal, transient or not, leaves both
-    /// exactly as they were, so a failed runtime re-join neither erases the
-    /// finding nor blocks the maintenance the earlier join admitted.
+    /// join and its standing finding. A refusal never touches the finding,
+    /// so a failed runtime re-join cannot erase it and a retry can still
+    /// acknowledge. A transient failure also keeps the earlier join, so the
+    /// maintenance it admitted continues; a definite refusal (a ledger that
+    /// contradicts the retirement or fails custody) revokes the join, so
+    /// maintenance stays fenced until a join succeeds again.
     pub fn join_retired(
         &mut self,
         retired: RetiredPromotionV1,
@@ -387,7 +390,12 @@ impl RedbMaintenanceStorage {
                 Ok(joined)
             }
             Err(error) => {
-                self.reconciled_promotion = previous;
+                if matches!(
+                    error.kind(),
+                    StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown
+                ) {
+                    self.reconciled_promotion = previous;
+                }
                 Err(error)
             }
         }
