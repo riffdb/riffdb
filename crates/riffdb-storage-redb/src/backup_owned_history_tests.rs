@@ -1,7 +1,7 @@
 //! Complete original-artifact reads cannot escape unchecked ownership.
 // req: REC-001, REC-004, REC-006, REC-008, END-001, END-008
 use super::*;
-use riffdb_storage_api::{DatabaseInitializationPort, OfflineBackupPersistencePort};
+use riffdb_storage_api::OfflineBackupPersistencePort;
 
 fn fixture() -> (
     crate::test_path::ScopedDirectory,

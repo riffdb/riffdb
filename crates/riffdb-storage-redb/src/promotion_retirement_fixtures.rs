@@ -380,8 +380,13 @@ fn synthetic_control(
         target,
         generation,
     );
-    let follower = ReplicationFollowerStateV3::attached(source, evidence.applied(), Some(anchor))
-        .map_err(|_| invalid())?;
+    let follower = ReplicationFollowerStateV3::attached(
+        crate::store::fixture_store_instance_id(source.database_id())?,
+        source,
+        evidence.applied(),
+        Some(anchor),
+    )
+    .map_err(|_| invalid())?;
     let mut attempt = ReplicationPromotionReceiptV1::attempted(
         request,
         RequestId::from_bytes(uuid(0x56)).map_err(|_| invalid())?,

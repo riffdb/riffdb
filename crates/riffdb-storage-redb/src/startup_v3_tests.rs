@@ -824,8 +824,16 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
             .insert(
                 N::ReplicationFollowerState.metadata_key().unwrap(),
                 encode_replication_follower_state_v3(
-                    ReplicationFollowerStateV3::attached(history.lineage(), history.tail(), None)
+                    ReplicationFollowerStateV3::attached(
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10],
+                        )
                         .unwrap(),
+                        history.lineage(),
+                        history.tail(),
+                        None,
+                    )
+                    .unwrap(),
                 )
                 .unwrap()
                 .as_bytes(),
@@ -933,7 +941,14 @@ fn newly_materialized_follower_preserves_validated_prefix_and_reopens_with_uncha
         )
         .unwrap();
         while materializer.copy_next_page().unwrap().is_some() {}
-        let validated = materializer.finish().unwrap().validate(inputs()).unwrap();
+        let validated = materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap()
+            .validate(inputs())
+            .unwrap();
         validated.verify_private_identity().unwrap();
         drop(validated);
         let follower =

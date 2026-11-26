@@ -556,6 +556,9 @@ async fn execute(
         owner
             .apply_promotion_cutover(&record)
             .map_err(|_| Failure::StorageUnavailable)?;
+        let store_instance = owner
+            .read_store_instance_id()
+            .map_err(|_| Failure::StorageUnavailable)?;
         let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
             &mut owner,
             &record,
@@ -570,13 +573,15 @@ async fn execute(
         crate::startup::promotion::discard_abandoned_follower_migration_stages(
             owner.ordinary_ref().configured_database_file(),
         );
-        Ok(startup)
+        Ok((startup, store_instance))
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
+    let (startup, store_instance) = startup;
     crate::replication_role_state::persist_role_state(
         database.database_path(),
         database.alias(),
+        store_instance,
         &crate::replication_role_state::PersistedReplicationRoleV1::Primary {
             database_id: crate::replication_role_state::format_uuid_hyphenated(
                 published_lineage.database_id().as_bytes(),

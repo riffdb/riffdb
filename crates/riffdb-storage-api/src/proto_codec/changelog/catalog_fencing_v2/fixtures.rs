@@ -108,7 +108,14 @@ pub(super) fn evidence_for(
     );
     (
         request,
-        Follower::attached(source, applied, Some(anchor)).unwrap(),
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            source,
+            applied,
+            Some(anchor),
+        )
+        .unwrap(),
         evidence,
     )
 }

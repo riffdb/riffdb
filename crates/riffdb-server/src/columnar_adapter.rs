@@ -2554,15 +2554,15 @@ pub(crate) mod tests {
     use riffdb_storage_api::{
         AffectedEntityV1, AuditPrincipalV1, CatalogActivationIntentV1, CatalogActivationResult,
         CatalogAdministrationRepository, ColumnarProjectionArtifactV1, CommittedEntityReferenceV2,
-        DatabaseInitializationPort, DatabaseInitializationResult, DeclaredOutcome, DurabilityMode,
-        DurableKeySchemaBindingV1, EvidencePageLimit, ExecutablePlanRef, ExpectedEntityState,
-        IdempotencyIdentity, IdempotencyKeyDigest, ReadDependencies, ReadDependency,
-        ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-        StartupValidationInputs, StoredAdmittedProvenanceClaimsV1,
-        StoredColumnarProjectionControlV1, StoredColumnarProjectionGenerationV1,
-        StoredCommitRecordV1, StoredEntityRecordV1, StoredOutcomeV1, StoredProvenanceRecordV1,
-        StoredReadDependenciesV1, StructuralEvidenceCursor, StructuralEvidenceOpen,
-        StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+        DatabaseInitializationResult, DeclaredOutcome, DurabilityMode, DurableKeySchemaBindingV1,
+        EvidencePageLimit, ExecutablePlanRef, ExpectedEntityState, IdempotencyIdentity,
+        IdempotencyKeyDigest, ReadDependencies, ReadDependency, ReadableCapabilityDigestInventory,
+        ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
+        StoredAdmittedProvenanceClaimsV1, StoredColumnarProjectionControlV1,
+        StoredColumnarProjectionGenerationV1, StoredCommitRecordV1, StoredEntityRecordV1,
+        StoredOutcomeV1, StoredProvenanceRecordV1, StoredReadDependenciesV1,
+        StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+        StructuralEvidenceSession, StructuralOpenOutcome,
     };
     use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore};
     use riffdb_types::{
@@ -5186,8 +5186,13 @@ contract VectorBoard version 1 {
             .expect("read selected V1 manifest");
         drop(runtime);
 
-        riffdb_storage_redb::stamp_history_incarnation(scope.path().join("db.redb"), 2)
-            .expect("advance authoritative history incarnation");
+        riffdb_storage_redb::stamp_history_incarnation(
+            scope.path().join("db.redb"),
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("advance authoritative history incarnation");
 
         let reopened = open_board_runtime_at_incarnation(scope.path(), 2)
             .expect("stale derived control resets before runtime installation");
@@ -5298,8 +5303,13 @@ contract VectorBoard version 1 {
         std::fs::create_dir_all(&unrelated).expect("create unrelated sibling");
         std::fs::write(unrelated.join("keep"), b"keep").expect("write unrelated sibling");
         drop(runtime);
-        riffdb_storage_redb::stamp_history_incarnation(scope.path().join("db.redb"), 2)
-            .expect("advance authoritative history");
+        riffdb_storage_redb::stamp_history_incarnation(
+            scope.path().join("db.redb"),
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("advance authoritative history");
 
         let reopened = open_board_runtime_at_incarnation(scope.path(), 2)
             .expect("retire exact collisions before cold runtime");
@@ -5390,8 +5400,13 @@ contract VectorBoard version 1 {
         assert_eq!(stale.highest_generation().get(), 2);
         assert_eq!(stale.target_spec_hash(), stale_spec);
         drop(runtime);
-        riffdb_storage_redb::stamp_history_incarnation(scope.path().join("db.redb"), 2)
-            .expect("advance authoritative history");
+        riffdb_storage_redb::stamp_history_incarnation(
+            scope.path().join("db.redb"),
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("advance authoritative history");
 
         let reopened = open_board_runtime_at_incarnation(scope.path(), 2)
             .expect("reset then ordinary retarget");

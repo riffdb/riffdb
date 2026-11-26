@@ -723,7 +723,12 @@ pub(crate) mod tests {
         while materializer.copy_next_page().unwrap().is_some() {}
         let cancellation = Arc::new(AtomicBool::new(false));
         let mut worker = BootstrapProjectionRebuild::new(
-            materializer.finish().unwrap(),
+            materializer
+                .finish(
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                )
+                .unwrap(),
             inputs(),
             Arc::clone(&cancellation),
         )
@@ -741,7 +746,10 @@ pub(crate) mod tests {
             .unwrap();
         let candidate = RedbBootstrapMaterializer::open(&directory.join("candidate"), input)
             .unwrap()
-            .finish()
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap();
         let mut worker =
             BootstrapProjectionRebuild::new(candidate, inputs(), Arc::new(AtomicBool::new(false)))

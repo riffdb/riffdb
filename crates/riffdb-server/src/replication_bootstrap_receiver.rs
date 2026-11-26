@@ -18,6 +18,7 @@ use riffdb_storage_redb::{
     RedbBootstrapMaterializer, RedbBootstrapReceiverRepository, RedbBootstrapStage,
     RedbFollowerApplier,
 };
+use riffdb_types::StoreInstanceId;
 use std::{
     path::PathBuf,
     sync::{
@@ -198,9 +199,12 @@ impl BootstrapReceiverTransferJob {
     }
     /// Creates or resumes the fixed managed candidate after complete source EOF.
     /// Initial creation recovery never discards a published progress boundary.
+    /// `store_instance` is the instance identity the bootstrapped store takes
+    /// (`ADR-0398` decision 3).
     pub async fn materialize_managed(
         mut self,
         inputs: StartupValidationInputs,
+        store_instance: StoreInstanceId,
     ) -> Result<BootstrapReceiverBuildJob, StorageError> {
         let owner = self.owner.take().ok_or_else(unavailable)?;
         let repository = owner.repository.clone().ok_or_else(unavailable)?;
@@ -213,15 +217,19 @@ impl BootstrapReceiverTransferJob {
         Ok(BootstrapReceiverBuildJob {
             owner: Some(owner),
             inputs,
+            store_instance,
         })
     }
     /// Transfers complete durable pages into a private physical candidate. Resume
     /// is explicit; an absent or conflicting construction is never overwritten.
+    /// `store_instance` is the instance identity the bootstrapped store takes
+    /// (`ADR-0398` decision 3).
     pub async fn materialize(
         mut self,
         path: PathBuf,
         resume: bool,
         inputs: StartupValidationInputs,
+        store_instance: StoreInstanceId,
     ) -> Result<BootstrapReceiverBuildJob, StorageError> {
         let owner = self.owner.take().ok_or_else(unavailable)?;
         if owner.repository.is_some() {
@@ -240,6 +248,7 @@ impl BootstrapReceiverTransferJob {
         Ok(BootstrapReceiverBuildJob {
             owner: Some(owner),
             inputs,
+            store_instance,
         })
     }
 }
@@ -255,6 +264,7 @@ enum Build {
 pub struct BootstrapReceiverBuildJob {
     owner: Option<Custody<Build>>,
     inputs: StartupValidationInputs,
+    store_instance: StoreInstanceId,
 }
 impl BootstrapReceiverBuildJob {
     /// Copies one page, advances one replay step, or performs a complete seal or
@@ -263,13 +273,15 @@ impl BootstrapReceiverBuildJob {
     pub async fn advance(&mut self) -> Result<bool, StorageError> {
         let owner = self.owner.take().ok_or_else(unavailable)?;
         let inputs = self.inputs.clone();
+        let store_instance = self.store_instance;
         let returned = run_step(owner, move |state, cancellation| {
             let state = match state {
                 Build::Copy(mut materializer) => {
                     if materializer.copy_next_page()?.is_some() {
                         Build::Copy(materializer)
                     } else {
-                        let candidate = materializer.finish_cancellable(cancellation)?;
+                        let candidate =
+                            materializer.finish_cancellable(cancellation, store_instance)?;
                         Build::Rebuild(Box::new(BootstrapProjectionRebuild::new(
                             candidate,
                             inputs,

@@ -197,10 +197,13 @@ pub trait DatabaseIdentityProbePort {
 
 /// Narrow authoritative database-initialization transition.
 pub trait DatabaseInitializationPort {
-    /// Re-proves emptiness and atomically installs complete initial metadata.
+    /// Re-proves emptiness and atomically installs complete initial metadata,
+    /// with `store_instance` as the instance identity of the store it makes
+    /// (ADR-0398 decision 3). A concurrent winner keeps its own identities.
     fn initialize_database(
         &mut self,
         candidate: DatabaseId,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<DatabaseInitializationResult, StorageError>;
 }
 

@@ -1477,7 +1477,7 @@ fn remove_snapshot(
 mod tests {
     use super::*;
     use crate::{RedbDormantPorts, RedbStore};
-    use riffdb_storage_api::{DatabaseInitializationPort, EventConsumerSnapshotV1};
+    use riffdb_storage_api::EventConsumerSnapshotV1;
     use riffdb_types::{
         EventConsumerName, QueryParameterHash, ReactiveModuleHash, ReactiveOperationName,
     };
@@ -1580,7 +1580,13 @@ mod tests {
         // Use the native offline restore-incarnation transition. The next
         // source has a real fresh Pending owner and Dormant accelerators; this
         // test deliberately starts no worker and manufactures no completion.
-        crate::stamp_history_incarnation(&path.0, 2).unwrap();
+        crate::stamp_history_incarnation(
+            &path.0,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
         let store = RedbStore::open(&path.0).unwrap();
         let mut ports = RedbOperationalPorts {
             shared: store.shared,

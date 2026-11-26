@@ -273,6 +273,7 @@ impl OriginalControlsFixture {
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn custom_builder_original_registered_policy_refuses_and_preserves_external_artifact() {
     let fixture = OriginalControlsFixture::copy("registered");
     fixture.assert_unchanged();
@@ -290,6 +291,7 @@ fn custom_builder_original_registered_policy_refuses_and_preserves_external_arti
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn custom_builder_original_retired_policy_attests_controls_without_bootstrap_hold() {
     let fixture = OriginalControlsFixture::copy("retired");
     let proof = fixture.owner().validate_complete_maintenance().unwrap();

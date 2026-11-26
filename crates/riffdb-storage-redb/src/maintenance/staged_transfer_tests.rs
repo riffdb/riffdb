@@ -177,7 +177,13 @@ fn native_transfer_fixture_inner(
     receipt.record_manifest_identity(manifest).unwrap();
     receipt.record_published_incarnation(2).unwrap();
     storage.replace_receipt(&receipt).unwrap();
-    sealed.apply_published_history_incarnation(2).unwrap();
+    sealed
+        .apply_published_history_incarnation(
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     NativeTransferFixture {
         storage,
         sealed,

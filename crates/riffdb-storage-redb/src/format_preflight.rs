@@ -603,7 +603,7 @@ mod tests {
         let future_reader = DurableFormatMarker::new(
             AlphaFormatEpoch::new(2).expect("epoch"),
             REDB_LAYOUT_VERSION,
-            DurableFormatReaderVersion::new(3).expect("reader"),
+            DurableFormatReaderVersion::new(4).expect("reader"),
             DurableFormatWriter::new(1),
         );
         let future_reader_bytes = encode_durable_format_marker(future_reader);

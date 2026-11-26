@@ -442,7 +442,12 @@ fn publish_prepared(
         .record_published_incarnation(incarnation)
         .map_err(|_| DriverFault::ReceiptValue)?;
     update(storage, receipt, validated)?;
-    match storage.publish_sealed_archive_restore(sealed) {
+    // A restored store is a new store (ADR-0398 decision 3).
+    let store_instance = dependencies
+        .database_ids
+        .next_store_instance_id()
+        .map_err(|_| DriverFault::ArtifactUnavailable)?;
+    match storage.publish_sealed_archive_restore(sealed, store_instance) {
         Ok(OfflineArchiveRestorePublicationV3::Published {
             restored_frontier,
             published_history_incarnation,

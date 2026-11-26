@@ -7,11 +7,62 @@ pub(super) fn fixture() -> (
     crate::test_path::ScopedDirectory,
     crate::RedbOperationalPorts,
 ) {
-    let directory = restored_fixture();
-    upgrade_fixture(&directory.join(""));
+    let directory = fresh_fixture();
     let ports = open_existing(&directory.join(""));
     drop(ports.begin_derived_read().unwrap());
     (directory, ports)
+}
+
+/// A Fresh current-format store holding two complete audited commands of the
+/// storage-recovery contract, with their stored outcomes frozen one per line
+/// in `expected-outcomes.hex` before any retention runs.
+fn fresh_fixture() -> crate::test_path::ScopedDirectory {
+    let directory = crate::test_path::ScopedDirectory::new("native-source-admission");
+    fresh_command_fixture(&directory.join(""));
+    directory
+}
+
+/// Builds that Fresh two-command store in `directory`.
+pub(super) fn fresh_command_fixture(directory: &std::path::Path) {
+    let mut store = RedbStore::open(directory.join("db.redb")).unwrap();
+    let id =
+        riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10])
+            .unwrap();
+    // Ordinary current-format creation, as `initialize_database` makes it. The
+    // catalog V3 leg compiles the catalog V2 recipe out, and these tests assert
+    // a catalog V2 source (no tentative Next locator); there the V2 fixture
+    // recipe builds the same store and startup activates its changelog.
+    #[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
+    store.initialize_database(id).unwrap();
+    #[cfg(all(feature = "test-fixtures", riffdb_catalog_v3_leg))]
+    store.initialize_legacy_fixture(id).unwrap();
+    let mut session = store.begin_structural_evidence(inputs()).unwrap();
+    let structural = finish_structural(&mut session);
+    let (_, historical) = session
+        .validate_startup_catalog_history()
+        .unwrap()
+        .into_parts();
+    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
+    else {
+        panic!("a Fresh store must validate before readiness");
+    };
+    let (_, _, _, dormant) = opened.into_parts();
+    let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
+    super::native_source_command_fixture::activate(&mut ports).unwrap();
+    let mut expected = String::new();
+    for ordinal in 1..=2 {
+        let outcome =
+            super::native_source_command_fixture::append_with_outcome(&ports, ordinal).unwrap();
+        for byte in codec::encode_stored_outcome_v1(&outcome)
+            .unwrap()
+            .as_bytes()
+        {
+            expected.push_str(&format!("{byte:02x}"));
+        }
+        expected.push('\n');
+    }
+    drop(ports);
+    std::fs::write(directory.join("expected-outcomes.hex"), expected).unwrap();
 }
 
 fn restored_fixture() -> crate::test_path::ScopedDirectory {
@@ -64,6 +115,7 @@ pub(super) fn upgrade_fixture(directory: &std::path::Path) {
 
 // req: AFC-001, AFC-002, AFC-013, REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn registry_completion_writer_upgrade_preserves_predecessor_and_refuses_old_binary() {
     let directory = restored_fixture();
     let database = directory.join("db.redb");
@@ -372,6 +424,7 @@ fn captured_physical_pages_finish_off_gate_without_writer_turns_or_new_captures(
 
 // req: REC-005, REC-006, REC-007, STO-030, STO-032, END-008
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn pruned_v2_startup_uses_registry_completion_without_population_walk() {
     let directory = restored_fixture();
     upgrade_fixture(&directory.join(""));
@@ -584,6 +637,7 @@ fn registry_completion_upgrade_process_child() {
 
 // req: AFC-001, AFC-002, REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn registry_completion_upgrade_crash_retry_never_grants_completed_eligibility() {
     for (variable, edge, exit_code) in [
         ("RIFFDB_FORMAT_UPGRADE_EDGE", "accepted", 95),

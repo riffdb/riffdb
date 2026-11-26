@@ -153,6 +153,7 @@ async fn start_inner(
             .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
             .map_err(|error| DaemonError::Replication(storage(error)))?;
     let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
+    let store_instance = bootstrap_store_instance(database).map_err(DaemonError::Replication)?;
     let opening = open_managed_with_maintenance(
         &jobs,
         repository,
@@ -161,6 +162,7 @@ async fn start_inner(
         inputs,
         source,
         Some(&maintenance_storage),
+        store_instance,
     );
     let opened = if let Some(sig) = signal {
         tokio::select! {
@@ -330,6 +332,33 @@ pub(super) async fn connect(
     ))
 }
 
+/// The instance identity a store bootstrapped here takes (`ADR-0398` decision
+/// 3): the one a follower role state records, since that role state was bound
+/// at startup and names the store it is for, and otherwise a new one. It is
+/// used only when no store exists, since an existing store keeps its own.
+fn bootstrap_store_instance(
+    database: &DatabaseConfig,
+) -> Result<riffdb_types::StoreInstanceId, ReplicationFailure> {
+    match crate::replication_role_state::load_role_state_with_store_instance(
+        database.database_path(),
+        database.alias(),
+    ) {
+        Ok(Some(verified))
+            if matches!(
+                verified.role,
+                crate::replication_role_state::PersistedReplicationRoleV1::AttachedFollower { .. }
+            ) =>
+        {
+            Ok(verified.store_instance)
+        }
+        Ok(_) => crate::identifiers::ProductionIdentifierSources::new()
+            .database_ids()
+            .next_store_instance_id()
+            .map_err(|_| ReplicationFailure::Unavailable),
+        Err(_) => Err(ReplicationFailure::Unavailable),
+    }
+}
+
 #[cfg(test)]
 pub(super) async fn open_managed(
     jobs: &BootstrapReceiverJobs,
@@ -339,7 +368,21 @@ pub(super) async fn open_managed(
     inputs: StartupValidationInputs,
     source: &FollowerSourceConfig,
 ) -> Result<FollowerReceiver, ReplicationFailure> {
-    open_managed_with_maintenance(jobs, repository, peer, path, inputs, source, None).await
+    let store_instance = crate::identifiers::ProductionIdentifierSources::new()
+        .database_ids()
+        .next_store_instance_id()
+        .map_err(|_| ReplicationFailure::Unavailable)?;
+    open_managed_with_maintenance(
+        jobs,
+        repository,
+        peer,
+        path,
+        inputs,
+        source,
+        None,
+        store_instance,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,6 +394,7 @@ pub(super) async fn open_managed_with_maintenance(
     inputs: StartupValidationInputs,
     source: &FollowerSourceConfig,
     maintenance_storage: Option<&crate::maintenance_adapter::SharedMaintenanceStorage>,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<FollowerReceiver, ReplicationFailure> {
     let probe_path = path.clone();
     let exists = tokio::task::spawn_blocking(move || match fs::symlink_metadata(probe_path) {
@@ -435,7 +479,7 @@ pub(super) async fn open_managed_with_maintenance(
     while !transfer.receive_next().await? {}
     let mut build = transfer
         .finish()?
-        .materialize_managed(inputs)
+        .materialize_managed(inputs, store_instance)
         .await
         .map_err(storage)?;
     while !build.advance().await.map_err(storage)? {}

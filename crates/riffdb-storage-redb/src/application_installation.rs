@@ -119,7 +119,7 @@ mod tests {
 
     use riffdb_storage_api::{
         ApplicationInstallationCampaignRepository, ApplicationInstallationCampaignWriteResultV1,
-        DatabaseInitializationPort, StoredApplicationInstallationCampaignV1,
+        StoredApplicationInstallationCampaignV1,
     };
     use riffdb_types::{
         ApplicationInstallationCampaignId, ApplicationInstallationPlanHash, ContractLineage,

@@ -137,6 +137,7 @@ impl RedbSealedArchiveRestore {
     pub(in crate::maintenance) fn stamp_and_seal(
         mut self,
         receipt: &OfflineMaintenanceReceiptV3,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<RedbSealedStagedRestore, StorageError> {
         let stage = &self.stage;
         verify_file(stage, &self.file)?;
@@ -175,7 +176,7 @@ impl RedbSealedArchiveRestore {
                 .native_archive_closed
                 .as_mut()
                 .ok_or_else(invariant)?
-                .stamp_incarnation(incarnation, self.private, selection)?;
+                .stamp_incarnation(incarnation, self.private, selection, store_instance)?;
             let seal = self
                 .stage
                 .native_archive_seal
@@ -194,6 +195,7 @@ impl RedbSealedArchiveRestore {
                 binding,
                 incarnation,
                 selection,
+                store_instance,
             )?;
             prefix::prefix_edge("private-incarnation-stamped");
         } else {
@@ -201,6 +203,7 @@ impl RedbSealedArchiveRestore {
                 &self.stage.staged_database_file,
                 incarnation,
                 selection,
+                store_instance,
             )?;
         }
         edge("restore-incarnation-stamped");

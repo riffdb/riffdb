@@ -8,7 +8,6 @@ use crate::store::{
 };
 use crate::{RedbOperationalPorts, RedbStore};
 use redb::ReadableDatabase;
-use riffdb_storage_api::DatabaseInitializationPort;
 use riffdb_types::DatabaseId;
 use std::io;
 use std::path::{Path, PathBuf};

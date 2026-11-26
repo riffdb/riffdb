@@ -79,7 +79,13 @@ fn fixture(
         target,
         generation,
     );
-    let follower = Follower::attached(lineage, evidence.applied(), Some(anchor)).unwrap();
+    let follower = Follower::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        lineage,
+        evidence.applied(),
+        Some(anchor),
+    )
+    .unwrap();
     (request, follower, evidence)
 }
 
@@ -110,7 +116,17 @@ fn promotion_selection_derives_successors_and_exact_application_rpo() {
 #[test]
 fn promotion_selection_refuses_detached_or_substituted_drained_position() {
     let (request, follower, evidence) = fixture(2, 7, 11, 3);
-    assert!(Selection::new(request, Follower::detached(), evidence.clone()).is_err());
+    assert!(
+        Selection::new(
+            request,
+            Follower::detached(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap()
+            ),
+            evidence.clone()
+        )
+        .is_err()
+    );
     let (lineage, applied, ack) = follower.attached_state().unwrap();
     for changed in [
         point(7, 3, 4),
@@ -118,7 +134,14 @@ fn promotion_selection_refuses_detached_or_substituted_drained_position() {
         point(8, 3, 3),
         Point::new(applied.sequence(), [0xaa; 32], applied.frontier()),
     ] {
-        let replaced = Follower::attached(lineage, changed, ack).unwrap();
+        let replaced = Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            changed,
+            ack,
+        )
+        .unwrap();
         assert!(Selection::new(request, replaced, evidence.clone()).is_err());
     }
     for changed in [
@@ -154,7 +177,14 @@ fn promotion_selection_refuses_detached_or_substituted_drained_position() {
         assert!(
             Selection::new(
                 request,
-                Follower::attached(changed, applied, ack).unwrap(),
+                Follower::attached(
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                    changed,
+                    applied,
+                    ack
+                )
+                .unwrap(),
                 evidence.clone()
             )
             .is_err()

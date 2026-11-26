@@ -186,8 +186,13 @@ fn v2_attached_roots_require_absent_source_admission_and_empty_source_tables() {
             .retain(|_, _| false)
             .unwrap();
     }
-    let follower =
-        ReplicationFollowerStateV3::attached(f.history.lineage(), f.history.tail(), None).unwrap();
+    let follower = ReplicationFollowerStateV3::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        f.history.lineage(),
+        f.history.tail(),
+        None,
+    )
+    .unwrap();
     write
         .open_table(META)
         .unwrap()

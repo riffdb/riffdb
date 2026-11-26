@@ -666,14 +666,15 @@ impl NativeStagedOwner {
         &mut self,
         incarnation: u64,
         selection: crate::backup::RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<(), StorageError> {
         let old = std::mem::replace(self, Self::Invalidated);
         let closed = match old {
             Self::StampPreparation(owner) => {
-                Box::new((*owner).stamp_and_close(incarnation, selection)?)
+                Box::new((*owner).stamp_and_close(incarnation, selection, store_instance)?)
             }
             Self::Closed(mut owner) => {
-                owner.stamp_history_incarnation(incarnation, selection)?;
+                owner.stamp_history_incarnation(incarnation, selection, store_instance)?;
                 owner
             }
             Self::Invalidated => return Err(invariant()),
@@ -738,10 +739,14 @@ impl RedbSealedStagedRestore {
     /// reseals the byte checksum so rename publication stays byte-identical.
     ///
     /// Called only during the offline restore phase before publish. Crash resume
-    /// re-applies from the receipt; stamping is idempotent.
+    /// re-applies from the receipt; stamping is idempotent. The restored store
+    /// is a new store, so the stamp records `store_instance`, a newly minted
+    /// instance identity (ADR-0398 decision 3); a retry that finds the stamp
+    /// already applied keeps the identity it recorded.
     pub fn apply_published_history_incarnation(
         &mut self,
         incarnation: u64,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<(), StorageError> {
         // Receipt authority is already durable before this stamp; a crash here
         // resumes from the receipt value without double-advancing.
@@ -756,7 +761,7 @@ impl RedbSealedStagedRestore {
         // identity this restore receipt selected (ADR-0326 decision 11).
         let selection = crate::backup::RestoreSelectionIdentityV1::backup(&self.manifest_identity)?;
         if let Some(owner) = &mut self.native_owner {
-            owner.stamp_history_incarnation(incarnation, selection)?;
+            owner.stamp_history_incarnation(incarnation, selection, store_instance)?;
             let (primary, journal, marker) = owner.checksums()?;
             owner.verify_journal_successor(&self.sealed_journal_checksum, &journal)?;
             if marker != self.sealed_format_marker_checksum {
@@ -765,13 +770,14 @@ impl RedbSealedStagedRestore {
             self.sealed_journal_checksum = journal;
             self.sealed_artifact_checksum = primary;
         } else if let Some(owner) = &mut self.native_archive_closed {
-            owner.stamp_incarnation(incarnation, None, selection)?;
+            owner.stamp_incarnation(incarnation, None, selection, store_instance)?;
             self.sealed_artifact_checksum = sha256_file(&self.staged_database_file)?;
         } else {
             crate::backup::stamp_sealed_history_incarnation(
                 &self.staged_database_file,
                 incarnation,
                 selection,
+                store_instance,
             )?;
             self.sealed_artifact_checksum = sha256_file(&self.staged_database_file)?;
         }
@@ -1372,7 +1378,13 @@ mod tests {
                 );
                 continue;
             }
-            sealed.apply_published_history_incarnation(2).unwrap();
+            sealed
+                .apply_published_history_incarnation(
+                    2,
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                )
+                .unwrap();
             let expected = sealed.sealed_artifact_checksum.clone();
             if let Some(changed) = changed {
                 let path = match changed {

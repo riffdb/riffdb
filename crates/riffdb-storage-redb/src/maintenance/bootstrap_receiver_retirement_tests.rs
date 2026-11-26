@@ -31,7 +31,10 @@ fn fixture(
         .unwrap();
     while candidate.copy_next_page().unwrap().is_some() {}
     candidate
-        .finish()
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap()
         .validate(inputs())
         .unwrap()

@@ -4,7 +4,7 @@ use riffdb_storage_api::{
     DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationPort,
     DatabaseInitializationResult, StartupValidationInputs, StorageError, StructuralEvidenceOpen,
 };
-use riffdb_types::DatabaseId;
+use riffdb_types::{DatabaseId, StoreInstanceId};
 
 /// Commit-owned wrapper around the source-free probe and atomic initialization port.
 ///
@@ -110,11 +110,17 @@ where
     ///
     /// `ConcurrentWinner` is returned unchanged; the losing candidate is never
     /// compared with or substituted for the durable winner.
+    ///
+    /// `store_instance` is the newly minted instance identity of the store
+    /// this initialization makes (ADR-0398 decision 3).
     pub fn initialize(
         mut self,
         candidate: DatabaseId,
+        store_instance: StoreInstanceId,
     ) -> Result<DatabaseInitializationCompletion<Storage>, StorageError> {
-        let result = self.storage.initialize_database(candidate)?;
+        let result = self
+            .storage
+            .initialize_database(candidate, store_instance)?;
         Ok(DatabaseInitializationCompletion {
             initialized: InitializedDatabase {
                 database_id: result.database_id(),
@@ -228,6 +234,7 @@ mod tests {
         fn initialize_database(
             &mut self,
             candidate: DatabaseId,
+            _store_instance: StoreInstanceId,
         ) -> Result<DatabaseInitializationResult, StorageError> {
             let mut calls = self.calls.lock().expect("call lock");
             calls.initializations += 1;
@@ -374,6 +381,10 @@ mod tests {
         DatabaseId::from_bytes(uuid_bytes(fill)).expect("valid UUIDv7")
     }
 
+    fn store_instance() -> StoreInstanceId {
+        StoreInstanceId::from_bytes(uuid_bytes(0x5a)).expect("valid UUIDv7")
+    }
+
     fn fake(
         probe: Result<DatabaseIdentityProbe, StorageError>,
         initialization: Result<DatabaseInitializationResult, StorageError>,
@@ -452,7 +463,7 @@ mod tests {
                 panic!("empty storage must request initialization")
             }
             DatabaseInitializationDecision::NeedsInitialization(permit) => permit
-                .initialize(candidate)
+                .initialize(candidate, store_instance())
                 .expect("initialization succeeds"),
         };
 
@@ -490,7 +501,7 @@ mod tests {
                 panic!("empty storage must request initialization")
             }
             DatabaseInitializationDecision::NeedsInitialization(permit) => permit
-                .initialize(candidate)
+                .initialize(candidate, store_instance())
                 .expect("race resolves successfully"),
         };
 
@@ -546,7 +557,7 @@ mod tests {
                 panic!("empty storage must request initialization")
             }
             DatabaseInitializationDecision::NeedsInitialization(permit) => {
-                match permit.initialize(candidate) {
+                match permit.initialize(candidate, store_instance()) {
                     Ok(_) => panic!("transition must fail"),
                     Err(error) => error,
                 }

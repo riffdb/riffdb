@@ -61,6 +61,7 @@ fn inputs(clock: Timestamp) -> StartupValidationInputs {
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn actual_live_old_builder_blocks_cut_entry_until_joined_retirement_and_original_validation() {
     let (_fallback_thread, socket) = match std::env::var_os("RIFFDB_PRIVATE_CUT_DRAIN_SOCKET") {
         Some(socket) => (None, PathBuf::from(socket)),

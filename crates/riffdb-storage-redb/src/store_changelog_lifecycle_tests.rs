@@ -26,7 +26,13 @@ fn follower_restart_lifecycle_must_preserve_the_exact_upstream_successor() {
     .unwrap();
     // Isolated attached-root fixture: this is not a bootstrap implementation or
     // an alternative production attachment authority.
-    let attached = ReplicationFollowerStateV3::attached(lineage, original.tail(), None).unwrap();
+    let attached = ReplicationFollowerStateV3::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        lineage,
+        original.tail(),
+        None,
+    )
+    .unwrap();
     let write = store.shared.database.begin_write().unwrap();
     write
         .open_table(META)

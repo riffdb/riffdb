@@ -4,6 +4,8 @@
 //! the receiver; this harness checks the independently launched service graphs.
 // req: REP-002, REP-003, REC-001
 
+#[path = "replication_follower/store_instance.rs"]
+mod store_instance;
 #[path = "replication_follower/stream_audit.rs"]
 mod stream_audit;
 

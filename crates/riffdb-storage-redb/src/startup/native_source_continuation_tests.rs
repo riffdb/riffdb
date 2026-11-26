@@ -1,5 +1,4 @@
 //! Actual native prune/drain qualification and preservation evidence.
-use super::engine_compatibility::restore_fixture_bytes;
 use super::*;
 
 // req: STO-030, STO-032, END-007, END-008, REC-001
@@ -11,22 +10,7 @@ fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
     };
     use std::sync::atomic::Ordering;
     let directory = crate::test_path::ScopedDirectory::new("prune-outbox-drain-proof");
-    restore_fixture_bytes(
-        &directory.join(""),
-        include_str!(
-            "../../../../fixtures/storage/redb-4.2.0-native-commands-and-backup.sparsehex"
-        ),
-        &[
-            "backup/database.redb",
-            "backup/format.riffdb",
-            "backup/journal.riffextent",
-            "backup/manifest.riffdb",
-            "db.redb",
-            "db.redb.riffdb-format-v1",
-            "expected-outcomes.hex",
-        ],
-    );
-    super::native_source_admission::upgrade_fixture(&directory.join(""));
+    super::native_source_admission::fresh_command_fixture(&directory.join(""));
     let path = directory.join("db.redb");
     let store =
         RedbStore::open_with_commit_profile(&path, crate::RedbCommitProfile::Standard).unwrap();
@@ -254,22 +238,7 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
             OutboxSucceedV1, OutboxTransitionResultV1, OwnedSnapshotReader, PendingOutboxScanV1,
         };
         let directory = crate::test_path::ScopedDirectory::new("extent-reader-retry");
-        restore_fixture_bytes(
-            &directory.join(""),
-            include_str!(
-                "../../../../fixtures/storage/redb-4.2.0-native-commands-and-backup.sparsehex"
-            ),
-            &[
-                "backup/database.redb",
-                "backup/format.riffdb",
-                "backup/journal.riffextent",
-                "backup/manifest.riffdb",
-                "db.redb",
-                "db.redb.riffdb-format-v1",
-                "expected-outcomes.hex",
-            ],
-        );
-        super::native_source_admission::upgrade_fixture(&directory.join(""));
+        super::native_source_admission::fresh_command_fixture(&directory.join(""));
         let path = directory.join("db.redb");
         let store =
             RedbStore::open_with_commit_profile(&path, crate::RedbCommitProfile::Standard).unwrap();

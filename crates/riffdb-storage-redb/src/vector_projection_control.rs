@@ -67,10 +67,9 @@ impl VectorProjectionControlRepository for RedbOperationalPorts {
 mod tests {
     use redb::ReadableDatabase;
     use riffdb_storage_api::{
-        ColumnarProjectionControlRepository, DatabaseInitializationPort,
-        DatabaseInitializationResult, FreshColumnarProjectionControlV1,
-        VectorProjectionLifecycleV1, VectorProjectionRebuildReasonV1,
-        VectorProjectionReplayLimitsV1,
+        ColumnarProjectionControlRepository, DatabaseInitializationResult,
+        FreshColumnarProjectionControlV1, VectorProjectionLifecycleV1,
+        VectorProjectionRebuildReasonV1, VectorProjectionReplayLimitsV1,
     };
     use riffdb_types::{
         ColumnarProjectionReplayLimitsV1, ColumnarProjectionSourceV1, ColumnarProjectionSpecHashV1,

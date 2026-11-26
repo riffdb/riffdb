@@ -594,9 +594,9 @@ mod tests {
     use super::*;
     use riffdb_observability::AuthoritativeReadinessFailure;
     use riffdb_storage_api::{
-        DatabaseInitializationPort, ReadableCapabilityDigestInventory, ReadableDigestKey,
-        ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
-        StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+        ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
+        StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
+        StructuralEvidencePage, StructuralEvidenceSession,
     };
     use riffdb_storage_redb::RedbStore;
     use riffdb_types::{DatabaseId, DigestKeyId, Timestamp};

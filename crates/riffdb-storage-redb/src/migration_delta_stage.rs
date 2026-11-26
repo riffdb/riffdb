@@ -18,10 +18,10 @@ use riffdb_storage_api::{
     OnlineMigrationDeltaResolvedActionV1, OnlineMigrationDeltaResolvedTransactionV1,
     OnlineMigrationDeltaSliceV1, OnlineMigrationDeltaStagePort, OnlineMigrationDeltaTransactionV1,
     OnlineMigrationPhaseV1, OnlineMigrationPrepareV1, OnlineMigrationReplicationEventV1,
-    ReplicationFollowerStateV3, ReplicationSourceHoldIdV1, StorageError, StorageErrorKind,
-    StoredContractMigrationJournalV2, StoredContractMigrationJournalV2Parts, StoredEntityRecordV1,
-    StoredRetiredEntityRecordV1, StructurallyDecodedIndexRangePrefixV1,
-    decode_entity_chain_head_v1, derive_entity_record_hash_v1, encode_entity_chain_head_v1,
+    ReplicationSourceHoldIdV1, StorageError, StorageErrorKind, StoredContractMigrationJournalV2,
+    StoredContractMigrationJournalV2Parts, StoredEntityRecordV1, StoredRetiredEntityRecordV1,
+    StructurallyDecodedIndexRangePrefixV1, decode_entity_chain_head_v1,
+    derive_entity_record_hash_v1, encode_entity_chain_head_v1,
     proto_codec::{
         decode_replication_follower_state_v3, encode_changelog_history_state_v3,
         encode_changelog_transaction_allocator_v3, encode_replication_follower_state_v3,
@@ -1737,7 +1737,11 @@ fn stage_follower_roots_in_write(
     drop(admin);
     drop(meta);
 
-    let follower = ReplicationFollowerStateV3::attached(lineage, history.tail(), acknowledged)
+    // The staged store keeps the instance identity of the store it was
+    // copied from: the stage replaces that store (ADR-0398 decision 3).
+    let follower = crate::follower_lifecycle::current_for_write(write)
+        .map_err(|_| MigrationStageError::Integrity)?
+        .reattached(lineage, history.tail(), acknowledged)
         .map_err(|_| MigrationStageError::Integrity)?;
     let mut meta = write
         .open_table(META)

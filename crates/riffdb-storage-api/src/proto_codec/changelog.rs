@@ -275,19 +275,28 @@ pub fn encode_replication_follower_state_v3(
     };
     encode_message(
         FOLLOWER,
-        &wire::StoredReplicationFollowerStateV3 { state: Some(state) },
+        &wire::StoredReplicationFollowerStateV3 {
+            state: Some(state),
+            store_instance_id: follower.store_instance_id().as_bytes().to_vec(),
+        },
     )
 }
 
-/// Never interprets missing/unknown state as detached, or acknowledgement as apply.
+/// Never interprets missing/unknown state as detached, or acknowledgement as
+/// apply, and refuses a record without the instance identity of its store.
 pub fn decode_replication_follower_state_v3(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<ReplicationFollowerStateV3>, DurableCodecError> {
     use wire::stored_replication_follower_state_v3::State;
     decode_message::<wire::StoredReplicationFollowerStateV3, _, _>(FOLLOWER, encoded, |v| {
+        let store_instance = <[u8; 16]>::try_from(v.store_instance_id.as_slice())
+            .ok()
+            .and_then(|bytes| riffdb_types::StoreInstanceId::from_bytes(bytes).ok())
+            .ok_or_else(DurableCodecError::corrupt)?;
         match require(v.state)? {
-            State::Detached(_) => Ok(ReplicationFollowerStateV3::detached()),
+            State::Detached(_) => Ok(ReplicationFollowerStateV3::detached(store_instance)),
             State::Attached(v) => ReplicationFollowerStateV3::attached(
+                store_instance,
                 decode_lineage(
                     v.database_id,
                     v.history_incarnation,

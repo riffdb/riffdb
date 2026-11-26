@@ -19,6 +19,13 @@ pub const SAGA_JOURNAL_FRAME_VERSION: u16 = 6;
 /// Reader version required after the first Standard saga frame is enabled.
 pub const SAGA_JOURNAL_MIN_READER_VERSION: DurableFormatReaderVersion =
     DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(1));
+/// Reader version required once a store records its instance identity in
+/// `replication_follower_state/v3` (ADR-0398 decision 2). Every store this
+/// binary makes records it, so its marker carries this floor from creation and
+/// an older binary stops at format preflight instead of rewriting the record
+/// without the field.
+pub const STORE_INSTANCE_MIN_READER_VERSION: DurableFormatReaderVersion =
+    DurableFormatReaderVersion(NonZeroU32::MIN.saturating_add(2));
 /// Fenced retention-prune frame format, still read during recovery.
 pub const DURABILITY_JOURNAL_FRAME_VERSION_V4: u16 = 4;
 /// Changelog-bound logical frame format, still read during recovery.
@@ -631,8 +638,8 @@ const EPOCH_ONE: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN);
 // ADR-0353: clean pre-production baseline reset to StorageFormatEpoch(2) / FormatWriter(1).
 const CURRENT_EPOCH: AlphaFormatEpoch = AlphaFormatEpoch(NonZeroU32::MIN.saturating_add(1));
 const CURRENT_WRITER: DurableFormatWriter = DurableFormatWriter(2);
-const CURRENT_MIN_READER: DurableFormatReaderVersion = DurableFormatReaderVersion(NonZeroU32::MIN);
-const CURRENT_BINARY_READER: DurableFormatReaderVersion = SAGA_JOURNAL_MIN_READER_VERSION;
+const CURRENT_MIN_READER: DurableFormatReaderVersion = STORE_INSTANCE_MIN_READER_VERSION;
+const CURRENT_BINARY_READER: DurableFormatReaderVersion = STORE_INSTANCE_MIN_READER_VERSION;
 
 const MINIMUM_SUPPORTED_SOURCE_RELEASE: &str = "0.2.5-epoch-2-predecessor";
 const CURRENT_RELEASE: &str = env!("CARGO_PKG_VERSION");
@@ -1115,13 +1122,14 @@ mod format_v2_tests {
         );
         assert_eq!(advanced_marker_for_manifest(predecessor, manifest), current);
 
-        // Simulated newer release (writer 3, binary_reader=2, min_reader=1) opening current store!
+        // Simulated newer release (writer 3) whose binary reads the current
+        // store's minimum reader version, opening the current store.
         let simulated_next = DurableFormatManifest {
             identity: DurableFormatIdentity::new(
                 StorageFormatEpoch::new(2).unwrap(),
                 FormatWriter::new(3),
             ),
-            binary_reader_version: DurableFormatReaderVersion::new(2).unwrap(),
+            binary_reader_version: STORE_INSTANCE_MIN_READER_VERSION,
             ..manifest
         };
         assert_eq!(
@@ -1132,7 +1140,7 @@ mod format_v2_tests {
         let activated = DurableFormatMarker::new(
             manifest.epoch(),
             REDB_LAYOUT_VERSION,
-            SAGA_JOURNAL_MIN_READER_VERSION,
+            STORE_INSTANCE_MIN_READER_VERSION,
             manifest.writer(),
         );
         assert_eq!(
@@ -1151,7 +1159,7 @@ mod format_v2_tests {
         assert_eq!(
             preflight_marker_for_manifest(activated, predecessor_binary),
             Err(DurableFormatMarkerError::IncompatibleReaderVersion {
-                required: SAGA_JOURNAL_MIN_READER_VERSION,
+                required: STORE_INSTANCE_MIN_READER_VERSION,
                 binary: predecessor.min_reader_version(),
             })
         );

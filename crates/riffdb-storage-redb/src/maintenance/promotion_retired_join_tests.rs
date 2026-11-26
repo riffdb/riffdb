@@ -39,7 +39,12 @@ fn retired(
         let id = DatabaseId::from_unix_milliseconds_and_random(1234, [3; 10]).unwrap();
         crate::initialize_projection_source_database_fixture(&mut store, id).unwrap();
     }
-    crate::stamp_history_incarnation(&path, 3).unwrap();
+    crate::stamp_history_incarnation(
+        &path,
+        3,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     let record = crate::plant_promotion_retirement_fixture(
         &path,
         crate::PromotionRetirementPlantFixture::None,

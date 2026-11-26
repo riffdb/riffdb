@@ -120,6 +120,7 @@ fn dry_run(config: &Path, extra: &[&OsStr]) -> String {
 /// the stream's legacy source hold, as holding one legacy hold, naming
 /// `riffdb follower retire`; every byte of both stores is unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn an_attached_follower_and_its_primarys_legacy_hold_are_refused() {
     let fixture = Fixture::new();
     let (mut primary, lineage, admin) = previous_primary(&fixture).await;
@@ -164,6 +165,7 @@ async fn an_attached_follower_and_its_primarys_legacy_hold_are_refused() {
 /// `RetireFollower` the retired registration no longer refuses, and the dry
 /// run counts it among the registrations the cut removes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
     let fixture = Fixture::new();
     let (mut primary, lineage, admin) = previous_primary(&fixture).await;
@@ -245,6 +247,7 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
 /// predicted (`ADR-0384` decision 12); the joined dry run retires it too.
 /// No refusal changes logical content or any other file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
     use riffdb_client_rust::BearerCredential;
     use riffdb_testkit_server::process::ChildProcessSpec;
@@ -579,6 +582,7 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
 /// the open receipt, naming the old binary, with every byte unchanged. A
 /// restart of the writer finishes the backup, and the store is then prepared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn an_open_maintenance_receipt_left_by_a_crash_is_refused() {
     use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
     use std::os::unix::process::ExitStatusExt as _;
@@ -685,6 +689,7 @@ async fn an_open_maintenance_receipt_left_by_a_crash_is_refused() {
 /// backup is not refused for its archive, nor for any source hold the archive
 /// owner might have written, and is prepared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_drained_archive_is_not_refused() {
     use riffdb_client_rust::{
         AttemptBudget, BackupNameV1, CreateOfflineBackup, generate_offline_maintenance_operation_id,
@@ -798,6 +803,7 @@ async fn a_drained_archive_is_not_refused() {
 /// the writer has run with the projection again it catches up, and the store
 /// is prepared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_lagging_derived_provider_is_refused_until_it_catches_up() {
     use super::columnar_reads::{authority, deploy, nearest, scalar, write};
     let fixture = Fixture::new();
@@ -1048,6 +1054,7 @@ async fn allocate_projected(
 /// the old CLI detaches the projection from the retention minimum, the host
 /// skips it as retention does, and the store is prepared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_lagging_projection_is_refused_until_it_is_detached() {
     let fixture = Fixture::new();
     let (mut primary, _, admin) = previous_primary(&fixture).await;

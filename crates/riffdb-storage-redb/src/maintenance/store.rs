@@ -1059,9 +1059,12 @@ impl RedbMaintenanceStorage {
     }
 
     /// Restores the exact operation backup and advances restore-rewind incarnation.
+    /// The rolled-back store is a restore, so it records `store_instance`, a
+    /// newly minted instance identity (ADR-0398 decision 3).
     pub fn rollback_contract_migration(
         &self,
         operation_id: ContractMigrationOperationId,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<(), StorageError> {
         self.verify_path_ownership()?;
         let receipt = self
@@ -1119,6 +1122,7 @@ impl RedbMaintenanceStorage {
             &rollback,
             new_history_incarnation,
             crate::backup::RestoreSelectionIdentityV1::backup(&identity)?,
+            store_instance,
         )?;
         let target_format_marker = crate::durable_format_marker_path(&self.database_file);
         let target_journal = crate::journal::journal_path(&self.database_file);

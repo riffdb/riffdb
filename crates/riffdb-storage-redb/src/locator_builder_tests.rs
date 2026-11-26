@@ -4,9 +4,7 @@ use crate::checkpoint_root::CheckpointRoot;
 use crate::locator_capability::LocatorCapability;
 use crate::test_path::ScopedDirectory;
 use redb::ReadableDatabase;
-use riffdb_storage_api::{
-    ApplicationSequenceAllocator, DatabaseInitializationPort, StoredCommandSegmentV1,
-};
+use riffdb_storage_api::{ApplicationSequenceAllocator, StoredCommandSegmentV1};
 use riffdb_types::{CommitSequence, DatabaseId, SchemaHash};
 use std::sync::Barrier;
 

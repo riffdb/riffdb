@@ -16,13 +16,12 @@ use riffdb_storage_api::{
     CapabilityBootstrapAdministrationRepository, CapabilityBootstrapIntentV1,
     CapabilityBootstrapResult, CapabilityGrantV1, CapabilityPermissionKindV1,
     CapabilityPermissionV1, CapabilityPermissionsV1, CapabilityReader, CapabilityRequestedRecordV1,
-    DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationPort,
-    DatabaseInitializationResult, EvidencePageLimit, HistoricalEvidenceCursor,
-    HistoricalEvidencePage, PartitionScopeV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
-    ReadableIdempotencyDigestInventory, ServiceAuditAppendIntentV1, ServiceAuditAppendRepository,
-    ServiceAuditAppendResult, StartupValidationInputs, StorageScanLimit, StructuralEvidenceCursor,
-    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome,
+    DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationResult,
+    EvidencePageLimit, HistoricalEvidenceCursor, HistoricalEvidencePage, PartitionScopeV1,
+    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
+    ServiceAuditAppendIntentV1, ServiceAuditAppendRepository, ServiceAuditAppendResult,
+    StartupValidationInputs, StorageScanLimit, StructuralEvidenceCursor, StructuralEvidenceOpen,
+    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
 };
 use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore};
 use riffdb_types::{

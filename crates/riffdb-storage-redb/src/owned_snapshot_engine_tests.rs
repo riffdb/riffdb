@@ -1,7 +1,6 @@
 //! Derived read transactions retain the actual engine they captured.
 // req: TXN-042, STO-032, OQ-040
 use super::*;
-use riffdb_storage_api::DatabaseInitializationPort;
 
 #[test]
 fn missing_sidecar_snapshot_retains_its_empty_engine_without_creating_a_file() {

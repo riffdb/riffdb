@@ -750,7 +750,8 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
     durable(
         "replication_follower_state_v3.proto",
         "StoredReplicationFollowerStateV3",
-        PayloadBound::Exact(215),
+        // 215 plus the 18-byte store instance identity (ADR-0398).
+        PayloadBound::Exact(233),
     ),
     durable(
         "replication_source_hold_v1.proto",

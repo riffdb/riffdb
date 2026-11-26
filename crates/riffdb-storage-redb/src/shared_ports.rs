@@ -107,6 +107,19 @@ impl RedbSharedPorts {
         self.read_application_frontier().ok()
     }
 
+    /// The instance identity of this open store, which every replication role
+    /// state written for it records (`ADR-0398` decision 4).
+    #[doc(hidden)]
+    pub fn read_store_instance_id(&self) -> Result<riffdb_types::StoreInstanceId, StorageError> {
+        let access = self.operational().begin_composite_read()?;
+        let transaction: &redb::ReadTransaction = match &access {
+            crate::store::RedbReadAccess::Current(root)
+            | crate::store::RedbReadAccess::Durable(root) => root,
+            crate::store::RedbReadAccess::Composite(view) => view.checkpoint_root(),
+        };
+        crate::follower_lifecycle::required_store_instance(transaction)
+    }
+
     /// Reads the current snapshot-visible V3 changelog history state (`ADR-0353`).
     #[doc(hidden)]
     pub fn read_current_history_state_v3(

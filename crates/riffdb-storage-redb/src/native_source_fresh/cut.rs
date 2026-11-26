@@ -254,16 +254,17 @@ pub(crate) fn commit_v2_to_v3_cut(
         .map_err(|_| invariant())?;
     let history = crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
         .ok_or_else(|| value_error(()))?;
-    let detached = scalar_result(encode_replication_follower_state_v3(
-        ReplicationFollowerStateV3::detached(),
-    ))?;
+    // The converted store is a detached source; the cut leaves its follower
+    // state, and the instance identity in it, as they are.
     let follower = {
         let meta = transaction.open_table(META).map_err(table_error)?;
         meta_bytes(&meta, metadata_key(Old::ReplicationFollowerState)?)?
     };
-    if history.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest()
-        || follower.as_deref() != Some(detached.as_slice())
-    {
+    let detached = follower.is_some_and(|follower| {
+        decode_replication_follower_state_v3(&follower)
+            .is_ok_and(|state| state.value().attached_state().is_none())
+    });
+    if history.lineage().catalog_digest() != AuthoritativeStateCatalogV2.digest() || !detached {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
     let admission_key = crate::primary_admission_roots::key()?;

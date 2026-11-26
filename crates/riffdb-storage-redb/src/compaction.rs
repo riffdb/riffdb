@@ -52,12 +52,12 @@ impl RedbOfflineCompaction {
     }
 
     /// Initializes a minimal quiescent database for CLI compaction tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)]
     pub fn initialize_quiescent_for_test(
         database_path: impl AsRef<Path>,
         database_id: DatabaseId,
     ) -> Result<(), StorageError> {
-        use riffdb_storage_api::DatabaseInitializationPort as _;
         let mut store = RedbStore::open(database_path.as_ref())?;
         let _ = store.initialize_database(database_id)?;
         Ok(())
@@ -193,9 +193,7 @@ mod tests {
     // req: STO-001, STO-010, STO-012
     #[test]
     fn offline_storage_compact_refuses_retained_primary_and_derived_snapshot_custody() {
-        use riffdb_storage_api::{
-            DatabaseInitializationPort, OwnedSnapshotReader, SnapshotFenceReader,
-        };
+        use riffdb_storage_api::{OwnedSnapshotReader, SnapshotFenceReader};
 
         let scope = crate::test_path::ScopedDirectory::new("offline-compact-retained-snapshot");
         let path = scope.join("db.redb");

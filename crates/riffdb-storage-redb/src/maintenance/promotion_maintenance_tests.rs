@@ -319,7 +319,11 @@ fn restored_promotion_fixture(
         .unwrap();
     owner.create_or_read_receipt(&receipt).unwrap();
     sealed
-        .apply_published_history_incarnation(lineage.history_incarnation() + 1)
+        .apply_published_history_incarnation(
+            lineage.history_incarnation() + 1,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap();
     owner
         .publish_sealed_restore(

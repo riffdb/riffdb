@@ -864,6 +864,7 @@ fn assert_kept(leg: Leg, prepared: &LogicalContent, converted: &LogicalContent) 
 /// registration is removed. A rerun reports the same conversion and changes
 /// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn the_conversion_keeps_every_class_each_pinned_binary_wrote() {
     for pinned in [Pinned::V025, Pinned::PreviousMain] {
         // No promoted store is pruned: each pinned binary's own offline

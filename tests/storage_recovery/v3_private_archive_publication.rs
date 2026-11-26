@@ -113,7 +113,15 @@ fn publish_candidate(
     assert_eq!(sealed.restored_frontier(), frontier);
     assert_eq!(sealed.selection(), &selection);
     if mode == "no-publication-receipt" {
-        assert!(maintenance.publish_sealed_archive_restore(sealed).is_err());
+        assert!(
+            maintenance
+                .publish_sealed_archive_restore(
+                    sealed,
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap()
+                )
+                .is_err()
+        );
         assert!(!target.exists());
         return;
     }
@@ -127,7 +135,13 @@ fn publish_candidate(
         .unwrap();
     receipt.record_published_incarnation(2).unwrap();
     maintenance.replace_archive_receipt(&receipt).unwrap();
-    let result = maintenance.publish_sealed_archive_restore(sealed).unwrap();
+    let result = maintenance
+        .publish_sealed_archive_restore(
+            sealed,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     assert!(
         matches!(result, OfflineArchiveRestorePublicationV3::Published {
         restored_frontier, published_history_incarnation: 2, backup_manifest

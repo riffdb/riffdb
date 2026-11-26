@@ -51,8 +51,14 @@ fn setup(path: &std::path::Path) -> (ChangelogHistoryStateV3, StoredProjectionCo
         .insert(
             N::ReplicationFollowerState.metadata_key().unwrap(),
             riffdb_storage_api::proto_codec::encode_replication_follower_state_v3(
-                ReplicationFollowerStateV3::attached(history.lineage(), history.tail(), None)
-                    .unwrap(),
+                ReplicationFollowerStateV3::attached(
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                    history.lineage(),
+                    history.tail(),
+                    None,
+                )
+                .unwrap(),
             )
             .unwrap()
             .as_bytes(),

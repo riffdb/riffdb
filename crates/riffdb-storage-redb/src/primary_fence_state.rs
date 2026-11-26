@@ -88,6 +88,7 @@ impl SourceState {
                 lineage,
             )?;
         }
+        transaction::validate_detached_follower_state(&meta)?;
         let holds = transaction.open_table(SOURCE_HOLDS).map_err(table_error)?;
         let receipts = transaction.open_table(HISTORY).map_err(table_error)?;
         let audit = transaction.open_table(AUDIT).map_err(table_error)?;

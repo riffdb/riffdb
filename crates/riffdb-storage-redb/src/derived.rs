@@ -2284,9 +2284,9 @@ mod tests {
     use redb::ReadableTableMetadata;
     use riffdb_contract_compiler::compile_contract_source;
     use riffdb_storage_api::{
-        DatabaseInitializationPort, DeclaredOutcome, DurabilityMode, ExecutablePlanRef,
-        OutboxDeliveryStateV1, OutboxDestinationIdV1, OutboxRetryV1, ProjectionQuerySelector,
-        ProjectionRowUpdateV1, ReadDependencies, StoredReadDependenciesV1, derive_event_hash_v1,
+        DeclaredOutcome, DurabilityMode, ExecutablePlanRef, OutboxDeliveryStateV1,
+        OutboxDestinationIdV1, OutboxRetryV1, ProjectionQuerySelector, ProjectionRowUpdateV1,
+        ReadDependencies, StoredReadDependenciesV1, derive_event_hash_v1,
     };
     use riffdb_types::{
         ActorId, ActorKind, AdmittedActorContext, AggregateTypeId, CanonicalInputHash,

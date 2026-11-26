@@ -93,7 +93,13 @@ async fn receiver_connection_recovers_exact_durable_pages_and_requires_source_eo
     assert!(connection.receive_next().await.unwrap());
     let transfer = connection.finish().unwrap();
     let mut build = transfer
-        .materialize(root.join("candidate"), false, inputs())
+        .materialize(
+            root.join("candidate"),
+            false,
+            inputs(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .await
         .unwrap();
     while !build.advance().await.unwrap() {}

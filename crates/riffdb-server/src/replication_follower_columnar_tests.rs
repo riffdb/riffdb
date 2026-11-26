@@ -872,7 +872,13 @@ async fn follower_vector_projection_warms_and_reuses_ann_graph_cache() {
     }
     drop(held);
     let mut build = transfer
-        .materialize(scope.path().join("candidate"), false, inputs())
+        .materialize(
+            scope.path().join("candidate"),
+            false,
+            inputs(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .await
         .unwrap();
     while !build.advance().await.unwrap() {}

@@ -4,6 +4,12 @@
 //! and `DemotePrimaryToFollower` transitions so restarting a `StatefulSet` pod
 //! or systemd unit never reverts its runtime role to stale static `ConfigMap`
 //! bootstrap `server.mode` defaults.
+//!
+//! The role state records the instance identity of the store it was written
+//! for (`ADR-0398` decision 4, schema `riffdb.replication.role-state/v2`); the
+//! file keeps its `-v1.json` name. Every writer reads that identity from the
+//! open store. A role state of the earlier schema records no identity and is
+//! never applied.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -20,7 +26,8 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     AdministrationSequence, CommitSequence, DatabaseAlias, DatabaseId, DualFrontier,
-    ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1, parse_hex16, parse_hex32,
+    ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1, StoreInstanceId, parse_hex16,
+    parse_hex32,
 };
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +35,7 @@ use crate::config::{FollowerSourceConfig, ServerConfig, ServerConfigError, Serve
 use crate::process_graph::FollowerDemotionReplayEvidence;
 
 const ROLE_STATE_SCHEMA_V1: &str = "riffdb.replication.role-state/v1";
+const ROLE_STATE_SCHEMA_V2: &str = "riffdb.replication.role-state/v2";
 const ROLE_STATE_FILE_NAME: &str = "replication-role-state-v1.json";
 const MAX_ROLE_STATE_BYTES: u64 = 8_192;
 const ATTACHMENT_INTENT_SCHEMA_V1: &str = "riffdb.replication.attachment-intent/v1";
@@ -332,20 +340,48 @@ impl std::fmt::Debug for PersistedReplicationRoleV1 {
     }
 }
 
+/// The CRC covers these fields in this order: the store instance identity is
+/// bound to the role exactly as the alias is.
 #[derive(Serialize)]
 struct CanonicalPayloadRef<'a> {
     schema: &'static str,
     database_alias: &'a str,
+    store_instance_id: &'a str,
     state: &'a PersistedReplicationRoleV1,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RoleStateEnvelopeV1 {
+struct RoleStateEnvelopeV2 {
     schema: String,
     database_alias: String,
+    store_instance_id: String,
     state: PersistedReplicationRoleV1,
     crc32c_hex: String,
+}
+
+/// Only the schema, read first so an earlier-schema role state is told apart
+/// from a malformed one.
+#[derive(Deserialize)]
+struct RoleStateSchema {
+    schema: String,
+}
+
+/// A CRC-verified role state and the store instance it was written for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VerifiedRoleState {
+    pub(crate) store_instance: StoreInstanceId,
+    pub(crate) role: PersistedReplicationRoleV1,
+}
+
+/// Why a present role state is not applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RoleStateReadError {
+    /// Unreadable, malformed, of another alias, or failing its CRC.
+    Invalid,
+    /// Of the earlier schema, which records no store instance: it cannot be
+    /// bound to any store.
+    WithoutStoreInstance,
 }
 
 /// Computes the `<data_dir>/replication-role-state-v1.json` path for `database_path` and `alias`.
@@ -376,11 +412,13 @@ fn crc32c(bytes: &[u8]) -> u32 {
 
 fn compute_crc_hex(
     alias: &str,
+    store_instance_id: &str,
     state: &PersistedReplicationRoleV1,
 ) -> Result<String, std::io::Error> {
     let payload = serde_json::to_vec(&CanonicalPayloadRef {
-        schema: ROLE_STATE_SCHEMA_V1,
+        schema: ROLE_STATE_SCHEMA_V2,
         database_alias: alias,
+        store_instance_id,
         state,
     })
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "serialize role payload"))?;
@@ -389,18 +427,23 @@ fn compute_crc_hex(
 }
 
 /// Atomically writes and fsyncs `<data_dir>/replication-role-state-v1.json` with CRC32C.
+/// `store_instance` is the identity of the store the role is for, read from
+/// that open store, never from another role state (`ADR-0398` decision 4).
 pub(crate) fn persist_role_state(
     database_path: &Path,
     alias: &DatabaseAlias,
+    store_instance: StoreInstanceId,
     state: &PersistedReplicationRoleV1,
 ) -> Result<(), std::io::Error> {
     let path = role_state_path(database_path, alias);
     let parent = data_directory_of(database_path);
     fs::create_dir_all(parent)?;
-    let crc32c_hex = compute_crc_hex(alias.as_str(), state)?;
-    let envelope = RoleStateEnvelopeV1 {
-        schema: ROLE_STATE_SCHEMA_V1.to_owned(),
+    let store_instance_id = format_uuid_hyphenated(store_instance.as_bytes());
+    let crc32c_hex = compute_crc_hex(alias.as_str(), &store_instance_id, state)?;
+    let envelope = RoleStateEnvelopeV2 {
+        schema: ROLE_STATE_SCHEMA_V2.to_owned(),
         database_alias: alias.as_str().to_owned(),
+        store_instance_id,
         state: state.clone(),
         crc32c_hex,
     };
@@ -427,41 +470,65 @@ pub(crate) fn persist_role_state(
     Ok(())
 }
 
-/// Loads and CRC32C-verifies `<data_dir>/replication-role-state-v1.json` if present.
+/// Loads and CRC32C-verifies `<data_dir>/replication-role-state-v1.json` if
+/// present. Startup binds it to its store first (`crate::data_directory`).
 pub(crate) fn load_verified_role_state(
     database_path: &Path,
     alias: &DatabaseAlias,
 ) -> Result<Option<PersistedReplicationRoleV1>, ServerConfigError> {
+    load_role_state_with_store_instance(database_path, alias)
+        .map(|verified| verified.map(|verified| verified.role))
+        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)
+}
+
+/// Loads and CRC32C-verifies the role state with the store instance it was
+/// written for. A missing or malformed identity is an invalid role state; a
+/// role state of the earlier schema is told apart, since it can be bound to
+/// no store.
+pub(crate) fn load_role_state_with_store_instance(
+    database_path: &Path,
+    alias: &DatabaseAlias,
+) -> Result<Option<VerifiedRoleState>, RoleStateReadError> {
+    let invalid = RoleStateReadError::Invalid;
     let path = role_state_path(database_path, alias);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ServerConfigError::InvalidFollowerConfiguration),
+        Err(_) => return Err(invalid),
     };
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_ROLE_STATE_BYTES {
-        return Err(ServerConfigError::InvalidFollowerConfiguration);
+        return Err(invalid);
     }
-    let mut file =
-        fs::File::open(&path).map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    let mut file = fs::File::open(&path).map_err(|_| invalid)?;
     let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
     std::io::Read::by_ref(&mut file)
         .take(MAX_ROLE_STATE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+        .map_err(|_| invalid)?;
     if bytes.len() as u64 > MAX_ROLE_STATE_BYTES {
-        return Err(ServerConfigError::InvalidFollowerConfiguration);
+        return Err(invalid);
     }
-    let envelope: RoleStateEnvelopeV1 = serde_json::from_slice(&bytes)
-        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
-    if envelope.schema != ROLE_STATE_SCHEMA_V1 || envelope.database_alias != alias.as_str() {
-        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    let schema: RoleStateSchema = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    if schema.schema == ROLE_STATE_SCHEMA_V1 {
+        return Err(RoleStateReadError::WithoutStoreInstance);
     }
-    let expected_crc = compute_crc_hex(alias.as_str(), &envelope.state)
-        .map_err(|_| ServerConfigError::InvalidFollowerConfiguration)?;
+    let envelope: RoleStateEnvelopeV2 = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
+    if envelope.schema != ROLE_STATE_SCHEMA_V2 || envelope.database_alias != alias.as_str() {
+        return Err(invalid);
+    }
+    let expected_crc =
+        compute_crc_hex(alias.as_str(), &envelope.store_instance_id, &envelope.state)
+            .map_err(|_| invalid)?;
     if envelope.crc32c_hex != expected_crc {
-        return Err(ServerConfigError::InvalidFollowerConfiguration);
+        return Err(invalid);
     }
-    Ok(Some(envelope.state))
+    let store_instance = parse_uuid_bytes(&envelope.store_instance_id)
+        .and_then(|bytes| StoreInstanceId::from_bytes(bytes).ok())
+        .ok_or(invalid)?;
+    Ok(Some(VerifiedRoleState {
+        store_instance,
+        role: envelope.state,
+    }))
 }
 
 /// Resolves an `AttachedFollower` role state into a validated `FollowerSourceConfig`.
@@ -718,16 +785,50 @@ mod tests {
             history_incarnation: 1,
             leadership_epoch: 2,
         };
-        persist_role_state(&db_path, &alias, &state).unwrap();
+        let store_instance =
+            StoreInstanceId::from_unix_milliseconds_and_random(1_700_000_000_000, [7; 10]).unwrap();
+        persist_role_state(&db_path, &alias, store_instance, &state).unwrap();
         assert_eq!(
             load_verified_role_state(&db_path, &alias).unwrap(),
-            Some(state)
+            Some(state.clone())
+        );
+        assert_eq!(
+            load_role_state_with_store_instance(&db_path, &alias).unwrap(),
+            Some(VerifiedRoleState {
+                store_instance,
+                role: state,
+            })
         );
 
         let file_path = role_state_path(&db_path, &alias);
         let mut tampered = fs::read_to_string(&file_path).unwrap();
+        let original = tampered.clone();
         tampered = tampered.replace("\"leadership_epoch\": 2", "\"leadership_epoch\": 9");
         fs::write(&file_path, tampered).unwrap();
+        assert!(load_verified_role_state(&db_path, &alias).is_err());
+
+        // The identity is covered by the CRC, and an earlier-schema role state
+        // is told apart from a malformed one.
+        let other = format_uuid_hyphenated(
+            StoreInstanceId::from_unix_milliseconds_and_random(1_700_000_000_000, [8; 10])
+                .unwrap()
+                .as_bytes(),
+        );
+        let own = format_uuid_hyphenated(store_instance.as_bytes());
+        fs::write(&file_path, original.replace(&own, &other)).unwrap();
+        assert_eq!(
+            load_role_state_with_store_instance(&db_path, &alias),
+            Err(RoleStateReadError::Invalid)
+        );
+        fs::write(
+            &file_path,
+            original.replace(ROLE_STATE_SCHEMA_V2, ROLE_STATE_SCHEMA_V1),
+        )
+        .unwrap();
+        assert_eq!(
+            load_role_state_with_store_instance(&db_path, &alias),
+            Err(RoleStateReadError::WithoutStoreInstance)
+        );
         assert!(load_verified_role_state(&db_path, &alias).is_err());
 
         let intent = PersistedAttachmentIntentV1 {

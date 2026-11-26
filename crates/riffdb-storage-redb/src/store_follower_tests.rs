@@ -33,8 +33,14 @@ fn fixture(path: &Path) -> ChangelogHistoryStateV3 {
         .insert(
             N::ReplicationFollowerState.metadata_key().unwrap(),
             encode_replication_follower_state_v3(
-                ReplicationFollowerStateV3::attached(history.lineage(), history.tail(), None)
-                    .unwrap(),
+                ReplicationFollowerStateV3::attached(
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                    history.lineage(),
+                    history.tail(),
+                    None,
+                )
+                .unwrap(),
             )
             .unwrap()
             .as_bytes(),
@@ -566,14 +572,28 @@ fn empty_history_requires_exact_attached_progress_and_no_source_controls() {
             }
             1 | 2 => {
                 let state = if arm == 1 {
-                    ReplicationFollowerStateV3::detached()
+                    ReplicationFollowerStateV3::detached(
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10],
+                        )
+                        .unwrap(),
+                    )
                 } else {
                     let point = riffdb_storage_api::ChangelogHistoryPointV3::new(
                         original.tail().sequence(),
                         [0x99; 32],
                         original.tail().frontier(),
                     );
-                    ReplicationFollowerStateV3::attached(original.lineage(), point, None).unwrap()
+                    ReplicationFollowerStateV3::attached(
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10],
+                        )
+                        .unwrap(),
+                        original.lineage(),
+                        point,
+                        None,
+                    )
+                    .unwrap()
                 };
                 write
                     .open_table(META)

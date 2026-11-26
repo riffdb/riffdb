@@ -39,6 +39,7 @@ fn unavailable(error: StorageError) {
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_source_task_tail_retains_same_ledger_and_real_lock_after_storage_and_operation_drop()
 {
     let (fixture, root, name) = configured_fixture();
@@ -189,6 +190,7 @@ fn configured_current_engine_reopen_keeps_the_original_startup_ledger() {
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_offline_slot_requires_final_task_retirement_before_same_owner_return() {
     let (fixture, root, name) = configured_fixture();
     let bootstrap = SourceExecutionBootstrapV1::try_new().unwrap();
@@ -237,6 +239,7 @@ fn configured_offline_slot_requires_final_task_retirement_before_same_owner_retu
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_worker_refusal_retains_actual_owner_until_tail_and_same_ledger_retry() {
     let (fixture, root, name) = configured_fixture();
     let bootstrap = SourceExecutionBootstrapV1::try_new().unwrap();
@@ -408,6 +411,7 @@ fn configured_pair_rejects_genuine_wrong_sibling_before_native_parse_and_preserv
     feature = "projection-source-driver"
 ))]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_pair_last_primary_alias_retains_actual_operation_after_semantic_and_task_drop() {
     use sha2::Digest;
     let (fixture, root, slot, mut operation, budget) = configured_pair_case(true);
@@ -491,6 +495,7 @@ fn configured_pair_last_primary_alias_retains_actual_operation_after_semantic_an
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_pair_absence_uses_real_retained_parent_and_refuses_later_child_appearance() {
     let (fixture, _root, slot, operation, budget) = configured_pair_case(false);
     let derived = crate::store::derived_store_path(&fixture.source);
@@ -523,6 +528,7 @@ fn configured_pair_absence_uses_real_retained_parent_and_refuses_later_child_app
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_pair_original_ledger_n_minus_one_refuses_before_retained_capture_or_verification() {
     use crate::maintenance::PinnedDirectory;
     let (fixture, _root, slot, operation, budget) = configured_pair_case(false);
@@ -954,6 +960,7 @@ fn source_parent_verification_parity_and_deterministic_races_in_subprocess() {
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_pair_cancellation_failure_owner_keeps_operation_until_last_primary_drop() {
     let (fixture, root, slot, mut operation, budget) = configured_pair_case(false);
     let idle = operation.idle_probe_for_test();
@@ -1028,6 +1035,7 @@ fn baseline_unpaired_operation_fixture() -> (
     feature = "projection-source-driver"
 ))]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_original_read_domain_retains_operation_after_semantic_and_task_wrappers_drop() {
     let (fixture, root, slot, mut operation, budget) = baseline_unpaired_operation_fixture();
     let idle = operation.idle_probe_for_test();

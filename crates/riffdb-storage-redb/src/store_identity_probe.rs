@@ -1,5 +1,9 @@
-//! Reads the `DatabaseId` a store records without changing a byte of it
-//! (`ADR-0353`, WP-997).
+//! Reads the `DatabaseId` and the instance identity a store records without
+//! changing a byte of it (`ADR-0353`, `ADR-0398`, WP-997).
+//!
+//! The instance identity is in the store's follower state record in its
+//! engine (ADR-0398 decision 5); the database identity may also be in its
+//! journal.
 //!
 //! A store's identity is in its live journal header, in its sealing extent
 //! after a crash between retiring the active extent and creating its
@@ -20,7 +24,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use riffdb_storage_api::{StorageError, StorageErrorKind};
-use riffdb_types::DatabaseId;
+use riffdb_types::{DatabaseId, StoreInstanceId};
 
 /// Granularity of the in-memory overlay.
 const OVERLAY_BLOCK_BYTES: u64 = 4096;
@@ -31,6 +35,15 @@ const OVERLAY_LIMIT_BYTES: u64 = 256 << 20;
 /// Page cache for the probe's engine open; the probe reads a handful of pages.
 const PROBE_CACHE_BYTES: usize = 16 << 20;
 
+/// The identities one store records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbedStoreIdentity {
+    /// The database the store holds.
+    pub database_id: DatabaseId,
+    /// The store's instance identity, `None` when it records none.
+    pub store_instance: Option<StoreInstanceId>,
+}
+
 /// The `DatabaseId` the store at `database_path` records, or `None` when no
 /// database file exists. It writes nothing: no record, marker, sibling, or
 /// engine repair. Any state whose identity cannot be read is an error: the
@@ -39,34 +52,81 @@ pub fn probe_store_database_id(
     database_path: impl AsRef<Path>,
 ) -> Result<Option<DatabaseId>, StorageError> {
     let database_path = database_path.as_ref();
-    match std::fs::symlink_metadata(database_path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_) => return Err(crate::error::storage_error(StorageErrorKind::CorruptData)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(unavailable()),
+    if !database_file_exists(database_path)? {
+        return Ok(None);
     }
     if let Some(database_id) = crate::journal::probe_journal_database_id(database_path)? {
         return Ok(Some(database_id));
     }
+    with_engine(
+        database_path,
+        crate::store::read_identity_from_read_transaction,
+    )
+    .map(Some)
+}
+
+/// The database and instance identities the store at `database_path` records,
+/// or `None` when no database file exists. Like [`probe_store_database_id`] it
+/// writes nothing. The instance identity is read from the engine even when the
+/// journal names the database, since only the engine records it.
+pub fn probe_store_identity(
+    database_path: impl AsRef<Path>,
+) -> Result<Option<ProbedStoreIdentity>, StorageError> {
+    let database_path = database_path.as_ref();
+    if !database_file_exists(database_path)? {
+        return Ok(None);
+    }
+    let journaled = crate::journal::probe_journal_database_id(database_path)?;
+    with_engine(database_path, |transaction| {
+        let database_id = match journaled {
+            Some(database_id) => database_id,
+            None => crate::store::read_identity_from_read_transaction(transaction)?,
+        };
+        Ok(ProbedStoreIdentity {
+            database_id,
+            store_instance: crate::follower_lifecycle::store_instance(transaction)?,
+        })
+    })
+    .map(Some)
+}
+
+fn database_file_exists(database_path: &Path) -> Result<bool, StorageError> {
+    match std::fs::symlink_metadata(database_path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => Err(crate::error::storage_error(StorageErrorKind::CorruptData)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(unavailable()),
+    }
+}
+
+/// Runs `read` in one read transaction of the engine, opened read-only, or
+/// for an engine that was not closed cleanly, over an in-memory overlay.
+fn with_engine<T>(
+    database_path: &Path,
+    read: impl FnOnce(&redb::ReadTransaction) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
     match redb::ReadOnlyDatabase::open(database_path) {
-        Ok(database) => read_identity(&database).map(Some),
+        Ok(database) => read_in(&database, read),
         Err(redb::DatabaseError::RepairAborted) => {
             let file = File::open(database_path).map_err(|_| unavailable())?;
             let database = redb::Builder::new()
                 .set_cache_size(PROBE_CACHE_BYTES)
                 .create_with_backend(ReadOnlyOverlay::new(file)?)
                 .map_err(crate::error::database_error)?;
-            read_identity(&database).map(Some)
+            read_in(&database, read)
         }
         Err(error) => Err(crate::error::database_error(error)),
     }
 }
 
-fn read_identity(database: &impl redb::ReadableDatabase) -> Result<DatabaseId, StorageError> {
+fn read_in<T>(
+    database: &impl redb::ReadableDatabase,
+    read: impl FnOnce(&redb::ReadTransaction) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
     let transaction = database
         .begin_read()
         .map_err(crate::error::transaction_error)?;
-    crate::store::read_identity_from_read_transaction(&transaction)
+    read(&transaction)
 }
 
 fn unavailable() -> StorageError {
@@ -228,26 +288,6 @@ impl redb::StorageBackend for ReadOnlyOverlay {
 mod tests {
     use super::*;
 
-    struct Scratch(std::path::PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "riffdb-identity-probe-{name}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn database_id(seed: u8) -> DatabaseId {
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [seed; 10])
             .expect("database ID")
@@ -267,8 +307,8 @@ mod tests {
     // req: REP-011
     #[test]
     fn store_identity_probe_reads_journal_then_sealing_extent_then_clean_engine() {
-        let scratch = Scratch::new("ordered");
-        let database = scratch.0.join("probe.redb");
+        let scratch = crate::test_path::ScopedDirectory::new("identity-probe-ordered");
+        let database = scratch.join("probe.redb");
         assert_eq!(probe_store_database_id(&database).unwrap(), None);
 
         let stored = database_id(31);
@@ -291,7 +331,7 @@ mod tests {
         .unwrap();
         assert_eq!(probe_store_database_id(&database).unwrap(), Some(journaled));
 
-        let directory = scratch.0.join("directory.redb");
+        let directory = scratch.join("directory.redb");
         std::fs::create_dir(&directory).unwrap();
         assert!(probe_store_database_id(&directory).is_err());
     }
@@ -301,8 +341,8 @@ mod tests {
     // req: REP-011
     #[test]
     fn store_identity_probe_reads_an_unclean_engine_without_writing_it() {
-        let scratch = Scratch::new("unclean");
-        let clean = scratch.0.join("clean.redb");
+        let scratch = crate::test_path::ScopedDirectory::new("identity-probe-unclean");
+        let clean = scratch.join("clean.redb");
         let stored = database_id(33);
         let mut store = crate::RedbStore::open(&clean).expect("open store");
         store
@@ -320,7 +360,7 @@ mod tests {
             .insert(1, 1)
             .expect("insert");
         transaction.commit().expect("commit");
-        let unclean = scratch.0.join("unclean.redb");
+        let unclean = scratch.join("unclean.redb");
         std::fs::copy(&clean, &unclean).unwrap();
         drop(database);
         assert!(matches!(
@@ -339,8 +379,8 @@ mod tests {
 
     #[test]
     fn overlay_reads_writes_and_shortens_without_touching_the_file() {
-        let scratch = Scratch::new("overlay");
-        let path = scratch.0.join("file");
+        let scratch = crate::test_path::ScopedDirectory::new("identity-probe-overlay");
+        let path = scratch.join("file");
         let original: Vec<u8> = (0..10_000_u32).map(|value| value as u8).collect();
         std::fs::write(&path, &original).unwrap();
         let overlay = ReadOnlyOverlay::new(File::open(&path).unwrap()).unwrap();

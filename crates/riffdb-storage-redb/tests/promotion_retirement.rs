@@ -77,8 +77,12 @@ fn planted(root: &TestRoot, plant: Plant) -> PathBuf {
             DatabaseInitializationResult::Installed(id) if id == database_id
         ));
     }
-    riffdb_storage_redb::stamp_history_incarnation(&path, 3)
-        .expect("a later incarnation, under which the promotion is historical");
+    riffdb_storage_redb::stamp_history_incarnation(
+        &path,
+        3,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .expect("a later incarnation, under which the promotion is historical");
     riffdb_storage_redb::plant_promotion_retirement_fixture(&path, plant)
         .expect("plant the synthetic promotion and its retirement rows");
     path

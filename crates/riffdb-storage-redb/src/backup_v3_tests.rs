@@ -31,6 +31,8 @@ fn fixture(path: &Path) {
     {
         let mut meta = write.open_table(META).unwrap();
         let follower = ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
             history.lineage(),
             history.tail(),
             Some(history.tail()),
@@ -117,7 +119,12 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
     let old = read_history(&database);
     assert_eq!(old.tail().sequence().get(), 2);
     drop(database);
-    stamp_history_incarnation(&path, 2).unwrap();
+    stamp_history_incarnation(
+        &path,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     let database = Database::open(&path).unwrap();
     let history = read_history(&database);
     assert_eq!(history.lineage().history_incarnation(), 2);
@@ -165,12 +172,20 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
         )
         .unwrap()
         .value(),
-        ReplicationFollowerStateV3::detached()
+        ReplicationFollowerStateV3::detached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap()
+        )
     );
     drop(table);
     drop(read);
     drop(database);
-    stamp_history_incarnation(&path, 2).unwrap();
+    stamp_history_incarnation(
+        &path,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     assert_eq!(metadata(&Database::open(&path).unwrap()), after);
     drop(crate::RedbStore::open(&path).expect("reanchored V3 reopens without repair"));
 }
@@ -289,9 +304,14 @@ fn actual_restore_refuses_corrupt_v3_before_mutation_including_equal_incarnation
         drop(database);
         for incarnation in [1, 2] {
             assert_eq!(
-                stamp_history_incarnation(&path, incarnation)
-                    .unwrap_err()
-                    .kind(),
+                stamp_history_incarnation(
+                    &path,
+                    incarnation,
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap()
+                )
+                .unwrap_err()
+                .kind(),
                 StorageErrorKind::CorruptData,
                 "arm {arm}"
             );
@@ -305,10 +325,22 @@ fn actual_restore_refuses_backwards_incarnation_without_changing_the_new_anchor(
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-backwards");
     let path = scope.join("db.redb");
     fixture(&path);
-    stamp_history_incarnation(&path, 2).unwrap();
+    stamp_history_incarnation(
+        &path,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     let before = image(&Database::open(&path).unwrap());
     assert_eq!(
-        stamp_history_incarnation(&path, 1).unwrap_err().kind(),
+        stamp_history_incarnation(
+            &path,
+            1,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap()
+        )
+        .unwrap_err()
+        .kind(),
         StorageErrorKind::InvariantViolation
     );
     assert_eq!(image(&Database::open(&path).unwrap()), before);
@@ -319,7 +351,12 @@ fn restore_stamp_process_child() {
     let Some(path) = std::env::var_os("RIFFDB_WP772_RESTORE_DATABASE") else {
         return;
     };
-    stamp_history_incarnation(path, 2).unwrap();
+    stamp_history_incarnation(
+        path,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     panic!("requested restore crash edge did not fire");
 }
 
@@ -363,18 +400,35 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
                     )
                     .unwrap()
                     .value(),
-                    ReplicationFollowerStateV3::detached()
+                    ReplicationFollowerStateV3::detached(
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10]
+                        )
+                        .unwrap()
+                    )
                 );
             } else {
                 assert_eq!(recovered.lineage().history_incarnation(), 1);
                 assert_eq!(image(&database), before);
             }
         }
-        stamp_history_incarnation(&path, 2).unwrap();
+        stamp_history_incarnation(
+            &path,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
         let after = image(&Database::open(&path).unwrap());
         assert_eq!(after.authority, before.authority);
         for _ in 0..2 {
-            stamp_history_incarnation(&path, 2).unwrap();
+            stamp_history_incarnation(
+                &path,
+                2,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(image(&Database::open(&path).unwrap()), after);
             drop(crate::RedbStore::open(&path).unwrap());
         }
@@ -400,7 +454,12 @@ fn actual_v3_restore_rebinds_unpruned_watermark_without_inventing_a_chain_root()
     write.commit().unwrap();
     let before = image(&database);
     drop(database);
-    stamp_history_incarnation(&path, 2).unwrap();
+    stamp_history_incarnation(
+        &path,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     let database = Database::open(&path).unwrap();
     let after = image(&database);
     assert_eq!(after.authority, before.authority);

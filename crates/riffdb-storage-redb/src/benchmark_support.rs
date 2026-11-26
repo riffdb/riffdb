@@ -18,7 +18,7 @@ use riffdb_storage_api::{
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, CapabilityId, CommitSequence, DatabaseId,
     RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetsV1,
-    ServiceIngressKindV1, ServiceOperationV1, Timestamp,
+    ServiceIngressKindV1, ServiceOperationV1, StoreInstanceId, Timestamp,
 };
 use sha2::{Digest, Sha256};
 
@@ -1747,9 +1747,14 @@ impl ServiceAuditGrowthHarness {
         let mut store = RedbStore::open(path).map_err(|_| EngineBenchmarkError::Engine)?;
         let database_id = DatabaseId::from_bytes(uuid_v7_bytes(0x11, 0))
             .map_err(|_| EngineBenchmarkError::Engine)?;
-        match store
-            .initialize_database(database_id)
-            .map_err(|_| EngineBenchmarkError::Engine)?
+        let store_instance = StoreInstanceId::from_bytes(uuid_v7_bytes(0x12, 0))
+            .map_err(|_| EngineBenchmarkError::Engine)?;
+        match DatabaseInitializationPort::initialize_database(
+            &mut store,
+            database_id,
+            store_instance,
+        )
+        .map_err(|_| EngineBenchmarkError::Engine)?
         {
             DatabaseInitializationResult::Installed(actual) if actual == database_id => {}
             _ => return Err(EngineBenchmarkError::Engine),
@@ -3255,15 +3260,14 @@ pub fn offline_integrity_scrub_v1(
 #[cfg(test)]
 mod tests {
     use super::{
-        DatabaseId, DatabaseInitializationPort, DatabaseInitializationResult, EngineBenchmarkError,
-        EngineDurability, EngineMechanicsProfile, EngineStagingOrder, InventoryStage,
-        JournalMutationCensusV1, RecoveryAuthoritySnapshotV1, RedbStore, ServiceAuditGrowthHarness,
-        StateSegmentProjection, StateSegmentWorkload,
-        authoritative_table_inventory_after_reopen_v1, authoritative_table_inventory_v1,
-        expected_evidence_page_capacity, initialize_engine_mechanics, measure_clean_startup,
-        measure_clean_startup_linear, run_engine_mechanics_window,
-        run_journal_overlay_mechanics_window, run_state_segment_projection_window,
-        split_half_page_durations, uuid_v7_bytes,
+        DatabaseId, DatabaseInitializationResult, EngineBenchmarkError, EngineDurability,
+        EngineMechanicsProfile, EngineStagingOrder, InventoryStage, JournalMutationCensusV1,
+        RecoveryAuthoritySnapshotV1, RedbStore, ServiceAuditGrowthHarness, StateSegmentProjection,
+        StateSegmentWorkload, authoritative_table_inventory_after_reopen_v1,
+        authoritative_table_inventory_v1, expected_evidence_page_capacity,
+        initialize_engine_mechanics, measure_clean_startup, measure_clean_startup_linear,
+        run_engine_mechanics_window, run_journal_overlay_mechanics_window,
+        run_state_segment_projection_window, split_half_page_durations, uuid_v7_bytes,
     };
     use crate::clean_close::CleanCloseLifecycle;
     use crate::journal::{JournalTable, journal_path};

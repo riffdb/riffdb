@@ -194,7 +194,6 @@ fn validate_with_digest_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riffdb_storage_api::DatabaseInitializationPort;
 
     // req: REP-007, AFC-007
     #[test]

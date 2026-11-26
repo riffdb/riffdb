@@ -1556,9 +1556,14 @@ fn run_restore(
             })?;
             // Stamp staged before rename so publication stays byte-identical and
             // crash-resume reconcile (checksum seal) remains valid.
+            // A restored store is a new store (ADR-0398 decision 3).
+            let store_instance = dependencies
+                .database_ids
+                .next_store_instance_id()
+                .map_err(|_| DriverFault::ArtifactUnavailable)?;
             prepared
                 .sealed
-                .apply_published_history_incarnation(published_incarnation)
+                .apply_published_history_incarnation(published_incarnation, store_instance)
                 .map_err(DriverFault::ArtifactStorage)?;
             let overwrite_policy = overwrite_policy(receipt.replacement_confirmation());
             // Pure file swap — no writes between re-seal and rename.
@@ -2283,6 +2288,22 @@ pub(crate) fn unproven_corrupt_target_bump_count() -> u64 {
     UNPROVEN_CORRUPT_TARGET_BUMPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The pre-fence repair stamp, recording a newly minted store instance
+/// identity as every restore does (ADR-0398 decision 3). Its outcome is not
+/// trusted: the caller re-reads the published incarnation as authority.
+fn stamp_pre_fence(target_path: &std::path::Path, published: u64) {
+    if let Ok(store_instance) = crate::identifiers::ProductionIdentifierSources::new()
+        .database_ids()
+        .next_store_instance_id()
+    {
+        let _ = riffdb_storage_redb::stamp_pre_fence_history_incarnation(
+            target_path,
+            published,
+            store_instance,
+        );
+    }
+}
+
 /// Ensures the receipt carries `published_history_incarnation`.
 ///
 /// Pre-fence receipts recompute with the same max(target, staged)+1 rule and
@@ -2328,8 +2349,7 @@ fn ensure_published_incarnation_on_receipt(
             .max(staged_floor)
             .saturating_add(1)
             .max(1);
-            let _ =
-                riffdb_storage_redb::stamp_pre_fence_history_incarnation(target_path, published);
+            stamp_pre_fence(target_path, published);
             published
         }
         Err(_) => {
@@ -2341,8 +2361,7 @@ fn ensure_published_incarnation_on_receipt(
                 metrics,
             );
             let published = target_floor.max(staged_floor).saturating_add(1).max(1);
-            let _ =
-                riffdb_storage_redb::stamp_pre_fence_history_incarnation(target_path, published);
+            stamp_pre_fence(target_path, published);
             published
         }
     };
@@ -2486,8 +2505,6 @@ mod tests {
 
     #[test]
     fn target_bump_absent_readable_and_unreadable_fallback_order() {
-        use riffdb_storage_api::DatabaseInitializationPort;
-
         let scope = tempfile::TempDir::with_prefix("riffdb-driver-bump-").expect("root");
         let root = scope.path();
         let absent = root.join("missing.redb");
@@ -2502,7 +2519,13 @@ mod tests {
             riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1, [0xab; 10]).expect("id");
         store.initialize_database(database_id).expect("initialize");
         drop(store);
-        riffdb_storage_redb::stamp_history_incarnation(&readable, 4).expect("stamp");
+        riffdb_storage_redb::stamp_history_incarnation(
+            &readable,
+            4,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("stamp");
         assert_eq!(
             target_history_incarnation_for_bump(&readable, None, 1, None),
             4
@@ -2531,9 +2554,9 @@ mod tests {
     #[test]
     fn ensure_published_no_op_when_receipt_already_records_incarnation() {
         use riffdb_storage_api::{
-            DatabaseInitializationPort, OfflineMaintenanceAdmissionV1,
-            OfflineMaintenanceReceiptPersistencePort, OfflineMaintenanceReceiptPhaseV1,
-            OfflineMaintenanceReceiptTransitionV1, OfflineMaintenanceReceiptV1,
+            OfflineMaintenanceAdmissionV1, OfflineMaintenanceReceiptPersistencePort,
+            OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptTransitionV1,
+            OfflineMaintenanceReceiptV1,
         };
         use riffdb_types::{
             ActorId, ActorKind, ApprovalId, BackupNameV1, CapabilityId, DatabaseId,
@@ -2548,7 +2571,13 @@ mod tests {
         let database_id = DatabaseId::from_unix_milliseconds_and_random(2, [0x22; 10]).expect("id");
         store.initialize_database(database_id).expect("init");
         drop(store);
-        riffdb_storage_redb::stamp_history_incarnation(&database, 5).expect("stamp");
+        riffdb_storage_redb::stamp_history_incarnation(
+            &database,
+            5,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("stamp");
 
         let (mut storage, _) =
             riffdb_storage_redb::RedbMaintenanceStorage::open(&database, &backup_root)
@@ -2603,9 +2632,9 @@ mod tests {
     #[test]
     fn ensure_pre_fence_receipt_recomputation_uses_staged_and_retained_floors() {
         use riffdb_storage_api::{
-            DatabaseInitializationPort, OfflineMaintenanceAdmissionV1,
-            OfflineMaintenanceReceiptPersistencePort, OfflineMaintenanceReceiptPhaseV1,
-            OfflineMaintenanceReceiptTransitionV1, OfflineMaintenanceReceiptV1,
+            OfflineMaintenanceAdmissionV1, OfflineMaintenanceReceiptPersistencePort,
+            OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptTransitionV1,
+            OfflineMaintenanceReceiptV1,
         };
         use riffdb_types::{
             ActorId, ActorKind, ApprovalId, BackupNameV1, CapabilityId, DatabaseId,
@@ -2772,7 +2801,6 @@ mod tests {
         empty_recovery: bool,
         controller: Option<riffdb_storage_redb::RedbMaintenanceTestController>,
     ) -> StagedRestoreFixture {
-        use riffdb_storage_api::DatabaseInitializationPort;
         use riffdb_types::{BackupNameV1, DatabaseId, offline_maintenance_input_hash};
 
         let root = tempfile::Builder::new()
@@ -2790,8 +2818,13 @@ mod tests {
         drop(store);
         // The source is already several destructive restores deep; the backup and
         // its stage inherit that fence through the production copy paths.
-        riffdb_storage_redb::stamp_history_incarnation(&database, source_incarnation)
-            .expect("stamp source incarnation");
+        riffdb_storage_redb::stamp_history_incarnation(
+            &database,
+            source_incarnation,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("stamp source incarnation");
 
         let (mut storage, _) = match controller {
             Some(controller) => RedbMaintenanceStorage::open_with_test_controller(
@@ -3211,9 +3244,7 @@ mod tests {
     // req: REC-004, REC-008, REP-007, STO-032
     #[test]
     fn online_snapshot_backup_creates_verifiable_artifact_under_live_writes() {
-        use riffdb_storage_api::{
-            DatabaseInitializationPort, OfflineMaintenanceReceiptPersistencePort,
-        };
+        use riffdb_storage_api::OfflineMaintenanceReceiptPersistencePort;
         use riffdb_types::{BackupNameV1, DatabaseId, offline_maintenance_input_hash};
 
         let root = tempfile::Builder::new()
@@ -3328,7 +3359,7 @@ mod tests {
     // req: REC-004, REC-007, REC-008
     #[test]
     fn online_storage_scrub_completes_under_concurrent_writes_without_mutating_live_files() {
-        use riffdb_storage_api::{DatabaseInitializationPort, OfflineMaintenanceReceiptV4};
+        use riffdb_storage_api::OfflineMaintenanceReceiptV4;
         use riffdb_types::DatabaseId;
 
         let root = tempfile::Builder::new()

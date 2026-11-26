@@ -1,8 +1,7 @@
 use super::*;
 use crate::store::{RedbDormantPorts, RedbStore};
 use riffdb_storage_api::{
-    ApplicationExportLedgerPrefixV1, ApplicationExportPageOrdinalV1, DatabaseInitializationPort,
-    OwnedSnapshotReader,
+    ApplicationExportLedgerPrefixV1, ApplicationExportPageOrdinalV1, OwnedSnapshotReader,
 };
 use riffdb_types::{ApplicationExportClassV1, ContractLineage, DatabaseId};
 

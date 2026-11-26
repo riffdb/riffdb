@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use riffdb_storage_api::{
-    DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationPort,
-    DatabaseInitializationResult, RetentionAdministrationAction, RetentionFenceBinding,
-    RetentionFencingInputs, RetentionHoldKind, StorageErrorKind, compute_max_permissible_watermark,
+    DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationResult,
+    RetentionAdministrationAction, RetentionFenceBinding, RetentionFencingInputs,
+    RetentionHoldKind, StorageErrorKind, compute_max_permissible_watermark,
 };
 use riffdb_storage_redb::{RedbOfflineRetention, RedbStore};
 use riffdb_types::{DatabaseId, ProjectionId, Timestamp};

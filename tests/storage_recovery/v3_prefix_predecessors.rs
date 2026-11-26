@@ -11,6 +11,8 @@ mod follower_checkpoint;
 #[cfg(unix)]
 #[path = "follower_cutover_crash.rs"]
 mod follower_cutover_crash;
+#[path = "v3_store_instance_identity.rs"]
+mod store_instance_identity;
 
 pub(super) fn inputs() -> StartupValidationInputs {
     let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
@@ -77,7 +79,10 @@ pub(super) fn bootstrap(ports: &RedbOperationalPorts, path: &Path) -> ChangelogH
     .unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
     materializer
-        .finish()
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap()
         .validate(inputs())
         .unwrap()

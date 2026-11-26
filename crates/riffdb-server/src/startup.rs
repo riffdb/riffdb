@@ -464,7 +464,12 @@ fn complete_redb_startup_with_publication(
     publication: std::sync::Arc<crate::replication_publication::ReplicationPublication>,
     reader: crate::replication_publication::ReplicationPublishedSnapshots,
 ) -> Result<CheckedRedbStartup, RedbStartupError> {
-    let mut checked = complete_redb_startup(store, inputs, || database_ids.next_database_id())?;
+    let mut checked = complete_redb_startup(store, inputs, || {
+        Ok((
+            database_ids.next_database_id()?,
+            database_ids.next_store_instance_id()?,
+        ))
+    })?;
     // Seed after the unchanged startup proof join and V3 activation. Restart
     // serves retained history immediately even if no new command arrives.
     riffdb_storage_api::ChangelogPublicationPort::observe_published_snapshot_v3(
@@ -552,12 +557,17 @@ fn complete_redb_startup<Candidate>(
     candidate: Candidate,
 ) -> Result<CheckedRedbStartup, RedbStartupError>
 where
-    Candidate: FnOnce() -> Result<DatabaseId, ServerIdentifierSourceError>,
+    Candidate:
+        FnOnce()
+            -> Result<(DatabaseId, riffdb_types::StoreInstanceId), ServerIdentifierSourceError>,
 {
     let initialized = match DatabaseInitializationExecutor::new(store).probe()? {
         DatabaseInitializationDecision::Existing(initialized) => initialized,
         DatabaseInitializationDecision::NeedsInitialization(permit) => {
-            permit.initialize(candidate()?)?.into_initialized_database()
+            let (database_id, store_instance) = candidate()?;
+            permit
+                .initialize(database_id, store_instance)?
+                .into_initialized_database()
         }
     };
     complete_initialized_redb_startup(initialized, inputs)
@@ -1121,7 +1131,11 @@ mod tests {
             startup_inputs(),
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
-                Ok(installed)
+                Ok((
+                    installed,
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                ))
             },
         )
         .expect("initialize and validate");
@@ -1141,7 +1155,11 @@ mod tests {
             startup_inputs(),
             || {
                 calls.fetch_add(1, Ordering::Relaxed);
-                Ok(discarded)
+                Ok((
+                    discarded,
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                ))
             },
         )
         .expect("validate reopened database");

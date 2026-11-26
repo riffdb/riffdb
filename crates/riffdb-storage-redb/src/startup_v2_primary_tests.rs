@@ -210,7 +210,12 @@ fn restored_incarnation_requires_full_proof_before_registry_completion_renewal()
 
     // The public restore owner advances the incarnation with its existing
     // atomic anchor. Copied registry/checkpoint evidence cannot certify it.
-    crate::stamp_history_incarnation(&path.0, 2).unwrap();
+    crate::stamp_history_incarnation(
+        &path.0,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     let store = RedbStore::open(&path.0).unwrap();
     let read = store.shared.database.begin_read().unwrap();
     let meta = read.open_table(META).unwrap();
@@ -591,7 +596,13 @@ fn restored_completion_process_crashes_preserve_exact_old_or_atomic_successor_pr
         let ports = finish_source(store);
         ports.write_clean_close_lifecycle().unwrap();
         drop(ports);
-        crate::stamp_history_incarnation(&path.0, 2).unwrap();
+        crate::stamp_history_incarnation(
+            &path.0,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
         let prior = {
             let database = redb::Database::open(&path.0).unwrap();
             let read = database.begin_read().unwrap();

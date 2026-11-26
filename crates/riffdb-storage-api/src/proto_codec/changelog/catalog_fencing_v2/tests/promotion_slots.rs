@@ -85,6 +85,7 @@ fn catalog_bound_promotion_preflights_four_counters_and_exact_exhaustion() {
         PrimaryFenceSourceEvidenceV1::new(source.fence().clone(), applied, source.source_history())
             .unwrap();
     let follower = crate::ReplicationFollowerStateV3::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
         source.source_history().lineage(),
         applied,
         None,

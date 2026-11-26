@@ -609,7 +609,8 @@ impl RedbFollowerApplier {
             stage_roots(
                 &write,
                 successor,
-                ReplicationFollowerStateV3::attached(lineage, covered, acknowledged)
+                state
+                    .reattached(lineage, covered, acknowledged)
                     .map_err(value_error)?,
             )?;
             if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&write)?
@@ -751,7 +752,8 @@ impl RedbFollowerApplier {
             write.abort().map_err(precommit_storage_error)?;
             return Ok(applied);
         }
-        let next = ReplicationFollowerStateV3::attached(lineage, applied, Some(applied))
+        let next = state
+            .reattached(lineage, applied, Some(applied))
             .map_err(value_error)?;
         meta.insert(
             key(N::ReplicationFollowerState)?,

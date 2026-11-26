@@ -35,11 +35,11 @@ use riffdb_policy::{
 };
 use riffdb_storage_api::{
     AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
-    CapabilityLifecycleV1, CapabilityReader, DatabaseInitializationPort,
-    DatabaseInitializationResult, EvidencePageLimit, ReadableCapabilityDigestInventory,
-    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
-    StorageScanLimit, StoredAdministrationAuditRecordV1, StructuralEvidenceCursor,
-    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+    CapabilityLifecycleV1, CapabilityReader, DatabaseInitializationResult, EvidencePageLimit,
+    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
+    StartupValidationInputs, StorageScanLimit, StoredAdministrationAuditRecordV1,
+    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+    StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
     RedbDormantPorts, RedbOperationalPorts, RedbStore, RedbTestController, RedbTestOperation,

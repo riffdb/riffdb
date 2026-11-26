@@ -144,17 +144,57 @@ fn advance_and_encode_is_exactly_advance_plus_one_canonical_encoding() {
 
 #[test]
 fn follower_acknowledgement_cannot_lead_or_substitute_its_applied_position() {
-    assert!(Follower::detached().attached_state().is_none());
-    assert!(Follower::attached(lineage(), point(2), None).is_ok());
-    let follower = Follower::attached(lineage(), point(2), Some(point(1))).unwrap();
+    assert!(
+        Follower::detached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap()
+        )
+        .attached_state()
+        .is_none()
+    );
+    assert!(
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage(),
+            point(2),
+            None
+        )
+        .is_ok()
+    );
+    let follower = Follower::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        lineage(),
+        point(2),
+        Some(point(1)),
+    )
+    .unwrap();
     let (actual, applied, ack) = follower.attached_state().unwrap();
     assert_eq!(
         (actual, applied, ack),
         (lineage(), point(2), Some(point(1)))
     );
-    assert!(Follower::attached(lineage(), point(2), Some(point(3))).is_err());
+    assert!(
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage(),
+            point(2),
+            Some(point(3))
+        )
+        .is_err()
+    );
     let substituted = Point::new(point(2).sequence(), [0xff; 32], DualFrontier::INITIAL);
-    assert!(Follower::attached(lineage(), point(2), Some(substituted)).is_err());
+    assert!(
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage(),
+            point(2),
+            Some(substituted)
+        )
+        .is_err()
+    );
     assert!(!format!("{follower:?}").contains("717171"));
 }
 
@@ -173,9 +213,26 @@ fn retained_history_and_follower_envelopes_roundtrip_and_refuse_every_corrupt_by
         history
     );
     for follower in [
-        Follower::detached(),
-        Follower::attached(lineage(), point(3), None).unwrap(),
-        Follower::attached(lineage(), point(3), Some(point(2))).unwrap(),
+        Follower::detached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        ),
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage(),
+            point(3),
+            None,
+        )
+        .unwrap(),
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage(),
+            point(3),
+            Some(point(2)),
+        )
+        .unwrap(),
     ] {
         let encoded = encode_follower(follower).unwrap();
         assert_eq!(
@@ -256,10 +313,43 @@ fn valid_checksums_do_not_authorize_missing_or_substituted_history_roots() {
             "accepted arm {arm}"
         );
     }
-    let absent =
-        encode_current_message(&wire::StoredReplicationFollowerStateV3 { state: None }).unwrap();
+    use wire::stored_replication_follower_state_v3::{Attached, Detached, State};
+    let identity = riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let absent = encode_current_message(&wire::StoredReplicationFollowerStateV3 {
+        state: None,
+        store_instance_id: identity.clone(),
+    })
+    .unwrap();
     assert!(decode_replication_follower_state_v3(&absent).is_err());
-    use wire::stored_replication_follower_state_v3::{Attached, State};
+    // ADR-0398 decision 2: the instance identity is required, sixteen bytes,
+    // a UUIDv7, and never zero.
+    let mut not_v7 = identity.clone();
+    not_v7[6] = 0x40 | (not_v7[6] & 0x0f);
+    for store_instance_id in [Vec::new(), vec![0; 16], identity[..15].to_vec(), not_v7] {
+        let encoded = encode_current_message(&wire::StoredReplicationFollowerStateV3 {
+            state: Some(State::Detached(Detached {})),
+            store_instance_id,
+        })
+        .unwrap();
+        assert!(decode_replication_follower_state_v3(&encoded).is_err());
+    }
+    let detached = encode_current_message(&wire::StoredReplicationFollowerStateV3 {
+        state: Some(State::Detached(Detached {})),
+        store_instance_id: identity.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        decode_replication_follower_state_v3(&detached)
+            .unwrap()
+            .value()
+            .store_instance_id()
+            .as_bytes()
+            .as_slice(),
+        identity.as_slice()
+    );
     let attached = Attached {
         database_id: valid.database_id,
         history_incarnation: 1,
@@ -285,6 +375,7 @@ fn valid_checksums_do_not_authorize_missing_or_substituted_history_roots() {
         }
         let encoded = encode_current_message(&wire::StoredReplicationFollowerStateV3 {
             state: Some(State::Attached(corrupt)),
+            store_instance_id: identity.clone(),
         })
         .unwrap();
         assert!(decode_replication_follower_state_v3(&encoded).is_err());
@@ -316,12 +407,20 @@ fn history_and_follower_maximum_field_widths_fit_their_registered_payload_bounds
     )
     .unwrap();
     let follower = encode_replication_follower_state_v3(
-        Follower::attached(lineage, maximum, Some(maximum)).unwrap(),
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            maximum,
+            Some(maximum),
+        )
+        .unwrap(),
     )
     .unwrap();
     // Current compact envelope header is 16 bytes; every payload varint is maximal.
     assert_eq!(history.as_bytes().len(), 16 + 281);
-    assert_eq!(follower.as_bytes().len(), 16 + 215);
+    // The follower record carries its store's 16-byte instance identity.
+    assert_eq!(follower.as_bytes().len(), 16 + 233);
 }
 
 #[test]
@@ -345,21 +444,32 @@ fn complete_history_and_follower_envelope_vectors_are_frozen() {
             "00d43ac2c12f1d6a7d204ebf9f5b3498496f3e2ee55d965826e52f7c95f110c2",
         ),
         (
-            encode_replication_follower_state_v3(Follower::detached()).unwrap(),
+            encode_replication_follower_state_v3(Follower::detached(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            ))
+            .unwrap(),
             include_str!(
                 "../../../fixtures/replication/replication-follower-state-v3-detached.hex"
             ),
-            "5bcb4517414512149c7f1dd5e5d9353a558f07e41e9ad04048252952e60c5045",
+            "efcf69143dedd9eb35e2e78a6c2cbab351ad3f1a1c01a92d49da4a0d83896b8c",
         ),
         (
             encode_replication_follower_state_v3(
-                Follower::attached(lineage(), point, Some(point)).unwrap(),
+                Follower::attached(
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                    lineage(),
+                    point,
+                    Some(point),
+                )
+                .unwrap(),
             )
             .unwrap(),
             include_str!(
                 "../../../fixtures/replication/replication-follower-state-v3-attached.hex"
             ),
-            "03f44f7f8b372bd3dc49db3debf20d0d5368d2a699b3f517e8782a5bf3c3e980",
+            "518a15a55d647f3d6e705f7b2505cd8e0e6594ba6d35c9021513f535a5cbba23",
         ),
     ] {
         let hex = encoded

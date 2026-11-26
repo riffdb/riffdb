@@ -79,6 +79,9 @@ pub trait SourceMaintenanceAccessV1:
     fn read_attached_follower_history_state(
         &self,
     ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError>;
+    /// The instance identity of the store, which every replication role state
+    /// written for it records (`ADR-0398` decision 4).
+    fn read_store_instance_id(&self) -> Result<riffdb_types::StoreInstanceId, StorageError>;
     /// Advances an existing attached follower across a lossless switchover anchor receipt.
     fn advance_attached_follower_to_switchover_anchor(
         &mut self,
@@ -103,6 +106,7 @@ pub trait SourceMaintenanceAccessV1:
     fn publish_sealed_archive_restore(
         &mut self,
         sealed: crate::maintenance::RedbSealedArchiveRestore,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn join_retired(
@@ -243,6 +247,9 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
         RedbMaintenanceStorage::read_attached_follower_history_state(self)
     }
+    fn read_store_instance_id(&self) -> Result<riffdb_types::StoreInstanceId, StorageError> {
+        RedbMaintenanceStorage::read_store_instance_id(self)
+    }
     fn advance_attached_follower_to_switchover_anchor(
         &mut self,
         new_lineage: riffdb_storage_api::ChangelogLineageV3,
@@ -272,8 +279,9 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     fn publish_sealed_archive_restore(
         &mut self,
         sealed: crate::maintenance::RedbSealedArchiveRestore,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError> {
-        RedbMaintenanceStorage::publish_sealed_archive_restore(self, sealed)
+        RedbMaintenanceStorage::publish_sealed_archive_restore(self, sealed, store_instance)
     }
     fn join_retired(
         &mut self,
@@ -411,6 +419,9 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
     ) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
         self.owner.read_attached_follower_history_state()
     }
+    fn read_store_instance_id(&self) -> Result<riffdb_types::StoreInstanceId, StorageError> {
+        self.owner.read_store_instance_id()
+    }
     fn advance_attached_follower_to_switchover_anchor(
         &mut self,
         new_lineage: riffdb_storage_api::ChangelogLineageV3,
@@ -439,8 +450,10 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
     fn publish_sealed_archive_restore(
         &mut self,
         sealed: crate::maintenance::RedbSealedArchiveRestore,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError> {
-        self.owner.publish_sealed_archive_restore(sealed)
+        self.owner
+            .publish_sealed_archive_restore(sealed, store_instance)
     }
     fn join_retired(
         &mut self,

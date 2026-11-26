@@ -12,6 +12,7 @@ use riffdb_storage_api::{
     ReplicationBootstrapTranscriptV3 as Transcript, ReplicationFollowerStateV3,
     StartupValidationInputs, StorageError, StorageErrorKind, proto_codec::*,
 };
+use riffdb_types::StoreInstanceId;
 use std::{
     ffi::OsStr,
     fs::File,
@@ -328,8 +329,16 @@ impl RedbBootstrapMaterializer {
     /// Seals exact authority and existing follower roots, removes the temporary
     /// table atomically, and compares all authority against the source manifest.
     /// Complete startup validation and derived-state rebuild are still required.
-    pub fn finish(self) -> Result<RedbBootstrapCandidate, StorageError> {
-        self.finish_with_cancellation(None)
+    ///
+    /// The seal records `store_instance` as the follower store's instance
+    /// identity (ADR-0398 decision 3): a newly minted one, or the identity of
+    /// the follower role state a re-bootstrap runs under. A construction that
+    /// was already sealed keeps the identity its seal recorded.
+    pub fn finish(
+        self,
+        store_instance: StoreInstanceId,
+    ) -> Result<RedbBootstrapCandidate, StorageError> {
+        self.finish_with_cancellation(None, store_instance)
     }
 
     /// Seals and compares the same authority with cancellation between bounded
@@ -337,13 +346,15 @@ impl RedbBootstrapMaterializer {
     pub fn finish_cancellable(
         self,
         cancellation: &std::sync::atomic::AtomicBool,
+        store_instance: StoreInstanceId,
     ) -> Result<RedbBootstrapCandidate, StorageError> {
-        self.finish_with_cancellation(Some(cancellation))
+        self.finish_with_cancellation(Some(cancellation), store_instance)
     }
 
     fn finish_with_cancellation(
         mut self,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        store_instance: StoreInstanceId,
     ) -> Result<RedbBootstrapCandidate, StorageError> {
         check_cancellation(cancellation)?;
         if self.failed {
@@ -356,7 +367,7 @@ impl RedbBootstrapMaterializer {
         if !self.sealed {
             let mut write = self.database.begin_write().map_err(unavailable)?;
             immediate(&mut write)?;
-            install_roots(&write, self.transfer.manifest())?;
+            install_roots(&write, self.transfer.manifest(), store_instance)?;
             write.delete_table(PROGRESS).map_err(invalid)?;
             crate::changelog_v3_roots::validate_retained_history_for_write(&write)?;
             crash_edge("seal-staged");
@@ -451,7 +462,11 @@ impl RedbValidatedBootstrapCandidate {
     }
 }
 
-fn install_roots(write: &redb::WriteTransaction, manifest: Manifest) -> Result<(), StorageError> {
+fn install_roots(
+    write: &redb::WriteTransaction,
+    manifest: Manifest,
+    store_instance: StoreInstanceId,
+) -> Result<(), StorageError> {
     let history = manifest.fence().history();
     let catalog = history.lineage().catalog_digest();
     // The declared catalog root of the source fence, V3 included (ADR-0384
@@ -474,8 +489,13 @@ fn install_roots(write: &redb::WriteTransaction, manifest: Manifest) -> Result<(
         (
             N::ReplicationFollowerState,
             encode_replication_follower_state_v3(
-                ReplicationFollowerStateV3::attached(history.lineage(), history.tail(), None)
-                    .map_err(invalid)?,
+                ReplicationFollowerStateV3::attached(
+                    store_instance,
+                    history.lineage(),
+                    history.tail(),
+                    None,
+                )
+                .map_err(invalid)?,
             ),
         ),
     ];

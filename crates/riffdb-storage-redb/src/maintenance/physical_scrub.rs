@@ -368,7 +368,6 @@ fn unavailable<T>(_: T) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riffdb_storage_api::DatabaseInitializationPort;
 
     // req: REC-001, REC-005, STO-032
     #[test]

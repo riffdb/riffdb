@@ -442,6 +442,22 @@ impl Fixture {
                 .insert(key, value.as_bytes())
                 .unwrap();
         }
+        // The source's own detached follower state, which a fence leaves as
+        // it is (ADR-0398 decision 3).
+        let follower = encode_replication_follower_state_v3(
+            riffdb_storage_api::ReplicationFollowerStateV3::detached(
+                crate::fixture_store_instance_id(self.history.lineage().database_id()).unwrap(),
+            ),
+        )
+        .unwrap();
+        write
+            .open_table(META)
+            .unwrap()
+            .insert(
+                N::ReplicationFollowerState.metadata_key().unwrap(),
+                follower.as_bytes(),
+            )
+            .unwrap();
         let policy = encode_replication_source_hold_v2(self.policy).unwrap();
         write
             .open_table(SOURCE_HOLDS)

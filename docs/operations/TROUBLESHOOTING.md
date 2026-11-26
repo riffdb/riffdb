@@ -27,8 +27,11 @@ See [Startup Integrity and Clean Restarts](STARTUP-INTEGRITY.md).
 
 If stderr reports `RDB-CONFIG-0001` saying the data directory is owned by
 another `riffdbd`, or that the replication role state was not written for the
-store, two nodes share one data directory or a role state was copied from
-another node. If it says the role state records a primary store that is not
+store, two nodes share one data directory, a role state was copied from
+another node or another replica, the store was restored in place under the
+role state of the store it replaced, or the role state or store was written by
+an earlier build that recorded no store instance identity. Remove that role
+state, or create a new database. If it says the role state records a primary store that is not
 there, the store was moved or deleted under its role state. Give each daemon
 its own data directory; see
 [One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory).

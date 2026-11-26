@@ -4,7 +4,7 @@
 use super::*;
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, ApplicationSequenceAllocator, AuthoritativeStateCatalogV1,
-    AuthoritativeStateCatalogV2, ChangelogLineageV3, DatabaseInitializationPort, LeadershipEpochV1,
+    AuthoritativeStateCatalogV2, ChangelogLineageV3, LeadershipEpochV1,
     ReplicationPrimaryAdmissionV1,
 };
 use riffdb_types::{AdministrationSequence, DatabaseId};
@@ -206,6 +206,7 @@ fn private_archive_incarnation_open_refuses_repair_before_stamping() {
         binding,
         2,
         crate::backup::RestoreSelectionIdentityV1::Unbound,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
     );
     assert!(
         matches!(result, Err(error) if error.kind() == StorageErrorKind::CorruptData),

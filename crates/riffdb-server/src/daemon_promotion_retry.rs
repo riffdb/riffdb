@@ -302,6 +302,9 @@ pub(super) async fn await_retry(
                             .apply_promotion_cutover(&record)
                             .map_err(|_| Failure::StorageUnavailable)?;
                         edge("cutover-committed");
+                        let store_instance = owner
+                            .read_store_instance_id()
+                            .map_err(|_| Failure::StorageUnavailable)?;
                         let startup = crate::startup::promotion::reconcile_promoted_redb_startup(
                             &mut owner, &record, validation, flag, profile,
                         )
@@ -309,7 +312,7 @@ pub(super) async fn await_retry(
                         crate::startup::promotion::discard_abandoned_follower_migration_stages(
                             owner.configured_database_file(),
                         );
-                        Ok(startup)
+                        Ok((startup, store_instance))
                     })();
                     (owner, outcome)
                 });
@@ -330,15 +333,18 @@ pub(super) async fn await_retry(
                     returned = &mut cutover => returned.map_err(|_| DaemonError::MaintenanceDriver)?,
                 };
                 pending.owner = returned.0;
-                returned.1.map(|startup| (startup, result))
+                returned
+                    .1
+                    .map(|(startup, store_instance)| (startup, store_instance, result))
             }
             Err(error) => Err(error),
         };
         match outcome {
-            Ok((startup, result)) => {
+            Ok((startup, store_instance, result)) => {
                 crate::replication_role_state::persist_role_state(
                     database.database_path(),
                     database.alias(),
+                    store_instance,
                     &crate::replication_role_state::PersistedReplicationRoleV1::Primary {
                         database_id: crate::replication_role_state::format_uuid_hyphenated(
                             result.target().database_id().as_bytes(),

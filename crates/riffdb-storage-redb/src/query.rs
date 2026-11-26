@@ -1999,8 +1999,8 @@ mod tests {
     use riffdb_query_ir::SymbolicCatalog;
     use riffdb_riffql_syntax::parse_query;
     use riffdb_storage_api::{
-        ApplicationSequenceAllocator, DatabaseInitializationPort, DurableKeySchemaBindingV1,
-        EntityTarget, StoredEntityRecordV1, StoredIndexEntryV2,
+        ApplicationSequenceAllocator, DurableKeySchemaBindingV1, EntityTarget,
+        StoredEntityRecordV1, StoredIndexEntryV2,
     };
     use riffdb_types::{
         AggregateTypeId, CanonicalRecord, CanonicalValue, CommitSequence, DatabaseId,

@@ -1890,7 +1890,7 @@ const REPLICATION_FOLLOWER_STATE_V3_RECORD_SCHEMA: RecordSchema<'static> =
         SchemaHash::from_bytes(*include_bytes!(
             "../fixtures/durable-replication-follower-state-v3-schema-hash.bin"
         )),
-        215,
+        233,
         u32::from_be_bytes({
             let bounds = *include_bytes!(
                 "../fixtures/durable-replication-follower-state-v3-record-bound.bin"

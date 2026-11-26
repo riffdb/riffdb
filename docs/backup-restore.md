@@ -503,6 +503,13 @@ bytes is unsupported.
 Restore preserves the `DatabaseId` stored in the backup. Destructive restore
 still rewinds sequence allocators and can reuse destroyed sequence suffixes.
 
+Every restore, of a backup or an archive, and every contract-migration
+rollback makes a new store with a new store instance identity, so two restores
+of one backup are two stores. A replication role state beside the target was
+written for the store the restore replaced and is refused at the next start;
+remove it after an in-place restore (see
+[One store per data directory](operations/STARTUP-INTEGRITY.md#one-store-per-data-directory)).
+
 A durable `history_incarnation` fence now makes that rewind
 detectable. The incarnation is a retained-metadata value bootstrapped to 1 and
 bumped only on destructive restore. Backups carry the value when present;

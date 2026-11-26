@@ -358,7 +358,7 @@ mod tests {
     use super::*;
     use crate::locator_memory::LocatorAllocationClass;
     use crate::transient::LocatorGeneration;
-    use riffdb_storage_api::{DatabaseInitializationPort, OwnedSnapshotReader};
+    use riffdb_storage_api::OwnedSnapshotReader;
     use riffdb_types::exact_provider_budget_v1::EXACT_PROVIDER_BUDGET_BYTES;
 
     fn fixture() -> (

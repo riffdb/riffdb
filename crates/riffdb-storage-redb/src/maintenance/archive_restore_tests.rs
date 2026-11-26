@@ -613,11 +613,26 @@ fn staged_stamp_refuses_changed_bytes_after_sealing() {
     let stage = materialize(&scope, &backup, "stamp-stage");
     let id = stage.manifest_identity().database_id();
     let mut sealed = stage.seal_after_validation(id).unwrap();
-    sealed.apply_published_history_incarnation(2).unwrap();
-    sealed.apply_published_history_incarnation(2).unwrap();
+    sealed
+        .apply_published_history_incarnation(
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
+    sealed
+        .apply_published_history_incarnation(
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     force_staged_allocator_repair(&sealed.staged_database_file);
     let damaged = std::fs::read(&sealed.staged_database_file).unwrap();
-    let result = sealed.apply_published_history_incarnation(3);
+    let result = sealed.apply_published_history_incarnation(
+        3,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    );
     assert_eq!(
         std::fs::read(backup.join(crate::backup::DATABASE_ARTIFACT_FILE_NAME)).unwrap(),
         original
@@ -659,7 +674,11 @@ fn assert_identical_private_artifact_replacement_is_refused(artifact: &str, seal
     std::fs::write(&path, &bytes).unwrap();
     let mut replacement = std::fs::File::open(&path).unwrap();
     let result = match sealed_stage {
-        Some(mut stage) => stage.apply_published_history_incarnation(2),
+        Some(mut stage) => stage.apply_published_history_incarnation(
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        ),
         None => unsealed_stage
             .unwrap()
             .seal_after_validation(id)

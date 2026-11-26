@@ -143,7 +143,18 @@ pub(super) async fn execute_prepare_handoff(
         handoff_sequence: handoff_point.sequence().get(),
         handoff_history_hash: format_hex(&handoff_point.history_hash()),
     };
-    if persist_role_state(database.database_path(), database.alias(), &role_state).is_err() {
+    let Ok(store_instance) = graph.shared_read_ports().read_store_instance_id() else {
+        completion.complete(Err(PrimaryDemotionPortError::Unavailable));
+        return;
+    };
+    if persist_role_state(
+        database.database_path(),
+        database.alias(),
+        store_instance,
+        &role_state,
+    )
+    .is_err()
+    {
         completion.complete(Err(PrimaryDemotionPortError::Unavailable));
         return;
     }
@@ -522,7 +533,7 @@ pub(super) async fn reconcile_pending_attachment_intents(
         let backup_root = db.backup_root().to_path_buf();
         let new_lineage = source_cfg.lineage;
         let new_hold = source_cfg.hold;
-        tokio::task::spawn_blocking(move || -> Result<(), DaemonError> {
+        let store_instance = tokio::task::spawn_blocking(move || -> Result<_, DaemonError> {
             let mut owner =
                 RedbMaintenanceStorage::acquire_for_startup_recovery(&db_path, &backup_root)
                     .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -548,13 +559,20 @@ pub(super) async fn reconcile_pending_attachment_intents(
                     return Err(DaemonError::MaintenanceDriver);
                 }
             }
-            Ok(())
+            owner
+                .read_store_instance_id()
+                .map_err(|_| DaemonError::MaintenanceDriver)
         })
         .await
         .map_err(|_| DaemonError::MaintenanceDriver)??;
 
-        persist_role_state(db.database_path(), db.alias(), &intent.target_role)
-            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        persist_role_state(
+            db.database_path(),
+            db.alias(),
+            store_instance,
+            &intent.target_role,
+        )
+        .map_err(|_| DaemonError::MaintenanceDriver)?;
         remove_attachment_intent(db.database_path(), db.alias())
             .map_err(|_| DaemonError::MaintenanceDriver)?;
         db.set_follower_override(Some(source_cfg));
@@ -821,7 +839,10 @@ pub(super) async fn run_multi(
             new_follower_hold_id,
             &receipt_bytes,
         ) {
-            Ok(pt) => Ok(pt),
+            Ok(pt) => maint
+                .read_store_instance_id()
+                .map(|store_instance| (pt, store_instance))
+                .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, true)),
             Err(_) => {
                 // Only clear the attachment intent if the store definitively
                 // did not commit the follower attachment.
@@ -834,8 +855,8 @@ pub(super) async fn run_multi(
     .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, true))
     .and_then(|r| r);
 
-    let anchor_point = match anchor_res {
-        Ok(pt) if pt == expected_anchor => pt,
+    let (anchor_point, store_instance) = match anchor_res {
+        Ok((pt, store_instance)) if pt == expected_anchor => (pt, store_instance),
         Ok(_) => {
             completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
             return Err(DaemonError::MaintenanceDriver);
@@ -860,6 +881,7 @@ pub(super) async fn run_multi(
     if persist_role_state(
         database_snapshot.database_path(),
         database_snapshot.alias(),
+        store_instance,
         &persisted_role,
     )
     .is_err()
@@ -1151,7 +1173,10 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
             new_follower_hold_id,
             &handoff_promotion_receipt,
         ) {
-            Ok(pt) => Ok(pt),
+            Ok(pt) => maint
+                .read_store_instance_id()
+                .map(|store_instance| (pt, store_instance))
+                .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, true)),
             Err(_) => {
                 let committed = !matches!(maint.read_attached_follower_history_state(), Ok(None));
                 Err((PrimaryDemotionPortError::OutcomeUnknown, committed))
@@ -1162,8 +1187,8 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
     .map_err(|_| (PrimaryDemotionPortError::OutcomeUnknown, true))
     .and_then(|r| r);
 
-    let anchor_point = match anchor_res {
-        Ok(pt) if pt == expected_anchor => pt,
+    let (anchor_point, store_instance) = match anchor_res {
+        Ok((pt, store_instance)) if pt == expected_anchor => (pt, store_instance),
         Ok(_) => {
             cutover_route.stop();
             completion.complete(Err(PrimaryDemotionPortError::OutcomeUnknown));
@@ -1190,6 +1215,7 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
     if persist_role_state(
         database_snapshot.database_path(),
         database_snapshot.alias(),
+        store_instance,
         &persisted_role,
     )
     .is_err()

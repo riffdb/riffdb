@@ -1356,7 +1356,7 @@ mod tests {
     use redb::{Durability, ReadableDatabase};
     use riffdb_storage_api::{
         AdministrationSequenceAllocator, CompositeFrameKindV1, CompositeMutationV1,
-        DatabaseInitializationPort, StoredServiceAuditRequestIndexV1,
+        StoredServiceAuditRequestIndexV1,
     };
     use riffdb_types::{AdministrationSequence, DatabaseId, RequestId};
 

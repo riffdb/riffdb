@@ -71,7 +71,13 @@ fn pending_v3() -> Receipt {
         target,
         generation,
     );
-    let follower = Follower::attached(lineage, evidence.applied(), Some(anchor)).unwrap();
+    let follower = Follower::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        lineage,
+        evidence.applied(),
+        Some(anchor),
+    )
+    .unwrap();
     let mut attempt = Receipt::attempted(
         request,
         RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).unwrap(),

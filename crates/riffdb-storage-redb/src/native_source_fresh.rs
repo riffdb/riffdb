@@ -248,7 +248,7 @@ pub(crate) fn stage_empty_v3<'engine>(
         (
             metadata_key(Old::ReplicationFollowerState)?,
             scalar_result(encode_replication_follower_state_v3(
-                ReplicationFollowerStateV3::detached(),
+                ReplicationFollowerStateV3::detached(empty.store_instance()),
             ))?,
         ),
         (

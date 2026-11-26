@@ -125,6 +125,8 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
         .stamp_history_incarnation(
             incarnation,
             crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         )
         .unwrap();
     closed.verify_publication_seal().unwrap();
@@ -208,6 +210,8 @@ fn restore_readiness_reuses_complete_history_only_for_the_same_receipt_stamp() {
         .stamp_and_close(
             incarnation,
             crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         )
         .unwrap();
     assert_eq!(
@@ -300,6 +304,8 @@ fn restore_readiness_borrows_original_backup_extents_without_private_copies() {
         .stamp_and_close(
             retained.history_incarnation() + 1,
             crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         )
         .unwrap();
     closed.verify_publication_seal().unwrap();
@@ -343,6 +349,8 @@ fn restore_readiness_receipt_stamp_retains_original_extents_until_the_anchor_and
         .stamp_and_close(
             incarnation,
             crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         )
         .unwrap();
     closed.verify_publication_seal().unwrap();
@@ -351,6 +359,8 @@ fn restore_readiness_receipt_stamp_retains_original_extents_until_the_anchor_and
         .stamp_history_incarnation(
             incarnation,
             crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         )
         .unwrap();
     closed.verify_publication_seal().unwrap();
@@ -598,7 +608,9 @@ fn restore_readiness_borrowed_reader_must_release_before_stamp_retirement() {
             .unwrap()
             .stamp_and_close(
                 retained.history_incarnation() + 1,
-                crate::backup::RestoreSelectionIdentityV1::Unbound
+                crate::backup::RestoreSelectionIdentityV1::Unbound,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap()
             )
             .is_err(),
         "a surviving original read cannot cross retirement or publication"

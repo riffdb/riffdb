@@ -20,8 +20,7 @@ use crate::maintenance::{RedbArchiveRepository, archive_backup::read_only_databa
 use redb::ReadableDatabase;
 use riffdb_storage_api::{
     ArchiveRestoreSelectionV3, ArchiveRestoreSuffixV3, AuthoritativeNamespaceV1 as N,
-    ChangelogFrameV3, ChangelogHistoryStateV3, ReplicationAuthorityClassV1,
-    ReplicationFollowerStateV3, ReplicationTransferV1,
+    ChangelogFrameV3, ChangelogHistoryStateV3, ReplicationAuthorityClassV1, ReplicationTransferV1,
     proto_codec::encode_replication_follower_state_v3,
 };
 use std::{
@@ -216,6 +215,12 @@ impl RedbStagedRestore {
             }
             drop(write.open_table(table).map_err(unavailable)?);
         }
+        // The private candidate keeps the follower state's identity only until
+        // publication: the restore stamp records a newly minted one before the
+        // store is published (ADR-0398 decision 3).
+        let state = crate::follower_lifecycle::current_for_write(&write)?
+            .reattached(history.lineage(), history.tail(), None)
+            .map_err(|_| corrupt())?;
         {
             let mut meta = write.open_table(crate::layout::META).map_err(unavailable)?;
             for namespace in N::ALL {
@@ -232,9 +237,6 @@ impl RedbStagedRestore {
             // candidate. V2 admission is SourceOnly and cannot follow it.
             meta.remove(crate::primary_admission_roots::key()?)
                 .map_err(unavailable)?;
-            let state =
-                ReplicationFollowerStateV3::attached(history.lineage(), history.tail(), None)
-                    .map_err(|_| corrupt())?;
             let encoded = encode_replication_follower_state_v3(state).map_err(|_| corrupt())?;
             meta.insert(
                 N::ReplicationFollowerState

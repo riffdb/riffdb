@@ -439,7 +439,14 @@ fn lossless_anchor(fixture: &Fixture, fenced: &Fenced) -> Anchor {
         .expect("the fenced source proves its fence");
     let selection = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(fenced.lineage, handoff, None).unwrap(),
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            fenced.lineage,
+            handoff,
+            None,
+        )
+        .unwrap(),
         evidence,
     )
     .unwrap();
@@ -564,12 +571,17 @@ fn forge_interrupted_demotion(
             anchor_administration_sequence: None,
         })),
     };
-    write_envelope(
+    // The role state names the primary's own store (ADR-0398 decision 4).
+    let store_instance = riffdb_storage_redb::probe_store_identity(fixture.database("primary"))
+        .unwrap()
+        .and_then(|store| store.store_instance)
+        .unwrap()
+        .to_string();
+    super::store_instance::write_role_state(
         &fixture
             .data_directory("primary")
             .join("replication-role-state-v1.json"),
-        "riffdb.replication.role-state/v1",
-        "state",
+        &store_instance,
         &Role::DemotedStandby {
             database_id,
             history_incarnation: lineage.history_incarnation(),
@@ -678,7 +690,7 @@ pub(super) fn write_envelope(path: &Path, schema: &str, field: &str, value: &imp
     write_private(path, file.as_bytes());
 }
 
-fn crc32c(bytes: &[u8]) -> u32 {
+pub(super) fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = !0_u32;
     for &byte in bytes {
         crc ^= u32::from(byte);

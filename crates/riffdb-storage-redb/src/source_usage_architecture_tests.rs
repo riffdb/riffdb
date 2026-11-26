@@ -465,7 +465,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "derived/tests/follower_projection.rs",
         "setup",
         1,
-        &["15384a26374186310c6c20da589d57093cb581d13bffaaac06976776c7f72718"],
+        &["436e34a86c972069570c27add2c57d5e2900de26e5073f4e3fae321be3219abc"],
     ),
     (
         "extent_reclamation.rs",
@@ -639,7 +639,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "startup_v3_tests.rs",
         "follower_uses_existing_structural_and_catalog_validators_without_local_receipts",
         1,
-        &["09992a4f7ac675a3eb6c90be7ede81977653d4064cff52040e988abac117d1d0"],
+        &["1a03ef615e88add8bd71d9469d9ea4b43aaca23339d5f8f856e29ac933ce49ce"],
     ),
     (
         "store.rs",
@@ -801,7 +801,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store/initialization.rs",
         "initialize_source",
         1,
-        &["47eb3762dc5d97c175f9368842e57802bb5cab726a9f376fd6170c3c1d0647d6"],
+        &["495f11a32c92965d1b9d7fc4b1cd2ade61fde27ccb5f4087cef3f59697fc4693"],
     ),
     (
         "store/locator_publication_tests.rs",
@@ -837,7 +837,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store_changelog_lifecycle_tests.rs",
         "follower_restart_lifecycle_must_preserve_the_exact_upstream_successor",
         2,
-        &["57f75c8c656b4ebaad07f5786900c2b0000b71243fb587251a2e0a50c9686bad"],
+        &["2c2ff0950fe7a4de93ff5adfda868d2f07ed1fbc8af9511aa850f4ec11dfdc01"],
     ),
     (
         "store_export_ledger.rs",
@@ -849,7 +849,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store_follower_tests.rs",
         "fixture",
         1,
-        &["4f8c8f0e6a870005388528c5f0124e43bfc49bd456e4dcc4c1196bcf18c55590"],
+        &["1e7516f1d0914a0edc6e05609d36d104390ed40e32ca445ed5ea1b6489c3ab95"],
     ),
     (
         "store_graceful_close.rs",
@@ -900,7 +900,7 @@ fn raw_source_absence_recipe_files_match_reviewed_native_helpers() {
 const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     (
         "changelog_v3_activation.rs",
-        "f04b810b06695a7f1d3030386ab7365446bdbffc9704325b0f242ab144646e4e",
+        "7f00c3fbebedc3879a70021f46234f8cb6168d35192b925c55a215b743dcd0db",
     ),
     (
         "changelog_v3_write.rs",
@@ -917,7 +917,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // cut transaction itself. It refuses unless the store is catalog V2
         // and every prior root matches, so no source row can exist before it.
         "native_source_fresh.rs",
-        "7a9f2279e82b8a7ed009d1fb6c566b34d42189c8b7184aa85b1f51c7b1fab90c",
+        "63732f30b304ee19190f3f33cb3814531b450210c4f1f2a72ef9a0c349be945a",
     ),
     (
         // The `V2ToV3` cut (WP-976): its one write transaction refuses
@@ -925,7 +925,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // all four source tables are empty, then installs them empty with the
         // source allocator at its initial value.
         "native_source_fresh/cut.rs",
-        "5470b1f3fbed836e703f3b4aab6d7327a6de880fdfeddb654eecbf92d307498f",
+        "81f3449a73a209e86a05f568136d5eda314d764c883a829e976667814db668a7",
     ),
     (
         "source_usage_fresh.rs",
@@ -941,11 +941,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // no write table. Renewed again for the conversion host's registry
         // admission (WP-969), which adds no durable write.
         "store.rs",
-        "427e621c50093e35cca03818ae92cfb8825cb2b444dfb20af056a8622b3672c7",
+        "229fc4807e30679994d07ed04ebc1b53ab421732cd230aa657a0e7e9de4ba1c2",
     ),
     (
         "store/initialization.rs",
-        "f453f484bbda26f02b872e5bbf3f58c0aa1621d1a66999551aff4476e010b64c",
+        "12ebec02284c8da9b9c72c8d57b7fce98f204caa40c19b50b1ca9a60f647a004",
     ),
     (
         "store_export_ledger.rs",

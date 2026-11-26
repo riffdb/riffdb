@@ -12,8 +12,7 @@ use crate::{
 };
 use redb::{ReadableTable, WriteTransaction};
 use riffdb_storage_api::{
-    ApplicationSequenceAllocator, AuthoritativeNamespaceV2, DurableCodecErrorKind,
-    ReplicationFollowerStateV3, proto_codec::*,
+    ApplicationSequenceAllocator, AuthoritativeNamespaceV2, DurableCodecErrorKind, proto_codec::*,
 };
 
 pub(crate) struct PreparedPrimaryFenceWrite {
@@ -151,7 +150,7 @@ impl PrimaryFencePlan {
                 self.predecessor.lineage(),
             )?;
         }
-        Ok(())
+        validate_detached_follower_state(&meta)
     }
 
     pub(super) fn metadata(
@@ -293,15 +292,28 @@ pub(super) fn source_metadata(
                 .map_err(codec_error)?,
         ),
         (
-            key(N::ReplicationFollowerState)?,
-            encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached())
-                .map_err(codec_error)?,
-        ),
-        (
             admission_key()?,
             encode_replication_primary_admission(admission).map_err(codec_error)?,
         ),
     ])
+}
+
+/// A fence never rewrites the follower state: the source holds a detached
+/// state of its own store, whose instance identity the fence leaves as it is.
+pub(super) fn validate_detached_follower_state(
+    meta: &impl redb::ReadableTable<&'static str, &'static [u8]>,
+) -> Result<(), StorageError> {
+    let row = meta
+        .get(key(N::ReplicationFollowerState)?)
+        .map_err(precommit_storage_error)?
+        .ok_or_else(corrupt)?;
+    let state = *decode_replication_follower_state_v3(row.value())
+        .map_err(codec_error)?
+        .value();
+    if state.attached_state().is_some() {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 /// Registry metadata has retained V2 and V3 encodings. Fence transactions never

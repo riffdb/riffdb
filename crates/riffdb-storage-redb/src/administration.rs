@@ -5073,8 +5073,8 @@ mod tests {
         CapabilityCreateAwaitingDecision, CapabilityCreateCandidateTransaction, CapabilityGrantV1,
         CapabilityPermissionKindV1, CapabilityPermissionV1, CapabilityPermissionsV1,
         CapabilityRequestedRecordV1, CapabilityRevokeAwaitingDecision,
-        CapabilityRevokeCandidateTransaction, DatabaseInitializationPort,
-        DatabaseInitializationResult, PartitionScopeV1, RevocationReasonCodeV1, StorageScanLimit,
+        CapabilityRevokeCandidateTransaction, DatabaseInitializationResult, PartitionScopeV1,
+        RevocationReasonCodeV1, StorageScanLimit,
     };
     use riffdb_types::{
         ActorId, ActorKind, Audience, ContractBundleHash, DatabaseId, DigestKeyId, Environment,

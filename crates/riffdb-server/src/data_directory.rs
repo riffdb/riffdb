@@ -12,13 +12,17 @@
 //!    process exits, so a crash leaves nothing to clean up. A second daemon
 //!    whose database file is in a held directory is refused.
 //! 2. **Binding.** Under that lock each role state is read exactly once and
-//!    applied only if it names the store beside it. Every role variant already
-//!    records its `database_id`; the store's is read without writing a byte
-//!    (`riffdb_storage_redb::probe_store_database_id`). A follower role state
-//!    with no store beside it re-bootstraps, since bootstrap admits only a
-//!    source serving the recorded database; a primary or demoted-standby role
-//!    state with no store is refused, since a start would create a new
-//!    database under it.
+//!    applied only if it names the store beside it: the same database and the
+//!    same store instance (`ADR-0398` decision 5). Every role variant records
+//!    its `database_id` and the role state records the instance identity of
+//!    the store it was written for; the store's are read without writing a
+//!    byte (`riffdb_storage_redb::probe_store_identity`). A role state of
+//!    another store, of another database, of a store with no identity, or of
+//!    the earlier schema, which records no identity, is refused. A follower
+//!    role state with no store beside it re-bootstraps, adopting the recorded
+//!    identity, since bootstrap admits only a source serving the recorded
+//!    database; a primary or demoted-standby role state with no store is
+//!    refused, since a start would create a new database under it.
 //!
 //! Neither check has a bypass. Several databases of one daemon may share a
 //! directory, since their role states are keyed by distinct aliases.
@@ -33,8 +37,8 @@ use riffdb_types::DatabaseAlias;
 
 use crate::config::{DatabaseConfig, ServerConfig, ServerConfigError};
 use crate::replication_role_state::{
-    PersistedReplicationRoleV1, apply_persisted_role_overrides, data_directory_of,
-    load_verified_role_state,
+    PersistedReplicationRoleV1, RoleStateReadError, VerifiedRoleState,
+    apply_persisted_role_overrides, data_directory_of, load_role_state_with_store_instance,
 };
 
 /// A data directory by device and inode, so a second path to the same
@@ -213,35 +217,53 @@ fn read_role_states(
     let mut roles = Vec::with_capacity(config.databases().len());
     for database in config.databases() {
         let database_path = resolved_database_path(database, current_directory);
-        let role = load_verified_role_state(&database_path, database.alias())?;
-        if let Some(role) = &role
+        let verified = match load_role_state_with_store_instance(&database_path, database.alias()) {
+            Ok(verified) => verified,
+            Err(RoleStateReadError::Invalid) => {
+                return Err(ServerConfigError::InvalidFollowerConfiguration);
+            }
+            Err(RoleStateReadError::WithoutStoreInstance) => {
+                return Err(ServerConfigError::RoleStateOfAnotherStore {
+                    alias: database.alias().clone(),
+                });
+            }
+        };
+        if let Some(verified) = &verified
             && bind(database)
         {
-            bind_to_store(database, role, &database_path)?;
+            bind_to_store(database, verified, &database_path)?;
         }
-        roles.push(role);
+        roles.push(verified.map(|verified| verified.role));
     }
     Ok(roles)
 }
 
 fn bind_to_store(
     database: &DatabaseConfig,
-    role: &PersistedReplicationRoleV1,
+    verified: &VerifiedRoleState,
     database_path: &Path,
 ) -> Result<(), ServerConfigError> {
     let another_store = || ServerConfigError::RoleStateOfAnotherStore {
         alias: database.alias().clone(),
     };
+    let role = &verified.role;
     let recorded = role.database_id().ok_or_else(another_store)?;
-    match riffdb_storage_redb::probe_store_database_id(database_path) {
-        Ok(Some(store)) if store == recorded => Ok(()),
+    match riffdb_storage_redb::probe_store_identity(database_path) {
+        Ok(Some(store))
+            if store.database_id == recorded
+                && store.store_instance == Some(verified.store_instance) =>
+        {
+            Ok(())
+        }
         // A follower re-bootstraps a missing store from a source that must
-        // serve the recorded database.
+        // serve the recorded database, and the new store takes the recorded
+        // identity.
         Ok(None) if matches!(role, PersistedReplicationRoleV1::AttachedFollower { .. }) => Ok(()),
         Ok(None) => Err(ServerConfigError::RoleStateWithoutStore {
             alias: database.alias().clone(),
         }),
-        // A store of another database, or one whose identity cannot be read.
+        // Another store, of this database or another, a store with no
+        // identity, or one whose identities cannot be read.
         Ok(Some(_)) | Err(_) => Err(another_store()),
     }
 }

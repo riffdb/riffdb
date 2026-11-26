@@ -7,7 +7,14 @@ fn candidate(scope: &crate::test_path::ScopedDirectory) -> RedbValidatedBootstra
     let mut materializer =
         RedbBootstrapMaterializer::create(&scope.join("candidate"), transfer(scope)).unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    materializer.finish().unwrap().validate(inputs()).unwrap()
+    materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap()
+        .validate(inputs())
+        .unwrap()
 }
 
 #[test]
@@ -41,7 +48,9 @@ fn bootstrap_publication_preserves_lineage_and_holds_engine_exclusion_until_rele
         reopen_transfer(path.parent().unwrap(), manifest),
     )
     .unwrap()
-    .finish()
+    .finish(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
     .unwrap()
     .validate(inputs())
     .unwrap();
@@ -101,7 +110,9 @@ fn bootstrap_publication_refuses_a_primary_and_a_live_follower_then_replaces_the
         reopen_transfer(scope.join("candidate").parent().unwrap(), manifest),
     )
     .unwrap()
-    .finish()
+    .finish(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
     .unwrap()
     .validate(inputs())
     .unwrap();
@@ -121,7 +132,9 @@ fn bootstrap_publication_refuses_a_primary_and_a_live_follower_then_replaces_the
         ),
     )
     .unwrap()
-    .finish()
+    .finish(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
     .unwrap()
     .validate(inputs())
     .unwrap();
@@ -153,7 +166,9 @@ fn bootstrap_publication_crash_child() {
         reopen_transfer(directory, manifest),
     )
     .unwrap()
-    .finish()
+    .finish(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
     .unwrap()
     .validate(inputs())
     .unwrap();
@@ -185,7 +200,14 @@ fn candidate_from_source(
     )
     .unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    materializer.finish().unwrap().validate(inputs()).unwrap()
+    materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap()
+        .validate(inputs())
+        .unwrap()
 }
 
 #[test]
@@ -292,7 +314,10 @@ fn bootstrap_publication_repeated_crashes_keep_a_recoverable_candidate_and_gate_
                 reopen_transfer(path.parent().unwrap(), manifest),
             )
             .unwrap()
-            .finish()
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap()
             .validate(inputs())
             .unwrap();

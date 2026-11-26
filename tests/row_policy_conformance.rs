@@ -18,10 +18,10 @@ use riffdb_policy::{
     revalidate_event_release_proof, revalidate_row_policy_proof,
 };
 use riffdb_storage_api::{
-    DatabaseInitializationPort, DatabaseInitializationResult, EvidencePageLimit,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession,
+    DatabaseInitializationResult, EvidencePageLimit, ReadableCapabilityDigestInventory,
+    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
+    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+    StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore};
 use riffdb_testkit::authorization::{

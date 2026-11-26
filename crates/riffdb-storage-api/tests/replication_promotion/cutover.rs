@@ -98,7 +98,14 @@ fn pending_at_administration(administration: u64) -> Receipt {
     .unwrap();
     let selection = Selection::new(
         request,
-        Follower::attached(lineage, applied, None).unwrap(),
+        Follower::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            applied,
+            None,
+        )
+        .unwrap(),
         evidence,
     )
     .unwrap();

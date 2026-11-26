@@ -132,7 +132,11 @@ async fn managed_receiver(eof: bool) {
     let mut build = receiving
         .finish()
         .unwrap()
-        .materialize_managed(inputs())
+        .materialize_managed(
+            inputs(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .await
         .unwrap();
     while !build.advance().await.unwrap() {}

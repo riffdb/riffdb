@@ -12,13 +12,13 @@ use riffdb_storage_api::{
     ContractMigrationArtifactFileV1, ContractMigrationArtifactsV1,
     ContractMigrationOperationArtifactsV1, ContractMigrationReceiptPhaseV1,
     ContractMigrationReceiptTransitionV1, ContractMigrationReceiptV1, DatabaseIdentityProbe,
-    DatabaseIdentityProbePort, DatabaseInitializationPort, DatabaseInitializationResult,
-    EvidencePageLimit, HistoricalEvidenceCursor, HistoricalEvidencePage,
-    OfflineBackupRetirementEvidenceV2, OfflineMaintenanceAdmissionV1,
-    OfflineMaintenanceReceiptCreateResultV1, OfflineMaintenanceReceiptCreateResultV2,
-    OfflineMaintenanceReceiptFailureV1, OfflineMaintenanceReceiptPersistencePort,
-    OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptTransitionV1,
-    OfflineMaintenanceReceiptV1, OfflineMaintenanceReceiptV2, OfflineRestoreOverwritePolicyV1,
+    DatabaseIdentityProbePort, DatabaseInitializationResult, EvidencePageLimit,
+    HistoricalEvidenceCursor, HistoricalEvidencePage, OfflineBackupRetirementEvidenceV2,
+    OfflineMaintenanceAdmissionV1, OfflineMaintenanceReceiptCreateResultV1,
+    OfflineMaintenanceReceiptCreateResultV2, OfflineMaintenanceReceiptFailureV1,
+    OfflineMaintenanceReceiptPersistencePort, OfflineMaintenanceReceiptPhaseV1,
+    OfflineMaintenanceReceiptTransitionV1, OfflineMaintenanceReceiptV1,
+    OfflineMaintenanceReceiptV2, OfflineRestoreOverwritePolicyV1,
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     StartupValidationInputs, StorageErrorKind, StructuralEvidenceCursor, StructuralEvidenceOpen,
     StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
@@ -840,8 +840,12 @@ fn maintenance_and_copy_transitions_have_exact_clean_certificate_behavior() {
         "a bare database-file copy lacks the complete journal/engine lifecycle unit and must fall back"
     );
 
-    riffdb_storage_redb::stamp_history_incarnation(&copy, 2)
-        .expect("rotate copied history incarnation");
+    riffdb_storage_redb::stamp_history_incarnation(
+        &copy,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .expect("rotate copied history incarnation");
     assert!(
         !clean_mode_selected(&copy),
         "history-incarnation rotation must invalidate the copied certificate"
@@ -868,7 +872,11 @@ fn maintenance_and_copy_transitions_have_exact_clean_certificate_behavior() {
         .seal_after_validation(staged_database_id)
         .expect("seal validated restore");
     sealed
-        .apply_published_history_incarnation(2)
+        .apply_published_history_incarnation(
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .expect("stamp replacement incarnation");
     restore
         .record_staged_database_id(staged_database_id)
@@ -1796,7 +1804,12 @@ fn corrupt_target_restore_completes_and_fence_does_not_decrease() {
         RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
     let (_manifest, manifest_identity) = create_completed_named_backup(&mut storage, 0x71);
 
-    riffdb_storage_redb::stamp_history_incarnation(&database, 5).expect("stamp target");
+    riffdb_storage_redb::stamp_history_incarnation(
+        &database,
+        5,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .expect("stamp target");
     assert_eq!(
         riffdb_storage_redb::read_history_incarnation(&database).expect("read"),
         Some(5)
@@ -1823,7 +1836,11 @@ fn corrupt_target_restore_completes_and_fence_does_not_decrease() {
     let staged_inc = sealed.staged_history_incarnation();
     let published = staged_inc + 1;
     sealed
-        .apply_published_history_incarnation(published)
+        .apply_published_history_incarnation(
+            published,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .expect("stamp staged");
     restore
         .record_staged_database_id(staged_database_id)
@@ -1875,7 +1892,12 @@ fn restore_stamps_staged_before_publish_so_checksum_reconcile_holds() {
 
     // Advance target incarnation so bump is max(1,1)+1 = 2 after a second open.
     drop(storage);
-    riffdb_storage_redb::stamp_history_incarnation(&database, 5).expect("bump target");
+    riffdb_storage_redb::stamp_history_incarnation(
+        &database,
+        5,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .expect("bump target");
     let (mut storage, _) =
         RedbMaintenanceStorage::open(&database, &backup_root).expect("reopen maintenance");
 
@@ -1899,7 +1921,11 @@ fn restore_stamps_staged_before_publish_so_checksum_reconcile_holds() {
     assert!(staged_before <= 5);
     let published = 5u64.max(staged_before) + 1;
     sealed
-        .apply_published_history_incarnation(published)
+        .apply_published_history_incarnation(
+            published,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .expect("stamp staged");
     assert_eq!(sealed.staged_history_incarnation(), published);
 
@@ -2030,7 +2056,11 @@ fn resume_after_between_receipt_and_stamp_converges_to_receipt_value() {
     // Failpoint fires at the start of apply_published — receipt is durable,
     // staged is not yet stamped.
     let err = sealed
-        .apply_published_history_incarnation(published)
+        .apply_published_history_incarnation(
+            published,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .expect_err("between receipt and stamp");
     assert_eq!(err.kind(), StorageErrorKind::CommitStatusUnknown);
     assert_eq!(
@@ -2041,7 +2071,11 @@ fn resume_after_between_receipt_and_stamp_converges_to_receipt_value() {
 
     // Resume: re-apply from receipt; stamping is idempotent and converges.
     sealed
-        .apply_published_history_incarnation(published)
+        .apply_published_history_incarnation(
+            published,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .expect("resume stamp from receipt");
     assert_eq!(sealed.staged_history_incarnation(), published);
     let result = storage

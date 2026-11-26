@@ -39,6 +39,17 @@ struct CommandFixture {
     records: AtomicCommandRecordSet,
     index_key: IndexEntryKey,
 }
+/// Appends one command and returns its stored outcome, so a Fresh fixture can
+/// freeze the outcomes that retention must preserve.
+pub(super) fn append_with_outcome(
+    ports: &RedbOperationalPorts,
+    ordinal: u64,
+) -> Result<StoredOutcomeV1, StorageError> {
+    let fixture = command_fixture_at(ordinal);
+    try_commit_command_fixture_with_audit(ports, &fixture, command_audit_transition(&fixture))?;
+    Ok(fixture.records.stored_outcome().clone())
+}
+
 pub(super) fn append(ports: &RedbOperationalPorts, ordinal: u64) -> Result<(), StorageError> {
     let fixture = command_fixture_at(ordinal);
     try_commit_command_fixture_with_audit(ports, &fixture, command_audit_transition(&fixture))

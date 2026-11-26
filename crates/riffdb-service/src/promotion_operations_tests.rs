@@ -149,7 +149,14 @@ fn checked_record(
         ChangelogHistoryStateV3::new(lineage, anchor, point(4, Some(1), Some(2)), anchor).unwrap();
     let choice = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(lineage, applied, Some(anchor)).unwrap(),
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            applied,
+            Some(anchor),
+        )
+        .unwrap(),
         PrimaryFenceSourceEvidenceV1::new(fence, applied, history).unwrap(),
     )
     .unwrap();

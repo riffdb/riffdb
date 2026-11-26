@@ -6,6 +6,8 @@ import "riffdb/storage/v1/changelog_history_state_v3.proto";
 
 // ADR-0186 follower-local state. Detached is explicit, never a missing root;
 // applied and acknowledged are independent durable positions, not network IO.
+// store_instance_id names the store that holds the record (ADR-0398); every
+// record carries it, and a record without it is refused.
 message StoredReplicationFollowerStateV3 {
   message Detached {}
   message Attached {
@@ -21,4 +23,5 @@ message StoredReplicationFollowerStateV3 {
     Detached detached = 1;
     Attached attached = 2;
   }
+  bytes store_instance_id = 3;
 }

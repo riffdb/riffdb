@@ -1,7 +1,7 @@
 //! Bounded V3 retained-root values. Structural consistency does not certify
 //! startup validation, ancestry, durable publication, or permission to prune.
 
-use riffdb_types::{DatabaseId, DualFrontier};
+use riffdb_types::{DatabaseId, DualFrontier, StoreInstanceId};
 
 use super::{
     AuthoritativeTransactionV3, ChangelogTransactionAllocator, ChangelogTransactionSequence,
@@ -317,10 +317,14 @@ impl ChangelogHistoryStateV3 {
     }
 }
 
-/// Follower-local attachment and durable progress. Missing metadata is never
-/// interpreted as Detached after V3 activation. No network success is inferred.
+/// Follower-local attachment and durable progress, and the instance identity
+/// of the store that holds them (ADR-0398 decision 2). Missing metadata is
+/// never interpreted as Detached after V3 activation. No network success is
+/// inferred. The identity is taken at construction, where a store is first
+/// made, and every rewrite carries it forward: no writer can drop or change it.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ReplicationFollowerStateV3 {
+    store_instance: StoreInstanceId,
     attached: Option<(
         ChangelogLineageV3,
         ChangelogHistoryPointV3,
@@ -329,13 +333,18 @@ pub struct ReplicationFollowerStateV3 {
 }
 
 impl ReplicationFollowerStateV3 {
-    /// Explicit source/local state with no upstream attachment.
+    /// Explicit source/local state with no upstream attachment, of the store
+    /// `store_instance` names.
     #[must_use]
-    pub const fn detached() -> Self {
-        Self { attached: None }
+    pub const fn detached(store_instance: StoreInstanceId) -> Self {
+        Self {
+            store_instance,
+            attached: None,
+        }
     }
     /// Checks that acknowledgement cannot outrun or substitute the applied prefix.
     pub fn attached(
+        store_instance: StoreInstanceId,
         lineage: ChangelogLineageV3,
         applied: ChangelogHistoryPointV3,
         acknowledged: Option<ChangelogHistoryPointV3>,
@@ -344,8 +353,28 @@ impl ReplicationFollowerStateV3 {
             return Err(ChangelogV3Error::PredecessorMismatch);
         }
         Ok(Self {
+            store_instance,
             attached: Some((lineage, applied, acknowledged)),
         })
+    }
+    /// The same store's state with no upstream attachment.
+    #[must_use]
+    pub const fn into_detached(self) -> Self {
+        Self::detached(self.store_instance)
+    }
+    /// The same store's checked attachment progress.
+    pub fn reattached(
+        self,
+        lineage: ChangelogLineageV3,
+        applied: ChangelogHistoryPointV3,
+        acknowledged: Option<ChangelogHistoryPointV3>,
+    ) -> Result<Self, ChangelogV3Error> {
+        Self::attached(self.store_instance, lineage, applied, acknowledged)
+    }
+    /// The instance identity of the store this state belongs to.
+    #[must_use]
+    pub const fn store_instance_id(self) -> StoreInstanceId {
+        self.store_instance
     }
     /// Returns checked attachment progress, never a serving-readiness permit.
     #[must_use]

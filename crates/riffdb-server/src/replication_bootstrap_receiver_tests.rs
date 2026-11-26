@@ -57,7 +57,13 @@ async fn receiver_job_resumes_real_pages_and_construction_before_checked_publica
             .unwrap();
     }
     let mut build = receiving
-        .materialize(candidate.clone(), false, inputs())
+        .materialize(
+            candidate.clone(),
+            false,
+            inputs(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert!(!build.advance().await.unwrap());
@@ -66,7 +72,13 @@ async fn receiver_job_resumes_real_pages_and_construction_before_checked_publica
     assert!(!live.exists(), "early publication must not create a target");
     let receiving = jobs.resume(transfer, manifest).await.unwrap();
     let mut build = receiving
-        .materialize(candidate, true, inputs())
+        .materialize(
+            candidate,
+            true,
+            inputs(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .await
         .unwrap();
     let mut steps = 0;

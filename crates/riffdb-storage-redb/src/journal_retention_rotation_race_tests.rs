@@ -5,8 +5,8 @@ use crate::error::storage_error;
 use crate::source_validation_read::ReceiptRead;
 use crate::{RedbOperationalPorts, RedbStore};
 use riffdb_storage_api::{
-    AuditPrincipalV1, DatabaseInitializationPort, EvidencePageLimit, ServiceAuditAppendIntentV1,
-    ServiceAuditAppendRepository, ServiceAuditGroupAppend, StorageError, StorageErrorKind,
+    AuditPrincipalV1, EvidencePageLimit, ServiceAuditAppendIntentV1, ServiceAuditAppendRepository,
+    ServiceAuditGroupAppend, StorageError, StorageErrorKind,
 };
 use riffdb_types::{
     ActorId, ActorKind, CapabilityId, DatabaseId, RequestId, ServiceAuditLinkV1,

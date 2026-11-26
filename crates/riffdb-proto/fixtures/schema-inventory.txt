@@ -2033,9 +2033,10 @@ messages
     1 request_id optional bytes
     2 principal optional .riffdb.storage.v1.AuditPrincipalV1
     3 approval_id optional string proto3-optional oneof=_approval_id
-  riffdb.storage.v1.StoredReplicationFollowerStateV3 fields=2
+  riffdb.storage.v1.StoredReplicationFollowerStateV3 fields=3
     1 detached optional .riffdb.storage.v1.StoredReplicationFollowerStateV3.Detached oneof=state
     2 attached optional .riffdb.storage.v1.StoredReplicationFollowerStateV3.Attached oneof=state
+    3 store_instance_id optional bytes
   riffdb.storage.v1.StoredReplicationFollowerStateV3.Attached fields=6
     1 database_id optional bytes
     2 history_incarnation optional uint64

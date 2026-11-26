@@ -230,7 +230,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history = encode_changelog_history_state_v3(ChangelogHistoryStateV3::new(
         lineage, point, point, point,
     )?)?;
-    let detached = encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached())?;
+    let detached = encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    ))?;
     let hold = |kind| {
         encode_replication_source_hold_v1(ReplicationSourceHoldV1::new(
             ReplicationSourceHoldIdV1::new([0x81; 16]).ok_or("invalid hold ID")?,
@@ -244,6 +246,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let archive_hold = hold(HoldKind::ArchiveAcknowledgement)?;
     let bootstrap_hold = hold(HoldKind::Bootstrap)?;
     let attached = encode_replication_follower_state_v3(ReplicationFollowerStateV3::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
         lineage,
         point,
         Some(point),

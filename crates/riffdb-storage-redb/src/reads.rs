@@ -1037,13 +1037,12 @@ mod tests {
     use std::path::PathBuf;
 
     use riffdb_storage_api::{
-        AuthoritativeIndexScanPage, DatabaseInitializationPort, DeclaredOutcome, DurabilityMode,
-        DurableKeySchemaBindingV1, EventRoutePageLimit, ExecutablePlanRef, IdempotencyIdentity,
-        IdempotencyKeyDigest, IndexPartitionFilter, IndexPartitionFilterScope,
-        IndexRangePrefixBuilder, IndexRangeTarget, PartitionIndexTarget, ReadDependencies,
-        StorageScanLimit, StoredCommitRecordV1, StoredDurableEventV1, StoredEventRouteV1,
-        StoredIndexEntryV2, StoredIndexEpochV1, StoredReadDependenciesV1,
-        StoredRetentionWatermarkV1, derive_event_hash_v1,
+        AuthoritativeIndexScanPage, DeclaredOutcome, DurabilityMode, DurableKeySchemaBindingV1,
+        EventRoutePageLimit, ExecutablePlanRef, IdempotencyIdentity, IdempotencyKeyDigest,
+        IndexPartitionFilter, IndexPartitionFilterScope, IndexRangePrefixBuilder, IndexRangeTarget,
+        PartitionIndexTarget, ReadDependencies, StorageScanLimit, StoredCommitRecordV1,
+        StoredDurableEventV1, StoredEventRouteV1, StoredIndexEntryV2, StoredIndexEpochV1,
+        StoredReadDependenciesV1, StoredRetentionWatermarkV1, derive_event_hash_v1,
         proto_codec::encode_retention_watermark_v1,
     };
     use riffdb_types::{

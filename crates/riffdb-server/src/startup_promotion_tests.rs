@@ -87,8 +87,14 @@ fn pending(history: ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1 {
     );
     let selection = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(lineage, history.tail(), Some(history.anchor()))
-            .unwrap(),
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            history.tail(),
+            Some(history.anchor()),
+        )
+        .unwrap(),
         PrimaryFenceSourceEvidenceV1::new(fence, history.tail(), source).unwrap(),
     )
     .unwrap();
@@ -129,7 +135,11 @@ pub(crate) fn fixture_with_selection_result(
 ) -> (RedbMaintenanceStorage, StoredPromotionAdministrationV1) {
     let source_path = root.join("source.redb");
     let source = complete_redb_startup(RedbStore::open(&source_path).unwrap(), inputs(), || {
-        Ok(DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap())
+        Ok((
+            DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        ))
     })
     .unwrap();
     let held = source
@@ -153,7 +163,16 @@ pub(crate) fn fixture_with_selection_result(
     )
     .unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    drop(materializer.finish().unwrap().validate(inputs()).unwrap());
+    drop(
+        materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap()
+            .validate(inputs())
+            .unwrap(),
+    );
     drop(held);
     drop(source);
     // Recovery has only local committed evidence; the old source file is gone.
@@ -390,7 +409,11 @@ fn epoch_vote_quorum_fences_stale_primary_and_elects_highest_frontier_candidate(
     let scope = tempfile::tempdir().unwrap();
     let source_path = scope.path().join("source.redb");
     let source = complete_redb_startup(RedbStore::open(&source_path).unwrap(), inputs(), || {
-        Ok(DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap())
+        Ok((
+            DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        ))
     })
     .unwrap();
     let voter_1 = ReplicationSourceHoldIdV1::new([0x71; 16]).unwrap();
@@ -418,7 +441,10 @@ fn epoch_vote_quorum_fences_stale_primary_and_elects_highest_frontier_candidate(
     while materializer.copy_next_page().unwrap().is_some() {}
     let follower_db = scope.path().join("published-follower.redb");
     materializer
-        .finish()
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap()
         .validate(inputs())
         .unwrap()
@@ -644,7 +670,14 @@ fn epoch_vote_quorum_fences_stale_primary_and_elects_highest_frontier_candidate(
 
     let selection = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(lineage, applied, Some(history.anchor())).unwrap(),
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            applied,
+            Some(history.anchor()),
+        )
+        .unwrap(),
         evidence,
     )
     .unwrap();
@@ -707,7 +740,11 @@ fn primary_lease_expiry_self_fences_and_auto_failover_promotes_new_primary() {
     let scope = tempfile::tempdir().unwrap();
     let source_path = scope.path().join("source.redb");
     let source = complete_redb_startup(RedbStore::open(&source_path).unwrap(), inputs(), || {
-        Ok(DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap())
+        Ok((
+            DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        ))
     })
     .unwrap();
 
@@ -742,7 +779,10 @@ fn primary_lease_expiry_self_fences_and_auto_failover_promotes_new_primary() {
     while materializer.copy_next_page().unwrap().is_some() {}
     let follower_db = scope.path().join("published-follower.redb");
     materializer
-        .finish()
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap()
         .validate(inputs())
         .unwrap()
@@ -975,7 +1015,14 @@ fn primary_lease_expiry_self_fences_and_auto_failover_promotes_new_primary() {
 
     let selection = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(lineage, applied, Some(history.anchor())).unwrap(),
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            applied,
+            Some(history.anchor()),
+        )
+        .unwrap(),
         evidence,
     )
     .unwrap();

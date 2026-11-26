@@ -1,7 +1,6 @@
 // req: STO-020, PRJ-004, OQ-040
 use super::*;
 use redb::ReadableDatabase;
-use riffdb_storage_api::DatabaseInitializationPort;
 use riffdb_types::exact_provider_budget_v1::{
     PROJECTION_SOURCE_WORKING_MEMORY_BYTES, ProjectionSourceWorkingBudgetV1,
 };

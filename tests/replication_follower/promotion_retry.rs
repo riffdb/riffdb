@@ -153,8 +153,14 @@ async fn scenario(profile: &str, abort: Option<&str>) {
     .unwrap();
     let selection = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(snapshot.lineage(), snapshot.position(), None)
-            .unwrap(),
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            snapshot.lineage(),
+            snapshot.position(),
+            None,
+        )
+        .unwrap(),
         proof,
     )
     .unwrap();

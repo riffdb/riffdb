@@ -170,7 +170,6 @@ impl RedbBackgroundScrubSession {
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use riffdb_storage_api::DatabaseInitializationPort;
 
     fn initialized() -> (crate::test_path::ScopedDirectory, crate::RedbStore) {
         let scope = crate::test_path::ScopedDirectory::new("online-prefix-proof");

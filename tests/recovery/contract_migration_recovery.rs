@@ -27,11 +27,11 @@ use riffdb_storage_api::{
     ContractMigrationOperationArtifactsV1, ContractMigrationReceiptFailureV1,
     ContractMigrationReceiptPhaseV1, ContractMigrationReceiptTransitionV1,
     ContractMigrationReceiptV1, DatabaseIdentityProbe, DatabaseIdentityProbePort,
-    DatabaseInitializationPort, DatabaseInitializationResult, EvidencePageLimit,
-    HistoricalEvidenceCursor, HistoricalEvidencePage, PartitionScopeV1,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+    DatabaseInitializationResult, EvidencePageLimit, HistoricalEvidenceCursor,
+    HistoricalEvidencePage, PartitionScopeV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+    StructuralOpenOutcome,
 };
 use riffdb_storage_redb::{
     RedbContractMigrationContext, RedbContractMigrationStage, RedbMaintenanceStorage,
@@ -547,7 +547,11 @@ fn rollback_after_post_publish_open_and_partial_stage_tmp_recovery() -> TestResu
         .replace_contract_migration_receipt(&receipt, &next)
         .map_err(|e| test_failure(format!("replace receipt RollingBack: {e:?}")))?;
     maintenance
-        .rollback_contract_migration(operation_id)
+        .rollback_contract_migration(
+            operation_id,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .map_err(|e| test_failure(format!("rollback_contract_migration: {e:?}")))?;
     drop(maintenance);
 

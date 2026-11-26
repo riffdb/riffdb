@@ -98,7 +98,13 @@ fn archive_publication_requires_durable_exact_receipt_and_preserves_original_man
             fs::write(&target, b"nonempty target preserved").unwrap();
         }
         if mode == "publish" {
-            let result = storage.publish_sealed_archive_restore(sealed).unwrap();
+            let result = storage
+                .publish_sealed_archive_restore(
+                    sealed,
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                )
+                .unwrap();
             assert!(
                 matches!(result,OfflineArchiveRestorePublicationV3::Published {backup_manifest,restored_frontier,published_history_incarnation:2} if *backup_manifest==manifest && restored_frontier==frontier)
             );
@@ -119,12 +125,30 @@ fn archive_publication_requires_durable_exact_receipt_and_preserves_original_man
             assert!(!crate::follower_lifecycle::is_attached(&read).unwrap());
         } else if mode == "nonempty-target" {
             assert!(matches!(
-                storage.publish_sealed_archive_restore(sealed).unwrap(),
+                storage
+                    .publish_sealed_archive_restore(
+                        sealed,
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10]
+                        )
+                        .unwrap()
+                    )
+                    .unwrap(),
                 OfflineArchiveRestorePublicationV3::TargetNotEmpty
             ));
             assert_eq!(fs::read(&target).unwrap(), b"nonempty target preserved");
         } else {
-            assert!(storage.publish_sealed_archive_restore(sealed).is_err());
+            assert!(
+                storage
+                    .publish_sealed_archive_restore(
+                        sealed,
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10]
+                        )
+                        .unwrap()
+                    )
+                    .is_err()
+            );
             assert!(!target.exists());
         }
         assert_eq!(
@@ -255,7 +279,13 @@ fn archive_publication_crash_child() {
     )
     .unwrap();
     let sealed = rebuild(&root, &mut store);
-    store.publish_sealed_archive_restore(sealed).unwrap();
+    store
+        .publish_sealed_archive_restore(
+            sealed,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     panic!("publication crash was not reached");
 }
 
@@ -305,7 +335,13 @@ fn crash_and_recover(mode: &str) {
 
     let sealed = rebuild(&root, &mut store);
     assert!(matches!(
-        store.publish_sealed_archive_restore(sealed).unwrap(),
+        store
+            .publish_sealed_archive_restore(
+                sealed,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap()
+            )
+            .unwrap(),
         OfflineArchiveRestorePublicationV3::Published {
             published_history_incarnation: 2,
             ..
@@ -377,7 +413,13 @@ fn archive_publication_reconciliation_requires_exact_retained_stage_and_target_b
             .archive_restore_target_matches(publication_id())
             .unwrap()
     );
-    store.publish_sealed_archive_restore(sealed).unwrap();
+    store
+        .publish_sealed_archive_restore(
+            sealed,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     assert!(
         store
             .archive_restore_target_matches(publication_id())

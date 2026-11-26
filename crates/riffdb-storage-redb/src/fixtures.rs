@@ -4,10 +4,9 @@ use std::path::Path;
 
 use redb::{Database, ReadableDatabase, ReadableTable};
 use riffdb_storage_api::{
-    ActiveCatalogPointerV1, ApplicationSequenceAllocator, DatabaseInitializationPort, StorageError,
-    StorageErrorKind, StoredCommitRecordV1, StoredContractBundleV1, StoredEntityRecordV1,
-    StoredIndexEntryV1, StoredOutcomeV1, StoredProvenanceRecordV1,
-    decode_application_sequence_allocator_v1,
+    ActiveCatalogPointerV1, ApplicationSequenceAllocator, StorageError, StorageErrorKind,
+    StoredCommitRecordV1, StoredContractBundleV1, StoredEntityRecordV1, StoredIndexEntryV1,
+    StoredOutcomeV1, StoredProvenanceRecordV1, decode_application_sequence_allocator_v1,
 };
 
 use crate::error::{

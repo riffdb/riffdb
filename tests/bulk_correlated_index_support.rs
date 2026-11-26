@@ -43,8 +43,8 @@ use riffdb_policy::{
 use riffdb_proto::canonical_value_to_proto;
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AuditPrincipalV1, AuthoritativePointReader, CatalogActivationIntentV1,
-    CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationPort,
-    ExecutablePlanRef, IdempotencyKeyDigest, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    CatalogActivationResult, CatalogAdministrationRepository, ExecutablePlanRef,
+    IdempotencyKeyDigest, ReadableCapabilityDigestInventory, ReadableDigestKey,
     ReadableIdempotencyDigestInventory, StartupValidationInputs,
 };
 use riffdb_storage_redb::{RedbOperationalPorts, RedbStore, RedbTestController};

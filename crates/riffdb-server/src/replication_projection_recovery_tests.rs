@@ -158,7 +158,12 @@ fn exercise_recovery(crash: Option<&str>, mode: ReplayMode) {
     .unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
     let mut worker = BootstrapProjectionRebuild::new(
-        materializer.finish().unwrap(),
+        materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap(),
         inputs(),
         Arc::new(AtomicBool::new(false)),
     )

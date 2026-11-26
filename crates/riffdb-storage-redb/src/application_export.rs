@@ -1267,12 +1267,12 @@ mod tests {
         ApplicationExportEventRecordV1, ApplicationExportOperationRepository,
         ApplicationExportOperationWriteResultV1, ApplicationExportSnapshotPort,
         ApplicationExportSourceRecordV1, AuditPrincipalV1, CatalogActivationIntentV1,
-        CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationPort,
-        DeclaredOutcome, DurabilityMode, ExecutablePlanRef, IdempotencyIdentity,
-        IdempotencyKeyDigest, StorageErrorKind, StorageScanLimit, StoredAdmittedProvenanceClaimsV1,
-        StoredApplicationExportOperationV1, StoredCommandCapsuleV1, StoredCommandCapsuleV2,
-        StoredCommitRecordV1, StoredContractBundleV1, StoredDurableEventV1, StoredOutcomeV1,
-        StoredProvenanceRecordV1, StoredReadDependenciesV1, StoredServiceAuditRecordV1,
+        CatalogActivationResult, CatalogAdministrationRepository, DeclaredOutcome, DurabilityMode,
+        ExecutablePlanRef, IdempotencyIdentity, IdempotencyKeyDigest, StorageErrorKind,
+        StorageScanLimit, StoredAdmittedProvenanceClaimsV1, StoredApplicationExportOperationV1,
+        StoredCommandCapsuleV1, StoredCommandCapsuleV2, StoredCommitRecordV1,
+        StoredContractBundleV1, StoredDurableEventV1, StoredOutcomeV1, StoredProvenanceRecordV1,
+        StoredReadDependenciesV1, StoredServiceAuditRecordV1,
     };
     use riffdb_types::{
         ActorId, ActorKind, AdministrationSequence, AdmittedActorContext, AggregateTypeId,

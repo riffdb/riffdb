@@ -94,21 +94,8 @@ fn graceful_close_drains_locator_builder_source_before_final_clean() {
 #[test]
 fn graceful_close_preserves_complete_protected_source_and_refuses_pending_reschedule() {
     let directory = crate::test_path::ScopedDirectory::new("close-protected-commands");
-    engine_compatibility::restore_fixture_bytes(
-        &directory.join(""),
-        include_str!("../../../fixtures/storage/redb-4.2.0-native-commands-and-backup.sparsehex"),
-        &[
-            "backup/database.redb",
-            "backup/format.riffdb",
-            "backup/journal.riffextent",
-            "backup/manifest.riffdb",
-            "db.redb",
-            "db.redb.riffdb-format-v1",
-            "expected-outcomes.hex",
-        ],
-    );
+    native_source_admission::fresh_command_fixture(&directory.join(""));
     let source_path = directory.join("db.redb");
-    engine_compatibility::stamp_engine42_fixture_to_epoch2(&directory.join(""));
     let expected_text = std::fs::read_to_string(directory.join("expected-outcomes.hex")).unwrap();
     assert!(expected_text.len() <= 64 * 1024);
     let lines: Vec<_> = expected_text.lines().take(3).collect();
@@ -781,7 +768,7 @@ fn allocator_bytes(ports: &crate::RedbOperationalPorts) -> (Vec<u8>, Vec<u8>) {
     (application, administration)
 }
 
-// A genuine supported native-command database supplies the exact full source.
+// A Fresh current-format native-command database supplies the exact full source.
 // Hook arming happens only AFTER its supported initial construction has finished.
 #[cfg(feature = "test-fixtures")]
 fn genuine_close_schedule_source(
@@ -792,21 +779,8 @@ fn genuine_close_schedule_source(
     crate::RedbOperationalPorts,
 ) {
     let directory = crate::test_path::ScopedDirectory::new("close-genuine-command-schedule");
-    engine_compatibility::restore_fixture_bytes(
-        &directory.join(""),
-        include_str!("../../../fixtures/storage/redb-4.2.0-native-commands-and-backup.sparsehex"),
-        &[
-            "backup/database.redb",
-            "backup/format.riffdb",
-            "backup/journal.riffextent",
-            "backup/manifest.riffdb",
-            "db.redb",
-            "db.redb.riffdb-format-v1",
-            "expected-outcomes.hex",
-        ],
-    );
+    native_source_admission::fresh_command_fixture(&directory.join(""));
     let path = directory.join("db.redb");
-    engine_compatibility::stamp_engine42_fixture_to_epoch2(&directory.join(""));
     let store = match controller {
         Some(controller) => RedbStore::open_with_test_controller(&path, controller).unwrap(),
         None => RedbStore::open(&path).unwrap(),

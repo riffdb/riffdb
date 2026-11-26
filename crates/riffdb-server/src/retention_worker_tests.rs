@@ -1,10 +1,9 @@
 // req: STO-030, STO-031
 use super::*;
 use riffdb_storage_api::{
-    DatabaseInitializationPort, EvidencePageLimit, ReadableCapabilityDigestInventory,
-    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
-    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession,
+    EvidencePageLimit, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{RedbOperationalPorts, RedbStore};
 use riffdb_types::{DatabaseId, DigestKeyId, IncidentId, Timestamp};

@@ -1,7 +1,7 @@
 // req: STO-032, REP-007, REC-005
 use crate::native_file_custody::NativeFileCustody;
 use redb::StorageBackend;
-use riffdb_storage_api::{DatabaseInitializationPort, StorageErrorKind};
+use riffdb_storage_api::StorageErrorKind;
 use std::fs::OpenOptions;
 use std::ops::Bound;
 use std::sync::Arc;

@@ -6,8 +6,9 @@
 //! refusal happens before the daemon writes anything, the engine repair of a
 //! crashed store included.
 // req: REP-011
-use super::refused_cutover::{Role, write_envelope, write_private};
+use super::refused_cutover::{Role, write_private};
 use super::refused_start::{assert_unchanged, snapshot, stopped_populated_primary};
+use super::store_instance::{FOLLOWER_IDENTITY, write_role_state};
 use super::{primary_fence, proxy, support::*, workload};
 use riffdb_client_rust::{BearerCredential, CallMetadata, v1};
 use std::fs;
@@ -17,7 +18,7 @@ use std::time::Duration;
 const ROLE_STATE: &str = "replication-role-state-v1.json";
 
 /// The closed startup refusal a test-fixtures daemon reports, then its exit.
-fn assert_refused_with(
+pub(super) fn assert_refused_with(
     child: &mut riffdb_testkit_server::process::ChildProcessController,
     reason: &str,
 ) {
@@ -199,10 +200,9 @@ async fn wiped_attached_follower_rebootstraps_and_a_storeless_primary_role_is_re
     let credential = fixture.root().join("attached.token");
     write_private(&credential, replication.as_bytes());
     let role_state = fixture.data_directory("follower").join(ROLE_STATE);
-    write_envelope(
+    write_role_state(
         &role_state,
-        "riffdb.replication.role-state/v1",
-        "state",
+        FOLLOWER_IDENTITY,
         &Role::AttachedFollower {
             endpoint: fixture.endpoint("primary"),
             server_name: "127.0.0.1".to_owned(),

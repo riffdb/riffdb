@@ -40108,7 +40108,8 @@ work_packages:
   - The role-state file format changes.
   - A valid single-daemon layout, including Helm StatefulSets, is refused.
   closure:
-    status: open
+    status: complete
+    completed_at: '2026-11-26'
     requirements_satisfied: []
     evidence: Real riffdbd processes in tests/replication_follower/data_directory.rs (tagged
       REP-011), RED then GREEN on both catalog legs. First pass, on the code before WP-997, a
@@ -40146,16 +40147,105 @@ work_packages:
       OutcomeUnknown migration start under load; it passed 3 of 3 alone and on the V3 leg.
       Clippy with -D warnings is clean on riffdb-storage-redb, riffdb-server and riffdb-cli for
       all targets and features.
-    known_limitations: The exit gate is not met for role states copied between replicas of the
-      same database. Every replica of one database records the same database_id, so the binding
-      check cannot tell a peer replica's role state from the store's own. Closing that needs a
-      per-store instance identity carried by both the store and its role state, which changes
-      the role-state format and needs an accepted record; the package stays open for it. The
-      directory lock is an advisory flock and is local to one host, so a network filesystem
-      shared between hosts is not protected. Online upgrade of a database other than `default`
-      in a multi-database daemon times out at stage catch-up, because the stage follower serves
-      its store as `default` while the CLI polls it under the source alias; the restored sibling
-      test therefore completes only the `default` database's upgrade.
+      ADR-0398 decisions 1-5, RED then GREEN on both legs at the public boundary. In
+      tests/replication_follower/store_instance.rs (REP-011), a role state copied between two
+      followers of one database first failed later with kind=replication_source, and a restored
+      store beside its source's role state and a wiped follower that must re-bootstrap under its
+      recorded identity first reached riffdbd-ready-v1. GREEN, the copy and the restore are refused
+      with reason=role_state_of_another_store and the data directory unchanged, and the wiped
+      follower bootstraps a store carrying the identity its role state records.
+      tests/storage_recovery/v3_store_instance_identity.rs proves that create, bootstrap and restore
+      each mint a new identity and that follower-state rewrites and the online migration stage keep
+      it. GREEN under nextest on the default leg, riffdb-storage-api 691, riffdb-storage-redb all
+      targets with the ignores below, riffdb-commit 347, the riffdb-server library with
+      replication_follower and the conversion targets 860, riffdb-cli online_format_upgrade 18. On
+      the V3 leg, replication_follower 65, riffdb-storage-api and riffdb-storage-redb. Under plain
+      multi-threaded cargo test, the native_source_row_commitment and copy_progress pool-charge
+      assertions can fail, because they share the global locator pool with tests running
+      concurrently. They pass under nextest and with one test thread.
+    known_limitations: |-
+      A data directory copied into an empty directory still bootstraps as the store it was copied
+      from. The copy carries both the store and its identity, so never clone a data directory or a
+      pod volume to make a replica; bootstrap one instead. The directory lock is an advisory flock
+      local to one host, so a network filesystem shared between hosts is not protected. A store with
+      no instance identity, or a v1 role state, is refused at startup with RoleStateOfAnotherStore
+      or InvalidFollowerConfiguration, and nothing changes; operators remove the role state or
+      create a new database. ADR-0398 decision 6 (in-place upgrade) is not built, pending the
+      amending record that removes every pre-1.0 upgrade path. Online upgrade of a database other
+      than `default` in a multi-database daemon times out at stage catch-up, because the stage
+      follower serves its store as `default` while the CLI polls it under the source alias.
+
+      These tests are ignored with "ADR-0399: conversion/upgrade path removed by WP-998". They
+      exercise the conversion host, previous-binary conversion or the offline format upgrade on
+      stores whose follower record has no instance identity. WP-998 deletes them together with that
+      code:
+      crates/riffdb-storage-redb/src/startup/engine_compatibility_tests.rs:
+        genuine_engine_42_source_and_backup_reopen_with_the_complete_native_validator
+        genuine_engine_42_commands_preserve_exact_outcomes_through_current_open_scrub_and_restore
+      crates/riffdb-storage-redb/src/startup/native_source_admission_tests.rs:
+        registry_completion_writer_upgrade_preserves_predecessor_and_refuses_old_binary
+        pruned_v2_startup_uses_registry_completion_without_population_walk
+        registry_completion_upgrade_crash_retry_never_grants_completed_eligibility
+      crates/riffdb-storage-redb/src/startup/offline_predecessor/cut_predecessor_entry_tests.rs:
+        actual_live_old_builder_blocks_cut_entry_until_joined_retirement_and_original_validation
+      crates/riffdb-storage-redb/src/startup/offline_predecessor/nonempty_controls_tests.rs:
+        custom_builder_original_registered_policy_refuses_and_preserves_external_artifact
+        custom_builder_original_retired_policy_attests_controls_without_bootstrap_hold
+      crates/riffdb-storage-redb/src/startup/offline_predecessor/source_execution_domain_tests.rs:
+        configured_source_task_tail_retains_same_ledger_and_real_lock_after_storage_and_operation_drop
+        configured_offline_slot_requires_final_task_retirement_before_same_owner_return
+        configured_worker_refusal_retains_actual_owner_until_tail_and_same_ledger_retry
+        configured_pair_last_primary_alias_retains_actual_operation_after_semantic_and_task_drop
+        configured_pair_absence_uses_real_retained_parent_and_refuses_later_child_appearance
+        configured_pair_original_ledger_n_minus_one_refuses_before_retained_capture_or_verification
+        configured_pair_cancellation_failure_owner_keeps_operation_until_last_primary_drop
+        configured_original_read_domain_retains_operation_after_semantic_and_task_wrappers_drop
+      crates/riffdb-storage-redb/src/startup/offline_predecessor/source_phase_tests.rs:
+        consuming_source_phase_keeps_same_ledger_and_reads_real_native_point_and_range
+        consuming_source_phase_refuses_surviving_real_maintenance_engine_alias
+        consuming_source_phase_full_ledger_refuses_before_native_reopen_and_releases_custody
+        forgotten_source_range_retains_descriptors_primary_worker_and_actual_charge
+        consuming_source_phase_replays_exact_original_prefix_with_owned_resolver_twice
+        source_catalog_instruction_decodes_real_owned_envelope_and_releases_original_native_custody
+        forgotten_source_catalog_input_retains_actual_native_descriptors_worker_and_charge
+        paired_read_primary_catalog_alias_retains_auxiliary_exclusions_until_final_drop
+        paired_read_n_minus_one_refuses_auxiliary_open_without_refunding_primary_owner
+        paired_read_forgotten_primary_catalog_input_retains_both_files_and_original_ledger
+        paired_read_materialized_primary_catalog_alias_refuses_late_auxiliary_attach
+      crates/riffdb-storage-redb/src/startup/offline_predecessor/tests.rs:
+        readonly_historical_identity_requires_the_actual_backup_registry_owner
+        readonly_writer4_maintenance_completes_under_primary_custody_without_live_authority
+        readonly_history_scope_accepts_inline_nesting_and_refuses_foreign_same_id_engine
+        readonly_parallel_workers_resolve_genuine_stubs_from_their_exact_owned_backup
+        readonly_maintenance_handoff_retains_only_fixed_observations_after_the_joined_thread
+        readonly_original_runtime_zero_legacy_controls_attests_exact_framing_without_mutation
+        immutable_scope_finish_and_join_retire_actual_tls_weak_backing_before_handoff
+        immutable_scope_cancellation_clears_actual_tls_before_invalidated_owner_retires
+      tests/replication_follower/conversion_refusals.rs:
+        an_attached_follower_and_its_primarys_legacy_hold_are_refused
+        a_live_registration_is_refused_and_a_retired_one_is_not
+        fenced_and_promoted_stores_are_refused_until_their_receipts_resolve
+        an_open_maintenance_receipt_left_by_a_crash_is_refused
+        a_drained_archive_is_not_refused
+        a_lagging_derived_provider_is_refused_until_it_catches_up
+        a_lagging_projection_is_refused_until_it_is_detached
+      tests/storage_recovery/conversion_classes.rs:
+        the_conversion_keeps_every_class_each_pinned_binary_wrote
+      tests/storage_recovery/conversion_cut.rs:
+        the_host_converts_stores_each_pinned_binary_wrote
+        marker_and_cut_process_cuts_rerun_to_the_same_converted_store
+        the_dry_run_predicts_the_real_runs_records
+        sagas_the_previous_build_ran_are_carried_into_the_v2_layout
+        saga_batch_process_cuts_rerun_to_the_same_converted_store
+        a_restore_failing_between_its_steps_is_reported_partly_converted
+      tests/storage_recovery/conversion_intake.rs:
+        previous_main_stores_at_each_older_listed_registry_are_prepared
+        step_ii_process_cuts_leave_stores_their_writer_serves
+        the_dry_run_prepares_a_copy_and_never_changes_the_original
+        an_unshipped_archive_tail_is_refused_and_a_shipped_one_is_not
+        a_pruned_v025_store_is_prepared_and_still_served
+        a_live_registration_is_refused_and_a_retired_one_is_not
+        a_scratch_filesystem_that_runs_short_mid_run_refuses_the_dry_run
     decisions_taken:
     - Ownership is a non-blocking exclusive flock on the data directory itself, the lock
       primitive owner.lock uses. owner.lock is not reused because it lives under backup_root,
@@ -40186,6 +40276,28 @@ work_packages:
       both databases from one daemon in one shared directory.
     - The storage conversion host (--convert-storage) does not take the directory lock and no
       longer reads role states during configuration; owner.lock still guards it.
+    - The store instance identity is a UUIDv7 StoreInstanceId, required field 3 of META
+      replication_follower_state/v3. Decode refuses a missing or malformed identity. The payload
+      bound rises to 233 and the durable-format minimum reader to 3, so an older binary stops at
+      format preflight.
+    - Identities are minted in the server through DatabaseIdCandidateSource, because storage takes
+      no ambient entropy. Minting happens at create, backup restore, pre-fence repair, archive
+      publish and contract-migration rollback. Bootstrap adopts the identity an AttachedFollower
+      role state records and mints one otherwise. Every follower-state rewrite and the online
+      migration stage carry the identity forward. A primary fence never rewrites the follower state
+      and only checks that it is detached, which replaces the WP-976 cut's byte comparison.
+    - The role state is schema riffdb.replication.role-state/v2, with store_instance_id under the
+      CRC, in the same file. Binding compares both the database id and the instance identity that
+      probe_store_identity reads. A mismatch, a store without an identity, or a v1 role state is
+      RoleStateOfAnotherStore.
+    - No upgrade or conversion code carries an identity forward. Pre-V3 changelog activation takes
+      the fixture identity only in test-fixture builds; release builds refuse it with
+      IncompatibleFormat.
+    - As a coordinator-approved minor scope edit, tests about retention, source capture or graceful close
+      built their store by upgrading the genuine redb 4.2.0 fixture. They now start from a Fresh
+      current-format store with two audited storage-recovery commands (native_source_admission
+      fresh_command_fixture) and assert the same semantics. No identity shim was needed. Tests of
+      the removed conversion and upgrade machinery are ignored and listed under known_limitations.
 - id: WP-998
   name: Remove the storage conversion, upgrade tools and pinned earlier binaries
   tier: guarantee

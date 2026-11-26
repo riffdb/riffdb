@@ -274,7 +274,6 @@ mod paired_derived_tests {
     use crate::source_execution_domain::{
         ConfiguredMaintenanceLockV1, ConfiguredSourceExecutionDomainV1, SourceExecutionBootstrapV1,
     };
-    use riffdb_storage_api::DatabaseInitializationPort;
     use riffdb_types::exact_provider_budget_v1::PROJECTION_SOURCE_WORKING_MEMORY_BYTES;
 
     fn open(path: &Path, domain: &ConfiguredSourceExecutionDomainV1) -> RedbStore {

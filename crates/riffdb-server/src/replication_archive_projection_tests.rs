@@ -482,7 +482,13 @@ fn archive_interior_stop_rebuilds_projection_without_later_rows_or_control_advan
     receipt.record_published_incarnation(2).unwrap();
     maintenance.replace_archive_receipt(&receipt).unwrap();
     let sealed = prepared.seal_after_authorization(database_id).unwrap();
-    maintenance.publish_sealed_archive_restore(sealed).unwrap();
+    maintenance
+        .publish_sealed_archive_restore(
+            sealed,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     let restored =
         command_support::open_operational(riffdb_storage_redb::RedbStore::open(&target).unwrap());
     let _ = expected_control;

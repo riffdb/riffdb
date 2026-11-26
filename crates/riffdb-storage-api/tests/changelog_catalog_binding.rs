@@ -76,8 +76,14 @@ fn history_follower_and_hold_codecs_preserve_both_catalog_bindings() {
             .value(),
             history
         );
-        let follower =
-            ReplicationFollowerStateV3::attached(source, point(), Some(point())).unwrap();
+        let follower = ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            source,
+            point(),
+            Some(point()),
+        )
+        .unwrap();
         assert_eq!(
             *decode_replication_follower_state_v3(
                 encode_replication_follower_state_v3(follower)
@@ -87,6 +93,30 @@ fn history_follower_and_hold_codecs_preserve_both_catalog_bindings() {
             .unwrap()
             .value(),
             follower
+        );
+        // ADR-0398 decision 2: every rewrite of the record carries the store's
+        // instance identity forward; none takes another.
+        let identity = follower.store_instance_id();
+        let detached = follower.into_detached();
+        assert_eq!(detached.store_instance_id(), identity);
+        assert_eq!(detached.attached_state(), None);
+        let reattached = detached.reattached(source, point(), None).unwrap();
+        assert_eq!(reattached.store_instance_id(), identity);
+        assert!(
+            reattached
+                .reattached(source, point(), Some(point()))
+                .is_ok()
+        );
+        assert_eq!(
+            decode_replication_follower_state_v3(
+                encode_replication_follower_state_v3(reattached)
+                    .unwrap()
+                    .as_bytes()
+            )
+            .unwrap()
+            .value()
+            .store_instance_id(),
+            identity
         );
         let hold = ReplicationSourceHoldV1::new(
             ReplicationSourceHoldIdV1::new([7; 16]).unwrap(),
@@ -251,8 +281,14 @@ fn catalog_bound_roots_and_archive_have_canonical_vectors() {
     ] {
         let source = lineage(catalog);
         let history = History::new(source, point(), point(), point()).unwrap();
-        let follower =
-            ReplicationFollowerStateV3::attached(source, point(), Some(point())).unwrap();
+        let follower = ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            source,
+            point(),
+            Some(point()),
+        )
+        .unwrap();
         let hold = ReplicationSourceHoldV1::new(
             ReplicationSourceHoldIdV1::new([7; 16]).unwrap(),
             ReplicationSourceHoldKindV1::FollowerAcknowledgement,

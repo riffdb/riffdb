@@ -253,7 +253,7 @@ pub(super) fn check(
     assert_eq!(sealed.selection(), &selection);
     assert_eq!(sealed.restored_frontier(), frontier);
     assert!(
-        matches!(maintenance.publish_sealed_archive_restore(sealed).unwrap(),
+        matches!(maintenance.publish_sealed_archive_restore(sealed, riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap()).unwrap(),
         OfflineArchiveRestorePublicationV3::Published {restored_frontier, published_history_incarnation:2, ..} if restored_frontier == frontier)
     );
     drop(RedbStore::open(target).unwrap());

@@ -84,12 +84,12 @@ use riffdb_service::{
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AdministrationAuditReader, AdministrationAuditScan,
     AdministrationAuditScanRequest, AuditPrincipalV1, CatalogActivationIntentV1,
-    CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationPort,
-    DatabaseInitializationResult, EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    StartupValidationInputs, StorageScanLimit, StoredAdministrationAuditRecordV1,
-    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession, StructuralOpenOutcome,
+    CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationResult,
+    EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest, ReadableCapabilityDigestInventory,
+    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
+    StorageScanLimit, StoredAdministrationAuditRecordV1, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+    StructuralOpenOutcome,
 };
 use riffdb_storage_api::{AuthoritativeScanReader, CommitScanRequest};
 use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbSharedPorts, RedbStore};

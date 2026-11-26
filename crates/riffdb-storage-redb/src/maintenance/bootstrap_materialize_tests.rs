@@ -70,7 +70,12 @@ fn bootstrap_constructs_a_new_exact_follower_and_passes_complete_startup_scrub()
     let mut materializer = RedbBootstrapMaterializer::create(&path, transfer).unwrap();
     assert!(crate::RedbFollowerStore::open(path.join("follower.redb")).is_err());
     while materializer.copy_next_page().unwrap().is_some() {}
-    let candidate = materializer.finish().unwrap();
+    let candidate = materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     assert_eq!(candidate.manifest(), manifest);
     assert!(crate::RedbStore::open(path.join("follower.redb")).is_err());
     let validated = candidate.validate(inputs()).unwrap();
@@ -100,7 +105,14 @@ fn fresh_v2_source_bootstrap_preserves_catalog_without_transferring_primary_admi
     let path = scope.join("candidate");
     let mut materializer = RedbBootstrapMaterializer::create(&path, transfer).unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    let validated = materializer.finish().unwrap().validate(inputs()).unwrap();
+    let validated = materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap()
+        .validate(inputs())
+        .unwrap();
     assert_eq!(validated.manifest(), manifest);
     drop(validated);
     let raw = redb::Database::open(path.join("follower.redb")).unwrap();
@@ -152,7 +164,12 @@ fn bootstrap_materialization_process_child() {
     {
         materializer.copy_next_page().unwrap();
     } else {
-        materializer.finish().unwrap();
+        materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap();
     }
     panic!("requested materialization crash did not fire");
 }
@@ -224,7 +241,14 @@ fn bootstrap_materialization_crashes_preserve_atomic_rows_progress_and_seal() {
             }
         );
         while materializer.copy_next_page().unwrap().is_some() {}
-        materializer.finish().unwrap().validate(inputs()).unwrap();
+        materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap()
+            .validate(inputs())
+            .unwrap();
     }
 }
 
@@ -249,7 +273,14 @@ fn bootstrap_materialization_rejects_lost_earlier_authority() {
     let directory = path.parent().unwrap();
     let materializer =
         RedbBootstrapMaterializer::open(&path, reopen_transfer(directory, manifest)).unwrap();
-    assert!(materializer.finish().is_err());
+    assert!(
+        materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap()
+            )
+            .is_err()
+    );
 }
 
 #[test]
@@ -274,7 +305,12 @@ fn complete_bootstrap_framing_cannot_bypass_authoritative_semantic_validation() 
     let mut materializer =
         RedbBootstrapMaterializer::create(&scope.join("candidate"), transfer).unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    let candidate = materializer.finish().unwrap();
+    let candidate = materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     assert!(candidate.validate(inputs()).is_err());
 }
 
@@ -294,7 +330,14 @@ fn bootstrap_construction_exclusion_survives_validation_and_paths_cannot_be_rebo
     let mut materializer = RedbBootstrapMaterializer::create(&path, transfer).unwrap();
     assert!(RedbBootstrapMaterializer::open(&path, second_transfer()).is_err());
     while materializer.copy_next_page().unwrap().is_some() {}
-    let candidate = materializer.finish().unwrap().validate(inputs()).unwrap();
+    let candidate = materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap()
+        .validate(inputs())
+        .unwrap();
     assert!(RedbBootstrapMaterializer::open(&path, second_transfer()).is_err());
     let moved = scope.join("moved");
     std::fs::rename(&path, &moved).unwrap();
@@ -355,7 +398,14 @@ fn bootstrap_materialization_accepts_valid_page_boundaries_without_repacking() {
     )
     .unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    materializer.finish().unwrap().validate(inputs()).unwrap();
+    materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap()
+        .validate(inputs())
+        .unwrap();
 }
 
 #[test]
@@ -365,7 +415,12 @@ fn bootstrap_catalog_preflight_retains_exclusion_and_cannot_grant_startup_ports(
     let mut materializer =
         RedbBootstrapMaterializer::create(&scope.join("candidate"), transfer).unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    let candidate = materializer.finish().unwrap();
+    let candidate = materializer
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
     let mut session = candidate.begin_catalog_preflight(inputs()).unwrap();
     assert!(crate::RedbFollowerStore::open(scope.join("candidate/follower.redb")).is_err());
     let id = session.open_session_id();
@@ -408,7 +463,10 @@ fn bootstrap_catalog_preflight_cancellation_releases_the_candidate_and_final_scr
     while materializer.copy_next_page().unwrap().is_some() {}
     let flag = Arc::new(AtomicBool::new(false));
     let mut session = materializer
-        .finish()
+        .finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap()
         .begin_catalog_preflight(inputs())
         .unwrap()
@@ -426,13 +484,19 @@ fn bootstrap_catalog_preflight_cancellation_releases_the_candidate_and_final_scr
     let candidate =
         RedbBootstrapMaterializer::open(&path, reopen_transfer(path.parent().unwrap(), manifest))
             .unwrap()
-            .finish()
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap();
     assert!(candidate.validate_cancellable(inputs(), flag).is_err());
     let candidate =
         RedbBootstrapMaterializer::open(&path, reopen_transfer(path.parent().unwrap(), manifest))
             .unwrap()
-            .finish()
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap();
     candidate.validate(inputs()).unwrap();
 }

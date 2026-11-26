@@ -282,7 +282,12 @@ fn restore_edge_child() {
         .expect("child incarnation")
         .parse()
         .expect("incarnation");
-    stamp_history_incarnation(path, incarnation).expect("stamp");
+    stamp_history_incarnation(
+        path,
+        incarnation,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .expect("stamp");
     panic!("requested restore crash edge did not fire");
 }
 
@@ -330,13 +335,31 @@ fn restore_with_cuts(source: &Path, root: &Path, generation: &str, incarnation: 
                 "edge {edge} left a partial restore"
             );
         }
-        stamp_history_incarnation(&restored, incarnation).expect("retry the stamp");
+        stamp_history_incarnation(
+            &restored,
+            incarnation,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("retry the stamp");
         assert_successor(&restored, &predecessor, incarnation);
         let stamped = image(&restored);
-        stamp_history_incarnation(&restored, incarnation).expect("idempotent retry");
+        stamp_history_incarnation(
+            &restored,
+            incarnation,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("idempotent retry");
         assert!(image(&restored) == stamped, "an equal retry writes nothing");
         assert!(
-            stamp_history_incarnation(&restored, incarnation - 1).is_err(),
+            stamp_history_incarnation(
+                &restored,
+                incarnation - 1,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap()
+            )
+            .is_err(),
             "a backwards stamp is refused"
         );
         assert!(image(&restored) == stamped);
@@ -370,8 +393,18 @@ fn equal_retry_refuses_an_anchor_without_its_successor_inheritance_fact() {
     committed_pruned_origin(&origin.0);
     let root = origin.0.parent().expect("scope").to_path_buf();
     let restored = backup_and_restore(&origin.0, &root, "retry");
-    stamp_history_incarnation(&restored, 2).expect("stamp");
-    stamp_history_incarnation(&restored, 2).expect("an intact successor retries");
+    stamp_history_incarnation(
+        &restored,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .expect("stamp");
+    stamp_history_incarnation(
+        &restored,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .expect("an intact successor retries");
     if !CATALOG_V3_LEG {
         // A catalog V2 anchor carries no fact; its retry is checked above.
         return;
@@ -400,9 +433,14 @@ fn equal_retry_refuses_an_anchor_without_its_successor_inheritance_fact() {
     }
     let damaged = image(&restored);
     assert_eq!(
-        stamp_history_incarnation(&restored, 2)
-            .expect_err("a retry over an anchor without its fact")
-            .kind(),
+        stamp_history_incarnation(
+            &restored,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap()
+        )
+        .expect_err("a retry over an anchor without its fact")
+        .kind(),
         riffdb_storage_api::StorageErrorKind::CorruptData
     );
     assert!(
@@ -443,9 +481,14 @@ fn restore_refuses_any_populated_source_namespace_before_writing() {
         }
         let before = image(&restored);
         assert_eq!(
-            stamp_history_incarnation(&restored, 2)
-                .expect_err("a populated source namespace refuses the restore")
-                .kind(),
+            stamp_history_incarnation(
+                &restored,
+                2,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap()
+            )
+            .expect_err("a populated source namespace refuses the restore")
+            .kind(),
             riffdb_storage_api::StorageErrorKind::Unavailable,
             "{}",
             namespace.table()
@@ -466,7 +509,11 @@ fn pre_fence_repair_refuses_a_catalog_v3_target_before_writing() {
     let root = origin.0.parent().expect("scope").to_path_buf();
     let restored = backup_and_restore(&origin.0, &root, "pre-fence");
     let before = image(&restored);
-    let stamped = stamp_pre_fence_history_incarnation(&restored, 2);
+    let stamped = stamp_pre_fence_history_incarnation(
+        &restored,
+        2,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    );
     if !CATALOG_V3_LEG {
         stamped.expect("a catalog V2 target is stamped");
         assert_eq!(read_history_incarnation(&restored).unwrap(), Some(2));

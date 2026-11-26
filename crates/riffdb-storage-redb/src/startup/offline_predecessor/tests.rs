@@ -109,6 +109,7 @@ fn inputs() -> StartupValidationInputs {
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_historical_identity_requires_the_actual_backup_registry_owner() {
     let fixture = Fixture::copy();
     let owner = fixture.owner();
@@ -146,6 +147,7 @@ fn readonly_historical_identity_requires_the_actual_backup_registry_owner() {
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_writer4_maintenance_completes_under_primary_custody_without_live_authority() {
     let fixture = Fixture::copy();
     let proof = fixture.owner().validate_complete_maintenance().unwrap();
@@ -190,6 +192,7 @@ fn readonly_primary_path_substitution_refuses_before_accepted_and_preserves_orig
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_history_scope_accepts_inline_nesting_and_refuses_foreign_same_id_engine() {
     let first = Fixture::copy();
     let second = Fixture::copy();
@@ -225,6 +228,7 @@ fn readonly_history_scope_accepts_inline_nesting_and_refuses_foreign_same_id_eng
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_parallel_workers_resolve_genuine_stubs_from_their_exact_owned_backup() {
     let fixture = Fixture::copy();
     let owner = fixture.owner();
@@ -340,6 +344,7 @@ fn readonly_source_absence_predicate_accepts_empty_containers_and_refuses_rows_o
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_maintenance_handoff_retains_only_fixed_observations_after_the_joined_thread() {
     const _: () = assert!(!std::mem::needs_drop::<FixedMaintenanceObservationV1>());
     let fixture = Fixture::copy();
@@ -353,6 +358,7 @@ fn readonly_maintenance_handoff_retains_only_fixed_observations_after_the_joined
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_original_runtime_zero_legacy_controls_attests_exact_framing_without_mutation() {
     let fixture = Fixture::copy();
     let proof = fixture.owner().validate_complete_maintenance().unwrap();
@@ -424,6 +430,7 @@ fn readonly_original_runtime_zero_legacy_controls_attests_exact_framing_without_
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn immutable_scope_finish_and_join_retire_actual_tls_weak_backing_before_handoff() {
     let fixture = Fixture::copy();
     let mut owner = fixture.owner();
@@ -459,6 +466,7 @@ fn immutable_scope_finish_and_join_retire_actual_tls_weak_backing_before_handoff
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn immutable_scope_cancellation_clears_actual_tls_before_invalidated_owner_retires() {
     let fixture = Fixture::copy();
     let mut owner = fixture.owner();

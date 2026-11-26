@@ -4415,6 +4415,8 @@ pub mod stored_replication_administration_v1 {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredReplicationFollowerStateV3 {
+    #[prost(bytes = "vec", tag = "3")]
+    pub store_instance_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(oneof = "stored_replication_follower_state_v3::State", tags = "1, 2")]
     pub state: ::core::option::Option<stored_replication_follower_state_v3::State>,
 }

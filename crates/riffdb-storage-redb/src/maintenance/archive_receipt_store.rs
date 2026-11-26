@@ -180,9 +180,13 @@ impl RedbMaintenanceStorage {
     /// Publishes a separately validated/authorized archive stage only through its
     /// exact durable Offline V3 receipt and previously persisted incarnation decision.
     /// The server must still perform post-publication startup before reporting success.
+    ///
+    /// The restored store is a new store and records `store_instance`, a newly
+    /// minted instance identity (ADR-0398 decision 3).
     pub fn publish_sealed_archive_restore(
         &mut self,
         sealed: crate::maintenance::RedbSealedArchiveRestore,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<riffdb_storage_api::OfflineArchiveRestorePublicationV3, StorageError> {
         use riffdb_storage_api::OfflineArchiveRestorePublicationV3;
         self.verify_path_ownership()?;
@@ -206,7 +210,7 @@ impl RedbMaintenanceStorage {
         };
         // Resolve any retained rename uncertainty before receipt-authorized mutation.
         self.sync_archive_receipt_parent()?;
-        let sealed = sealed.stamp_and_seal(&receipt)?;
+        let sealed = sealed.stamp_and_seal(&receipt, store_instance)?;
         let result = match sealed.publish_to_configured_database(overwrite_policy)? {
             OfflineRestoreResultV1::TargetNotEmpty => {
                 OfflineArchiveRestorePublicationV3::TargetNotEmpty

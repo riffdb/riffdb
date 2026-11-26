@@ -168,7 +168,13 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
         ReadableIdempotencyDigestInventory::new(vec![key]).unwrap(),
     );
     let mut build = transfer
-        .materialize(path.parent().unwrap().join("candidate"), false, validation)
+        .materialize(
+            path.parent().unwrap().join("candidate"),
+            false,
+            validation,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .await
         .unwrap();
     while !build.advance().await.unwrap() {}

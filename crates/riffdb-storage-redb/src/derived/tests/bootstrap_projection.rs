@@ -125,7 +125,12 @@ mod tests {
         )
         .unwrap();
         while materializer.copy_next_page().unwrap().is_some() {}
-        let candidate = materializer.finish().unwrap();
+        let candidate = materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap();
         ManualBootstrap {
             path,
             ports,
@@ -172,7 +177,10 @@ mod tests {
         let mut candidate =
             crate::RedbBootstrapMaterializer::open(&directory.join("candidate"), input)
                 .unwrap()
-                .finish()
+                .finish(
+                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                        .unwrap(),
+                )
                 .unwrap();
         assert_eq!(
             candidate
@@ -552,7 +560,12 @@ contract ProjectionEvaluation version 1 {
         )
         .unwrap();
         while materializer.copy_next_page().unwrap().is_some() {}
-        let mut candidate = materializer.finish().unwrap();
+        let mut candidate = materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap();
         let head = FrontierPosition::AppliedThrough(CommitSequence::new(3).unwrap());
         let limit = ProjectionRecoveryPageLimit::new(NonZeroU16::new(1).unwrap()).unwrap();
         assert!(matches!(
@@ -695,7 +708,10 @@ contract ProjectionEvaluation version 1 {
             .unwrap();
         let candidate = crate::RedbBootstrapMaterializer::open(&directory.join("candidate"), input)
             .unwrap()
-            .finish()
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap();
         assert!(matches!(
             validate_projection_generation(
@@ -724,7 +740,10 @@ contract ProjectionEvaluation version 1 {
             .unwrap();
         crate::RedbBootstrapMaterializer::open(&directory.join("candidate"), input)
             .unwrap()
-            .finish()
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap()
     }
 

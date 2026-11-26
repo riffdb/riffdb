@@ -28,7 +28,7 @@ use riffdb_storage_api::{
     AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
     AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3,
     ChangelogHistoryStateV3, ChangelogLineageV3, ReplicationAuthorityClassV1,
-    ReplicationFollowerStateV3, ReplicationSourceHoldIdV1, ReplicationTransferV1, proto_codec::*,
+    ReplicationSourceHoldIdV1, ReplicationTransferV1, proto_codec::*,
 };
 
 impl RedbMaintenanceStorage {
@@ -131,8 +131,10 @@ impl RedbMaintenanceStorage {
         let encoded_history = encode_changelog_history_state_v3(after).map_err(codec_error)?;
         let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
             .map_err(codec_error)?;
+        // The demoted store keeps its instance identity (ADR-0398 decision 3).
         let attached = encode_replication_follower_state_v3(
-            ReplicationFollowerStateV3::attached(new_lineage, anchor.point, Some(anchor.point))
+            crate::follower_lifecycle::current_for_write(&transaction)?
+                .reattached(new_lineage, anchor.point, Some(anchor.point))
                 .map_err(|_| corrupt())?,
         )
         .map_err(codec_error)?;
@@ -285,6 +287,17 @@ impl RedbMaintenanceStorage {
         Ok(Some(history))
     }
 
+    /// The instance identity the store records under pinned custody, which
+    /// every replication role state written for it records (`ADR-0398`
+    /// decision 4). It writes no byte of a cleanly closed store.
+    pub fn read_store_instance_id(&self) -> Result<riffdb_types::StoreInstanceId, StorageError> {
+        self.verify_path_custody()?;
+        let (file, _marker) = self.pin_admissible_store()?;
+        let inspection = self.inspect_pinned_store(&file)?;
+        let read = inspection.begin_read()?;
+        crate::follower_lifecycle::required_store_instance(&read)
+    }
+
     /// Reads the durable `ChangelogHistoryStateV3` of an existing attached-follower
     /// database under pinned custody, returning `Ok(None)` if the database is not
     /// an attached follower. It writes no byte of a cleanly closed store.
@@ -350,8 +363,10 @@ impl RedbMaintenanceStorage {
         let encoded_history = encode_changelog_history_state_v3(after).map_err(codec_error)?;
         let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
             .map_err(codec_error)?;
+        // The demoted store keeps its instance identity (ADR-0398 decision 3).
         let attached = encode_replication_follower_state_v3(
-            ReplicationFollowerStateV3::attached(new_lineage, anchor.point, Some(anchor.point))
+            crate::follower_lifecycle::current_for_write(&transaction)?
+                .reattached(new_lineage, anchor.point, Some(anchor.point))
                 .map_err(|_| corrupt())?,
         )
         .map_err(codec_error)?;

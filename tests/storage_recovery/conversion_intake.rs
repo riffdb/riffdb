@@ -414,6 +414,7 @@ fn relabel_registry(database: &Path, digest: [u8; 32]) {
 /// main store relabelled to each older listed registry is refused by the
 /// release daemon and prepared by the host, and keeps its registry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn previous_main_stores_at_each_older_listed_registry_are_prepared() {
     let registries = main_registries();
     let current = riffdb_storage_api::proto_codec::current_record_registry_digest();
@@ -488,6 +489,7 @@ fn catalog_digest(database: &Path) -> [u8; 32] {
 /// starts, serves it identically and stops cleanly, the other binary refuses
 /// it, and a host rerun from the state that start leaves completes step (ii).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
     // A store killed mid-life holds a sealed extent, the locator snapshot
     // and the active journal: (c) removes them in that order (`ADR-0396`),
@@ -560,6 +562,7 @@ async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
 /// step (ii) and validation on a copy of a store that needs recovery, reports
 /// and deletes it; the original's bytes never change and v0.2.5 serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn the_dry_run_prepares_a_copy_and_never_changes_the_original() {
     let (fixture, operator, expected) = written_by(Pinned::V025, 30, true).await;
     let database = fixture.database("primary");
@@ -740,6 +743,7 @@ fn configure_archive(fixture: &Fixture, backup: &str) -> PathBuf {
 /// byte unchanged. At no point is the store refused for a legacy hold, since
 /// the archive owner writes none; unbound from its backup, it is prepared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn an_unshipped_archive_tail_is_refused_and_a_shipped_one_is_not() {
     let (fixture, operator, _) = written_by(Pinned::V025, 3, false).await;
     let config = fixture.config("primary");
@@ -796,6 +800,7 @@ async fn an_unshipped_archive_tail_is_refused_and_a_shipped_one_is_not() {
 /// Written by v0.2.5 and pruned by its own offline `riffdb retention prune`:
 /// the pruned store is eligible, is prepared, and v0.2.5 still serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_pruned_v025_store_is_prepared_and_still_served() {
     let (fixture, operator, expected) = written_by(Pinned::V025, 30, false).await;
     let database = fixture.database("primary");
@@ -884,6 +889,7 @@ fn json_field(json: &str, key: &str) -> String {
 /// dry run counts it among the registrations the cut removes, and the store is
 /// prepared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
     let (fixture, operator, _) = written_by(Pinned::V025, 3, false).await;
     let config = fixture.config("primary");
@@ -1005,6 +1011,7 @@ async fn an_epoch_two_store_of_an_unknown_writer_is_refused() {
 /// with the exact byte count the space check computed, the copy is deleted,
 /// and the original's bytes never change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_scratch_filesystem_that_runs_short_mid_run_refuses_the_dry_run() {
     let (fixture, _, _) = written_by(Pinned::V025, 30, true).await;
     let config = fixture.config("primary");

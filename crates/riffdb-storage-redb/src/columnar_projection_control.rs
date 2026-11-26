@@ -482,9 +482,7 @@ impl ColumnarProjectionRetentionRepository for RedbOperationalPorts {
 mod tests {
     use std::sync::{Arc, Barrier};
 
-    use riffdb_storage_api::{
-        DatabaseInitializationPort, DatabaseInitializationResult, FreshColumnarProjectionControlV1,
-    };
+    use riffdb_storage_api::{DatabaseInitializationResult, FreshColumnarProjectionControlV1};
     use riffdb_types::{ContractLineage, DatabaseId};
 
     use super::*;

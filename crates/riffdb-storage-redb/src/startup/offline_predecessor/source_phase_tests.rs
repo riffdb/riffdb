@@ -10,6 +10,7 @@ fn into_facade(proof: MaintenanceValidatedPredecessorV1) -> crate::store::Source
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_keeps_same_ledger_and_reads_real_native_point_and_range() {
     let fixture = Fixture::copy();
     let proof = fixture.owner().validate_complete_maintenance().unwrap();
@@ -80,6 +81,7 @@ fn consuming_source_phase_keeps_same_ledger_and_reads_real_native_point_and_rang
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_refuses_surviving_real_maintenance_engine_alias() {
     let fixture = Fixture::copy();
     let owner = fixture.owner();
@@ -95,6 +97,7 @@ fn consuming_source_phase_refuses_surviving_real_maintenance_engine_alias() {
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_full_ledger_refuses_before_native_reopen_and_releases_custody() {
     let fixture = Fixture::copy();
     let proof = fixture.owner().validate_complete_maintenance().unwrap();
@@ -125,6 +128,7 @@ fn consuming_source_phase_full_ledger_refuses_before_native_reopen_and_releases_
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn forgotten_source_range_retains_descriptors_primary_worker_and_actual_charge() {
     let fixture = Fixture::copy();
     let proof = fixture.owner().validate_complete_maintenance().unwrap();
@@ -152,6 +156,7 @@ fn forgotten_source_range_retains_descriptors_primary_worker_and_actual_charge()
 }
 
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_replays_exact_original_prefix_with_owned_resolver_twice() {
     // Real immutable writer4 artifacts, complete maintenance validation, actual
     // consumed native facade and the moved ledger. No Primary ports/repairing
@@ -217,6 +222,7 @@ fn consuming_source_phase_replays_exact_original_prefix_with_owned_resolver_twic
 // req: STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn source_catalog_instruction_decodes_real_owned_envelope_and_releases_original_native_custody() {
     let fixture = Fixture::copy();
     let proof = fixture.owner().validate_complete_maintenance().unwrap();
@@ -258,6 +264,7 @@ fn source_catalog_instruction_decodes_real_owned_envelope_and_releases_original_
 // req: STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn forgotten_source_catalog_input_retains_actual_native_descriptors_worker_and_charge() {
     let fixture = Fixture::copy();
     let proof = fixture.owner().validate_complete_maintenance().unwrap();
@@ -353,6 +360,7 @@ fn assert_native_and_legacy_excluded(path: &Path) {
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn paired_read_primary_catalog_alias_retains_auxiliary_exclusions_until_final_drop() {
     let fixture = Fixture::copy();
     let (auxiliary_path, expected_identity, handoff) = auxiliary_d4_fixture(&fixture);
@@ -391,6 +399,7 @@ fn paired_read_primary_catalog_alias_retains_auxiliary_exclusions_until_final_dr
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn paired_read_n_minus_one_refuses_auxiliary_open_without_refunding_primary_owner() {
     let fixture = Fixture::copy();
     let (auxiliary_path, _, handoff) = auxiliary_d4_fixture(&fixture);
@@ -432,6 +441,7 @@ fn paired_read_n_minus_one_refuses_auxiliary_open_without_refunding_primary_owne
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn paired_read_forgotten_primary_catalog_input_retains_both_files_and_original_ledger() {
     let fixture = Fixture::copy();
     let (auxiliary_path, _, handoff) = auxiliary_d4_fixture(&fixture);
@@ -461,6 +471,7 @@ fn paired_read_forgotten_primary_catalog_input_retains_both_files_and_original_l
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn paired_read_materialized_primary_catalog_alias_refuses_late_auxiliary_attach() {
     let fixture = Fixture::copy();
     let (auxiliary_path, _, handoff) = auxiliary_d4_fixture(&fixture);

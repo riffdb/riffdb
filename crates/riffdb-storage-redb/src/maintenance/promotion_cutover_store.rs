@@ -11,8 +11,8 @@ use redb::{Durability, ReadableTable};
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2,
     AuthoritativeStateCatalogV3, ChangelogHistoryStateV3, NativeTransitionEnvelopeBytesV1,
-    ReplicationAuthorityClassV1, ReplicationFollowerStateV3, ReplicationPrimaryAdmissionV1,
-    ReplicationPromotionReceiptV1, ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
+    ReplicationAuthorityClassV1, ReplicationPrimaryAdmissionV1, ReplicationPromotionReceiptV1,
+    ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
     SourceInheritanceAdministrationV1, SourceInheritanceCauseV1,
     SourceInheritancePredecessorScalarsV1, StoredPromotionAdministrationV1, proto_codec::*,
 };
@@ -168,8 +168,11 @@ impl RedbMaintenanceStorage {
         let encoded_history = encode_changelog_history_state_v3(after).map_err(codec_error)?;
         let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
             .map_err(codec_error)?;
-        let detached = encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached())
-            .map_err(codec_error)?;
+        // The promoted store keeps its instance identity (ADR-0398 decision 3).
+        let detached = encode_replication_follower_state_v3(
+            crate::follower_lifecycle::current_for_write(&transaction)?.into_detached(),
+        )
+        .map_err(codec_error)?;
         // Catalog V3 writes Active admission revision 2 (ADR-0325 decision 9).
         let admission = if catalog_v3 {
             encode_replication_primary_admission(

@@ -136,7 +136,9 @@ impl fmt::Debug for ProductionIdentifierSources {
     }
 }
 
-/// Source used only after the source-free identity probe reports an empty database.
+/// Source of the identities a newly made store takes: a database id, used only
+/// after the source-free identity probe reports an empty database, and a store
+/// instance identity, minted where a store is first made (ADR-0398 decision 3).
 #[derive(Clone)]
 pub(crate) struct DatabaseIdCandidateSource(Arc<SystemUuidV7Source>);
 
@@ -144,6 +146,16 @@ impl DatabaseIdCandidateSource {
     pub(crate) fn next_database_id(&self) -> Result<DatabaseId, ServerIdentifierSourceError> {
         self.0
             .next(DatabaseId::from_unix_milliseconds_and_random)
+            .map_err(|_| ServerIdentifierSourceError)
+    }
+
+    /// A new store instance identity: for a created, bootstrapped, restored or
+    /// converted store, never for a store that already has one.
+    pub(crate) fn next_store_instance_id(
+        &self,
+    ) -> Result<riffdb_types::StoreInstanceId, ServerIdentifierSourceError> {
+        self.0
+            .next(riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random)
             .map_err(|_| ServerIdentifierSourceError)
     }
 }
@@ -459,6 +471,7 @@ mod tests {
         let incident = ServerIncidentIdSource(shared);
 
         assert!(database.next_database_id().is_ok());
+        assert!(database.next_store_instance_id().is_ok());
         assert!(request.next_request_id().is_ok());
         assert!(provenance.next_provenance_id().is_ok());
         assert!(incident.next_incident_id().is_ok());

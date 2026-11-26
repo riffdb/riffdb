@@ -44,7 +44,12 @@ fn fixture(root: &ScopedDirectory) -> (OwnedClosedMaterialization, PathBuf, Arc<
     let closed = owner
         .into_stamp_preparation()
         .unwrap()
-        .stamp_and_close(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+        .stamp_and_close(
+            2,
+            crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap();
     (closed, backup, cancel)
 }

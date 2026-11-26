@@ -100,9 +100,15 @@ pub fn read_history_incarnation(path: impl AsRef<Path>) -> Result<Option<u64>, S
 /// Offline-only path used by restore publication. An active V3 lineage is fully
 /// validated, then reanchored with replication-local state reset in this same
 /// transaction. Equal-incarnation retries validate and perform no durable write.
+///
+/// A restored store is a new store: a stamp that reanchors the lineage records
+/// `store_instance`, a newly minted identity, as the store's instance identity
+/// (ADR-0398 decision 3). An equal-incarnation retry keeps the identity the
+/// first stamp recorded.
 pub fn stamp_history_incarnation(
     path: impl AsRef<Path>,
     incarnation: u64,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<(), StorageError> {
     if incarnation < HISTORY_INCARNATION_INITIAL {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -111,6 +117,7 @@ pub fn stamp_history_incarnation(
         path.as_ref(),
         incarnation,
         v3_restore::RestoreSelectionIdentityV1::Unbound,
+        store_instance,
     )
 }
 
@@ -121,12 +128,13 @@ pub(crate) fn stamp_history_incarnation_for_selection(
     path: &Path,
     incarnation: u64,
     selection: v3_restore::RestoreSelectionIdentityV1,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<(), StorageError> {
     if incarnation < HISTORY_INCARNATION_INITIAL {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
     let database = Database::open(path).map_err(database_error)?;
-    stamp_incarnation(database, incarnation, None, selection)
+    stamp_incarnation(database, incarnation, None, selection, store_instance)
 }
 
 /// The published-incarnation repair a maintenance driver applies when it
@@ -139,6 +147,7 @@ pub(crate) fn stamp_history_incarnation_for_selection(
 pub fn stamp_pre_fence_history_incarnation(
     path: impl AsRef<Path>,
     incarnation: u64,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<(), StorageError> {
     if incarnation < HISTORY_INCARNATION_INITIAL {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -147,6 +156,7 @@ pub fn stamp_pre_fence_history_incarnation(
         path.as_ref(),
         incarnation,
         v3_restore::RestoreSelectionIdentityV1::PreFenceReceipt,
+        store_instance,
     )
 }
 
@@ -173,6 +183,7 @@ pub(crate) fn stamp_sealed_history_incarnation(
     path: &Path,
     incarnation: u64,
     selection: v3_restore::RestoreSelectionIdentityV1,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<(), StorageError> {
     if incarnation < HISTORY_INCARNATION_INITIAL {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
@@ -182,6 +193,7 @@ pub(crate) fn stamp_sealed_history_incarnation(
         incarnation,
         None,
         selection,
+        store_instance,
     )
 }
 
@@ -190,9 +202,16 @@ pub(crate) fn stamp_private_archive_incarnation(
     binding: crate::maintenance::PrivateArchiveValidationBinding,
     incarnation: u64,
     selection: v3_restore::RestoreSelectionIdentityV1,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<(), StorageError> {
     let database = open_unrepaired_private_file(file, None)?;
-    stamp_incarnation(database, incarnation, Some(binding), selection)
+    stamp_incarnation(
+        database,
+        incarnation,
+        Some(binding),
+        selection,
+        store_instance,
+    )
 }
 
 fn stamp_incarnation(
@@ -200,8 +219,10 @@ fn stamp_incarnation(
     incarnation: u64,
     private: Option<crate::maintenance::PrivateArchiveValidationBinding>,
     selection: v3_restore::RestoreSelectionIdentityV1,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<(), StorageError> {
-    stamp_incarnation_retaining_database(database, incarnation, private, selection).map(drop)
+    stamp_incarnation_retaining_database(database, incarnation, private, selection, store_instance)
+        .map(drop)
 }
 
 fn stamp_incarnation_retaining_database(
@@ -209,8 +230,16 @@ fn stamp_incarnation_retaining_database(
     incarnation: u64,
     private: Option<crate::maintenance::PrivateArchiveValidationBinding>,
     selection: v3_restore::RestoreSelectionIdentityV1,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<Database, StorageError> {
-    stamp_incarnation_with_validated_history(&database, incarnation, private, None, selection)?;
+    stamp_incarnation_with_validated_history(
+        &database,
+        incarnation,
+        private,
+        None,
+        selection,
+        store_instance,
+    )?;
     Ok(database)
 }
 
@@ -223,6 +252,7 @@ fn stamp_incarnation_with_validated_history(
         crate::maintenance::RestoreIntegrityBinding,
     )>,
     selection: v3_restore::RestoreSelectionIdentityV1,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<(), StorageError> {
     let mut transaction = database.begin_write().map_err(transaction_error)?;
     transaction.set_two_phase_commit(true);
@@ -251,6 +281,7 @@ fn stamp_incarnation_with_validated_history(
             binding,
             incarnation,
             selection,
+            store_instance,
         )?),
         (None, Some((Some(proof), binding))) => {
             v3_restore::PreparedRestoreAnchor::prepare_validated_restore(
@@ -259,11 +290,15 @@ fn stamp_incarnation_with_validated_history(
                 binding,
                 incarnation,
                 selection,
+                store_instance,
             )?
         }
-        (None, _) => {
-            v3_restore::PreparedRestoreAnchor::prepare(&transaction, incarnation, selection)?
-        }
+        (None, _) => v3_restore::PreparedRestoreAnchor::prepare(
+            &transaction,
+            incarnation,
+            selection,
+            store_instance,
+        )?,
     };
     if current == Some(incarnation) {
         transaction.abort().map_err(precommit_storage_error)?;
@@ -1699,6 +1734,7 @@ impl OwnedStampPreparation {
         self,
         incarnation: u64,
         selection: v3_restore::RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<OwnedClosedMaterialization, StorageError> {
         self.verify()?;
         if incarnation < HISTORY_INCARNATION_INITIAL {
@@ -1731,6 +1767,7 @@ impl OwnedStampPreparation {
                     None,
                     Some((complete_history, binding)),
                     selection,
+                    store_instance,
                 )?;
                 crate::startup::validate_restore_transition_roots(&engine.database, incarnation)?;
                 {
@@ -1802,6 +1839,7 @@ impl OwnedClosedMaterialization {
         &mut self,
         incarnation: u64,
         selection: v3_restore::RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<(), StorageError> {
         self.materialization.verify_full_seal()?;
         if incarnation < HISTORY_INCARNATION_INITIAL {
@@ -1826,6 +1864,7 @@ impl OwnedClosedMaterialization {
                 incarnation,
                 None,
                 selection,
+                store_instance,
             )?;
             if self.ordinary_source {
                 crate::startup::validate_restore_transition_roots(&database, incarnation)?;
@@ -2068,6 +2107,7 @@ impl OwnedArchiveClosed {
         incarnation: u64,
         private: Option<crate::maintenance::PrivateArchiveValidationBinding>,
         selection: v3_restore::RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<(), StorageError> {
         self.verify()?;
         let result = (|| {
@@ -2082,6 +2122,7 @@ impl OwnedArchiveClosed {
                 incarnation,
                 private,
                 selection,
+                store_instance,
             )?;
             self.preparation.custody.freeze_prepared_artifact()?;
             self.primary_checksum = self.preparation.primary.checksum()?;
@@ -5444,11 +5485,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use riffdb_storage_api::{
-        DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationPort,
-        DatabaseInitializationResult, EvidencePageLimit, HistoricalEvidenceCursor,
-        HistoricalEvidencePage, ReadableCapabilityDigestInventory, ReadableDigestKey,
-        ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
-        StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
+        DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationResult,
+        EvidencePageLimit, HistoricalEvidenceCursor, HistoricalEvidencePage,
+        ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
+        StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
+        StructuralEvidencePage, StructuralEvidenceSession,
     };
     use riffdb_types::{DigestKeyId, Timestamp};
 
@@ -6295,7 +6336,12 @@ mod tests {
         drop(parts);
         let mut closed = owner.close().unwrap();
         closed
-            .stamp_history_incarnation(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+            .stamp_history_incarnation(
+                2,
+                crate::backup::RestoreSelectionIdentityV1::Unbound,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap();
         closed.verify_publication_seal().unwrap();
         assert_eq!(validate_immutable_backup(&backup).unwrap(), before);
@@ -6754,7 +6800,12 @@ mod tests {
         let path = stage.join(DATABASE_ARTIFACT_FILE_NAME);
         crate::maintenance::probe_restore_custody(&path, true);
         let mut closed = prepared
-            .stamp_and_close(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+            .stamp_and_close(
+                2,
+                crate::backup::RestoreSelectionIdentityV1::Unbound,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(
             closed.materialization.custody.engine_generation_for_test(),
@@ -6767,7 +6818,12 @@ mod tests {
         crate::maintenance::probe_restore_custody(&path, true);
         // Existing closed retry remains exact-incarnation idempotent.
         closed
-            .stamp_history_incarnation(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+            .stamp_history_incarnation(
+                2,
+                crate::backup::RestoreSelectionIdentityV1::Unbound,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
             .unwrap();
         assert_eq!(closed.history_incarnation(), 2);
         assert_eq!(validate_immutable_backup(&backup).unwrap(), before);
@@ -6852,7 +6908,14 @@ mod tests {
             }
             assert!(
                 prepared
-                    .stamp_and_close(2, crate::backup::RestoreSelectionIdentityV1::Unbound)
+                    .stamp_and_close(
+                        2,
+                        crate::backup::RestoreSelectionIdentityV1::Unbound,
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10]
+                        )
+                        .unwrap()
+                    )
                     .is_err()
             );
             assert!(!root.join("configured.redb").exists());
@@ -6962,6 +7025,8 @@ mod tests {
             .stamp_history_incarnation(
                 incarnation,
                 crate::backup::RestoreSelectionIdentityV1::Unbound,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
             )
             .expect("owned closed stamp must use the retained native engine custody");
         closed.verify().unwrap();
@@ -7001,6 +7066,8 @@ mod tests {
             &control,
             incarnation,
             crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -7017,6 +7084,8 @@ mod tests {
             .stamp_history_incarnation(
                 incarnation,
                 crate::backup::RestoreSelectionIdentityV1::Unbound,
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
             )
             .unwrap();
         let second = closed.checksums().unwrap();
@@ -7087,7 +7156,11 @@ mod tests {
                 closed
                     .stamp_history_incarnation(
                         incarnation,
-                        crate::backup::RestoreSelectionIdentityV1::Unbound
+                        crate::backup::RestoreSelectionIdentityV1::Unbound,
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10]
+                        )
+                        .unwrap()
                     )
                     .is_err()
             );
@@ -7918,9 +7991,21 @@ mod tests {
             .expect("initialize");
         drop(store);
 
-        stamp_history_incarnation(&db_path, 2).expect("stamp 2");
+        stamp_history_incarnation(
+            &db_path,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("stamp 2");
         assert_eq!(read_history_incarnation(&db_path).expect("read"), Some(2));
-        stamp_history_incarnation(&db_path, 2).expect("idempotent stamp");
+        stamp_history_incarnation(
+            &db_path,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("idempotent stamp");
         assert_eq!(read_history_incarnation(&db_path).expect("read"), Some(2));
     }
     // req: REC-001, REC-006, END-001
@@ -8029,6 +8114,8 @@ mod tests {
             &artifact,
             2,
             crate::backup::RestoreSelectionIdentityV1::Unbound,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         );
         assert!(matches!(stamp, Err(ref error) if error.kind() == StorageErrorKind::CorruptData));
         assert_eq!(fs::read(&artifact).unwrap(), primary);

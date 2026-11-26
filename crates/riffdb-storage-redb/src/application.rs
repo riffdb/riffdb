@@ -3685,8 +3685,8 @@ mod tests {
 
     use riffdb_query_executor::{QueryExecutionPort, VectorInspectionTargetV1};
     use riffdb_storage_api::{
-        DatabaseInitializationPort, IdempotencyKeyDigest, IdempotencyLookupCandidatesV1,
-        StorageScanLimit, VectorEvidenceIndexEntryV1, VectorEvidenceIndexScanRequestV1,
+        IdempotencyKeyDigest, IdempotencyLookupCandidatesV1, StorageScanLimit,
+        VectorEvidenceIndexEntryV1, VectorEvidenceIndexScanRequestV1,
         VectorHealthFieldObservationV1, VectorHealthObservationV1, VectorObservationCountsV1,
     };
     use riffdb_types::{

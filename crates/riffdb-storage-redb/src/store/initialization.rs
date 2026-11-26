@@ -6,9 +6,27 @@ impl DatabaseInitializationPort for RedbStore {
     fn initialize_database(
         &mut self,
         candidate: DatabaseId,
+        store_instance: StoreInstanceId,
     ) -> Result<DatabaseInitializationResult, StorageError> {
-        self.initialize_source(candidate, SourceCreation::CURRENT)
+        self.initialize_source(candidate, store_instance, SourceCreation::CURRENT)
     }
+}
+
+/// Test fixture: the store instance identity fixture stores of `database_id`
+/// take. It is derived from the database id, so a fixture is reproducible; no
+/// release path derives an identity, each mints one (ADR-0398 decision 3).
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub fn fixture_store_instance_id(database_id: DatabaseId) -> Result<StoreInstanceId, StorageError> {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::new()
+        .chain_update(b"riffdb/test-fixture/store-instance/v1")
+        .chain_update(database_id.as_bytes())
+        .finalize();
+    let mut random = [0_u8; 10];
+    random.copy_from_slice(&digest[..10]);
+    StoreInstanceId::from_unix_milliseconds_and_random(1, random)
+        .map_err(|_| crate::error::storage_error(StorageErrorKind::InvariantViolation))
 }
 
 /// Whether this build is the catalog V3 test leg (ADR-0384 decision 6), in
@@ -76,6 +94,7 @@ pub(crate) struct ProvenEmptyInitializationV1<'engine, 'transaction> {
     owner: &'engine crate::engine_owner::EngineOwner<Database>,
     transaction: &'transaction WriteTransaction,
     database_id: DatabaseId,
+    store_instance: StoreInstanceId,
 }
 #[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
 impl<'engine, 'transaction> ProvenEmptyInitializationV1<'engine, 'transaction> {
@@ -88,6 +107,9 @@ impl<'engine, 'transaction> ProvenEmptyInitializationV1<'engine, 'transaction> {
     pub(crate) const fn database_id(&self) -> DatabaseId {
         self.database_id
     }
+    pub(crate) const fn store_instance(&self) -> StoreInstanceId {
+        self.store_instance
+    }
 }
 
 impl RedbStore {
@@ -97,7 +119,11 @@ impl RedbStore {
         &mut self,
         candidate: DatabaseId,
     ) -> Result<DatabaseInitializationResult, StorageError> {
-        self.initialize_source(candidate, SourceCreation::ProjectionSourceFixtureV3)
+        self.initialize_source(
+            candidate,
+            fixture_store_instance_id(candidate)?,
+            SourceCreation::ProjectionSourceFixtureV3,
+        )
     }
 
     /// Explicit frozen pre-V3 fixture construction. Production initialization
@@ -107,12 +133,33 @@ impl RedbStore {
         &mut self,
         candidate: DatabaseId,
     ) -> Result<DatabaseInitializationResult, StorageError> {
-        self.initialize_source(candidate, SourceCreation::LegacyFixture)
+        self.initialize_source(
+            candidate,
+            fixture_store_instance_id(candidate)?,
+            SourceCreation::LegacyFixture,
+        )
+    }
+
+    /// Test fixture: initializes with the fixture store instance identity of
+    /// `candidate`. Release callers pass a minted identity through
+    /// `DatabaseInitializationPort`.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn initialize_database(
+        &mut self,
+        candidate: DatabaseId,
+    ) -> Result<DatabaseInitializationResult, StorageError> {
+        self.initialize_source(
+            candidate,
+            fixture_store_instance_id(candidate)?,
+            SourceCreation::CURRENT,
+        )
     }
 
     fn initialize_source(
         &mut self,
         candidate: DatabaseId,
+        store_instance: StoreInstanceId,
         creation: SourceCreation,
     ) -> Result<DatabaseInitializationResult, StorageError> {
         let _lease = self.acquire_mutation_lease()?;
@@ -149,11 +196,13 @@ impl RedbStore {
                             crate::changelog_v3_activation::stage_new_source(
                                 &mut transaction,
                                 candidate,
+                                store_instance,
                             )?;
                             None
                         }
                         #[cfg(any(test, feature = "test-fixtures"))]
                         SourceCreation::LegacyFixture => {
+                            let _ = store_instance;
                             create_all_tables(&transaction).map_err(table_error)?;
                             write_initial_metadata(&transaction, candidate)?;
                             None
@@ -164,6 +213,7 @@ impl RedbStore {
                                 owner: &self.shared.database,
                                 transaction: &transaction,
                                 database_id: candidate,
+                                store_instance,
                             };
                             Some(crate::native_source_fresh::stage_empty_v3(&empty)?)
                         }
@@ -173,6 +223,7 @@ impl RedbStore {
                                 owner: &self.shared.database,
                                 transaction: &transaction,
                                 database_id: candidate,
+                                store_instance,
                             };
                             Some(crate::native_source_fresh::stage_empty_v3(&empty)?)
                         }

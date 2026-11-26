@@ -82,8 +82,14 @@ fn pending(history: ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1 {
     );
     let selection = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(lineage, history.tail(), Some(history.anchor()))
-            .unwrap(),
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            history.tail(),
+            Some(history.anchor()),
+        )
+        .unwrap(),
         PrimaryFenceSourceEvidenceV1::new(fence, history.tail(), source).unwrap(),
     )
     .unwrap();
@@ -132,7 +138,16 @@ fn fixture(
     let path = scope.join("candidate");
     let mut materializer = RedbBootstrapMaterializer::create(&path, transfer).unwrap();
     while materializer.copy_next_page().unwrap().is_some() {}
-    drop(materializer.finish().unwrap().validate(inputs()).unwrap());
+    drop(
+        materializer
+            .finish(
+                riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                    .unwrap(),
+            )
+            .unwrap()
+            .validate(inputs())
+            .unwrap(),
+    );
     let database_path = path.join("follower.redb");
     let mut owner =
         RedbMaintenanceStorage::open_for_promotion_recovery(&database_path, scope.join("backups"))
@@ -188,6 +203,13 @@ fn promotion_cutover_atomically_stamps_lineage_audit_and_complete_anchor() {
     let after = crate::changelog_v3_roots::validate_retained_history(&read)
         .unwrap()
         .unwrap();
+    // ADR-0398 decision 3: promotion detaches the store and keeps the instance
+    // identity its bootstrap gave it.
+    assert!(!crate::follower_lifecycle::is_attached(&read).unwrap());
+    assert_eq!(
+        crate::follower_lifecycle::required_store_instance(&read).unwrap(),
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap()
+    );
     assert_eq!(
         after.lineage().history_incarnation(),
         history.lineage().history_incarnation() + 1

@@ -701,6 +701,13 @@ uuid_v7_id!(
     DatabaseId
 );
 uuid_v7_id!(
+    /// The identity of one physical store of a database (ADR-0398): its
+    /// database file and journal. Every replica shares the `DatabaseId`;
+    /// each store has its own instance identity, assigned once when the store
+    /// is first made.
+    StoreInstanceId
+);
+uuid_v7_id!(
     /// The identifier of an authorization capability.
     CapabilityId
 );

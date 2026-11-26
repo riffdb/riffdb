@@ -268,7 +268,13 @@ fn saga_journal_crashes_preserve_exact_state_and_v3_receipts() {
                 .unwrap()
                 .min_reader_version()
         };
-        assert_eq!(reader_floor().get(), 1);
+        // A store records its instance identity from creation, so its floor
+        // already covers the saga journal's (ADR-0398).
+        assert_eq!(
+            reader_floor(),
+            riffdb_storage_api::STORE_INSTANCE_MIN_READER_VERSION
+        );
+        assert!(reader_floor() >= riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION);
         let child = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("v3_command_receipts::saga_journal::saga_journal_crash_child")
@@ -284,7 +290,7 @@ fn saga_journal_crashes_preserve_exact_state_and_v3_receipts() {
         }
         assert_eq!(
             reader_floor(),
-            riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION
+            riffdb_storage_api::STORE_INSTANCE_MIN_READER_VERSION
         );
         let initial = saga_instance(riffdb_types::SagaRevision::first());
         let next = saga_instance(initial.revision().checked_next().unwrap());
@@ -484,7 +490,7 @@ fn saga_journal_state_replicates_and_survives_physical_backup_restore() {
         riffdb_storage_redb::decode_durable_format_marker(&std::fs::read(marker).unwrap())
             .unwrap()
             .min_reader_version(),
-        riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION,
+        riffdb_storage_api::STORE_INSTANCE_MIN_READER_VERSION,
     );
     let ports = open_operational_completed_fixture(RedbStore::open(restored_path).unwrap());
     assert!(export_pages(&ports) == original_export);

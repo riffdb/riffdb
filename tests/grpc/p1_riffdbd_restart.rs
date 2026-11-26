@@ -4534,7 +4534,10 @@ async fn rebuild_bootstrap_from_stopped_budget_daemon(database_path: &Path) -> T
     while materializer.copy_next_page()?.is_some() {}
     let cancellation = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut rebuild = BootstrapProjectionRebuild::new(
-        materializer.finish()?,
+        materializer.finish(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )?,
         daemon_startup_inputs(),
         cancellation,
     )?;
@@ -4553,6 +4556,8 @@ async fn rebuild_bootstrap_from_stopped_budget_daemon(database_path: &Path) -> T
             root.join("bootstrap-candidate"),
             true,
             daemon_startup_inputs(),
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
         )
         .await?;
     let mut steps = 3;

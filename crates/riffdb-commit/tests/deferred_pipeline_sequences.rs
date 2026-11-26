@@ -42,11 +42,11 @@ use riffdb_policy::{
 };
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AuditPrincipalV1, AuthoritativePointReader, CatalogActivationIntentV1,
-    CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationPort,
-    EntityTarget, EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    StartupValidationInputs, StoredOutcomeV1, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession,
+    CatalogActivationResult, CatalogAdministrationRepository, EntityTarget, EvidencePageLimit,
+    ExecutablePlanRef, IdempotencyKeyDigest, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StoredOutcomeV1,
+    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+    StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
     RedbCheckpointTestPoint as Point, RedbDormantPorts, RedbOperationalPorts, RedbStore,

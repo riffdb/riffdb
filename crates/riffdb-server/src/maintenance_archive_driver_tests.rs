@@ -370,7 +370,11 @@ fn publish_before_phase_record(
     let sealed = prepared.seal_after_authorization(database).unwrap();
     fixture
         .storage
-        .publish_sealed_archive_restore(sealed)
+        .publish_sealed_archive_restore(
+            sealed,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
         .unwrap();
     assert!(fixture.storage.archive_restore_target_matches(id).unwrap());
 }

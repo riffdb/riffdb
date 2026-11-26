@@ -192,21 +192,34 @@ and again before an online inventory reload provisions an added database:
   reason `data_directory_in_use` and releases any lock it took. The lock is
   local to one host: on a network filesystem, `flock` may not exclude a
   daemon on another host, so never point two hosts at one data directory.
-- **The role state is the store's.** Under that lock, `riffdbd` reads each
-  role state once, checks it, and only then applies it. Every role state
-  records the database it was written for. `riffdbd` reads the store's
-  identity, without changing a byte of the store, from its journal header,
-  then from its sealing extent (left by a crash during journal rotation),
-  then from its storage engine (a follower's store has no journal). A store
-  whose engine was not closed cleanly is read through an in-memory view, so
-  its crash repair still happens at the store's own start. A role state that
-  names another database is refused with
+- **The role state is the store's.** Every store has an instance identity, a
+  UUIDv7 assigned once when the store is made: when a database is created,
+  when a follower bootstraps its store, and when a backup or archive is
+  restored (each restore makes a new store). Promotion, demotion, switchover
+  and online migration keep it, and no backup, bootstrap transfer or
+  replication stream carries it into another store. Every role state
+  (schema `riffdb.replication.role-state/v2`; the file name is unchanged)
+  records the database and the store instance it was written for. Under the
+  lock, `riffdbd` reads each role state once, checks it, and only then applies
+  it. It reads the store's identities without changing a byte of the store:
+  the database from its journal header, its sealing extent (left by a crash
+  during journal rotation) or its storage engine, and the instance identity
+  from its storage engine. A store whose engine was not closed cleanly is read
+  through an in-memory view, so its crash repair still happens at the store's
+  own start. A role state written for another store, including another
+  replica of the same database or the store a restored copy came from, is
+  refused with
   `RDB-CONFIG-0001: the replication role state beside database '<alias>' was
   not written for that store; ...`; a reload reports
-  `role_state_of_another_store`.
+  `role_state_of_another_store`. A role state of the earlier
+  `riffdb.replication.role-state/v1` schema, and a store with no instance
+  identity, written by an earlier build, are refused the same way: this
+  release does not upgrade them. Remove the role state, or create a new
+  database.
 - **A role state without its store.** A follower role state with no store
   beside it is applied: the follower bootstraps a new store from its recorded
-  source, which must serve the recorded database. A primary or demoted-standby
+  source, which must serve the recorded database, and the new store takes the
+  instance identity the role state records. A primary or demoted-standby
   role state with no store is refused with
   `RDB-CONFIG-0001: the replication role state beside database '<alias>'
   records a primary store that is not there; ...`, because starting would
@@ -219,11 +232,15 @@ only when it was copied in from another node or another database, or to start
 a new database where a primary's store is gone; the role state a node wrote
 for its own store is what keeps a promoted or demoted node in its role across
 restarts. A Helm `StatefulSet` gives each pod its own persistent volume and
-therefore its own data directory.
+therefore its own data directory. After an in-place restore, remove the role
+state beside the restored store: it was written for the store the backup
+replaced.
 
-The check cannot tell apart two replicas of the same database: their role
-states name the same database. Do not copy a role state between replicas of
-one database.
+Two cases have nothing to compare against. A follower role state copied into
+an empty data directory still bootstraps a store under it. Copying a whole data
+directory copies its store's instance identity with it, and the directory lock
+excludes the copy only on one host. Never clone a data directory; make a new
+node by bootstrapping a follower or restoring a backup.
 
 ## Assurance boundary
 

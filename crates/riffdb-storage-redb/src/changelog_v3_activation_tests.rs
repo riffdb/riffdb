@@ -1006,9 +1006,16 @@ fn retained_v3_roots_refuse_missing_malformed_or_cross_bound_state_read_only() {
                         LeadershipEpochV1::initial(),
                     )
                     .unwrap();
-                    let follower =
-                        ReplicationFollowerStateV3::attached(foreign, history.tail(), None)
-                            .unwrap();
+                    let follower = ReplicationFollowerStateV3::attached(
+                        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(
+                            1, [0x5a; 10],
+                        )
+                        .unwrap(),
+                        foreign,
+                        history.tail(),
+                        None,
+                    )
+                    .unwrap();
                     meta.insert(
                         key(N::ReplicationFollowerState).unwrap(),
                         encode_replication_follower_state_v3(follower)

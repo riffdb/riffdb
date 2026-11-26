@@ -37,6 +37,7 @@ impl PreparedRestoreAnchor {
         transaction: &WriteTransaction,
         incarnation: u64,
         selection: RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<Option<Self>, StorageError> {
         // Same transitional routing as the existing journal and Immediate owners.
         // Final activation still must make total current-registry root erasure
@@ -47,7 +48,13 @@ impl PreparedRestoreAnchor {
         }
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let predecessor = validate_retained_history_for_write(transaction)?.ok_or_else(corrupt)?;
-        Self::prepare_from_history(transaction, predecessor, incarnation, selection)
+        Self::prepare_from_history(
+            transaction,
+            predecessor,
+            incarnation,
+            selection,
+            store_instance,
+        )
     }
 
     pub(super) fn prepare_validated_restore(
@@ -56,9 +63,16 @@ impl PreparedRestoreAnchor {
         binding: &crate::maintenance::RestoreIntegrityBinding,
         incarnation: u64,
         selection: RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<Option<Self>, StorageError> {
         let predecessor = proof.history_for_stamp(transaction, binding)?;
-        Self::prepare_from_history(transaction, predecessor, incarnation, selection)
+        Self::prepare_from_history(
+            transaction,
+            predecessor,
+            incarnation,
+            selection,
+            store_instance,
+        )
     }
 
     fn prepare_from_history(
@@ -66,6 +80,7 @@ impl PreparedRestoreAnchor {
         predecessor: ChangelogHistoryStateV3,
         incarnation: u64,
         selection: RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<Option<Self>, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         {
@@ -98,6 +113,7 @@ impl PreparedRestoreAnchor {
             predecessor.tail().frontier(),
             incarnation,
             selection,
+            store_instance,
         )
         .map(Some)
     }
@@ -144,6 +160,7 @@ impl PreparedRestoreAnchor {
         binding: crate::maintenance::PrivateArchiveValidationBinding,
         incarnation: u64,
         selection: RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<Self, StorageError> {
         binding.validate_for_write(transaction)?;
         crate::primary_admission_roots::require_unfenced(
@@ -158,6 +175,7 @@ impl PreparedRestoreAnchor {
             binding.frontier(),
             incarnation,
             selection,
+            store_instance,
         )
     }
 
@@ -167,6 +185,7 @@ impl PreparedRestoreAnchor {
         frontier: riffdb_types::DualFrontier,
         incarnation: u64,
         selection: RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<Self, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let lineage = ChangelogLineageV3::new_with_catalog(
@@ -183,6 +202,7 @@ impl PreparedRestoreAnchor {
                 frontier,
                 lineage,
                 selection,
+                store_instance,
             );
         }
         let (sequence, allocator) = ChangelogTransactionAllocator::initial()
@@ -211,8 +231,11 @@ impl PreparedRestoreAnchor {
             successor,
             history: encode_changelog_history_state_v3(successor).map_err(codec_error)?,
             allocator: encode_changelog_transaction_allocator_v3(allocator).map_err(codec_error)?,
-            follower: encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached())
-                .map_err(codec_error)?,
+            // A restored store is a new store (ADR-0398 decision 3).
+            follower: encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached(
+                store_instance,
+            ))
+            .map_err(codec_error)?,
             admission: if lineage.catalog_digest()
                 == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
             {
@@ -243,6 +266,7 @@ impl PreparedRestoreAnchor {
         frontier: riffdb_types::DualFrontier,
         lineage: ChangelogLineageV3,
         selection: RestoreSelectionIdentityV1,
+        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<Self, StorageError> {
         use crate::native_source_fresh::inheritance as recipe;
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
@@ -382,8 +406,11 @@ impl PreparedRestoreAnchor {
             successor,
             history: encode_changelog_history_state_v3(successor).map_err(codec_error)?,
             allocator: encode_changelog_transaction_allocator_v3(allocator).map_err(codec_error)?,
-            follower: encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached())
-                .map_err(codec_error)?,
+            // A restored store is a new store (ADR-0398 decision 3).
+            follower: encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached(
+                store_instance,
+            ))
+            .map_err(codec_error)?,
             admission: Some(
                 encode_replication_primary_admission(
                     &riffdb_storage_api::ReplicationPrimaryAdmissionV1::active_catalog_bound(

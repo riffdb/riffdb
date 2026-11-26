@@ -122,7 +122,9 @@ mod source_prefix_pin;
 use store::source_usage_domain;
 mod source_usage_footprint;
 mod store_identity_probe;
-pub use store_identity_probe::probe_store_database_id;
+pub use store_identity_probe::{
+    ProbedStoreIdentity, probe_store_database_id, probe_store_identity,
+};
 mod source_working_domain;
 #[doc(hidden)]
 pub use joined_maintenance_worker::RedbJoinedMaintenanceWorkerControl;
@@ -499,9 +501,6 @@ pub use startup::{
     RedbOfflineIntegrityScrub, RedbStartupIndexMigrationPort, RedbStructuralEvidenceEnd,
     RedbStructuralEvidenceSession,
 };
-#[cfg(any(test, feature = "test-fixtures"))]
-#[doc(hidden)]
-pub use store::creation_catalog_digest;
 #[doc(hidden)]
 pub use store::{CATALOG_V3_LEG, REPAIR_PROGRESS_SENTINEL, reset_last_repair_progress_for_tests};
 pub use store::{
@@ -509,6 +508,9 @@ pub use store::{
     RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession, RedbFollowerStore,
     RedbOperationalPorts, RedbStore, last_repair_progress_basis_points,
 };
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub use store::{creation_catalog_digest, fixture_store_instance_id};
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use switchover_forgery_fixture::{

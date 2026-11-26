@@ -50,7 +50,27 @@ pub(crate) fn stage_validated(
     if lineage.catalog_digest() != AuthoritativeStateCatalogV1.digest() {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
-    stage(transaction, lineage, frontier, None)
+    let store_instance = activated_store_instance(lineage)?;
+    stage(transaction, lineage, frontier, None, store_instance)
+}
+
+/// Activating the changelog of a store written before V3 gives a store that
+/// has no instance identity (ADR-0398). No binary of this release mints one
+/// for it: such a store was written before ADR-0398 and is refused, as every
+/// store without an instance identity is. Only the frozen pre-V3 fixtures of
+/// the test build, which no release writes, activate with a fixture identity.
+fn activated_store_instance(
+    lineage: ChangelogLineageV3,
+) -> Result<riffdb_types::StoreInstanceId, StorageError> {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    {
+        crate::store::fixture_store_instance_id(lineage.database_id())
+    }
+    #[cfg(not(any(test, feature = "test-fixtures")))]
+    {
+        let _ = lineage;
+        Err(storage_error(StorageErrorKind::IncompatibleFormat))
+    }
 }
 
 /// Called exclusively by the Empty arm of database initialization, in the SAME
@@ -62,6 +82,7 @@ pub(crate) fn stage_validated(
 pub(crate) fn stage_new_source(
     transaction: &mut WriteTransaction,
     database_id: riffdb_types::DatabaseId,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
     let lineage = ChangelogLineageV3::new_with_catalog(
         database_id,
@@ -70,7 +91,13 @@ pub(crate) fn stage_new_source(
         AuthoritativeStateCatalogV2.digest(),
     )
     .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    stage(transaction, lineage, DualFrontier::INITIAL, None)
+    stage(
+        transaction,
+        lineage,
+        DualFrontier::INITIAL,
+        None,
+        store_instance,
+    )
 }
 
 pub(crate) fn stage_validated_completed(
@@ -82,7 +109,8 @@ pub(crate) fn stage_validated_completed(
     if lineage.catalog_digest() != AuthoritativeStateCatalogV1.digest() {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
-    stage(transaction, lineage, frontier, Some(proof))
+    let store_instance = activated_store_instance(lineage)?;
+    stage(transaction, lineage, frontier, Some(proof), store_instance)
 }
 
 fn stage(
@@ -90,6 +118,7 @@ fn stage(
     lineage: ChangelogLineageV3,
     frontier: DualFrontier,
     completion: Option<&crate::startup::CompleteRegistryValidation>,
+    store_instance: riffdb_types::StoreInstanceId,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
     let catalog = if lineage.catalog_digest() == AuthoritativeStateCatalogV1.digest() {
         encode_authoritative_state_catalog_v1(AuthoritativeStateCatalogV1)
@@ -248,7 +277,9 @@ fn stage(
         ),
         (
             N::ReplicationFollowerState,
-            encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached()),
+            encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached(
+                store_instance,
+            )),
         ),
     ]
     .into_iter()

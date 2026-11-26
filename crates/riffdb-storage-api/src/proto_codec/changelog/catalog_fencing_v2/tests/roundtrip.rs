@@ -151,8 +151,13 @@ fn current_dispatch_preserves_exact_version_one_bytes_and_meaning() {
         .unwrap(),
     )
     .unwrap();
-    let follower =
-        crate::ReplicationFollowerStateV3::attached(legacy, old_source.applied(), None).unwrap();
+    let follower = crate::ReplicationFollowerStateV3::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        legacy,
+        old_source.applied(),
+        None,
+    )
+    .unwrap();
     let selection = Selection::new(request, follower, old_source).unwrap();
     let mut attempt = Receipt::attempted(
         request,

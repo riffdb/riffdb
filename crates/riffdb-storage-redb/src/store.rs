@@ -7,7 +7,7 @@ mod initialization;
 pub use initialization::CATALOG_V3_LEG;
 pub(crate) use initialization::ProvenEmptyInitializationV1;
 #[cfg(any(test, feature = "test-fixtures"))]
-pub use initialization::creation_catalog_digest;
+pub use initialization::{creation_catalog_digest, fixture_store_instance_id};
 
 mod read_census;
 
@@ -173,7 +173,7 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{
     AdministrationSequence, CommitSequence, DatabaseId, DualFrontier, EmbeddingMetadata,
-    IndexEpoch, IndexId, OwnedCapacitySharedV1, SchemaHash,
+    IndexEpoch, IndexId, OwnedCapacitySharedV1, SchemaHash, StoreInstanceId,
 };
 
 use crate::codec::{

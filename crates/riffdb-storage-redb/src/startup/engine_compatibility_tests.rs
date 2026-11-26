@@ -165,6 +165,7 @@ pub(crate) fn stamp_engine42_fixture_to_epoch2(directory: &Path) {
 
 // req: REC-001, REC-002, REC-005, REC-006
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn genuine_engine_42_source_and_backup_reopen_with_the_complete_native_validator() {
     use riffdb_storage_api::{
         OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort, OfflineRestoreResultV1,
@@ -203,6 +204,7 @@ fn genuine_engine_42_source_and_backup_reopen_with_the_complete_native_validator
 
 // req: REC-001, REC-002, REC-005, REC-006, REC-007, REC-008
 #[test]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn genuine_engine_42_commands_preserve_exact_outcomes_through_current_open_scrub_and_restore() {
     use riffdb_storage_api::{
         AuthoritativePointReader, OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort,

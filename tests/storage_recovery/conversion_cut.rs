@@ -264,6 +264,7 @@ fn prepare_only(config: &Path) {
 /// daemon then opens the store; every kept row is unchanged; a rerun
 /// reports the same conversion and changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn the_host_converts_stores_each_pinned_binary_wrote() {
     for pinned in [Pinned::V025, Pinned::PreviousMain] {
         let fixture = written_by(pinned, 20).await;
@@ -299,6 +300,7 @@ async fn the_host_converts_stores_each_pinned_binary_wrote() {
 /// in reverse order and converts it, and completes a cut store, ending in
 /// the same converted store as an uninterrupted run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn marker_and_cut_process_cuts_rerun_to_the_same_converted_store() {
     const CUTS: [&str; 10] = [
         "marker-saved",
@@ -442,6 +444,7 @@ async fn marker_and_cut_process_cuts_rerun_to_the_same_converted_store() {
 /// retirement record and counts equal the real run's, the original's
 /// markers and logical content are unchanged, and the copy is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn the_dry_run_predicts_the_real_runs_records() {
     for killed in [false, true] {
         let fixture = written_and_stopped(Pinned::V025, 20, killed).await;
@@ -635,6 +638,7 @@ async fn written_with_sagas(sagas: u64) -> Fixture {
 /// or listed as underivable, and no `.sagalog` remains. A rerun converts no
 /// row twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
     use riffdb_types::{SagaRowFormatV1, StepAuthorityPinV1};
     const SAGAS: u64 = 3;
@@ -703,6 +707,7 @@ async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
 /// completes it to the same converted store as an uninterrupted run, with no
 /// `.sagalog` left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn saga_batch_process_cuts_rerun_to_the_same_converted_store() {
     use riffdb_types::SagaRowFormatV1;
     // Above one batch of 64 rows: two batch commits.
@@ -836,6 +841,7 @@ async fn saga_batch_process_cuts_rerun_to_the_same_converted_store() {
 /// unchanged; both pinned binaries still refuse it, and once the directory is
 /// writable again one rerun completes the conversion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_restore_failing_between_its_steps_is_reported_partly_converted() {
     use std::os::unix::fs::PermissionsExt as _;
     for pinned in [Pinned::V025, Pinned::PreviousMain] {

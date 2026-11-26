@@ -35,11 +35,10 @@ pub(crate) use riffdb_policy::{
 };
 pub(crate) use riffdb_storage_api::{
     ActiveCatalogPointerV1, AuditPrincipalV1, AuthoritativePointReader, CatalogActivationIntentV1,
-    CatalogActivationResult, CatalogAdministrationRepository, DatabaseInitializationPort,
-    EvidencePageLimit, ExecutablePlanRef, IdempotencyKeyDigest, ReadableCapabilityDigestInventory,
-    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
-    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession,
+    CatalogActivationResult, CatalogAdministrationRepository, EvidencePageLimit, ExecutablePlanRef,
+    IdempotencyKeyDigest, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
 };
 pub(crate) use riffdb_storage_redb::{
     RedbDormantPorts, RedbOperationalPorts, RedbStore, RedbTestController,

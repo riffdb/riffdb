@@ -117,7 +117,12 @@ fn genuine_empty_v3_has_writer5_real_next1_and_exact_ten_insert_activation() {
 fn fresh_fixture_refuses_existing_store_without_rewriting_its_bytes() {
     let root = crate::test_path::ScopedDirectory::new("native-existing-v2-not-fresh");
     let mut store = crate::RedbStore::open(root.join("database.redb")).unwrap();
-    DatabaseInitializationPort::initialize_database(&mut store, database()).unwrap();
+    DatabaseInitializationPort::initialize_database(
+        &mut store,
+        database(),
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
     let before = metadata(&store);
     assert!(
         matches!(store.initialize_projection_source_fixture(database()),Err(error) if error.kind()==StorageErrorKind::IncompatibleFormat)
