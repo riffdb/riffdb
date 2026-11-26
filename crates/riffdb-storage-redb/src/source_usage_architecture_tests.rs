@@ -920,6 +920,14 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "7a9f2279e82b8a7ed009d1fb6c566b34d42189c8b7184aa85b1f51c7b1fab90c",
     ),
     (
+        // The `V2ToV3` cut (WP-976): its one write transaction refuses
+        // unless the catalog is V2, every prior root matches the receipt and
+        // all four source tables are empty, then installs them empty with the
+        // source allocator at its initial value.
+        "native_source_fresh/cut.rs",
+        "5470b1f3fbed836e703f3b4aab6d7327a6de880fdfeddb654eecbf92d307498f",
+    ),
+    (
         "source_usage_fresh.rs",
         "e1b18a34c5c0475ddbcfbc05127abca37b639929adfdc3570b7a8cc20ecc637a",
     ),

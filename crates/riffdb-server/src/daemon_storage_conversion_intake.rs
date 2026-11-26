@@ -439,9 +439,12 @@ impl Run<'_> {
                 found @ (ConversionMarkerInventoryV1::PartlyRaised(_)
                 | ConversionMarkerInventoryV1::Raised(_)),
             ) => {
-                let catalog = store
-                    .conversion_catalog()
-                    .map_err(|error| unprepared("marker", error))?;
+                // The markers were changed by an earlier run, and its cut may
+                // have committed: a failure here leaves the store partly
+                // converted, never "no marker was changed".
+                let catalog = store.conversion_catalog().map_err(|error| {
+                    self.interrupted("marker", CATALOG_CONVERSION, fault(&error), false)
+                })?;
                 match (catalog, found) {
                     (ConversionCatalogV1::V3, ConversionMarkerInventoryV1::Raised(_)) => {
                         return self.after_cut(store, None);
@@ -515,7 +518,7 @@ impl Run<'_> {
         // Decision 12: the retirement, after (vi), with the receipt join
         // repeated against the maintenance store.
         match store
-            .retire_converted_promotion(self.options.accept_missing_promotion_receipt)
+            .retire_converted_promotion(self.options.accept_missing_promotion_receipt, &edge)
             .map_err(|error| unprepared("promotion_retirement", error))?
         {
             Ok(_) => edge("promotion-retired"),

@@ -284,23 +284,31 @@ or 2). It refuses every other inventory, including epoch 2 writer 3, as
    marker file;
 6. rewrites every saga row in the V2 layout, pinning each committed step to
    the capability that ran it, or listing it as underivable when no evidence
-   names one. It then deletes any `.sagalog`;
+   names one. Rows are read, converted and committed in batches of at most
+   64, each batch its own transaction. It then deletes any `.sagalog`;
 7. validates the converted store at and above the cut. A promoted store's
    promotion is then retired, with its receipt joined, or recorded as absent
-   under `--accept-missing-promotion-receipt`.
+   under `--accept-missing-promotion-receipt`. A promotion retired as absent
+   also gets the receipt-loss acknowledgement in the backup root; a rerun
+   writes it if a crash came between the two.
 
 Each state up to step 3 is one the binary that wrote the store still opens
-and serves. From step 4 on, no earlier binary opens the store, and neither
-does this release's daemon. The run then prints:
+and serves. From step 4 on, no earlier binary serves the store, and neither
+does this release's daemon. A main build refuses it at its format preflight
+before opening the database. v0.2.5 first opens the database file to prove
+no other process holds it, which may repair the engine's allocator state,
+and then refuses at its format preflight; it changes no row. The run then prints:
 
 ```text
 {"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"raised","conversions":[{"name":"catalog-v3","outcome":"converted"}]}
 ```
 
 A failure or rerun refusal before the cut restores the saved original
-markers in reverse order and deletes the saved file. After the cut, a rerun
-repeats steps 6 and 7, skipping rows already converted, and never allocates
-twice. After the cut, a promotion receipt that has vanished or contradicts
+markers in reverse order and deletes the saved file. After a crash before
+the cut, a rerun first restores the saved markers the same way, then runs
+the conversion again from step 1. After the cut, a rerun repairs the
+engine if the crash left it to repair, then repeats steps 6 and 7, skipping
+rows already converted, and never allocates twice. After the cut, a promotion receipt that has vanished or contradicts
 the store is refused as `promotion_receipt_missing` or
 `promotion_receipt_contradicts`. The refusal states that the cut has
 committed and that the backup taken with the old binary is the only way
@@ -376,8 +384,9 @@ given twice or after the start arguments, or `--dry-run` without a
 directory) exits with status 2. A stop during preparation or validation reads
 `... phase=prepare|validate conversion=catalog-v3 class=<class>; no marker was
 changed ...`, and the same command completes it. A stop from the marker
-change on reads `... the store is partly converted: run the same command
-again to complete it`, and names its phase, for example `validate_converted`.
+change on, including a rerun that cannot yet read the cut store, reads
+`... the store is partly converted: run the same command again to complete
+it`, and names its phase, for example `marker` or `validate_converted`.
 
 Run the host only while every daemon of the node is stopped. A daemon that
 is starting reconciles a pending follower attachment intent (reading the

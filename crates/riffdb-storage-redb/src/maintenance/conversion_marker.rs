@@ -142,9 +142,18 @@ impl ConversionStoreV1<'_> {
         if length > DURABLE_FORMAT_MARKER_V1_BYTES as u64 {
             return Ok(Some(Vec::new()));
         }
-        let mut file = self.parent.open_file(&name)?;
+        // The read is bounded too, so a file that grew since its length was
+        // taken is still never read whole; one byte over the bound marks it.
+        let file = self.parent.open_file(&name)?;
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut file, &mut bytes).map_err(io_unavailable)?;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, DURABLE_FORMAT_MARKER_V1_BYTES as u64 + 1),
+            &mut bytes,
+        )
+        .map_err(io_unavailable)?;
+        if bytes.len() > DURABLE_FORMAT_MARKER_V1_BYTES {
+            return Ok(Some(Vec::new()));
+        }
         Ok(Some(bytes))
     }
 

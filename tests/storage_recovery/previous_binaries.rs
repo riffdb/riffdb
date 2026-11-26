@@ -598,3 +598,62 @@ pub(crate) async fn served(client: &mut RiffDbClient, operator: &Operator) -> Se
         events,
     }
 }
+
+/// The organization and fiscal year of the workload's one budget, which
+/// partition its `BudgetAllocated` events.
+pub(crate) const fn workload_budget() -> ([u8; 16], i64) {
+    (ORGANIZATION_ID, FISCAL_YEAR)
+}
+
+/// As [`bootstrap`], and returns the descriptor of the budget contract it
+/// deployed, which a reactive module publication selects.
+pub(crate) async fn bootstrap_with_descriptor(
+    client: &mut RiffDbClient,
+    scratch: &Path,
+) -> (Operator, v1::ContractDescriptor) {
+    use v1::capability_permission::Permission;
+    let scoped = |stable_id| v1::LineageScopedStableId {
+        contract_lineage: CONTRACT_LINEAGE.to_owned(),
+        stable_id,
+    };
+    let operator = bootstrap_capability(
+        client,
+        scratch,
+        "conversion-intake-operator",
+        "replication-process-test",
+        vec![
+            Permission::DeployContract(v1::Unit {}),
+            Permission::InvokeCommand(scoped(1)),
+            Permission::InvokeCommand(scoped(2)),
+            Permission::ReadEntity(scoped(1)),
+            Permission::ReadCommit(v1::Unit {}),
+            Permission::ReadHealth(v1::Unit {}),
+            Permission::AdministerCapabilities(v1::Unit {}),
+        ],
+        vec![v1::EntityFieldVisibility {
+            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+            entity_type_id: 1,
+            field_ids: vec![1, 2, 3, 4, 5],
+            secret_field_ids: Vec::new(),
+        }],
+    )
+    .await;
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id(),
+                source: BUDGET_CONTRACT.to_owned(),
+                expected_active_version: None,
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: None,
+            },
+            &operator.metadata,
+        )
+        .await
+        .expect("deploy the budget contract");
+    let Some(v1::deploy_contract_response::Result::Activated(descriptor)) = deployed.result else {
+        panic!("the budget contract activates: {deployed:?}");
+    };
+    (operator, descriptor)
+}

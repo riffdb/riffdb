@@ -352,18 +352,22 @@ thread_local! {
 /// chain. Entered only by the stopped-node conversion's own steps, which
 /// separately bind the row below the cut to the fact's predecessor tail.
 /// Everywhere else a row below the minimum resume point stays corruption.
-pub(crate) struct ConvertedPredecessorRowsScopeV1(());
+/// Leaving a scope restores the value it found, so nested scopes compose.
+pub(crate) struct ConvertedPredecessorRowsScopeV1 {
+    previous: bool,
+}
 
 impl ConvertedPredecessorRowsScopeV1 {
     pub(crate) fn enter() -> Self {
-        CONVERTED_PREDECESSOR_ROWS.with(|scope| scope.set(true));
-        Self(())
+        Self {
+            previous: CONVERTED_PREDECESSOR_ROWS.with(|scope| scope.replace(true)),
+        }
     }
 }
 
 impl Drop for ConvertedPredecessorRowsScopeV1 {
     fn drop(&mut self) {
-        CONVERTED_PREDECESSOR_ROWS.with(|scope| scope.set(false));
+        CONVERTED_PREDECESSOR_ROWS.with(|scope| scope.set(self.previous));
     }
 }
 

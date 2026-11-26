@@ -205,9 +205,11 @@ pub fn encode_saga_row_for_conversion(
 /// directory. Idempotent; the conversion runs it after every row is V2.
 pub fn remove_legacy_saga_log(database_path: &Path) -> Result<(), StorageError> {
     let path = crate::saga::saga_wal_path(database_path);
+    // A removal a crash interrupted before its directory sync is synced by
+    // the rerun, which finds the file already gone.
     match std::fs::remove_file(&path) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     }
     let parent = path

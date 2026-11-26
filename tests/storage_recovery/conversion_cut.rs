@@ -71,6 +71,29 @@ fn copy_store(from: &Fixture, to: &Fixture) {
     }
 }
 
+/// The bytes of every store-owned file: the database and each sibling whose
+/// name extends it, directories included.
+fn store_bytes(database: &Path) -> u64 {
+    fn tree(path: &Path) -> u64 {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        if metadata.is_dir() {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|entry| tree(&entry.unwrap().path()))
+                .sum()
+        } else {
+            metadata.len()
+        }
+    }
+    let name = database.file_name().unwrap().to_str().unwrap();
+    fs::read_dir(database.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_str().unwrap().starts_with(name))
+        .map(|entry| tree(&entry.path()))
+        .sum()
+}
+
 fn marker_files(database: &Path) -> Vec<(String, Option<Vec<u8>>)> {
     [
         ".riffdb-format-v1",
@@ -172,12 +195,53 @@ fn assert_cut_rows(prepared: &LogicalContent, converted: &LogicalContent) {
     }
 }
 
-/// Every pinned binary and the release daemon refuse the converted store.
-fn assert_refused_by_every_binary(config: &Path) {
-    for pinned in [Pinned::V025, Pinned::PreviousMain] {
-        assert!(!start_refused(&pinned.binary(), config).is_empty());
+/// `binary` refuses the store at start-up and offers no upgrade. Every
+/// build after v0.2.5 names its durable-format preflight, which runs before
+/// any engine open, and changes no byte of the store. v0.2.5 logs the
+/// start-up failure without its reason; its maintenance owner opens the
+/// engine file read-write to prove no other process holds it before the
+/// format preflight runs, which may repair the engine's allocator state and
+/// rewrite its header, so for it the logical content is what stays unchanged.
+fn assert_format_refused(binary: &Path, config: &Path, database: &Path, names_reason: bool) {
+    let before = fs::read(database).unwrap();
+    let content = (!names_reason).then(|| host_cli::repaired_logical_content(database));
+    let text = start_refused(binary, config);
+    assert!(
+        text.contains("RDB-LOG-0004") && text.contains("\"cause\":\"startup\""),
+        "{}: {text}",
+        binary.display()
+    );
+    assert!(
+        !text.to_ascii_lowercase().contains("upgrade"),
+        "{}: {text}",
+        binary.display()
+    );
+    if let Some(content) = content {
+        assert!(
+            host_cli::repaired_logical_content(database) == content,
+            "{}",
+            binary.display()
+        );
+    } else {
+        assert!(
+            text.contains("RDB-FORMAT-0101: durable-format preflight failed before database open"),
+            "{}: {text}",
+            binary.display()
+        );
+        assert_eq!(fs::read(database).unwrap(), before, "{}", binary.display());
     }
-    assert!(!start_refused(Path::new(RIFFDBD), config).is_empty());
+}
+
+/// Both pinned binaries refuse the store at format preflight.
+fn assert_refused_by_pinned_binaries(config: &Path, database: &Path) {
+    assert_format_refused(&Pinned::V025.binary(), config, database, false);
+    assert_format_refused(&Pinned::PreviousMain.binary(), config, database, true);
+}
+
+/// Every pinned binary and the release daemon refuse the converted store.
+fn assert_refused_by_every_binary(config: &Path, database: &Path) {
+    assert_refused_by_pinned_binaries(config, database);
+    assert_format_refused(Path::new(RIFFDBD), config, database, true);
 }
 
 fn prepare_only(config: &Path) {
@@ -219,7 +283,7 @@ async fn the_host_converts_stores_each_pinned_binary_wrote() {
         assert!(!sibling(&database, ".sagalog").exists());
         let converted = logical_content(&database);
         assert_cut_rows(&prepared, &converted);
-        assert_refused_by_every_binary(&config);
+        assert_refused_by_every_binary(&config, &database);
 
         let rerun = convert(Path::new(RIFFDBD), &config, &[], &[]);
         assert_eq!(stdout(&rerun), CONVERTED, "{pinned:?}: {}", stderr(&rerun));
@@ -249,7 +313,14 @@ async fn marker_and_cut_process_cuts_rerun_to_the_same_converted_store() {
         "converted-validated",
     ];
     for pinned in [Pinned::V025, Pinned::PreviousMain] {
-        let written = written_by(pinned, 10).await;
+        let written = Fixture::new();
+        let mut daemon = start(&pinned.binary(), &written.config("primary"));
+        let mut client = written.client("primary").await;
+        let operator = bootstrap(&mut client, written.root()).await;
+        commit_workload(&mut client, &operator, 0, 10).await;
+        let served_before = previous_binaries::served(&mut client, &operator).await;
+        drop(client);
+        daemon.stop();
         let reference = Fixture::new();
         copy_store(&written, &reference);
         prepare_only(&reference.config("primary"));
@@ -276,13 +347,22 @@ async fn marker_and_cut_process_cuts_rerun_to_the_same_converted_store() {
                 "{pinned:?} {cut}: {}",
                 stderr(&output)
             );
-            if cut == "marker-saved" {
-                // Only the saved copy exists beside the unchanged markers.
+            let served = cut == "marker-saved";
+            if served {
+                // Only the saved copy exists beside the unchanged markers,
+                // and the writer starts and serves the store.
                 assert_eq!(&marker_files(&database)[..2], &original[..2]);
+                let mut daemon = start(&pinned.binary(), &config);
+                let mut client = fixture.client("primary").await;
+                assert_eq!(
+                    previous_binaries::served(&mut client, &operator).await,
+                    served_before,
+                    "{pinned:?}"
+                );
+                drop(client);
+                daemon.stop();
             } else {
-                for other in [Pinned::V025, Pinned::PreviousMain] {
-                    assert!(!start_refused(&other.binary(), &config).is_empty());
-                }
+                assert_refused_by_pinned_binaries(&config, &database);
             }
             let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
             assert_eq!(
@@ -296,7 +376,62 @@ async fn marker_and_cut_process_cuts_rerun_to_the_same_converted_store() {
                 converted_markers(),
                 "{pinned:?} {cut}"
             );
-            assert_eq!(logical_content(&database), expected, "{pinned:?} {cut}");
+            // The writer's own start appended its clean close, which the
+            // conversion then keeps; every other cut converts to the same rows.
+            if !served {
+                assert_eq!(logical_content(&database), expected, "{pinned:?} {cut}");
+            }
+        }
+
+        // A rerun after a crash on a raised catalog V2 store restores the
+        // saved markers in reverse order: cut at each restore edge, the store
+        // is still refused by both pinned binaries until the original v1 or v2
+        // marker is back, and the next rerun converts it.
+        for restore in ["marker-restored-v2", "marker-restored-v1"] {
+            let fixture = Fixture::new();
+            copy_store(&written, &fixture);
+            let database = fixture.database("primary");
+            let config = fixture.config("primary");
+            let original = marker_files(&database);
+            for cut in ["marker-raised", restore] {
+                let output = convert(
+                    Path::new(FIXTURE_HOST),
+                    &config,
+                    &[],
+                    &[
+                        ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+                        ("RIFFDB_TEST_CONVERSION_CUT", cut),
+                    ],
+                );
+                assert!(!output.status.success(), "{pinned:?} {cut}");
+            }
+            let found = marker_files(&database);
+            let fence = Some(conversion_v1_fence_marker().to_vec());
+            assert_eq!(found[2].1, original[0].1.clone().or(original[1].1.clone()));
+            match (pinned, restore) {
+                // v0.2.5's original is its v1 marker: the v2 marker goes
+                // first, then the v1 marker is rewritten.
+                (Pinned::V025, "marker-restored-v2") => {
+                    assert_eq!((&found[0].1, &found[1].1), (&fence, &None));
+                    assert_refused_by_pinned_binaries(&config, &database);
+                }
+                // A main build's original is its v2 marker: it is rewritten
+                // first, then the v1 fence goes.
+                (Pinned::PreviousMain, "marker-restored-v2") => {
+                    assert_eq!((&found[0].1, &found[1].1), (&fence, &original[1].1));
+                    assert_refused_by_pinned_binaries(&config, &database);
+                }
+                // Both original markers are back; the saved file still is.
+                (_, _) => assert_eq!(&found[..2], &original[..2]),
+            }
+            let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
+            assert_eq!(
+                stdout(&output),
+                CONVERTED,
+                "{pinned:?} {restore}: {}",
+                stderr(&output)
+            );
+            assert_eq!(logical_content(&database), expected, "{pinned:?} {restore}");
         }
     }
 }
@@ -327,9 +462,32 @@ async fn the_dry_run_predicts_the_real_runs_records() {
         assert_eq!(field(&predicted, "saga_rows"), "0", "{predicted}");
         assert!(field(&predicted, "final_bytes").parse::<u64>().unwrap() > 0);
 
+        let prepared = host_cli::repaired_logical_content(&database);
         let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
         assert_eq!(stdout(&output), CONVERTED, "{}", stderr(&output));
         let converted = logical_content(&database);
+        // The predicted counts and final size are the real run's: the
+        // registrations its cut removed, the saga rows it rewrote, and the
+        // bytes of every store-owned file it left.
+        let holds = |content: &LogicalContent| {
+            content
+                .get("replication_source_holds/v1")
+                .map_or(0, Vec::len)
+        };
+        let removed = holds(&prepared) - holds(&converted);
+        assert_eq!(
+            field(&predicted, "retired_registrations"),
+            removed.to_string()
+        );
+        assert_eq!(
+            field(&predicted, "saga_rows"),
+            rewritten_sagas(&prepared, &converted).to_string()
+        );
+        assert_eq!(
+            field(&predicted, "final_bytes"),
+            store_bytes(&database).to_string(),
+            "killed={killed}"
+        );
         let cut = field(&predicted, "cut_receipt");
         assert!(
             converted[HISTORY].iter().any(|(_, value)| {
@@ -344,6 +502,25 @@ async fn the_dry_run_predicts_the_real_runs_records() {
         }
         assert_eq!(logical_content(&database), converted);
     }
+}
+
+/// How many saga rows of `converted` are not byte-identical to `prepared`'s:
+/// the rows the conversion wrote.
+fn rewritten_sagas(prepared: &LogicalContent, converted: &LogicalContent) -> usize {
+    let table =
+        riffdb_storage_api::AuthoritativeNamespaceV1::ApplicationInstallationCampaigns.table();
+    let before: std::collections::BTreeMap<_, _> =
+        prepared.get(table).into_iter().flatten().cloned().collect();
+    let rows: std::collections::BTreeMap<_, _> = converted
+        .get(table)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    saga_rows(converted)
+        .keys()
+        .filter(|key| before.get(*key) != rows.get(*key))
+        .count()
 }
 
 /// The saga rows of `content`, decoded, by key: every campaign-table row
@@ -375,24 +552,14 @@ fn saga_rows(
         .collect()
 }
 
-// req: SGC-012, CVT-009
-/// Sagas the previous main build ran through its public API, held in its
-/// journal when it stopped, are carried by the conversion: step (ii) folds
-/// them into rows in the V1 layout, the dry run counts them, and after the
-/// cut every one is in the V2 layout with the same identity, status and
-/// ledger, each committed effectful step pinned to the capability that ran it
-/// or listed as underivable, and no `.sagalog` remains. A rerun converts no
-/// row twice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
+/// A store the previous main build wrote by running `sagas` checkout sagas
+/// through its public API to completion, then stopped cleanly.
+async fn written_with_sagas(sagas: u64) -> Fixture {
     use riffdb_client_rust::{
         ApplicationCommand, ApplicationValue, AttemptBudget, ClientSagaStatus,
     };
-    use riffdb_types::{SagaRowFormatV1, StepAuthorityPinV1};
     use std::collections::BTreeMap;
-    const SAGAS: u64 = 3;
     let one = || AttemptBudget::new(1).unwrap();
-
     let fixture = Fixture::new();
     let mut daemon = start(&Pinned::PreviousMain.binary(), &fixture.config("primary"));
     let mut client = fixture.client("primary").await;
@@ -421,11 +588,13 @@ async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
             .await
             .unwrap();
     }
-    for ordinal in 1..=SAGAS {
-        let saga_id =
-            riffdb_types::SagaId::from_unix_milliseconds_and_random(100, [ordinal as u8; 10])
-                .unwrap()
-                .to_string();
+    for ordinal in 1..=sagas {
+        let saga_id = riffdb_types::SagaId::from_unix_milliseconds_and_random(
+            100,
+            [(ordinal % 251) as u8; 10],
+        )
+        .unwrap()
+        .to_string();
         let input = BTreeMap::from([
             (
                 "idempotency_key".to_owned(),
@@ -454,7 +623,22 @@ async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
     drop(application);
     drop(client);
     daemon.stop();
+    fixture
+}
 
+// req: SGC-012, CVT-009
+/// Sagas the previous main build ran through its public API, held in its
+/// journal when it stopped, are carried by the conversion: step (ii) folds
+/// them into rows in the V1 layout, the dry run counts them, and after the
+/// cut every one is in the V2 layout with the same identity, status and
+/// ledger, each committed effectful step pinned to the capability that ran it
+/// or listed as underivable, and no `.sagalog` remains. A rerun converts no
+/// row twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
+    use riffdb_types::{SagaRowFormatV1, StepAuthorityPinV1};
+    const SAGAS: u64 = 3;
+    let fixture = written_with_sagas(SAGAS).await;
     let database = fixture.database("primary");
     let config = fixture.config("primary");
     prepare_only(&config);
@@ -501,9 +685,101 @@ async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
             );
         }
     }
-    assert_refused_by_every_binary(&config);
+    assert_refused_by_every_binary(&config, &database);
 
     let rerun = convert(Path::new(RIFFDBD), &config, &[], &[]);
     assert_eq!(stdout(&rerun), CONVERTED, "{}", stderr(&rerun));
     assert_eq!(logical_content(&database), content);
+}
+
+// req: SGC-012, CVT-010
+/// The saga rows convert in bounded batches, each its own commit. Cut
+/// before the first batch commits, between the two batch commits, after the
+/// second and before the legacy `.sagalog` is deleted, the store is already
+/// cut, so both pinned binaries refuse it at format preflight; after a cut
+/// between batches the first batch alone is in the V2 layout; and one rerun
+/// completes it to the same converted store as an uninterrupted run, with no
+/// `.sagalog` left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saga_batch_process_cuts_rerun_to_the_same_converted_store() {
+    use riffdb_types::SagaRowFormatV1;
+    // Above one batch of 64 rows: two batch commits.
+    const SAGAS: u64 = 70;
+    const BATCH: usize = 64;
+    let written = written_with_sagas(SAGAS).await;
+    prepare_only(&written.config("primary"));
+    let prepared = logical_content(&written.database("primary"));
+    // No pinned binary leaves a `.sagalog`, which only earlier main builds
+    // wrote. One is laid beside the prepared store in that layout, a frame
+    // per saga holding the row it already folded, so the deletion after the
+    // batches has a file to delete.
+    let table =
+        riffdb_storage_api::AuthoritativeNamespaceV1::ApplicationInstallationCampaigns.table();
+    let rows: std::collections::BTreeMap<_, _> =
+        prepared.get(table).into_iter().flatten().cloned().collect();
+    let mut log = Vec::new();
+    for key in saga_rows(&prepared).keys() {
+        let payload = &rows[key];
+        log.extend_from_slice(b"RDBSAGA1");
+        log.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        log.extend_from_slice(
+            riffdb_types::hash(riffdb_types::HashDomain::CanonicalValue, payload).as_bytes(),
+        );
+        log.extend_from_slice(payload);
+    }
+    fs::write(sibling(&written.database("primary"), ".sagalog"), log).unwrap();
+    let reference = Fixture::new();
+    copy_store(&written, &reference);
+    let output = convert(Path::new(RIFFDBD), &reference.config("primary"), &[], &[]);
+    assert_eq!(stdout(&output), CONVERTED, "{}", stderr(&output));
+    let expected = logical_content(&reference.database("primary"));
+    assert_eq!(rewritten_sagas(&prepared, &expected), SAGAS as usize);
+
+    for cut in [
+        "sagas-staged",
+        "sagas-committed",
+        "sagas-staged#2",
+        "sagas-committed#2",
+        "sagas-folded",
+    ] {
+        let fixture = Fixture::new();
+        copy_store(&written, &fixture);
+        let database = fixture.database("primary");
+        let config = fixture.config("primary");
+        let output = convert(
+            Path::new(FIXTURE_HOST),
+            &config,
+            &[],
+            &[
+                ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+                ("RIFFDB_TEST_CONVERSION_CUT", cut),
+            ],
+        );
+        assert!(
+            !output.status.success() && stdout(&output).is_empty(),
+            "{cut}: {}",
+            stderr(&output)
+        );
+        let v2 = |database: &Path| {
+            saga_rows(&host_cli::repaired_logical_content(database))
+                .values()
+                .filter(|saga| saga.row_format() == SagaRowFormatV1::V2)
+                .count()
+        };
+        let converted = match cut {
+            "sagas-staged" => 0,
+            "sagas-committed" | "sagas-staged#2" => BATCH,
+            _ => SAGAS as usize,
+        };
+        assert_eq!(v2(&database), converted, "{cut}");
+        if cut == "sagas-folded" {
+            assert!(sibling(&database, ".sagalog").exists(), "{cut}");
+        }
+        assert_refused_by_pinned_binaries(&config, &database);
+
+        let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
+        assert_eq!(stdout(&output), CONVERTED, "{cut}: {}", stderr(&output));
+        assert!(!sibling(&database, ".sagalog").exists(), "{cut}");
+        assert_eq!(logical_content(&database), expected, "{cut}");
+    }
 }

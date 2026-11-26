@@ -14,6 +14,7 @@
 use super::*;
 use crate::error::transaction_error;
 use redb::ReadableTable as _;
+use riffdb_types::SchemaHash;
 
 /// Inputs of one cut read from the held catalog V2 store.
 pub(crate) struct CutPredecessorV1 {
@@ -36,6 +37,7 @@ pub(crate) struct StagedCutV1 {
 
 fn cut_parts(
     predecessor: &CutPredecessorV1,
+    target_registry_digest: SchemaHash,
 ) -> Result<NativeCatalogTransitionPartsV1, StorageError> {
     let history = predecessor.history;
     let lineage = history.lineage();
@@ -66,7 +68,7 @@ fn cut_parts(
         administration_sequence: administration,
         publication_binding: binding,
         target_catalog_digest: AuthoritativeStateCatalogV3.digest(),
-        target_registry_digest: current_record_registry_digest(),
+        target_registry_digest,
         initial_source_allocator: ProjectionCheckpointOrdinalAllocatorV1::initial(
             lineage.history_incarnation(),
         )
@@ -86,13 +88,15 @@ fn cut_parts(
     })
 }
 
-/// Builds the cut fact and receipt for `predecessor`. Pure: nothing is read
-/// or written here.
+/// Builds the cut fact and receipt for `predecessor`, naming
+/// `target_registry_digest` (the binary's current record registry in the
+/// cut itself). Pure: nothing is read or written here.
 pub(crate) fn stage_v2_to_v3_cut(
     predecessor: &CutPredecessorV1,
+    target_registry_digest: SchemaHash,
     budget: &riffdb_types::ProjectionSourceWorkingBudgetV1,
 ) -> Result<StagedCutV1, StorageError> {
-    let parts = cut_parts(predecessor)?;
+    let parts = cut_parts(predecessor, target_registry_digest)?;
     let lineage = ChangelogLineageV3::new_with_catalog(
         parts.database_id,
         parts.publication_binding.history_incarnation,
@@ -284,6 +288,7 @@ pub(crate) fn commit_v2_to_v3_cut(
             original_admission,
             legacy_controls,
         },
+        current_record_registry_digest(),
         &budget,
     )?;
     let (allocated, physical_next) = decode_changelog_transaction_allocator_v3(&physical)
@@ -302,6 +307,9 @@ pub(crate) fn commit_v2_to_v3_cut(
         }
     }
     edge("cut-preflight");
+    // The cut installs the four source tables empty, with the allocator at
+    // its initial value: a catalog V2 store holds no source row, and one found
+    // here refuses before anything is written.
     for source in [
         AuthoritativeNamespaceV3::ProjectionSourceRows,
         AuthoritativeNamespaceV3::ProjectionSourceObjects,
@@ -309,7 +317,10 @@ pub(crate) fn commit_v2_to_v3_cut(
         AuthoritativeNamespaceV3::ProjectionSourceMaintenance,
     ] {
         let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(source.table());
-        transaction.open_table(definition).map_err(table_error)?;
+        let table = transaction.open_table(definition).map_err(table_error)?;
+        if !redb::ReadableTableMetadata::is_empty(&table).map_err(precommit_storage_error)? {
+            return Err(value_error(()));
+        }
     }
     for mutation in staged.receipt.mutations() {
         crate::changelog_v3_write::apply_mutation(&transaction, mutation)?;
@@ -542,7 +553,7 @@ pub(crate) fn read_cut_predecessor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use riffdb_types::{CommitSequence, DatabaseId, SchemaHash};
+    use riffdb_types::{CommitSequence, DatabaseId};
 
     fn predecessor() -> CutPredecessorV1 {
         let database = DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap();
@@ -590,7 +601,10 @@ mod tests {
     #[test]
     fn the_cut_fact_and_receipt_match_their_frozen_vectors() {
         let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
-        let staged = stage_v2_to_v3_cut(&predecessor(), &budget).unwrap();
+        // A fixed target registry, as the transition codec vectors use, so
+        // the vector does not move with the binary's record registry.
+        let staged =
+            stage_v2_to_v3_cut(&predecessor(), SchemaHash::from_bytes([7; 32]), &budget).unwrap();
         let receipt = staged.receipt.encode().unwrap();
         let fact = staged
             .receipt

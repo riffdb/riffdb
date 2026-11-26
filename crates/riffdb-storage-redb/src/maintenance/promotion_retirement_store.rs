@@ -243,8 +243,6 @@ pub(in crate::maintenance) fn commit_promotion_retirement(
     Ok((retirement, PromotionRetirementOutcomeV1::Retired))
 }
 
-impl RedbMaintenanceStorage {}
-
 /// What the pre-cut promotion step of ADR-0384's conversion found.
 pub enum PreparedPromotionConversionV1 {
     /// No database exists, the store is an attached follower, or its lineage

@@ -476,10 +476,32 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
     };
     let predicted = retirement(&report);
     assert_ne!(predicted, "null", "{report}");
-    // PRT-007: the real run retires the promotion as the dry run predicted,
-    // and a rerun of the converted store, which no longer needs the
-    // acceptance, finds the same retirement and changes nothing.
+    // PRT-006, PRT-007: the real run is cut right after the retirement
+    // commits, before the receipt-loss acknowledgement is written; the crash
+    // leaves the engine to repair. Running the same command again repairs it,
+    // keeps the committed retirement and writes the acknowledgement the
+    // retirement's accepted-missing evidence requires.
+    let acknowledgement = fixture
+        .root()
+        .join("follower-backups/.maintenance/promotion-receipt-loss-acknowledgement.v1");
+    let output = convert(
+        Path::new(RIFFDBD),
+        &fixture.config("follower"),
+        &[accept, OsStr::new("--mode"), OsStr::new("follower")],
+        &[("RIFFDB_PROMOTION_RETIREMENT_CRASH_EDGE", "committed")],
+    );
+    assert!(
+        !output.status.success() && stdout(&output).is_empty(),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!acknowledgement.exists());
     assert_converted(&host(&fixture.config("follower"), &[accept]));
+    let acknowledged = fs::read(&acknowledgement).unwrap();
+    assert_eq!(&acknowledged[..9], b"RIFF_PRA1");
+    // The real run retired the promotion as the dry run predicted, and a
+    // rerun of the converted store, which no longer needs the acceptance,
+    // finds the same retirement and acknowledgement and changes nothing.
     let follower = fixture.database("follower");
     let converted = repaired_logical_content(&follower);
     assert_converted(&host(&fixture.config("follower"), &[]));
@@ -488,6 +510,7 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
         predicted
     );
     assert!(converted == repaired_logical_content(&follower));
+    assert_eq!(fs::read(&acknowledgement).unwrap(), acknowledged);
 }
 
 // req: REC-001

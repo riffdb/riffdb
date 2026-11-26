@@ -181,6 +181,11 @@ name = "conversion_cut"
 path = "../../tests/storage_recovery/conversion_cut.rs"
 required-features = ["test-fixtures"]
 
+[[test]]
+name = "conversion_classes"
+path = "../../tests/storage_recovery/conversion_classes.rs"
+required-features = ["test-fixtures"]
+
 [[bin]]
 name = "riffdbd"
 path = "src/main.rs"
