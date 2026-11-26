@@ -10,7 +10,7 @@ use riffdb_service::RiffDbService;
 use riffdb_types::{DatabaseAlias, MAX_DATABASES_PER_PROCESS, Timestamp};
 use tokio::task::JoinHandle as TokioJoinHandle;
 
-use crate::config::{DatabaseConfig, ServerConfig, ServerMode};
+use crate::config::{DatabaseConfig, ServerConfig, ServerConfigError, ServerMode};
 use crate::daemon::{
     DaemonError, GenerationInputs, InitialDatabaseAction, MultiDatabaseEvent, MultiDatabaseGraph,
     TransportFileIdentity, build_info, incomplete_contract_migration, initial_database_action,
@@ -49,6 +49,12 @@ pub(crate) enum InventoryReloadError {
     RouteMutationFailed,
     /// Graceful close of a deprovisioned database graph failed.
     DeprovisionFailed,
+    /// Another `riffdbd` owns the data directory of an added database.
+    DataDirectoryInUse,
+    /// The role state beside an added database was not written for its store.
+    RoleStateOfAnotherStore,
+    /// A primary role state is beside an added database whose store is not.
+    RoleStateWithoutStore,
 }
 
 impl InventoryReloadError {
@@ -64,6 +70,20 @@ impl InventoryReloadError {
             Self::ProvisioningFailed => "provisioning_failed",
             Self::RouteMutationFailed => "route_mutation_failed",
             Self::DeprovisionFailed => "deprovision_failed",
+            Self::DataDirectoryInUse => "data_directory_in_use",
+            Self::RoleStateOfAnotherStore => "role_state_of_another_store",
+            Self::RoleStateWithoutStore => "role_state_without_store",
+        }
+    }
+
+    /// The reload refusal for a data-directory ownership or role-state
+    /// binding failure; any other role-state failure is a refused document.
+    fn from_ownership(error: &ServerConfigError) -> Self {
+        match error {
+            ServerConfigError::DataDirectoryInUse { .. } => Self::DataDirectoryInUse,
+            ServerConfigError::RoleStateOfAnotherStore { .. } => Self::RoleStateOfAnotherStore,
+            ServerConfigError::RoleStateWithoutStore { .. } => Self::RoleStateWithoutStore,
+            _ => Self::ConfigParse,
         }
     }
 }
@@ -204,6 +224,32 @@ pub(crate) async fn reconcile_multi_database_inventory(
     event_sender: &tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
     recovery: MaintenanceRecoveryController,
 ) -> Result<InventoryReconciliationSummary, InventoryReloadError> {
+    // An added database joins the process's owned data directories, and every
+    // role state is read once under those locks and applied, with an added
+    // database's bound to its store, exactly as at startup (`ADR-0353`). The
+    // claims are released below unless the added databases are installed.
+    let added: BTreeSet<DatabaseAlias> = candidate_config
+        .databases()
+        .iter()
+        .map(|db| db.alias().clone())
+        .filter(|alias| {
+            !current_config
+                .databases()
+                .iter()
+                .any(|db| db.alias() == alias)
+        })
+        .collect();
+    let current_directory =
+        std::env::current_dir().map_err(|_| InventoryReloadError::ProvisioningFailed)?;
+    let (candidate_config, claims) = tokio::task::spawn_blocking(move || {
+        let mut candidate = candidate_config;
+        crate::data_directory::own_and_bind_for_reload(&mut candidate, &added, &current_directory)
+            .map(|claims| (candidate, claims))
+    })
+    .await
+    .map_err(|_| InventoryReloadError::ProvisioningFailed)?
+    .map_err(|error| InventoryReloadError::from_ownership(&error))?;
+
     validate_reload_compatibility(current_config, &candidate_config, graphs)?;
 
     let current_by_alias: BTreeMap<&DatabaseAlias, &DatabaseConfig> = current_config
@@ -233,13 +279,6 @@ pub(crate) async fn reconcile_multi_database_inventory(
         *current_config = candidate_config;
         return Ok(InventoryReconciliationSummary::default());
     }
-
-    // An added database joins the process's owned data directories, and its
-    // role state must be its store's, exactly as at startup (`ADR-0353`).
-    let current_directory =
-        std::env::current_dir().map_err(|_| InventoryReloadError::ProvisioningFailed)?;
-    crate::data_directory::claim_and_verify(added_configs.iter().copied(), &current_directory)
-        .map_err(|_| InventoryReloadError::ProvisioningFailed)?;
 
     // Phase 1: Open, validate, and build every newly added database graph before touching
     // any public route or deprovisioning any existing database.
@@ -294,7 +333,10 @@ pub(crate) async fn reconcile_multi_database_inventory(
     if remove_first {
         for alias in &removed_aliases {
             match deprovision_database_alias(alias, routes, hosted_mcp, hosted_http, graphs).await {
-                Ok(()) => removed_before_add.push(alias.clone()),
+                Ok(()) => {
+                    crate::data_directory::release(alias);
+                    removed_before_add.push(alias.clone());
+                }
                 Err(err) => {
                     removed_before_add.push(alias.clone());
                     deprovision_error = Some(err);
@@ -341,14 +383,15 @@ pub(crate) async fn reconcile_multi_database_inventory(
 
     if !remove_first {
         for alias in &removed_aliases {
-            if let Err(err) =
-                deprovision_database_alias(alias, routes, hosted_mcp, hosted_http, graphs).await
-            {
-                deprovision_error = Some(err);
+            match deprovision_database_alias(alias, routes, hosted_mcp, hosted_http, graphs).await {
+                Ok(()) => crate::data_directory::release(alias),
+                Err(err) => deprovision_error = Some(err),
             }
         }
     }
 
+    // The added databases are installed: they hold their directories now.
+    claims.keep();
     *current_config = candidate_config;
     if let Some(err) = deprovision_error {
         return Err(err);

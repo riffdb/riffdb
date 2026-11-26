@@ -822,7 +822,7 @@ impl ServerConfig {
             server.logging,
             telemetry_signals.logs.is_some(),
         )?;
-        let mut config = Self {
+        let config = Self {
             logging,
             telemetry_signals,
             config_file_path: config_path,
@@ -844,10 +844,8 @@ impl ServerConfig {
             redb_commit_profile,
         };
         config.validate_disjoint_paths(current_directory)?;
-        crate::replication_role_state::apply_persisted_role_overrides(
-            &mut config,
-            current_directory,
-        )?;
+        // Persisted role states are read and applied only by the daemon, once,
+        // after it owns the data directories (`crate::data_directory`).
         Ok(config)
     }
 
@@ -2162,8 +2160,14 @@ pub(crate) enum ServerConfigError {
         alias: DatabaseAlias,
     },
     /// The runtime role state beside this database was not written for its
-    /// store: it names another database, or there is no store to bind it to.
+    /// store: it names another database, or the store's identity cannot be
+    /// read.
     RoleStateOfAnotherStore {
+        alias: DatabaseAlias,
+    },
+    /// A primary or demoted-standby role state is beside this database but
+    /// its store is not: starting would create a new database under it.
+    RoleStateWithoutStore {
         alias: DatabaseAlias,
     },
 }
@@ -2176,6 +2180,7 @@ impl ServerConfigError {
         match self {
             Self::DataDirectoryInUse { .. } => Some("data_directory_in_use"),
             Self::RoleStateOfAnotherStore { .. } => Some("role_state_of_another_store"),
+            Self::RoleStateWithoutStore { .. } => Some("role_state_without_store"),
             _ => None,
         }
     }
@@ -2241,6 +2246,12 @@ impl fmt::Display for ServerConfigError {
                 return write!(
                     formatter,
                     "the replication role state beside database '{alias}' was not written for that store; keep one store per data directory and remove a role state copied from another store"
+                );
+            }
+            Self::RoleStateWithoutStore { alias } => {
+                return write!(
+                    formatter,
+                    "the replication role state beside database '{alias}' records a primary store that is not there; restore that store, or remove the role state to start a new database"
                 );
             }
         })

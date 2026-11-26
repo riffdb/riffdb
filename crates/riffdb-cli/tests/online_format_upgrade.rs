@@ -899,42 +899,49 @@ fn active_and_sibling_database_online_upgrade_stages_are_not_destroyed_by_cleanu
     let bins = Binaries::resolve(work)?;
     let certs = TlsMaterial::copy_from_fixtures(work)?;
 
-    let setup_shared_primary = |name: &str,
-                                db_file: &str|
-     -> TestResult<(
-        DaemonProcess,
-        u32,
-        String,
-        PathBuf,
-        PathBuf,
-        PathBuf,
-        PathBuf,
-    )> {
-        let port = reserve_loopback_port()?;
-        let endpoint = format!("https://127.0.0.1:{port}");
-        let node_dir = work.join(name);
-        fs::create_dir_all(&node_dir)?;
-        fs::set_permissions(&node_dir, fs::Permissions::from_mode(0o700))?;
-        let cap_keys = node_dir.join("capability.keys");
-        let idem_keys = node_dir.join("idempotency.keys");
-        write_mode_0600(&cap_keys, CAPABILITY_KEYS)?;
-        write_mode_0600(&idem_keys, IDEMPOTENCY_KEYS)?;
-        let backups = node_dir.join("backups");
-        let projections = node_dir.join("projections");
+    // One daemon serves both databases from one shared data directory, the
+    // only way two stores share one (`ADR-0353` decision 4): `alpha.redb` as
+    // `alpha` and `beta.redb` as `default`. Only the `default` database's
+    // online upgrade completes here; `alpha`'s stays active, paused at its
+    // candidate, while `beta`'s cleanup sweeps the directory around it.
+    let shared_data_dir = work.join("shared-data");
+    let server_dir = work.join("server");
+    for dir in [&shared_data_dir, &server_dir] {
+        fs::create_dir_all(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let cap_keys = server_dir.join("capability.keys");
+    let idem_keys = server_dir.join("idempotency.keys");
+    write_mode_0600(&cap_keys, CAPABILITY_KEYS)?;
+    write_mode_0600(&idem_keys, IDEMPOTENCY_KEYS)?;
+    let port = reserve_loopback_port()?;
+    let endpoint = format!("https://127.0.0.1:{port}");
+    let alpha_db = shared_data_dir.join("alpha.redb");
+    let beta_db = shared_data_dir.join("beta.redb");
+    let mut sections = String::new();
+    for (alias, db_path) in [("alpha", &alpha_db), ("default", &beta_db)] {
+        let backups = server_dir.join(format!("{alias}-backups"));
+        let projections = server_dir.join(format!("{alias}-projections"));
         for dir in [&backups, &projections] {
             fs::create_dir_all(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
-        // Each daemon owns its own data directory (`ADR-0353` decision 4).
-        let data_dir = work.join(format!("{name}-data"));
-        fs::create_dir_all(&data_dir)?;
-        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
-        let db_path = data_dir.join(db_file);
-        let cfg = node_dir.join("server.toml");
-        let body = format!(
-            r#"[server]
-database = {db:?}
+        sections.push_str(&format!(
+            r#"
+[databases.{alias}]
+path = {db:?}
+backup_root = {backups:?}
+projections_root = {projections:?}
 environment = "development"
+"#,
+            db = path_str(db_path)?,
+            backups = path_str(&backups)?,
+            projections = path_str(&projections)?,
+        ));
+    }
+    let cfg = server_dir.join("server.toml");
+    let body = format!(
+        r#"[server]
 audience = {SERVER_AUDIENCE:?}
 capability_keys = {cap:?}
 idempotency_keys = {idem:?}
@@ -945,64 +952,65 @@ listen = "127.0.0.1:{port}"
 public_endpoint = "https://127.0.0.1:{port}"
 certificate_chain = {cert:?}
 private_key = {key:?}
+{sections}"#,
+        cap = path_str(&cap_keys)?,
+        idem = path_str(&idem_keys)?,
+        cert = path_str(&certs.server_pem)?,
+        key = path_str(&certs.server_key)?,
+    );
+    write_mode_0600(&cfg, body.as_bytes())?;
 
-[maintenance]
-backup_root = {backups:?}
-projections_root = {projections:?}
-"#,
-            db = path_str(&db_path)?,
-            cap = path_str(&cap_keys)?,
-            idem = path_str(&idem_keys)?,
-            cert = path_str(&certs.server_pem)?,
-            key = path_str(&certs.server_key)?,
-            backups = path_str(&backups)?,
-            projections = path_str(&projections)?,
-        );
-        write_mode_0600(&cfg, body.as_bytes())?;
+    let mut daemon = DaemonProcess::spawn(&bins.riffdbd, &cfg, None)?;
+    daemon.wait_ready()?;
+    let daemon_pid = daemon.pid().ok_or_else(|| err("missing primary pid"))?;
 
-        let mut daemon = DaemonProcess::spawn(&bins.riffdbd, &cfg, None)?;
-        daemon.wait_ready()?;
-        let pid = daemon.pid().ok_or_else(|| err("missing primary pid"))?;
-
+    // Each database gets its own administrator, contract, accounts and fence
+    // capability, with its CLI working files in its own directory.
+    let setup_database = |alias: &str| -> TestResult<(PathBuf, PathBuf, PathBuf)> {
+        let node_dir = work.join(alias);
+        fs::create_dir_all(&node_dir)?;
+        fs::set_permissions(&node_dir, fs::Permissions::from_mode(0o700))?;
         let admin_cred = node_dir.join("admin.credential");
-        bootstrap_admin(
+        bootstrap_admin_on(
             &bins.riffdb,
             &node_dir,
             &endpoint,
+            alias,
             &certs.ca_pem,
             &admin_cred,
         )?;
-
         let contract_file = node_dir.join("contract.riff");
         fs::write(&contract_file, CONTRACT_SOURCE)?;
-        let deploy = run_admin_cli_json(
+        let deploy = run_admin_cli_json_on(
             &bins.riffdb,
             &node_dir,
             &endpoint,
+            alias,
             &certs.ca_pem,
             &admin_cred,
             &["contract", "deploy", path_str(&contract_file)?],
         )?;
-        assert_eq!(deploy["ok"], true);
+        assert_eq!(deploy["ok"], true, "{deploy}");
         for idx in 1..=5_u64 {
-            execute_upsert(
+            execute_upsert_on(
                 &bins.riffdb,
                 &node_dir,
                 &endpoint,
+                alias,
                 &certs.ca_pem,
                 &admin_cred,
                 idx,
             )?;
         }
-
         let fence_cred = node_dir.join("fence.credential");
-        create_service_capability(
+        create_service_capability_on(
             &bins.riffdb,
             &node_dir,
             &endpoint,
+            alias,
             &certs.ca_pem,
             &admin_cred,
-            &format!("fence-{name}"),
+            &format!("fence-{alias}"),
             &[
                 json!({"type": "read_health"}),
                 json!({"type": "read_statistics"}),
@@ -1012,31 +1020,15 @@ projections_root = {projections:?}
             ],
             &fence_cred,
         )?;
-        Ok((daemon, pid, endpoint, cfg, db_path, admin_cred, fence_cred))
+        Ok((node_dir, admin_cred, fence_cred))
     };
-
-    let (
-        mut alpha_daemon,
-        alpha_pid,
-        alpha_endpoint,
-        alpha_cfg,
-        alpha_db,
-        alpha_admin_cred,
-        alpha_fence_cred,
-    ) = setup_shared_primary("alpha", "alpha.redb")?;
-    let (
-        mut beta_daemon,
-        beta_pid,
-        beta_endpoint,
-        beta_cfg,
-        beta_db,
-        beta_admin_cred,
-        beta_fence_cred,
-    ) = setup_shared_primary("beta", "beta.redb")?;
+    let (alpha_dir, alpha_admin_cred, alpha_fence_cred) = setup_database("alpha")?;
+    let (beta_dir, beta_admin_cred, beta_fence_cred) = setup_database("default")?;
 
     // Candidate wrapper for `alpha.redb` that pauses before emitting readiness until `release_flag`
     // appears, then `exec`s real `riffdbd` so its PID stays identical and `/proc/<pid>/cmdline`
-    // continuously carries `<stage_dir>/follower.toml`.
+    // continuously carries `<stage_dir>/follower.toml`. This test never releases it: the stage
+    // stays active, with a live `stage_pid`, for as long as it matters.
     let release_flag = work.join("release-alpha-stage.flag");
     let pausing_candidate = work.join("pausing-riffdbd.sh");
     let script = format!(
@@ -1061,7 +1053,7 @@ projections_root = {projections:?}
         }
     }
 
-    // Launch active online upgrade #1 on `alpha.redb`.
+    // Launch active online upgrade #1 on `alpha.redb`; it stays paused at its candidate.
     let active_alpha_cli = Command::new(&bins.riffdb)
         .current_dir(work)
         .env_remove("RIFFDB_CONFIG")
@@ -1072,13 +1064,13 @@ projections_root = {projections:?}
             "--output",
             "json",
             "--endpoint",
-            &alpha_endpoint,
+            &endpoint,
             "--tls-trust-root",
             path_str(&certs.ca_pem)?,
             "--tls-server-name",
             "127.0.0.1",
             "--database",
-            "default",
+            "alpha",
             "--credential-file",
             path_str(&alpha_fence_cred)?,
             "storage",
@@ -1089,9 +1081,7 @@ projections_root = {projections:?}
             "--candidate-binary",
             path_str(&pausing_candidate)?,
             "--server-config",
-            path_str(&alpha_cfg)?,
-            "--predecessor-pid",
-            &alpha_pid.to_string(),
+            path_str(&cfg)?,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1110,7 +1100,7 @@ projections_root = {projections:?}
             )));
         }
         let mut found = None;
-        for entry in fs::read_dir(alpha_db.parent().ok_or("alpha data directory")?)?.flatten() {
+        for entry in fs::read_dir(&shared_data_dir)?.flatten() {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -1164,10 +1154,11 @@ projections_root = {projections:?}
 
     // 1. Concurrent upgrade against the SAME database (`alpha.redb`) MUST fail closed without
     // killing `active_alpha_stage_pid` or deleting `active_alpha_stage_dir`!
-    let concurrent_same_db = run_admin_cli_json(
+    let concurrent_same_db = run_admin_cli_json_on(
         &bins.riffdb,
         work,
-        &alpha_endpoint,
+        &endpoint,
+        "alpha",
         &certs.ca_pem,
         &alpha_fence_cred,
         &[
@@ -1179,7 +1170,7 @@ projections_root = {projections:?}
             "--candidate-binary",
             path_str(&bins.riffdbd)?,
             "--server-config",
-            path_str(&alpha_cfg)?,
+            path_str(&cfg)?,
         ],
     )?;
     assert_eq!(
@@ -1196,18 +1187,15 @@ projections_root = {projections:?}
         "concurrent same-database online upgrade killed active stage_pid {active_alpha_stage_pid}"
     );
 
-    // Seed two unowned dead orphan stage directories beside `beta.redb`: one belonging to
-    // `alpha.redb`'s database (as a copied or restored directory can carry) and one belonging to
-    // `beta.redb`. Upgrading `beta.redb` must sweep ONLY `beta`'s orphan and leave BOTH `alpha`'s
-    // active stage AND `alpha`'s dead orphan untouched! Two daemons never share one data
-    // directory (`ADR-0353` decision 4), so each store lives in its own.
-    let beta_data_dir = beta_db.parent().ok_or("beta data directory")?.to_path_buf();
+    // Seed two unowned dead orphan stage directories in `shared-data/`: one belonging to `alpha.redb`
+    // and one belonging to `beta.redb`. Upgrading `beta.redb` must sweep ONLY `beta`'s orphan and
+    // leave BOTH `alpha`'s active stage AND `alpha`'s dead orphan untouched!
     let alpha_db_id = read_live_journal_database_id(&alpha_db)?.to_string();
     let beta_db_id = read_live_journal_database_id(&beta_db)?.to_string();
     let alpha_orphan_dir =
-        beta_data_dir.join(".riffdb-online-upgrade-aaaa000000000000aaaa000000000000");
+        shared_data_dir.join(".riffdb-online-upgrade-aaaa000000000000aaaa000000000000");
     let beta_orphan_dir =
-        beta_data_dir.join(".riffdb-online-upgrade-bbbb000000000000bbbb000000000000");
+        shared_data_dir.join(".riffdb-online-upgrade-bbbb000000000000bbbb000000000000");
     for (dir, db_id, hold) in [
         (
             &alpha_orphan_dir,
@@ -1236,13 +1224,13 @@ projections_root = {projections:?}
         )?;
     }
 
-    // 2. Concurrent upgrade of the other database `beta.redb` MUST succeed,
+    // 2. Concurrent upgrade of SIBLING database `beta.redb` sharing `shared_data_dir` MUST succeed,
     // sweep `beta_orphan_dir`, and NEVER touch `active_alpha_stage_dir`, `active_alpha_stage_pid`,
-    // or `alpha_orphan_dir`!
+    // or `alpha_orphan_dir`! It stops the shared daemon and swaps `beta`'s successor into place.
     let beta_upgrade = run_admin_cli_json(
         &bins.riffdb,
         work,
-        &beta_endpoint,
+        &endpoint,
         &certs.ca_pem,
         &beta_fence_cred,
         &[
@@ -1254,14 +1242,14 @@ projections_root = {projections:?}
             "--candidate-binary",
             path_str(&bins.riffdbd)?,
             "--server-config",
-            path_str(&beta_cfg)?,
+            path_str(&cfg)?,
             "--predecessor-pid",
-            &beta_pid.to_string(),
+            &daemon_pid.to_string(),
         ],
     )?;
     assert_eq!(beta_upgrade["ok"], true, "{beta_upgrade}");
     assert_eq!(beta_upgrade["result"]["status"], "upgraded_online");
-    beta_daemon.disarm();
+    daemon.disarm();
 
     assert!(
         !beta_orphan_dir.exists(),
@@ -1280,8 +1268,15 @@ projections_root = {projections:?}
         "sibling beta online upgrade must not sweep alpha's stage directory"
     );
 
-    // 3. Release `alpha`'s paused candidate: `alpha`'s active upgrade MUST complete cleanly!
-    fs::write(&release_flag, b"go\n")?;
+    // 3. End `alpha`'s paused upgrade: its candidate dies before anything was fenced, so the
+    // upgrade fails closed and `alpha`'s store is left as it was.
+    let killed = Command::new("kill")
+        .args(["-9", &active_alpha_stage_pid.to_string()])
+        .status()?;
+    assert!(
+        killed.success(),
+        "alpha's paused candidate must be killable"
+    );
     let alpha_out = active_alpha_cli.0.take().unwrap().wait_with_output()?;
     let alpha_json: Value = serde_json::from_slice(&alpha_out.stdout).map_err(|e| {
         err(format!(
@@ -1290,39 +1285,35 @@ projections_root = {projections:?}
             String::from_utf8_lossy(&alpha_out.stderr)
         ))
     })?;
-    assert_eq!(alpha_json["ok"], true, "{alpha_json}");
-    assert_eq!(alpha_json["result"]["status"], "upgraded_online");
-    alpha_daemon.disarm();
+    assert_eq!(alpha_json["ok"], false, "{alpha_json}");
 
-    // Boot both upgraded primaries and verify all 5 accounts exist on both!
-    let mut alpha_upgraded = DaemonProcess::spawn(&bins.riffdbd, &alpha_cfg, None)?;
-    alpha_upgraded.wait_ready()?;
-    let mut beta_upgraded = DaemonProcess::spawn(&bins.riffdbd, &beta_cfg, None)?;
-    beta_upgraded.wait_ready()?;
-    let alpha_dir = work.join("alpha");
-    let beta_dir = work.join("beta");
+    // Boot the one daemon again over `beta`'s upgraded store and `alpha`'s untouched one, and
+    // verify all 5 accounts exist in each database.
+    let mut upgraded = DaemonProcess::spawn(&bins.riffdbd, &cfg, None)?;
+    upgraded.wait_ready()?;
     for idx in 1..=5_u64 {
-        let a = get_account(
+        let a = get_account_on(
             &bins.riffdb,
             &alpha_dir,
-            &alpha_endpoint,
+            &endpoint,
+            "alpha",
             &certs.ca_pem,
             &alpha_admin_cred,
             idx,
         )?;
         assert_eq!(a["result"]["status"], "found", "{a}");
-        let b = get_account(
+        let b = get_account_on(
             &bins.riffdb,
             &beta_dir,
-            &beta_endpoint,
+            &endpoint,
+            "default",
             &certs.ca_pem,
             &beta_admin_cred,
             idx,
         )?;
         assert_eq!(b["result"]["status"], "found", "{b}");
     }
-    alpha_upgraded.stop()?;
-    beta_upgraded.stop()?;
+    upgraded.stop()?;
     Ok(())
 }
 
@@ -2035,6 +2026,19 @@ fn execute_upsert(
     cred: &Path,
     idx: u64,
 ) -> TestResult<()> {
+    execute_upsert_on(cli, cwd, endpoint, "default", ca_pem, cred, idx)
+}
+
+/// [`execute_upsert`] on database `alias` of the daemon at `endpoint`.
+fn execute_upsert_on(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    alias: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    idx: u64,
+) -> TestResult<()> {
     let account_id = format!("018f0000-0000-7000-8000-{idx:012x}");
     let payload = json!({
         "req_key": format!("upsert-{idx}"),
@@ -2044,10 +2048,11 @@ fn execute_upsert(
         "balance": (idx as i64) * 100
     });
     let payload_str = serde_json::to_string(&payload)?;
-    let value = run_admin_cli_json(
+    let value = run_admin_cli_json_on(
         cli,
         cwd,
         endpoint,
+        alias,
         ca_pem,
         cred,
         &[
@@ -2072,16 +2077,30 @@ fn get_account(
     cred: &Path,
     idx: u64,
 ) -> TestResult<Value> {
+    get_account_on(cli, cwd, endpoint, "default", ca_pem, cred, idx)
+}
+
+/// [`get_account`] on database `alias` of the daemon at `endpoint`.
+fn get_account_on(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    alias: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    idx: u64,
+) -> TestResult<Value> {
     let account_id = format!("018f0000-0000-7000-8000-{idx:012x}");
     let key_json = serde_json::to_string(&json!({
         "org_id": ORG_ID,
         "account_id": account_id
     }))?;
     let contract_file = cwd.join("contract.riff");
-    run_admin_cli_json(
+    run_admin_cli_json_on(
         cli,
         cwd,
         endpoint,
+        alias,
         ca_pem,
         cred,
         &[
@@ -2179,6 +2198,18 @@ fn bootstrap_admin(
     ca_pem: &Path,
     cred_out: &Path,
 ) -> TestResult<()> {
+    bootstrap_admin_on(cli, cwd, endpoint, "default", ca_pem, cred_out)
+}
+
+/// [`bootstrap_admin`] for database `alias` of the daemon at `endpoint`.
+fn bootstrap_admin_on(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    alias: &str,
+    ca_pem: &Path,
+    cred_out: &Path,
+) -> TestResult<()> {
     let req_path = cwd.join("bootstrap-req.json");
     let mat_path = cwd.join("bootstrap.material");
     let req = json!({
@@ -2220,7 +2251,7 @@ fn bootstrap_admin(
             "--tls-server-name",
             "127.0.0.1",
             "--database",
-            "default",
+            alias,
             "capability",
             "bootstrap",
             "--request",
@@ -2248,6 +2279,32 @@ fn create_service_capability(
     permissions: &[Value],
     cred_out: &Path,
 ) -> TestResult<()> {
+    create_service_capability_on(
+        cli,
+        cwd,
+        endpoint,
+        "default",
+        ca_pem,
+        op_cred,
+        principal,
+        permissions,
+        cred_out,
+    )
+}
+
+/// [`create_service_capability`] on database `alias` of the daemon at `endpoint`.
+#[allow(clippy::too_many_arguments)]
+fn create_service_capability_on(
+    cli: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    alias: &str,
+    ca_pem: &Path,
+    op_cred: &Path,
+    principal: &str,
+    permissions: &[Value],
+    cred_out: &Path,
+) -> TestResult<()> {
     let req_path = cwd.join(format!("cap-{principal}.json"));
     let req = json!({
         "principal_id": principal,
@@ -2264,10 +2321,11 @@ fn create_service_capability(
         }
     });
     write_mode_0600(&req_path, &serde_json::to_vec(&req)?)?;
-    let res = run_admin_cli_json(
+    let res = run_admin_cli_json_on(
         cli,
         cwd,
         endpoint,
+        alias,
         ca_pem,
         op_cred,
         &[
@@ -2628,6 +2686,19 @@ fn run_admin_cli_json(
     cred: &Path,
     sub_args: &[&str],
 ) -> TestResult<Value> {
+    run_admin_cli_json_on(binary, cwd, endpoint, "default", ca_pem, cred, sub_args)
+}
+
+/// [`run_admin_cli_json`] against database `alias` of the daemon at `endpoint`.
+fn run_admin_cli_json_on(
+    binary: &Path,
+    cwd: &Path,
+    endpoint: &str,
+    alias: &str,
+    ca_pem: &Path,
+    cred: &Path,
+    sub_args: &[&str],
+) -> TestResult<Value> {
     let mut args = vec![
         "--output",
         "json",
@@ -2638,7 +2709,7 @@ fn run_admin_cli_json(
         "--tls-server-name",
         "127.0.0.1",
         "--database",
-        "default",
+        alias,
         "--credential-file",
         path_str(cred)?,
     ];

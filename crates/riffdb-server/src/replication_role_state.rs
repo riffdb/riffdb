@@ -75,11 +75,17 @@ struct AttachmentIntentEnvelopeV1 {
 
 /// Computes the `<data_dir>/replication-attachment-intent-v1.json` path.
 #[must_use]
-pub(crate) fn attachment_intent_path(database_path: &Path, alias: &DatabaseAlias) -> PathBuf {
-    let dir = database_path
+/// The data directory of the database file at `database_path`: the directory
+/// that holds the file and, beside it, its role state and attachment intent.
+pub(crate) fn data_directory_of(database_path: &Path) -> &Path {
+    database_path
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+pub(crate) fn attachment_intent_path(database_path: &Path, alias: &DatabaseAlias) -> PathBuf {
+    let dir = data_directory_of(database_path);
     if alias.as_str() == "default" {
         dir.join(ATTACHMENT_INTENT_FILE_NAME)
     } else {
@@ -113,10 +119,7 @@ pub(crate) fn persist_attachment_intent(
     intent: &PersistedAttachmentIntentV1,
 ) -> Result<(), std::io::Error> {
     let path = attachment_intent_path(database_path, alias);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = data_directory_of(database_path);
     fs::create_dir_all(parent)?;
     let crc32c_hex = compute_attachment_intent_crc_hex(alias.as_str(), intent)?;
     let envelope = AttachmentIntentEnvelopeV1 {
@@ -348,10 +351,7 @@ struct RoleStateEnvelopeV1 {
 /// Computes the `<data_dir>/replication-role-state-v1.json` path for `database_path` and `alias`.
 #[must_use]
 pub(crate) fn role_state_path(database_path: &Path, alias: &DatabaseAlias) -> PathBuf {
-    let dir = database_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let dir = data_directory_of(database_path);
     if alias.as_str() == "default" {
         dir.join(ROLE_STATE_FILE_NAME)
     } else {
@@ -395,10 +395,7 @@ pub(crate) fn persist_role_state(
     state: &PersistedReplicationRoleV1,
 ) -> Result<(), std::io::Error> {
     let path = role_state_path(database_path, alias);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = data_directory_of(database_path);
     fs::create_dir_all(parent)?;
     let crc32c_hex = compute_crc_hex(alias.as_str(), state)?;
     let envelope = RoleStateEnvelopeV1 {
@@ -625,27 +622,28 @@ pub(crate) fn reconstruct_history_point(
 }
 
 /// Applies persisted `<data_dir>/replication-role-state-v1.json` overrides over static bootstrap `ServerConfig`.
+/// Applies role states already read and bound to their stores, one entry per
+/// configured database in configuration order. The caller reads each exactly
+/// once, under the data-directory lock (`crate::data_directory`).
 pub(crate) fn apply_persisted_role_overrides(
     config: &mut ServerConfig,
-    current_directory: &Path,
+    roles: &[Option<PersistedReplicationRoleV1>],
 ) -> Result<(), ServerConfigError> {
+    if roles.len() != config.databases().len() {
+        return Err(ServerConfigError::InvalidFollowerConfiguration);
+    }
     let mut any_override = false;
     let mut any_follower = false;
-    for db in config.databases_mut() {
-        let resolved_db_path = if db.database_path().is_absolute() {
-            db.database_path().to_path_buf()
-        } else {
-            current_directory.join(db.database_path())
-        };
-        if let Some(persisted) = load_verified_role_state(&resolved_db_path, db.alias())? {
+    for (db, persisted) in config.databases_mut().iter_mut().zip(roles) {
+        if let Some(persisted) = persisted {
             any_override = true;
-            match &persisted {
+            match persisted {
                 PersistedReplicationRoleV1::Primary { .. }
                 | PersistedReplicationRoleV1::DemotedStandby { .. } => {
                     db.set_follower_override(None);
                 }
                 PersistedReplicationRoleV1::AttachedFollower { .. } => {
-                    let source_cfg = resolve_attached_follower_config(&persisted)?;
+                    let source_cfg = resolve_attached_follower_config(persisted)?;
                     db.set_follower_override(Some(source_cfg));
                 }
             }

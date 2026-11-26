@@ -41,7 +41,13 @@ active peer aliases:
   `path`, `projections_root`, or `[databases.<alias>.outbox]` after the alias is
   opened), or mutates process-wide listener, TLS, authentication, or resource
   settings, the reload is rejected with a warning diagnostic (`config reload rejected`)
-  and the previously active database inventory remains unchanged. To apply
+  and the previously active database inventory remains unchanged. An added
+  database whose data directory another `riffdbd` owns is rejected with
+  `data_directory_in_use`, and one beside a role state written for another store
+  with `role_state_of_another_store` or `role_state_without_store` (see
+  [One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory)).
+  Removing a database releases its data directory once no other database of
+  the process uses it. To apply
   configuration changes to an already-open database alias, restart `riffdbd`
   (for example, `docker compose restart riffdbd`).
 

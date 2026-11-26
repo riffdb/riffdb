@@ -750,12 +750,13 @@ fn run_from_process(
     logging: &mut Option<crate::operational_logging::RunningLogging>,
 ) -> Result<(), DaemonError> {
     crate::startup_census::mark_process_start();
-    let config = ServerConfig::from_process_args().map_err(DaemonError::Config)?;
-    // Before anything is written, logs included: own every data directory for
-    // the process's lifetime and refuse a role state written for another store.
+    let mut config = ServerConfig::from_process_args().map_err(DaemonError::Config)?;
+    // Before anything is written, logs included: own every data directory,
+    // then read each role state once under that lock, refuse one written for
+    // another store, and apply the rest.
     let current_directory = std::env::current_dir()
         .map_err(|_| DaemonError::Config(crate::config::ServerConfigError::InvalidPath))?;
-    crate::data_directory::claim_and_verify(config.databases(), &current_directory)
+    crate::data_directory::own_and_bind_at_startup(&mut config, &current_directory)
         .map_err(DaemonError::Config)?;
     *logging = Some(
         crate::operational_logging::RunningLogging::install(

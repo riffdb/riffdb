@@ -77,7 +77,6 @@ impl Fixture {
 
     /// A two-node fixture whose stores share one data directory, a layout
     /// `riffdbd` refuses while another daemon owns that directory.
-    #[allow(dead_code, reason = "used by the data directory refusal only")]
     pub(super) fn with_shared_directory() -> Self {
         Self::build(&[], true)
     }
@@ -181,7 +180,6 @@ impl Fixture {
 
     /// The data directory holding node `name`'s store and its runtime role
     /// state.
-    #[allow(dead_code, reason = "not every fixture user inspects role state")]
     pub(super) fn data_directory(&self, name: &str) -> PathBuf {
         self.database(name).parent().unwrap().to_path_buf()
     }

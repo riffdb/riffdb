@@ -3,13 +3,16 @@
 //! store's alone. A daemon owns its data directory for its lifetime, so a
 //! second daemon configured over the same directory is refused, and a role
 //! state written for another store is refused rather than applied. Either
-//! refusal happens before the daemon writes anything.
+//! refusal happens before the daemon writes anything, the engine repair of a
+//! crashed store included.
 // req: REP-011
+use super::refused_cutover::{Role, write_envelope, write_private};
 use super::refused_start::{assert_unchanged, snapshot, stopped_populated_primary};
 use super::{primary_fence, proxy, support::*, workload};
 use riffdb_client_rust::{BearerCredential, CallMetadata, v1};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 const ROLE_STATE: &str = "replication-role-state-v1.json";
 
@@ -81,6 +84,24 @@ async fn second_daemon_over_an_owned_data_directory_is_refused_and_writes_nothin
     );
     assert!(!fixture.projections("follower").exists());
 
+    // The operator reads the refusal, typed and naming no path.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .env_clear()
+        .arg("--config")
+        .arg(fixture.config("follower"))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "the refused daemon must not serve"
+    );
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "RDB-CONFIG-0001: the data directory of database 'default' is owned by another \
+         riffdbd; run one daemon and one store per data directory\n"
+    );
+
     // The owner is unaffected: it still accepts verified TLS connections and
     // then stops cleanly.
     drop(fixture.client("primary").await);
@@ -113,6 +134,110 @@ async fn role_state_copied_from_another_store_is_refused_and_changes_nothing() {
     fs::remove_file(&copied).unwrap();
     let mut primary = fixture.start("primary", None);
     stop(&mut primary);
+}
+
+// A killed follower leaves a journal-less store that no engine can read until
+// it is repaired. A role state of another database copied beside it is refused
+// without a byte of the store or any sibling changing: the probe reads the
+// store's identity without repairing it. The store's own start then repairs
+// it and serves.
+// req: REP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_role_state_beside_a_crashed_follower_is_refused_without_repair() {
+    let written = promoted_follower_role_state().await;
+
+    let fixture = Fixture::new();
+    let (lineage, replication) = stopped_populated_primary(&fixture).await;
+    let mut primary = fixture.start("primary", None);
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start("follower", Some("follower"));
+    let deadline = Duration::from_secs(30);
+    assert!(!follower.kill(deadline).unwrap().status.success());
+    stop(&mut primary);
+    let directory = fixture.data_directory("follower");
+    assert!(
+        entries_named(&directory, "follower.redb.riffjournal").is_empty(),
+        "a follower store keeps no journal"
+    );
+    let store = fixture.database("follower");
+    let needs_repair = || {
+        matches!(
+            redb::ReadOnlyDatabase::open(&store),
+            Err(redb::DatabaseError::RepairAborted)
+        )
+    };
+    assert!(
+        needs_repair(),
+        "a killed follower must leave its store needing engine repair"
+    );
+    let copied = directory.join(ROLE_STATE);
+    fs::write(&copied, &written).unwrap();
+    let before = snapshot(fixture.root());
+
+    let mut refused = fixture.spawn("follower", Some("follower"));
+    assert_refused_with(&mut refused, "role_state_of_another_store");
+    assert_unchanged(&before, &snapshot(fixture.root()));
+    assert!(needs_repair(), "the refusal must not repair the store");
+
+    fs::remove_file(&copied).unwrap();
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    stop(&mut follower);
+    stop(&mut primary);
+}
+
+// A follower whose store was wiped keeps its attached-follower role state and
+// re-bootstraps from its recorded source, which must serve the recorded
+// database. A primary role state with no store is refused instead: a start
+// would create a new database under it.
+// req: REP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wiped_attached_follower_rebootstraps_and_a_storeless_primary_role_is_refused() {
+    let fixture = Fixture::new();
+    let (lineage, replication) = stopped_populated_primary(&fixture).await;
+    let mut primary = fixture.start("primary", None);
+    let credential = fixture.root().join("attached.token");
+    write_private(&credential, replication.as_bytes());
+    let role_state = fixture.data_directory("follower").join(ROLE_STATE);
+    write_envelope(
+        &role_state,
+        "riffdb.replication.role-state/v1",
+        "state",
+        &Role::AttachedFollower {
+            endpoint: fixture.endpoint("primary"),
+            server_name: "127.0.0.1".to_owned(),
+            trust_root: fixture.root().join("ca.crt").display().to_string(),
+            credential_file: credential.display().to_string(),
+            database: "default".to_owned(),
+            database_id: lineage.database_id().to_string(),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: lineage.leadership_epoch().get(),
+            hold_id: "01010101010101010101010101010101".to_owned(),
+            demoted_from: None,
+        },
+    );
+    assert!(!fixture.database("follower").exists());
+
+    let mut follower = fixture.start("follower", None);
+    assert!(
+        fixture.database("follower").exists(),
+        "the attached follower re-bootstraps its store from its source"
+    );
+    stop(&mut follower);
+    stop(&mut primary);
+
+    let primary_role = fixture.data_directory("primary").join(ROLE_STATE);
+    let promoted = promoted_follower_role_state().await;
+    fs::write(&primary_role, &promoted).unwrap();
+    fs::rename(
+        fixture.database("primary"),
+        fixture.root().join("primary-moved.redb"),
+    )
+    .unwrap();
+    let before = snapshot(fixture.root());
+    let mut refused = fixture.spawn("primary", None);
+    assert_refused_with(&mut refused, "role_state_without_store");
+    assert_unchanged(&before, &snapshot(fixture.root()));
 }
 
 /// The role state file a real daemon persisted when its follower store was

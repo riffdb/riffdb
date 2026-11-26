@@ -605,7 +605,7 @@ fn forge_interrupted_demotion(
 // The daemon's persisted demotion records, field for field in declaration
 // order: the checksum covers their canonical JSON encoding.
 #[derive(Serialize)]
-struct Evidence {
+pub(super) struct Evidence {
     fence_operation_id: String,
     previous_leadership_epoch: u64,
     target_hold_id: String,
@@ -622,7 +622,7 @@ struct Evidence {
 
 #[derive(Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
-enum Role {
+pub(super) enum Role {
     DemotedStandby {
         database_id: String,
         history_incarnation: u64,
@@ -643,6 +643,8 @@ enum Role {
         history_incarnation: u64,
         leadership_epoch: u64,
         hold_id: String,
+        // Omitted when absent, as the daemon encodes it.
+        #[serde(skip_serializing_if = "Option::is_none")]
         demoted_from: Option<Box<Evidence>>,
     },
 }
@@ -664,7 +666,7 @@ struct Intent {
 /// Writes `{schema, database_alias, <field>: value, crc32c_hex}`. The checksum
 /// covers the compact encoding of the same object without it, in declaration
 /// order, which is what the daemon recomputes after decoding the file.
-fn write_envelope(path: &Path, schema: &str, field: &str, value: &impl Serialize) {
+pub(super) fn write_envelope(path: &Path, schema: &str, field: &str, value: &impl Serialize) {
     let encoded = serde_json::to_string(value).unwrap();
     let schema = serde_json::to_string(schema).unwrap();
     let canonical =
@@ -691,7 +693,7 @@ fn crc32c(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn write_private(path: &Path, bytes: &[u8]) {
+pub(super) fn write_private(path: &Path, bytes: &[u8]) {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)

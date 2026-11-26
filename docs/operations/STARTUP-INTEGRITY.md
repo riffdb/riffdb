@@ -178,35 +178,52 @@ directory. One `riffdbd` may keep several of its own databases in one data
 directory, because their role states are keyed by distinct aliases; two
 daemons may not.
 
-Two startup checks enforce this before `riffdbd` writes anything, its logs
-included:
+Two checks enforce this before `riffdbd` writes anything, its logs included,
+and again before an online inventory reload provisions an added database:
 
 - **The data directory is owned.** `riffdbd` takes an exclusive advisory lock
-  on each data directory and holds it until the process exits, as etcd and
-  PostgreSQL hold theirs. The lock is on the directory itself and creates no
-  file. The operating system releases it when the process ends, so a crash
-  leaves nothing to remove. A second daemon whose database file is in a held
+  (`flock`) on each data directory and holds it while it serves a database
+  there. The lock is on the directory itself and creates no file. The
+  operating system releases it when the process ends, so a crash leaves
+  nothing to remove. A second daemon whose database file is in a held
   directory exits with
   `RDB-CONFIG-0001: the data directory of database '<alias>' is owned by
-  another riffdbd; ...`.
-- **The role state is the store's.** Every role state records the database it
-  was written for. `riffdbd` reads the store's identity from its journal
-  header, or for a store without a journal (a follower's) through a read-only
-  engine open, and refuses a role state
-  that names another database, or that has no store beside it, with
+  another riffdbd; ...`. A reload that adds such a database is rejected with
+  reason `data_directory_in_use` and releases any lock it took. The lock is
+  local to one host: on a network filesystem, `flock` may not exclude a
+  daemon on another host, so never point two hosts at one data directory.
+- **The role state is the store's.** Under that lock, `riffdbd` reads each
+  role state once, checks it, and only then applies it. Every role state
+  records the database it was written for. `riffdbd` reads the store's
+  identity, without changing a byte of the store, from its journal header,
+  then from its sealing extent (left by a crash during journal rotation),
+  then from its storage engine (a follower's store has no journal). A store
+  whose engine was not closed cleanly is read through an in-memory view, so
+  its crash repair still happens at the store's own start. A role state that
+  names another database is refused with
   `RDB-CONFIG-0001: the replication role state beside database '<alias>' was
-  not written for that store; ...`.
+  not written for that store; ...`; a reload reports
+  `role_state_of_another_store`.
+- **A role state without its store.** A follower role state with no store
+  beside it is applied: the follower bootstraps a new store from its recorded
+  source, which must serve the recorded database. A primary or demoted-standby
+  role state with no store is refused with
+  `RDB-CONFIG-0001: the replication role state beside database '<alias>'
+  records a primary store that is not there; ...`, because starting would
+  create a new database under it; a reload reports `role_state_without_store`.
 
-Neither check has a flag, setting, or environment variable that bypasses it.
-Both refusals write nothing in the data directory. The one exception is the
-storage-engine crash repair a store without a journal needs before its
-identity can be read, the same repair any start of that store performs; it
-changes no record, marker, or sibling. To recover,
-stop the other daemon or give each daemon its own data directory. Remove a
-role state only when it was copied in from another node or another database;
-the role state a node wrote for its own store is what keeps a promoted or
-demoted node in its role across restarts. A Helm `StatefulSet` gives each pod
-its own persistent volume and therefore its own data directory.
+Neither check has a flag, setting, or environment variable that bypasses it,
+and a refusal changes nothing in the data directory. To recover, stop the
+other daemon or give each daemon its own data directory. Remove a role state
+only when it was copied in from another node or another database, or to start
+a new database where a primary's store is gone; the role state a node wrote
+for its own store is what keeps a promoted or demoted node in its role across
+restarts. A Helm `StatefulSet` gives each pod its own persistent volume and
+therefore its own data directory.
+
+The check cannot tell apart two replicas of the same database: their role
+states name the same database. Do not copy a role state between replicas of
+one database.
 
 ## Assurance boundary
 

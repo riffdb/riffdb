@@ -7208,36 +7208,12 @@ pub fn read_live_journal_database_id(
     read_journal_header_database_id(file)
 }
 
-/// The `DatabaseId` the store at `database_path` records, or `None` when no
-/// database file exists. It writes no record, marker or sibling.
-///
-/// The live journal's checksummed header names it; a crash between retiring
-/// the active extent and creating its successor leaves only the sealing
-/// extent, which names it too. A store with neither (a follower or promoted
-/// follower store, or one left journal-free by a refused offline conversion)
-/// is read through a read-only engine open. When that engine was not closed
-/// cleanly it is first repaired, the one change any open of it makes; the
-/// repair is proportional to file size, as at every crashed start. Any other
-/// state is an error: the caller cannot bind evidence to a store whose
-/// identity it cannot read.
-pub fn probe_store_database_id(
-    database_path: impl AsRef<Path>,
+/// The `DatabaseId` named by the live journal header beside `database_path`,
+/// or by its sealing extent after a crash between retiring the active extent
+/// and creating its successor; `None` when neither exists. It reads only.
+pub(crate) fn probe_journal_database_id(
+    database_path: &Path,
 ) -> Result<Option<DatabaseId>, riffdb_storage_api::StorageError> {
-    let database_path = database_path.as_ref();
-    match std::fs::symlink_metadata(database_path) {
-        Ok(metadata) if metadata.file_type().is_file() => {}
-        Ok(_) => {
-            return Err(crate::error::storage_error(
-                riffdb_storage_api::StorageErrorKind::CorruptData,
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => {
-            return Err(crate::error::storage_error(
-                riffdb_storage_api::StorageErrorKind::Unavailable,
-            ));
-        }
-    }
     for journal in [
         journal_path(database_path),
         sealing_journal_path(database_path),
@@ -7252,25 +7228,14 @@ pub fn probe_store_database_id(
             }
         }
     }
-    let database = match redb::ReadOnlyDatabase::open(database_path) {
-        Ok(database) => database,
-        // A crashed engine file is read only after the engine repair any open
-        // performs, as a refused start already may; the repaired file holds
-        // the same records. The repair is recorded so the store's own open in
-        // this process still reports it, exactly as after the maintenance
-        // owner's target probe.
-        Err(redb::DatabaseError::RepairAborted) => {
-            drop(
-                crate::backup::open_recording_repair(database_path)
-                    .map_err(crate::error::database_error)?,
-            );
-            redb::ReadOnlyDatabase::open(database_path).map_err(crate::error::database_error)?
-        }
-        Err(error) => return Err(crate::error::database_error(error)),
-    };
-    let transaction =
-        redb::ReadableDatabase::begin_read(&database).map_err(crate::error::transaction_error)?;
-    crate::store::read_identity_from_read_transaction(&transaction).map(Some)
+    Ok(None)
+}
+
+/// Writes a live journal header naming `database_id` beside `database_path`.
+#[cfg(test)]
+pub(crate) fn write_test_journal_header(database_path: &Path, database_id: DatabaseId) {
+    let header = JournalFileHeader::new(database_id, None, [0; HASH_BYTES]);
+    initialize_or_validate_file(&journal_path(database_path), &header).expect("journal header");
 }
 
 fn read_journal_header_database_id(
@@ -7597,41 +7562,6 @@ mod tests {
 
     fn sequence(value: u64) -> CommitSequence {
         CommitSequence::new(value).expect("nonzero sequence")
-    }
-
-    // The store identity a role state is bound to (`ADR-0353` decision 4): no
-    // database file is no store; the live journal header names it first, the
-    // sealing extent after a crash between rotation steps, and a journal-free
-    // store's cleanly closed engine last. A non-file database path is refused.
-    // req: REP-011
-    #[test]
-    fn store_identity_probe_reads_journal_then_sealing_extent_then_clean_engine() {
-        let path = TestPath::new("store-identity-probe");
-        let database = path.0.with_file_name("probe.redb");
-        assert_eq!(probe_store_database_id(&database).unwrap(), None);
-
-        let stored = database_id(31);
-        let mut store = crate::RedbStore::open(&database).expect("open store");
-        store
-            .initialize_legacy_fixture(stored)
-            .expect("initialize store");
-        drop(store);
-        for journal in [journal_path(&database), sealing_journal_path(&database)] {
-            let _ = std::fs::remove_file(journal);
-        }
-        assert_eq!(probe_store_database_id(&database).unwrap(), Some(stored));
-
-        let journaled = database_id(32);
-        let header = JournalFileHeader::new(journaled, None, [0; HASH_BYTES]);
-        initialize_or_validate_file(&journal_path(&database), &header).expect("journal");
-        assert_eq!(probe_store_database_id(&database).unwrap(), Some(journaled));
-
-        std::fs::rename(journal_path(&database), sealing_journal_path(&database)).unwrap();
-        assert_eq!(probe_store_database_id(&database).unwrap(), Some(journaled));
-
-        let directory = path.0.with_file_name("directory.redb");
-        std::fs::create_dir(&directory).unwrap();
-        assert!(probe_store_database_id(&directory).is_err());
     }
 
     // req: STO-030, REC-001, END-008
