@@ -39712,6 +39712,7 @@ work_packages:
   - fixtures/**
   - release/**
   - scripts/generate-operation-adapters
+  - examples/ticketdesk/src/lifecycle_workload/native_observer.rs
   deliverables:
   - The promotion_receipt health component kind, its promotion_receipt_missing reason and acknowledged state, with proto fixtures.
   - The audited acknowledgement operation on the administration gRPC surface and CLI, with its authorization, service-audit rows and generated references; no MCP tool and no application SDK facade.
