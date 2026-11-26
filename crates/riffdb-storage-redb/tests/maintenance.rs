@@ -831,6 +831,11 @@ fn maintenance_and_copy_transitions_have_exact_clean_certificate_behavior() {
 
     fs::copy(&source, &copy).expect("copy closed database");
     fs::copy(
+        riffdb_storage_redb::durable_format_fence_marker_path(&source),
+        riffdb_storage_redb::durable_format_fence_marker_path(&copy),
+    )
+    .expect("copy exact fence marker");
+    fs::copy(
         riffdb_storage_redb::durable_format_marker_path(&source),
         riffdb_storage_redb::durable_format_marker_path(&copy),
     )

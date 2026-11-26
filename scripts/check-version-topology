@@ -428,9 +428,11 @@ def validate(
             errors.append(
                 "breaking_epoch transition is inconsistent with release-pairs breaking_epochs"
             )
+        # ADR-0399 decision 13: before 1.0.0 a format change ships no upgrade
+        # edge, so an empty edge list is the expected table.
         edges = release_pairs.get("edges")
-        if not isinstance(edges, list) or not edges:
-            errors.append("release-pairs edges must be a nonempty list")
+        if not isinstance(edges, list):
+            errors.append("release-pairs edges must be a list")
         else:
             expected_target = {
                 "epoch": durable.get("alpha_epoch"),

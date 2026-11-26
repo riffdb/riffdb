@@ -189,6 +189,7 @@ fn registered_ack_crash_child() {
     panic!("selected acknowledgement crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn registered_ack_crashes_preserve_whole_policy_and_original_registration() {
     use std::process::{Command, Stdio};

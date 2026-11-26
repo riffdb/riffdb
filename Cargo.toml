@@ -64,8 +64,6 @@ unsafe_code = "forbid"
 unused_must_use = "deny"
 missing_docs = "warn"
 unreachable_pub = "warn"
-# ADR-0384 decision 6: the catalog V3 test leg build configuration.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(riffdb_catalog_v3_leg)"] }
 
 [workspace.lints.clippy]
 correctness = { level = "warn", priority = -1 }

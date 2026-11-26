@@ -20,6 +20,7 @@ fn reopen_operational(path: &std::path::Path) -> RedbOperationalPorts {
     .unwrap()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_service_result_links_exact_action_and_target_on_new_request_replay() {
     let (_scope, mut ports, selected) = fixture();
@@ -168,6 +169,7 @@ fn execute(ports: &RedbOperationalPorts, request: Request) -> ResultV1 {
         .unwrap()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: TXN-042, STO-032, REC-001
 #[test]
 fn control_publication_preserves_complete_locator_for_both_source_views() {
@@ -192,6 +194,7 @@ fn control_publication_preserves_complete_locator_for_both_source_views() {
     assert_eq!(audit_count(&ports), count + 1);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn registration_and_retirement_are_atomic_and_replay_the_original_receipt() {
     let (_scope, ports, target) = fixture();
@@ -264,6 +267,7 @@ fn register(target: ReplicationFollowerAuditTargetV1) -> Request {
     )
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_refusals_and_abandonment_preserve_history_and_original_generation() {
     use riffdb_storage_api::{
@@ -349,6 +353,7 @@ fn lifecycle_refusals_and_abandonment_preserve_history_and_original_generation()
     assert_eq!(audit_count(&ports), 3);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_adopts_legacy_fence_and_retirement_releases_only_matching_bootstrap_custody() {
     use riffdb_storage_api::{
@@ -423,6 +428,7 @@ fn lifecycle_adopts_legacy_fence_and_retirement_releases_only_matching_bootstrap
     history(&ports);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_drains_published_journal_audit_before_assigning_its_sequence() {
     use riffdb_storage_api::ServiceAuditGroupAppend;
@@ -449,6 +455,7 @@ fn lifecycle_drains_published_journal_audit_before_assigning_its_sequence() {
     history(&ports);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn registration_capacity_refuses_new_identity_but_preserves_legacy_adoption() {
     use riffdb_storage_api::{
@@ -519,6 +526,7 @@ fn replication_administration_crash_child() {
     panic!("selected crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_process_crashes_recover_complete_receipt_hold_and_allocator_or_neither() {
     use std::process::{Command, Stdio};

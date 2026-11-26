@@ -959,6 +959,10 @@ pub fn snapshot_follower_for_online_migration(
     discard_follower_online_migration_stage(follower_db_path, operation_id)?;
     std::fs::copy(follower_db_path, &stage_path)
         .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+    // CVT-013: the stage, opened as a store, carries this release's fence
+    // before its v2 marker.
+    crate::format_preflight::ensure_current_fence(&stage_path)
+        .map_err(crate::store::format_preflight_storage_error)?;
     let src_marker = crate::durable_format_marker_path(follower_db_path);
     let dst_marker = crate::durable_format_marker_path(&stage_path);
     std::fs::copy(&src_marker, &dst_marker)
@@ -1414,9 +1418,15 @@ fn finalize_published_follower_online_migration_sidecars(
     // marker cannot become durable ahead of derived-sidecar replacement.
     crate::backup::sync_parent(follower_db_path)?;
     if path_exists(&stage_marker)? {
+        // CVT-013: this release's fence precedes the published v2 marker.
+        crate::format_preflight::ensure_current_fence(follower_db_path)
+            .map_err(crate::store::format_preflight_storage_error)?;
         std::fs::rename(&stage_marker, &target_marker)
             .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
     }
+    remove_file_if_present(&crate::format_preflight::durable_format_fence_marker_path(
+        stage_path,
+    ))?;
     crate::backup::sync_parent(follower_db_path)?;
     observe(FollowerCutoverStep::MarkerRenamed)?;
     // The sentinel outlives the marker so every resume that still has work to

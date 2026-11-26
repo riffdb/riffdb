@@ -3182,8 +3182,8 @@ fn absence_resolution_keeps_its_order_and_its_evidence_private() {
     );
 }
 
-/// The `riffdb_catalog` crate path, not the `riffdb_catalog_v3_leg` test
-/// configuration of ADR-0384 decision 6, which shares its prefix.
+/// The `riffdb_catalog` crate path, not an identifier that only shares its
+/// prefix (such as `riffdb_catalog_bundle`).
 fn imports_catalog_crate(source: &str) -> bool {
     source
         .match_indices("riffdb_catalog")

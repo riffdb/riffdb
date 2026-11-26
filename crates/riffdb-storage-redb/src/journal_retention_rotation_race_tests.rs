@@ -96,7 +96,7 @@ fn ordinary_retained_validation_survives_real_location_only_rotation() {
     let history = source.history().unwrap().unwrap();
     assert_eq!(
         history.lineage().catalog_digest(),
-        crate::creation_catalog_digest()
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
     );
     let sequence = history.tail().sequence();
     let table = source

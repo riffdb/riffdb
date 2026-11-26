@@ -91,6 +91,7 @@ fn follower_checkpoint_accepts_prefix_only_entities_via_seeded_chains() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// An under-reported but possible prefix count binds at load. A complete walk
 /// (a follower's) refuses it at its exact end. A primary of either catalog
 /// admits the ADR-0182 bounded dirty path (ADR-0260 for V2), which never

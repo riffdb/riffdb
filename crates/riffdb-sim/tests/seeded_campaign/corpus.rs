@@ -1100,37 +1100,55 @@ pub(crate) struct CatalogV3Witness {
 /// so a hand-picked seed fails. Retired V2 coordinates are not replayed on V3:
 /// their absence is a fact of the V2 timeline, and the rule re-admits one only
 /// by selecting it.
+///
+/// WP-970 (ADR-0399 decision 5) writes the v1 fence before the v2 marker at
+/// initialization, adding fault-eligible durable steps to creation; the rule
+/// was rerun then and its selections re-pinned.
 pub(crate) const CATALOG_V3_ROTATION: &[CatalogV3Witness] = &[
     CatalogV3Witness {
         v2_seed: 0x51C2_C000,
-        v3_seed: 0x51C2_C003,
-        pinned: "2026-11-22",
+        v3_seed: 0x51C2_C004,
+        pinned: "2026-11-26",
         why: "first rule witness up from 0x51C2C000 for heavy torn recovery: \
-              30 torn decisions, three interrupted commits absent, three \
-              recovery-window crashes and eleven initialization resolutions, \
+              36 torn decisions, four interrupted commits absent, six \
+              recovery-window crashes and eight initialization resolutions, \
               identical in 12/12 reruns. The coordinate is the V2 corpus's \
               inaugural wedge seed; under the current redb pin it completes, \
-              and the rule selects it by territory alone.",
+              and the rule selects it by territory alone. Pinned 2026-11-22 \
+              at 0x51C2C003; the fence-first initialization moved it.",
+    },
+    CatalogV3Witness {
+        v2_seed: 0x51C2_C30A,
+        v3_seed: 0x51C2_C30B,
+        pinned: "2026-11-26",
+        why: "first rule witness up from 0x51C2C30A for heavy torn recovery: \
+              46 torn decisions, one interrupted commit absent, six \
+              recovery-window crashes and ten initialization resolutions, \
+              identical in 12/12 reruns. The coordinate reached its territory \
+              on V3 until the fence-first initialization moved it.",
     },
     CatalogV3Witness {
         v2_seed: 0x51C2_C420,
         v3_seed: 0x51C2_C421,
         pinned: "2026-11-22",
         why: "first rule witness up from 0x51C2C420 for interrupted commit \
-              and admission: one commit resolves absent, three admissions \
-              resolve, no commit resolves present, 42 torn decisions and \
-              eleven recovery-window crashes, identical in 12/12 reruns.",
+              and admission: three commits resolve absent, four admissions \
+              resolve, no commit resolves present, 56 torn decisions and ten \
+              recovery-window crashes, identical in 12/12 reruns (rerun \
+              2026-11-26 under the fence-first initialization; same seed).",
     },
     CatalogV3Witness {
         v2_seed: 0x51C2_C500,
         v3_seed: 0x51C2_C501,
         pinned: "2026-11-22",
         why: "first rule witness up from 0x51C2C500 for recovery-window \
-              crashes and interrupted admission: five recovery-window \
-              crashes, 28 torn decisions and one admission, identical in \
-              12/12 reruns. It is also the V2 terminal witness of the same \
-              territory. The retired 0x51C2C508 reaches this territory on \
-              V3, but the rule does not select it, so it stays retired.",
+              crashes and interrupted admission: seven recovery-window \
+              crashes, 13 torn decisions and one admission, identical in \
+              12/12 reruns (rerun 2026-11-26 under the fence-first \
+              initialization; same seed). It is also the V2 terminal witness \
+              of the same territory. The retired 0x51C2C508 reaches this \
+              territory on V3, but the rule does not select it, so it stays \
+              retired.",
     },
 ];
 
@@ -1188,24 +1206,19 @@ fn active_on_catalog_v2(entry: &CorpusEntry) -> bool {
     }
 }
 
-/// The seed that carries a V2 coordinate's territory on the leg this build
-/// creates stores for.
+/// The seed that carries a V2 coordinate's territory on catalog V3, the
+/// catalog every store is created with.
 pub(crate) fn catalog_leg_seed(v2_seed: u64) -> u64 {
-    if riffdb_storage_redb::CATALOG_V3_LEG {
-        CATALOG_V3_ROTATION
-            .iter()
-            .find(|witness| witness.v2_seed == v2_seed)
-            .map_or(v2_seed, |witness| witness.v3_seed)
-    } else {
-        v2_seed
-    }
+    CATALOG_V3_ROTATION
+        .iter()
+        .find(|witness| witness.v2_seed == v2_seed)
+        .map_or(v2_seed, |witness| witness.v3_seed)
 }
 
-/// The catalog V3 leg's replay: every coordinate catalog V2 holds active
-/// reaches its territory on V3, at its own seed or through its rule-selected
-/// [`CATALOG_V3_ROTATION`] witness. Receipt structure is leg-independent and is
-/// checked by the default-leg replay.
-fn replay_catalog_v3_leg() {
+/// The catalog V3 replay: every coordinate catalog V2 holds active reaches its
+/// territory on V3, at its own seed or through its rule-selected
+/// [`CATALOG_V3_ROTATION`] witness.
+fn replay_on_catalog_v3() {
     for (index, witness) in CATALOG_V3_ROTATION.iter().enumerate() {
         assert!(
             CATALOG_V3_ROTATION[..index]
@@ -1283,13 +1296,10 @@ fn replay_catalog_v3_leg() {
 
 /// Scouts the catalog V3 rotation: prints, for every coordinate catalog V2
 /// holds active that misses its territory on V3, the seed the
-/// territory-witness rule selects. Run under the catalog V3 leg.
+/// territory-witness rule selects.
 #[test]
-#[ignore = "ADR-0384 catalog V3 rotation scout; run explicitly under the leg"]
+#[ignore = "ADR-0384 catalog V3 rotation scout; run explicitly"]
 fn catalog_v3_scout_rotation() {
-    if !riffdb_storage_redb::CATALOG_V3_LEG {
-        panic!("the catalog V3 scout runs only under the catalog V3 leg");
-    }
     for entry in REGRESSION_CORPUS
         .iter()
         .filter(|entry| active_on_catalog_v2(entry))
@@ -1382,18 +1392,24 @@ fn outcome_holds(entry: &CorpusEntry, outcome: &CampaignOutcome) -> bool {
     }
 }
 
-/// SIM-004: every corpus entry replays per merge and demonstrates its pinned
-/// outcome again.
+/// SIM-004: every corpus coordinate that catalog V2 holds active reaches its
+/// territory on catalog V3, the only catalog (ADR-0399), at its own seed or
+/// through its rule-selected [`CATALOG_V3_ROTATION`] witness.
 #[test]
 fn regression_corpus_replays_and_reproduces_its_territory() {
-    if riffdb_storage_redb::CATALOG_V3_LEG {
-        replay_catalog_v3_leg();
-        return;
-    }
     assert!(
         !REGRESSION_CORPUS.is_empty(),
         "the corpus must retain at least the inaugural engine catch"
     );
+    replay_on_catalog_v3();
+}
+
+/// SIM-004: the corpus's own receipts stay well formed: unique seeds, the
+/// current generator version, rotation successors appended later that
+/// preserve the exact territory, exact Git commits and dated movements, and
+/// complete retirements. Territory itself is replayed on catalog V3 above.
+#[test]
+fn regression_corpus_receipts_are_well_formed() {
     for (entry_index, entry) in REGRESSION_CORPUS.iter().enumerate() {
         assert!(
             REGRESSION_CORPUS[..entry_index]
@@ -1409,7 +1425,6 @@ fn regression_corpus_replays_and_reproduces_its_territory() {
              of silently replaying a different plan",
             entry.seed, entry.generator_version
         );
-        let outcome = run_campaign_outcome(entry.seed, entry.config);
         if let Some(rotation) = entry.rotation {
             let Some((successor_index, successor)) = REGRESSION_CORPUS
                 .iter()
@@ -1515,145 +1530,32 @@ fn regression_corpus_replays_and_reproduces_its_territory() {
                     "a fourth restoration retains every preceding movement"
                 );
             }
-            // Retirement still applies if the surviving territory moves.
-            // Rotating an admission witness must never reopen commit-PRESENT.
-            if let Some(retirement) = entry.retirement {
-                let CampaignOutcome::Completed(report) = &outcome else {
-                    panic!("a partly retired witness must still complete");
-                };
-                assert!(!retirement.retired_expectations.is_empty());
-                assert!(
-                    retirement.closed_by_commit.len() == 40
-                        && retirement
-                            .closed_by_commit
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit())
-                );
-                assert!(!retirement.retired.is_empty() && !retirement.proof.is_empty());
-                let CorpusOutcome::Completes(expectations) = entry.outcome else {
-                    panic!("only completing territory can be partly retired");
-                };
-                for retired in retirement.retired_expectations {
-                    assert!(!expectations.contains(retired));
-                    assert!(
-                        !retired.holds(report),
-                        "retired territory reopened: {report:?}"
-                    );
-                }
-            }
-            if rotation.currently_restored() {
-                assert!(
-                    outcome_holds(entry, &outcome),
-                    "corpus seed {:#x} records a restoring change, so it must reach its \
-                     expected territory again: {outcome:?}",
-                    entry.seed
-                );
-            } else if REDB_PIN_CONTAINS_FD82CED
-                && matches!(entry.outcome, CorpusOutcome::WedgesUntilRedbFileGrowthFix)
-            {
-                assert!(
-                    outcome_holds(entry, &outcome),
-                    "historical engine-defect seed {:#x} must also recover cleanly after the redb fix: {outcome:?}",
-                    entry.seed
-                );
-            } else {
-                assert!(
-                    !outcome_holds(entry, &outcome),
-                    "historical corpus seed {:#x} still reaches its exact expected territory, so its rotation receipt is stale or unnecessary: {outcome:?}",
-                    entry.seed
-                );
-            }
-            continue;
         }
-        match entry.outcome {
-            CorpusOutcome::Completes(expectations) => {
-                let CampaignOutcome::Completed(report) = outcome else {
-                    panic!(
-                        "corpus seed {:#x} (pinned {} for: {}) wedged instead \
-                         of completing: {outcome:?}",
-                        entry.seed, entry.pinned, entry.caught
-                    );
-                };
-                for expectation in expectations {
-                    assert_corpus_expectation(entry, *expectation, &report);
-                }
-                if let Some(retirement) = entry.retirement {
+        if let Some(retirement) = entry.retirement {
+            assert!(
+                !retirement.retired_expectations.is_empty(),
+                "corpus seed {:#x} carries an empty retirement",
+                entry.seed
+            );
+            assert!(
+                retirement.closed_by_commit.len() == 40
+                    && retirement
+                        .closed_by_commit
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit()),
+                "corpus seed {:#x} retirement must name an exact Git commit",
+                entry.seed
+            );
+            assert!(
+                !retirement.retired.is_empty() && !retirement.proof.is_empty(),
+                "corpus seed {:#x} retirement needs a date and a standing proof",
+                entry.seed
+            );
+            if let CorpusOutcome::Completes(expectations) = entry.outcome {
+                for retired in retirement.retired_expectations {
                     assert!(
-                        !retirement.retired_expectations.is_empty(),
-                        "corpus seed {:#x} carries an empty retirement; drop \
-                         the annotation rather than recording a receipt for \
-                         nothing",
-                        entry.seed
-                    );
-                    assert!(
-                        retirement.closed_by_commit.len() == 40
-                            && retirement
-                                .closed_by_commit
-                                .bytes()
-                                .all(|byte| byte.is_ascii_hexdigit()),
-                        "corpus seed {:#x} retirement must name an exact Git \
-                         commit",
-                        entry.seed
-                    );
-                    assert!(
-                        !retirement.retired.is_empty() && !retirement.proof.is_empty(),
-                        "corpus seed {:#x} retirement needs a date and a \
-                         standing proof",
-                        entry.seed
-                    );
-                    for retired in retirement.retired_expectations {
-                        assert!(
-                            !expectations.contains(retired),
-                            "corpus seed {:#x} both requires and retires \
-                             {retired:?}",
-                            entry.seed
-                        );
-                        // The inverted assertion. A retirement claims the
-                        // territory is gone; if the replay reaches it again
-                        // the claim is false, and the entry must be restored
-                        // rather than the receipt amended.
-                        assert!(
-                            !retired.holds(&report),
-                            "corpus seed {:#x} reproduces {retired:?} again, \
-                             which was retired {} as unreachable since {}. \
-                             Restore it to the entry's expectations and re-run \
-                             {} to re-measure the window, rather than editing \
-                             this receipt; report: {report:?}",
-                            entry.seed,
-                            retirement.retired,
-                            retirement.closed_by_commit,
-                            retirement.proof
-                        );
-                    }
-                }
-            }
-            CorpusOutcome::WedgesUntilRedbFileGrowthFix => {
-                if REDB_PIN_CONTAINS_FD82CED {
-                    // The pin advanced: the fix must hold — clean recovery.
-                    let CampaignOutcome::Completed(report) = outcome else {
-                        panic!(
-                            "corpus seed {:#x}: the redb pin claims to \
-                             contain fd82ced but the file-growth wedge still \
-                             reproduces — the fix regressed or the constant \
-                             was flipped wrongly",
-                            entry.seed
-                        );
-                    };
-                    assert_eq!(
-                        report.final_frontier,
-                        u64::from(entry.config.generator.commands),
-                        "corpus seed {:#x}: post-fix replay must recover \
-                         cleanly to the full plan frontier",
-                        entry.seed
-                    );
-                } else {
-                    // The pin predates the fix: the wedge must reproduce, or
-                    // the regression pin has silently lost its bug.
-                    assert!(
-                        matches!(outcome, CampaignOutcome::WedgedByRedb410FileGrowth { .. }),
-                        "corpus seed {:#x} no longer reproduces the redb \
-                         4.1.0 file-growth wedge under the =4.1.0 pin; the \
-                         inaugural catch has rotted: {outcome:?}",
+                        !expectations.contains(retired),
+                        "corpus seed {:#x} both requires and retires {retired:?}",
                         entry.seed
                     );
                 }

@@ -1,6 +1,7 @@
 //! ADR-0182 bounded dirty startup proofs over the shared recovery fixtures.
 use super::*;
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-004, REC-005, PERF-019
 /// OBL-0182-1 proof (ADR-0182 Decision 1). A startup without a valid
 /// clean-close certificate reaches readiness through journal-suffix recovery

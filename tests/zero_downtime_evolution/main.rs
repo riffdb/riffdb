@@ -7,15 +7,15 @@
 //!
 //! Proves across real `riffdbd` (`Standard` / `CoordinatorDurability::Group`),
 //! verified-TLS gRPC, `DriverRuntime`, Hosted MCP, and `riffdb` CLI subprocesses:
-//! 1. Mixed-version `StreamChangelog` catalog negotiation (`REP-010`): negotiates
-//!    `min(source, follower)` across adjacent versions (`2 <-> 3` -> `2`, `3 <-> 3` -> `3`,
-//!    legacy `0` -> `2`) and fails closed on non-adjacent jumps (`max_catalog_version = 4`).
+//! 1. `StreamChangelog` binds catalog V3 as a constant of the build (`REP-010`,
+//!    `ADR-0399`): a peer offering catalog V3 is served, a peer offering any other
+//!    catalog receives the typed `UnsupportedCatalog` refusal; nothing is negotiated.
 //! 2. Authorization & crash failover invariants (`REP-011`, `REP-005`): `DemotePrimaryToFollower`
 //!    without `FenceReplicationPrimary` authority fails closed with `AuthorizationDenied`, while
 //!    uncoordinated `riffdb follower failover` (`lossless_switchover = false`) continues to
 //!    advance `history_incarnation + 1`.
-//! 3. 3-node HA rolling upgrade + online Gate A/B migration + concurrent `v1`/`v2` clients +
-//!    Hosted MCP + `OnlineCompatibleAdvance` + lossless `riffdb follower switchover` +
+//! 3. 3-node HA same-format rolling restart + online Gate A/B migration + concurrent
+//!    `v1`/`v2` clients + Hosted MCP + lossless `riffdb follower switchover` +
 //!    delta re-attach + `<data_dir>/replication-role-state-v1.json` restart & CRC32C tamper
 //!    refusal with **zero failed client requests**.
 
@@ -45,8 +45,8 @@ use riffdb_driver_host::{ApplicationCatalog, DriverResponse, DriverValue};
 use riffdb_errors::PublicErrorKind;
 use riffdb_proto::generated::replication_service_client::ReplicationServiceClient;
 use riffdb_storage_api::{
-    AuthoritativeStateCatalogV2, ChangelogFrameV3, DurableFormatMarker, DurableFormatReaderVersion,
-    DurableFormatWriter, decode_durable_format_marker, encode_durable_format_marker,
+    AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, ChangelogFrameV3,
+    decode_durable_format_marker,
 };
 use riffdb_storage_redb::durable_format_marker_path;
 use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
@@ -313,8 +313,8 @@ async fn run_all_campaigns() -> TestResult<()> {
     let should_run = |id: &str| campaign_filter.as_deref().is_none_or(|f| f == id);
 
     if should_run("1") {
-        eprintln!("zde campaign 1/4: mixed-version StreamChangelog catalog negotiation (REP-010)");
-        test_mixed_version_stream_changelog_negotiation().await?;
+        eprintln!("zde campaign 1/4: StreamChangelog refuses a non-V3 catalog (REP-010)");
+        test_stream_changelog_refuses_a_non_v3_catalog().await?;
     }
 
     if should_run("2") {
@@ -326,7 +326,7 @@ async fn run_all_campaigns() -> TestResult<()> {
 
     if should_run("3") {
         eprintln!(
-            "zde campaign 3/4: 3-node HA rolling upgrade + online migration + lossless switchover + persisted roles (REP-010, REP-011)"
+            "zde campaign 3/4: 3-node HA same-format rolling restart + online migration + lossless switchover + persisted roles (REP-011)"
         );
         test_three_node_ha_rolling_upgrade_switchover_online_migration_and_persisted_roles()
             .await?;
@@ -923,7 +923,7 @@ fn register_follower_cli_with_budget(
 }
 
 // req: REP-010
-async fn test_mixed_version_stream_changelog_negotiation() -> TestResult<()> {
+async fn test_stream_changelog_refuses_a_non_v3_catalog() -> TestResult<()> {
     let ws = TestWorkspace::new("zde1")?;
     let primary = create_node_paths(&ws, "neg0")?;
     write_primary_toml(&ws, &primary)?;
@@ -940,9 +940,7 @@ async fn test_mixed_version_stream_changelog_negotiation() -> TestResult<()> {
     let _ = deploy_and_bind_role(&ws, &primary, "neg-role.cred")?;
     let (db_uuid, db_bytes, inc) =
         read_server_database_id_and_incarnation(&ws, &primary, &repl_cred).await?;
-    const HOLD_NEG3: &str = "33333333333333333333333333333333";
-    const HOLD_NEG4: &str = "44444444444444448444444444444444";
-    for hold in [HOLD_NODE1, HOLD_NODE2, HOLD_NEG3, HOLD_NEG4] {
+    for hold in [HOLD_NODE1, HOLD_NODE2] {
         let _reg_gen = register_follower_cli(&primary.client_config_path, &db_uuid, inc, 1, hold)?;
     }
 
@@ -961,7 +959,7 @@ async fn test_mixed_version_stream_changelog_negotiation() -> TestResult<()> {
     let mut auth_header: MetadataValue<_> = format!("Bearer {token}").parse()?;
     auth_header.set_sensitive(true);
 
-    let open_bootstrap_with_max_ver = |max_ver: u32, req_byte: u8, hold_hex: &'static str| {
+    let open_bootstrap = |catalog: [u8; 32], req_byte: u8, hold_hex: &'static str| {
         let mut client = ReplicationServiceClient::new(channel.clone())
             .max_encoding_message_size(1024)
             .max_decoding_message_size(32 * 1024 * 1024 + 1024);
@@ -974,7 +972,7 @@ async fn test_mixed_version_stream_changelog_negotiation() -> TestResult<()> {
                 history_incarnation: inc,
                 leadership_epoch: 1,
                 readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
-                catalog_digest: AuthoritativeStateCatalogV2.digest().to_vec(),
+                catalog_digest: catalog.to_vec(),
                 maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
                 maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
                 after: None,
@@ -986,7 +984,6 @@ async fn test_mixed_version_stream_changelog_negotiation() -> TestResult<()> {
                 attachment: None,
                 follower_hold_id: Vec::new(),
                 fence_evidence: None,
-                max_catalog_version: max_ver,
             });
             req.metadata_mut().insert("authorization", auth);
             req.metadata_mut()
@@ -998,28 +995,26 @@ async fn test_mixed_version_stream_changelog_negotiation() -> TestResult<()> {
                 .ok_or("stream closed before first bootstrap item")?;
             match first.item {
                 Some(v1::stream_changelog_response::Item::Refusal(code)) => {
-                    Err(format!("stream_changelog refused with code {code}").into())
+                    Ok::<Option<i32>, Box<dyn std::error::Error + Send + Sync>>(Some(code))
                 }
-                Some(_) => Ok::<u32, Box<dyn std::error::Error + Send + Sync>>(
-                    first.negotiated_catalog_version,
-                ),
+                Some(_) => Ok(None),
                 None => Err("empty StreamChangelogResponse item".into()),
             }
         }
     };
 
-    // Legacy omitted field (`0`) -> negotiates baseline version `2`.
-    assert_eq!(open_bootstrap_with_max_ver(0, 0x21, HOLD_NODE1).await?, 2);
-    // Explicit baseline (`2`) against source supporting `[2..=3]` -> negotiates `2`.
-    assert_eq!(open_bootstrap_with_max_ver(2, 0x22, HOLD_NODE2).await?, 2);
-    // Adjacent upgraded follower (`3`) against source supporting `[2..=3]` -> negotiates `3`.
-    assert_eq!(open_bootstrap_with_max_ver(3, 0x23, HOLD_NEG3).await?, 3);
-    // Out-of-range / non-adjacent jump (`4`) -> refused fail-closed!
-    assert!(
-        open_bootstrap_with_max_ver(4, 0x24, HOLD_NEG4)
-            .await
-            .is_err(),
-        "non-adjacent catalog version jump (4) must fail closed"
+    // A peer offering catalog V2 (the earlier release's catalog) receives the
+    // typed catalog refusal before any bootstrap item; nothing is negotiated.
+    assert_eq!(
+        open_bootstrap(AuthoritativeStateCatalogV2.digest(), 0x21, HOLD_NODE1).await?,
+        Some(v1::ReplicationRefusal::UnsupportedCatalog as i32),
+        "a non-V3 catalog must be refused, never negotiated"
+    );
+    // The build's own constant catalog V3 is served.
+    assert_eq!(
+        open_bootstrap(AuthoritativeStateCatalogV3.digest(), 0x22, HOLD_NODE2).await?,
+        None,
+        "a catalog V3 peer must be served"
     );
 
     server.shutdown()?;
@@ -1512,21 +1507,7 @@ async fn wait_for_migration_complete(app_dir: &Path, op_id: &str) -> TestResult<
     }
 }
 
-fn simulate_older_compatible_writer_marker(db_path: &Path) -> TestResult<()> {
-    let marker_path = durable_format_marker_path(db_path);
-    let bytes = fs::read(&marker_path)?;
-    let current = decode_durable_format_marker(&bytes)?;
-    let downgraded = DurableFormatMarker::new(
-        current.storage_epoch(),
-        current.physical_layout_version(),
-        DurableFormatReaderVersion::new(1).expect("nonzero reader version"),
-        DurableFormatWriter::new(0),
-    );
-    fs::write(&marker_path, encode_durable_format_marker(downgraded))?;
-    Ok(())
-}
-
-// req: DRV-019, REP-010, REP-011
+// req: DRV-019, REP-011
 async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_persisted_roles()
 -> TestResult<()> {
     let ws = TestWorkspace::new("zde3")?;
@@ -1992,21 +1973,24 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
         ),
     )?;
 
-    // Step B: Rolling follower binary upgrade (`OnlineCompatibleAdvance`) on node1, then node2!
+    // Step B: same-format rolling restart of follower node1, then node2. No
+    // marker is advanced at open (ADR-0399): the marker is byte-identical after.
     proc1.shutdown()?;
-    simulate_older_compatible_writer_marker(&node1.database_path)?;
-    let upgrade_start_1 = Instant::now();
+    let marker_before_1 = fs::read(durable_format_marker_path(&node1.database_path))?;
+    let restart_start_1 = Instant::now();
     proc1 = NodeProcess::spawn(&node1.server_config_path, node1.grpc_port)?;
     assert!(
-        upgrade_start_1.elapsed() < Duration::from_secs(10),
-        "follower OnlineCompatibleAdvance restart exceeded bound"
+        restart_start_1.elapsed() < Duration::from_secs(10),
+        "follower same-format restart exceeded bound"
     );
-    let marker1 =
-        decode_durable_format_marker(&fs::read(durable_format_marker_path(&node1.database_path))?)?;
+    let marker_after_1 = fs::read(durable_format_marker_path(&node1.database_path))?;
     assert_eq!(
-        marker1.active_writer_version(),
+        marker_after_1, marker_before_1,
+        "a same-format restart must not rewrite the durable-format marker"
+    );
+    assert_eq!(
+        decode_durable_format_marker(&marker_after_1)?.active_writer_version(),
         riffdb_storage_api::current_durable_format_manifest().writer(),
-        "follower must advance active_writer_version in place on OnlineCompatibleAdvance"
     );
     wait_for_follower_caught_up(
         "post-upgrade-n1",
@@ -2017,7 +2001,6 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     .await?;
 
     proc2.shutdown()?;
-    simulate_older_compatible_writer_marker(&node2.database_path)?;
     proc2 = NodeProcess::spawn(&node2.server_config_path, node2.grpc_port)?;
     wait_for_follower_caught_up(
         "post-upgrade-n2",
@@ -2353,12 +2336,11 @@ async fn test_three_node_ha_rolling_upgrade_switchover_online_migration_and_pers
     );
     drop(grpc_node2);
 
-    // Upgrade former primary node0 (`OnlineCompatibleAdvance`) AND restart BOTH node1 and node0
+    // Restart former primary node0 AND node1 (same format)
     // with UNCHANGED static `ConfigMap` TOML files (`node1` static TOML still says `mode = "follower"`,
     // `node0` static TOML still says primary), proving `<data_dir>/replication-role-state-v1.json`
     // owns runtime roles across container restarts (`REP-011`)!
     proc0.shutdown()?;
-    simulate_older_compatible_writer_marker(&node0.database_path)?;
     proc1.shutdown()?;
 
     proc1 = NodeProcess::spawn(&node1.server_config_path, node1.grpc_port)?;

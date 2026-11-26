@@ -245,6 +245,7 @@ fn retention_administration_codec_roundtrip() {
     assert_eq!(dec, record);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_retention_registry_migrates_on_open() {
     // Rewrite registry digest to the frozen PRE_RETENTION value; reopen must
@@ -284,6 +285,7 @@ fn pre_retention_registry_migrates_on_open() {
     assert_eq!(status.watermark_sequence, 0);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_wp417_registry_installs_reactive_consumer_tables_on_open() {
     let root = TestRoot::new("pre-wp417-reactive-consumer-migrate");

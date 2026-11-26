@@ -109,6 +109,7 @@ fn metadata(database: &Database) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_atomically() {
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-stamp");
@@ -248,6 +249,7 @@ fn image(database: &Database) -> Image {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_restore_refuses_corrupt_v3_before_mutation_including_equal_incarnation_retry() {
     for arm in 0..5 {
@@ -320,6 +322,7 @@ fn actual_restore_refuses_corrupt_v3_before_mutation_including_equal_incarnation
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_restore_refuses_backwards_incarnation_without_changing_the_new_anchor() {
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-backwards");
@@ -360,6 +363,7 @@ fn restore_stamp_process_child() {
     panic!("requested restore crash edge did not fire");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
     for edge in [
@@ -435,6 +439,7 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_restore_rebinds_unpruned_watermark_without_inventing_a_chain_root() {
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-watermark");
@@ -476,6 +481,7 @@ fn actual_v3_restore_rebinds_unpruned_watermark_without_inventing_a_chain_root()
     assert_eq!(read_history(&database).tail().sequence().get(), 1);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_stamp_receipts_the_exact_transition_and_retry_is_read_only() {
     let scope = crate::test_path::ScopedDirectory::new("v3-watermark-receipt");
@@ -531,6 +537,7 @@ fn actual_watermark_stamp_receipts_the_exact_transition_and_retry_is_read_only()
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_stamp_refuses_corrupt_v3_even_on_equal_watermark_retry() {
     let scope = crate::test_path::ScopedDirectory::new("v3-watermark-corruption");
@@ -554,6 +561,7 @@ fn actual_watermark_stamp_refuses_corrupt_v3_even_on_equal_watermark_retry() {
     assert_eq!(image(&Database::open(&path).unwrap()), before);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_stamp_refuses_missing_root_binding_and_unrooted_nonzero_stamp() {
     for arm in 0..4 {
@@ -615,6 +623,7 @@ fn watermark_stamp_process_child() {
     panic!("requested watermark crash edge did not fire");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_process_crashes_preserve_whole_receipts_and_idempotent_retries() {
     for edge in [
@@ -704,6 +713,7 @@ fn actual_watermark_process_crashes_preserve_whole_receipts_and_idempotent_retri
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REP-003, STO-012
 #[test]
 fn borrowed_restore_watermark_preserves_unpruned_absence_and_refuses_fabricated_chain_root() {

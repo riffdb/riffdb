@@ -3086,10 +3086,17 @@ impl RedbOfflineRestore {
         if let Some(controller) = &self.test_controller {
             controller.before_commit(RedbTestOperation::Restore)?;
         }
-        match fs::remove_file(&target_format_marker) {
-            Ok(()) => sync_directory(&self.target_directory)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_unavailable(error)),
+        // The replaced target's markers go first, the v2 marker before its
+        // fence, so a cut leaves no marker pair over a mixed store.
+        for marker in [
+            &target_format_marker,
+            &crate::format_preflight::durable_format_fence_marker_path(&target_artifact),
+        ] {
+            match fs::remove_file(marker) {
+                Ok(()) => sync_directory(&self.target_directory)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_unavailable(error)),
+            }
         }
         if let Some(custody) = &custody {
             staged_artifact.rename_under_custody(&target_artifact, custody)?;
@@ -3146,6 +3153,11 @@ impl RedbOfflineRestore {
                 copied_extents.push(std::sync::Arc::new(original));
             }
         }
+        // CVT-013: the restored store carries this release's fence marker,
+        // written before its v2 marker (`ADR-0399` decision 5). A private
+        // stage drops it when sealed; publication writes the target's own.
+        crate::format_preflight::ensure_current_fence(&target_artifact)
+            .map_err(crate::store::format_preflight_storage_error)?;
         staged_format_marker.rename_to(&target_format_marker)?;
         if (custody.is_none() || cfg!(not(all(unix, not(test)))))
             && sync_directory(&self.target_directory).is_err()
@@ -3645,15 +3657,9 @@ fn validate_current_format_marker_artifact(path: &Path) -> Result<(), StorageErr
             riffdb_storage_api::DurableFormatMarkerError::Malformed
             | riffdb_storage_api::DurableFormatMarkerError::ChecksumMismatch => corrupt(),
             riffdb_storage_api::DurableFormatMarkerError::UnknownVersion
-            | riffdb_storage_api::DurableFormatMarkerError::IncompatibleReaderVersion { .. }
             | riffdb_storage_api::DurableFormatMarkerError::ManifestMismatch => incompatible(),
         })?;
-    let current = riffdb_storage_api::current_durable_format_manifest();
-    if marker.storage_epoch() != current.epoch()
-        || marker.physical_layout_version() != current.physical_layout_version()
-        || marker.active_writer_version() != current.writer()
-        || marker.min_reader_version() > current.binary_reader_version()
-    {
+    if marker != riffdb_storage_api::current_durable_format_marker() {
         return Err(incompatible());
     }
     Ok(())
@@ -5463,8 +5469,10 @@ fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)
 }
 
+/// Another release's backup or archive: the typed unsupported-format refusal
+/// whose only remedy is a new database (`ADR-0399` decision 3).
 fn incompatible() -> StorageError {
-    storage_error(StorageErrorKind::IncompatibleFormat)
+    StorageError::incompatible_format(riffdb_storage_api::FormatRemedy::CreateNewDatabase)
 }
 
 fn limit_exceeded() -> StorageError {
@@ -5917,6 +5925,7 @@ mod tests {
         database_id
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: REC-001, REC-006, END-001
     #[test]
     fn owned_materialization_preserves_native_restore_without_retired_locator_tables() {
@@ -6175,6 +6184,7 @@ mod tests {
         drop(materialization);
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: REC-001, REC-006, END-001
     #[test]
     fn owned_materialization_compatibility_completes_before_authorization() {

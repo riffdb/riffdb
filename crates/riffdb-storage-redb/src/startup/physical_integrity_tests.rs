@@ -10,6 +10,7 @@ fn verification_directory(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[test]
 fn offline_copy_custody_excludes_a_native_writer_in_another_process_until_released() {
@@ -44,6 +45,7 @@ fn offline_copy_custody_excludes_a_native_writer_in_another_process_until_releas
     child("released");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-005, REC-008
 #[test]
 fn offline_scrub_refuses_damaged_existing_journal_without_rewriting_any_original() {
@@ -61,6 +63,7 @@ fn offline_scrub_refuses_damaged_existing_journal_without_rewriting_any_original
     assert_eq!(std::fs::read(&path.0).unwrap(), primary);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_copy_refuses_capacity_growth_cancellation_and_replaced_original_binding() {
@@ -98,6 +101,7 @@ fn offline_copy_refuses_capacity_growth_cancellation_and_replaced_original_bindi
     assert!(!verification_directory(&path.0).exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[cfg(unix)]
 #[test]
@@ -134,6 +138,7 @@ fn offline_copy_preserves_unknown_scratch_and_refuses_original_hardlink_substitu
         .unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_physical_and_logical_scrub_preserves_all_original_bytes_and_releases_copy() {
@@ -153,6 +158,7 @@ fn offline_physical_and_logical_scrub_preserves_all_original_bytes_and_releases_
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_scrub_refuses_engine_repair_and_preserves_original() {
@@ -174,6 +180,7 @@ fn offline_scrub_refuses_engine_repair_and_preserves_original() {
     assert!(!verification_directory(&path.0).exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[test]
 fn offline_scrub_cancellation_refuses_receipt_and_releases_private_capabilities() {
@@ -197,6 +204,7 @@ fn offline_scrub_cancellation_refuses_receipt_and_releases_private_capabilities(
         .unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[test]
 fn offline_copy_process_exit_releases_custody_and_next_scrub_reclaims_owned_scratch() {
@@ -240,6 +248,7 @@ fn contract_bytes(path: &Path) -> Vec<Vec<u8>> {
         .collect()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_scrub_detects_engine_tree_damage_with_unchanged_valid_envelopes_and_preserves_original()

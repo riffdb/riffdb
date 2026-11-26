@@ -259,12 +259,10 @@ fn promoted_startup_joins_ordinary_proofs_and_seeds_the_new_lineage() {
             drop(snapshot);
             drop(publications);
             drop(checked);
-            // Catalog V2 keeps requiring exact promotion reconciliation;
-            // catalog V3 retired the promotion as its last step, so the
+            // Catalog V3 retired the promotion as its last step, so the
             // ordinary open admits the store (ADR-0379 decisions 4 and 5).
-            assert_eq!(
+            assert!(
                 RedbStore::open(owner.configured_database_file()).is_ok(),
-                riffdb_storage_redb::CATALOG_V3_LEG,
                 "only a retired promotion opens without reconciliation"
             );
         }

@@ -715,9 +715,6 @@ fn assert_rollback_binds_backup_selection(
         AuthoritativeNamespaceV1, AuthoritativeNamespaceV3, AuthoritativeTransactionV3,
         SourceInheritanceCauseV1, proto_codec::decode_source_inheritance_admitted_v1,
     };
-    if !riffdb_storage_redb::CATALOG_V3_LEG {
-        return Ok(());
-    }
     let database = redb::ReadOnlyDatabase::open(database)?;
     let read = database.begin_read()?;
     let rows = read.open_table(TableDefinition::<&[u8], &[u8]>::new(

@@ -12,12 +12,12 @@
 //! between its read and its atomic drop, and a drop that cannot be completed
 //! (`ADR-0378`).
 //!
-//! On a catalog V3 store (`riffdb_catalog_v3_leg`) saga rows are V2 and
+//! On a catalog V3 store saga rows are V2 and
 //! compensation runs under the capability pinned on the step it undoes
 //! (`ADR-0381`): cancel never changes the saga's authority, a compensation that
 //! cannot proceed parks `CompensationFailed` with a closed reason, and an
 //! unscoped orchestrator may abandon such a saga through the administration
-//! gRPC surface. The catalog V2 leg keeps the `ADR-0378` behaviour.
+//! gRPC surface.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -340,7 +340,6 @@ impl Fixture<'_> {
     }
 
     /// Connects every client again after the daemon was restarted.
-    #[cfg(riffdb_catalog_v3_leg)]
     async fn reconnect(&mut self) -> TestResult<()> {
         let (reader, reader_meta) = self
             .ws
@@ -354,7 +353,6 @@ impl Fixture<'_> {
 
     /// Awaits a terminal saga across a restart, where the crashed executor's
     /// lease must expire before another executor claims the saga.
-    #[cfg(riffdb_catalog_v3_leg)]
     async fn terminal_after_restart(
         &mut self,
         saga_id: &str,
@@ -528,7 +526,6 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
     cancel_by_a_wider_capability_leaves_authority_unchanged(&mut fixture).await?;
     cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(&mut fixture).await?;
     resume_racing_cancel_never_drops_a_resubmitted_step(&mut fixture).await?;
-    #[cfg(riffdb_catalog_v3_leg)]
     {
         cancel_with_no_handler_parks_no_handler_and_abandon_ends_it(&mut fixture).await?;
         denied_compensation_parks_and_resume_retries_the_same_identity(&mut fixture).await?;
@@ -536,7 +533,6 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
         failed_compensation_parks_outcome_not_success(&mut fixture).await?;
     }
 
-    #[cfg(riffdb_catalog_v3_leg)]
     {
         a_compensation_superseded_after_evaluation_is_refused_by_the_twin(&mut fixture).await?;
         a_recovered_step_is_pinned_to_its_commit_not_the_resumed_authority(&mut fixture).await?;
@@ -573,13 +569,11 @@ pub(super) async fn run_saga_authority_boundary(ws: &TestWorkspace) -> TestResul
     eprintln!("[saga_authority_boundary] scenarios passed; stopping the server");
     drop(fixture);
     server.shutdown()?;
-    #[cfg(riffdb_catalog_v3_leg)]
     assert_saga_audit_rows(ws)?;
     Ok(())
 }
 
 /// Opens the stopped server's database through its validated startup path.
-#[cfg(riffdb_catalog_v3_leg)]
 fn stopped_store_ports(
     ws: &TestWorkspace,
 ) -> TestResult<riffdb_storage_redb::RedbOperationalPorts> {
@@ -627,7 +621,6 @@ fn stopped_store_ports(
 }
 
 /// Reads every service-audit record from the stopped server's database.
-#[cfg(riffdb_catalog_v3_leg)]
 fn stopped_service_audits(
     ws: &TestWorkspace,
 ) -> TestResult<Vec<riffdb_storage_api::StoredServiceAuditRecordV1>> {
@@ -667,7 +660,6 @@ fn stopped_service_audits(
 /// uncompensated steps, a refused or replayed abandon writes no Succeeded
 /// row, and every pinned compensating commit's audit rows carry the
 /// discriminator naming its saga, step, capability and revision.
-#[cfg(riffdb_catalog_v3_leg)]
 fn assert_saga_audit_rows(ws: &TestWorkspace) -> TestResult<()> {
     use riffdb_types::{
         ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetV1, ServiceOperationV1,
@@ -1830,47 +1822,7 @@ async fn resume_racing_cancel_never_drops_a_resubmitted_step(
     Ok(())
 }
 
-/// Catalog V2 (`ADR-0378`) continuation of [`cancel_by_a_wider_capability_leaves_authority_unchanged`].
-#[cfg(not(riffdb_catalog_v3_leg))]
-async fn finish_cancel_by_a_wider_capability_leaves_authority_unchanged(
-    fixture: &mut Fixture<'_>,
-    saga_id: &str,
-    renewed: &CallMetadata,
-    orchestrator: &CallMetadata,
-    balance_a: i64,
-    balance_b: i64,
-) -> TestResult<()> {
-    let _ = orchestrator;
-    let reparked = fixture.settled(saga_id, renewed).await?;
-    assert_eq!(
-        (reparked.status, reparked.step_count),
-        (ClientSagaStatus::BlockedAuthority, 1),
-        "a wider canceller must not become the saga's authority: {reparked:?}"
-    );
-    assert_eq!(
-        fixture.balance(ORG_A, 1).await?,
-        balance_a + 21,
-        "nothing ran under the wider capability or the revoked one"
-    );
-
-    let resumed = fixture
-        .sagas
-        .resume_saga(saga_id, budget(1), renewed)
-        .await?
-        .ok_or("reparked saga not found on resume")?;
-    assert_eq!(resumed.status, ClientSagaStatus::Compensating);
-    let terminal = fixture.settled(saga_id, renewed).await?;
-    assert_eq!(
-        (terminal.status, terminal.step_count),
-        (ClientSagaStatus::Compensated, 2)
-    );
-    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 42);
-    assert_eq!(fixture.balance(ORG_B, 2).await?, balance_b);
-    Ok(())
-}
-
 /// Catalog V3 (`ADR-0381`) continuation of [`cancel_by_a_wider_capability_leaves_authority_unchanged`].
-#[cfg(riffdb_catalog_v3_leg)]
 async fn finish_cancel_by_a_wider_capability_leaves_authority_unchanged(
     fixture: &mut Fixture<'_>,
     saga_id: &str,
@@ -1894,39 +1846,7 @@ async fn finish_cancel_by_a_wider_capability_leaves_authority_unchanged(
     Ok(())
 }
 
-/// Catalog V2 (`ADR-0378`) continuation of [`cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason`].
-#[cfg(not(riffdb_catalog_v3_leg))]
-async fn finish_cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(
-    fixture: &mut Fixture<'_>,
-    saga_id: &str,
-    owner: &CallMetadata,
-    balance_a: i64,
-) -> TestResult<()> {
-    let reparked = fixture.settled(saga_id, owner).await?;
-    assert_eq!(
-        (
-            reparked.status,
-            reparked.step_count,
-            reparked.cancel_requested
-        ),
-        (ClientSagaStatus::BlockedAuthority, 1, true),
-        "compensation must be refused under the canceller's capability: {reparked:?}"
-    );
-    assert_eq!(
-        reparked.diagnostic_reason.as_deref(),
-        Some("saga step command denied by current capability or policy"),
-        "the saga must say why it is parked: {reparked:?}"
-    );
-    assert_eq!(fixture.balance(ORG_A, 1).await?, balance_a + 23);
-    expect_denied(
-        fixture.sagas.resume_saga(saga_id, budget(1), owner).await,
-        "resume by the original capability, now wider than the saga's authority",
-    )?;
-    Ok(())
-}
-
 /// Catalog V3 (`ADR-0381`) continuation of [`cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason`].
-#[cfg(riffdb_catalog_v3_leg)]
 async fn finish_cancel_by_a_capability_that_cannot_compensate_parks_with_the_reason(
     fixture: &mut Fixture<'_>,
     saga_id: &str,
@@ -1950,7 +1870,6 @@ async fn finish_cancel_by_a_capability_that_cannot_compensate_parks_with_the_rea
 }
 
 /// Starts a probe saga without an inline await; the background worker drives it.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn admit_probe(
     fixture: &mut Fixture<'_>,
     saga_name: &str,
@@ -1983,7 +1902,6 @@ async fn admit_probe(
 /// parked. Cancel dropped that step and the saga is now `CompensationFailed`,
 /// so its retained authority no longer admits the late command: it is refused
 /// before the commit coordinator and the dropped step never takes effect.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn submit_dropped_detached_step(fixture: &Fixture<'_>, saga_id: &str) -> TestResult<()> {
     fixture.barrier.submit_detached_forward_step(saga_id, 1);
     fixture
@@ -2007,7 +1925,6 @@ async fn submit_dropped_detached_step(fixture: &Fixture<'_>, saga_id: &str) -> T
 /// step 1. The forward entry is pinned to the capability its own commit was
 /// audited under, never the resuming one, so the compensation runs under the
 /// first capability (asserted on the audit rows after shutdown).
-#[cfg(riffdb_catalog_v3_leg)]
 async fn a_recovered_step_is_pinned_to_its_commit_not_the_resumed_authority(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
@@ -2084,7 +2001,6 @@ async fn a_recovered_step_is_pinned_to_its_commit_not_the_resumed_authority(
 /// fence, is refused by the post-evaluation twin before the writer's own
 /// fence recheck, and commits nothing. The re-driven compensation under the
 /// current fence then completes the saga.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn a_compensation_superseded_after_evaluation_is_refused_by_the_twin(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
@@ -2192,7 +2108,6 @@ async fn a_compensation_superseded_after_evaluation_is_refused_by_the_twin(
 /// Parks a saga `CompensationFailed` with `DeniedUnderPin` and its
 /// compensation of step 1 still pending: the owner's org A grant does not
 /// reach the org B account the compensation names.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn park_a_compensation_to_forge(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<(String, CallMetadata)> {
@@ -2234,7 +2149,6 @@ async fn park_a_compensation_to_forge(
 /// Rewrites, in the stopped server's store, the pending compensation of a
 /// parked saga to credit the org A account the pinned grant does reach:
 /// a pending invocation the saga's pinned plan does not declare.
-#[cfg(riffdb_catalog_v3_leg)]
 fn forge_pending_compensation(ws: &TestWorkspace, saga_id: &str) -> TestResult<()> {
     use riffdb_storage_api::SagaCoordinationRepository as _;
     use riffdb_types::{
@@ -2323,7 +2237,6 @@ fn forge_pending_compensation(ws: &TestWorkspace, saga_id: &str) -> TestResult<(
 /// stored pending compensation that names an account the pinned grant does
 /// reach, but that the plan does not declare, is denied under the pin when a
 /// resume re-drives it, and nothing commits.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn a_pending_compensation_the_plan_does_not_declare_is_refused(
     fixture: &mut Fixture<'_>,
     saga_id: &str,
@@ -2360,7 +2273,6 @@ async fn a_pending_compensation_the_plan_does_not_declare_is_refused(
 }
 
 /// A saga cut by a process crash, and the balances before it.
-#[cfg(riffdb_catalog_v3_leg)]
 struct SagaCut {
     saga_id: String,
     observer: CallMetadata,
@@ -2372,7 +2284,6 @@ struct SagaCut {
 /// revoked, cancels it, and ends the daemon once the compensation of step 1,
 /// running under the revoked pin, has committed and before `AdvanceSagaStep`
 /// records it.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn cut_a_pinned_compensation_before_its_advance(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<SagaCut> {
@@ -2419,7 +2330,6 @@ async fn cut_a_pinned_compensation_before_its_advance(
 /// its outcome lookup under the same identity, with the pinned capability
 /// still revoked, records exactly one compensating ledger entry and ends the
 /// saga `Compensated`; the compensation applied once.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn a_cut_compensation_recovers_through_its_outcome_once(
     fixture: &mut Fixture<'_>,
     cut: &SagaCut,
@@ -2444,7 +2354,6 @@ async fn a_cut_compensation_recovers_through_its_outcome_once(
 /// Parks a saga `CompensationFailed` and ends the daemon once the
 /// orchestrator's abandon transition is durable and before its `Succeeded`
 /// audit row is appended.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn cut_an_abandon_before_its_terminal_audit(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<SagaCut> {
@@ -2504,7 +2413,6 @@ async fn cut_an_abandon_before_its_terminal_audit(
 /// the cut, and the orchestrator's retry of the same request returns the
 /// recorded abandon and appends the missing `Succeeded` audit row; a second
 /// retry writes nothing (the audit rows are checked once the server stops).
-#[cfg(riffdb_catalog_v3_leg)]
 async fn a_replayed_abandon_completes_its_audit(
     fixture: &mut Fixture<'_>,
     cut: &SagaCut,
@@ -2536,7 +2444,6 @@ async fn a_replayed_abandon_completes_its_audit(
 }
 
 /// Calls the administration `AbandonSaga` RPC.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn abandon(
     fixture: &Fixture<'_>,
     request: u32,
@@ -2563,14 +2470,12 @@ async fn abandon(
         .await
 }
 
-#[cfg(riffdb_catalog_v3_leg)]
 fn uuid_bytes_for_saga(saga_id: &str) -> [u8; 16] {
     *riffdb_client_rust::ApplicationUuid::from_text(saga_id.to_owned())
         .expect("valid saga uuid")
         .as_bytes()
 }
 
-#[cfg(riffdb_catalog_v3_leg)]
 fn abandon_refusal(
     result: Result<riffdb_client_rust::v1::AbandonSagaResponse, riffdb_client_rust::ClientError>,
 ) -> Option<PublicErrorKind> {
@@ -2581,7 +2486,6 @@ fn abandon_refusal(
 }
 
 /// Asserts one abandon succeeded and returns its record.
-#[cfg(riffdb_catalog_v3_leg)]
 fn abandoned(
     result: Result<riffdb_client_rust::v1::AbandonSagaResponse, riffdb_client_rust::ClientError>,
     context: &str,
@@ -2595,7 +2499,6 @@ fn abandoned(
 /// Checks every refusal of `ADR-0381` decision 9 against a parked saga, then
 /// abandons it as the unscoped orchestrator and checks the recorded steps,
 /// the replay and that the saga is terminal for every later call.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn abandon_parked_saga(
     fixture: &mut Fixture<'_>,
     saga_id: &str,
@@ -2677,7 +2580,6 @@ async fn abandon_parked_saga(
 /// saga whose committed effectful step declares no compensation used to loop
 /// on an internal defect. It now parks `CompensationFailed` with `NoHandler`,
 /// and only an operator abandon ends it.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn cancel_with_no_handler_parks_no_handler_and_abandon_ends_it(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
@@ -2764,7 +2666,6 @@ async fn cancel_with_no_handler_parks_no_handler_and_abandon_ends_it(
 /// capability's partitions is denied under its pin with nothing committed;
 /// resume re-drives the same identity without comparing authority, and the
 /// denial persists because the pin never widens.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn denied_compensation_parks_and_resume_retries_the_same_identity(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
@@ -2849,7 +2750,6 @@ async fn denied_compensation_parks_and_resume_retries_the_same_identity(
 /// on the account it credits) parks the saga `CompensationFailed` with the
 /// symbolic reason `outcome_not_success`, as a non-success outcome does
 /// (`ADR-0381` decision 7).
-#[cfg(riffdb_catalog_v3_leg)]
 async fn failed_compensation_parks_outcome_not_success(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {
@@ -2938,7 +2838,6 @@ async fn failed_compensation_parks_outcome_not_success(
 /// `ADR-0381` decision 7: a compensating command that commits a non-success
 /// outcome parks the saga with `OutcomeNotSuccess`; abandon records step 1 as
 /// left uncompensated.
-#[cfg(riffdb_catalog_v3_leg)]
 async fn non_success_compensation_parks_and_abandon_records_the_step(
     fixture: &mut Fixture<'_>,
 ) -> TestResult<()> {

@@ -1,19 +1,19 @@
 #![forbid(unsafe_code)]
-//! ADR-0384 decision 6: store creation through `initialize_database` uses the
-//! recipe this build compiles. The catalog V3 leg creates only catalog V3
-//! stores, and a default build creates only catalog V2 stores.
-// req: CVT-001
+//! ADR-0384 decision 6 as ADR-0399 amends it: store creation through
+//! `initialize_database` creates only catalog V3 stores; no build creates a
+//! catalog V2 store. `scripts/check-catalog-v3-leg` requires this test.
+// req: CVT-001, CVT-014
 
 use riffdb_catalog::CatalogHistoryOutcome;
 use riffdb_storage_api::{
-    AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, DatabaseIdentityProbe,
-    DatabaseIdentityProbePort, DatabaseInitializationResult, EvidencePageLimit,
+    AuthoritativeStateCatalogV3, DatabaseIdentityProbe, DatabaseIdentityProbePort,
+    DatabaseInitializationPort, DatabaseInitializationResult, EvidencePageLimit,
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     ReplicationPrimaryAdmissionReadPort, StartupValidationInputs, StructuralEvidenceCursor,
     StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
     StructuralOpenOutcome,
 };
-use riffdb_storage_redb::{CATALOG_V3_LEG, RedbOperationalPorts, RedbStore};
+use riffdb_storage_redb::{RedbOperationalPorts, RedbStore};
 use riffdb_types::{DatabaseId, DigestKeyId, Timestamp};
 
 fn database_id(fill: u8) -> DatabaseId {
@@ -22,11 +22,7 @@ fn database_id(fill: u8) -> DatabaseId {
 }
 
 fn expected_catalog() -> [u8; 32] {
-    if CATALOG_V3_LEG {
-        AuthoritativeStateCatalogV3.digest()
-    } else {
-        AuthoritativeStateCatalogV2.digest()
-    }
+    AuthoritativeStateCatalogV3.digest()
 }
 
 fn open_operational(store: RedbStore) -> RedbOperationalPorts {
@@ -72,7 +68,7 @@ fn open_operational(store: RedbStore) -> RedbOperationalPorts {
 }
 
 #[test]
-fn catalog_v3_leg_initialization_creates_only_catalog_v3_stores() {
+fn initialization_creates_only_catalog_v3_stores() {
     let scope = tempfile::TempDir::new().expect("scratch directory");
     for seed in [0x31_u8, 0x32] {
         let path = scope.path().join(format!("store-{seed}.redb"));

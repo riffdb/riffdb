@@ -49,6 +49,7 @@ fn physical_applier(path: &Path) -> RedbFollowerApplier {
     crate::startup::open_validated_follower_fixture(path, inputs())
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn receiver_retirement_preserves_live_bytes_and_exclusion_through_exact_retry() {
     let scope = crate::test_path::ScopedDirectory::new("receiver-retirement");
@@ -78,6 +79,7 @@ fn receiver_retirement_preserves_live_bytes_and_exclusion_through_exact_retry() 
         .unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn receiver_retirement_preflights_both_inventories_and_locks_before_unlink() {
     for location in ["candidate", "transfer"] {
@@ -106,6 +108,7 @@ fn receiver_retirement_preflights_both_inventories_and_locks_before_unlink() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn receiver_retirement_refuses_live_or_scratch_substitution_without_deleting_either() {
     for relative in [
@@ -130,6 +133,7 @@ fn receiver_retirement_refuses_live_or_scratch_substitution_without_deleting_eit
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn receiver_retirement_refuses_to_delete_the_live_directory_itself() {
     let scope = crate::test_path::ScopedDirectory::new("receiver-retirement-live-dir");
@@ -156,6 +160,7 @@ fn receiver_retirement_crash_child() {
         .unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn receiver_retirement_repeated_process_crashes_resume_without_losing_the_live_follower() {
     for edge in [

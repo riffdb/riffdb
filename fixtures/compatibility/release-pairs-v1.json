@@ -1,11 +1,6 @@
 {
   "schema": "riffdb.durable-release-pairs/v1",
   "downgrade": "unsupported",
-  "edges": [
-    {"source_release":"0.2.5-epoch-2-predecessor","target_release":"0.2.5","source":{"epoch":2,"writer":0},"target":{"epoch":2,"writer":2},"action":"online_compatible_advance","backup_required":false,"downtime_required":false},
-    {"source_release":"0.2.4-epoch-1","target_release":"0.2.5","source":{"epoch":1,"writer":5},"target":{"epoch":2,"writer":2},"action":"online_epoch_upgrade","backup_required":false,"downtime_required":false,"next_command":"riffdb storage upgrade --online"}
-  ],
-  "breaking_epochs": [
-    {"source_epoch":1,"target_epoch":2,"action":"online_epoch_upgrade","decision":"ADR-0353"}
-  ]
+  "edges": [  ],
+  "breaking_epochs": []
 }

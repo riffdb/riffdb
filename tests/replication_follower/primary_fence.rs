@@ -331,6 +331,7 @@ async fn primary_fence_public_tls_distinct_authority_replay_restart_and_audit_li
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn primary_fence_runtime_refuses_legacy_without_inventing_active_admission() {
     use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort;

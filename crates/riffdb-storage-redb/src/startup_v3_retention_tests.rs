@@ -42,6 +42,7 @@ fn receipts(path: &Path) -> Vec<AuthoritativeTransactionV3> {
         .collect()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicity() {
     let path = TestDatabasePath::new("v3-offline-prune");
@@ -150,6 +151,7 @@ fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicit
     assert!(!ports.clean_close_fast_startup());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_prune_preserves_per_transaction_refusal_unknown_and_retry_semantics() {
     use crate::{RedbOfflineRetention, RedbTestController, RedbTestOperation};
@@ -201,6 +203,7 @@ fn actual_v3_prune_process_child() {
     panic!("prune crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_prune_crashes_keep_checkpoint_invalidation_and_subrange_atomic() {
     for (edge, expected) in [
@@ -248,6 +251,7 @@ fn actual_v3_prune_crashes_keep_checkpoint_invalidation_and_subrange_atomic() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, STO-012, END-008, END-009
 #[test]
 fn offline_pruned_backup_restore_resolves_its_own_retained_journal_after_source_closes() {

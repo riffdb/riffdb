@@ -3,7 +3,9 @@
     reason = "the fixed durable-format digest key identifier is nonzero"
 )]
 
-//! Source-free durable-format comparison before redb may open for mutation (`ADR-0353`).
+//! Source-free durable-format comparison before redb may open for mutation
+//! (`ADR-0399` decision 2): a store opens only when its marker pair equals
+//! this binary's exactly; every other inventory is refused unchanged.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -14,32 +16,34 @@ use crate::media::{JournalMedia, RealJournalMedia};
 use riffdb_storage_api::{
     DURABLE_FORMAT_MARKER_BYTES, DURABLE_FORMAT_MARKER_V1_BYTES, DurableFormatAction,
     DurableFormatIdentity, DurableFormatMarker, DurableFormatMarkerError, DurableFormatMarkerV1,
-    DurableFormatPreflightError, SafeFormatCommand, advanced_marker_for_manifest,
+    DurableFormatPreflightError, SafeFormatCommand, current_durable_format_fence_marker,
     current_durable_format_manifest, current_durable_format_marker, decode_durable_format_marker,
-    decode_durable_format_marker_v1, encode_durable_format_marker, preflight_durable_format,
+    decode_durable_format_marker_v1, encode_durable_format_marker, encode_durable_format_marker_v1,
 };
 
 const MARKER_SUFFIX: &str = ".riffdb-format-v2";
 const MARKER_STAGING_SUFFIX: &str = ".riffdb-format-v2.staging";
-const LEGACY_MARKER_V1_SUFFIX: &str = ".riffdb-format-v1";
+const FENCE_MARKER_SUFFIX: &str = ".riffdb-format-v1";
+const FENCE_MARKER_STAGING_SUFFIX: &str = ".riffdb-format-v1.staging";
 
 /// Closed pre-open state for one redb database path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RedbDurableFormatPreflight {
-    /// Neither database nor marker exists; current initialization is allowed.
+    /// No database exists and the markers are absent or this release's own
+    /// interrupted initialization; Fresh V3 creation is allowed.
     InitializeCurrent,
-    /// The exact current `.riffdb-format-v2` marker is present and checked.
+    /// The exact current marker pair is present and checked.
     OpenCurrent,
-    /// Compatible `.riffdb-format-v2` marker (`(storage_epoch, physical_layout_version)` match and
-    /// `min_reader_version <= binary_reader_version`); opens directly in place in `<1s` and
-    /// atomically advances `.riffdb-format-v2` (`ADR-0353` Decision 1).
+    /// Retired by `ADR-0399` decision 2: preflight never selects it, and no
+    /// marker is advanced at open. WP-998 deletes it with its last consumer.
     OnlineCompatibleAdvance {
         /// Retained compatible marker on disk before open.
         current: DurableFormatMarker,
         /// Target marker atomically published upon open.
         target: DurableFormatMarker,
     },
-    /// A declared offline or loopback-online epoch transition is required before normal startup.
+    /// Retired by `ADR-0399` decision 7: preflight never selects it. WP-998
+    /// deletes it with the offline upgrade tool.
     OfflineUpgradeRequired {
         /// The retained predecessor identity.
         current: DurableFormatIdentity,
@@ -57,15 +61,16 @@ pub enum RedbDurableFormatPreflightError {
     Unavailable,
     /// Database/marker presence was ambiguous and cannot authorize creation.
     AmbiguousInventory,
-    /// The marker was malformed, corrupt, or had an incompatible reader/layout version.
+    /// The marker was malformed, corrupt, or of an unknown encoding version.
     Marker(DurableFormatMarkerError),
-    /// The retained release has no edge to this binary.
+    /// The typed unsupported-format refusal (`ADR-0399` decision 3): another
+    /// release or build wrote the store, and this release opens only its own.
     Unsupported(DurableFormatPreflightError),
 }
 
 impl RedbDurableFormatPreflightError {
-    /// Returns the retained identity when it was decoded and rejected as an
-    /// unsupported release edge. Corrupt or ambiguous bytes deliberately
+    /// Returns the retained identity when it was decoded and refused as
+    /// another release's format. Corrupt or ambiguous bytes deliberately
     /// remain `None` rather than exposing a guessed identity.
     #[must_use]
     pub const fn current_identity(self) -> Option<DurableFormatIdentity> {
@@ -122,10 +127,17 @@ pub fn durable_format_marker_path(database_path: &Path) -> PathBuf {
     sibling_with_suffix(database_path, MARKER_SUFFIX)
 }
 
-/// Returns the read-only legacy `.riffdb-format-v1` sibling path (`epoch-1` classification).
+/// Returns the `.riffdb-format-v1` sibling path: the permanent fence marker
+/// of this release's stores, or the marker of an epoch-1 store.
+#[must_use]
+pub fn durable_format_fence_marker_path(database_path: &Path) -> PathBuf {
+    sibling_with_suffix(database_path, FENCE_MARKER_SUFFIX)
+}
+
+/// The `.riffdb-format-v1` sibling path, by its historical name.
 #[must_use]
 pub(crate) fn legacy_v1_durable_format_marker_path(database_path: &Path) -> PathBuf {
-    sibling_with_suffix(database_path, LEGACY_MARKER_V1_SUFFIX)
+    durable_format_fence_marker_path(database_path)
 }
 
 /// Compares immutable path/marker identity without opening redb.
@@ -137,74 +149,99 @@ pub fn preflight_durable_format_path(
 
 /// Media-parameterized preflight so a simulated open is simulated from its
 /// first filesystem touch (ADR-0113 Phase 1 item 2).
+///
+/// `ADR-0399` decision 2: no store, or only this release's interrupted
+/// initialization, admits Fresh V3 creation; a store opens only when both
+/// markers equal this release's; every other decodable inventory is the typed
+/// unsupported-format refusal; corrupt, empty or ambiguous markers keep their
+/// AFC-003 refusals. Nothing is written.
 pub(crate) fn preflight_durable_format_path_with_media(
     media: &dyn JournalMedia,
     database_path: &Path,
 ) -> Result<RedbDurableFormatPreflight, RedbDurableFormatPreflightError> {
     let marker_path = durable_format_marker_path(database_path);
-    let legacy_v1_path = legacy_v1_durable_format_marker_path(database_path);
+    let fence_path = durable_format_fence_marker_path(database_path);
     let database = metadata_state(media, database_path)?;
-    let marker = metadata_state(media, &marker_path)?;
-    let legacy_v1 = metadata_state(media, &legacy_v1_path)?;
+    let marker = match metadata_state(media, &marker_path)? {
+        FileState::Absent => None,
+        FileState::Empty => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
+        FileState::Present => Some(read_marker(media, &marker_path)?),
+    };
+    let fence = match metadata_state(media, &fence_path)? {
+        FileState::Absent => None,
+        FileState::Empty => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
+        FileState::Present => Some(read_legacy_v1_marker(media, &fence_path)?),
+    };
+    let current_marker = marker.is_none_or(|marker| marker == current_durable_format_marker());
+    let current_fence = fence.is_none_or(|fence| fence == current_durable_format_fence_marker());
+    match database {
+        FileState::Absent | FileState::Empty => {
+            // Creation writes the fence first, then the v2 marker, then the
+            // container, so a v2 marker without the fence is never ours.
+            if current_marker && current_fence && (marker.is_none() || fence.is_some()) {
+                Ok(RedbDurableFormatPreflight::InitializeCurrent)
+            } else {
+                Err(unsupported(marker, fence))
+            }
+        }
+        FileState::Present => {
+            if marker.is_some() && fence.is_some() && current_marker && current_fence {
+                Ok(RedbDurableFormatPreflight::OpenCurrent)
+            } else {
+                Err(unsupported(marker, fence))
+            }
+        }
+    }
+}
 
-    if marker != FileState::Absent && legacy_v1 != FileState::Absent {
+/// Checks a staged sibling database: its v2 marker must be this release's,
+/// and a fence beside it, when the stage's own open wrote one, must be this
+/// release's too. Publication replaces only the target's v2 marker; the
+/// target carries, or is given, this release's fence.
+pub(crate) fn preflight_staged_durable_format_path(
+    stage: &Path,
+) -> Result<RedbDurableFormatPreflight, RedbDurableFormatPreflightError> {
+    let media = &RealJournalMedia;
+    let marker_path = durable_format_marker_path(stage);
+    let fence_path = durable_format_fence_marker_path(stage);
+    if metadata_state(media, stage)? != FileState::Present
+        || metadata_state(media, &marker_path)? != FileState::Present
+    {
         return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
     }
-
-    match (database, marker) {
-        (FileState::Absent, FileState::Absent) if legacy_v1 == FileState::Absent => {
-            Ok(RedbDurableFormatPreflight::InitializeCurrent)
-        }
-        (FileState::Empty, FileState::Absent) if legacy_v1 == FileState::Absent => {
-            Ok(RedbDurableFormatPreflight::InitializeCurrent)
-        }
-        (FileState::Absent | FileState::Empty, FileState::Absent) => {
-            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
-        }
-        (FileState::Present, FileState::Absent) => match legacy_v1 {
-            FileState::Present => preflight_legacy_v1_marker(media, &legacy_v1_path),
-            FileState::Empty => Err(RedbDurableFormatPreflightError::AmbiguousInventory),
-            FileState::Absent => {
-                // Un-marked database files carry no verified `.riffdb-format-v2` proof and
-                // therefore require an explicit backup-bound offline stamp before open.
-                let manifest = current_durable_format_manifest();
-                let current = DurableFormatIdentity::new(
-                    manifest.epoch(),
-                    riffdb_storage_api::DurableFormatWriter::new(0),
-                );
-                Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired {
-                    current,
-                    binary: manifest.identity(),
-                    action: DurableFormatAction::OfflineInPlace {
-                        backup_required: true,
-                        free_space_source_multiples: 2,
-                        downtime_required: true,
-                        one_way: true,
-                        next_command: SafeFormatCommand::Upgrade,
-                    },
-                })
-            }
-        },
-        (FileState::Present, FileState::Present) => preflight_existing_marker(media, &marker_path),
-        (FileState::Present, FileState::Empty) => {
-            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
-        }
-        (FileState::Absent | FileState::Empty, FileState::Present) => {
-            match preflight_existing_marker(media, &marker_path)? {
-                RedbDurableFormatPreflight::OpenCurrent => {
-                    Ok(RedbDurableFormatPreflight::InitializeCurrent)
-                }
-                RedbDurableFormatPreflight::InitializeCurrent
-                | RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
-                | RedbDurableFormatPreflight::OfflineUpgradeRequired { .. } => {
-                    Err(RedbDurableFormatPreflightError::AmbiguousInventory)
-                }
-            }
-        }
-        (FileState::Absent | FileState::Empty, FileState::Empty) => {
-            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
-        }
+    let fence = match metadata_state(media, &fence_path)? {
+        FileState::Absent => None,
+        FileState::Present => Some(read_legacy_v1_marker(media, &fence_path)?),
+        FileState::Empty => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
+    };
+    let marker = read_marker(media, &marker_path)?;
+    if marker == current_durable_format_marker()
+        && fence.is_none_or(|fence| fence == current_durable_format_fence_marker())
+    {
+        Ok(RedbDurableFormatPreflight::OpenCurrent)
+    } else {
+        Err(unsupported(Some(marker), fence))
     }
+}
+
+/// The retained identity a refusal names: the v2 marker's, else the v1
+/// marker's, else the unmarked writer 0 of the current epoch.
+fn unsupported(
+    marker: Option<DurableFormatMarker>,
+    fence: Option<DurableFormatMarkerV1>,
+) -> RedbDurableFormatPreflightError {
+    let retained = marker
+        .map(DurableFormatMarker::identity)
+        .or_else(|| fence.map(DurableFormatMarkerV1::identity))
+        .unwrap_or_else(|| {
+            DurableFormatIdentity::new(
+                current_durable_format_manifest().epoch(),
+                riffdb_storage_api::DurableFormatWriter::new(0),
+            )
+        });
+    RedbDurableFormatPreflightError::Unsupported(DurableFormatPreflightError::unsupported_format(
+        retained,
+    ))
 }
 
 /// Publishes current initialization intent before redb may create a container.
@@ -216,6 +253,8 @@ pub(crate) fn publish_initialized_current_marker(
     publish_initialized_current_marker_with_media(&RealJournalMedia, database_path, preflight)
 }
 
+/// Writes the fence marker first, then the v2 marker (`ADR-0399` decision 5),
+/// each idempotently over this release's own interrupted initialization.
 pub(crate) fn publish_initialized_current_marker_with_media(
     media: &dyn JournalMedia,
     database_path: &Path,
@@ -224,36 +263,50 @@ pub(crate) fn publish_initialized_current_marker_with_media(
     if preflight != RedbDurableFormatPreflight::InitializeCurrent {
         return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
     }
+    ensure_current_fence_with_media(media, database_path)?;
     publish_marker_bytes(media, database_path, current_durable_format_marker(), None)
 }
 
-/// Atomically advances `.riffdb-format-v2` during `OnlineCompatibleAdvance` (`ADR-0353`).
-pub(crate) fn advance_compatible_current_marker(
+/// Ensures the permanent fence marker beside `database_path` is this
+/// release's: an absent fence is written durably, an equal one is kept and
+/// any other refuses unchanged. Every path that places a store at a new
+/// location calls it before its v2 marker exists (CVT-013).
+pub(crate) fn ensure_current_fence(
     database_path: &Path,
-    preflight: RedbDurableFormatPreflight,
 ) -> Result<(), RedbDurableFormatPreflightError> {
-    advance_compatible_current_marker_with_media(&RealJournalMedia, database_path, preflight)
+    ensure_current_fence_with_media(&RealJournalMedia, database_path)
 }
 
-pub(crate) fn advance_compatible_current_marker_with_media(
+pub(crate) fn ensure_current_fence_with_media(
     media: &dyn JournalMedia,
     database_path: &Path,
-    preflight: RedbDurableFormatPreflight,
 ) -> Result<(), RedbDurableFormatPreflightError> {
-    let RedbDurableFormatPreflight::OnlineCompatibleAdvance { current, target } = preflight else {
-        return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
-    };
-    let manifest = current_durable_format_manifest();
-    if riffdb_storage_api::preflight_durable_format_marker(current)
-        != Ok(DurableFormatAction::OnlineCompatibleAdvance)
-        || advanced_marker_for_manifest(current, manifest) != target
-    {
-        return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
+    let fence_path = durable_format_fence_marker_path(database_path);
+    let expected = current_durable_format_fence_marker();
+    match metadata_state(media, &fence_path)? {
+        FileState::Present => {
+            let observed = read_legacy_v1_marker(media, &fence_path)?;
+            return if observed == expected {
+                Ok(())
+            } else {
+                Err(unsupported(None, Some(observed)))
+            };
+        }
+        FileState::Empty => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
+        FileState::Absent => {}
     }
-    publish_marker_bytes(media, database_path, target, Some(preflight))
+    let staging_path = sibling_with_suffix(database_path, FENCE_MARKER_STAGING_SUFFIX);
+    write_staged_then_rename(
+        media,
+        &staging_path,
+        &fence_path,
+        &encode_durable_format_marker_v1(expected),
+        true,
+    )
 }
 
-/// Publishes the current marker only for an explicit offline backup-bound transition.
+/// Publishes the current marker only for an explicit offline backup-bound
+/// transition. Retired with the offline upgrade tool (WP-998).
 pub(crate) fn publish_upgraded_current_marker(
     database_path: &Path,
     preflight: RedbDurableFormatPreflight,
@@ -282,33 +335,26 @@ pub(crate) fn publish_upgraded_current_marker(
     )
 }
 
-/// Raises the local reader floor before the Standard writer can emit a saga frame.
+/// Qualifies the reader floor before the Standard writer can emit a saga
+/// frame. This release's minimum reader (4) is above the saga journal's (2),
+/// so the check only confirms the exact current marker and syncs its
+/// directory; it never writes a marker.
 pub(crate) fn fence_saga_journal_reader(
     media: &dyn JournalMedia,
     database_path: &Path,
 ) -> Result<(), RedbDurableFormatPreflightError> {
     let marker_path = durable_format_marker_path(database_path);
     let current = read_marker(media, &marker_path)?;
-    if riffdb_storage_api::preflight_durable_format_marker(current)
-        != Ok(DurableFormatAction::OpenCurrent)
+    if current != current_durable_format_marker()
+        || current.min_reader_version() < riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION
     {
         return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
     }
-    let minimum = riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION;
-    if current.min_reader_version() >= minimum {
-        // A previous process may have stopped after rename and before syncing
-        // the directory. Qualify this floor before the first append in this process.
-        return media
-            .sync_parent_all(&marker_path)
-            .map_err(|_| RedbDurableFormatPreflightError::Unavailable);
-    }
-    let target = DurableFormatMarker::new(
-        current.storage_epoch(),
-        current.physical_layout_version(),
-        minimum,
-        current.active_writer_version(),
-    );
-    replace_marker_bytes(media, database_path, target, true)
+    // A previous process may have stopped after rename and before syncing
+    // the directory. Qualify this floor before the first append in this process.
+    media
+        .sync_parent_all(&marker_path)
+        .map_err(|_| RedbDurableFormatPreflightError::Unavailable)
 }
 
 fn publish_marker_bytes(
@@ -322,16 +368,12 @@ fn publish_marker_bytes(
         .try_exists(&marker_path)
         .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?
     {
-        match preflight_existing_marker(media, &marker_path)? {
-            RedbDurableFormatPreflight::OpenCurrent
-                if read_marker(media, &marker_path)? == target_marker =>
-            {
-                return Ok(());
-            }
-            observed @ (RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
-            | RedbDurableFormatPreflight::OfflineUpgradeRequired { .. })
-                if Some(observed) == expected_witness => {}
-            _ => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
+        let observed = read_marker(media, &marker_path)?;
+        if observed == target_marker {
+            return Ok(());
+        }
+        if expected_witness.is_none() {
+            return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
         }
     }
     replace_marker_bytes(
@@ -348,86 +390,53 @@ fn replace_marker_bytes(
     target_marker: DurableFormatMarker,
     replace: bool,
 ) -> Result<(), RedbDurableFormatPreflightError> {
-    let marker_path = durable_format_marker_path(database_path);
-    let staging_path = sibling_with_suffix(database_path, MARKER_STAGING_SUFFIX);
-    if replace
+    write_staged_then_rename(
+        media,
+        &sibling_with_suffix(database_path, MARKER_STAGING_SUFFIX),
+        &durable_format_marker_path(database_path),
+        &encode_durable_format_marker(target_marker),
+        replace,
+    )
+}
+
+fn write_staged_then_rename(
+    media: &dyn JournalMedia,
+    staging_path: &Path,
+    target_path: &Path,
+    encoded: &[u8],
+    replace_staging: bool,
+) -> Result<(), RedbDurableFormatPreflightError> {
+    if replace_staging
         && media
-            .try_exists(&staging_path)
+            .try_exists(staging_path)
             .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?
     {
         media
-            .remove_file(&staging_path)
+            .remove_file(staging_path)
             .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?;
     }
     let mut staging = media
-        .create_new_write_only(&staging_path)
+        .create_new_write_only(staging_path)
         .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?;
-    let encoded = encode_durable_format_marker(target_marker);
     let result = (|| {
         staging
-            .write_all(&encoded)
+            .write_all(encoded)
             .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?;
         staging
             .sync_all()
             .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?;
         drop(staging);
         media
-            .rename(&staging_path, &marker_path)
+            .rename(staging_path, target_path)
             .map_err(|_| RedbDurableFormatPreflightError::Unavailable)?;
         media
-            .sync_parent_all(&marker_path)
+            .sync_parent_all(target_path)
             .map_err(|_| RedbDurableFormatPreflightError::Unavailable)
     })();
     if result.is_err() {
-        let _ = media.remove_file(&staging_path);
+        let _ = media.remove_file(staging_path);
     }
     result
-}
-
-fn preflight_existing_marker(
-    media: &dyn JournalMedia,
-    marker_path: &Path,
-) -> Result<RedbDurableFormatPreflight, RedbDurableFormatPreflightError> {
-    let marker = read_marker(media, marker_path)?;
-    let manifest = current_durable_format_manifest();
-    if marker.storage_epoch() > manifest.epoch()
-        || (marker.storage_epoch() == manifest.epoch()
-            && marker.active_writer_version() > manifest.writer())
-    {
-        preflight_durable_format(marker.identity())
-            .map_err(RedbDurableFormatPreflightError::Unsupported)?;
-    }
-    let action = riffdb_storage_api::preflight_durable_format_marker(marker)
-        .map_err(RedbDurableFormatPreflightError::Marker)?;
-    match action {
-        DurableFormatAction::OpenCurrent => Ok(RedbDurableFormatPreflight::OpenCurrent),
-        DurableFormatAction::OnlineCompatibleAdvance => {
-            Ok(RedbDurableFormatPreflight::OnlineCompatibleAdvance {
-                current: marker,
-                target: advanced_marker_for_manifest(marker, manifest),
-            })
-        }
-        other => Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired {
-            current: marker.identity(),
-            binary: manifest.identity(),
-            action: other,
-        }),
-    }
-}
-
-fn preflight_legacy_v1_marker(
-    media: &dyn JournalMedia,
-    legacy_v1_path: &Path,
-) -> Result<RedbDurableFormatPreflight, RedbDurableFormatPreflightError> {
-    let marker = read_legacy_v1_marker(media, legacy_v1_path)?;
-    let manifest = current_durable_format_manifest();
-    let action = preflight_durable_format(marker.identity())
-        .map_err(RedbDurableFormatPreflightError::Unsupported)?;
-    Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired {
-        current: marker.identity(),
-        binary: manifest.identity(),
-        action,
-    })
 }
 
 pub(crate) fn read_marker(
@@ -509,8 +518,8 @@ mod tests {
 
     use riffdb_storage_api::{
         AlphaFormatEpoch, CompatibilityFixtureDigest, DurableFormatMarkerV1,
-        DurableFormatReaderVersion, DurableFormatWriter, FormatWriter, REDB_LAYOUT_VERSION,
-        StorageFormatEpoch, current_durable_format_marker, encode_durable_format_marker,
+        DurableFormatReaderVersion, DurableFormatWriter, REDB_LAYOUT_VERSION,
+        current_durable_format_marker, encode_durable_format_marker,
         encode_durable_format_marker_v1,
     };
     use riffdb_types::SchemaHash;
@@ -531,9 +540,17 @@ mod tests {
         root
     }
 
-    // req: AFC-013
+    fn fence_bytes() -> Vec<u8> {
+        encode_durable_format_marker_v1(current_durable_format_fence_marker()).to_vec()
+    }
+
+    fn marker_bytes() -> Vec<u8> {
+        encode_durable_format_marker(current_durable_format_marker()).to_vec()
+    }
+
+    // req: AFC-013, CVT-012
     #[test]
-    fn missing_current_compatible_advance_and_exact_current_are_distinct() {
+    fn only_no_store_or_the_exact_release_pair_is_admitted() {
         let root = root("current");
         let database = root.join("app.redb");
         assert_eq!(
@@ -541,89 +558,71 @@ mod tests {
             Ok(RedbDurableFormatPreflight::InitializeCurrent)
         );
         fs::write(&database, b"nonempty database placeholder").expect("write database");
+        // An unmarked store is another release's.
         assert!(matches!(
             preflight_durable_format_path(&database),
-            Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired { .. })
+            Err(RedbDurableFormatPreflightError::Unsupported(_))
         ));
-
-        let compatible_predecessor = DurableFormatMarker::new(
-            StorageFormatEpoch::new(2).unwrap(),
-            REDB_LAYOUT_VERSION,
-            DurableFormatReaderVersion::new(1).unwrap(),
-            FormatWriter::new(0),
-        );
-        fs::write(
-            durable_format_marker_path(&database),
-            encode_durable_format_marker(compatible_predecessor),
-        )
-        .expect("write compatible predecessor marker");
-        let observed = preflight_durable_format_path(&database).expect("preflight");
-        assert_eq!(
-            observed,
-            RedbDurableFormatPreflight::OnlineCompatibleAdvance {
-                current: compatible_predecessor,
-                target: current_durable_format_marker(),
-            }
-        );
-        advance_compatible_current_marker(&database, observed).expect("advance marker");
+        fs::write(durable_format_fence_marker_path(&database), fence_bytes()).unwrap();
+        fs::write(durable_format_marker_path(&database), marker_bytes()).unwrap();
         assert_eq!(
             preflight_durable_format_path(&database),
             Ok(RedbDurableFormatPreflight::OpenCurrent)
         );
+        // Either marker alone is not the pair.
+        fs::remove_file(durable_format_fence_marker_path(&database)).unwrap();
+        assert!(matches!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::Unsupported(_))
+        ));
+        fs::write(durable_format_fence_marker_path(&database), fence_bytes()).unwrap();
+        fs::remove_file(durable_format_marker_path(&database)).unwrap();
+        assert!(matches!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::Unsupported(_))
+        ));
     }
 
-    // req: AFC-002, AFC-013
+    // req: AFC-002, AFC-013, CVT-012
     #[test]
-    fn unsupported_or_incompatible_reader_marker_refuses_without_changing_either_file() {
+    fn every_other_marker_is_refused_typed_without_changing_any_file() {
         let root = root("refusal");
         let database = root.join("app.redb");
         let database_bytes = b"do not mutate this database";
         fs::write(&database, database_bytes).expect("write database");
         let marker_path = durable_format_marker_path(&database);
-        let unsupported = DurableFormatMarker::new(
-            AlphaFormatEpoch::new(3).expect("epoch"),
-            REDB_LAYOUT_VERSION,
-            DurableFormatReaderVersion::new(1).expect("reader"),
-            DurableFormatWriter::new(1),
-        );
-        let marker_bytes = encode_durable_format_marker(unsupported);
-        fs::write(&marker_path, marker_bytes).expect("write marker");
+        let fence_path = durable_format_fence_marker_path(&database);
+        let reader = |value| DurableFormatReaderVersion::new(value).unwrap();
+        for (epoch, min_reader, writer) in [(2, 1, 1), (2, 1, 2), (2, 2, 3), (2, 5, 4), (3, 4, 4)] {
+            let other = DurableFormatMarker::new(
+                AlphaFormatEpoch::new(epoch).unwrap(),
+                REDB_LAYOUT_VERSION,
+                reader(min_reader),
+                DurableFormatWriter::new(writer),
+            );
+            let other_bytes = encode_durable_format_marker(other);
+            fs::write(&marker_path, other_bytes).unwrap();
+            for fence in [false, true] {
+                if fence {
+                    fs::write(&fence_path, fence_bytes()).unwrap();
+                } else {
+                    let _ = fs::remove_file(&fence_path);
+                }
+                let error = preflight_durable_format_path(&database).expect_err("refused");
+                assert_eq!(error.current_identity(), Some(other.identity()));
+                assert_eq!(
+                    error.binary_identity(),
+                    current_durable_format_manifest().identity()
+                );
+                assert_eq!(error.next_command(), SafeFormatCommand::CreateNewDatabase);
+                assert!(error.to_string().contains("unsupported_format"));
+                assert_eq!(fs::read(&database).unwrap(), database_bytes);
+                assert_eq!(fs::read(&marker_path).unwrap(), other_bytes);
+            }
+        }
 
-        let error = preflight_durable_format_path(&database).expect_err("unsupported marker");
-        assert_eq!(error.current_identity(), Some(unsupported.identity()));
-        assert_eq!(
-            error.binary_identity(),
-            current_durable_format_manifest().identity()
-        );
-        assert_eq!(error.next_command(), SafeFormatCommand::UseMatchingBinary);
-        assert_eq!(fs::read(&database).expect("read database"), database_bytes);
-        assert_eq!(fs::read(&marker_path).expect("read marker"), marker_bytes);
-
-        // Incompatible reader version in same epoch MUST also fail closed before mutation.
-        let future_reader = DurableFormatMarker::new(
-            AlphaFormatEpoch::new(2).expect("epoch"),
-            REDB_LAYOUT_VERSION,
-            DurableFormatReaderVersion::new(4).expect("reader"),
-            DurableFormatWriter::new(1),
-        );
-        let future_reader_bytes = encode_durable_format_marker(future_reader);
-        fs::write(&marker_path, future_reader_bytes).expect("write future reader marker");
-        let reader_err =
-            preflight_durable_format_path(&database).expect_err("future reader must fail closed");
-        assert!(matches!(
-            reader_err,
-            RedbDurableFormatPreflightError::Marker(
-                DurableFormatMarkerError::IncompatibleReaderVersion { .. }
-            )
-        ));
-        assert_eq!(fs::read(&database).expect("read database"), database_bytes);
-        assert_eq!(
-            fs::read(&marker_path).expect("read marker"),
-            future_reader_bytes
-        );
-
-        // Legacy v1 marker classifies as OnlineEpochUpgrade without mutating bytes.
-        fs::remove_file(&marker_path).unwrap();
+        // v0.2.5's epoch-1 marker alone, and a foreign fence beside the
+        // current v2 marker, are refused the same way.
         let v1 = DurableFormatMarkerV1::new(
             DurableFormatIdentity::new(
                 AlphaFormatEpoch::new(1).unwrap(),
@@ -632,35 +631,68 @@ mod tests {
             SchemaHash::from_bytes([0x44; 32]),
             CompatibilityFixtureDigest::from_bytes([0x55; 32]),
         );
-        let v1_path = legacy_v1_durable_format_marker_path(&database);
         let v1_bytes = encode_durable_format_marker_v1(v1);
-        fs::write(&v1_path, v1_bytes).unwrap();
+        fs::remove_file(&marker_path).unwrap();
+        fs::write(&fence_path, v1_bytes).unwrap();
+        let error = preflight_durable_format_path(&database).expect_err("epoch 1");
+        assert_eq!(error.current_identity(), Some(v1.identity()));
+        fs::write(&marker_path, marker_bytes()).unwrap();
+        assert!(matches!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::Unsupported(_))
+        ));
+        assert_eq!(fs::read(&database).unwrap(), database_bytes);
+        assert_eq!(fs::read(&fence_path).unwrap(), v1_bytes);
+
+        // Corrupt and empty markers keep their AFC-003 refusals.
+        fs::write(&fence_path, fence_bytes()).unwrap();
+        fs::write(&marker_path, b"short").unwrap();
         assert_eq!(
             preflight_durable_format_path(&database),
-            Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired {
-                current: v1.identity(),
-                binary: current_durable_format_manifest().identity(),
-                action: DurableFormatAction::OnlineEpochUpgrade {
-                    backup_required: false,
-                    downtime_required: false,
-                    next_command: SafeFormatCommand::OnlineUpgrade,
-                },
-            })
+            Err(RedbDurableFormatPreflightError::Marker(
+                DurableFormatMarkerError::Malformed
+            ))
         );
-        assert_eq!(fs::read(&database).unwrap(), database_bytes);
-        assert_eq!(fs::read(&v1_path).unwrap(), v1_bytes);
+        fs::write(&marker_path, b"").unwrap();
+        assert_eq!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
+        );
     }
 
+    // req: AFC-013, CVT-013
     #[test]
-    fn current_marker_publication_requires_the_new_container_witness() {
+    fn initialization_writes_the_fence_first_and_resumes_only_its_own_pair() {
         let root = root("publication");
         let database = root.join("app.redb");
         let witness = preflight_durable_format_path(&database).expect("preflight absent path");
         publish_initialized_current_marker(&database, witness).expect("publish current marker");
         assert_eq!(
+            fs::read(durable_format_fence_marker_path(&database)).unwrap(),
+            fence_bytes()
+        );
+        assert_eq!(
+            fs::read(durable_format_marker_path(&database)).unwrap(),
+            marker_bytes()
+        );
+        assert_eq!(
             preflight_durable_format_path(&database),
             Ok(RedbDurableFormatPreflight::InitializeCurrent)
         );
+        // A crash after the fence alone resumes; a v2 marker without the
+        // fence was not written by this release.
+        fs::remove_file(durable_format_marker_path(&database)).unwrap();
+        assert_eq!(
+            preflight_durable_format_path(&database),
+            Ok(RedbDurableFormatPreflight::InitializeCurrent)
+        );
+        publish_initialized_current_marker(&database, witness).expect("resume");
+        fs::remove_file(durable_format_fence_marker_path(&database)).unwrap();
+        assert!(matches!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::Unsupported(_))
+        ));
+        fs::write(durable_format_fence_marker_path(&database), fence_bytes()).unwrap();
         fs::write(&database, b"container").expect("write container");
         assert_eq!(
             preflight_durable_format_path(&database),

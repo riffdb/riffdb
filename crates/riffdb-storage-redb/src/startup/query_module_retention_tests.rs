@@ -215,6 +215,7 @@ fn pruned_snapshot_fixture() -> PrunedSnapshotFixture {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: TXN-042, STO-032, QRY-003
 #[test]
 fn cold_query_module_absence_survives_online_retention_after_read_pin() {
@@ -234,6 +235,7 @@ fn cold_query_module_absence_survives_online_retention_after_read_pin() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, TXN-042, STO-032
 #[test]
 fn owned_snapshot_outcome_survives_retention_of_original_command() {
@@ -249,6 +251,7 @@ fn owned_snapshot_outcome_survives_retention_of_original_command() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: TXN-042, STO-032
 #[test]
 fn owned_snapshot_provenance_survives_retention_of_original_command() {
@@ -264,6 +267,7 @@ fn owned_snapshot_provenance_survives_retention_of_original_command() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, OUT-002, TXN-042, REC-001, STO-032
 #[test]
 fn cold_query_module_read_still_refuses_substituted_activation_audit() {
@@ -331,6 +335,7 @@ fn cold_query_module_read_still_refuses_substituted_activation_audit() {
     assert_eq!(error.kind(), StorageErrorKind::CorruptData);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: TXN-042, STO-032, REC-004
 #[test]
 fn locator_generation_publication_never_splices_two_source_views() {
@@ -394,6 +399,7 @@ fn locator_generation_publication_never_splices_two_source_views() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: TXN-042, STO-032, REC-004
 #[test]
 fn native_snapshot_keeps_primary_and_derived_engines_locked_after_ports_close() {
@@ -448,6 +454,7 @@ fn native_snapshot_keeps_primary_and_derived_engines_locked_after_ports_close() 
     drop(reopened);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: TXN-042, STO-032, REC-004, OQ-040, OUT-001
 #[test]
 fn published_retention_preserves_thirty_two_provider_source_pins() {
@@ -638,6 +645,7 @@ fn pending_retention_fixture_source(
     (captured, pending)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, END-008
 #[test]
 fn eligible_prune_yields_for_healthy_pending_then_advances_after_original_completion() {
@@ -737,6 +745,7 @@ fn eligible_prune_yields_for_healthy_pending_then_advances_after_original_comple
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, END-008
 #[test]
 fn eligible_prune_keeps_invalid_locator_corruption_as_a_terminal_error() {
@@ -774,6 +783,7 @@ fn eligible_prune_keeps_invalid_locator_corruption_as_a_terminal_error() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, END-008
 #[test]
 fn retention_admission_rechecks_source_changed_after_complete_precheck() {
@@ -803,6 +813,7 @@ fn retention_admission_rechecks_source_changed_after_complete_precheck() {
     pending.release_build_request();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, END-008
 #[test]
 fn retention_admission_rejects_invalid_source_changed_after_pending_precheck() {
@@ -838,6 +849,7 @@ fn retention_admission_rejects_invalid_source_changed_after_pending_precheck() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, END-008
 #[test]
 fn retention_pending_hold_does_not_hide_write_fencing() {

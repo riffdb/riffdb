@@ -256,7 +256,7 @@ fn committed_promotion_reconciliation_requires_cutover_and_reuses_one_lineage() 
     // lineage alone cannot replace the exact external audit. Catalog V3: the
     // promotion is retired, so the ordinary open admits the store
     // (ADR-0379 decision 5 and its consequences).
-    assert_eq!(crate::RedbStore::open(&path).is_ok(), crate::CATALOG_V3_LEG);
+    assert!(crate::RedbStore::open(&path).is_ok());
     assert!(owner.apply_promotion_cutover(&record).is_err());
 }
 
@@ -383,31 +383,19 @@ fn committed_promotion_reconciliation_process_crashes_resume_without_restamping(
     const RETIREMENT: &str = "RIFFDB_PROMOTION_RETIREMENT_CRASH_EDGE";
     // Catalog V3 retires the promotion as its last step (ADR-0379 decision
     // 4): every cut around the retirement resumes to one exact retirement.
-    let edges: &[(&str, &str, bool)] = if crate::CATALOG_V3_LEG {
-        &[
-            (RECONCILIATION, "authority-joined", false),
-            (RECONCILIATION, "committed-receipt", false),
-            (RECONCILIATION, "source-validated", false),
-            (RECONCILIATION, "validated-receipt", false),
-            (RECONCILIATION, "succeeded-receipt", false),
-            (RETIREMENT, "opened", false),
-            (RETIREMENT, "audit", false),
-            (RETIREMENT, "roots", false),
-            (RETIREMENT, "committed", true),
-            (RECONCILIATION, "retired", true),
-            (RECONCILIATION, "source-opened", true),
-        ]
-    } else {
-        &[
-            (RECONCILIATION, "authority-joined", false),
-            (RECONCILIATION, "committed-receipt", false),
-            (RECONCILIATION, "source-validated", false),
-            (RECONCILIATION, "validated-receipt", false),
-            (RECONCILIATION, "succeeded-receipt", false),
-            (RECONCILIATION, "source-open-begun", false),
-            (RECONCILIATION, "source-opened", false),
-        ]
-    };
+    let edges: &[(&str, &str, bool)] = &[
+        (RECONCILIATION, "authority-joined", false),
+        (RECONCILIATION, "committed-receipt", false),
+        (RECONCILIATION, "source-validated", false),
+        (RECONCILIATION, "validated-receipt", false),
+        (RECONCILIATION, "succeeded-receipt", false),
+        (RETIREMENT, "opened", false),
+        (RETIREMENT, "audit", false),
+        (RETIREMENT, "roots", false),
+        (RETIREMENT, "committed", true),
+        (RECONCILIATION, "retired", true),
+        (RECONCILIATION, "source-opened", true),
+    ];
     for &(variable, edge, retired) in edges {
         let scope = crate::test_path::ScopedDirectory::new("promotion-reconciliation-crash");
         let (path, mut owner, record, _) = fixture(&scope);
@@ -477,11 +465,6 @@ fn retired_join_probe_keeps_an_existing_committed_join() {
     // The probes left the committed promotion to its reconciliation.
     drop(reconcile(&mut owner, &record).unwrap());
     assert!(owner.reconcile().is_ok());
-    if crate::CATALOG_V3_LEG {
-        // Its last step retired it: the probe now joins that retirement.
-        assert!(owner.join_retired_promotion().unwrap().is_some());
-    } else {
-        probe(&mut owner);
-        assert!(owner.reconcile().is_ok());
-    }
+    // Its last step retired it: the probe now joins that retirement.
+    assert!(owner.join_retired_promotion().unwrap().is_some());
 }

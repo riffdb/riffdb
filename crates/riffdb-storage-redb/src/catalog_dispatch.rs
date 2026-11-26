@@ -107,19 +107,13 @@ pub(crate) fn open_source_tables(
     Ok(())
 }
 
-/// The authoritative catalog this binary creates and replicates: a constant
-/// of the build, never configured, negotiated or decoded (ADR-0384 decisions
-/// 1 and 4). Catalog V2 until the switch (WP-970); catalog V3 in the V3 test
-/// leg, the catalog `initialize_database` creates there. Follower
-/// configuration, the persisted role, the stream handshake and the fence
-/// request bind exactly this digest.
+/// The authoritative catalog this binary creates and replicates: catalog V3,
+/// a constant of the build, never configured, negotiated or decoded
+/// (ADR-0384 decisions 1 and 4). Follower configuration, the persisted role,
+/// the stream handshake and the fence request bind exactly this digest.
 #[must_use]
 pub fn replication_catalog_digest() -> [u8; 32] {
-    if crate::CATALOG_V3_LEG {
-        AuthoritativeStateCatalogV3.digest()
-    } else {
-        riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-    }
+    AuthoritativeStateCatalogV3.digest()
 }
 
 pub(crate) fn primary_physical_namespace(namespace: N) -> bool {

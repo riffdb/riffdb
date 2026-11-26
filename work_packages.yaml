@@ -38164,6 +38164,64 @@ work_packages:
   - The open decision is keyed on the marker alone, or follows a marker advance.
   - Any path advances a marker at open.
   - A refusal changes, moves or deletes any file.
+  closure:
+    status: complete
+    completed_at: '2026-11-26'
+    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-012, CVT-013, CVT-014, PRT-009]
+    evidence: ./scripts/acceptance --wp WP-970; ./scripts/check-catalog-v3-leg (the default leg
+      creates only catalog V3 stores, CVT-014); ./scripts/check-version-topology;
+      ./scripts/check-durable-format-manifest; the obligation test
+      a_store_written_by_an_earlier_release_is_refused_at_startup_and_changes_nothing (CVT-012),
+      built from fixtures/compatibility/earlier-formats-v1.hex and a planted V2ToV3 origin,
+      every file in the data directory and backup root byte-identical;
+      fixtures/compatibility/release-format-markers-v1.hex freezing the fence and the v2 marker
+      side by side (CVT-013); tests/release_format_compatibility.rs (a predecessor, a future
+      epoch and a newer layout or reader each refused as unsupported_format with
+      create_new_database, read-only); zero_downtime_evolution campaign_1 (StreamChangelog
+      refuses a non-V3 catalog, REP-010) and campaign_3 (same-format rolling restart, online
+      migration and lossless switchover without simulated older markers).
+    decision: Production creates only Fresh V3 stores with the fence written before the v2
+      marker, the preflight opens only that exact pair, every other inventory is refused before
+      any engine open with RDB-FORMAT-0101 unsupported_format and create_new_database, and the
+      repairing open then serves only catalog V3 with origin FreshV3. No marker advances at open.
+      Restore and archive extension refuse an earlier backup or destination. The catalog
+      negotiation, the leg configuration, the pending list and the V3 leg are removed.
+    decisions_taken:
+    - Every publication path (restore, staged and archive restore, native transfer, publication
+      recovery, contract and online migration stages and finalization, follower snapshot and
+      finalization, bootstrap candidate) writes the target's own fence before its v2 marker. A
+      sealed restore or archive stage drops the fence its restore wrote after checking it is
+      this release's, so a sealed stage is still exactly the three backup artifacts and
+      publication writes the configured target's fence.
+    - The staged preflight admits this release's fence or none beside the exact current v2
+      marker; the main preflight requires both.
+    - An origin row of the right role that does not decode is CorruptData, not the typed
+      unsupported_format refusal; only a decodable non-FreshV3 origin, a non-V3 catalog or a
+      missing origin row is the typed refusal.
+    - check-version-topology accepts an empty release-pairs edge list (ADR-0399 decision 13);
+      the topology classifies writer 4 as a new_domain_identity with epoch-2 writers 0 to 2
+      retired, and the window is 0.2.5 to 0.2.5.
+    - zero_downtime_evolution campaign_1 is the REP-010 refusal of a non-V3 StreamChangelog
+      peer; the same-format rolling restart and switchover without simulated older markers is
+      campaign_3. Both pass.
+    - The catalog V3 rotation of the simulator corpus was rerun under the fence-first
+      initialization, where 0x51C2C000 moved to witness 0x51C2C004, 0x51C2C30A gained witness
+      0x51C2C30B, and the other two kept their seeds.
+    - 'Tests that exercise machinery ADR-0399 removes (the conversion host, previous-binary
+      conversion, the online and offline format upgrade, OnlineCompatibleAdvance) or that build
+      an earlier store through a legacy fixture (catalog V1 or V2 fixtures, genuine engine-42
+      fixtures, epoch-1 predecessor stores) carry #[ignore = "ADR-0399: conversion/upgrade path
+      removed by WP-998"], 332 in all. The conversion host, upgrade tools, pinned binaries and
+      allow-lists are kept for WP-998.'
+    known_limitations:
+    - scripts/check-adr-obligations fails on ADR-0398's WP-997 proof, which is absent at this
+      package's base; it is WP-997's.
+    hazards:
+    - Backups do not carry the fence; restore writes the target's fence. A backup is still
+      checked by its own v2 marker.
+    - About 330 ignored tests built earlier stores through legacy fixtures or exercised the
+      conversion host. WP-998 should port the ones that test current behaviour to Fresh V3
+      stores rather than delete them, or that coverage is lost.
 - id: WP-971
   name: Multi-node endurance orchestration, fault injection, manifest, and receipt validator
   tier: guarantee

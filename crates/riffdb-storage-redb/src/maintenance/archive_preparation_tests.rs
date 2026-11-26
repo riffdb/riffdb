@@ -3,6 +3,7 @@
 use super::*;
 use std::sync::Arc;
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_preparation_empty_suffix_keeps_the_backup_frontier_and_selection() {
     let scope = crate::test_path::ScopedDirectory::new("archive-empty-preparation");

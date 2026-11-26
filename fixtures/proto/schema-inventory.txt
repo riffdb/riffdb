@@ -3624,7 +3624,7 @@ messages
   riffdb.v1.StorageScrubHealth fields=2
     1 state optional .riffdb.v1.StorageScrubHealthState
     2 incident_id optional bytes proto3-optional oneof=_incident_id
-  riffdb.v1.StreamChangelogRequest fields=14
+  riffdb.v1.StreamChangelogRequest fields=13
     1 request_id optional bytes
     2 database_id optional bytes
     3 history_incarnation optional uint64
@@ -3638,15 +3638,13 @@ messages
     11 attachment optional .riffdb.v1.ReplicationBootstrapAttachment
     12 follower_hold_id optional bytes
     13 fence_evidence optional .riffdb.v1.ReplicationFenceEvidenceRequest
-    14 max_catalog_version optional uint32
-  riffdb.v1.StreamChangelogResponse fields=7
+  riffdb.v1.StreamChangelogResponse fields=6
     1 frame optional bytes oneof=item
     2 refusal optional .riffdb.v1.ReplicationRefusal oneof=item
     3 bootstrap_manifest optional bytes oneof=item
     4 bootstrap_page optional bytes oneof=item
     6 fence_evidence optional .riffdb.v1.ReplicationFenceEvidence oneof=item
     5 source_head optional .riffdb.v1.ReplicationSourceHead
-    7 negotiated_catalog_version optional uint32
   riffdb.v1.SubscribeCommitsRequest fields=4
     1 request_id optional bytes
     2 after_sequence optional uint64 proto3-optional oneof=_after_sequence

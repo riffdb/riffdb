@@ -19,15 +19,21 @@ pub(super) fn handshake(
     lineage: ChangelogLineageV3,
     after: ChangelogHistoryPointV3,
 ) -> Result<ReplicationHandshakeV3, ReplicationFailure> {
-    ReplicationHandshakeV3::with_catalog_negotiation(
+    // REP-010 (ADR-0384 decision 4, ADR-0399): catalog V3 is a constant of
+    // this binary. A peer offering any other catalog is refused, typed, and no
+    // catalog version is negotiated.
+    if request.catalog_digest != riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
+        return Err(ReplicationFailure::Source(
+            riffdb_errors::ReplicationStreamErrorV3::UnsupportedCatalog,
+        ));
+    }
+    ReplicationHandshakeV3::new(
         lineage,
         after,
         &request.readable_format,
         request.catalog_digest,
         request.maximum_frame_bytes,
         request.maximum_transitions,
-        riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
-        request.max_catalog_version,
     )
     .map_err(ReplicationFailure::Source)
 }
@@ -143,10 +149,6 @@ impl BootstrapItems {
     }
 }
 impl ReplicationItemSource for BootstrapItems {
-    fn negotiated_catalog_version(&self) -> u32 {
-        self.handshake.effective_catalog_version()
-    }
-
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
         Box::pin(async move {
             // Move the sole artifact owner out before any wait; failure or

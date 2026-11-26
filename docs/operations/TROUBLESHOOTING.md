@@ -37,20 +37,21 @@ there, the store was moved or deleted under its role state. Give each daemon
 its own data directory; see
 [One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory).
 
-If stderr reports `RDB-FORMAT-0101`, keep the service stopped and inspect the
-same immutable decision explicitly. With operational logging on, the same
-refusal text appears as the `refusal` attribute of the `RDB-LOG-0004` start
-failure record:
+If stderr reports `RDB-FORMAT-0101 ... unsupported_format`, the database was
+written by another release (an earlier one, a newer one, or another build of
+this one): this release does not read earlier databases, and it changed
+nothing. The refusal names the retained and binary identities and the action
+`create_new_database`. With operational logging on, the same refusal text
+appears as the `refusal` attribute of the `RDB-LOG-0004` start failure record.
+Restore and archive extension refuse an earlier backup or archive the same way,
+before changing the target.
 
-```bash
-riffdb storage preflight --database-path /absolute/path/to/riffdb.redb
-```
-
-Follow only the returned action. A declared same-epoch transition uses
-`riffdb storage upgrade` with the exact verified source backup; an unsupported
-epoch requires the retained source binary and the documented symbolic
-export/reimport ceremony. Never remove the marker or upgrade receipt, copy a
-marker from another database, or look for a force/reset flag.
+Keep the earlier binary to keep or export the old data. To run this release,
+stop the service, move the data directory and the backup root aside, start
+this release to create a new database, and redeploy the application (see
+[Upgrade and Removal](../upgrade-removal.md)). Never remove a marker, copy a
+marker from another database, or look for a force, reset or convert flag;
+none exists.
 
 If a restart reports corruption only when a particular record is used, that is
 the documented accessed-row integrity boundary, not evidence that validation was

@@ -48,9 +48,10 @@ impl FollowerNamespace {
         Ok(namespace)
     }
 
-    pub(crate) fn open_admitting_compatible_advance(
+    /// Pins the namespace and takes the engine's file lock before any open;
+    /// no marker is written (`ADR-0399` decision 2).
+    pub(crate) fn open_with_backend(
         path: &Path,
-        preflight: crate::RedbDurableFormatPreflight,
     ) -> Result<(Self, redb::backends::FileBackend), StorageError> {
         let parent = PinnedDirectory::open(
             path.parent()
@@ -69,16 +70,8 @@ impl FollowerNamespace {
             .ok_or_else(corrupt)?
             .to_os_string();
         let file = parent.open_file_read_write(&name)?.into_std();
-        // Acquire exclusive redb file lock BEFORE advancing `.riffdb-format-v2`.
         let backend = redb::backends::FileBackend::new(file.try_clone().map_err(unavailable)?)
             .map_err(unavailable)?;
-        if matches!(
-            preflight,
-            crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
-        ) {
-            crate::format_preflight::advance_compatible_current_marker(path, preflight)
-                .map_err(unavailable)?;
-        }
         let marker = parent.open_file(&marker_name)?.into_std();
         let mut namespace = Self {
             parent,

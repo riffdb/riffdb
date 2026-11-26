@@ -25,6 +25,10 @@ pub enum ArchiveConsumerErrorV1 {
     SinkUnavailable,
     /// The bounded consumer cannot continue; reopen from verified durable sink state.
     ResyncRequired,
+    /// Another release or build wrote the archive destination; this release
+    /// neither replays nor extends it (`ADR-0399` decision 3). Its only
+    /// remedy is a new archive destination for a new database.
+    UnsupportedFormat,
 }
 impl fmt::Display for ArchiveConsumerErrorV1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -35,6 +39,9 @@ impl fmt::Display for ArchiveConsumerErrorV1 {
             Self::InvalidPosition => "archive position mismatch",
             Self::SinkUnavailable => "archive sink durability unavailable",
             Self::ResyncRequired => "archive resynchronization required",
+            Self::UnsupportedFormat => {
+                "unsupported_format: the archive destination was written by another release; action=create_new_database"
+            }
         })
     }
 }

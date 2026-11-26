@@ -1964,7 +1964,7 @@ mod tests {
                     .expect("decode history");
             assert_eq!(
                 history.value().lineage().catalog_digest(),
-                crate::creation_catalog_digest()
+                riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
             );
         }
         let head = admin_head(&store);

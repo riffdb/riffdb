@@ -311,8 +311,7 @@ impl RedbMaintenanceStorage {
         }
         if !matches!(
             crate::format_preflight::preflight_durable_format_path(&self.database_file),
-            Ok(crate::RedbDurableFormatPreflight::OpenCurrent
-                | crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. })
+            Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
         ) {
             return Err(storage_error(StorageErrorKind::IncompatibleFormat));
         }

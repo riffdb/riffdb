@@ -135,15 +135,20 @@ fn history_follower_and_hold_codecs_preserve_both_catalog_bindings() {
     }
 }
 
+/// A handshake binds exactly the catalog of the selected lineage; nothing is
+/// negotiated. The daemon's source additionally binds catalog V3 as the
+/// build's constant (ADR-0399), proven at the public boundary.
 #[test]
-fn negotiation_requires_the_exact_catalog_of_the_selected_lineage() {
+fn handshake_requires_the_exact_catalog_of_the_selected_lineage() {
     for selected in [
         AuthoritativeStateCatalogV1.digest(),
         AuthoritativeStateCatalogV2.digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
     ] {
         for requested in [
             AuthoritativeStateCatalogV1.digest(),
             AuthoritativeStateCatalogV2.digest(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
             [0; 32],
         ] {
             let result = ReplicationHandshakeV3::new(

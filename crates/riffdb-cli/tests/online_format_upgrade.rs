@@ -72,6 +72,7 @@ contract UpgradeEvolutionSuite version 1 {
 }
 "#;
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn compatible_advance_refusal_upgrade_check_and_online_epoch_staging_end_to_end() -> TestResult<()>
 {
@@ -1631,6 +1632,7 @@ fn upgrade_retry_preserves_durably_promoted_and_ambiguous_stages() -> TestResult
     Ok(())
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-014
 #[test]
 fn systemd_user_and_system_online_epoch_upgrades_stop_unit_and_install_promoted_store()

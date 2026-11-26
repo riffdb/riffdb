@@ -517,11 +517,19 @@ impl RedbStagedRestore {
             self.manifest.database_id(),
             self.manifest.last_commit_sequence(),
         )?;
-        if crate::preflight_durable_format_path(&self.staged_database_file)
+        if crate::format_preflight::preflight_staged_durable_format_path(&self.staged_database_file)
             != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
         {
             return Err(corrupt());
         }
+        // The sealed stage is exactly the three backup artifacts. The fence its
+        // restore wrote is this release's (checked above) and is not published:
+        // publication writes the configured target's own fence (CVT-013).
+        self.stage_cleanup.remove_file(
+            crate::format_preflight::durable_format_fence_marker_path(&self.staged_database_file)
+                .file_name()
+                .ok_or_else(invariant)?,
+        )?;
         let (sealed_artifact_checksum, sealed_journal_checksum, sealed_format_marker_checksum) =
             if let Some(owner) = &native_owner {
                 owner.checksums()?
@@ -981,11 +989,18 @@ impl RedbSealedStagedRestore {
         // or pairing a stale derived sidecar with the new marker.
         self.configured_parent_guard
             .remove_file_if_present(target_format_marker_name)?;
+        let configured_fence = crate::format_preflight::durable_format_fence_marker_path(
+            &self.configured_database_file,
+        );
+        self.configured_parent_guard
+            .remove_file_if_present(configured_fence.file_name().ok_or_else(invariant)?)?;
         crate::store::discard_replaced_derived_sidecar(&self.configured_database_file)?;
         self.configured_parent_guard.sync()?;
         temporary.publish(target_name)?;
         journal_temporary.publish(target_journal_name)?;
-        // Publish the marker last.
+        // CVT-013: this release's fence precedes the v2 marker, published last.
+        crate::format_preflight::ensure_current_fence(&self.configured_database_file)
+            .map_err(crate::store::format_preflight_storage_error)?;
         format_marker_temporary.publish(target_format_marker_name)?;
         self.stage_cleanup.disarm();
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;
@@ -1138,6 +1153,13 @@ impl StagedDirectoryCleanup {
 
     fn open_file(&self, name: &std::ffi::OsStr) -> Result<cap_std::fs::File, StorageError> {
         self.directory_guard.open_file(name)
+    }
+
+    fn remove_file(&self, name: &std::ffi::OsStr) -> Result<(), StorageError> {
+        if self.directory_guard.remove_file_if_present(name)? {
+            self.directory_guard.sync()?;
+        }
+        Ok(())
     }
 
     fn disarm(&mut self) {

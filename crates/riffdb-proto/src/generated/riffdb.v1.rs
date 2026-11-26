@@ -6303,8 +6303,6 @@ pub struct StreamChangelogRequest {
     pub follower_hold_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "13")]
     pub fence_evidence: ::core::option::Option<ReplicationFenceEvidenceRequest>,
-    #[prost(uint32, tag = "14")]
-    pub max_catalog_version: u32,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReplicationSourceHead {
@@ -6319,8 +6317,6 @@ pub struct ReplicationSourceHead {
 pub struct StreamChangelogResponse {
     #[prost(message, optional, tag = "5")]
     pub source_head: ::core::option::Option<ReplicationSourceHead>,
-    #[prost(uint32, tag = "7")]
-    pub negotiated_catalog_version: u32,
     #[prost(oneof = "stream_changelog_response::Item", tags = "1, 2, 3, 4, 6")]
     pub item: ::core::option::Option<stream_changelog_response::Item>,
 }

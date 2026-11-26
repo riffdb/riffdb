@@ -419,8 +419,8 @@ pub use fixtures::{
     strip_validated_prefix_checkpoint_fixture, unseal_journal_extent_fixture,
 };
 pub use format_preflight::{
-    RedbDurableFormatPreflight, RedbDurableFormatPreflightError, durable_format_marker_path,
-    preflight_durable_format_path,
+    RedbDurableFormatPreflight, RedbDurableFormatPreflightError, durable_format_fence_marker_path,
+    durable_format_marker_path, preflight_durable_format_path,
 };
 pub use format_upgrade::{
     RedbDurableFormatUpgrade, RedbDurableFormatUpgradeDisposition, RedbDurableFormatUpgradeError,
@@ -502,7 +502,7 @@ pub use startup::{
     RedbStructuralEvidenceSession,
 };
 #[doc(hidden)]
-pub use store::{CATALOG_V3_LEG, REPAIR_PROGRESS_SENTINEL, reset_last_repair_progress_for_tests};
+pub use store::{REPAIR_PROGRESS_SENTINEL, reset_last_repair_progress_for_tests};
 pub use store::{
     RedbCommitProfile, RedbDormantPorts, RedbDurabilityEpoch, RedbFollowerApplier,
     RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession, RedbFollowerStore,

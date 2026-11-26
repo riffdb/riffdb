@@ -139,6 +139,7 @@ fn read(path: &Path) -> (Vec<AuthoritativeTransactionV3>, Option<Vec<u8>>) {
     (receipts, holds)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_operator_hold_changes_retain_exact_receipts_and_noops_do_not_allocate() {
     let scope = crate::test_path::ScopedDirectory::new("v3-offline-holds");
@@ -183,6 +184,7 @@ fn offline_operator_hold_changes_retain_exact_receipts_and_noops_do_not_allocate
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_hold_receipts_preserve_before_commit_and_unknown_outcomes() {
     for committed in [false, true] {
@@ -216,6 +218,7 @@ fn offline_hold_receipts_preserve_before_commit_and_unknown_outcomes() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_projection_holds_receipt_audit_allocator_and_hold_together() {
     let scope = crate::test_path::ScopedDirectory::new("v3-offline-projection-hold");
@@ -270,6 +273,7 @@ fn offline_projection_holds_receipt_audit_allocator_and_hold_together() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_hold_refuses_interior_history_corruption_before_any_metadata_change() {
     let scope = crate::test_path::ScopedDirectory::new("v3-offline-hold-refusal");
@@ -342,6 +346,7 @@ fn offline_v3_hold_process_child() {
     panic!("hold crash edge not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_offline_hold_process_crashes_preserve_original_or_complete_receipt() {
     for edge in ["mutations", "receipt", "roots", "committed"] {

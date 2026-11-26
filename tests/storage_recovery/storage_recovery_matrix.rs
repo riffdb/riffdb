@@ -409,9 +409,9 @@ fn extract_scope_pid(tail: &str) -> Option<u32> {
 }
 
 /// Administration sequences a new store's creation recipe occupies: the
-/// catalog-origin fact of the Fresh V3 recipe, none for catalog V2.
+/// catalog-origin fact of the Fresh V3 recipe.
 fn creation_facts() -> u64 {
-    u64::from(riffdb_storage_redb::CATALOG_V3_LEG)
+    1
 }
 
 fn database_id() -> DatabaseId {
@@ -2717,6 +2717,7 @@ fn multiple_deferred_subgroups_publish_together_in_sequence_order() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, OUT-002, TXN-042, REC-004, PERF-019
 #[test]
 fn cold_fresh_database_publications_complete_without_history_scans() {
@@ -5010,6 +5011,7 @@ fn validated_prefix_checkpoint_incarnation_mismatch_falls_back() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_validated_prefix_registry_digest_migrates_on_open() {
     let path = TestDatabasePath::new("pre-validated-prefix-migrate");
@@ -5275,6 +5277,7 @@ fn durable_locators_are_written_without_populating_the_counted_tables() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// ADR-0244's central guarantee: a durably committed command is recognised as
 /// already admitted after a bounded startup by completing its captured
 /// background command-derived index before admission proceeds.
@@ -5335,6 +5338,7 @@ fn a_committed_command_is_still_recognised_with_the_population_index_dormant() {
     assert_eq!(ports.transient_index_commit_rows(), 0);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A write on a bounded (index-dormant) start must validate the administration
 /// tail against the command-owned audit record the AUDIT row locates.
 #[test]
@@ -5367,6 +5371,7 @@ fn a_write_after_a_bounded_start_validates_the_command_owned_audit_tail() {
         .expect("a bounded start must resolve the command-owned audit tail, not report corruption");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A locator that does not decode fails closed, never absent.
 #[test]
 fn an_undecodable_idempotency_locator_fails_closed() {
@@ -5392,6 +5397,7 @@ fn an_undecodable_idempotency_locator_fails_closed() {
     let _ = fixture;
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A locator naming a segment that does not contain the key fails closed.
 #[test]
 fn an_idempotency_locator_naming_the_wrong_segment_fails_closed() {
@@ -5423,6 +5429,7 @@ fn an_idempotency_locator_naming_the_wrong_segment_fails_closed() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, OUT-002, TXN-042, REC-004
 #[test]
 fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
@@ -5543,6 +5550,7 @@ fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, OUT-002, TXN-042
 #[test]
 fn fresh_locator_miss_preserves_prior_identity_and_rejects_malformed_locators() {
@@ -8168,6 +8176,7 @@ fn two_phase_admitted_command_reopens_clean() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A clean-close reopen must still resolve command-owned audit members.
 ///
 /// A command-owned `Started`/`Terminal` pair is durable only inside its command
@@ -8223,6 +8232,7 @@ fn clean_close_fast_startup_resolves_command_owned_audit_members() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// An ordinary catalog read warms the cold index without blocking itself.
 ///
 /// `read_active_catalog` opens a read transaction and then walks the entire

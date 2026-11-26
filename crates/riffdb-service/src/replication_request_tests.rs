@@ -26,7 +26,6 @@ fn attachment() -> ReplicationRequest {
         catalog_digest: lineage.catalog_digest(),
         maximum_frame_bytes: 32 * 1024 * 1024,
         maximum_transitions: 256,
-        max_catalog_version: 0,
         phase: ReplicationPhase::Attach { manifest: bytes },
     }
 }

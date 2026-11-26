@@ -92,6 +92,7 @@ fn fixture(
     (root, backup, target)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_proof() {
     let (root, backup, target) = fixture(true);
@@ -166,6 +167,7 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
     assert!(!root.join("configured.redb").exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_rejects_corrupt_bounded_root_before_authorization() {
     let (root, backup, _) = fixture(false);
@@ -188,6 +190,7 @@ fn restore_readiness_rejects_corrupt_bounded_root_before_authorization() {
     assert!(!root.join("configured.redb").exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_reuses_complete_history_only_for_the_same_receipt_stamp() {
     let (root, backup, _) = fixture(false);
@@ -259,6 +262,7 @@ fn receipt_stamp_backup() -> (crate::test_path::ScopedDirectory, PathBuf) {
     (root, backup)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrows_original_backup_extents_without_private_copies() {
@@ -321,6 +325,7 @@ fn restore_readiness_borrows_original_backup_extents_without_private_copies() {
     assert!(!root.join("configured.redb").exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_receipt_stamp_retains_original_extents_until_the_anchor_and_close() {
     let (root, backup) = receipt_stamp_backup();
@@ -371,6 +376,7 @@ fn restore_readiness_receipt_stamp_retains_original_extents_until_the_anchor_and
     assert!(!root.join("configured.redb").exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_receipt_stamp_cannot_close_without_removing_predecessor_references() {
     let (root, backup) = receipt_stamp_backup();
@@ -388,6 +394,7 @@ fn restore_readiness_receipt_stamp_cannot_close_without_removing_predecessor_ref
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_receipt_stamp_refuses_missing_replaced_and_same_length_changed_extents() {
     for mode in 0..3 {
@@ -449,6 +456,7 @@ fn restore_readiness_receipt_stamp_refuses_missing_replaced_and_same_length_chan
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_extent_cursors_are_independent_and_read_only() {
@@ -485,6 +493,7 @@ fn restore_readiness_borrowed_extent_cursors_are_independent_and_read_only() {
     owned.validate_readiness(inputs()).unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_backup_mutations_invalidate_already_open_cursors() {
@@ -559,6 +568,7 @@ fn restore_readiness_borrowed_backup_mutations_invalidate_already_open_cursors()
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_cursor_cancellation_is_sticky_and_preserves_backup() {
@@ -586,6 +596,7 @@ fn restore_readiness_borrowed_cursor_cancellation_is_sticky_and_preserves_backup
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_reader_must_release_before_stamp_retirement() {
@@ -631,6 +642,7 @@ fn copied_extent_paths(stage: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_preserves_owned_preparation_with_or_without_retired_locator_tables() {
     for legacy_tables_present in [false, true] {
@@ -721,6 +733,7 @@ fn foreign_capacity_backup_fixture() -> (crate::test_path::ScopedDirectory, Path
     (root, source_backup)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn other_supported_extent_capacity_uses_complete_copy_and_hydration() {
@@ -760,6 +773,7 @@ fn private_capacity_conversion_process_child() {
     panic!("private conversion crash boundary was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn interrupted_private_capacity_conversion_preserves_backup_and_refuses_partial_stage() {

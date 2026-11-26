@@ -281,16 +281,13 @@ impl ReplicationService for GrpcApplication {
                     return Some((Ok(refusal(ReplicationFailure::Unavailable)), None));
                 }
                 match next {
-                    Ok(Ok(Some(frame))) => {
-                        let negotiated = subscription.negotiated_catalog_version();
-                        match encode_item(frame, negotiated) {
-                            Ok(item) => Some((
-                                Ok(item),
-                                Some((subscription, lifecycle, service, cancellation)),
-                            )),
-                            Err(error) => Some((Ok(refusal(error)), None)),
-                        }
-                    }
+                    Ok(Ok(Some(frame))) => match encode_item(frame) {
+                        Ok(item) => Some((
+                            Ok(item),
+                            Some((subscription, lifecycle, service, cancellation)),
+                        )),
+                        Err(error) => Some((Ok(refusal(error)), None)),
+                    },
                     Ok(Ok(None)) => None,
                     Ok(Err(error)) => Some((Ok(refusal(error)), None)),
                     Err(_) => Some((Ok(refusal(ReplicationFailure::Unavailable)), None)),
@@ -386,7 +383,6 @@ fn handshake(
             .map_err(|_| invalid())?,
         maximum_frame_bytes: message.maximum_frame_bytes,
         maximum_transitions: message.maximum_transitions,
-        max_catalog_version: message.max_catalog_version,
     })
 }
 
@@ -430,10 +426,7 @@ fn terminal(error: ReplicationFailure) -> ReplicationResponseStream {
     ))
 }
 
-fn encode_item(
-    item: ReplicationItem,
-    negotiated_catalog_version: u32,
-) -> Result<v1::StreamChangelogResponse, ReplicationFailure> {
+fn encode_item(item: ReplicationItem) -> Result<v1::StreamChangelogResponse, ReplicationFailure> {
     use v1::stream_changelog_response::Item;
     let (item, source_head) = match item {
         ReplicationItem::FenceEvidence(evidence) => (
@@ -453,7 +446,6 @@ fn encode_item(
     Ok(v1::StreamChangelogResponse {
         item: Some(item),
         source_head,
-        negotiated_catalog_version,
     })
 }
 
@@ -478,6 +470,5 @@ fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
     v1::StreamChangelogResponse {
         item: Some(v1::stream_changelog_response::Item::Refusal(code.into())),
         source_head: None,
-        negotiated_catalog_version: 0,
     }
 }

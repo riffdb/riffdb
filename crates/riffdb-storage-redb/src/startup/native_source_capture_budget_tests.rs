@@ -5,6 +5,7 @@ use riffdb_storage_api::{
     AuthoritativeScanReader, CommitScanRequest, OwnedSnapshotReader, StorageScanLimit,
 };
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, STO-020, REC-001
 #[test]
 fn complete_original_capture_admits_terminal_source_work_before_returning() {
@@ -99,6 +100,7 @@ fn append_genuine_journaled_audit_number(ports: &mut crate::RedbOperationalPorts
     assert_eq!(fence.wait().unwrap().len(), 1);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, STO-020, REC-001
 #[test]
 fn terminal_stub_uses_only_the_originating_resolver_and_releases_source_work() {
@@ -165,6 +167,7 @@ fn terminal_stub_uses_only_the_originating_resolver_and_releases_source_work() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, STO-020, REC-001
 #[test]
 fn terminal_fold_releases_primary_gate_while_same_capture_and_workspace_remain_pinned() {

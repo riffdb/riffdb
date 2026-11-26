@@ -272,6 +272,7 @@ impl OriginalControlsFixture {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn custom_builder_original_registered_policy_refuses_and_preserves_external_artifact() {
@@ -290,6 +291,7 @@ fn custom_builder_original_registered_policy_refuses_and_preserves_external_arti
     println!("actual_custom_builder_live_policy_refused_without_source_or_external_mutation");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn custom_builder_original_retired_policy_attests_controls_without_bootstrap_hold() {

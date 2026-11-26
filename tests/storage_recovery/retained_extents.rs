@@ -1273,6 +1273,7 @@ fn live_prefix_refresh_preserves_the_next_native_journal_allocation() {
     ));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-005, AFC-013
 #[test]
 fn pre_adr_0263_database_upgrades_offline_or_advances_online_with_redb_history_unchanged() {

@@ -230,7 +230,7 @@ riffdb --config ./follower-operator.toml follower promote \
   --fence-operation-id <FENCE_UUIDV7>
 ```
 
-For planned maintenance and rolling binary upgrades where both the current primary and
+For planned maintenance and same-format rolling restarts where both the current primary and
 caught-up follower are reachable, use `riffdb follower switchover` instead of
 `failover`:
 

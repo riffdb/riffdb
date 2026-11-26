@@ -801,7 +801,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store/initialization.rs",
         "initialize_source",
         1,
-        &["495f11a32c92965d1b9d7fc4b1cd2ade61fde27ccb5f4087cef3f59697fc4693"],
+        &["7ed208fcaf807185bf853511881377ba58c9c740c292ed3514ac40c6796b873c"],
     ),
     (
         "store/locator_publication_tests.rs",
@@ -900,7 +900,7 @@ fn raw_source_absence_recipe_files_match_reviewed_native_helpers() {
 const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     (
         "changelog_v3_activation.rs",
-        "3843a9eb3e850a7cf8b3f8f066d1e25d2da6f5323523f4f7918f2748c6747f6a",
+        "58c83de690a2a081e59f4492df3cd49111067e38abcb130d6351d6f7bf9f864f",
     ),
     (
         "changelog_v3_write.rs",
@@ -917,7 +917,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // cut transaction itself. It refuses unless the store is catalog V2
         // and every prior root matches, so no source row can exist before it.
         "native_source_fresh.rs",
-        "63732f30b304ee19190f3f33cb3814531b450210c4f1f2a72ef9a0c349be945a",
+        "a95ba739e49b98eb345d41ff16c87899b184bc8aa0b726ccda44d4d677dceb65",
     ),
     (
         // The `V2ToV3` cut (WP-976): its one write transaction refuses
@@ -941,11 +941,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // no write table. Renewed again for the conversion host's registry
         // admission (WP-969), which adds no durable write.
         "store.rs",
-        "229fc4807e30679994d07ed04ebc1b53ab421732cd230aa657a0e7e9de4ba1c2",
+        "79022d4c73b65f3c617f0a1c9f3b80806f016e19daee6f5dd2cd32c96f5ef5d9",
     ),
     (
         "store/initialization.rs",
-        "e3ffb67f2de9451c1736eee96ea387e4d8275ab281ad66678bf1e1bac896c30c",
+        "a41967fb061df4b29fa180e5a8c4da0582404ce16dff3c42c2021f48e71cc269",
     ),
     (
         "store_export_ledger.rs",

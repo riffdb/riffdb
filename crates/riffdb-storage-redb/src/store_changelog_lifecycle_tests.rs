@@ -5,6 +5,7 @@ use riffdb_storage_api::{
     AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogLineageV3, LeadershipEpochV1,
 };
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: REP-002, REP-003
 fn follower_restart_lifecycle_must_preserve_the_exact_upstream_successor() {

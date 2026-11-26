@@ -342,7 +342,6 @@ fn request() -> ReplicationRequest {
         catalog_digest: [0x52; 32],
         maximum_frame_bytes: 32 * 1024 * 1024,
         maximum_transitions: 256,
-        max_catalog_version: 0,
         phase: ReplicationPhase::Tail,
     }
 }

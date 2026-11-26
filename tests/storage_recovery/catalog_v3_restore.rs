@@ -16,14 +16,14 @@ use riffdb_storage_api::proto_codec::{
 };
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV2, AuthoritativeNamespaceV3,
-    AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, AuthoritativeTransactionV3,
-    BackupBuildMetadataV1, ChangelogAttributionV3, ChangelogHistoryStateV3,
-    OfflineBackupPersistencePort, OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort,
-    OfflineRestoreResultV1, ReplicationPrimaryAdmissionV1, SourceInheritanceCauseV1,
+    AuthoritativeStateCatalogV3, AuthoritativeTransactionV3, BackupBuildMetadataV1,
+    ChangelogAttributionV3, ChangelogHistoryStateV3, OfflineBackupPersistencePort,
+    OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort, OfflineRestoreResultV1,
+    ReplicationPrimaryAdmissionV1, SourceInheritanceCauseV1,
 };
 use riffdb_storage_redb::{
-    CATALOG_V3_LEG, RedbOfflineBackup, RedbOfflineRestore, read_history_incarnation,
-    stamp_history_incarnation, stamp_pre_fence_history_incarnation,
+    RedbOfflineBackup, RedbOfflineRestore, read_history_incarnation, stamp_history_incarnation,
+    stamp_pre_fence_history_incarnation,
 };
 use riffdb_types::ProjectionSourceWorkingBudgetV1;
 use std::collections::BTreeMap;
@@ -44,11 +44,7 @@ const RESTORE_EDGES: [&str; 5] = [
 ];
 
 fn expected_catalog() -> [u8; 32] {
-    if CATALOG_V3_LEG {
-        AuthoritativeStateCatalogV3.digest()
-    } else {
-        AuthoritativeStateCatalogV2.digest()
-    }
+    AuthoritativeStateCatalogV3.digest()
 }
 
 /// Opens through the complete startup validation, the cold-origin proof
@@ -204,11 +200,6 @@ fn assert_successor(path: &Path, predecessor: &ChangelogHistoryStateV3, incarnat
         .is_some(),
         "the pruned watermark survives the restore"
     );
-    if !CATALOG_V3_LEG {
-        assert!(anchor.mutations().is_empty());
-        assert_eq!(state.tail().frontier(), stop);
-        return;
-    }
     let in_namespace = |namespace: N| {
         let namespace: AuthoritativeNamespaceV3 = namespace.into();
         anchor
@@ -405,10 +396,6 @@ fn equal_retry_refuses_an_anchor_without_its_successor_inheritance_fact() {
         riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
     )
     .expect("an intact successor retries");
-    if !CATALOG_V3_LEG {
-        // A catalog V2 anchor carries no fact; its retry is checked above.
-        return;
-    }
     let (_, receipts) = history(&restored);
     let audit: AuthoritativeNamespaceV3 = N::Audit.into();
     let fact_key = receipts[0]
@@ -455,10 +442,6 @@ fn equal_retry_refuses_an_anchor_without_its_successor_inheritance_fact() {
 /// incarnation.
 #[test]
 fn restore_refuses_any_populated_source_namespace_before_writing() {
-    if !CATALOG_V3_LEG {
-        // Source namespaces belong to catalog V3.
-        return;
-    }
     let origin = TestDatabasePath::new("cvt004-source-refusal");
     committed_pruned_origin(&origin.0);
     let root = origin.0.parent().expect("scope").to_path_buf();
@@ -514,11 +497,6 @@ fn pre_fence_repair_refuses_a_catalog_v3_target_before_writing() {
         2,
         riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
     );
-    if !CATALOG_V3_LEG {
-        stamped.expect("a catalog V2 target is stamped");
-        assert_eq!(read_history_incarnation(&restored).unwrap(), Some(2));
-        return;
-    }
     assert_eq!(
         stamped
             .expect_err("a catalog V3 target refuses the unbound repair")

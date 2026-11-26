@@ -273,7 +273,6 @@ impl SagaStepBarrier {
 
     /// Ends the daemon once the compensating step's command has committed
     /// and before `AdvanceSagaStep` records it.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) fn crash_after_compensating_commit(&self, saga_id: &str, step_index: u16) {
         publish_marker(
             &self.dir,
@@ -286,7 +285,6 @@ impl SagaStepBarrier {
 
     /// Ends the daemon once an abandon's transition is durable and before
     /// its terminal audit row is appended.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) fn crash_after_abandon(&self, saga_id: &str) {
         publish_marker(
             &self.dir,
@@ -297,7 +295,6 @@ impl SagaStepBarrier {
     /// Arms the detached-submission fault for one compensating step: the
     /// prepared command is withheld and the saga parks `CompensationFailed`
     /// with `DeniedUnderPin`, as a denial before commit does.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) fn detach_compensating_step(&self, saga_id: &str, step_index: u16) {
         publish_marker(
             &self.dir,
@@ -306,7 +303,6 @@ impl SagaStepBarrier {
     }
 
     /// Waits until the compensating step's command was detached.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) async fn wait_compensating_step_detached(
         &self,
         saga_id: &str,
@@ -320,7 +316,6 @@ impl SagaStepBarrier {
     }
 
     /// Submits the detached compensating step command.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) fn submit_detached_compensating_step(&self, saga_id: &str, step_index: u16) {
         publish_marker(
             &self.dir,
@@ -332,7 +327,6 @@ impl SagaStepBarrier {
     }
 
     /// Waits until a command of the compensating step reported `outcome`.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) async fn wait_compensating_step_result(
         &self,
         saga_id: &str,
@@ -347,7 +341,6 @@ impl SagaStepBarrier {
     }
 
     /// Whether a command of the compensating step has reported `outcome`.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) fn compensating_step_reported(
         &self,
         saga_id: &str,
@@ -409,7 +402,6 @@ impl SagaStepBarrier {
 
     /// Waits until a command of the forward step was refused, by the writer's
     /// fence recheck (`superseded`) or before it (`other`).
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) async fn wait_forward_step_refused(
         &self,
         saga_id: &str,

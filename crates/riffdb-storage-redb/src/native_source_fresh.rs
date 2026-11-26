@@ -52,6 +52,63 @@ impl StagedEmptyV3<'_> {
     }
 }
 
+/// The catalog and origin half of the open decision (`ADR-0399` decision 2):
+/// after the ordinary repairing open of a store whose marker pair is this
+/// release's, the store is served only when it declares catalog V3 and its
+/// first Audit row is a `FreshV3` catalog-origin fact. A store with no
+/// identity yet is Empty and initialization follows. Anything else, a
+/// `V2ToV3` origin included, is the typed unsupported-format refusal before
+/// any logical change; an origin row of the right role that does not decode
+/// is corruption. Reads are bounded by the origin cap and one row.
+pub(crate) fn require_fresh_v3_origin(
+    transaction: &redb::ReadTransaction,
+) -> Result<(), StorageError> {
+    use redb::{ReadableTable as _, TableError};
+    let refused = || StorageError::incompatible_format(FormatRemedy::CreateNewDatabase);
+    let meta = match transaction.open_table(META) {
+        Ok(meta) => meta,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(()),
+        Err(error) => return Err(table_error(error)),
+    };
+    let declared = crate::catalog_dispatch::declared_catalog(&meta)?;
+    if declared.is_none()
+        && meta
+            .get(META_DATABASE_ID)
+            .map_err(precommit_storage_error)?
+            .is_none()
+    {
+        return Ok(());
+    }
+    if declared != Some(AuthoritativeStateCatalogV3.digest()) {
+        return Err(refused());
+    }
+    let audit = match transaction.open_table(AUDIT) {
+        Ok(audit) => audit,
+        Err(TableError::TableDoesNotExist(_)) => return Err(refused()),
+        Err(error) => return Err(table_error(error)),
+    };
+    let Some((key, encoded)) = audit.first().map_err(precommit_storage_error)? else {
+        return Err(refused());
+    };
+    if key.value() != crate::keys::encode_audit_key(AdministrationSequence::first()).as_slice()
+        || encoded.value().len() > ORIGIN_CAP
+        || riffdb_proto::envelope::inspect_readable_record_role_v1(encoded.value())
+            != Ok("riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1")
+    {
+        return Err(refused());
+    }
+    let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    let decoded = decode_native_catalog_transition_admitted_v1(encoded.value(), &budget)
+        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
+    if !matches!(
+        decoded.value().parts().origin,
+        NativeCatalogTransitionOriginV1::FreshV3
+    ) {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 fn scalar(value: CanonicalStoredEnvelopeV1) -> Result<Vec<u8>, StorageError> {
     if value.as_bytes().len() > SCALAR_CAP {
         return Err(storage_error(StorageErrorKind::LimitExceeded));

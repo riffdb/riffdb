@@ -172,6 +172,7 @@ fn bootstrap_repository_crash_child() {
         .unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_repository_repeated_cleanup_crashes_preserve_the_follower_fence() {
     use redb::ReadableDatabase;

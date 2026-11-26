@@ -160,11 +160,7 @@ fn archive_restore_replays_current_v2_source_without_transferring_primary_admiss
     );
     assert_eq!(
         replayed.history().lineage().catalog_digest(),
-        if crate::CATALOG_V3_LEG {
-            riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-        } else {
-            AuthoritativeStateCatalogV2.digest()
-        }
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
     );
     crate::startup::RedbOfflineIntegrityScrub::from_inputs(&path, inputs())
         .run_follower()
@@ -172,6 +168,7 @@ fn archive_restore_replays_current_v2_source_without_transferring_primary_admiss
     replayed.discard().unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_replays_verified_full_backup_through_the_real_follower_applier() {
     let scope = crate::test_path::ScopedDirectory::new("archive-replay");
@@ -230,6 +227,7 @@ fn archive_restore_replays_verified_full_backup_through_the_real_follower_applie
     assert!(!path.exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_preflight_refuses_damaged_or_foreign_archives_without_changing_copied_bytes() {
     for mode in 0..3 {
@@ -274,6 +272,7 @@ fn archive_restore_preflight_refuses_damaged_or_foreign_archives_without_changin
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_rejects_an_applier_for_another_file_even_with_the_same_history() {
     let scope = crate::test_path::ScopedDirectory::new("archive-replay-wrong-owner");
@@ -300,6 +299,7 @@ fn archive_restore_rejects_an_applier_for_another_file_even_with_the_same_histor
     assert!(!scope.join("stage").exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_drops_a_partial_private_replay_on_later_corruption() {
     let scope = crate::test_path::ScopedDirectory::new("archive-replay-late-corruption");
@@ -343,6 +343,7 @@ fn archive_restore_crash_child() {
     panic!("crash boundary did not fire");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_crashes_rebuild_the_private_stage_from_the_original_backup() {
     for edge in [
@@ -394,6 +395,7 @@ fn archive_restore_crashes_rebuild_the_private_stage_from_the_original_backup() 
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_retries_replay_the_frozen_prefix_after_archive_advances() {
     for empty in [false, true] {

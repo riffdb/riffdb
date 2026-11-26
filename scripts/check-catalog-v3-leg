@@ -1,105 +1,46 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# req: CVT-002
+# req: CVT-014
 
-# The catalog V3 test leg of ADR-0384 decision 6, run by ./scripts/ci-all until
-# the switch (WP-970).
+# The default-leg witness of ADR-0384 decision 6 as ADR-0399 amends it. Since
+# the switch (WP-970) catalog V3 is the only catalog: the separate V3 leg, its
+# build configuration and its pending list are deleted, and this check proves
+# that the default leg, the one `./scripts/ci-all` runs, creates only catalog
+# V3 stores. It fails when:
 #
-# It builds every workspace target, real-daemon targets included, into its own
-# target directory with `RUSTFLAGS="--cfg riffdb_catalog_v3_leg"`, so the
-# `test-fixtures` code under that configuration makes `initialize_database`
-# and a first daemon start use the Fresh V3 recipe with the catalog V2 recipe
-# compiled out. It runs the same nextest `ci` profile as the default leg and
-# then fails when:
-#
-#   1. a store-creating binary of the leg lacks the leg report in its version
-#      output (the witness);
-#   2. a created store is catalog V2: the leg's creation witness tests, which
-#      create stores through `initialize_database` and a first daemon start and
-#      assert catalog V3, did not run and pass;
-#   3. a test on the pending list passes (it is removed in the same change);
-#   4. a test not on the pending list fails;
-#   5. the pending list names a test absent from its frozen baseline, or the
-#      baseline is not the one WP-965 wrote;
-#   6. the pending list grows anywhere in its history: from the committed
-#      version equal to the frozen baseline onward, each first-parent commit's
-#      list is a subset of the one before, and the working tree's of HEAD's, so
-#      a removed entry cannot return whatever the branch, remote or push state.
-#
-# A harnessless binary that runs several scenarios in sequence is checked per
-# scenario, not as one test: the leg runs it once per scenario through the
-# binary's own filter variable and records "<binary id> <scenario>", so one
-# failing scenario cannot hide the others (SCENARIO_BINARIES).
+#   1. the default leg's creation witness tests, which create stores through
+#      `initialize_database` and through a first daemon start and assert each
+#      is catalog V3, did not run or did not pass in the `ci` profile's report;
+#   2. a source, manifest or script still names the deleted leg configuration
+#      (`riffdb_catalog_v3_leg`), so a build could select another recipe;
+#   3. the deleted pending list or its baseline is present again.
 #
 # Usage:
-#   scripts/check-catalog-v3-leg                 build, run and check the leg
-#   scripts/check-catalog-v3-leg --check JUNIT   check an existing leg result
+#   scripts/check-catalog-v3-leg                 check the default leg's report
+#   scripts/check-catalog-v3-leg --check JUNIT   check an existing report
 #   scripts/check-catalog-v3-leg --self-test     check the checker
-#
-# Extra arguments after `--` are passed to `cargo nextest run`.
 
-require "digest"
-require "fileutils"
 require "open3"
 require "pathname"
 require "rexml/document"
-require "set"
 require "tmpdir"
 
 ROOT = Pathname.new(File.expand_path("..", __dir__)).realpath
-LEG_DIR = ROOT.join("fixtures", "catalog-v3-leg")
-PENDING = LEG_DIR.join("pending.txt")
-BASELINE = LEG_DIR.join("pending-baseline.txt")
-# The baseline is written once by WP-965 and never changes afterwards
-# (ADR-0384 decision 6); the pending list may only shrink against it.
-BASELINE_SHA256 = "6b70c493a575536ae13dd54b93343765fcd211425203c2ade590e68bae215498"
-LEG_REPORT = "(catalog-v3-leg)"
-# Binaries that create or open stores and that the leg's tests spawn.
-WITNESS_BINARIES = %w[
-  riffdb
-  riffdbd
-  riffdbd-archive-fixture
-  riffdbd-causal-wait-fixture
-  riffdbd-exact-provider-fixture
-  riffdbd-maintenance-fixture
-  riffdbd-online-cutover-fixture
-  riffdbd-projection-checkpoint-fixture
-  riffdbd-promotion-recovery-fixture
-  riffdbd-storage-conversion-fixture
-].freeze
-REQUIRED_WITNESS_BINARIES = %w[riffdb riffdbd].freeze
-# Harnessless binaries checked per scenario: the variable that selects one
-# scenario, the source that declares them, and how a declaration reads.
-SCENARIO_BINARIES = {
-  "riffdb-testkit-server::public_guarantees" => {
-    env: "RIFFDB_PG_FILTER",
-    source: "tests/public_guarantees/main.rs",
-    declaration: /should_run\(filter, "([a-z0-9_]+)"\)/,
-    name: ->(value) { value }
-  },
-  "riffdb-testkit-server::zero_downtime_evolution" => {
-    env: "RIFFDB_ZDE_CAMPAIGN",
-    source: "tests/zero_downtime_evolution/main.rs",
-    declaration: /should_run\("([0-9]+)"\)/,
-    name: ->(value) { "campaign_#{value}" }
-  }
-}.freeze
-HARNESSLESS_TEST = "riffdb_harnessless_main"
+DEFAULT_JUNIT = ROOT.join("target", "nextest", "ci", "junit.xml")
+LEG_CFG = "riffdb_catalog_v3_leg"
+DELETED_LEG_DIR = "fixtures/catalog-v3-leg"
 # Tests that create stores through `initialize_database` and through a first
-# daemon start and assert each is catalog V3 in the leg.
+# daemon start and assert each is catalog V3.
 CREATION_WITNESS_TESTS = [
-  "riffdb-storage-redb::catalog_v3_store catalog_v3_leg_initialization_creates_only_catalog_v3_stores",
-  "riffdb-server::p1_riffdbd_restart catalog_v3_leg_daemon_first_start_creates_a_catalog_v3_store"
+  "riffdb-storage-redb::catalog_v3_store initialization_creates_only_catalog_v3_stores",
+  "riffdb-server::p1_riffdbd_restart daemon_first_start_creates_a_catalog_v3_store"
 ].freeze
+# Files that may name the deleted configuration: this script, and records
+# and documents that describe its history.
+CFG_EXEMPT = %r{\A(scripts/check-catalog-v3-leg|adr/|docs/|SPEC\.md|work_packages\.yaml|release/)}
 
 class LegFailure < StandardError; end
-
-def read_list(path)
-  return [] unless path.exist?
-
-  path.read.lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
-end
 
 # Outcome per "binary_id test_name" from nextest's JUnit report: :passed or
 # :failed. A test that failed and then passed on retry counts as passed.
@@ -109,336 +50,128 @@ def junit_outcomes(junit_path)
   document.elements.each("//testsuite") do |suite|
     binary = suite.attributes["name"]
     suite.elements.each("testcase") do |testcase|
-      id = "#{binary} #{testcase.attributes['name']}"
-      failed = testcase.elements["failure"] || testcase.elements["error"]
-      skipped = testcase.elements["skipped"]
-      next if skipped
+      next if testcase.elements["skipped"]
 
-      outcomes[id] = failed ? :failed : :passed
+      failed = testcase.elements["failure"] || testcase.elements["error"]
+      outcomes["#{binary} #{testcase.attributes['name']}"] = failed ? :failed : :passed
     end
   end
   outcomes
 end
 
-def check_lists(pending, baseline, baseline_sha, outcomes, expected_baseline_sha: BASELINE_SHA256)
-  errors = []
-  if baseline_sha != expected_baseline_sha
-    errors << "pending baseline #{BASELINE.relative_path_from(ROOT)} changed after WP-965 froze it"
-  end
-  duplicates = pending.tally.select { |_, count| count > 1 }.keys
-  duplicates.each { |id| errors << "pending list names #{id} twice" }
-  baseline_set = baseline.to_set
-  pending.each do |id|
-    errors << "pending list names #{id}, absent from the frozen baseline" unless baseline_set.include?(id)
-    case outcomes[id]
-    when :passed
-      errors << "pending test passes; remove it from the pending list in this change: #{id}"
-    when nil
-      errors << "pending test did not run; remove or correct its entry: #{id}"
+def witness_errors(outcomes)
+  CREATION_WITNESS_TESTS.filter_map do |test|
+    case outcomes[test]
+    when :passed then nil
+    when :failed then "creation witness #{test} failed: a created store may not be catalog V3"
+    else "creation witness #{test} did not run in the default leg"
     end
   end
-  pending_set = pending.to_set
-  outcomes.each do |id, outcome|
-    next unless outcome == :failed
-    next if pending_set.include?(id)
+end
 
-    errors << "unlisted test fails on catalog V3: #{id}"
+def tracked_files(repo)
+  output, status = Open3.capture2("git", "-C", repo.to_s, "ls-files", "-z")
+  raise LegFailure, "git ls-files failed" unless status.success?
+
+  output.split("\0")
+end
+
+def source_errors(repo)
+  errors = []
+  files = tracked_files(repo)
+  if files.any? { |path| path.start_with?("#{DELETED_LEG_DIR}/") } || repo.join(DELETED_LEG_DIR).exist?
+    errors << "#{DELETED_LEG_DIR} is present again; the pending list was deleted with the leg"
   end
-  CREATION_WITNESS_TESTS.each do |id|
-    next if outcomes[id] == :passed
+  files.each do |path|
+    next if path.match?(CFG_EXEMPT)
 
-    errors << "creation witness did not pass, so a created store may be catalog V2: #{id}"
+    file = repo.join(path)
+    next unless file.file?
+
+    text = File.binread(file)
+    errors << "#{path} names the deleted leg configuration #{LEG_CFG}" if text.include?(LEG_CFG)
   end
   errors
 end
 
-# The pending list may only shrink: every entry must already be on the list
-# that precedes it.
-def check_monotonic(pending, prior, where)
-  prior_set = prior.to_set
-  pending.reject { |id| prior_set.include?(id) }.map do |id|
-    "pending list #{where} names #{id}, absent from the list before it; the list only shrinks"
-  end
+def check(junit_path, repo)
+  raise LegFailure, "no default-leg report at #{junit_path}; run the nextest ci profile first" unless File.exist?(junit_path)
+
+  errors = witness_errors(junit_outcomes(junit_path)) + source_errors(repo)
+  raise LegFailure, errors.join("\n") unless errors.empty?
 end
 
-# Bound on the commits that may touch the pending list; the list only shrinks,
-# so a longer history is refused rather than read without a bound.
-PENDING_HISTORY_CAP = 256
-
-def git_capture(repo, *args)
-  # Ambient repository variables must not redirect the walk.
-  env = { "GIT_DIR" => nil, "GIT_WORK_TREE" => nil, "GIT_INDEX_FILE" => nil }
-  out, err, status = Open3.capture3(env, "git", *args, chdir: repo.to_s)
-  raise LegFailure, "git #{args.join(' ')} failed: #{err.strip}" unless status.success?
-
-  out
-end
-
-def parse_list(text)
-  text.lines.map(&:strip).reject { |line| line.empty? || line.start_with?("#") }
-end
-
-# The pending list's whole first-parent history, independent of branch, remote
-# or push state. Every committed version from the one equal to the pinned
-# baseline onward is a subset of the version before it, and the working tree is
-# a subset of HEAD's. Versions before the pinned one are WP-965's own drafts of
-# the list before it froze the baseline. Fails closed outside a full git work
-# tree, past the history cap, on any git error, or when a committed history
-# never reaches the pinned baseline.
-def pending_history_errors(repo, relative, baseline_sha, working_text)
-  inside = git_capture(repo, "rev-parse", "--is-inside-work-tree").strip
-  raise LegFailure, "#{repo} is not a git work tree; the pending history cannot be checked" unless inside == "true"
-  if git_capture(repo, "rev-parse", "--is-shallow-repository").strip == "true"
-    raise LegFailure, "shallow clone; the pending history needs the full first-parent history"
-  end
-
-  commits = git_capture(
-    repo, "log", "--format=%H", "--first-parent", "--max-count=#{PENDING_HISTORY_CAP + 1}", "HEAD", "--", relative
-  ).lines.map(&:strip).reject(&:empty?).reverse
-  raise LegFailure, "more than #{PENDING_HISTORY_CAP} commits touch #{relative}" if commits.size > PENDING_HISTORY_CAP
-
-  versions = commits.map do |commit|
-    present = !git_capture(repo, "ls-tree", "--name-only", commit, "--", relative).strip.empty?
-    [commit, present ? git_capture(repo, "cat-file", "blob", "#{commit}:#{relative}") : ""]
-  end
-  return [] if versions.empty? # Not committed yet: the baseline check bounds it.
-
-  anchor = versions.index { |_, text| Digest::SHA256.hexdigest(text) == baseline_sha }
-  raise LegFailure, "no committed #{relative} equals the pinned baseline; its history has no frozen start" unless anchor
-
-  errors = []
-  versions.drop(anchor).each_cons(2) do |(_, before), (commit, after)|
-    errors.concat(check_monotonic(parse_list(after), parse_list(before), "at #{commit[0, 12]}"))
-  end
-  errors.concat(check_monotonic(parse_list(working_text), parse_list(versions.last[1]), "in the working tree"))
-end
-
-# Scenario values a harnessless binary declares, each selecting exactly one
-# scenario through the binary's filter.
-def declared_scenarios(spec, source_text)
-  values = source_text.scan(spec[:declaration]).flatten
-  raise LegFailure, "#{spec[:source]} declares no scenarios" if values.empty?
-  raise LegFailure, "#{spec[:source]} declares a scenario twice" if values.uniq.size != values.size
-  if spec[:env] == "RIFFDB_PG_FILTER"
-    values.each do |value|
-      matches = values.count { |other| other.include?(value) }
-      raise LegFailure, "scenario filter #{value} selects #{matches} scenarios" unless matches == 1
+def junit(cases)
+  suites = cases.group_by { |id, _| id.split(" ", 2).first }
+  body = suites.map do |binary, entries|
+    tests = entries.map do |id, outcome|
+      name = id.split(" ", 2).last
+      inner = outcome == :failed ? "<failure/>" : ""
+      "<testcase name=\"#{name}\">#{inner}</testcase>"
     end
+    "<testsuite name=\"#{binary}\">#{tests.join}</testsuite>"
   end
-  values
+  "<testsuites>#{body.join}</testsuites>"
 end
 
-def check_witness_binaries(binary_dir)
-  errors = []
-  WITNESS_BINARIES.each do |name|
-    path = binary_dir.join(name)
-    unless path.file?
-      errors << "leg binary #{name} was not built" if REQUIRED_WITNESS_BINARIES.include?(name)
-      next
-    end
-    output, status = Open3.capture2e(path.to_s, "--version")
-    unless status.success? && output.lines.first.to_s.include?(LEG_REPORT)
-      errors << "leg binary #{name} lacks the #{LEG_REPORT} report in its version output"
-    end
-  end
-  errors
-end
-
-def check(outcomes, binary_dir)
-  pending = read_list(PENDING)
-  errors = check_lists(
-    pending,
-    read_list(BASELINE),
-    BASELINE.exist? ? Digest::SHA256.file(BASELINE).hexdigest : "",
-    outcomes
-  )
-  errors.concat(
-    pending_history_errors(ROOT, PENDING.relative_path_from(ROOT).to_s, BASELINE_SHA256, PENDING.exist? ? PENDING.read : "")
-  )
-  errors.concat(check_witness_binaries(binary_dir)) if binary_dir
-  errors
-end
-
-def run_leg(extra)
-  target = Pathname.new(ENV.fetch("RIFFDB_CATALOG_V3_LEG_TARGET_DIR", ROOT.join("target", "catalog-v3-leg").to_s))
-  # nextest keeps its store under the workspace `target/nextest` whatever the
-  # Cargo target directory, so the leg reads the `ci` profile's report there;
-  # ci-all runs the two legs one after the other.
-  junit = ROOT.join("target", "nextest", "ci", "junit.xml")
-  FileUtils.rm_f(junit)
-  env = {
-    "RUSTFLAGS" => [ENV["RUSTFLAGS"], "--cfg riffdb_catalog_v3_leg"].compact.join(" ").strip,
-    "CARGO_TARGET_DIR" => target.to_s
-  }
-  command = %w[cargo nextest run --locked --workspace --all-features --profile ci] + extra
-  scenario_binaries = SCENARIO_BINARIES.keys.map { |binary| "binary_id(#{binary})" }.join(" | ")
-  # The run is expected to fail while the pending list holds tests; the
-  # JUnit report, not the exit status, decides the leg.
-  system(env, *command, "-E", "not (#{scenario_binaries})", chdir: ROOT.to_s)
-  raise LegFailure, "the leg produced no JUnit report at #{junit}" unless junit.file?
-
-  outcomes = junit_outcomes(junit)
-  SCENARIO_BINARIES.each do |binary, spec|
-    declared_scenarios(spec, ROOT.join(spec[:source]).read).each do |value|
-      FileUtils.rm_f(junit)
-      system(env.merge(spec[:env] => value), *command, "-E", "binary_id(#{binary})", chdir: ROOT.to_s)
-      raise LegFailure, "#{binary} #{value} produced no JUnit report" unless junit.file?
-
-      outcome = junit_outcomes(junit)["#{binary} #{HARNESSLESS_TEST}"]
-      outcomes["#{binary} #{spec[:name].call(value)}"] = outcome || :failed
-    end
-  end
-  [outcomes, target.join("debug")]
-end
-
-# The history walk in throwaway repositories on main with no remote: the
-# normal state of a direct-to-main checkout after its commit or push.
-def history_self_test
-  relative = "pending.txt"
-  baseline = "# header\na::x one\na::x two\na::x three\n"
-  sha = Digest::SHA256.hexdigest(baseline)
-  git = ["-c", "user.name=self-test", "-c", "user.email=self-test@example.com", "-c", "commit.gpgsign=false",
-         "-c", "core.hooksPath=/dev/null"]
-  with_repo = lambda do |versions, &block|
-    Dir.mktmpdir("catalog-v3-leg-history") do |dir|
-      repo = Pathname.new(dir)
-      git_capture(repo, "init", "-q", "-b", "main")
-      versions.each_with_index do |text, index|
-        if text == :delete
-          repo.join(relative).delete
-        elsif text
-          repo.join(relative).write(text)
-        else
-          repo.join("other.txt").write(index.to_s)
-        end
-        git_capture(repo, "add", "-A")
-        git_capture(repo, *git, "commit", "-q", "-m", "c#{index}")
-      end
-      block.call(repo)
-    end
-  end
-  expect = lambda do |label, versions, working, refused|
-    with_repo.call(versions) do |repo|
-      errors = pending_history_errors(repo, relative, sha, working)
-      if refused
-        raise "self-test missed: #{label}" unless errors.any? { |error| error.include?("only shrinks") }
-      else
-        raise "self-test refused: #{label} (#{errors})" unless errors.empty?
-      end
-    end
-  end
-  shrink = "a::x one\na::x two\n"
-  expect.call("a pure shrink across several commits", [baseline, shrink, nil, "a::x one\n"], "a::x one\n", false)
-  expect.call("a re-add committed on main two commits back", [baseline, shrink, baseline, nil, nil], baseline, true)
-  expect.call("a re-add only in the working tree", [baseline, shrink], baseline, true)
-  expect.call("the list deleted and re-created", [baseline, :delete, "a::x one\n"], "a::x one\n", true)
-  expect.call("drafts before the pinned baseline", ["a::x one\na::x four\n", baseline, shrink], shrink, false)
-  with_repo.call(["a::x one\n"]) do |repo|
-    pending_history_errors(repo, relative, sha, "a::x one\n")
-    raise "self-test missed: a history without the pinned baseline"
-  rescue LegFailure => e
-    raise "self-test missed: a history without the pinned baseline" unless e.message.include?("pinned baseline")
-  end
-  Dir.mktmpdir("catalog-v3-leg-no-git") do |dir|
-    pending_history_errors(Pathname.new(dir), relative, sha, "")
-    raise "self-test missed: a directory outside any git work tree"
-  rescue LegFailure
-    nil
-  end
+def expect_failure(label, pattern)
+  yield
+  raise LegFailure, "self-test #{label}: expected a failure"
+rescue LegFailure => error
+  raise if error.message.start_with?("self-test")
+  raise LegFailure, "self-test #{label}: wrong failure #{error.message}" unless error.message.match?(pattern)
 end
 
 def self_test
-  outcomes = {
-    "a::x pending_fails" => :failed,
-    "a::x passes" => :passed,
-    CREATION_WITNESS_TESTS[0] => :passed,
-    CREATION_WITNESS_TESTS[1] => :passed
-  }
-  ok = check_lists(["a::x pending_fails"], ["a::x pending_fails"], "s", outcomes, expected_baseline_sha: "s")
-  raise "clean leg rejected: #{ok}" unless ok.empty?
-
-  cases = {
-    "pending test passes" => [["a::x passes"], ["a::x passes"], "s", outcomes],
-    "unlisted test fails" => [[], [], "s", outcomes],
-    "absent from the frozen baseline" => [["a::x pending_fails"], [], "s", outcomes],
-    "changed after WP-965 froze it" => [["a::x pending_fails"], ["a::x pending_fails"], "t", outcomes],
-    "did not run" => [["a::x pending_fails", "a::x gone"], ["a::x pending_fails", "a::x gone"], "s", outcomes],
-    "creation witness did not pass" => [
-      ["a::x pending_fails"], ["a::x pending_fails"], "s",
-      outcomes.merge(CREATION_WITNESS_TESTS[1] => :failed)
-    ]
-  }
-  cases.each do |message, (pending, baseline, sha, results)|
-    errors = check_lists(pending, baseline, sha, results, expected_baseline_sha: "s")
-    raise "self-test missed: #{message} (#{errors})" unless errors.any? { |error| error.include?(message) }
-  end
-
-  history_self_test
-
-  SCENARIO_BINARIES.each do |binary, spec|
-    values = declared_scenarios(spec, ROOT.join(spec[:source]).read)
-    raise "#{binary} declares #{values.size} scenario(s)" if values.size < 2
-  end
-  overlapping = { env: "RIFFDB_PG_FILTER", source: "x", declaration: /should_run\(filter, "([a-z_]+)"\)/ }
-  begin
-    declared_scenarios(overlapping, 'should_run(filter, "abc") should_run(filter, "xabcx")')
-    raise "self-test missed: an overlapping scenario filter"
-  rescue LegFailure => e
-    raise "self-test missed: an overlapping scenario filter" unless e.message.include?("selects 2")
-  end
-
   Dir.mktmpdir("catalog-v3-leg-self-test") do |dir|
-    junit = File.join(dir, "junit.xml")
-    File.write(junit, <<~XML)
-      <testsuites>
-        <testsuite name="a::x">
-          <testcase name="ok" classname="a::x"/>
-          <testcase name="bad" classname="a::x"><failure message="x"/></testcase>
-          <testcase name="flaky" classname="a::x"><flakyFailure message="x"/></testcase>
-          <testcase name="skip" classname="a::x"><skipped/></testcase>
-        </testsuite>
-      </testsuites>
-    XML
-    parsed = junit_outcomes(junit)
-    expected = { "a::x ok" => :passed, "a::x bad" => :failed, "a::x flaky" => :passed }
-    raise "JUnit parse mismatch: #{parsed}" unless parsed == expected
+    repo = Pathname.new(dir).join("repo")
+    repo.mkpath
+    git = ->(*args) { Open3.capture2e("git", "-C", repo.to_s, *args).last.success? || raise(LegFailure, "git #{args}") }
+    git.call("init", "-q")
+    repo.join("lib.rs").write("fn main() {}\n")
+    git.call("add", "lib.rs")
+    report = Pathname.new(dir).join("junit.xml")
+    passing = CREATION_WITNESS_TESTS.to_h { |test| [test, :passed] }
 
-    binary_dir = Pathname.new(dir)
-    %w[riffdb riffdbd].each do |name|
-      binary_dir.join(name).write("#!/bin/sh\necho '#{name} 0.0.0 #{LEG_REPORT}'\n")
-      binary_dir.join(name).chmod(0o755)
-    end
-    errors = check_witness_binaries(binary_dir)
-    raise "witness rejected leg binaries: #{errors}" unless errors.empty?
+    report.write(junit(passing))
+    check(report.to_s, repo)
 
-    binary_dir.join("riffdbd").write("#!/bin/sh\necho 'riffdbd 0.0.0'\n")
-    errors = check_witness_binaries(binary_dir)
-    raise "witness missed an unreported binary" unless errors.any? { |error| error.include?("lacks the") }
+    report.write(junit(passing.merge(CREATION_WITNESS_TESTS.first => :failed)))
+    expect_failure("failed witness", /failed: a created store/) { check(report.to_s, repo) }
+
+    report.write(junit(passing.reject { |test, _| test == CREATION_WITNESS_TESTS.last }))
+    expect_failure("absent witness", /did not run/) { check(report.to_s, repo) }
+
+    expect_failure("absent report", /no default-leg report/) { check(Pathname.new(dir).join("none.xml").to_s, repo) }
+
+    report.write(junit(passing))
+    repo.join("leg.rs").write("#[cfg(#{LEG_CFG})]\nmod leg;\n")
+    git.call("add", "leg.rs")
+    expect_failure("leg configuration", /names the deleted leg configuration/) { check(report.to_s, repo) }
+    git.call("rm", "-q", "-f", "leg.rs")
+
+    repo.join(DELETED_LEG_DIR).mkpath
+    repo.join(DELETED_LEG_DIR, "pending.txt").write("x\n")
+    expect_failure("pending list", /present again/) { check(report.to_s, repo) }
   end
-  puts "check-catalog-v3-leg self-test: ok"
+  puts "check-catalog-v3-leg self-test passed"
 end
 
 begin
   case ARGV.first
   when "--self-test"
     self_test
-    exit 0
   when "--check"
-    junit = ARGV[1] or raise LegFailure, "--check needs a JUnit path"
-    binary_dir = ARGV[2] ? Pathname.new(ARGV[2]) : nil
-    errors = check(junit_outcomes(junit), binary_dir)
+    path = ARGV[1] or raise LegFailure, "--check needs a JUnit path"
+    check(path, ROOT)
+    puts "default leg creates only catalog V3 stores"
+  when nil
+    check(DEFAULT_JUNIT.to_s, ROOT)
+    puts "default leg creates only catalog V3 stores"
   else
-    extra = ARGV.first == "--" ? ARGV.drop(1) : ARGV
-    outcomes, binary_dir = run_leg(extra)
-    errors = check(outcomes, binary_dir)
+    raise LegFailure, "usage: #{$PROGRAM_NAME} [--check JUNIT | --self-test]"
   end
-  if errors.empty?
-    puts "catalog V3 leg: ok (#{read_list(PENDING).size} pending)"
-  else
-    errors.each { |error| warn "catalog V3 leg: #{error}" }
-    exit 1
-  end
-rescue LegFailure => e
-  warn "catalog V3 leg: #{e.message}"
+rescue LegFailure => error
+  warn "check-catalog-v3-leg: #{error.message}"
   exit 1
 end

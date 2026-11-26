@@ -822,10 +822,9 @@ pub(super) fn current_promotion(
         Found::Unretired(record) => (*record, false),
         Found::Retired(retired) => (retired.control().clone(), true),
     };
-    assert_eq!(
+    assert!(
         retired,
-        riffdb_storage_redb::CATALOG_V3_LEG,
-        "a catalog V3 promotion is retired before it is ready; catalog V2 never retires one"
+        "a catalog V3 promotion is retired before it is ready"
     );
     Some(record)
 }

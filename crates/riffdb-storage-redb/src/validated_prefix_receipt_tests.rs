@@ -379,16 +379,19 @@ fn prefix_checkpoint_receipt_process_child() {
     panic!("the requested checkpoint crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_prefix_checkpoint_crashes_preserve_original_or_complete_receipted_proof() {
     checkpoint_crashes(false, false);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn invalid_optional_checkpoint_crashes_preserve_exact_preimage_or_atomic_replacement() {
     checkpoint_crashes(true, false);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-032, REC-001, REC-002, REC-005
 #[test]
 fn online_prefix_refresh_crashes_preserve_original_or_complete_validated_receipt() {

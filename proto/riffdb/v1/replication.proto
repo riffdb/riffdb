@@ -68,8 +68,10 @@ message StreamChangelogRequest {
   // register an absent hold, rewind it, or cross a lineage fence.
   bytes follower_hold_id = 12;
   ReplicationFenceEvidenceRequest fence_evidence = 13;
-  // Maximum replication catalog version supported by the follower (0 defaults to 2).
-  uint32 max_catalog_version = 14;
+  // Catalog V3 is a constant of the build, never negotiated (ADR-0384
+  // decision 4, ADR-0399): the retired catalog-version field stays reserved.
+  reserved 14;
+  reserved "max_catalog_version";
 }
 
 enum ReplicationRefusal {
@@ -112,8 +114,9 @@ message StreamChangelogResponse {
   }
   // Optional only on a frame. Durable V3 frame bytes are unchanged.
   ReplicationSourceHead source_head = 5;
-  // Negotiated effective catalog version min(source, follower); 0 defaults to 2.
-  uint32 negotiated_catalog_version = 7;
+  // Retired catalog-version negotiation (ADR-0384 decision 4, ADR-0399).
+  reserved 7;
+  reserved "negotiated_catalog_version";
 }
 
 // Exact operator-selected registration. No field is an authorization capability.

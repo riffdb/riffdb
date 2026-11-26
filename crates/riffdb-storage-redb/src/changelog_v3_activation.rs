@@ -88,33 +88,6 @@ fn activated_store_instance(
     }
 }
 
-/// Called exclusively by the Empty arm of database initialization, in the SAME
-/// transaction as empty-layout classification and initial metadata creation.
-/// No existing database, missing admission row, or startup failure selects this.
-/// The catalog V3 test leg compiles this catalog V2 recipe out (ADR-0384
-/// decision 6).
-#[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
-pub(crate) fn stage_new_source(
-    transaction: &mut WriteTransaction,
-    database_id: riffdb_types::DatabaseId,
-    store_instance: riffdb_types::StoreInstanceId,
-) -> Result<ChangelogHistoryStateV3, StorageError> {
-    let lineage = ChangelogLineageV3::new_with_catalog(
-        database_id,
-        1,
-        riffdb_types::LeadershipEpochV1::initial(),
-        AuthoritativeStateCatalogV2.digest(),
-    )
-    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    stage(
-        transaction,
-        lineage,
-        DualFrontier::INITIAL,
-        None,
-        store_instance,
-    )
-}
-
 pub(crate) fn stage_validated_completed(
     transaction: &mut WriteTransaction,
     lineage: ChangelogLineageV3,

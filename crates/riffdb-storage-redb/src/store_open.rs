@@ -614,6 +614,12 @@ impl RedbStore {
             let _resolver = crate::history_stub::HistoryResolver::register_beside(path, &read);
             binding.validate(&read)?;
         }
+        // ADR-0399 decision 2: the marker pair matched before this open; the
+        // store is served only as catalog V3 with a FreshV3 origin, decided
+        // before any logical change.
+        crate::native_source_fresh::require_fresh_v3_origin(
+            &database.begin_read().map_err(transaction_error)?,
+        )?;
         let attached = crate::follower_lifecycle::is_attached(
             &database.begin_read().map_err(transaction_error)?,
         )?;

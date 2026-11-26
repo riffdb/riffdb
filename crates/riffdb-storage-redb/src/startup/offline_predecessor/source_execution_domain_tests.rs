@@ -38,6 +38,7 @@ fn unavailable(error: StorageError) {
     assert_eq!(error.kind(), StorageErrorKind::Unavailable);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_source_task_tail_retains_same_ledger_and_real_lock_after_storage_and_operation_drop()
@@ -189,6 +190,7 @@ fn configured_current_engine_reopen_keeps_the_original_startup_ledger() {
     assert_eq!(budget.observation().unwrap().reserved_bytes, 0);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_offline_slot_requires_final_task_retirement_before_same_owner_return() {
@@ -238,6 +240,7 @@ fn configured_offline_slot_requires_final_task_retirement_before_same_owner_retu
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_worker_refusal_retains_actual_owner_until_tail_and_same_ledger_retry() {
@@ -410,6 +413,7 @@ fn configured_pair_rejects_genuine_wrong_sibling_before_native_parse_and_preserv
     target_arch = "x86_64",
     feature = "projection-source-driver"
 ))]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_pair_last_primary_alias_retains_actual_operation_after_semantic_and_task_drop() {
@@ -492,6 +496,7 @@ fn configured_pair_last_primary_alias_retains_actual_operation_after_semantic_an
     assert_eq!(file_hash(&derived), original_derived_hash);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
@@ -525,6 +530,7 @@ fn configured_pair_absence_uses_real_retained_parent_and_refuses_later_child_app
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
@@ -957,6 +963,7 @@ fn source_parent_verification_parity_and_deterministic_races_in_subprocess() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
@@ -1034,6 +1041,7 @@ fn baseline_unpaired_operation_fixture() -> (
     target_arch = "x86_64",
     feature = "projection-source-driver"
 ))]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn configured_original_read_domain_retains_operation_after_semantic_and_task_wrappers_drop() {

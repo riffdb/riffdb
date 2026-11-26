@@ -1336,7 +1336,6 @@ impl MultiDbServer {
     }
 
     /// Waits for the daemon to end at a process cut the saga barrier armed.
-    #[cfg(riffdb_catalog_v3_leg)]
     pub(crate) fn wait_for_barrier_crash(&mut self) -> TestResult<()> {
         let mut controller = self.controller.take().ok_or("riffdbd is not running")?;
         let exit = controller.wait_for_exit(Duration::from_secs(30))?;

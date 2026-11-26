@@ -18,10 +18,10 @@ use riffdb_commit::{
     DatabaseInitializationDecision, DatabaseInitializationExecutor, InitializedDatabase,
 };
 use riffdb_storage_api::{
-    AdministrationSequenceAllocator, ApplicationSequenceAllocator, DurableFormatAction,
-    DurableFormatIdentity, EvidencePageLimit, RetainedMetadataV1, StartupIndexMigrationPort,
-    StartupValidationInputs, StorageError, StructuralEvidenceCursor, StructuralEvidenceEnd,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome, StructurallyOpened,
+    AdministrationSequenceAllocator, ApplicationSequenceAllocator, EvidencePageLimit,
+    RetainedMetadataV1, StartupIndexMigrationPort, StartupValidationInputs, StorageError,
+    StructuralEvidenceCursor, StructuralEvidenceEnd, StructuralEvidencePage,
+    StructuralEvidenceSession, StructuralOpenOutcome, StructurallyOpened,
 };
 use riffdb_storage_redb::{
     RedbCommitProfile, RedbDormantPorts, RedbDurableFormatPreflight,
@@ -210,17 +210,17 @@ enum StorageStartupOutcomeKind {
     MigrationRequired,
 }
 
-/// Closed source-free durable-format reason discovered before redb can open.
+/// Closed source-free durable-format reason discovered before redb can open,
+/// or by the catalog and origin decision right after it (`ADR-0399`
+/// decisions 2 and 3).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StartupFormatFailure {
-    /// The marker or filesystem inventory could not prove a safe action.
+    /// The marker or filesystem inventory could not prove a safe action, or
+    /// another release's markers were found: the typed unsupported format.
     Preflight(RedbDurableFormatPreflightError),
-    /// The manifest selected one exact offline transition.
-    OfflineUpgradeRequired {
-        current: DurableFormatIdentity,
-        binary: DurableFormatIdentity,
-        action: DurableFormatAction,
-    },
+    /// The release marker pair is present but the store's catalog is not V3
+    /// or its origin is not `FreshV3`; the store was written by another build.
+    UnsupportedOrigin,
 }
 
 impl fmt::Display for StartupFormatFailure {
@@ -230,69 +230,18 @@ impl fmt::Display for StartupFormatFailure {
                 formatter,
                 "durable-format preflight failed before database open: {error}; no data was changed"
             ),
-            Self::OfflineUpgradeRequired {
-                current,
-                binary,
-                action:
-                    DurableFormatAction::OfflineInPlace {
-                        backup_required,
-                        free_space_source_multiples,
-                        downtime_required,
-                        one_way,
-                        next_command,
-                    },
-            } => write!(
-                formatter,
-                "durable-format upgrade required before database open: current=alpha-{}.{} binary=alpha-{}.{} action=offline_in_place backup_required={backup_required} free_space_source_multiples={free_space_source_multiples} downtime_required={downtime_required} one_way={one_way}; next: {} --database-path PATH --backup PATH; no data was changed",
-                current.epoch().get(),
-                current.writer().get(),
-                binary.epoch().get(),
-                binary.writer().get(),
-                next_command.render(),
-            ),
-            Self::OfflineUpgradeRequired {
-                current,
-                binary,
-                action:
-                    DurableFormatAction::ExportReimportOnly {
-                        backup_required,
-                        downtime_required,
-                        next_command,
-                    },
-            } => write!(
-                formatter,
-                "durable-format epoch is incompatible with this binary: current=alpha-{}.{} binary=alpha-{}.{} action=export_reimport_only backup_required={backup_required} downtime_required={downtime_required}; next: {}; no data was changed",
-                current.epoch().get(),
-                current.writer().get(),
-                binary.epoch().get(),
-                binary.writer().get(),
-                next_command.render(),
-            ),
-            Self::OfflineUpgradeRequired {
-                current,
-                binary,
-                action:
-                    DurableFormatAction::OnlineEpochUpgrade {
-                        backup_required,
-                        downtime_required,
-                        next_command,
-                    },
-            } => write!(
-                formatter,
-                "durable-format epoch transition required before database open: current=alpha-{}.{} binary=alpha-{}.{} action=online_epoch_upgrade backup_required={backup_required} downtime_required={downtime_required}; next: {}; no data was changed",
-                current.epoch().get(),
-                current.writer().get(),
-                binary.epoch().get(),
-                binary.writer().get(),
-                next_command.render(),
-            ),
-            Self::OfflineUpgradeRequired {
-                action:
-                    DurableFormatAction::OpenCurrent | DurableFormatAction::OnlineCompatibleAdvance,
-                ..
-            } => formatter.write_str(
-                "durable-format preflight returned an inconsistent action; no data was changed",
-            ),
+            Self::UnsupportedOrigin => {
+                let binary = riffdb_storage_api::current_durable_format_manifest().identity();
+                write!(
+                    formatter,
+                    "unsupported_format: this release does not open data written by another release; retained=alpha-{}.{} origin=not_fresh_v3 binary=alpha-{}.{}; action=create_new_database; next: {}; no data was changed",
+                    binary.epoch().get(),
+                    binary.writer().get(),
+                    binary.epoch().get(),
+                    binary.writer().get(),
+                    riffdb_storage_api::SafeFormatCommand::CreateNewDatabase.render(),
+                )
+            }
         }
     }
 }
@@ -334,6 +283,11 @@ impl Error for RedbStartupError {}
 
 impl From<StorageError> for RedbStartupError {
     fn from(error: StorageError) -> Self {
+        // The marker pair matched, so a store refused for its catalog or
+        // origin is another build's store: the same typed format refusal.
+        if error.remedy() == Some(riffdb_storage_api::FormatRemedy::CreateNewDatabase) {
+            return Self::Format(StartupFormatFailure::UnsupportedOrigin);
+        }
         Self::Storage(error)
     }
 }
@@ -527,24 +481,19 @@ fn open_redb_store(
     .map_err(RedbStartupError::from)
 }
 
+/// ADR-0399 decision 2: only no store or the exact release marker pair
+/// passes; every other inventory is refused before any engine open.
 fn preflight_redb_startup_format(path: &Path) -> Result<(), RedbStartupError> {
     match preflight_durable_format_path(path) {
         Ok(
-            RedbDurableFormatPreflight::InitializeCurrent
-            | RedbDurableFormatPreflight::OpenCurrent
-            | RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. },
+            RedbDurableFormatPreflight::InitializeCurrent | RedbDurableFormatPreflight::OpenCurrent,
         ) => Ok(()),
-        Ok(RedbDurableFormatPreflight::OfflineUpgradeRequired {
-            current,
-            binary,
-            action,
-        }) => Err(RedbStartupError::Format(
-            StartupFormatFailure::OfflineUpgradeRequired {
-                current,
-                binary,
-                action,
-            },
-        )),
+        Ok(
+            RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
+            | RedbDurableFormatPreflight::OfflineUpgradeRequired { .. },
+        ) => Err(RedbStartupError::Format(StartupFormatFailure::Preflight(
+            RedbDurableFormatPreflightError::AmbiguousInventory,
+        ))),
         Err(error) => Err(RedbStartupError::Format(StartupFormatFailure::Preflight(
             error,
         ))),
@@ -1175,53 +1124,39 @@ mod tests {
         );
     }
 
-    // req: REC-005
+    // req: REC-005, CVT-012
     #[test]
-    fn predecessor_format_refuses_before_open_with_one_exact_action() {
+    fn an_unmarked_store_is_refused_before_open_as_unsupported_format() {
         let (_scope, path) = temporary_database_scope();
         let original = b"pre-manifest database bytes remain untouched";
         std::fs::write(&path, original).expect("write predecessor placeholder");
 
-        let error = preflight_redb_startup_format(&path).expect_err("upgrade must be required");
-        let RedbStartupError::Format(StartupFormatFailure::OfflineUpgradeRequired {
-            current,
-            binary,
-            action,
-        }) = error
-        else {
+        let error = preflight_redb_startup_format(&path).expect_err("refused");
+        let RedbStartupError::Format(StartupFormatFailure::Preflight(preflight)) = error else {
             panic!("unexpected startup failure classification");
         };
-        assert_eq!(current.epoch().get(), binary.epoch().get());
-        assert_eq!(current.writer().get(), 0);
         let manifest = riffdb_storage_api::current_durable_format_manifest();
-        assert_eq!(binary, manifest.identity());
-        assert!(matches!(
-            action,
-            DurableFormatAction::OfflineInPlace {
-                backup_required: true,
-                free_space_source_multiples: 2,
-                downtime_required: true,
-                one_way: true,
-                next_command: riffdb_storage_api::SafeFormatCommand::Upgrade,
-            }
-        ));
+        let current = preflight.current_identity().expect("retained identity");
+        assert_eq!(current.writer().get(), 0);
+        assert_eq!(preflight.binary_identity(), manifest.identity());
+        assert_eq!(
+            preflight.next_command(),
+            riffdb_storage_api::SafeFormatCommand::CreateNewDatabase
+        );
         assert_eq!(std::fs::read(&path).expect("read predecessor"), original);
         assert!(!riffdb_storage_redb::durable_format_marker_path(&path).exists());
 
-        let rendered = RedbStartupError::Format(StartupFormatFailure::OfflineUpgradeRequired {
-            current,
-            binary,
-            action,
-        })
-        .to_string();
+        let rendered =
+            RedbStartupError::Format(StartupFormatFailure::Preflight(preflight)).to_string();
+        assert!(rendered.contains("unsupported_format"), "{rendered}");
         assert!(rendered.contains(&format!(
-            "current=alpha-{}.0 binary=alpha-{}.{}",
+            "retained=alpha-{}.0 binary=alpha-{}.{}",
             manifest.epoch().get(),
             manifest.epoch().get(),
             manifest.writer().get()
         )));
-        assert!(rendered.contains("backup_required=true"));
-        assert!(rendered.contains("next: riffdb storage upgrade"));
+        assert!(rendered.contains("action=create_new_database"));
+        assert!(!rendered.contains("upgrade"), "{rendered}");
         assert!(rendered.ends_with("no data was changed"));
     }
 

@@ -108,6 +108,7 @@ fn inputs() -> StartupValidationInputs {
     )
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_historical_identity_requires_the_actual_backup_registry_owner() {
@@ -146,6 +147,7 @@ fn readonly_historical_identity_requires_the_actual_backup_registry_owner() {
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_writer4_maintenance_completes_under_primary_custody_without_live_authority() {
@@ -174,6 +176,7 @@ fn readonly_writer4_maintenance_completes_under_primary_custody_without_live_aut
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn readonly_primary_path_substitution_refuses_before_accepted_and_preserves_original_inode() {
     let fixture = Fixture::copy();
@@ -191,6 +194,7 @@ fn readonly_primary_path_substitution_refuses_before_accepted_and_preserves_orig
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_history_scope_accepts_inline_nesting_and_refuses_foreign_same_id_engine() {
@@ -227,6 +231,7 @@ fn readonly_history_scope_accepts_inline_nesting_and_refuses_foreign_same_id_eng
     second.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_parallel_workers_resolve_genuine_stubs_from_their_exact_owned_backup() {
@@ -343,6 +348,7 @@ fn readonly_source_absence_predicate_accepts_empty_containers_and_refuses_rows_o
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_maintenance_handoff_retains_only_fixed_observations_after_the_joined_thread() {
@@ -357,6 +363,7 @@ fn readonly_maintenance_handoff_retains_only_fixed_observations_after_the_joined
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn readonly_original_runtime_zero_legacy_controls_attests_exact_framing_without_mutation() {
@@ -429,6 +436,7 @@ fn readonly_original_runtime_zero_legacy_controls_attests_exact_framing_without_
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn immutable_scope_finish_and_join_retire_actual_tls_weak_backing_before_handoff() {
@@ -465,6 +473,7 @@ fn immutable_scope_finish_and_join_retire_actual_tls_weak_backing_before_handoff
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn immutable_scope_cancellation_clears_actual_tls_before_invalidated_owner_retires() {

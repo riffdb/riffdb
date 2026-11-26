@@ -40,7 +40,7 @@ fn fresh_source_handoff_installs_active_v2_before_granting_operational_ports() {
     .unwrap();
     assert_eq!(
         history.value().lineage().catalog_digest(),
-        crate::creation_catalog_digest()
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
     );
     assert_eq!(admission.value().lineage(), history.value().lineage());
     assert!(admission.value().fence().is_none());
@@ -151,7 +151,7 @@ fn fresh_v2_initialization_crashes_leave_empty_or_complete_source_and_reopen() {
             .unwrap();
         assert_eq!(
             history.lineage().catalog_digest(),
-            crate::creation_catalog_digest()
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
         );
         assert_eq!(history.lineage().history_incarnation(), 1);
         drop(read);
@@ -479,6 +479,7 @@ fn registry_completion_receipt_process_child() {
     panic!("the completion receipt crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
 fn legacy_activation_completion_requires_native_catalog_semantics() {

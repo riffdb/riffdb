@@ -326,6 +326,19 @@ are not part of the `v0.2.5` artifacts.
   because the body selects how it is verified. See
   `docs/reference/ERRORS.md`. No proto, stored byte, or registry
   value changes (ADR-0391). See `docs/reference/ERRORS.md`.
+- **Breaking: no upgrade from earlier databases (ADR-0399).** 0.3.0 cannot
+  open databases, backups or archives written by 0.2.5 or any earlier build,
+  and provides no upgrade: it refuses them at startup with
+  `RDB-FORMAT-0101 unsupported_format` and changes nothing. Keep the earlier
+  binary to read old data, and create a new database for 0.3.0. Until 1.0.0,
+  any release that changes the durable format does the same. Every new store
+  is catalog V3 and carries the marker pair (the `.riffdb-format-v1` fence at
+  epoch 2, writer 4, written first, and the `.riffdb-format-v2` marker at
+  epoch 2, layout 1, minimum reader 4, writer 4); no marker is advanced at
+  open. `StreamChangelog` no longer negotiates a catalog version: the
+  `max_catalog_version` (14) and `negotiated_catalog_version` (7) fields are
+  reserved, and a peer offering any catalog other than V3 receives
+  `UNSUPPORTED_CATALOG`. See `docs/upgrade-removal.md`.
 
 ## Product Binaries
 

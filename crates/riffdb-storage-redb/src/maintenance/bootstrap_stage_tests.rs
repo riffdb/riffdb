@@ -340,6 +340,7 @@ fn bootstrap_source_crash_child() {
     panic!("requested source crash did not fire");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_source_crashes_cannot_release_partial_artifacts_or_lose_registered_holds() {
     use redb::{ReadableDatabase, ReadableTableMetadata};

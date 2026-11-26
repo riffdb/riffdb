@@ -2,6 +2,7 @@
 // req: REP-007, AFC-007
 use super::*;
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_requires_durable_exact_receipt_and_preserves_original_manifest() {
     use redb::ReadableDatabase;
@@ -360,41 +361,49 @@ fn crash_and_recover(mode: &str) {
         .unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_before_stamp() {
     crash_and_recover("before-stamp");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_incarnation_stamp() {
     crash_and_recover("restore-incarnation-stamped");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_journal_creation() {
     crash_and_recover("restore-journal-created");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_source_validation() {
     crash_and_recover("restore-source-validated");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_before_target_publication() {
     crash_and_recover("before-publish");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_target_publication() {
     crash_and_recover("after-publish");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_parent_sync() {
     crash_and_recover("after-sync");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_reconciliation_requires_exact_retained_stage_and_target_bytes() {
     let scope = crate::test_path::ScopedDirectory::new("archive-reconcile");

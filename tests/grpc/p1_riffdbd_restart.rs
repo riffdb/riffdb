@@ -619,14 +619,10 @@ fn shutdown_census_observes_retention_after_the_lane_joins() -> TestResult<()> {
 /// The refusal line `docs/upgrade-removal.md` quotes: a catalog V3 store with a
 /// `.sagalog` beside it refuses to start with the closed `convert_storage`
 /// remedy naming the offline conversion, and no path or stored value
-/// (`ADR-0381` decision 11). A catalog V2 store reads its `.sagalog`, so the
-/// proof runs on the catalog V3 leg only.
+/// (`ADR-0381` decision 11).
 // req: SGC-011
 #[test]
 fn catalog_v3_store_with_a_sagalog_refuses_start_naming_the_offline_conversion() -> TestResult<()> {
-    if !riffdb_storage_redb::CATALOG_V3_LEG {
-        return Ok(());
-    }
     let temporary = TemporaryDirectory::new()?;
     let database_path = temporary.path().join("riffdb.redb");
     let capability_keys_path = temporary.path().join("capability.keys");
@@ -1835,21 +1831,17 @@ async fn bootstrap_contract_process_with_config(
     Ok((process, address, client, root))
 }
 
-/// ADR-0384 decision 6: a first daemon start creates the store through the
-/// creation recipe this build compiles, catalog V3 in the V3 leg and catalog
-/// V2 otherwise, and the whole single-node path runs over it in both commit
-/// profiles: bootstrap capability, contract deployment, a command commit, an
-/// offline reopen through catalog validation, and an idempotent replay after
-/// a daemon restart.
-// req: CVT-001
+/// ADR-0384 decision 6 as ADR-0399 amends it: a first daemon start creates a
+/// catalog V3 store, the only catalog, and the whole single-node path runs
+/// over it in both commit profiles: bootstrap capability, contract
+/// deployment, a command commit, an offline reopen through catalog
+/// validation, and an idempotent replay after a daemon restart.
+/// `scripts/check-catalog-v3-leg` requires this test.
+// req: CVT-001, CVT-014
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn catalog_v3_leg_daemon_first_start_creates_a_catalog_v3_store() -> TestResult<()> {
+async fn daemon_first_start_creates_a_catalog_v3_store() -> TestResult<()> {
     use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort;
-    let expected_catalog = if riffdb_storage_redb::CATALOG_V3_LEG {
-        riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-    } else {
-        riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-    };
+    let expected_catalog = riffdb_storage_api::AuthoritativeStateCatalogV3.digest();
     for (profile, durability) in [(None, "group"), (Some("hardened"), "sync")] {
         let temporary = TemporaryDirectory::new()?;
         let database_path = temporary.path().join("riffdb.redb");

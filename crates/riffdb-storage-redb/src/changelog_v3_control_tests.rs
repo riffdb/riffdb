@@ -512,11 +512,13 @@ fn v3_source_control_crash_child() {
     panic!("selected crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 pub(crate) fn v3_source_control_crashes_leave_whole_holds_or_whole_reclamation() {
     source_control_crash_cases(false);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, REC-002
 #[test]
 fn online_receipt_reclamation_crashes_preserve_whole_history_and_resume_anchor() {
@@ -650,6 +652,7 @@ fn source_control_crash_cases(online: bool) {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, REC-002
 #[test]
 fn continuation_process_exit_never_reuses_a_certificate_at_recovery() {

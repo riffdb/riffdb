@@ -295,6 +295,24 @@ impl RedbSealedArchiveRestore {
             drop(database);
         }
         let stage = &self.stage;
+        // The sealed stage is exactly the three backup artifacts, as on the
+        // plain restore seal. The fence its restore wrote is this release's and
+        // is not published: publication writes the target's own fence (CVT-013).
+        if crate::format_preflight::preflight_staged_durable_format_path(
+            &stage.staged_database_file,
+        ) != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
+        {
+            return Err(corrupt());
+        }
+        let fence =
+            crate::format_preflight::durable_format_fence_marker_path(&stage.staged_database_file);
+        if stage
+            .stage_cleanup
+            .directory_guard
+            .remove_file_if_present(fence.file_name().ok_or_else(invariant)?)?
+        {
+            stage.stage_cleanup.directory_guard.sync()?;
+        }
         let sealed_artifact_checksum = sha256_file(&stage.staged_database_file)?;
         let sealed_journal_checksum = sha256_file(&stage.staged_journal_file)?;
         let sealed_format_marker_checksum = sha256_file(&stage.staged_format_marker_file)?;

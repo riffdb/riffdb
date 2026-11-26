@@ -86,10 +86,7 @@ fn required_field_matches_reference_model_across_page_and_batch_boundaries() {
     assert_eq!(record.artifacts().candidate(), plan.candidate_bundle_hash());
     assert_eq!(record.artifacts().migration(), plan.migration_bundle_hash());
     // After the catalog-origin fact a Fresh V3 source holds (ADR-0384).
-    assert_eq!(
-        record.administration_sequence().get(),
-        1 + u64::from(riffdb_storage_redb::CATALOG_V3_LEG)
-    );
+    assert_eq!(record.administration_sequence().get(), 2);
 
     for migrated in stage.entities() {
         assert_eq!(migrated.entity_version(), EntityVersion::new(2).unwrap());
@@ -803,8 +800,5 @@ fn backfill_step_and_finalize_ready_stage_execute_bounded_batches_with_schema_dr
         validation_digest,
     )
     .expect("finalize_ready_stage cuts over cleanly");
-    assert_eq!(
-        admin_seq.get(),
-        1 + u64::from(riffdb_storage_redb::CATALOG_V3_LEG)
-    );
+    assert_eq!(admin_seq.get(), 2);
 }

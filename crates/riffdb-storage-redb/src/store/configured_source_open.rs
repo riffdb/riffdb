@@ -33,16 +33,19 @@ pub(super) fn open_with_repair_policy_and_extent_profile(
         Some(media) => (Some(media.engine), media.journal),
         None => (None, Arc::new(RealJournalMedia) as Arc<dyn JournalMedia>),
     };
+    // ADR-0399 decision 2: only no store or the exact release pair passes;
+    // no marker is advanced at open.
     let format_preflight = preflight_durable_format_path_with_media(journal_media.as_ref(), &path)
         .map_err(format_preflight_storage_error)?;
-    if matches!(
+    if !matches!(
         format_preflight,
-        RedbDurableFormatPreflight::OfflineUpgradeRequired { .. }
+        RedbDurableFormatPreflight::InitializeCurrent | RedbDurableFormatPreflight::OpenCurrent
     ) {
-        return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        return Err(StorageError::incompatible_format(
+            riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+        ));
     }
-    let advance_media = Arc::clone(&journal_media);
-    let store = RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
+    RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
         OpenMode::Source,
         &path,
         application_commit_profile,
@@ -55,19 +58,7 @@ pub(super) fn open_with_repair_policy_and_extent_profile(
         journal_media,
         repair_policy,
         source_domain,
-    )?;
-    if matches!(
-        format_preflight,
-        RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
-    ) {
-        advance_compatible_current_marker_with_media(
-            advance_media.as_ref(),
-            &path,
-            format_preflight,
-        )
-        .map_err(format_preflight_storage_error)?;
-    }
-    Ok(store)
+    )
 }
 
 #[cfg(test)]

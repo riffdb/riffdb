@@ -24,10 +24,14 @@ const TRANSFER_CREATING: &str = "transfer.creating";
 const CANDIDATE: &str = "candidate";
 const CANDIDATE_CREATING: &str = "candidate.creating";
 const TRANSFER_FILES: &[&str] = &["transfer.redb"];
+/// The first four are a complete candidate; the CVT-013 fence precedes its v2
+/// marker, and either marker may be interrupted while staging.
 const CANDIDATE_FILES: &[&str] = &[
     "construction.lock",
     "follower.redb",
+    "follower.redb.riffdb-format-v1",
     "follower.redb.riffdb-format-v2",
+    "follower.redb.riffdb-format-v1.staging",
     "follower.redb.riffdb-format-v2.staging",
 ];
 
@@ -191,7 +195,7 @@ impl RedbBootstrapReceiverRepository {
                 .directory
                 .child_directory(OsStr::new(CANDIDATE))?
                 .ok_or_else(corrupt)?;
-            exact_files(&directory, &CANDIDATE_FILES[..3])?;
+            exact_files(&directory, &CANDIDATE_FILES[..4])?;
             self.inner.directory.sync()?;
             return RedbBootstrapMaterializer::open_cancellable(&path, input, cancellation);
         }

@@ -7,8 +7,22 @@ use std::{fs, path::Path};
 #[path = "../../../riffdb-storage-api/tests/support/archive_manifest_fixture.rs"]
 pub(super) mod fixture;
 
-fn open(path: &Path) -> Result<RedbArchiveRepository, ArchiveConsumerErrorV1> {
+/// The shared archive inputs over catalog V3, the only catalog an archive
+/// destination of this release may extend (`ADR-0399` decision 3).
+fn v3_fixture() -> (ChangelogLineageV3, ChangelogHistoryPointV3) {
     let (lineage, fence) = fixture::fixture();
+    let lineage = ChangelogLineageV3::new_with_catalog(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        AuthoritativeStateCatalogV3.digest(),
+    )
+    .unwrap();
+    (lineage, fence)
+}
+
+fn open(path: &Path) -> Result<RedbArchiveRepository, ArchiveConsumerErrorV1> {
+    let (lineage, fence) = v3_fixture();
     RedbArchiveRepository::open(
         path,
         lineage,
@@ -36,7 +50,7 @@ impl ArchiveFrameSinkV1 for Uncertain {
 fn archive_repository_exact_retry_and_reopen_preserve_complete_linked_frames() {
     let scope = crate::test_path::ScopedDirectory::new("archive-repository");
     let path = scope.join("archive");
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     let repository = open(&path).unwrap();
     assert_eq!(repository.position(), fence);
     assert!(repository.head().is_none());
@@ -85,7 +99,7 @@ fn archive_repository_selector_advance_preserves_legacy_and_retained_selections(
     for legacy_selector in [false, true] {
         let scope = crate::test_path::ScopedDirectory::new("archive-selector-advance");
         let path = scope.join("archive");
-        let (lineage, fence) = fixture::fixture();
+        let (lineage, fence) = v3_fixture();
         let first_bytes = fixture::frame(lineage, fence, 1);
         let mut consumer = ArchiveConsumerV1::new(open(&path).unwrap(), lineage, fence);
         let first = consumer.append(first_bytes.clone()).unwrap();
@@ -144,7 +158,7 @@ fn archive_repository_refuses_changed_binding_and_damaged_prefix_without_cleanup
     for mode in 0..4 {
         let scope = crate::test_path::ScopedDirectory::new("archive-corrupt");
         let path = scope.join("archive");
-        let (lineage, fence) = fixture::fixture();
+        let (lineage, fence) = v3_fixture();
         let mut consumer = ArchiveConsumerV1::new(open(&path).unwrap(), lineage, fence);
         let first = consumer.append(fixture::frame(lineage, fence, 1)).unwrap();
         consumer.begin_stream().unwrap();
@@ -183,7 +197,7 @@ fn archive_repository_refuses_changed_binding_and_damaged_prefix_without_cleanup
 fn archive_repository_process_crashes_recover_only_a_complete_selected_prefix() {
     const ROOT: &str = "RIFFDB_ARCHIVE_TEST_ROOT";
     const EDGE: &str = "RIFFDB_ARCHIVE_TEST_EDGE";
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     if let Some(root) = std::env::var_os(ROOT) {
         let mut repository = open(Path::new(&root)).unwrap();
         let before = repository.position();
@@ -296,7 +310,7 @@ fn archive_repository_refuses_symlinks_nonprivate_roots_and_lock_substitution() 
     use std::os::unix::fs::{PermissionsExt, symlink};
     let scope = crate::test_path::ScopedDirectory::new("archive-paths");
     let path = scope.join("archive");
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     let repository = open(&path).unwrap();
     let outside = scope.join("outside");
     fs::write(&outside, b"not archive data").unwrap();
@@ -325,7 +339,7 @@ fn archive_repository_refuses_symlinks_nonprivate_roots_and_lock_substitution() 
 fn archive_repository_cancelled_open_creates_no_inventory() {
     let scope = crate::test_path::ScopedDirectory::new("archive-cancel");
     let path = scope.join("archive");
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     assert!(
         RedbArchiveRepository::open_cancellable(
             &path,
@@ -356,7 +370,7 @@ fn archive_repository_uncertain_io_retries_exact_pending_bytes_at_every_boundary
     ] {
         let scope = crate::test_path::ScopedDirectory::new("archive-uncertain");
         let path = scope.join("archive");
-        let (lineage, fence) = fixture::fixture();
+        let (lineage, fence) = v3_fixture();
         let repository = open(&path).unwrap();
         repository.fail_once_at(edge);
         let mut consumer = ArchiveConsumerV1::new(repository, lineage, fence);
@@ -385,7 +399,7 @@ fn archive_repository_uncertain_io_retries_exact_pending_bytes_at_every_boundary
 fn archive_repository_reader_streams_exact_selected_frames_and_fuses_on_corruption() {
     let scope = crate::test_path::ScopedDirectory::new("archive-reader");
     let path = scope.join("archive");
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     let mut consumer = ArchiveConsumerV1::new(open(&path).unwrap(), lineage, fence);
     let first_bytes = fixture::frame(lineage, fence, 1);
     let first = consumer.append(first_bytes.clone()).unwrap();
@@ -419,7 +433,7 @@ fn archive_repository_reader_streams_exact_selected_frames_and_fuses_on_corrupti
 fn archive_repository_reader_refuses_selector_withdrawal_between_frames() {
     let scope = crate::test_path::ScopedDirectory::new("archive-reader-selector");
     let path = scope.join("archive");
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     let repository = open(&path).unwrap();
     let mut empty = repository.frames();
     assert!(empty.next().is_none());
@@ -467,7 +481,7 @@ fn selection(manifest: ArchiveManifestV1, empty: bool) -> ArchiveRestoreSelectio
 fn archive_selection_reader_keeps_frozen_terminal_and_empty_suffix_after_current_advances() {
     let scope = crate::test_path::ScopedDirectory::new("archive-frozen-reader");
     let path = scope.join("archive");
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     let mut consumer = ArchiveConsumerV1::new(open(&path).unwrap(), lineage, fence);
     let first_bytes = fixture::frame(lineage, fence, 1);
     let first = consumer.append(first_bytes.clone()).unwrap();
@@ -511,7 +525,7 @@ fn archive_selection_reader_keeps_frozen_terminal_and_empty_suffix_after_current
 fn archive_selection_reader_refuses_foreign_backup_or_fence_before_reading_frames() {
     let scope = crate::test_path::ScopedDirectory::new("archive-foreign-selection");
     let path = scope.join("archive");
-    let (lineage, fence) = fixture::fixture();
+    let (lineage, fence) = v3_fixture();
     let repository = open(&path).unwrap();
     for (digest, before) in [
         ([0x44; 32], fence),

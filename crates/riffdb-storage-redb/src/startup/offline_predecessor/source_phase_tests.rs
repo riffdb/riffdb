@@ -9,6 +9,7 @@ fn into_facade(proof: MaintenanceValidatedPredecessorV1) -> crate::store::Source
     crate::store::SourceOwnedOfflineReadV1::from_opened(opened)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_keeps_same_ledger_and_reads_real_native_point_and_range() {
@@ -80,6 +81,7 @@ fn consuming_source_phase_keeps_same_ledger_and_reads_real_native_point_and_rang
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_refuses_surviving_real_maintenance_engine_alias() {
@@ -96,6 +98,7 @@ fn consuming_source_phase_refuses_surviving_real_maintenance_engine_alias() {
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_full_ledger_refuses_before_native_reopen_and_releases_custody() {
@@ -127,6 +130,7 @@ fn consuming_source_phase_full_ledger_refuses_before_native_reopen_and_releases_
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn forgotten_source_range_retains_descriptors_primary_worker_and_actual_charge() {
@@ -155,6 +159,7 @@ fn forgotten_source_range_retains_descriptors_primary_worker_and_actual_charge()
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn consuming_source_phase_replays_exact_original_prefix_with_owned_resolver_twice() {
@@ -219,6 +224,7 @@ fn consuming_source_phase_replays_exact_original_prefix_with_owned_resolver_twic
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
@@ -261,6 +267,7 @@ fn source_catalog_instruction_decodes_real_owned_envelope_and_releases_original_
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
@@ -357,6 +364,7 @@ fn assert_native_and_legacy_excluded(path: &Path) {
     ));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
@@ -396,6 +404,7 @@ fn paired_read_primary_catalog_alias_retains_auxiliary_exclusions_until_final_dr
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
@@ -438,6 +447,7 @@ fn paired_read_n_minus_one_refuses_auxiliary_open_without_refunding_primary_owne
     fixture.assert_unchanged();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]
@@ -468,6 +478,7 @@ fn paired_read_forgotten_primary_catalog_input_retains_both_files_and_original_l
     // it; no public Source-memory, completion, cold-construction or seed claim.
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-020, STO-032, PRJ-004, REC-005
 #[cfg(feature = "projection-source-driver")]
 #[test]

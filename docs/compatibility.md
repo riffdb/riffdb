@@ -172,16 +172,22 @@ unknown-field or best-effort durable decoder is enabled by this narrow
 compatibility repair.
 
 Normal daemon startup performs the source-free format comparison before redb
-can open the file. An exact mismatch exits with `RDB-FORMAT-0101`, the retained
-and binary epoch/writer identities, the sole manifest-authorized action, backup
-and downtime requirements, and a safe next command. It never falls through to
-a decoder-shaped error, creates a replacement database, or enters backup
-recovery merely because the format is incompatible.
+can open the file. Only no store, or this release's exact marker pair (the
+`.riffdb-format-v1` fence written first and the `.riffdb-format-v2` marker),
+passes; any other inventory exits with `RDB-FORMAT-0101`, reason
+`unsupported_format`, the retained and binary epoch/writer identities, and
+the action `create_new_database`, and changes nothing. On the exact pair the
+ordinary repairing open runs, and the store is served only when its catalog is
+V3 with a `FreshV3` origin; any other store is refused the same way with its
+markers and logical content unchanged. Before 1.0.0 no release upgrades an
+earlier store. Startup never falls through to a decoder-shaped
+error, creates a replacement database, or enters backup recovery merely
+because the format is incompatible.
 
-For a new path, RiffDB durably publishes current-format initialization intent
-before creating the redb container. A crash with only that marker (or an empty
-container) resumes initialization on the next start; it is never mistaken for
-a predecessor database that needs an offline upgrade.
+For a new path, RiffDB durably publishes the current-format fence marker and
+then the initialization marker before creating the redb container. A crash
+with only those markers (or an empty container) resumes initialization on the
+next start.
 
 The current durable-record registry adds the private clean-close lifecycle
 record through one exact predecessor-to-successor registry migration. That

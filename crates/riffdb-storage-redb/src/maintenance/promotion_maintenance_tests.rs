@@ -103,8 +103,11 @@ fn promoted_backup_private_authorization_never_grants_source_open() {
     // Check that refusal after sealing, without presenting those changed bytes
     // as the unchanged private authorization candidate. A copy of a retired
     // catalog V3 promotion opens as an ordinary source (ADR-0379
-    // consequences); the private authorization still grants nothing.
-    assert_eq!(crate::RedbStore::open(&path).is_ok(), crate::CATALOG_V3_LEG);
+    // consequences); the private authorization still grants nothing. A
+    // sealed stage holds no fence (CVT-013: publication writes the target's),
+    // so the copy is given this release's fence as publication would.
+    crate::format_preflight::ensure_current_fence(&path).unwrap();
+    assert!(crate::RedbStore::open(&path).is_ok());
     drop(sealed);
 }
 
@@ -760,9 +763,8 @@ fn owned_materialization_preserves_promoted_backup_without_source_admission() {
     // A copy of a retired catalog V3 promotion opens as an ordinary source
     // (ADR-0379 consequences); otherwise the private proof cannot reconcile
     // the promoted source's external authority.
-    assert_eq!(
+    assert!(
         crate::RedbStore::open(&primary).is_ok(),
-        crate::CATALOG_V3_LEG,
         "only a retired promotion opens without its external authority"
     );
 }

@@ -2,35 +2,53 @@
 
 ## Upgrade
 
-Every release publishes an exact durable format manifest (`release/durable-format-manifest-v1.json`)
-and binds each database file to a SemVer-decoupled `.riffdb-format-v2` marker recording
-`(storage_epoch, physical_layout_version, min_reader_version, active_writer_version)`.
+**This release does not read earlier databases.** 0.3.0 cannot open databases,
+backups or archives written by 0.2.5 or any earlier build, and provides no
+upgrade: it refuses them at startup with `RDB-FORMAT-0101 unsupported_format`
+and changes nothing. Keep the earlier binary to read old data, and create a
+new database for 0.3.0. Until 1.0.0, any release that changes the durable
+format does the same.
 
-Epoch 2 writer 2 opens writer 1 databases through compatible advance. Before
-its first Standard saga journal write, it raises that database's reader floor
-to 2. Reopening those files requires a reader-2 binary. The saga records and
-Changelog V3 encoding stay compatible with eligible adjacent-release followers.
+Every release binds each database file to a SemVer-decoupled marker pair: the
+`.riffdb-format-v2` marker recording `(storage_epoch, physical_layout_version,
+min_reader_version, active_writer_version)`, and the `.riffdb-format-v1` fence
+marker written first beside it. 0.3.0 writes epoch 2, layout 1, minimum reader
+4, writer 4. A daemon opens a store only when both markers equal its own
+exactly and the store's catalog is V3 with a `FreshV3` origin; no marker is
+advanced at open.
 
-- **Compatible binary releases (`compatible_restart`):** Patch, minor, and additive
-  releases within the same `(storage_epoch, physical_layout_version)` where
-  `min_reader_version <= binary_reader_version` open primaries and attached followers
-  directly in place via `OnlineCompatibleAdvance`, recovering in under one second via
-  the validated checkpoint and snapshot locator without offline backups or `2x`-disk copies.
-- **Single-node online epoch transitions (`online_epoch_upgrade`):** Single-node deployments stage
-  a successor store online while the predecessor serves foreground traffic via
-  `riffdb storage upgrade --online`, streaming logical `Changelog V3` bootstrap and live
-  delta catch-up into a loopback candidate follower before an RPO=0 cutover.
-- **HA rolling binary upgrades and lossless switchover (`riffdb follower switchover`):**
-  Adjacent releases negotiate `effective_catalog_version = min(source, follower)` on
-  `StreamChangelog` handshakes so followers upgrade in place first, catch up to zero lag,
-  and take over leadership via `riffdb follower switchover` without advancing
-  `history_incarnation` or resetting event and query cursors. The former primary upgrades
-  in place and re-attaches via delta catch-up at `S_handoff + 1` without disk wipe or
-  re-bootstrap.
-- **Fail-closed safety:** Any database with an unknown `storage_epoch`, mismatched
-  `physical_layout_version`, or `min_reader_version > binary_reader_version` is refused
-  before modifying any byte on disk.
+- **Same-format restarts:** a release that changes no durable encoding keeps
+  its identity, so patch releases and same-format rolling restarts, including
+  `riffdb follower switchover`, open their stores as before.
+- **Any other store** (an earlier release's markers, a missing or partial
+  marker pair over an existing file, a newer release's markers, or this
+  release's markers over a store of another catalog or origin) is refused
+  with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and
+  binary identities, and the action `create_new_database`. The process exits
+  non-zero; nothing is created, repaired, moved or deleted, and no option
+  forces, resets or converts. Restore refuses an earlier backup before
+  replacing its target, and archive extension refuses an earlier archive
+  destination.
+- **Replication:** `StreamChangelog` binds catalog V3 as a constant of each
+  binary. A peer offering another catalog receives the typed
+  `UNSUPPORTED_CATALOG` refusal; no catalog version is negotiated, and a
+  mixed-version cluster across a durable-format change is unsupported before
+  1.0.
 
+To move to 0.3.0 from an earlier release:
+
+1. Keep the earlier binary, with its data directory, to keep or export the
+   old data (application export is supported on every release).
+2. Stop the service, and move the data directory and the backup root aside.
+3. Start 0.3.0; it creates a new database.
+4. Redeploy the application.
+
+`cargo riffdb upgrade` does not carry a store across this change: the new
+daemon refuses the earlier store, fails readiness, and the upgrade rolls back
+to the previous binaries as described below.
+
+The sections below describe tools of earlier releases that remain in this
+build until their removal. None of them lets 0.3.0 open an earlier store.
 ### Pre-Upgrade Preflight (`riffdb server upgrade-check`)
 
 Before replacing binaries, inspect the candidate release's exact upgrade strategy against
@@ -181,17 +199,19 @@ predecessor file (the database file, then its sidecars) into
    `swap-journal.json.corrupt`), then start the candidate `riffdbd`, or rerun
    the upgrade if step 2 said so.
 
-### Multi-Node HA Rolling Binary Upgrade (`riffdb follower switchover`)
+### Multi-Node HA Same-Format Rolling Restart (`riffdb follower switchover`)
 
-For replicated deployments, upgrade followers first and execute a coordinated lossless
-switchover (`RPO = 0`) so client traffic, event stream cursors, and query continuation
-tokens remain uninterrupted:
+For replicated deployments, a release that keeps the durable format (the same
+marker pair) is rolled out followers first with a coordinated lossless
+switchover (`RPO = 0`) so client traffic, event stream cursors, and query
+continuation tokens remain uninterrupted. A release that changes the durable
+format refuses every earlier store, so it cannot be rolled through a running
+cluster; create new databases as described above.
 
 1. Run `riffdb server upgrade-check` against each node's `.redb` path with the candidate CLI.
-2. Upgrade each follower pod or daemon binary one at a time. Each upgraded follower opens
-   in under one second via `OnlineCompatibleAdvance` and negotiates
-   `min(source, follower)` on `StreamChangelog` with the existing primary until the
-   entire cluster has upgraded.
+2. Restart each follower pod or daemon on the new binary one at a time. Each
+   follower opens its unchanged store, its markers untouched, and streams
+   catalog V3 from the existing primary.
 3. Verify the target follower has caught up (`riffdb follower status`) and run a coordinated
    lossless switchover:
 
@@ -216,8 +236,8 @@ tokens remain uninterrupted:
    `S_handoff + 1` without disk wipe or re-bootstrap. Both nodes persist CRC32C-verified
    `<data_dir>/replication-role-state-v1.json` so subsequent restarts preserve their
    runtime roles regardless of static bootstrap `ConfigMap` settings.
-4. Upgrade the former primary's binary and restart it; it opens in under one second via
-   `OnlineCompatibleAdvance` as an attached follower and catches up any delta commits.
+4. Restart the former primary on the new binary; it opens its unchanged store
+   as an attached follower and catches up any delta commits.
 
 ### Stopped-Node Storage Conversion (`riffdbd --convert-storage`)
 

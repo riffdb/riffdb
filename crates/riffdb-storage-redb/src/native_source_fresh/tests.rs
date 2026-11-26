@@ -128,12 +128,9 @@ fn fresh_fixture_refuses_existing_store_without_rewriting_its_bytes() {
         matches!(store.initialize_projection_source_fixture(database()),Err(error) if error.kind()==StorageErrorKind::IncompatibleFormat)
     );
     assert_eq!(metadata(&store), before);
-    // The existing store is catalog V2, or the Fresh V3 recipe's own store
-    // in the V3 leg; the fixture refuses either without a byte changed.
-    assert_eq!(
-        before.contains_key("projection_checkpoint_ordinal/v1"),
-        crate::CATALOG_V3_LEG
-    );
+    // The existing store is the Fresh V3 recipe's own store; the fixture
+    // refuses it without a byte changed.
+    assert!(before.contains_key("projection_checkpoint_ordinal/v1"));
 }
 
 #[test]

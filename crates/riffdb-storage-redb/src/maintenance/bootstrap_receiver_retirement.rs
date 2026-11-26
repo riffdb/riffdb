@@ -106,9 +106,11 @@ impl Scratch {
     fn prepare(directory: PinnedDirectory, candidate: bool) -> Result<Self, StorageError> {
         directory.verify_private()?;
         // The construction lock is removed last and remains held through rmdir.
+        // The v2 marker goes before the fence that precedes it (CVT-013).
         const CANDIDATE_ORDER: &[&str] = &[
             "follower.redb",
             "follower.redb.riffdb-format-v2",
+            "follower.redb.riffdb-format-v1",
             "construction.lock",
         ];
         let allowed = if candidate {
@@ -174,6 +176,7 @@ impl Scratch {
             crash_edge(match *name {
                 "follower.redb" => "retiring-candidate-file",
                 "follower.redb.riffdb-format-v2" => "retiring-candidate-marker",
+                "follower.redb.riffdb-format-v1" => "retiring-candidate-fence",
                 "construction.lock" => "retiring-candidate-lock",
                 _ => "retiring-transfer-file",
             });
@@ -183,6 +186,7 @@ impl Scratch {
             crash_edge(match *name {
                 "follower.redb" => "retired-candidate-file",
                 "follower.redb.riffdb-format-v2" => "retired-candidate-marker",
+                "follower.redb.riffdb-format-v1" => "retired-candidate-fence",
                 "construction.lock" => "retired-candidate-lock",
                 _ => "retired-transfer-file",
             });

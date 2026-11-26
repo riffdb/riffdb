@@ -8,12 +8,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use riffdb_storage_api::{
-    AlphaFormatEpoch, DurableFormatAction, DurableFormatIdentity, DurableFormatMarker,
-    DurableFormatReaderVersion, DurableFormatWriter, SafeFormatCommand,
+    AlphaFormatEpoch, DurableFormatIdentity, DurableFormatMarker, DurableFormatReaderVersion,
+    DurableFormatWriter, SafeFormatCommand, current_durable_format_fence_marker,
     current_durable_format_manifest, current_durable_format_marker, encode_durable_format_marker,
+    encode_durable_format_marker_v1,
 };
 use riffdb_storage_redb::{
-    RedbDurableFormatPreflight, RedbDurableFormatPreflightError, durable_format_marker_path,
+    RedbDurableFormatPreflightError, durable_format_fence_marker_path, durable_format_marker_path,
     preflight_durable_format_path,
 };
 
@@ -53,35 +54,42 @@ fn inventory(root: &Path) -> Vec<(OsString, Vec<u8>)> {
     rows
 }
 
+/// Writes this release's fence, so a refusal below is the v2 marker's alone.
+fn write_current_fence(database: &Path) {
+    fs::write(
+        durable_format_fence_marker_path(database),
+        encode_durable_format_marker_v1(current_durable_format_fence_marker()),
+    )
+    .expect("write current fence");
+}
+
+/// Every refusal is the one unsupported-format refusal whose only remedy is a
+/// new database (ADR-0399 decision 3), naming this binary's own identity.
+fn assert_unsupported(error: RedbDurableFormatPreflightError) -> DurableFormatIdentity {
+    let RedbDurableFormatPreflightError::Unsupported(refusal) = error else {
+        panic!("another release's inventory must be refused as unsupported: {error:?}");
+    };
+    assert_eq!(
+        refusal.binary(),
+        current_durable_format_manifest().identity()
+    );
+    assert_eq!(error.next_command(), SafeFormatCommand::CreateNewDatabase);
+    assert!(error.to_string().contains("action=create_new_database"));
+    refusal.current()
+}
+
+// req: CVT-012
 #[test]
-fn predecessor_is_classified_for_one_exact_offline_upgrade_without_mutation() {
+fn predecessor_is_refused_for_a_new_database_without_mutation() {
     let root = case_root("predecessor");
     let database = root.join("app.redb");
     fs::write(&database, b"pre-manifest database bytes").expect("write predecessor fixture");
     let before = inventory(&root);
 
-    let result = preflight_durable_format_path(&database).expect("predecessor is declared");
-    let RedbDurableFormatPreflight::OfflineUpgradeRequired {
-        current,
-        binary,
-        action,
-    } = result
-    else {
-        panic!("predecessor must require an offline upgrade");
-    };
+    let error = preflight_durable_format_path(&database).expect_err("predecessor must refuse");
+    let current = assert_unsupported(error);
     assert_eq!(current.epoch(), AlphaFormatEpoch::new(2).unwrap());
     assert_eq!(current.writer(), DurableFormatWriter::new(0));
-    assert_eq!(binary, current_durable_format_manifest().identity());
-    assert_eq!(
-        action,
-        DurableFormatAction::OfflineInPlace {
-            backup_required: true,
-            free_space_source_multiples: 2,
-            downtime_required: true,
-            one_way: true,
-            next_command: SafeFormatCommand::Upgrade,
-        }
-    );
     assert_eq!(inventory(&root), before, "preflight must be read-only");
 }
 
@@ -105,11 +113,12 @@ fn future_epoch_refuses_before_mutating_any_inventory_member() {
         encode_durable_format_marker(marker),
     )
     .expect("write future marker");
+    write_current_fence(&database);
     let before = inventory(&root);
 
     let error = preflight_durable_format_path(&database).expect_err("future epoch must refuse");
     assert_eq!(error.current_identity(), Some(future_identity));
-    assert_eq!(error.next_command(), SafeFormatCommand::UseMatchingBinary);
+    assert_eq!(assert_unsupported(error), future_identity);
     assert_eq!(inventory(&root), before, "refusal must be read-only");
 }
 
@@ -179,9 +188,10 @@ fn pre_ledger_manifest_refuses_without_reinterpreting_an_active_v3_database() {
         encode_durable_format_marker(marker),
     )
     .unwrap();
+    write_current_fence(&database);
     let before = inventory(&root);
     let error = preflight_durable_format_path(&database)
         .expect_err("incompatible layout or reader version must refuse");
-    assert_eq!(error.next_command(), SafeFormatCommand::UseMatchingBinary);
+    assert_unsupported(error);
     assert_eq!(inventory(&root), before);
 }

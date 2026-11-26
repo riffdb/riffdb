@@ -77,11 +77,7 @@ fn saga_with_state(
 /// The saga row layout of the store under test: a catalog V3 store holds V2
 /// rows (`ADR-0381` decision 1), so the rows it returns carry that layout.
 pub(super) fn store_row_format() -> riffdb_types::SagaRowFormatV1 {
-    if riffdb_storage_redb::CATALOG_V3_LEG {
-        riffdb_types::SagaRowFormatV1::V2
-    } else {
-        riffdb_types::SagaRowFormatV1::V1
-    }
+    riffdb_types::SagaRowFormatV1::V2
 }
 
 fn first_journal_frame(database: &Path) -> Vec<u8> {
@@ -164,19 +160,12 @@ fn standard_saga_admit_and_cas_publish_through_journal() {
         [Some(true), Some(true)],
         "Standard saga admission and CAS must acknowledge journal-backed publications"
     );
-    // The frame's frontier covers the creation facts, so a Fresh V3 store
-    // (ADR-0384 decision 6) has its own golden beside the catalog V2 one.
-    let (golden, name) = if riffdb_storage_redb::CATALOG_V3_LEG {
-        (
-            include_str!("../../fixtures/compatibility/journal-frame-v6-saga-catalog-v3.hex"),
-            "journal-frame-v6-saga-catalog-v3.hex",
-        )
-    } else {
-        (
-            include_str!("../../fixtures/compatibility/journal-frame-v6-saga.hex"),
-            "journal-frame-v6-saga.hex",
-        )
-    };
+    // The frame's frontier covers the creation facts of a Fresh V3 store
+    // (ADR-0384 decision 6).
+    let (golden, name) = (
+        include_str!("../../fixtures/compatibility/journal-frame-v6-saga-catalog-v3.hex"),
+        "journal-frame-v6-saga-catalog-v3.hex",
+    );
     let actual = first_journal_frame(&path.0)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -268,13 +257,12 @@ fn saga_journal_crashes_preserve_exact_state_and_v3_receipts() {
                 .unwrap()
                 .min_reader_version()
         };
-        // A store records its instance identity from creation, so its floor
-        // already covers the saga journal's (ADR-0398).
-        assert_eq!(
-            reader_floor(),
-            riffdb_storage_api::STORE_INSTANCE_MIN_READER_VERSION
-        );
-        assert!(reader_floor() >= riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION);
+        // ADR-0399: the marker pair is written once at creation and never
+        // advanced; this release's reader floor already covers the journal.
+        let release_floor =
+            riffdb_storage_api::current_durable_format_marker().min_reader_version();
+        assert!(release_floor >= riffdb_storage_api::SAGA_JOURNAL_MIN_READER_VERSION);
+        assert_eq!(reader_floor(), release_floor);
         let child = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("v3_command_receipts::saga_journal::saga_journal_crash_child")
@@ -288,10 +276,7 @@ fn saga_journal_crashes_preserve_exact_state_and_v3_receipts() {
         } else {
             assert_child_aborted(child.status, phase);
         }
-        assert_eq!(
-            reader_floor(),
-            riffdb_storage_api::STORE_INSTANCE_MIN_READER_VERSION
-        );
+        assert_eq!(reader_floor(), release_floor);
         let initial = saga_instance(riffdb_types::SagaRevision::first());
         let next = saga_instance(initial.revision().checked_next().unwrap());
         let id = initial.saga_id();
@@ -490,7 +475,7 @@ fn saga_journal_state_replicates_and_survives_physical_backup_restore() {
         riffdb_storage_redb::decode_durable_format_marker(&std::fs::read(marker).unwrap())
             .unwrap()
             .min_reader_version(),
-        riffdb_storage_api::STORE_INSTANCE_MIN_READER_VERSION,
+        riffdb_storage_api::current_durable_format_marker().min_reader_version(),
     );
     let ports = open_operational_completed_fixture(RedbStore::open(restored_path).unwrap());
     assert!(export_pages(&ports) == original_export);

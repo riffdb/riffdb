@@ -37,8 +37,8 @@ cargo clippy --locked --manifest-path xtask/Cargo.toml --all-targets -- -D warni
 # ADR-0298: one process per test (nextest's ci profile, with its per-test
 # limits and RAM test scratch), and the doctests nextest does not run.
 cargo nextest run --locked --workspace --all-features --profile ci
-# ADR-0384 decision 6: the catalog V3 leg, every target rebuilt into its own
-# target directory under the leg configuration, until the switch (WP-970).
+# ADR-0384 decision 6 as ADR-0399 amends it: catalog V3 is the only catalog;
+# the default leg above must have created only catalog V3 stores (CVT-014).
 ./scripts/check-catalog-v3-leg --self-test
 ./scripts/check-catalog-v3-leg
 cargo test --locked --workspace --all-features --doc

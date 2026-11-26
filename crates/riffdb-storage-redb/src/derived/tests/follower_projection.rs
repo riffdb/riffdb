@@ -176,6 +176,7 @@ fn observe(applier: &crate::RedbFollowerApplier, n: u64, count: u64) {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authority() {
     let path = TestDatabasePath::new("follower-projection-replay");
@@ -252,6 +253,7 @@ fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authori
     assert_eq!(authority(&path.0), before);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_projection_refusals_preserve_rows_and_fuse_the_writer() {
     for violation in [
@@ -401,6 +403,7 @@ fn follower_projection_process_child() {
     panic!("requested projection crash did not fire");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_projection_crashes_keep_rows_and_markers_atomic_without_authoritative_writes() {
     for edge in ["projection-staged", "projection-committed"] {
@@ -436,6 +439,7 @@ fn follower_projection_crashes_keep_rows_and_markers_atomic_without_authoritativ
 mod tests {
     use super::*;
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     fn follower_projection_preflight_rejects_incomplete_history_without_writing() {
         use riffdb_storage_api::{

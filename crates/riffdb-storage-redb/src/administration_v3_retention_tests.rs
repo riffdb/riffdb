@@ -152,6 +152,7 @@ fn authority(
     panic!("bounded audit fixture inventory did not end");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn changelog_history_reclamation_respects_checkpoint_and_fences() {
     let scope = crate::test_path::ScopedDirectory::new("v3-real-retention");

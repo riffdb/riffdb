@@ -206,6 +206,20 @@ impl RedbArchiveRepository {
         create_missing: bool,
     ) -> Result<Self, Error> {
         cancelled(cancellation)?;
+        // ADR-0399 decision 3: an archive another release wrote binds another
+        // catalog; it is refused before the inventory lock is created, taken
+        // or recovered, so no file of the destination changes.
+        // An unreadable selection is left to the full verification below.
+        if read_current_manifest(path)
+            .ok()
+            .flatten()
+            .is_some_and(|manifest| {
+                manifest.lineage().catalog_digest()
+                    != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+            })
+        {
+            return Err(Error::UnsupportedFormat);
+        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

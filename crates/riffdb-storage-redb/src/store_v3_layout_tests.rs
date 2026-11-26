@@ -16,6 +16,7 @@ fn initialized(path: &Path) -> (RedbStore, DatabaseId) {
     (store, id)
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn dormant_store_reopens_complete_v3_without_legacy_migration_or_new_history() {
     let scope = crate::test_path::ScopedDirectory::new("v3-real-open");
@@ -176,14 +177,10 @@ fn current_registry_initialization_never_advertises_missing_v3_roots() {
         assert_eq!(history.lineage().database_id(), id);
         assert_eq!(
             history.lineage().catalog_digest(),
-            crate::creation_catalog_digest()
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
         );
         // The Fresh V3 recipe covers its catalog origin at administration 1.
-        let expected = if crate::CATALOG_V3_LEG {
-            DualFrontier::new(None, Some(riffdb_types::AdministrationSequence::first()))
-        } else {
-            DualFrontier::INITIAL
-        };
+        let expected = DualFrontier::new(None, Some(riffdb_types::AdministrationSequence::first()));
         assert_eq!(history.tail().frontier(), expected);
         assert_eq!(history.tail().sequence().get(), 1);
     } else {

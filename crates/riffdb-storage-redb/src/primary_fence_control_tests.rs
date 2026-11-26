@@ -26,10 +26,10 @@ fn finish(
 }
 
 /// The fence's Audit row and the admission row carry the revision the store's
-/// catalog writes: revision 2 on the catalog V3 leg, revision 1 otherwise.
+/// catalog writes: revision 2 on catalog V3.
 fn assert_stored_revisions(ports: &RedbOperationalPorts, record: &StoredPrimaryFenceAdministrationV1) {
     use redb::ReadableDatabase as _;
-    let revision = if crate::CATALOG_V3_LEG { "V2" } else { "V1" };
+    let revision = "V2";
     let record_type = |encoded: &[u8]| {
         riffdb_proto::durable::readable_record_registry()
             .decode(encoded)
@@ -57,9 +57,8 @@ fn assert_stored_revisions(ports: &RedbOperationalPorts, record: &StoredPrimaryF
         format!("riffdb.storage.v1.ReplicationPrimaryAdmission{revision}")
     );
     assert_eq!(
-        record.lineage().catalog_digest()
-            == riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
-        crate::CATALOG_V3_LEG
+        record.lineage().catalog_digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
     );
 }
 

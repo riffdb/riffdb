@@ -163,6 +163,7 @@ pub(crate) fn stamp_engine42_fixture_to_epoch2(directory: &Path) {
         .expect("publish epoch-2 .riffdb-format-v2 marker");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-005, REC-006
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
@@ -202,6 +203,7 @@ fn genuine_engine_42_source_and_backup_reopen_with_the_complete_native_validator
     validate(&target.join("database.redb"));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-005, REC-006, REC-007, REC-008
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]

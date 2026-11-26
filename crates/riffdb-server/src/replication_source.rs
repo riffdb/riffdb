@@ -262,7 +262,6 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     evidence: Some(evidence),
                     publications,
                     expires,
-                    negotiated_catalog_version: handshake.effective_catalog_version(),
                     _permit: permit,
                 }) as Box<dyn ReplicationItemSource>);
             }
@@ -273,7 +272,6 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             {
                 return Err(ReplicationFailure::Unavailable);
             }
-            let negotiated_catalog_version = handshake.effective_catalog_version();
             let cursor = bounded_read(Arc::clone(&permit), move || {
                 ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
             })
@@ -320,7 +318,6 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 tail_ack_flush,
                 emitted_meaningful_frames: false,
                 lease_tracker: self.lease_tracker.clone(),
-                negotiated_catalog_version,
                 permit,
             }) as Box<dyn ReplicationItemSource>)
         })
@@ -331,14 +328,9 @@ struct FenceItems {
     evidence: Option<PrimaryFenceSourceEvidenceV1>,
     publications: ReplicationPublishedSnapshots,
     expires: tokio::time::Instant,
-    negotiated_catalog_version: u32,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 impl ReplicationItemSource for FenceItems {
-    fn negotiated_catalog_version(&self) -> u32 {
-        self.negotiated_catalog_version
-    }
-
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             let Some(evidence) = self.evidence.take() else {
@@ -367,15 +359,10 @@ struct PublishedFrames {
     tail_ack_flush: bool,
     emitted_meaningful_frames: bool,
     lease_tracker: Option<Arc<PrimaryQuorumLeaseTracker>>,
-    negotiated_catalog_version: u32,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
 impl ReplicationItemSource for PublishedFrames {
-    fn negotiated_catalog_version(&self) -> u32 {
-        self.negotiated_catalog_version
-    }
-
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             loop {

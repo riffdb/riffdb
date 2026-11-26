@@ -38,37 +38,10 @@ pub fn fixture_store_instance_id(
         .map_err(|_| crate::error::storage_error(StorageErrorKind::InvariantViolation))
 }
 
-/// Whether this build is the catalog V3 test leg (ADR-0384 decision 6), in
-/// which `initialize_database` and a first daemon start use the Fresh V3
-/// recipe and the catalog V2 creation recipe is compiled out. It exists only
-/// under `test-fixtures`; release binaries always report `false`. Binaries
-/// report it in their version output as the leg witness.
-#[doc(hidden)]
-pub const CATALOG_V3_LEG: bool = cfg!(all(feature = "test-fixtures", riffdb_catalog_v3_leg));
-
-/// The authoritative catalog digest `initialize_database` binds in this build:
-/// catalog V2, or catalog V3 in the V3 test leg. Tests that assert the
-/// creation catalog compare with this rather than a fixed catalog.
-#[cfg(any(test, feature = "test-fixtures"))]
-#[doc(hidden)]
-#[must_use]
-pub fn creation_catalog_digest() -> [u8; 32] {
-    if CATALOG_V3_LEG {
-        riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-    } else {
-        riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-    }
-}
-
 #[derive(Clone, Copy)]
 enum SourceCreation {
-    /// Production creation: complete catalog V2 source state until ADR-0384's
-    /// switch (WP-970). The V3 test leg compiles this recipe out.
-    #[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
-    CurrentV2,
-    /// The Fresh V3 recipe (ADR-0384 decision 2), selected by no surface: only
-    /// the V3 test leg build configuration compiles it into initialization.
-    #[cfg(all(feature = "test-fixtures", riffdb_catalog_v3_leg))]
+    /// The only production recipe: Fresh V3 (ADR-0384 decision 2, ADR-0399
+    /// decision 2). Catalog V3 is the only catalog; no surface selects one.
     FreshV3,
     #[cfg(any(test, feature = "test-fixtures"))]
     ProjectionSourceFixtureV3,
@@ -77,18 +50,12 @@ enum SourceCreation {
 }
 
 impl SourceCreation {
-    #[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
-    const CURRENT: Self = Self::CurrentV2;
-    #[cfg(all(feature = "test-fixtures", riffdb_catalog_v3_leg))]
     const CURRENT: Self = Self::FreshV3;
 
     /// The recipe `initialize_database` runs, which carries the crash-edge
     /// hooks and answers a concurrent initialization with its winner.
     const fn is_current(self) -> bool {
         match self {
-            #[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
-            Self::CurrentV2 => true,
-            #[cfg(all(feature = "test-fixtures", riffdb_catalog_v3_leg))]
             Self::FreshV3 => true,
             #[cfg(any(test, feature = "test-fixtures"))]
             Self::ProjectionSourceFixtureV3 | Self::LegacyFixture => false,
@@ -98,14 +65,12 @@ impl SourceCreation {
 
 /// The exact transaction classified Empty under its existing mutation lease.
 /// Fields are private to this owner; a caller cannot supply another transaction.
-#[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
 pub(crate) struct ProvenEmptyInitializationV1<'engine, 'transaction> {
     owner: &'engine crate::engine_owner::EngineOwner<Database>,
     transaction: &'transaction WriteTransaction,
     database_id: DatabaseId,
     store_instance: StoreInstanceId,
 }
-#[cfg_attr(not(any(test, feature = "test-fixtures")), allow(dead_code))]
 impl<'engine, 'transaction> ProvenEmptyInitializationV1<'engine, 'transaction> {
     pub(crate) fn owner(&self) -> &'engine crate::engine_owner::EngineOwner<Database> {
         self.owner
@@ -135,8 +100,9 @@ impl RedbStore {
         )
     }
 
-    /// Explicit frozen pre-V3 fixture construction. Production initialization
-    /// has no catalog selector and always creates complete V2 source state.
+    /// Explicit frozen pre-V3 fixture construction, never openable by a
+    /// release (ADR-0399 decision 2). Production initialization has no
+    /// catalog selector and always creates a Fresh V3 source.
     #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn initialize_legacy_fixture(
         &mut self,
@@ -198,17 +164,6 @@ impl RedbStore {
             LayoutState::Empty => {
                 let fresh_source: Option<crate::native_source_fresh::StagedEmptyV3<'_>> =
                     match creation {
-                        #[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
-                        SourceCreation::CurrentV2 => {
-                            create_all_tables(&transaction).map_err(table_error)?;
-                            write_initial_metadata(&transaction, candidate)?;
-                            crate::changelog_v3_activation::stage_new_source(
-                                &mut transaction,
-                                candidate,
-                                store_instance,
-                            )?;
-                            None
-                        }
                         #[cfg(any(test, feature = "test-fixtures"))]
                         SourceCreation::LegacyFixture => {
                             let _ = store_instance;
@@ -216,7 +171,6 @@ impl RedbStore {
                             write_initial_metadata(&transaction, candidate)?;
                             None
                         }
-                        #[cfg(all(feature = "test-fixtures", riffdb_catalog_v3_leg))]
                         SourceCreation::FreshV3 => {
                             let empty = ProvenEmptyInitializationV1 {
                                 owner: &self.shared.database,
@@ -262,6 +216,7 @@ impl RedbStore {
     }
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 fn write_initial_metadata(
     transaction: &redb::WriteTransaction,
     database_id: DatabaseId,

@@ -1043,6 +1043,7 @@ fn checkpoint_two_phase_commit_dirty_restart_child() {
     std::process::exit(93);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-005, STO-032
 #[test]
 fn checkpoint_two_phase_commit_avoids_dirty_restart_engine_repair() {

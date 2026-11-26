@@ -1,3 +1,4 @@
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn crash_before_graceful_clean_commit_preserves_checkpoint_and_dirty_fallback() {
@@ -35,6 +36,7 @@ fn crash_before_graceful_clean_commit_preserves_checkpoint_and_dirty_fallback() 
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn crash_after_graceful_clean_commit_preserves_checkpoint_and_atomic_clean() {
@@ -71,6 +73,7 @@ fn crash_after_graceful_clean_commit_preserves_checkpoint_and_atomic_clean() {
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn segmented_command_checkpoint_is_exact_current_without_decoding_audit_population() {
@@ -127,6 +130,7 @@ fn segmented_command_checkpoint_is_exact_current_without_decoding_audit_populati
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn process_graceful_checkpoint_close_crash_matrix_reaches_exact_dirty_ends() {

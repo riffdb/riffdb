@@ -823,6 +823,7 @@ mod tests {
         (database, backup)
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: AFC-001, AFC-002, REC-001, STO-032, END-008
     #[test]
     fn offline_format_upgrade_refuses_insufficient_space_before_any_mutation() {
@@ -848,6 +849,7 @@ mod tests {
         assert!(!crate::durable_format_marker_path(&database).exists());
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: AFC-001, AFC-002, REC-001, STO-032, END-008
     #[test]
     fn resumed_offline_upgrade_space_refusal_preserves_every_receipt_phase() {
@@ -932,6 +934,7 @@ mod tests {
         assert_eq!(fs::read(&database).unwrap(), before);
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: AFC-001, AFC-002, REC-001, END-008
     #[cfg(unix)]
     #[test]
@@ -962,6 +965,7 @@ mod tests {
         );
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: AFC-001, AFC-002, REC-001, STO-032
     #[test]
     fn offline_upgrade_requires_source_custody_before_accepted_receipt() {
@@ -990,6 +994,7 @@ mod tests {
             .unwrap();
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: STO-030, STO-032, REC-005, AFC-013
     #[test]
     fn torn_staging_marker_recovers_and_compatible_v2_marker_advances_online() {
@@ -1072,6 +1077,7 @@ mod tests {
         );
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: STO-023, REC-004
     #[test]
     fn compatible_marker_upgrade_is_backup_bound_receipted_and_preserves_clean_mode() {
@@ -1115,6 +1121,7 @@ mod tests {
         );
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     fn mismatched_backup_refuses_before_receipt_marker_or_source_mutation() {
         let root = TestRoot::new("mismatch");
@@ -1133,6 +1140,7 @@ mod tests {
         assert!(!durable_format_upgrade_receipt_path(&database).exists());
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     fn accepted_receipt_resumes_after_storage_migration_before_marker() {
         let root = TestRoot::new("resume");
@@ -1180,6 +1188,7 @@ mod tests {
         );
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     fn current_marker_reconciles_a_pre_complete_receipt() {
         let root = TestRoot::new("marker-before-complete");
@@ -1209,6 +1218,7 @@ mod tests {
         );
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     fn receipt_phase_must_match_the_observed_marker_state() {
         let root = TestRoot::new("phase-state");

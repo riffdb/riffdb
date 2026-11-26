@@ -173,6 +173,286 @@ async fn crashed_follower_refusal_only_repairs_the_engine_and_crashed_nodes_rest
     stop(&mut primary);
 }
 
+/// One frozen line of `fixtures/compatibility/<name>`: its target and bytes.
+fn frozen(name: &str) -> Vec<(String, String, Vec<u8>)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/compatibility")
+        .join(name);
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        .map(|line| {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let (identity, target, hex) = match fields.as_slice() {
+                [identity, target, hex] => (*identity, *target, *hex),
+                [hex] => ("", "", *hex),
+                _ => panic!("malformed frozen line in {name}"),
+            };
+            let bytes = (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect();
+            (identity.to_owned(), target.to_owned(), bytes)
+        })
+        .collect()
+}
+
+/// Every row of every byte-keyed table, and the `meta` table, of a cleanly
+/// closed store: its logical content, independent of engine page layout.
+fn logical_content(path: &Path) -> BTreeMap<String, BTreeMap<Vec<u8>, Vec<u8>>> {
+    use redb::{ReadableDatabase as _, ReadableTable as _, TableDefinition, TableHandle as _};
+    let database = redb::ReadOnlyDatabase::open(path).unwrap();
+    let read = database.begin_read().unwrap();
+    let mut content = BTreeMap::new();
+    for handle in read.list_tables().unwrap() {
+        let name = handle.name().to_owned();
+        let rows = if name == "meta" {
+            let table = read
+                .open_table(TableDefinition::<&str, &[u8]>::new(&name))
+                .unwrap();
+            table
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, value) = row.unwrap();
+                    (key.value().as_bytes().to_vec(), value.value().to_vec())
+                })
+                .collect()
+        } else {
+            let Ok(table) = read.open_table(TableDefinition::<&[u8], &[u8]>::new(&name)) else {
+                continue;
+            };
+            table
+                .iter()
+                .unwrap()
+                .map(|row| {
+                    let (key, value) = row.unwrap();
+                    (key.value().to_vec(), value.value().to_vec())
+                })
+                .collect()
+        };
+        content.insert(name, rows);
+    }
+    content
+}
+
+fn sibling(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+/// Starts `riffdbd` for `name` and returns its stderr once it exits; a daemon
+/// that does not exit within the startup bound has opened the store.
+fn refused_stderr(fixture: &Fixture, name: &str) -> String {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .env_clear()
+        .arg("--config")
+        .arg(fixture.config(name))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > STARTUP_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("riffdbd opened a store written by an earlier release");
+        }
+        // Bounded reaping of an external process, not test synchronisation.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let stderr = reader.join().unwrap();
+    assert!(!status.success(), "riffdbd must exit non-zero: {stderr}");
+    stderr
+}
+
+fn assert_unsupported_format(fixture: &Fixture, stderr: &str, case: &str) {
+    for needle in [
+        "RDB-FORMAT-0101",
+        "unsupported_format",
+        "action=create_new_database",
+        "retained=",
+        "binary=",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "{case}: the refusal must carry {needle:?}: {stderr}"
+        );
+    }
+    let root = fixture.root().display().to_string();
+    assert!(
+        !stderr.contains(&root),
+        "{case}: the refusal must name no path: {stderr}"
+    );
+}
+
+/// ADR-0399 decisions 2, 3 and 8: a store written by v0.2.5 (epoch 1 writer
+/// 5), by a main build (writer 1 or 2) or by no release (writer 3) is refused
+/// at daemon start before any engine open; the release marker pair over a
+/// store whose catalog origin is `V2ToV3` is refused after the ordinary open;
+/// an earlier backup is refused before the restore target changes, and an
+/// earlier archive destination before extension takes its inventory lock.
+/// Every file in the data directory and backup root is unchanged each time.
+// req: CVT-012, CVT-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_written_by_an_earlier_release_is_refused_at_startup_and_changes_nothing() {
+    use redb::{ReadableTable as _, TableDefinition};
+    use riffdb_storage_api::{
+        ArchiveEncryptionPostureV1, BackupBuildMetadataV1, OfflineBackupPersistencePort as _,
+        OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort as _, StorageErrorKind,
+    };
+    let fixture = Fixture::new();
+    stopped_populated_primary(&fixture).await;
+    let database = fixture.database("primary");
+    let fence = sibling(&database, ".riffdb-format-v1");
+    let marker = sibling(&database, ".riffdb-format-v2");
+
+    let release = frozen("release-format-markers-v1.hex");
+    let written: Vec<(PathBuf, Vec<u8>)> = [&fence, &marker]
+        .into_iter()
+        .filter_map(|path| Some((path.clone(), fs::read(path).ok()?)))
+        .collect();
+    let earlier = frozen("earlier-formats-v1.hex");
+    let earlier_bytes = |identity: &str| {
+        earlier
+            .iter()
+            .find(|(name, _, _)| name == identity)
+            .map(|(_, _, bytes)| bytes.clone())
+            .unwrap()
+    };
+
+    // Earlier marker inventories, each alone beside the store.
+    for (identity, target, bytes) in earlier.iter().filter(|(_, t, _)| t.starts_with('.')) {
+        for (path, _) in &written {
+            fs::remove_file(path).unwrap();
+        }
+        fs::write(sibling(&database, target), bytes).unwrap();
+        let before = snapshot(fixture.root());
+        let stderr = refused_stderr(&fixture, "primary");
+        assert_unsupported_format(&fixture, &stderr, identity);
+        assert_unchanged(&before, &snapshot(fixture.root()));
+        fs::remove_file(sibling(&database, target)).unwrap();
+        for (path, bytes) in &written {
+            fs::write(path, bytes).unwrap();
+        }
+    }
+
+    // An earlier backup, captured from this store under a main build's
+    // marker, is refused before the restore target exists.
+    let backups = fixture.root().join("primary-backups");
+    let build = BackupBuildMetadataV1::new(
+        "0.2.5",
+        "0123456789abcdef",
+        "rustc",
+        1,
+        vec!["cvt-012".to_owned()],
+    )
+    .unwrap();
+    let earlier_backup = backups.join("earlier.backup");
+    riffdb_storage_redb::create_compatible_backup_fixture(
+        &database,
+        &earlier_backup,
+        &build,
+        Some(decode_durable_format_marker(&earlier_bytes("main-writer-2")).unwrap()),
+    )
+    .unwrap();
+    let target = fixture.root().join("restored");
+    let before = snapshot(fixture.root());
+    let refused = riffdb_storage_redb::RedbOfflineRestore::bind(&earlier_backup, &target)
+        .restore_offline_backup(OfflineRestoreOverwritePolicyV1::ExplicitlyAllowDestructive)
+        .expect_err("an earlier backup must be refused");
+    assert_eq!(refused.kind(), StorageErrorKind::IncompatibleFormat);
+    assert_eq!(
+        refused.remedy().map(|remedy| remedy.as_str()),
+        Some("create_new_database")
+    );
+    assert_unchanged(&before, &snapshot(fixture.root()));
+
+    // An archive destination an earlier build wrote (its lineage binds
+    // catalog V2) is refused before extension locks or recovers it.
+    let release_backup = backups.join("release.backup");
+    riffdb_storage_redb::RedbOfflineBackup::bind(&database, &release_backup)
+        .create_offline_backup(&build)
+        .unwrap();
+    let archive = fixture.root().join("archive");
+    fs::create_dir(&archive).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(archive.join("inventory.lock"), b"").unwrap();
+    fs::write(archive.join("CURRENT"), earlier_bytes("catalog-v2-archive")).unwrap();
+    let before = snapshot(fixture.root());
+    let refused =
+        riffdb_storage_redb::RedbVerifiedArchiveBackup::open_and_open_archive_cancellable(
+            &release_backup,
+            &archive,
+            ArchiveEncryptionPostureV1::Unencrypted,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .err()
+        .expect("an earlier archive destination must be refused");
+    assert_eq!(format!("{refused:?}"), "UnsupportedFormat");
+    assert_unchanged(&before, &snapshot(fixture.root()));
+
+    // The release pair over a store whose catalog origin is `V2ToV3`, as a
+    // main build's conversion left it: refused after the ordinary open.
+    {
+        let engine = redb::Database::open(&database).unwrap();
+        let write = engine.begin_write().unwrap();
+        {
+            let mut audit = write
+                .open_table(TableDefinition::<&[u8], &[u8]>::new("audit"))
+                .unwrap();
+            let key = [1, 0, 0, 0, 0, 0, 0, 0, 1];
+            assert!(audit.get(key.as_slice()).unwrap().is_some());
+            let origin = earlier_bytes("v2-to-v3-origin");
+            audit.insert(key.as_slice(), origin.as_slice()).unwrap();
+        }
+        write.commit().unwrap();
+    }
+    for (path, _) in &written {
+        fs::remove_file(path).unwrap();
+    }
+    fs::write(&fence, &release[0].2).unwrap();
+    fs::write(&marker, &release[1].2).unwrap();
+    // This refusal follows the ordinary repairing open (ADR-0399 decision 2):
+    // the engine may rewrite its own header, so the store is compared by its
+    // logical content and every other file, the markers included, by bytes.
+    let mut before = snapshot(fixture.root());
+    let logical = logical_content(&database);
+    let store = database.strip_prefix(fixture.root()).unwrap().to_path_buf();
+    let stderr = refused_stderr(&fixture, "primary");
+    assert_unsupported_format(&fixture, &stderr, "v2-to-v3-origin");
+    assert_eq!(logical_content(&database), logical);
+    let mut after = snapshot(fixture.root());
+    before.remove(&store);
+    assert!(after.remove(&store).is_some());
+    assert_unchanged(&before, &after);
+
+    // CVT-013: the store this release wrote carried exactly its frozen pair.
+    let pair: Vec<Vec<u8>> = release.into_iter().map(|(_, _, bytes)| bytes).collect();
+    assert_eq!(
+        written,
+        vec![(fence, pair[0].clone()), (marker, pair[1].clone())]
+    );
+}
+
 // A primary store configured to follow a source is refused before it can
 // attach. The same inspection precedes that refusal.
 // req: AFC-002, AFC-013

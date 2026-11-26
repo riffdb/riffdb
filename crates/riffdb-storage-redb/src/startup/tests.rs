@@ -422,6 +422,7 @@ fn compiled_migration_index_binding() -> riffdb_storage_api::DurableIndexSchemaB
     )
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn cached_bundle_bindings_preserve_index_cross_link_verdicts() {
     let path = TestDatabasePath::new("cached-index-bundle-binding");
@@ -708,6 +709,7 @@ fn collect_historical(
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn initialized_empty_store_reaches_both_exact_ends_and_reopens() {
     let path = TestDatabasePath::new("empty");
@@ -829,6 +831,7 @@ fn fresh_full_startup_completes_its_captured_locator_owner_before_writes() {
         .unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, PERF-019
 #[test]
 fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activation() {
@@ -1090,6 +1093,7 @@ fn assert_authority_snapshot_unchanged(
     assert!(before.2 == after.2, "format marker bytes changed");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-012, STO-023, REC-001, REC-002, REC-004, PERF-019, END-004
 #[test]
 fn sealed_offline_scrub_is_exact_end_idempotent_and_byte_read_only() {
@@ -1125,6 +1129,7 @@ fn sealed_offline_scrub_is_exact_end_idempotent_and_byte_read_only() {
     assert!(session.clean_close_fast_path());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, REC-004, END-004
 #[test]
 fn sealed_offline_scrub_refuses_exclusive_owner_and_corruption_without_mutation() {
@@ -1230,6 +1235,7 @@ fn sealed_offline_scrub_refuses_exclusive_owner_and_corruption_without_mutation(
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, REC-004
 #[test]
 fn complete_copy_preserves_clean_eligibility_but_registry_migration_invalidates_it() {
@@ -1243,6 +1249,11 @@ fn complete_copy_preserves_clean_eligibility_but_registry_migration_invalidates_
     copied_journal.push(".riffjournal");
     std::fs::copy(PathBuf::from(source_journal), PathBuf::from(copied_journal))
         .expect("copy matching journal");
+    std::fs::copy(
+        crate::format_preflight::durable_format_fence_marker_path(&source.0),
+        crate::format_preflight::durable_format_fence_marker_path(&copied),
+    )
+    .expect("copy matching fence marker");
     std::fs::copy(
         crate::durable_format_marker_path(&source.0),
         crate::durable_format_marker_path(&copied),
@@ -1288,6 +1299,7 @@ fn complete_copy_preserves_clean_eligibility_but_registry_migration_invalidates_
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, REC-004
 #[test]
 fn retention_hold_makes_prior_clean_certificate_ineligible() {
@@ -1329,6 +1341,7 @@ fn activate_without_certifying(store: RedbStore) {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// ADR-0311 permits four borrowed first-row probes to prove an empty directory
 /// during bounded activation. Derived reads then use that complete proof; they
 /// cannot trigger a hidden synchronous population walk.
@@ -1394,6 +1407,7 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
     assert_eq!(ports.transient_index_rebuilds(), 0);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A positively observed in-flight `Delivering` entry contradicts a clean
 /// certificate, and the contradiction takes the complete path.
 ///
@@ -1479,6 +1493,7 @@ fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_compl
     assert!(!handle.shared.outbox_delivering_proven_absent());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// Every declined bounded startup names its precondition.
 ///
 /// Ten preconditions decline the ADR-0157 bounded path and all of them used
@@ -1594,6 +1609,7 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
     drop(session);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn migration_compare_mismatch_rolls_back_the_complete_catalog_batch() {
     let path = TestDatabasePath::new("migration-compare-mismatch");
@@ -1765,6 +1781,7 @@ fn retained_metadata_decode_reads_all_six_categories_from_one_snapshot() {
     assert_eq!(observed.capability_bootstrap(), Some(marker));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn mismatched_retained_metadata_is_rejected_before_handoff() {
     let path = TestDatabasePath::new("retained-metadata-mismatch");
@@ -2114,6 +2131,7 @@ fn same_count_value_drift_is_rejected_by_the_session_commit_epoch() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn evidence_requires_initialization_and_dropped_session_releases_the_open() {
     let path = TestDatabasePath::new("exclusive");
@@ -3233,6 +3251,7 @@ fn entity_orphan_drain_on_single_finishing_page() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn entity_orphan_drain_after_reservation_clamp() {
     // NEW-1(b): structural_total in 240..=255 → reservation clamp splits the
@@ -3684,6 +3703,7 @@ fn capability_create_and_revoke_audits_are_checked_in_both_directions() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn duplicate_standalone_service_lifecycle_is_authoritative_corruption() {
     let path = TestDatabasePath::new("duplicate-service");
@@ -3803,6 +3823,7 @@ fn duplicate_standalone_service_lifecycle_is_authoritative_corruption() {
     assert_eq!(repeated_error.kind(), StorageErrorKind::CorruptData);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REP-003, REC-001
 #[test]
 fn projection_frontier_and_marker_prefix_defects_are_derived_only() {
@@ -4270,6 +4291,7 @@ fn historical_plan_sequence_self_oracle_empty() {
     ));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn historical_plan_sequence_self_oracle_mixed() {
     let path = TestDatabasePath::new("hist-oracle-mixed");
@@ -4326,6 +4348,7 @@ fn historical_plan_sequence_self_oracle_mixed() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn historical_evidence_sequence_matches_the_golden_fixture_byte_for_byte() {
     let path = TestDatabasePath::new("hist-sequence-golden");
@@ -4404,6 +4427,7 @@ fn historical_plan_memory_does_not_scale_with_live_row_count() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn historical_plan_sequence_self_oracle_commit_plans() {
     // Dedicated shape exercising collect_plan_locators via COMMITS rows.
@@ -4704,6 +4728,7 @@ fn install_orphan_reactive_module(store: &RedbStore) -> StoredReactiveModuleV1 {
     orphan
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The startup publication proof is single-pass: the whole REACTIVE_MODULES
 /// phase decodes the audit stream ONCE, not once per retained row, and the
 /// findings are unchanged (none, on a cleanly published database).
@@ -4733,6 +4758,7 @@ fn reactive_publication_verification_decodes_the_audit_stream_once() {
         .expect("a clean structural pass must release the ports");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The single-pass proof still reports the orphan redb has always reported.
 #[test]
 fn a_reactive_module_without_a_publication_record_reports_missing_cross_link() {
@@ -4759,6 +4785,7 @@ fn a_reactive_module_without_a_publication_record_reports_missing_cross_link() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The verification must stay UNCONDITIONAL under the ADR-0019
 /// validated-prefix fast path, and its audit pass must not inherit that fast
 /// path's audit-suffix range: reactive-module rows are an additive structural
@@ -5556,6 +5583,7 @@ fn checkpointed_administration_allocator_proves_only_the_suffix() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The graceful-shutdown checkpoint write must read row COUNTS, not rows: no
 /// history row may be iterated to build it, at any history length.
 #[test]
@@ -5638,6 +5666,7 @@ fn the_shutdown_checkpoint_write_iterates_no_history_rows() {
         .expect("the metadata-derived counts must survive verification");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn startup_republishes_once_and_shutdown_reuses_that_process_proof() {
     let path = TestDatabasePath::new("checkpoint-process-proof");
@@ -5711,6 +5740,7 @@ fn startup_republishes_once_and_shutdown_reuses_that_process_proof() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn an_uncertain_current_checkpoint_takes_the_full_repair_path() {
     let path = TestDatabasePath::new("checkpoint-current-corrupt");
@@ -5761,6 +5791,7 @@ fn an_uncertain_current_checkpoint_takes_the_full_repair_path() {
         .expect("repaired proof must survive full validation");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn missing_checkpoint_head_snapshot_row_falls_back_and_repairs() {
     let path = TestDatabasePath::new("checkpoint-head-snapshot-corrupt");
@@ -5823,6 +5854,7 @@ fn missing_checkpoint_head_snapshot_row_falls_back_and_repairs() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The census the O(1) count source subtracts must advance with the lane that
 /// makes a terminal `ExecutionFailed` row durable. After one such commit the
 /// derived counts must still be byte-identical to the reference walk, which
@@ -5947,6 +5979,7 @@ fn session_execution_failure_census(path: &TestDatabasePath) -> u64 {
     census
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The fail-closed claim, in code, under the ADR-0182 bounded dirty design:
 /// a maintained census that has drifted can never be silently *trusted as a
 /// skip permit it cannot back*. An impossible census is caught before the

@@ -54,6 +54,7 @@ fn journaled_source_crash_child() {
     panic!("selected journaled source crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn journaled_source_reclamation_crashes_preserve_atomic_floor_and_receipt() {
     use std::process::{Command, Stdio};

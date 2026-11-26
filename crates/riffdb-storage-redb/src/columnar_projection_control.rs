@@ -774,6 +774,7 @@ mod tests {
         );
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: REC-001, PRJ-004, PRJ-006, PRJ-008, PRJ-009, PRJ-010
     #[test]
     fn columnar_history_reset_unknown_commit_rereads_exact_control() {

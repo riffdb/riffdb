@@ -47,25 +47,23 @@ impl RedbFollowerStore {
         crate::startup::begin_follower_bootstrap_scrub(self.0, inputs)
     }
 
-    /// Opens an already attached compatible follower (`OpenCurrent` or `OnlineCompatibleAdvance`).
-    /// Creation and offline staged bootstrap have separate owners; this never initializes or repairs
-    /// missing replication metadata, replays a source journal, or promotes.
+    /// Opens an already attached follower whose marker pair is exactly this
+    /// release's (`ADR-0399` decision 2); every other store is the typed
+    /// unsupported-format refusal and no marker is advanced. Creation and
+    /// offline staged bootstrap have separate owners; this never initializes
+    /// or repairs missing replication metadata, replays a source journal, or
+    /// promotes.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
         crate::complete_interrupted_follower_online_migration_cutover_if_needed(path)?;
         let preflight =
             preflight_durable_format_path(path).map_err(format_preflight_storage_error)?;
-        if !matches!(
-            preflight,
-            RedbDurableFormatPreflight::OpenCurrent
-                | RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
-        ) {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        if preflight != RedbDurableFormatPreflight::OpenCurrent {
+            return Err(StorageError::incompatible_format(
+                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+            ));
         }
-        let (namespace, backend) =
-            crate::maintenance::FollowerNamespace::open_admitting_compatible_advance(
-                path, preflight,
-            )?;
+        let (namespace, backend) = crate::maintenance::FollowerNamespace::open_with_backend(path)?;
         Self::open_with_namespace_and_backend(
             path,
             namespace,

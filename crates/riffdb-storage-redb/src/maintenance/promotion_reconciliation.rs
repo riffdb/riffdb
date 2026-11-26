@@ -687,13 +687,11 @@ impl RedbMaintenanceStorage {
             return Ok(PromotionDiscoveryV1::None);
         }
         let preflight = crate::format_preflight::preflight_durable_format_path(&self.database_file)
-            .map_err(|_| storage_error(StorageErrorKind::IncompatibleFormat))?;
-        if !matches!(
-            preflight,
-            crate::RedbDurableFormatPreflight::OpenCurrent
-                | crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
-        ) {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+            .map_err(crate::store::format_preflight_storage_error)?;
+        if preflight != crate::RedbDurableFormatPreflight::OpenCurrent {
+            return Err(StorageError::incompatible_format(
+                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+            ));
         }
         let (file, marker) = self.open_admissible_promotion_files()?;
         let found = {
@@ -759,15 +757,6 @@ impl RedbMaintenanceStorage {
 
     pub(super) fn open_promotion_files(&self) -> Result<(File, File), StorageError> {
         self.verify_path_custody()?;
-        if let Ok(preflight @ crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }) =
-            crate::format_preflight::preflight_durable_format_path(&self.database_file)
-        {
-            crate::format_preflight::advance_compatible_current_marker(
-                &self.database_file,
-                preflight,
-            )
-            .map_err(|_| storage_error(StorageErrorKind::IncompatibleFormat))?;
-        }
         let name = self.database_file.file_name().ok_or_else(invariant)?;
         let file = self
             .database_parent_guard

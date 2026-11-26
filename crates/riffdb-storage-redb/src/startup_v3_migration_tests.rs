@@ -89,6 +89,7 @@ fn run_migration(
         .run()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_catalog_index_migration_receipts_exact_batch_without_second_commit() {
     let path = TestDatabasePath::new("v3-index-migration");
@@ -127,6 +128,7 @@ fn actual_v3_catalog_index_migration_receipts_exact_batch_without_second_commit(
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_mixed_index_migration_confirms_current_rows_without_receipting_them_again() {
     let path = TestDatabasePath::new("v3-index-migration-confirm");
@@ -307,6 +309,7 @@ fn actual_v3_epoch_generation_repair_receipts_put_delete_and_marker_in_original_
     assert_eq!(store.shared.durable_commit_epoch(), epoch + 3);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_migration_stale_compare_aborts_prior_row_rewrite_and_receipt() {
     let path = TestDatabasePath::new("v3-migration-stale");
@@ -356,6 +359,7 @@ fn actual_v3_migration_stale_compare_aborts_prior_row_rewrite_and_receipt() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_migration_keeps_precommit_and_unknown_outcomes() {
     for committed in [false, true] {
@@ -410,6 +414,7 @@ fn v3_actual_migration_process_child() {
     panic!("migration crash edge not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_index_migration_crashes_keep_original_or_complete_receipted_batch() {
     for edge in ["mutations", "receipt", "roots", "committed"] {
@@ -458,6 +463,7 @@ fn actual_v3_index_migration_crashes_keep_original_or_complete_receipted_batch()
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-006, END-001, STO-012
 #[test]
 fn owned_materialization_preserves_required_catalog_index_migration() {

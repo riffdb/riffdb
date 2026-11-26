@@ -327,36 +327,27 @@ recovery suites on real ext4 disk scratch without triggering or cancelling
 main/PR CI jobs. `cargo test --workspace --all-features`
 remains a valid local command.
 
-Until catalog V3 becomes the production creation recipe (ADR-0384 decision 6,
-WP-970), `./scripts/ci-all` also runs the catalog V3 leg:
-`./scripts/check-catalog-v3-leg` rebuilds every target into
-`target/catalog-v3-leg` with `RUSTFLAGS="--cfg riffdb_catalog_v3_leg"`, so
-`initialize_database` and a first daemon start create catalog V3 stores, and
-runs the same nextest `ci` profile. Binaries built this way report
-`(catalog-v3-leg)` in their `--version` output; release builds never carry the
-leg, and `./scripts/check-workspace-policy` fails if default-feature
-`riffdb-server` or `riffdb-cli` enables a first-party `test-fixtures` feature.
-The leg fails when a test not listed in
-`fixtures/catalog-v3-leg/pending.txt` fails, when a listed test passes (remove
-it in the same change), or when the list names a test absent from the frozen
-`pending-baseline.txt`, or when the list ever grows. The list only shrinks:
-the leg walks the file's first-parent history from the commit equal to the
-frozen baseline and refuses any commit, or working tree, that adds an entry,
-whatever the branch, remote or push state. It needs a full clone and fails
-closed in a shallow one or outside a git work tree. Harnessless binaries that run several scenarios in sequence,
-`public_guarantees` and `zero_downtime_evolution`, are checked one scenario at
-a time through their filter variables, so a pending entry names one scenario
-rather than a whole binary. A new test must pass on both legs.
+Catalog V3 is the only catalog (ADR-0384 decision 6 as ADR-0399 amends it,
+WP-970): `initialize_database` and a first daemon start create only catalog V3
+stores, and there is no separate leg build, configuration or pending list.
+After the default `ci` profile run, `./scripts/check-catalog-v3-leg` reads its
+report (`target/nextest/ci/junit.xml`) and fails unless the creation witness
+tests, which create stores through `initialize_database` and a first daemon
+start and assert each is catalog V3, ran and passed; it also fails if any
+source names the deleted leg configuration or the deleted pending list
+returns. `./scripts/check-workspace-policy` still fails if default-feature
+`riffdb-server` or `riffdb-cli` enables a first-party `test-fixtures`
+feature.
 
 The seeded crash corpus (`crates/riffdb-sim/tests/seeded_campaign/corpus.rs`)
-records witnesses per leg. Catalog V3 creation runs a different physical
-operation stream, so some crash windows move to different seeds. On the V3
-leg, every coordinate that catalog V2 holds active must still reach its
-territory, either at its own seed or through its `CATALOG_V3_ROTATION`
-witness. A witness is the first seed the corpus's territory-witness rule
-selects, and the replay derives that selection again. When a change moves a
-V3 territory, run the ignored `catalog_v3_scout_rotation` test under the leg
-and record the seed it selects.
+keeps its catalog V2 coordinates as receipts. Catalog V3 creation runs a
+different physical operation stream, so some crash windows moved to different
+seeds: every coordinate that catalog V2 holds active must still reach its
+territory on catalog V3, either at its own seed or through its
+`CATALOG_V3_ROTATION` witness. A witness is the first seed the corpus's
+territory-witness rule selects, and the replay derives that selection again.
+When a change moves a V3 territory, run the ignored
+`catalog_v3_scout_rotation` test and record the seed it selects.
 
 ## Legacy records and packages
 

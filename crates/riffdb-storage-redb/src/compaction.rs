@@ -233,6 +233,7 @@ mod tests {
         drop(primary);
     }
 
+    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     // req: STO-001, STO-010, STO-012, DX-014
     fn offline_storage_compact_reclaims_freed_pages_and_preserves_authoritative_state() {

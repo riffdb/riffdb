@@ -142,6 +142,7 @@ fn wire_record() -> wire::StoredPromotionRetirementAdministrationV1 {
     wire::StoredPromotionRetirementAdministrationV1::decode(envelope.payload()).unwrap()
 }
 
+// req: PRT-009
 #[test]
 fn promotion_retirement_vectors_are_frozen_and_refused_by_a_registry_without_the_role() {
     // A reader built before this role was registered has no entry for it and

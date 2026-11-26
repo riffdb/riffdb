@@ -426,8 +426,7 @@ impl RedbMaintenanceStorage {
                 if has_marker
                     && !matches!(
                         crate::format_preflight::preflight_durable_format_path(&self.database_file),
-                        Ok(crate::RedbDurableFormatPreflight::OpenCurrent
-                            | crate::RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. })
+                        Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
                     )
                 {
                     // Never open or mutate `self.database_file` via `lock_existing_target`
@@ -957,6 +956,10 @@ impl RedbMaintenanceStorage {
                 remove_regular_file_if_present(&stage_format_marker)?;
                 crate::store::discard_replaced_derived_sidecar(&stage)?;
                 copy_new_synced(&source, &stage_tmp)?;
+                // CVT-013: the stage, opened as a store, carries this
+                // release's fence before its v2 marker.
+                crate::format_preflight::ensure_current_fence(&stage)
+                    .map_err(crate::store::format_preflight_storage_error)?;
                 copy_new_synced(&source_format_marker, &stage_format_marker_tmp)?;
                 self.database_parent_guard.sync()?;
                 fs::rename(&stage_format_marker_tmp, &stage_format_marker)
@@ -976,10 +979,12 @@ impl RedbMaintenanceStorage {
             Ok(_) => return Err(corrupt()),
         };
         if !materialized_now && !stage_format_marker.try_exists().map_err(io_unavailable)? {
+            crate::format_preflight::ensure_current_fence(&stage)
+                .map_err(crate::store::format_preflight_storage_error)?;
             copy_new_synced(&source_format_marker, &stage_format_marker)?;
             self.database_parent_guard.sync()?;
         }
-        if crate::preflight_durable_format_path(&stage)
+        if crate::format_preflight::preflight_staged_durable_format_path(&stage)
             != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
         {
             return Err(corrupt());
@@ -1031,7 +1036,7 @@ impl RedbMaintenanceStorage {
             return Err(corrupt());
         }
         let stage_format_marker = crate::durable_format_marker_path(&stage);
-        if crate::preflight_durable_format_path(&stage)
+        if crate::format_preflight::preflight_staged_durable_format_path(&stage)
             != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
         {
             return Err(corrupt());
@@ -1050,7 +1055,13 @@ impl RedbMaintenanceStorage {
             let target_derived = crate::store::derived_store_path(&self.database_file);
             fs::rename(&stage_derived, &target_derived).map_err(io_unavailable)?;
         }
+        // CVT-013: this release's fence precedes the published v2 marker.
+        crate::format_preflight::ensure_current_fence(&self.database_file)
+            .map_err(crate::store::format_preflight_storage_error)?;
         fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
+        remove_regular_file_if_present(
+            &crate::format_preflight::durable_format_fence_marker_path(&stage),
+        )?;
         let stage_locator = crate::locator_snapshot::locator_snapshot_path(&stage);
         if stage_locator.try_exists().map_err(io_unavailable)? {
             let target_locator =
@@ -1158,6 +1169,9 @@ impl RedbMaintenanceStorage {
             remove_regular_file_if_present(&target_journal)?;
         }
         fs::rename(&rollback, &self.database_file).map_err(io_unavailable)?;
+        // CVT-013: this release's fence precedes the published v2 marker.
+        crate::format_preflight::ensure_current_fence(&self.database_file)
+            .map_err(crate::store::format_preflight_storage_error)?;
         fs::rename(&rollback_format_marker, &target_format_marker).map_err(io_unavailable)?;
         self.database_parent_guard.sync()?;
         self.verify_path_ownership()

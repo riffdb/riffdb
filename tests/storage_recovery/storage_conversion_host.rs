@@ -44,7 +44,6 @@ const FIXTURE_FILES: [&str; 5] = [FENCE, A_PLAN, A_LEDGER, B_PLAN, B_LEDGER];
 const NOTHING_TO_CONVERT: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[]}";
 const CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"converted\"},{\"name\":\"fixture-b\",\"outcome\":\"converted\"}]}";
 const ALREADY_CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"already_raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"already_converted\"},{\"name\":\"fixture-b\",\"outcome\":\"already_converted\"}]}";
-const CATALOG_CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"converted\"}]}";
 const UNCHANGED: &str = "the store was not changed";
 const RESTORED: &str = "the original marker was restored";
 const PARTLY: &str = "an earlier run already partly converted the store";
@@ -269,6 +268,7 @@ fn assert_daemon_start_refused(fixture: &Fixture) {
     assert!(!exit.status.success(), "the daemon must refuse this store");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008, STO-012
 /// The host refuses a live store, an unknown alias, a corrupt format marker
 /// and validation inputs that do not cover the store, each before any
@@ -390,11 +390,7 @@ fn conversion_host_refuses_a_live_or_foreign_store_without_changing_a_byte() {
     // under the final marker pair; a catalog V3 store has nothing to
     // convert. The configuration is resolved as a start resolves it, from
     // the environment when no flag names it.
-    let expected = if cfg!(riffdb_catalog_v3_leg) {
-        NOTHING_TO_CONVERT
-    } else {
-        CATALOG_CONVERTED
-    };
+    let expected = NOTHING_TO_CONVERT;
     assert_converted(&host(RIFFDBD, "default", &config, &[]), expected);
     let config_path = fixture.config("primary");
     let output = host(
@@ -404,21 +400,13 @@ fn conversion_host_refuses_a_live_or_foreign_store_without_changing_a_byte() {
         &[("RIFFDB_CONFIG", config_path.to_str().unwrap())],
     );
     assert_converted(&output, expected);
-    if cfg!(riffdb_catalog_v3_leg) {
-        assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
-        // The store still starts as it did.
-        let mut process = fixture.start("primary", None);
-        stop(&mut process);
-    } else {
-        // The converted store carries the final v2 marker, which no binary
-        // before the release switch opens (`ADR-0384` decision 13).
-        assert_eq!(
-            fs::read(&marker).unwrap(),
-            riffdb_storage_redb::conversion_v2_marker()
-        );
-    }
+    assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+    // The store still starts as it did.
+    let mut process = fixture.start("primary", None);
+    stop(&mut process);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008, REC-001, REC-004, STO-012
 /// A process cut at every phase edge of both fixture conversions is
 /// completed by rerunning the same command, to exactly the state of an uncut
@@ -508,6 +496,7 @@ fn fixture_conversion_is_idempotent_across_a_process_cut_in_each_phase() {
     stop(&mut process);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// `ADR-0384` decision 10: a rerun while no conversion has committed repeats
 /// the preparation even though an earlier run raised the marker, and a
@@ -596,6 +585,7 @@ fn a_rerun_before_any_commit_prepares_again_and_a_refusal_restores_the_marker() 
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// After a commit has landed no refusal restores the marker, and the
 /// refusal says the store is already partly converted.
@@ -642,6 +632,7 @@ fn a_refusal_after_a_commit_reports_a_partly_converted_store() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// Conversions finish in registry order: a later conversion complete while
 /// an earlier one is pending was not written by this binary.
@@ -679,6 +670,7 @@ fn progress_out_of_registry_order_is_refused() {
     assert_eq!(snapshot(fixture.root()), before);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// Conversions act under the host's held exclusive owner: the fixture reads
 /// the promotion receipt ledger through it, and a ledger it cannot read is a
@@ -745,6 +737,7 @@ fn an_absent_store_is_refused_without_creating_a_backup_tree() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// A daemon started while the host holds the exclusive owner is refused,
 /// and the held run then completes; the host is paused deterministically at
@@ -802,6 +795,7 @@ fn a_daemon_start_is_refused_while_the_host_holds_the_owner() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// `ADR-0384` decision 10 (iv): a commit fault before any conversion commit
 /// has landed restores the original marker, so the previous binary opens the
@@ -835,6 +829,7 @@ fn a_commit_fault_before_anything_lands_restores_the_marker() {
     assert_converted(&host(FIXTURE_HOST, "default", &config, &[]), CONVERTED);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// A refusal restores the marker exactly when no commit of any conversion
 /// has landed, read from every conversion's progress, and leaves it raised
@@ -916,6 +911,7 @@ fn a_refusal_restores_only_when_no_conversion_can_have_committed() {
     fs::remove_dir(sibling(&database, A_LEDGER)).unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRT-008
 /// A marker left partly raised by a cut two-step raise is completed by the
 /// rerun while nothing has committed, and refused when a commit is present.

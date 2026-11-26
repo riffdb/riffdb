@@ -120,6 +120,10 @@ impl RedbSealedStagedRestore {
             backup_directory_guard.verify()?;
             stage_cleanup.verify()?;
             stage_cleanup.directory_guard.bounded_entries(0)?;
+            // CVT-013: the configured target's fence is this release's
+            // before its v2 marker, published last, can exist.
+            crate::format_preflight::ensure_current_fence(&configured_database_file)
+                .map_err(crate::store::format_preflight_storage_error)?;
             artifacts.publish(
                 Arc::clone(&target),
                 final_names.each_ref().map(|n| n.as_os_str()),

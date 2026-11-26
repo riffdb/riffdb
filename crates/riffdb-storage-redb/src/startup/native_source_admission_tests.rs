@@ -113,6 +113,7 @@ pub(super) fn upgrade_fixture(directory: &std::path::Path) {
         .expect("explicit backup-bound predecessor upgrade");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-001, AFC-002, AFC-013, REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
@@ -220,6 +221,7 @@ fn open_existing_at(
     ports
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, END-008, REC-001, LOG-001
 #[test]
 fn source_capture_preserves_one_real_published_prune_without_draining_or_changing_outcomes() {
@@ -354,6 +356,7 @@ pub(super) fn complete_first_event(ports: &mut crate::RedbOperationalPorts) {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: END-007, END-008, STO-030, STO-032
 #[test]
 fn ordinary_retention_steps_observe_physical_bytes_without_a_checkpoint_wait() {
@@ -382,6 +385,7 @@ fn ordinary_retention_steps_observe_physical_bytes_without_a_checkpoint_wait() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, END-007, END-008
 #[test]
 fn captured_physical_pages_finish_off_gate_without_writer_turns_or_new_captures() {
@@ -422,6 +426,7 @@ fn captured_physical_pages_finish_off_gate_without_writer_turns_or_new_captures(
     assert_eq!(lane.physical_observations_for_test(), 1);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-005, REC-006, REC-007, STO-030, STO-032, END-008
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
@@ -538,6 +543,7 @@ fn source_drain_crash_child() {
     panic!("selected process crash edge must execute");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, LOG-001
 #[test]
 fn source_drain_process_crashes_preserve_acknowledged_prune_outcomes_and_provenance() {
@@ -635,6 +641,7 @@ fn registry_completion_upgrade_process_child() {
     upgrade_fixture(&std::path::PathBuf::from(path));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-001, AFC-002, REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
@@ -677,6 +684,7 @@ fn registry_completion_upgrade_crash_retry_never_grants_completed_eligibility() 
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-001, AFC-002, AFC-013, REC-001, REC-005, STO-032
 #[test]
 fn source_reclamation_writer_upgrade_refuses_predecessor_before_mutation() {
@@ -725,6 +733,7 @@ fn source_reclamation_writer_upgrade_refuses_predecessor_before_mutation() {
     assert_eq!(std::fs::read(&receipt_path).unwrap(), receipt_before);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-001, AFC-002, AFC-013, REC-001, REC-005, STO-032
 #[test]
 fn genuine_writer4_requires_exact_online_epoch_upgrade_edge_without_mutation() {
@@ -809,6 +818,7 @@ fn genuine_writer4_requires_exact_online_epoch_upgrade_edge_without_mutation() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-001, AFC-002, AFC-013, REC-001, REC-005, STO-032
 #[test]
 fn genuine_writer4_valid_backup_cannot_mutate_via_offline_in_place_upgrade() {
@@ -888,6 +898,7 @@ fn cut_artifact_fixture() -> crate::test_path::ScopedDirectory {
     directory
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-005, STO-012, STO-020
 #[test]
 fn genuine_writer4_catalog_cut_artifact_binding_is_exact_and_read_only() {
@@ -942,6 +953,7 @@ fn genuine_writer4_catalog_cut_artifact_binding_is_exact_and_read_only() {
     assert!(!crate::durable_format_upgrade_receipt_path(&source).exists());
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-005, STO-012, STO-020
 #[test]
 fn catalog_cut_artifact_binding_refuses_marker_and_extent_inventory_substitution() {

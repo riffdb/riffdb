@@ -610,29 +610,17 @@ pub(super) fn verify_regular_file_path(file: &File, path: &Path) -> Result<(), S
 /// Checks the exact current marker through the retained descriptor with a fixed
 /// read ceiling. Repeated checks never depend on a shared prior file offset.
 pub(super) fn check_current_marker(file: &mut File) -> Result<(), StorageError> {
-    let marker = read_checked_marker(file)?;
-    let current = riffdb_storage_api::current_durable_format_manifest();
-    if marker.storage_epoch() != current.epoch()
-        || marker.physical_layout_version() != current.physical_layout_version()
-        || marker.active_writer_version() != current.writer()
-        || marker.min_reader_version() > current.binary_reader_version()
-    {
+    if read_checked_marker(file)? != riffdb_storage_api::current_durable_format_marker() {
         return Err(corrupt());
     }
     Ok(())
 }
 
-/// Checks that the retained descriptor carries either the exact current marker
-/// or a compatible predecessor marker admissible via `OnlineCompatibleAdvance`.
+/// Checks the retained descriptor of a store a maintenance inspection admits.
+/// Since `ADR-0399` decision 2 only the exact current marker is admissible:
+/// no predecessor marker is advanced at open.
 pub(super) fn check_admissible_marker(file: &mut File) -> Result<(), StorageError> {
-    let marker = read_checked_marker(file)?;
-    match riffdb_storage_api::preflight_durable_format_marker(marker) {
-        Ok(
-            riffdb_storage_api::DurableFormatAction::OpenCurrent
-            | riffdb_storage_api::DurableFormatAction::OnlineCompatibleAdvance,
-        ) => Ok(()),
-        _ => Err(corrupt()),
-    }
+    check_current_marker(file)
 }
 
 fn read_checked_marker(

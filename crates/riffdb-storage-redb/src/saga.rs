@@ -1541,9 +1541,6 @@ mod tests {
     /// V2 rows (`ADR-0381` decision 1), so each committed step carries the pin
     /// of the saga's retained capability.
     fn in_leg_format(row: StoredSagaInstanceV2) -> StoredSagaInstanceV2 {
-        if !crate::CATALOG_V3_LEG {
-            return row;
-        }
         riffdb_types::convert_saga_row_v1_to_v2(row, |saga, _| {
             riffdb_types::StepAuthorityPinV1::Pinned {
                 capability_id: saga.retained_authority().capability_id(),

@@ -146,6 +146,7 @@ fn background_locator_construction_completes_under_the_callers_live_read_transac
     worker.join().expect("worker thread");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_export_registry_installs_operation_table_before_publication() {
     let scope = crate::test_path::ScopedDirectory::new("pre-export-registry");
@@ -221,6 +222,7 @@ fn pre_export_registry_installs_operation_table_before_publication() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_vector_registry_installs_evidence_table_before_publication() {
     let scope = crate::test_path::ScopedDirectory::new("pre-vector-registry");
@@ -292,6 +294,7 @@ fn pre_vector_registry_installs_evidence_table_before_publication() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_vector_observation_registry_installs_table_before_publication() {
     let scope = crate::test_path::ScopedDirectory::new("pre-vector-observation-registry");
@@ -368,6 +371,7 @@ fn pre_vector_observation_registry_installs_table_before_publication() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_vector_health_registry_publishes_only_after_health_backfill() {
     let scope = crate::test_path::ScopedDirectory::new("pre-vector-health-registry");
@@ -431,6 +435,7 @@ fn pre_vector_health_registry_publishes_only_after_health_backfill() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn pre_vector_projection_control_registry_installs_table_before_publication() {
     let scope = crate::test_path::ScopedDirectory::new("pre-vector-projection-control-registry");
@@ -497,6 +502,7 @@ fn pre_vector_projection_control_registry_installs_table_before_publication() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-007, PRJ-010, OQ-024, OQ-053
 #[test]
 fn pre_columnar_control_registry_installs_table_before_publication() {
@@ -970,6 +976,7 @@ fn empty_initialize_probe_and_reopen_preserve_one_database_identity() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn mixed_v1_v2_framing_resumes_and_publishes_registry_last() {
     let path = TestDatabasePath::new("format-v2-migration");
@@ -1054,6 +1061,7 @@ fn mixed_v1_v2_framing_resumes_and_publishes_registry_last() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn prefix_epochs_migrate_to_one_partition_index_generation_and_publish_last() {
     let path = TestDatabasePath::new("partition-index-generation-migration");
@@ -1063,6 +1071,7 @@ fn prefix_epochs_migrate_to_one_partition_index_generation_and_publish_last() {
     assert_generation_fixture_migrated(&reopened);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn prefix_epoch_migration_restarts_after_a_proven_precommit_failure() {
     let path = TestDatabasePath::new("partition-index-generation-restart");
@@ -1079,6 +1088,7 @@ fn prefix_epoch_migration_restarts_after_a_proven_precommit_failure() {
     assert_generation_fixture_migrated(&reopened);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn wp373_event_copies_migrate_to_exact_references_before_registry_publication() {
     let path = TestDatabasePath::new("event-reference-migration");
@@ -1192,6 +1202,7 @@ fn v2_commit_fixture_from_legacy_v1() -> (Vec<u8>, Vec<u8>, EventId, CommitSeque
     )
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn entity_reference_migration_transcodes_v2_commits_and_is_idempotent() {
     let path = TestDatabasePath::new("entity-reference-migration");
@@ -1293,6 +1304,7 @@ fn entity_reference_migration_transcodes_v2_commits_and_is_idempotent() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn entity_reference_migration_from_pre_audit_request_index_converges() {
     let path = TestDatabasePath::new("entity-reference-from-audit");
@@ -1346,6 +1358,7 @@ fn entity_reference_migration_from_pre_audit_request_index_converges() {
     assert_eq!(&commit.value()[..8], b"RDB2\x02\x11\0\x03");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn entity_reference_migration_survives_damaged_events_row() {
     let path = TestDatabasePath::new("entity-reference-damaged-event");
@@ -1395,6 +1408,7 @@ fn entity_reference_migration_survives_damaged_events_row() {
     assert_eq!(&commit.value()[..8], b"RDB2\x02\x11\0\x03");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn entity_reference_migration_splits_501_rows_and_crash_restarts() {
     let path = TestDatabasePath::new("entity-reference-501");
@@ -1468,6 +1482,7 @@ fn entity_reference_migration_splits_501_rows_and_crash_restarts() {
     RedbStore::open(&path.0).expect("second open no-op");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn entity_reference_migration_empty_database_path_converges() {
     let path = TestDatabasePath::new("entity-reference-empty");
@@ -1501,6 +1516,7 @@ fn entity_reference_migration_empty_database_path_converges() {
     );
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn event_routes_rebuild_idempotently_before_registry_publication() {
     let path = TestDatabasePath::new("event-route-migration");

@@ -6460,7 +6460,7 @@ mod tests {
                 .expect("open audit")
                 .len()
                 .expect("audit length"),
-            1 + u64::from(crate::CATALOG_V3_LEG)
+            2
         );
     }
 

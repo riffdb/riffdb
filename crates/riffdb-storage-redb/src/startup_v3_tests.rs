@@ -96,6 +96,7 @@ fn fresh_v3_activation_waits_for_catalog_join_and_cancelled_handoff_is_read_only
     drop(ports);
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_fresh_activation_crashes_leave_exact_inactive_or_complete_v3_and_retry_once() {
     use riffdb_storage_api::proto_codec::{
@@ -188,6 +189,7 @@ fn actual_fresh_activation_crashes_leave_exact_inactive_or_complete_v3_and_retry
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     let path = TestDatabasePath::new("v3-startup-full-bounded");
@@ -273,6 +275,7 @@ fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// ADR-0182 Decision 1: the bounded dirty header decodes no command history,
 /// yet still proves the administration allocator against the durable tail. A
 /// physical AUDIT row at or beyond the allocator (a sequence the next
@@ -440,6 +443,7 @@ fn actual_v3_full_startup_preserves_all_three_exact_source_fences() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_full_startup_refuses_substituted_source_fences_without_writes() {
     use riffdb_storage_api::{
@@ -573,6 +577,7 @@ fn actual_v3_full_startup_bounds_combined_source_hold_population() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_startup_and_scrub_refuse_missing_or_corrupt_interior_history_before_writes() {
     for arm in 0..3 {
@@ -687,6 +692,7 @@ fn v3_actual_startup_process_child() {
     panic!("requested startup/close crash edge was not reached");
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_startup_process_crashes_recover_complete_prefix_and_lifecycle_receipts() {
     // ADR-0182: the direct edges (mutations/receipt/roots/committed) crash the
@@ -786,6 +792,7 @@ fn actual_v3_startup_process_crashes_recover_complete_prefix_and_lifecycle_recei
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: REP-002, REP-003, REC-001
 fn follower_uses_existing_structural_and_catalog_validators_without_local_receipts() {
@@ -889,6 +896,7 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: REP-002, REP-003, REC-001
 fn newly_materialized_follower_preserves_validated_prefix_and_reopens_with_unchanged_validation() {

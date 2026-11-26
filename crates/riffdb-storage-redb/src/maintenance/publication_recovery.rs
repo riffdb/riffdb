@@ -419,6 +419,10 @@ impl RecoveredPublicationArtifacts {
                 }
                 self.target.sync()?;
                 storage.hit(RedbMaintenanceFailpoint::NativeTransferReadback, true)?;
+                // CVT-013: the configured target's fence is this release's
+                // before its v2 marker, published last below, can exist.
+                crate::format_preflight::ensure_current_fence(&storage.database_file)
+                    .map_err(crate::store::format_preflight_storage_error)?;
                 for (index, name) in finals.iter().enumerate() {
                     if self.artifacts[index].position != Position::Published {
                         self.move_one(

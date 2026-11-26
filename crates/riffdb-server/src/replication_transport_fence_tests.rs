@@ -50,18 +50,14 @@ fn evidence(seed: u8) -> Evidence {
             .unwrap()
         };
     }
-    let fence = if riffdb_storage_redb::CATALOG_V3_LEG {
-        let lineage = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
-            database_id(),
-            1,
-            LeadershipEpochV1::initial(),
-            riffdb_storage_redb::replication_catalog_digest(),
-        )
-        .unwrap();
-        fence!(Fence::new_catalog_bound, lineage)
-    } else {
-        fence!(Fence::new)
-    };
+    let lineage = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        database_id(),
+        1,
+        LeadershipEpochV1::initial(),
+        riffdb_storage_redb::replication_catalog_digest(),
+    )
+    .unwrap();
+    let fence = fence!(Fence::new_catalog_bound, lineage);
     let history = History::new(fence.lineage(), point(1, 0), point(5, 3), point(1, 0)).unwrap();
     Evidence::new(fence, point(3, 1), history).unwrap()
 }

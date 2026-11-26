@@ -319,6 +319,7 @@ async fn the_host_prepares_a_v025_store_that_v025_still_serves() {
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-012, AFC-014
 /// No released binary chain produces a catalog V1 store (`ADR-0384`
 /// decision 7's probe, recorded in the site inventory's section 16), so the
@@ -407,6 +408,7 @@ fn relabel_registry(database: &Path, digest: [u8; 32]) {
     write.commit().unwrap();
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-013, CVT-006
 /// `ADR-0384` decision 7 accepts a store any main build wrote, so the host
 /// admits every record registry main wrote at epoch 2, writer 1 or 2
@@ -434,6 +436,7 @@ async fn previous_main_stores_at_each_older_listed_registry_are_prepared() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-012, AFC-013, CVT-006
 /// A registry outside a store's predecessor's set is unknown bytes: an
 /// epoch-2 main store at a registry no main build wrote, and a v0.2.5
@@ -482,6 +485,7 @@ fn catalog_digest(database: &Path) -> [u8; 32] {
     history.value().lineage().catalog_digest()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-007, REC-001, REC-004
 /// Step (ii) cut by `abort` after each durable sub-step and after each file
 /// removal inside (c), in `ADR-0396`'s order, over stores killed mid-life by
@@ -556,6 +560,7 @@ async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006
 /// The dry run holds the original's owner, refuses an unusable scratch
 /// directory and a short filesystem with the exact byte count, runs intake,
@@ -733,6 +738,7 @@ fn configure_archive(fixture: &Fixture, backup: &str) -> PathBuf {
     archive
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006
 /// Written by v0.2.5 (epoch 1, writer 5, catalog V2) with an archive bound to
 /// a base backup it never ran with: there is no `CURRENT` manifest, so the
@@ -796,6 +802,7 @@ async fn an_unshipped_archive_tail_is_refused_and_a_shipped_one_is_not() {
     assert_converted(&convert(Path::new(RIFFDBD), &config, &[], &[]));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006, CVT-007
 /// Written by v0.2.5 and pruned by its own offline `riffdb retention prune`:
 /// the pruned store is eligible, is prepared, and v0.2.5 still serves it.
@@ -881,6 +888,7 @@ fn json_field(json: &str, key: &str) -> String {
         .to_owned()
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006, REP-003
 /// Written by v0.2.5 through its own `riffdb follower register`: a
 /// registration that never attached is live, refused with its count and the
@@ -1002,6 +1010,7 @@ async fn an_epoch_two_store_of_an_unknown_writer_is_refused() {
     assert_same_bytes(&before, &snapshot(fixture.root()));
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006
 /// `ADR-0384` decision 9: a scratch filesystem that still runs short fails the
 /// dry run with the refusal its space check gives. A killed v0.2.5 store needs
@@ -1041,6 +1050,7 @@ async fn a_scratch_filesystem_that_runs_short_mid_run_refuses_the_dry_run() {
     }
 }
 
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006
 /// The dry run checks the original's custody again once its copy is written.
 /// The fixture host pauses there while the backup root's receipts directory

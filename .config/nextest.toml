@@ -26,8 +26,8 @@ final-status-level = "slow"
 slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
 
 [profile.ci.junit]
-# ADR-0384 decision 6: scripts/check-catalog-v3-leg reads each leg's per-test
-# outcomes from <target-dir>/nextest/ci/junit.xml.
+# ADR-0384 decision 6: scripts/check-catalog-v3-leg reads the default leg's
+# per-test outcomes from target/nextest/ci/junit.xml.
 path = "junit.xml"
 
 [[profile.ci.overrides]]

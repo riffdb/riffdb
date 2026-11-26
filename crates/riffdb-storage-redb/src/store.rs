@@ -1,13 +1,12 @@
 //! Dormant redb handle, identity probe, and atomic initialization.
 #[path = "store/transient_access.rs"]
 mod transient_access;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub use initialization::fixture_store_instance_id;
 
 #[path = "store/initialization.rs"]
 mod initialization;
-pub use initialization::CATALOG_V3_LEG;
 pub(crate) use initialization::ProvenEmptyInitializationV1;
-#[cfg(any(test, feature = "test-fixtures"))]
-pub use initialization::{creation_catalog_digest, fixture_store_instance_id};
 
 mod read_census;
 
@@ -192,8 +191,7 @@ use crate::error::{
     transaction_error,
 };
 use crate::format_preflight::{
-    RedbDurableFormatPreflight, RedbDurableFormatPreflightError,
-    advance_compatible_current_marker_with_media, preflight_durable_format_path,
+    RedbDurableFormatPreflight, RedbDurableFormatPreflightError, preflight_durable_format_path,
     preflight_durable_format_path_with_media, publish_initialized_current_marker_with_media,
 };
 use crate::gate::{ExclusiveGate, ExclusiveLease};
@@ -257,6 +255,7 @@ pub(crate) fn owned_store_files(database: &Path) -> Vec<PathBuf> {
         database.to_path_buf(),
         crate::journal::journal_path(database),
         crate::durable_format_marker_path(database),
+        crate::format_preflight::durable_format_fence_marker_path(database),
         derived_store_path(database),
     ]
 }
@@ -2678,7 +2677,9 @@ pub(crate) fn default_changelog_port() -> Arc<dyn riffdb_storage_api::ChangelogP
     Arc::new(riffdb_storage_api::NoChangelogPublicationPort)
 }
 
-fn format_preflight_storage_error(error: RedbDurableFormatPreflightError) -> StorageError {
+pub(crate) fn format_preflight_storage_error(
+    error: RedbDurableFormatPreflightError,
+) -> StorageError {
     let kind = match error {
         RedbDurableFormatPreflightError::Marker(
             riffdb_storage_api::DurableFormatMarkerError::Malformed
@@ -2686,10 +2687,14 @@ fn format_preflight_storage_error(error: RedbDurableFormatPreflightError) -> Sto
         ) => StorageErrorKind::CorruptData,
         RedbDurableFormatPreflightError::Marker(
             riffdb_storage_api::DurableFormatMarkerError::UnknownVersion
-            | riffdb_storage_api::DurableFormatMarkerError::IncompatibleReaderVersion { .. }
             | riffdb_storage_api::DurableFormatMarkerError::ManifestMismatch,
-        )
-        | RedbDurableFormatPreflightError::Unsupported(_) => StorageErrorKind::IncompatibleFormat,
+        ) => StorageErrorKind::IncompatibleFormat,
+        // ADR-0399 decision 3: another release's store names its only remedy.
+        RedbDurableFormatPreflightError::Unsupported(_) => {
+            return StorageError::incompatible_format(
+                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+            );
+        }
         RedbDurableFormatPreflightError::Unavailable
         | RedbDurableFormatPreflightError::AmbiguousInventory => StorageErrorKind::Unavailable,
     };

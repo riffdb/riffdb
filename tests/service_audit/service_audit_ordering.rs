@@ -319,7 +319,7 @@ fn scan_service_records(ports: &RedbOperationalPorts) -> Vec<StoredServiceAuditR
 /// Administration sequences a new store's creation recipe occupies: the
 /// catalog-origin fact of the Fresh V3 recipe (ADR-0384 decision 6).
 fn creation_facts() -> u64 {
-    u64::from(riffdb_storage_redb::CATALOG_V3_LEG)
+    1
 }
 
 fn open_operational(store: RedbStore) -> RedbOperationalPorts {

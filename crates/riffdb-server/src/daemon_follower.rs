@@ -463,7 +463,6 @@ pub(super) async fn open_managed_with_maintenance(
         catalog_digest: source.lineage.catalog_digest(),
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
-        max_catalog_version: riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
     };
     let mut transfer = jobs.connect_managed(peer, request).await?;
     while !transfer.receive_next().await? {}
@@ -513,7 +512,6 @@ async fn try_repoint_follower_across_switchover(
         catalog_digest: source.lineage.catalog_digest(),
         maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: MAX_STAGED_COMMANDS as u64,
-        max_catalog_version: riffdb_storage_api::MAX_SUPPORTED_REPLICATION_CATALOG_VERSION_V3,
     };
     let mut stream = match peer.open(tail_req).await {
         Ok(s) => s,
