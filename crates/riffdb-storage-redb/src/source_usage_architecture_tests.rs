@@ -627,7 +627,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "startup_v3_tests.rs",
         "follower_uses_existing_structural_and_catalog_validators_without_local_receipts",
         1,
-        &["1a03ef615e88add8bd71d9469d9ea4b43aaca23339d5f8f856e29ac933ce49ce"],
+        &["01efd307bc686d869251a81f637a49451ffefa84f1f80d2eee6ba9ebdddfffd9"],
     ),
     (
         "store.rs",
