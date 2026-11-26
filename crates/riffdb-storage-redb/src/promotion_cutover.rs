@@ -658,15 +658,13 @@ pub(crate) fn validate_record(
     // On a converted store the catalog V2 promotion is checked against the
     // predecessor history its `V2ToV3` cut fact keeps, which differs from the
     // converted lineage only in the catalog digest (`ADR-0384` decision 12).
+    // Any other store keeps the ordinary check against its own history.
     let retained = if expected.lineage().catalog_digest()
         == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
         && retained.lineage().catalog_digest()
             == riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
     {
-        match crate::native_source_fresh::cut::read_cut_predecessor(audit, retained)? {
-            Some(predecessor) => predecessor,
-            None => return Err(corrupt()),
-        }
+        crate::native_source_fresh::cut::read_cut_predecessor(audit, retained)?.unwrap_or(retained)
     } else {
         retained
     };

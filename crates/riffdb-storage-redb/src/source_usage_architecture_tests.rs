@@ -911,8 +911,13 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "78bed78f287194dcfaedebe79f0e51c2afaa3b52254d13e004362b57d9b36a1c",
     ),
     (
+        // Renewed for the `cut` module declaration (WP-976). The `V2ToV3`
+        // cut commit in `native_source_fresh/cut.rs` installs the source
+        // allocator at its initial value and the four source tables in the
+        // cut transaction itself. It refuses unless the store is catalog V2
+        // and every prior root matches, so no source row can exist before it.
         "native_source_fresh.rs",
-        "71310d608634f05f1e7a5d2ca93f16d2ecbcf55d21ebfa6cc707dc3dc68c6a9c",
+        "7a9f2279e82b8a7ed009d1fb6c566b34d42189c8b7184aa85b1f51c7b1fab90c",
     ),
     (
         "source_usage_fresh.rs",

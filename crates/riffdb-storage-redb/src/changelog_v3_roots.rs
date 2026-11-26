@@ -372,11 +372,19 @@ pub(crate) fn converted_predecessor_scope_active() -> bool {
     CONVERTED_PREDECESSOR_ROWS.with(std::cell::Cell::get)
 }
 
-fn retained_walk_start(history: ChangelogHistoryStateV3) -> [u8; 8] {
+/// The retained walk: every row, or inside a conversion step's scope the rows
+/// from the minimum resume point on.
+fn retained_walk<'table>(
+    table: &'table impl ReadableTable<&'static [u8], &'static [u8]>,
+    history: ChangelogHistoryStateV3,
+) -> Result<redb::Range<'table, &'static [u8], &'static [u8]>, StorageError> {
     if converted_predecessor_scope_active() {
-        history.minimum_resume().sequence().get().to_be_bytes()
+        let start = history.minimum_resume().sequence().get().to_be_bytes();
+        table
+            .range::<&[u8]>(start.as_slice()..)
+            .map_err(precommit_storage_error)
     } else {
-        [0; 8]
+        table.iter().map_err(precommit_storage_error)
     }
 }
 
@@ -432,10 +440,7 @@ pub(crate) fn validate_retained_rows(
         }
         let mut batch_bytes = Vec::with_capacity(8 * 1024 * 1024);
         let mut batch_rows: Vec<BatchRow> = Vec::with_capacity(BATCH_ROWS);
-        let start = retained_walk_start(history);
-        let mut iter = table
-            .range::<&[u8]>(start.as_slice()..)
-            .map_err(precommit_storage_error)?;
+        let mut iter = retained_walk(table, history)?;
         loop {
             batch_bytes.clear();
             batch_rows.clear();
@@ -542,12 +547,7 @@ pub(crate) fn validate_retained_rows(
         }
     }
     #[cfg(not(all(unix, not(test))))]
-    let start = retained_walk_start(history);
-    #[cfg(not(all(unix, not(test))))]
-    for entry in table
-        .range::<&[u8]>(start.as_slice()..)
-        .map_err(precommit_storage_error)?
-    {
+    for entry in retained_walk(table, history)? {
         let (key, value) = entry.map_err(precommit_storage_error)?;
         let summary = crate::history_stub::resolve_history_summary(value.value())?;
         if key.value() != summary.binding().sequence.get().to_be_bytes()
