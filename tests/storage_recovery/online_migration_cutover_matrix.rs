@@ -4455,23 +4455,53 @@ async fn v025_attached_fenced_and_promoted_stores_meet_the_same_refusals() {
     // PRT-006: a process cut after the catalog cut and before the promotion
     // retirement leaves a store a rerun completes, joining the succeeded
     // receipt again and retiring the promotion after the cut.
+    // Each rerun is cut at the next edge: before the retirement, right after
+    // the retirement commits, and after the retirement step ends. Every cut
+    // store is refused by both pinned binaries, and the last rerun completes.
     let config = promoted.config("follower");
-    let cut = convert(
-        Path::new(env!("CARGO_BIN_EXE_riffdbd-storage-conversion-fixture")),
-        &config,
-        &[],
-        &[
-            ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
-            ("RIFFDB_TEST_CONVERSION_CUT", "converted-validated"),
-        ],
-    );
-    assert!(
-        !cut.status.success(),
-        "{}",
-        conversion_host_cli::stderr(&cut)
-    );
-    for pinned in [Pinned::V025, Pinned::PreviousMain] {
-        assert!(!previous_binaries::start_refused(&pinned.binary(), &config).is_empty());
+    for edge in [
+        "converted-validated",
+        "promotion-retirement-committed",
+        "promotion-retired",
+    ] {
+        let cut = convert(
+            Path::new(env!("CARGO_BIN_EXE_riffdbd-storage-conversion-fixture")),
+            &config,
+            &[],
+            &[
+                ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+                ("RIFFDB_TEST_CONVERSION_CUT", edge),
+            ],
+        );
+        assert!(
+            !cut.status.success() && conversion_host_cli::stdout(&cut).is_empty(),
+            "{edge}: {}",
+            conversion_host_cli::stderr(&cut)
+        );
+        // Started as the promoted primary it now is, both refuse it as an
+        // incompatible format and change no row. The previous main build
+        // refuses at its format preflight or, earlier, when its maintenance
+        // owner reconciles the converted promotion ledger.
+        let database = promoted.database("follower");
+        for pinned in [Pinned::V025, Pinned::PreviousMain] {
+            let rows = conversion_host_cli::repaired_logical_content(&database);
+            let text = previous_binaries::start_refused_with(&pinned.binary(), &config, &[]);
+            assert!(
+                text.contains("RDB-LOG-0004") && !text.contains("RDB-CONFIG-0001"),
+                "{edge} {pinned:?}: {text}"
+            );
+            if pinned == Pinned::PreviousMain {
+                assert!(
+                    text.contains("RDB-FORMAT-0101")
+                        || text.contains("\"class\":\"IncompatibleFormat\""),
+                    "{edge} {pinned:?}: {text}"
+                );
+            }
+            assert!(
+                conversion_host_cli::repaired_logical_content(&database) == rows,
+                "{edge} {pinned:?}"
+            );
+        }
     }
     assert_converted(&convert(riffdbd, &config, &[], &[]));
     let scratch = tempfile::tempdir().unwrap();

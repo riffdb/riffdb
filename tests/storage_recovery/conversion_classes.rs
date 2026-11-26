@@ -187,6 +187,20 @@ async fn normal_capability(
     principal: &str,
     permissions: Vec<v1::capability_permission::Permission>,
 ) -> CallMetadata {
+    CallMetadata::authenticated(
+        BearerCredential::new(&normal_token(client, operator, principal, permissions).await)
+            .unwrap(),
+    )
+}
+
+/// The bearer token of one ordinary capability `operator` issues to
+/// `principal` with `permissions`, given in canonical order.
+async fn normal_token(
+    client: &mut RiffDbClient,
+    operator: &Operator,
+    principal: &str,
+    permissions: Vec<v1::capability_permission::Permission>,
+) -> String {
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
@@ -234,7 +248,7 @@ async fn normal_capability(
     let Some(v1::normal_create_capability_result::Result::Created(created)) = result.result else {
         panic!("an issued capability");
     };
-    CallMetadata::authenticated(BearerCredential::new(&created.token).unwrap())
+    created.token
 }
 
 /// Pulls the first `ACKNOWLEDGED + 1` events of the budget stream as one
@@ -400,21 +414,26 @@ async fn outbox_drained(client: &mut RiffDbClient, inspector: &CallMetadata) {
     }
 }
 
-/// A store `pinned` wrote through its public API alone, holding every class
-/// CVT-009 names at once, cleanly stopped.
+/// Gives the stopped node `node` of `fixture` every class CVT-009 names
+/// through `pinned`'s public API, as `operator`, against the deployed budget
+/// `contract`, its allocations numbered from `first`. Leaves it stopped.
 ///
 /// The first daemon runs with the durable-local outbox destination, which
 /// delivers the first allocations' intents and records their delivered
 /// status; the second runs without one, so the later allocations' intents
 /// stay pending.
-async fn written_with_every_class(pinned: Pinned) -> Fixture {
+async fn class_workload(
+    pinned: Pinned,
+    fixture: &Fixture,
+    node: &str,
+    operator: &Operator,
+    contract: &v1::ContractDescriptor,
+    first: usize,
+) {
     use v1::capability_permission::Permission;
-    let fixture = Fixture::new();
-    let config = fixture.config("primary");
-    // The first start initializes the store; its lineage names the follower
-    // registration's target.
-    start(&pinned.binary(), &config).stop();
-    let lineage = lineage_of(&fixture.database("primary"));
+    let config = fixture.config(node);
+    // The node's own lineage names the follower registration's target.
+    let lineage = lineage_of(&fixture.database(node));
     let document = fs::read_to_string(&config).unwrap();
     fs::write(
         &config,
@@ -422,13 +441,12 @@ async fn written_with_every_class(pinned: Pinned) -> Fixture {
     )
     .unwrap();
     let mut daemon = start(&pinned.binary(), &config);
-    let mut client = fixture.client("primary").await;
-    let (operator, contract) = bootstrap_with_descriptor(&mut client, fixture.root()).await;
-    commit_workload(&mut client, &operator, 0, DELIVERED).await;
-    fail_one_allocation(&mut client, &operator).await;
+    let mut client = fixture.client(node).await;
+    commit_workload(&mut client, operator, first, DELIVERED).await;
+    fail_one_allocation(&mut client, operator).await;
     let inspector = normal_capability(
         &mut client,
-        &operator,
+        operator,
         "conversion-classes-inspector",
         vec![Permission::InspectOutbox(v1::Unit {})],
     )
@@ -439,19 +457,183 @@ async fn written_with_every_class(pinned: Pinned) -> Fixture {
 
     fs::write(&config, document).unwrap();
     let mut daemon = start(&pinned.binary(), &config);
-    let mut client = fixture.client("primary").await;
-    commit_workload(&mut client, &operator, DELIVERED, ALLOCATIONS - DELIVERED).await;
+    let mut client = fixture.client(node).await;
+    commit_workload(
+        &mut client,
+        operator,
+        first + DELIVERED,
+        ALLOCATIONS - DELIVERED,
+    )
+    .await;
     assert_eq!(
         pending_outbox(&mut client, &inspector).await,
         ALLOCATIONS - DELIVERED,
         "{pinned:?}: the later allocations' outbox intents stay pending"
     );
-    let module_hash = publish_stream_module(&mut client, &operator, &contract).await;
-    let consumer = consumer_capability(&mut client, &operator, &module_hash).await;
+    let module_hash = publish_stream_module(&mut client, operator, contract).await;
+    let consumer = consumer_capability(&mut client, operator, &module_hash).await;
     consume_acknowledge_and_retry(&mut client, &consumer, &module_hash).await;
-    retired_registration(&mut client, &operator, lineage).await;
+    retired_registration(&mut client, operator, lineage).await;
     drop(client);
     daemon.stop();
+}
+
+/// A primary store `pinned` wrote through its public API alone, holding
+/// every class CVT-009 names at once, cleanly stopped.
+async fn primary_with_every_class(pinned: Pinned) -> Fixture {
+    let fixture = Fixture::new();
+    let mut daemon = start(&pinned.binary(), &fixture.config("primary"));
+    let mut client = fixture.client("primary").await;
+    let (operator, contract) = bootstrap_with_descriptor(&mut client, fixture.root()).await;
+    drop(client);
+    daemon.stop();
+    class_workload(pinned, &fixture, "primary", &operator, &contract, 0).await;
+    fixture
+}
+
+/// Waits, bounded by a deadline, until the follower serves the budget the
+/// primary created, and so everything committed before it.
+async fn replicated(client: &mut RiffDbClient, operator: &Operator) {
+    use riffdb_types::{EntityKeyBuilder, EntityTypeId};
+    let (organization_id, fiscal_year) = workload_budget();
+    let mut key = EntityKeyBuilder::new(EntityTypeId::new(1).unwrap());
+    key.push_uuid(&organization_id).unwrap();
+    key.push_i64(fiscal_year).unwrap();
+    let key = key.finish().unwrap().into_bytes();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let found = client
+            .get_entity(
+                v1::GetEntityRequest {
+                    request_id: request_id(),
+                    contract: Some(v1::ContractSelection {
+                        selection: Some(v1::contract_selection::Selection::Active(v1::Unit {})),
+                    }),
+                    entity_type_id: 1,
+                    entity_key: key.clone(),
+                    fields: Some(v1::FieldSelection { field_ids: vec![1] }),
+                },
+                &operator.metadata,
+            )
+            .await
+            .ok()
+            .and_then(|response| response.result);
+        if matches!(found, Some(v1::get_entity_response::Result::NotFound(_))) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the follower never caught up");
+        // Bounded polling of an external process's replication, not test
+        // synchronisation.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A store `pinned` promoted through its own public live-promotion API, then
+/// given every class CVT-009 names, cleanly stopped: the primary bootstraps
+/// and deploys the budget contract; a registered follower of the same build
+/// replicates it; the primary is fenced and the follower promoted, its
+/// promotion receipt kept in its backup root. The promoted node, now a
+/// primary, runs the class workload.
+async fn promoted_with_every_class(pinned: Pinned) -> Fixture {
+    use v1::capability_permission::Permission;
+    let fixture = Fixture::new();
+    let primary_config = fixture.config("primary");
+    start(&pinned.binary(), &primary_config).stop();
+    let lineage = lineage_of(&fixture.database("primary"));
+    let mut primary = start(&pinned.binary(), &primary_config);
+    let mut client = fixture.client("primary").await;
+    let (operator, contract) = bootstrap_with_descriptor(&mut client, fixture.root()).await;
+    let replication = support::create_replication_capability(&mut client, &operator.metadata).await;
+    let fence = CallMetadata::authenticated(
+        BearerCredential::new(
+            &normal_token(
+                &mut client,
+                &operator,
+                "conversion-classes-fence",
+                vec![Permission::FenceReplicationPrimary(v1::Unit {})],
+            )
+            .await,
+        )
+        .unwrap(),
+    );
+    let target = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let registered = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: request_id(),
+                target: Some(target.clone()),
+                hold_budget_sequences: 4096,
+                expires_at_application_sequence: None,
+            },
+            &operator.metadata,
+        )
+        .await
+        .expect("register the follower");
+    let Some(v1::register_follower_response::Result::Receipt(registered)) = registered.result
+    else {
+        panic!("{pinned:?}: a registration receipt: {registered:?}");
+    };
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start_binary(&pinned.binary(), "follower", Some("follower"));
+    let mut promoting = fixture.client("follower").await;
+    replicated(&mut promoting, &operator).await;
+    let fence_operation = request_id();
+    let fenced = client
+        .fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: request_id(),
+                operation_id: fence_operation.clone(),
+                target: Some(target.clone()),
+                registration_generation: registered.registration_generation,
+            },
+            &fence,
+        )
+        .await
+        .expect("fence the primary");
+    assert!(
+        matches!(
+            fenced.result,
+            Some(v1::fence_replication_primary_response::Result::Receipt(_))
+        ),
+        "{pinned:?}: {fenced:?}"
+    );
+    drop(client);
+    let promoted = promoting
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: request_id(),
+                operation_id: request_id(),
+                fence_operation_id: fence_operation,
+                target: Some(target),
+                registration_generation: registered.registration_generation,
+                lossless_switchover: false,
+            },
+            &operator.metadata,
+        )
+        .await
+        .expect("promote the follower");
+    let receipt = promoted.receipt.expect("a promotion receipt");
+    assert_eq!(
+        receipt.history_incarnation,
+        lineage.history_incarnation() + 1,
+        "{pinned:?}"
+    );
+    drop(promoting);
+    support::stop(&mut follower);
+    primary.stop();
+
+    // The promoted store is a primary now: the operator drops its source.
+    let config = fs::read_to_string(fixture.config("follower")).unwrap();
+    let (promoted_config, _) = config
+        .split_once("\n[server.replication_source]")
+        .expect("a source section");
+    fs::write(fixture.config("follower"), format!("{promoted_config}\n")).unwrap();
+    class_workload(pinned, &fixture, "follower", &operator, &contract, 0).await;
     fixture
 }
 
@@ -474,52 +656,6 @@ fn rows<'a>(content: &'a LogicalContent, table: &str) -> &'a [(Vec<u8>, Vec<u8>)
     content
         .get(table)
         .unwrap_or_else(|| panic!("the store has no {table} table"))
-}
-
-/// Every kept table is byte-identical; the cut adds exactly one Audit row
-/// (its V2ToV3 fact) and one history row and changes no earlier one; the
-/// validated Retired registration is removed.
-fn assert_only_the_cut_changed(
-    pinned: Pinned,
-    pruned: bool,
-    prepared: &LogicalContent,
-    converted: &LogicalContent,
-) {
-    // The application frontier: the next application sequence in META.
-    let frontier = |content: &LogicalContent| {
-        rows(content, "meta")
-            .iter()
-            .find(|(key, _)| key.as_slice() == b"next_application_sequence")
-            .map(|(_, value)| value.clone())
-            .expect("the application frontier")
-    };
-    assert_eq!(
-        frontier(converted),
-        frontier(prepared),
-        "{pinned:?} pruned={pruned}"
-    );
-    for (table, before) in prepared {
-        if table == "meta" {
-            continue;
-        }
-        let after = rows(converted, table);
-        if table == AUDIT || table == HISTORY {
-            assert_eq!(
-                after.len(),
-                before.len() + 1,
-                "{pinned:?} pruned={pruned} {table}"
-            );
-            assert_eq!(
-                &after[..before.len()],
-                &before[..],
-                "{pinned:?} pruned={pruned} {table}"
-            );
-        } else if table == HOLDS {
-            assert!(after.is_empty(), "{pinned:?} pruned={pruned} {table}");
-        } else {
-            assert_eq!(after, &before[..], "{pinned:?} pruned={pruned} {table}");
-        }
-    }
 }
 
 /// Prunes `database`'s retained history with `pinned`'s own offline
@@ -547,88 +683,245 @@ fn prune(pinned: Pinned, database: &Path) {
     );
 }
 
+/// One conversion leg: the binary that wrote the store, whether that
+/// binary's offline retention pruned it, and whether it is a promoted store.
+#[derive(Clone, Copy, Debug)]
+struct Leg {
+    pinned: Pinned,
+    pruned: bool,
+    promoted: bool,
+}
+
+impl Leg {
+    /// Rows the conversion adds to `table`: the cut's `V2ToV3` Audit fact
+    /// and history row, and on a promoted store the retirement's Audit fact,
+    /// request-index row and history row
+    /// (`commit_promotion_retirement`).
+    fn added(self, table: &str) -> usize {
+        let retirement = self.promoted as usize;
+        match table {
+            AUDIT | HISTORY => 1 + retirement,
+            "audit_by_request" => retirement,
+            _ => 0,
+        }
+    }
+}
+
+/// How the conversion may change one META key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MetaChange {
+    /// Present before and after with different bytes.
+    Replaced,
+    /// Absent before, present after.
+    Added,
+    /// Present before, absent after.
+    Removed,
+}
+
+/// The META keys the cut (`commit_v2_to_v3_cut` and its receipt,
+/// `v2_to_v3_cut_receipt`, in `native_source_fresh/cut.rs`) and the
+/// promotion retirement (`commit_promotion_retirement`) write; every other
+/// META key, the application frontier and the retention watermark among
+/// them, is byte-identical.
+fn meta_allow_list() -> Vec<(&'static str, MetaChange)> {
+    use riffdb_storage_api::{
+        AuthoritativeNamespaceV1 as V1, AuthoritativeNamespaceV2 as V2,
+        AuthoritativeNamespaceV3 as V3,
+    };
+    let key = |key: Option<&'static str>| key.expect("a META namespace");
+    vec![
+        // The cut's control roots.
+        (
+            key(V1::AuthoritativeStateCatalog.metadata_key()),
+            MetaChange::Replaced,
+        ),
+        (
+            key(V1::ChangelogHistoryState.metadata_key()),
+            MetaChange::Replaced,
+        ),
+        (
+            key(V1::NextChangelogTransaction.metadata_key()),
+            MetaChange::Replaced,
+        ),
+        (
+            key(V2::ReplicationPrimaryAdmission.metadata_key()),
+            MetaChange::Replaced,
+        ),
+        // The cut receipt's mutations; the retirement advances the
+        // administration allocator again.
+        (
+            key(V1::NextAdministrationSequence.metadata_key()),
+            MetaChange::Replaced,
+        ),
+        (key(V1::RecordRegistry.metadata_key()), MetaChange::Replaced),
+        (
+            key(V3::ProjectionSourceAllocator.metadata_key()),
+            MetaChange::Added,
+        ),
+        // The stale proofs the cut (and the retirement) remove.
+        (
+            key(V1::CleanCloseLifecycle.metadata_key()),
+            MetaChange::Removed,
+        ),
+        (
+            key(V1::ValidatedPrefixCheckpoint.metadata_key()),
+            MetaChange::Removed,
+        ),
+    ]
+}
+
+fn meta(content: &LogicalContent) -> std::collections::BTreeMap<String, Vec<u8>> {
+    rows(content, "meta")
+        .iter()
+        .map(|(key, value)| (String::from_utf8(key.clone()).unwrap(), value.clone()))
+        .collect()
+}
+
+/// Every META key outside the allow-list is byte-identical, and each
+/// allowed key changed exactly as the cut and retirement write it.
+fn assert_meta_kept(leg: Leg, prepared: &LogicalContent, converted: &LogicalContent) {
+    let (before, after) = (meta(prepared), meta(converted));
+    let allowed = meta_allow_list();
+    for (key, change) in &allowed {
+        let (old, new) = (before.get(*key), after.get(*key));
+        let expected = match change {
+            MetaChange::Replaced => old.is_some() && new.is_some() && old != new,
+            MetaChange::Added => old.is_none() && new.is_some(),
+            // The pinned binary's own prune already deleted the
+            // validated-prefix checkpoint; every other removed proof is
+            // present until the cut removes it.
+            MetaChange::Removed => {
+                new.is_none()
+                    && (old.is_some()
+                        || (leg.pruned
+                            && Some(*key)
+                                == riffdb_storage_api::AuthoritativeNamespaceV1::ValidatedPrefixCheckpoint
+                                    .metadata_key()))
+            }
+        };
+        assert!(expected, "{leg:?}: META {key} is not {change:?}");
+    }
+    let keys = before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>();
+    for key in keys {
+        if allowed.iter().any(|(allowed, _)| allowed == key) {
+            continue;
+        }
+        assert_eq!(after.get(key), before.get(key), "{leg:?}: META {key}");
+    }
+}
+
+/// Every kept table is byte-identical apart from the rows the cut and the
+/// retirement add, which change no earlier row; the validated Retired
+/// registrations are removed; the tables the cut installs are empty.
+fn assert_kept(leg: Leg, prepared: &LogicalContent, converted: &LogicalContent) {
+    assert_meta_kept(leg, prepared, converted);
+    for (table, before) in prepared {
+        if table == "meta" {
+            continue;
+        }
+        let after = rows(converted, table);
+        if table == HOLDS {
+            assert!(after.is_empty(), "{leg:?} {table}");
+            continue;
+        }
+        assert_eq!(
+            after.len(),
+            before.len() + leg.added(table),
+            "{leg:?} {table}"
+        );
+        if leg.added(table) == 0 {
+            assert_eq!(after, &before[..], "{leg:?} {table}");
+        } else {
+            for row in before {
+                assert!(
+                    after.contains(row),
+                    "{leg:?} {table}: an earlier row changed"
+                );
+            }
+        }
+    }
+    for (table, after) in converted {
+        if !prepared.contains_key(table) {
+            assert!(after.is_empty(), "{leg:?}: the cut filled {table}");
+        }
+    }
+}
+
 // req: CVT-009
 /// A store each pinned binary wrote through its public API, holding entities,
 /// commits, events, an idempotency record, capabilities, an acknowledged
-/// durable consumer, outbox rows and a retired follower registration, pruned
-/// by that binary's own offline retention or not, is converted keeping every
-/// one of those rows byte-identical: the cut adds only its V2ToV3 audit fact
-/// and history row and removes only the Retired registration, and a rerun
-/// reports the same conversion and changes nothing.
+/// durable consumer with a scheduled retry, delivered and pending outbox
+/// rows and a retired follower registration, pruned by that binary's own
+/// offline retention or not, promoted through that binary's live promotion
+/// or not, is converted keeping every one of those rows, the application
+/// frontier, the retention watermark and every other META key
+/// byte-identical: the cut adds only its V2ToV3 Audit fact and history row,
+/// a promoted store's retirement only its Audit fact, request-index row and
+/// history row, the two rewrite only their named META roots, and the Retired
+/// registration is removed. A rerun reports the same conversion and changes
+/// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_conversion_keeps_every_class_each_pinned_binary_wrote() {
-    for (pinned, pruned) in [
-        (Pinned::V025, false),
-        (Pinned::V025, true),
-        (Pinned::PreviousMain, false),
-        (Pinned::PreviousMain, true),
-    ] {
-        let fixture = written_with_every_class(pinned).await;
-        let database = fixture.database("primary");
-        let config = fixture.config("primary");
-        if pruned {
-            prune(pinned, &database);
-        }
-        prepare_only(&config);
-        let prepared = logical_content(&database);
-        // Every command segment, with its events, provenance and outbox
-        // intents, is held inline in its `commits` row, none as a history
-        // stub, so the byte comparison covers those classes.
-        assert!(
-            rows(&prepared, "commits")
-                .iter()
-                .all(|(_, value)| !value.starts_with(b"RDBHST01")),
-            "{pinned:?} pruned={pruned}: a commits row is a history stub"
-        );
-        for table in KEPT_CLASSES.iter().chain(&[AUDIT, HOLDS]) {
+    for pinned in [Pinned::V025, Pinned::PreviousMain] {
+        // No promoted store is pruned: each pinned binary's own offline
+        // `riffdb retention prune` refuses a promoted store at every target
+        // up to its permissible maximum, so neither binary can write one.
+        for (pruned, promoted) in [(false, false), (true, false), (false, true)] {
+            let leg = Leg {
+                pinned,
+                pruned,
+                promoted,
+            };
+            let (fixture, node) = if promoted {
+                (promoted_with_every_class(leg.pinned).await, "follower")
+            } else {
+                (primary_with_every_class(leg.pinned).await, "primary")
+            };
+            let database = fixture.database(node);
+            let config = fixture.config(node);
+            if pruned {
+                prune(leg.pinned, &database);
+            }
+            prepare_only(&config);
+            let prepared = logical_content(&database);
+            // Every command segment, with its events, provenance and outbox
+            // intents, is held inline in its `commits` row, none as a
+            // history stub, so the byte comparison covers those classes.
             assert!(
-                !rows(&prepared, table).is_empty(),
-                "{pinned:?} pruned={pruned}: the fixture holds no {table} row"
+                rows(&prepared, "commits")
+                    .iter()
+                    .all(|(_, value)| !value.starts_with(b"RDBHST01")),
+                "{leg:?}: a commits row is a history stub"
             );
-        }
-        assert_eq!(
-            rows(&prepared, HOLDS).len(),
-            1,
-            "{pinned:?} pruned={pruned}: one retired registration"
-        );
-
-        let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
-        assert_eq!(
-            stdout(&output),
-            CONVERTED,
-            "{pinned:?} pruned={pruned}: {}",
-            stderr(&output)
-        );
-        let converted = logical_content(&database);
-        assert_only_the_cut_changed(pinned, pruned, &prepared, &converted);
-        // Pruning moves retained provenance into its own table, which the
-        // comparison above keeps byte-identical; unpruned, the segment-owned
-        // tables stay empty.
-        for table in SEGMENT_OWNED.iter().filter(|_| !pruned) {
-            assert!(
-                rows(&converted, table).is_empty(),
-                "{pinned:?} pruned={pruned} {table}"
-            );
-        }
-        for table in KEPT_CLASSES {
+            for table in KEPT_CLASSES.iter().chain(&[AUDIT, HOLDS]) {
+                assert!(
+                    !rows(&prepared, table).is_empty(),
+                    "{leg:?}: the fixture holds no {table} row"
+                );
+            }
             assert_eq!(
-                rows(&converted, table),
-                rows(&prepared, table),
-                "{pinned:?} pruned={pruned} {table}"
+                rows(&prepared, HOLDS).len(),
+                1,
+                "{leg:?}: one retired registration"
             );
-        }
 
-        let rerun = convert(Path::new(RIFFDBD), &config, &[], &[]);
-        assert_eq!(
-            stdout(&rerun),
-            CONVERTED,
-            "{pinned:?} pruned={pruned}: {}",
-            stderr(&rerun)
-        );
-        assert_eq!(
-            logical_content(&database),
-            converted,
-            "{pinned:?} pruned={pruned}"
-        );
+            let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
+            assert_eq!(stdout(&output), CONVERTED, "{leg:?}: {}", stderr(&output));
+            let converted = logical_content(&database);
+            assert_kept(leg, &prepared, &converted);
+            // Pruning moves retained provenance into its own table, which the
+            // comparison above keeps byte-identical; unpruned, the
+            // segment-owned tables stay empty.
+            for table in SEGMENT_OWNED.iter().filter(|_| !pruned) {
+                assert!(rows(&converted, table).is_empty(), "{leg:?} {table}");
+            }
+
+            let rerun = convert(Path::new(RIFFDBD), &config, &[], &[]);
+            assert_eq!(stdout(&rerun), CONVERTED, "{leg:?}: {}", stderr(&rerun));
+            assert_eq!(logical_content(&database), converted, "{leg:?}");
+        }
     }
 }

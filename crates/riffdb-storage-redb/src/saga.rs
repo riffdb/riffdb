@@ -418,7 +418,7 @@ fn build_saga_memory_state(
     if format == SagaRowFormatV1::V2 {
         return refuse_saga_log(&wal_path).map(|()| state);
     }
-    for saga in read_legacy_saga_log(database_path)? {
+    visit_legacy_saga_log(database_path, |saga| {
         if saga.row_format() != format {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
@@ -429,59 +429,70 @@ fn build_saga_memory_state(
         {
             state.upsert(saga);
         }
-    }
+        Ok(())
+    })?;
     Ok(state)
 }
 
-/// Reads every saga frame of the `.sagalog` beside `database_path`, in log
-/// order, or nothing when there is none. No release writes the log; a
-/// catalog V2 store folds it over its rows, and the offline conversion folds
-/// it and deletes it (`ADR-0381` decision 11).
-pub(crate) fn read_legacy_saga_log(
+/// Visits every saga frame of the `.sagalog` beside `database_path`, in log
+/// order, or none when there is none. The file is read one frame at a time,
+/// so at most one frame payload (`MAX_SAGA_WAL_FRAME_PAYLOAD_BYTES`) is held.
+/// No release writes the log; a catalog V2 store folds it over its rows, and
+/// the offline conversion folds it and deletes it (`ADR-0381` decision 11).
+pub(crate) fn visit_legacy_saga_log(
     database_path: &Path,
-) -> Result<Vec<StoredSagaInstanceV2>, StorageError> {
-    let bytes = match std::fs::read(saga_wal_path(database_path)) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+    mut visit: impl FnMut(StoredSagaInstanceV2) -> Result<(), StorageError>,
+) -> Result<(), StorageError> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(saga_wal_path(database_path)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     };
-    let mut sagas = Vec::new();
-    let mut offset = 0usize;
-    while offset + SAGA_WAL_HEADER_BYTES <= bytes.len() {
-        if bytes[offset..offset + 8] != SAGA_WAL_MAGIC {
+    let mut reader = std::io::BufReader::new(file);
+    // Fills `buffer`, or reports a torn trailing write at EOF after an
+    // unclean crash, which ends the log.
+    let mut fill = |buffer: &mut [u8]| -> Result<bool, StorageError> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match reader.read(&mut buffer[filled..]) {
+                Ok(0) => return Ok(false),
+                Ok(read) => filled += read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+            }
+        }
+        Ok(true)
+    };
+    let mut header = [0u8; SAGA_WAL_HEADER_BYTES];
+    let mut payload = Vec::new();
+    while fill(&mut header)? {
+        if header[..8] != SAGA_WAL_MAGIC {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
-        let len = u32::from_le_bytes([
-            bytes[offset + 8],
-            bytes[offset + 9],
-            bytes[offset + 10],
-            bytes[offset + 11],
-        ]) as usize;
+        let len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
         if len > MAX_SAGA_WAL_FRAME_PAYLOAD_BYTES {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
-        let frame_end = offset + SAGA_WAL_HEADER_BYTES + len;
-        if frame_end > bytes.len() {
-            // Torn trailing write at EOF after an unclean crash.
+        payload.clear();
+        payload.resize(len, 0);
+        if !fill(&mut payload)? {
             break;
         }
-        let expected_hash = &bytes[offset + 12..offset + SAGA_WAL_HEADER_BYTES];
-        let payload = &bytes[offset + SAGA_WAL_HEADER_BYTES..frame_end];
-        let actual_hash = hash(HashDomain::CanonicalValue, payload);
-        if actual_hash.as_bytes() != expected_hash {
+        let actual_hash = hash(HashDomain::CanonicalValue, &payload);
+        if actual_hash.as_bytes() != &header[12..SAGA_WAL_HEADER_BYTES] {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
-        let campaign = decode_application_installation_campaign_v1(payload)?
+        let campaign = decode_application_installation_campaign_v1(&payload)?
             .into_parts()
             .0;
-        let Some(saga) = decode_saga_row_if_present(campaign.campaign_id().as_bytes(), payload)?
+        let Some(saga) = decode_saga_row_if_present(campaign.campaign_id().as_bytes(), &payload)?
         else {
             return Err(storage_error(StorageErrorKind::CorruptData));
         };
-        sagas.push(saga);
-        offset = frame_end;
+        visit(saga)?;
     }
-    Ok(sagas)
+    Ok(())
 }
 
 enum SagaWriteRequest {

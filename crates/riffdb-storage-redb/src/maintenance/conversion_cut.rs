@@ -113,18 +113,20 @@ impl ConversionStoreV1<'_> {
                 return Err(storage_error(StorageErrorKind::IncompatibleFormat));
             }
         }
-        // The legacy log's newest revision of each saga it holds. No release
-        // writes the log, so it is bounded by the file an earlier build left.
+        // The legacy log's newest revision of each saga it holds, read one
+        // frame at a time. No release writes the log, so the fold holds at
+        // most one revision per saga of the file an earlier build left.
         let mut logged: std::collections::BTreeMap<_, riffdb_types::StoredSagaInstanceV2> =
             std::collections::BTreeMap::new();
-        for saga in crate::saga::read_legacy_saga_log(&self.database)? {
+        crate::saga::visit_legacy_saga_log(&self.database, |saga| {
             if logged
                 .get(&saga.saga_id())
                 .is_none_or(|kept| kept.revision() < saga.revision())
             {
                 logged.insert(saga.saga_id(), saga);
             }
-        }
+            Ok(())
+        })?;
         let mut converted = 0u64;
         // The table in key order, resumed after the last key read.
         let mut after: Option<Vec<u8>> = None;

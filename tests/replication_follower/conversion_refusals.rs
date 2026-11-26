@@ -76,6 +76,34 @@ fn host(config: &Path, arguments: &[&OsStr]) -> std::process::Output {
     convert(Path::new(RIFFDBD), config, &all, &[])
 }
 
+/// Both pinned binaries, started as the follower configuration requires,
+/// refuse the promoted store at start-up as an incompatible format, and no
+/// row changes. The previous main build refuses either at its durable-format
+/// preflight or, earlier, when its maintenance owner reconciles the
+/// converted promotion ledger.
+fn assert_refused_by_pinned_binaries(config: &Path, database: &Path) {
+    for pinned in [Pinned::V025, Pinned::PreviousMain] {
+        let content = repaired_logical_content(database);
+        let text = super::previous_binaries::start_refused_with(
+            &pinned.binary(),
+            config,
+            &["--mode", "follower"],
+        );
+        assert!(
+            text.contains("RDB-LOG-0004") && !text.contains("RDB-CONFIG-0001"),
+            "{pinned:?}: {text}"
+        );
+        if pinned == Pinned::PreviousMain {
+            assert!(
+                text.contains("RDB-FORMAT-0101")
+                    || text.contains("\"class\":\"IncompatibleFormat\""),
+                "{pinned:?}: {text}"
+            );
+        }
+        assert!(repaired_logical_content(database) == content, "{pinned:?}");
+    }
+}
+
 fn dry_run(config: &Path, extra: &[&OsStr]) -> String {
     let scratch = tempfile::tempdir().unwrap();
     let mut arguments = vec![OsStr::new("--dry-run"), scratch.path().as_os_str()];
@@ -484,21 +512,52 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
     let acknowledgement = fixture
         .root()
         .join("follower-backups/.maintenance/promotion-receipt-loss-acknowledgement.v1");
-    let output = convert(
-        Path::new(RIFFDBD),
-        &fixture.config("follower"),
-        &[accept, OsStr::new("--mode"), OsStr::new("follower")],
-        &[("RIFFDB_PROMOTION_RETIREMENT_CRASH_EDGE", "committed")],
-    );
-    assert!(
-        !output.status.success() && stdout(&output).is_empty(),
-        "{}",
-        stderr(&output)
-    );
-    assert!(!acknowledgement.exists());
+    // The abort hooks exist only in test-fixture builds.
+    #[cfg(feature = "test-fixtures")]
+    {
+        let output = convert(
+            Path::new(RIFFDBD),
+            &fixture.config("follower"),
+            &[accept, OsStr::new("--mode"), OsStr::new("follower")],
+            &[("RIFFDB_PROMOTION_RETIREMENT_CRASH_EDGE", "committed")],
+        );
+        assert!(
+            !output.status.success() && stdout(&output).is_empty(),
+            "{}",
+            stderr(&output)
+        );
+        assert!(!acknowledgement.exists());
+        assert_refused_by_pinned_binaries(
+            &fixture.config("follower"),
+            &fixture.database("follower"),
+        );
+    }
     assert_converted(&host(&fixture.config("follower"), &[accept]));
     let acknowledged = fs::read(&acknowledgement).unwrap();
     assert_eq!(&acknowledged[..9], b"RIFF_PRA1");
+    // A rerun cut at the host's last edge, after the retirement and its
+    // acknowledgement, leaves a store both pinned binaries refuse.
+    #[cfg(feature = "test-fixtures")]
+    {
+        let output = convert(
+            Path::new(env!("CARGO_BIN_EXE_riffdbd-storage-conversion-fixture")),
+            &fixture.config("follower"),
+            &[OsStr::new("--mode"), OsStr::new("follower")],
+            &[
+                ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+                ("RIFFDB_TEST_CONVERSION_CUT", "promotion-retired"),
+            ],
+        );
+        assert!(
+            !output.status.success() && stdout(&output).is_empty(),
+            "{}",
+            stderr(&output)
+        );
+        assert_refused_by_pinned_binaries(
+            &fixture.config("follower"),
+            &fixture.database("follower"),
+        );
+    }
     // The real run retired the promotion as the dry run predicted, and a
     // rerun of the converted store, which no longer needs the acceptance,
     // finds the same retirement and acknowledgement and changes nothing.

@@ -454,9 +454,17 @@ impl Run<'_> {
                     {
                         // Decision 10 (iv): a rerun on a catalog V2 store
                         // restores the saved markers and repeats (i) to (iii).
-                        store
-                            .restore_conversion_marker(&edge)
-                            .map_err(|error| unprepared("marker_restore", error))?;
+                        // The restore is several file steps, so a failure
+                        // part-way leaves the fence or a raised marker: the
+                        // store stays partly converted until a rerun.
+                        store.restore_conversion_marker(&edge).map_err(|error| {
+                            self.interrupted(
+                                "marker_restore",
+                                CATALOG_CONVERSION,
+                                fault(&error),
+                                false,
+                            )
+                        })?;
                         edge("restored");
                         inventory = decide_inventory(store.database_path()).map_err(|refusal| {
                             self.refused("format", refusal, None, RefusedStore::Unchanged)

@@ -386,7 +386,8 @@ directory) exits with status 2. A stop during preparation or validation reads
 changed ...`, and the same command completes it. A stop from the marker
 change on, including a rerun that cannot yet read the cut store, reads
 `... the store is partly converted: run the same command again to complete
-it`, and names its phase, for example `marker` or `validate_converted`.
+it`, and names its phase, for example `marker`, `marker_restore` or
+`validate_converted`.
 
 Run the host only while every daemon of the node is stopped. A daemon that
 is starting reconciles a pending follower attachment intent (reading the

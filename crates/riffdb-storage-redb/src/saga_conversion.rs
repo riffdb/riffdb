@@ -177,14 +177,15 @@ pub fn read_sagas_for_conversion(
             sagas.insert(saga.saga_id(), saga);
         }
     }
-    for logged in crate::saga::read_legacy_saga_log(database_path)? {
+    crate::saga::visit_legacy_saga_log(database_path, |logged| {
         if sagas
             .get(&logged.saga_id())
             .is_none_or(|row| row.revision() < logged.revision())
         {
             sagas.insert(logged.saga_id(), logged);
         }
-    }
+        Ok(())
+    })?;
     Ok(sagas)
 }
 

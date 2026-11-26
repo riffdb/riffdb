@@ -170,10 +170,17 @@ const OUTPUT_LIMIT: usize = 256 * 1024;
 /// Starts `binary` with `config` and expects it to refuse the store: it exits
 /// unsuccessfully without a readiness line. Returns its diagnostics.
 pub(crate) fn start_refused(binary: &Path, config: &Path) -> String {
+    start_refused_with(binary, config, &[])
+}
+
+/// [`start_refused`] with extra start arguments, such as `--mode follower`
+/// for a configuration that names a replication source.
+pub(crate) fn start_refused_with(binary: &Path, config: &Path, arguments: &[&str]) -> String {
     let mut child = Command::new(binary)
         .env_clear()
         .arg("--config")
         .arg(config)
+        .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
