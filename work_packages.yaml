@@ -39761,6 +39761,21 @@ work_packages:
       retired_promotion tests passing; fixtures/catalog-v3-leg/pending.txt is unchanged.
       check-adr-obligations, check-requirement-coverage and the MCP interface checkpoint
       pass.
+      Review fixes. a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
+      (real riffdbd, V3 leg) failed RED on the unpatched code with InternalDefect at the
+      acknowledgement after a runtime ledger restore. GREEN, it proves the restore reported
+      receipt_present with readiness up; a custody failure (0755 directory) and a
+      contradictory receipt each returned the typed refusal with nothing written, readiness
+      and the finding unchanged, and Started/Failed audit rows; the retry then acknowledged;
+      concurrent acknowledgements had exactly one writer; and a replayed request ID was
+      refused with storage_unavailable and no new row. Service unit tests prove the
+      OutcomeUncertain audit and outcome_unknown result for a stopped owner and for
+      cancellation after acceptance. On the fixed code, ./scripts/acceptance --wp WP-995
+      --base 6e21e0f9 passes 16 of 21 steps. nextest runs 8495 tests and 8494 pass, the
+      failure being zero_downtime_evolution campaign 3 (missing tsc). check-generated,
+      check-sdk-runtimes and handbook check fail only on Node 26 or the missing tsc, and
+      check-container-startup needs release binaries. ./scripts/check-catalog-v3-leg runs
+      8678 tests and all pass; its only unlisted pending failure is campaign 3 (missing tsc).
     decisions_taken:
     - The builder widened allowed_paths by one file,
       examples/ticketdesk/src/lifecycle_workload/native_observer.rs, because the new proto3
@@ -39771,9 +39786,36 @@ work_packages:
       owner holds the last retired ledger join taken at start; health reads it and the
       acknowledgement updates it.
     - The runtime acknowledgement re-takes that ledger join before writing, so a
-      contradictory receipt or another attempt planted after start refuses. The service maps
-      that refusal to LowerIntegrity (InternalDefect, readiness withdrawn), matching the
-      refused start it predicts; an acknowledgement never lifts it.
+      contradictory receipt or another attempt planted after start refuses. Review reversed
+      the first build, which mapped that refusal to LowerIntegrity and withdrew readiness,
+      because decision 11 says the finding never lowers readiness and no accepted text lets an
+      operator command withdraw it at runtime. The refusal is now the typed response outcome
+      PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_REFUSED_LEDGER_CONFLICT (CLI error code
+      receipt_ledger_conflict), audited Started then Failed, with nothing written and
+      readiness and the finding cell unchanged; the next start applies SPEC 13.5's
+      contradictory-receipt rule.
+    - The refusal is a closed outcome inside the response, as FollowerAdministrationRefusal
+      and PrimaryFenceRefusal are, not a new PublicErrorKind. The public error model has no
+      reason-carrying FailedPrecondition kind, and adding one would change error.proto and
+      every SDK's error mapping, a public-surface change outside this package.
+    - A failed re-join never touches the finding cell, so the finding survives and a retry
+      can acknowledge. A transient failure (Unavailable, CommitStatusUnknown) also keeps the
+      earlier reconciled promotion, so maintenance continues; a definite refusal still
+      revokes the owner's in-memory join as WP-952's
+      retired_join_refuses_a_contradictory_receipt_and_revokes_the_join requires, until a
+      join succeeds again, which the retry can now do without a restart. The runtime effect
+      of that revocation on maintenance is not separately proven at the boundary.
+    - A ledger directory absent at open and restored while the daemon runs is adopted into
+      custody by the acknowledgement after its owner-only permissions are verified; a
+      directory that fails that check is a refusal, and adoption is released if the join
+      then fails.
+    - After the owner accepts the work, a stopped driver, cancellation or deadline is audited
+      OutcomeUncertain and reported outcome_unknown, as the primary fence does; a terminal
+      audit append failing after submission also reports outcome_unknown.
+    - Two concurrent acknowledgements serialize on the exclusive maintenance owner; one
+      writes, and the other reports already_acknowledged or, when the owner is busy,
+      storage_unavailable with nothing written. Reusing a request ID is refused by the
+      service audit start with storage_unavailable and no new row.
     - MAX_AUTHENTICATED_HEALTH_COMPONENTS rises from 7 to 8 so every component kind can be
       reported at once.
     - The operation is global-only with an all-partition constraint and empty audit
