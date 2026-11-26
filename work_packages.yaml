@@ -40104,6 +40104,60 @@ work_packages:
   human_review_triggers:
   - The role-state file format changes.
   - A valid single-daemon layout, including Helm StatefulSets, is refused.
+  closure:
+    status: complete
+    completed_at: '2026-11-26'
+    requirements_satisfied: []
+    evidence: RED then GREEN at the public boundary on both catalog legs in
+      tests/replication_follower/data_directory.rs (real riffdbd processes, tagged REP-011).
+      second_daemon_over_an_owned_data_directory_is_refused_and_writes_nothing starts a second
+      daemon over a running primary's data directory; role_state_copied_from_another_store_is_refused_and_changes_nothing
+      copies a live-promoted follower's role state beside another stopped, populated primary.
+      On the unpatched code both reached riffdbd-ready-v1 on the default leg and on the V3 leg
+      (the production change set aside, tests unchanged). GREEN, the second daemon is refused
+      with RDB-CONFIG-0001 and test evidence kind=config reason=data_directory_in_use, writes no
+      store, journal, role-state, backup or projection file, and the first daemon keeps serving,
+      stops cleanly and restarts; the copied role state is refused with
+      reason=role_state_of_another_store, the data directory is byte-for-byte unchanged, and the
+      start succeeds once the copied file is removed. The storage unit test
+      store_identity_probe_reads_journal_then_sealing_extent_then_clean_engine proves the
+      identity probe on the live journal, the sealing extent and a journal-less engine.
+      GREEN on both legs, replication_follower (59 default, 67 V3), conversion_intake 13,
+      storage_conversion_host 11, online_migration_cutover_matrix 28, storage_scrub 1, and
+      zero_downtime_evolution campaigns 2, 4 and 5; default leg also campaign 1,
+      replication_archive_restore, the riffdb-server library and the riffdbd restart,
+      configuration, composition and recovery targets, and riffdb-cli online_format_upgrade and
+      public_process. ./scripts/acceptance --wp WP-997 --base 32c0847bb passes 6 of 10 steps
+      (allowed paths, fmt, clippy over 15 crates, file-size guard, panic allowances, Helm
+      render). nextest runs 5508 tests and 5506 pass, the failures being
+      zero_downtime_evolution campaign 3 (missing tsc) and writer_fail_fast, which passed 5 of
+      5 runs in isolation and uses one daemon in its own scratch directory; check-generated
+      fails only its Node 26 `as const` step and the missing tsc, handbook check only the
+      missing tsc, and check-container-startup needs release binaries.
+    decisions_taken:
+    - Ownership is a non-blocking exclusive flock on the data directory itself, taken before
+      logging, attachment-intent reconciliation or any store open and held for the process
+      lifetime. owner.lock is not reused because it lives under backup_root, which differed
+      between the two daemons in the broken drill; the lock primitive is the same.
+    - The process records each owned directory by device and inode, so several databases of one
+      daemon may share a directory, and online inventory reload claims and verifies added
+      databases before provisioning them.
+    - The role-state format is unchanged. Every variant already records database_id, which is
+      compared with the store's identity read by probe_store_database_id from the live journal
+      header, then the sealing extent, then a read-only engine open for journal-less stores
+      after the crash repair any open performs, recorded so the store's own open reports it.
+    - A role state with no database file beside it, or whose store identity cannot be read, is
+      refused. No flag bypasses either check.
+    - The refusals are ServerConfigError::DataDirectoryInUse and RoleStateOfAnotherStore under
+      RDB-CONFIG-0001, with closed test-fixture reasons.
+    - The replication follower fixture now gives each node its own data directory;
+      with_shared_directory remains only for the refusal test. Tests that ran two daemons over
+      one directory were moved to per-daemon directories.
+    - The storage conversion host (--convert-storage) does not take the directory lock; owner.lock
+      still guards it.
+    - A peer replica's role state carries the same database_id as its primary, so a role state
+      copied between replicas of one database is not detected. Closing that needs a per-store
+      instance identity in the role state, which changes the format and needs a record.
 - id: WP-998
   name: Remove the storage conversion, upgrade tools and pinned earlier binaries
   tier: guarantee
