@@ -99,13 +99,17 @@ fn refused(receipt: &AuthoritativeTransactionV3, chain: ChangelogHistoryStateV3)
 
 // req: REP-005
 #[test]
-fn a_fence_receipt_is_its_records_canonical_receipt_of_the_chains_incarnation() {
+fn a_fence_receipt_is_its_records_canonical_receipt_of_the_chains_lineage() {
     let fenced = lineage(3, 2);
     let record = fence(fenced);
     let receipt = canonical_receipt(&record).unwrap();
     validate_retained_fence_receipt(&receipt, chain(fenced)).expect("the fence's own lineage");
-    validate_retained_fence_receipt(&receipt, chain(lineage(3, 3)))
-        .expect("a later epoch of the same incarnation: a predecessor leadership era");
+    // ADR-0397 decision 4: every lineage change re-anchors the chain, so a
+    // fence of an earlier epoch of the same incarnation is never retained.
+    assert!(
+        refused(&receipt, chain(lineage(3, 3))),
+        "a fence of an earlier epoch"
+    );
     assert!(
         refused(&receipt, chain(lineage(3, 1))),
         "a fence of a future epoch"
@@ -289,4 +293,76 @@ fn both_retained_walks_meet_and_refuse_each_planted_fence_attribution_receipt() 
         };
         assert_eq!(walks(&path), expected, "{plant:?}");
     }
+}
+
+/// The shared retained-chain walker alone, without the audit census: the walk
+/// the fence transaction runs over its predecessor chain.
+#[cfg(feature = "test-fixtures")]
+fn walker_only(path: &std::path::Path) -> Result<(), StorageErrorKind> {
+    use redb::ReadableDatabase;
+    let database = redb::Database::open(path).unwrap();
+    let read = database.begin_read().unwrap();
+    let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)
+        .unwrap()
+        .unwrap();
+    let receipts = read
+        .open_table(crate::changelog_v3_activation::HISTORY)
+        .unwrap();
+    let holds = read
+        .open_table(crate::changelog_v3_activation::SOURCE_HOLDS)
+        .unwrap();
+    crate::changelog_v3_roots::validate_retained_rows(history, &receipts, &holds)
+        .map_err(|error| error.kind())
+}
+
+/// ADR-0397's plants, each one fence receipt at the tail of a genuine store,
+/// are refused by the shared walker alone, by the complete walk and by the
+/// paged walk in both of its forms; the genuine stores pass all of them.
+#[cfg(feature = "test-fixtures")]
+// req: REP-005
+#[test]
+fn every_retained_walk_refuses_a_second_or_foreign_lineage_fence() {
+    use crate::PrimaryFenceLineagePlantFixture as Plant;
+    let mut outcomes = Vec::new();
+    for (promoted, plant) in [
+        (false, Plant::None),
+        (true, Plant::None),
+        (false, Plant::SecondOwnLineageFence),
+        (true, Plant::EarlierEpochFence),
+        (true, Plant::EarlierIncarnationFence),
+    ] {
+        let scope = crate::test_path::ScopedDirectory::new("primary-fence-lineage-walks");
+        let path = if promoted {
+            let directory = scope.join("promoted");
+            std::fs::create_dir_all(&directory).unwrap();
+            crate::promoted_source_fixture(&directory).unwrap()
+        } else {
+            let path = scope.join("db.redb");
+            crate::fenced_former_primary_fixture(&path).unwrap();
+            path
+        };
+        crate::plant_primary_fence_lineage_fixture(&path, plant).unwrap();
+        let expected = if plant == Plant::None {
+            (Ok(true), Ok(()))
+        } else {
+            (
+                Err(StorageErrorKind::CorruptData),
+                Err(StorageErrorKind::CorruptData),
+            )
+        };
+        let walker = walker_only(&path);
+        let walked = walks(&path);
+        let matched = walked == expected
+            && walker
+                == if plant == Plant::None {
+                    Ok(())
+                } else {
+                    Err(StorageErrorKind::CorruptData)
+                };
+        outcomes.push((plant, matched, walker, walked));
+    }
+    assert!(
+        outcomes.iter().all(|(_, matched, _, _)| *matched),
+        "(plant, as expected, walker, (complete, paged)): {outcomes:#?}"
+    );
 }

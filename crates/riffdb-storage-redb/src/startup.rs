@@ -1844,6 +1844,22 @@ impl RedbStructuralEvidenceSession {
         Ok(validation)
     }
 
+    /// Test fixture: the start-up catalog validation, requiring readiness, so
+    /// a fixture outside this catalog adapter can complete a source open.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn ready_catalog_history_fixture(
+        &mut self,
+    ) -> Result<RedbHistoricalEvidenceEnd, StorageError> {
+        let (outcome, historical_end) = self
+            .validate_startup_catalog_history()
+            .map_err(|_| invariant())?
+            .into_parts();
+        if !matches!(outcome, CatalogHistoryOutcome::Ready(_)) {
+            return Err(invariant());
+        }
+        Ok(historical_end)
+    }
+
     fn registry_completion_proof(
         &self,
     ) -> Result<Option<CompleteRegistryValidation>, StorageError> {

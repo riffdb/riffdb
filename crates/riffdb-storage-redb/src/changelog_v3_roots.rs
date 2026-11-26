@@ -559,9 +559,15 @@ pub(crate) fn validate_retained_rows(
 
 /// The closed-shape checks of one retained walk, made for each receipt under a
 /// closed attribution as the walk meets it, at constant work per receipt.
+///
+/// The fence rule and the retirement rule are separate state (ADR-0397
+/// decision 3): a chain may hold its lineage's retirement and then its fence.
 #[derive(Default)]
 pub(crate) struct ClosedReceiptShapes {
     retirements: RetirementLineages,
+    /// Whether this walk has met a `PrimaryFence` receipt: a retained chain
+    /// holds at most one (ADR-0397 decisions 1 and 2).
+    fence_seen: bool,
 }
 
 impl ClosedReceiptShapes {
@@ -582,6 +588,9 @@ impl ClosedReceiptShapes {
             .receipt(summary.binding().sequence, None)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
         if attribution == A::PrimaryFence {
+            if std::mem::replace(&mut self.fence_seen, true) {
+                return Err(storage_error(StorageErrorKind::CorruptData));
+            }
             return crate::primary_fence_write::state::validate_retained_fence_receipt(
                 &receipt, history,
             );

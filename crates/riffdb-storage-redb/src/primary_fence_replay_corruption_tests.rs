@@ -244,7 +244,11 @@ fn fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evi
             // A fence receipt that is not its record's canonical receipt is
             // refused by the retained walk itself (WP-996), before replay.
             assert_chain_refused(&database);
-        } else if case >= 8 {
+        } else if case == 8 {
+            // A second fence in the same retained chain is refused by the
+            // retained walk itself (ADR-0397 decision 1), before replay.
+            assert_chain_refused(&database);
+        } else if case > 9 {
             assert_chain_and_registration(&database);
         }
         let before = snapshot(&database);

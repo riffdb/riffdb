@@ -279,12 +279,13 @@ pub(crate) fn validate_fence_receipt_with_admission(
 /// The closed shape of a receipt under the `PrimaryFence` attribution (WP-996),
 /// checked for every such retained receipt as the retained walk meets it,
 /// whether or not the audit census reaches a fence row: its one Audit put
-/// decodes as a fence of the retained chain's database and incarnation at no
-/// later epoch than the chain's, and the receipt is exactly that fence's
-/// canonical receipt (ADR-0260 decision 2), every mutation and preimage
-/// included. The only writer is the closed fence transaction, which commits a
-/// fence only in its own lineage, so an earlier epoch is a retained earlier
-/// leadership era and no fence is rebound into another incarnation.
+/// decodes as a fence of exactly the retained chain's database, incarnation
+/// and leadership epoch (ADR-0397 decision 4), and the receipt is exactly that
+/// fence's canonical receipt (ADR-0260 decision 2), every mutation and
+/// preimage included. The only writer is the closed fence transaction, which
+/// commits a fence only in its own lineage, and every lineage change
+/// re-anchors the chain, so no valid chain holds another lineage's fence. The
+/// walker refuses a second fence in the same chain.
 pub(crate) fn validate_retained_fence_receipt(
     receipt: &AuthoritativeTransactionV3,
     retained: ChangelogHistoryStateV3,
@@ -307,7 +308,7 @@ pub(crate) fn validate_retained_fence_receipt(
     let chain = retained.lineage();
     if lineage.database_id() != chain.database_id()
         || lineage.history_incarnation() != chain.history_incarnation()
-        || lineage.leadership_epoch() > chain.leadership_epoch()
+        || lineage.leadership_epoch() != chain.leadership_epoch()
     {
         return Err(corrupt());
     }
