@@ -475,7 +475,9 @@ fn minting_fact_named_by(
 }
 
 /// SHA-256 over one complete canonical stored envelope, the digest a
-/// minting-fact or original-origin reference names.
+/// minting-fact or original-origin reference names. Only the switchover
+/// forgery fixture computes one here; production derives it in its owner.
+#[cfg(feature = "test-fixtures")]
 pub(crate) fn canonical_envelope_digest(encoded: &[u8]) -> [u8; 32] {
     Sha256::digest(encoded).into()
 }
