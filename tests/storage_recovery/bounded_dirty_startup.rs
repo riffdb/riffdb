@@ -1,7 +1,6 @@
 //! ADR-0182 bounded dirty startup proofs over the shared recovery fixtures.
 use super::*;
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-004, REC-005, PERF-019
 /// OBL-0182-1 proof (ADR-0182 Decision 1). A startup without a valid
 /// clean-close certificate reaches readiness through journal-suffix recovery
@@ -86,18 +85,11 @@ fn dirty_startup_reaches_readiness_without_a_population_walk() {
             .expect("activate probe ports")
     }
 
-    // Both source catalogs: V2 (every new database, ADR-0260) and V1.
-    for v1 in [false, true] {
-        let path = TestDatabasePath::new(if v1 {
-            "dirty-bounded-readiness-v1"
-        } else {
-            "dirty-bounded-readiness-v2"
-        });
-        if v1 {
-            prepare_v1_command_database(&path.0);
-        } else {
-            prepare_command_database(&path.0);
-        }
+    // The current source catalog only: this release refuses every pre-V3 store
+    // (ADR-0399), so the former V1-catalog arm has no store to open.
+    {
+        let path = TestDatabasePath::new("dirty-bounded-readiness-v3");
+        prepare_command_database(&path.0);
         // Give the database a real population beyond the fixture command: entity
         // rows, index rows, events, provenance, audit, and idempotency rows that
         // the old complete path would have enumerated before readiness.

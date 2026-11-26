@@ -1254,9 +1254,7 @@ fn catalog_principal() -> AuditPrincipalV1 {
 
 #[path = "catalog_fixture_setup.rs"]
 mod catalog_fixture_setup;
-use catalog_fixture_setup::{
-    prepare_command_database, prepare_legacy_clean_start_fixture, prepare_v1_command_database,
-};
+use catalog_fixture_setup::prepare_command_database;
 
 fn protected_event_capability_intent() -> CapabilityBootstrapIntentV1 {
     let capability_id =
@@ -2717,14 +2715,12 @@ fn multiple_deferred_subgroups_publish_together_in_sequence_order() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, OUT-002, TXN-042, REC-004, PERF-019
 #[test]
 fn cold_fresh_database_publications_complete_without_history_scans() {
     const PUBLICATIONS: u64 = 288;
 
     let path = TestDatabasePath::new("fresh-locator-no-history-scans");
-    prepare_legacy_clean_start_fixture(&path.0);
     prepare_command_database(&path.0);
     let prepared = open_operational(RedbStore::open(&path.0).expect("validate fresh database"));
     let _clean = prepared.complete_graceful_close();
@@ -5135,6 +5131,21 @@ fn startup_path_observation(path: &Path) -> (bool, bool) {
     )
 }
 
+/// Why the clean-close certificate on `path` did not admit the fast path.
+///
+/// Every source this release opens declares an admission-governed catalog, so
+/// a verified CLEAN record still declines at `bounded_roots_unavailable` and
+/// startup takes the bounded dirty path. The reason therefore discriminates a
+/// DIRTY lifecycle (`state_not_clean`) from an intact CLEAN one, which
+/// `clean_close_fast_path` alone no longer does.
+fn startup_clean_close_decline(path: &Path) -> Option<&'static str> {
+    RedbStore::open(path)
+        .expect("open for clean-close decline observation")
+        .begin_structural_evidence(startup_inputs())
+        .expect("begin clean-close decline observation")
+        .clean_close_declined_reason()
+}
+
 /// Deletes the first row of one raw byte-keyed table.
 fn delete_first_raw_row(path: &Path, table: TableDefinition<&[u8], &[u8]>) {
     let database = Database::create(path).expect("open for row deletion");
@@ -5277,7 +5288,6 @@ fn durable_locators_are_written_without_populating_the_counted_tables() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// ADR-0244's central guarantee: a durably committed command is recognised as
 /// already admitted after a bounded startup by completing its captured
 /// background command-derived index before admission proceeds.
@@ -5285,7 +5295,6 @@ fn durable_locators_are_written_without_populating_the_counted_tables() {
 // req: REC-004
 fn a_committed_command_is_still_recognised_with_the_population_index_dormant() {
     let path = TestDatabasePath::new("locator-admission-dormant");
-    prepare_legacy_clean_start_fixture(&path.0);
     let (fixture, _) = prepare_committed_command_database(&path.0);
 
     // Certify a clean close so the next open takes the bounded path.
@@ -5338,13 +5347,11 @@ fn a_committed_command_is_still_recognised_with_the_population_index_dormant() {
     assert_eq!(ports.transient_index_commit_rows(), 0);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A write on a bounded (index-dormant) start must validate the administration
 /// tail against the command-owned audit record the AUDIT row locates.
 #[test]
 fn a_write_after_a_bounded_start_validates_the_command_owned_audit_tail() {
     let path = TestDatabasePath::new("locator-audit-tail-bounded");
-    prepare_legacy_clean_start_fixture(&path.0);
     let _ = prepare_committed_command_database(&path.0);
 
     let ports =
@@ -5371,12 +5378,10 @@ fn a_write_after_a_bounded_start_validates_the_command_owned_audit_tail() {
         .expect("a bounded start must resolve the command-owned audit tail, not report corruption");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A locator that does not decode fails closed, never absent.
 #[test]
 fn an_undecodable_idempotency_locator_fails_closed() {
     let path = TestDatabasePath::new("locator-undecodable");
-    prepare_legacy_clean_start_fixture(&path.0);
     let (fixture, _) = prepare_committed_command_database(&path.0);
     let second = command_fixture_at(2);
     insert_raw_row(
@@ -5397,12 +5402,10 @@ fn an_undecodable_idempotency_locator_fails_closed() {
     let _ = fixture;
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A locator naming a segment that does not contain the key fails closed.
 #[test]
 fn an_idempotency_locator_naming_the_wrong_segment_fails_closed() {
     let path = TestDatabasePath::new("locator-wrong-segment");
-    prepare_legacy_clean_start_fixture(&path.0);
     let _ = prepare_committed_command_database(&path.0);
     let second = command_fixture_at(2);
     // Sequence 9_999 has no segment at all, so nothing owns the key.
@@ -5429,12 +5432,10 @@ fn an_idempotency_locator_naming_the_wrong_segment_fails_closed() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, OUT-002, TXN-042, REC-004
 #[test]
 fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
     let path = TestDatabasePath::new("adr-0244-missing-or-mismatched-locator");
-    prepare_legacy_clean_start_fixture(&path.0);
     let (first, second) = prepare_two_command_database(&path.0);
 
     // 1. Bounded open performs no synchronous population construction. Complete
@@ -5550,12 +5551,10 @@ fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: OUT-001, OUT-002, TXN-042
 #[test]
 fn fresh_locator_miss_preserves_prior_identity_and_rejects_malformed_locators() {
     let prior_path = TestDatabasePath::new("fresh-locator-prior-identity");
-    prepare_legacy_clean_start_fixture(&prior_path.0);
     let (first, second) = prepare_two_command_database(&prior_path.0);
     let ports = open_operational_completed_fixture(
         RedbStore::open(&prior_path.0).expect("reopen two-command store"),
@@ -5582,7 +5581,6 @@ fn fresh_locator_miss_preserves_prior_identity_and_rejects_malformed_locators() 
     }
 
     let malformed_path = TestDatabasePath::new("fresh-locator-malformed-row");
-    prepare_legacy_clean_start_fixture(&malformed_path.0);
     let _ = prepare_committed_command_database(&malformed_path.0);
     let malformed = command_fixture_at(2);
     insert_raw_row(
@@ -5599,7 +5597,6 @@ fn fresh_locator_miss_preserves_prior_identity_and_rejects_malformed_locators() 
     assert!(readmission_is_corrupt(&malformed_path.0, &malformed));
 
     let wrong_capsule_path = TestDatabasePath::new("fresh-locator-wrong-capsule-identity");
-    prepare_legacy_clean_start_fixture(&wrong_capsule_path.0);
     let _ = prepare_two_command_database(&wrong_capsule_path.0);
     let expected = command_fixture_at(3);
     let wrong_locator = riffdb_storage_api::encode_command_locator_v1(
@@ -8176,7 +8173,6 @@ fn two_phase_admitted_command_reopens_clean() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// A clean-close reopen must still resolve command-owned audit members.
 ///
 /// A command-owned `Started`/`Terminal` pair is durable only inside its command
@@ -8199,7 +8195,6 @@ fn two_phase_admitted_command_reopens_clean() {
 #[test]
 fn clean_close_fast_startup_resolves_command_owned_audit_members() {
     let path = TestDatabasePath::new("clean-close-command-audit");
-    prepare_legacy_clean_start_fixture(&path.0);
     prepare_command_database(&path.0);
     let fixture = command_fixture();
     let ports = open_operational_completed_fixture(
@@ -8232,7 +8227,6 @@ fn clean_close_fast_startup_resolves_command_owned_audit_members() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// An ordinary catalog read warms the cold index without blocking itself.
 ///
 /// `read_active_catalog` opens a read transaction and then walks the entire
@@ -8251,7 +8245,6 @@ fn clean_close_fast_startup_resolves_command_owned_audit_members() {
 #[test]
 fn clean_close_fast_startup_warms_under_a_live_catalog_read() {
     let path = TestDatabasePath::new("clean-close-catalog-warm");
-    prepare_legacy_clean_start_fixture(&path.0);
     prepare_command_database(&path.0);
     let fixture = command_fixture();
     let ports = open_operational_completed_fixture(

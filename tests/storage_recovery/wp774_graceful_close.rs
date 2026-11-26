@@ -1,9 +1,7 @@
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn crash_before_graceful_clean_commit_preserves_checkpoint_and_dirty_fallback() {
     let path = TestDatabasePath::new("before-graceful-clean-commit");
-    prepare_legacy_clean_start_fixture(&path.0);
     let _ = prepare_committed_command_database(&path.0);
     let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open to seed CLEAN"));
     assert_eq!(
@@ -23,6 +21,11 @@ fn crash_before_graceful_clean_commit_preserves_checkpoint_and_dirty_fallback() 
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
     let (clean_fast, bounded_dirty) = startup_path_observation(&path.0);
     assert!(!clean_fast, "pre-CLEAN crash must leave lifecycle DIRTY");
+    assert_eq!(
+        startup_clean_close_decline(&path.0),
+        Some("state_not_clean"),
+        "pre-CLEAN crash must leave lifecycle DIRTY"
+    );
     assert!(
         bounded_dirty,
         "dirty recovery takes the bounded path the unchanged checkpoint admits"
@@ -36,12 +39,11 @@ fn crash_before_graceful_clean_commit_preserves_checkpoint_and_dirty_fallback() 
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
+#[ignore = "WP-970: asserts the clean-close fast path, which admits only catalog V1 sources (clean_roots_available); every Fresh V3 source declines at bounded_roots_unavailable. Pending decision"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn crash_after_graceful_clean_commit_preserves_checkpoint_and_atomic_clean() {
     let path = TestDatabasePath::new("after-graceful-clean-commit");
-    prepare_legacy_clean_start_fixture(&path.0);
     let _ = prepare_committed_command_database(&path.0);
     let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open to seed CLEAN"));
     assert_eq!(
@@ -73,7 +75,6 @@ fn crash_after_graceful_clean_commit_preserves_checkpoint_and_atomic_clean() {
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn segmented_command_checkpoint_is_exact_current_without_decoding_audit_population() {
@@ -82,7 +83,6 @@ fn segmented_command_checkpoint_is_exact_current_without_decoding_audit_populati
     };
 
     let path = TestDatabasePath::new("graceful-segmented-command-exact-current");
-    prepare_legacy_clean_start_fixture(&path.0);
     let _ = prepare_committed_command_database(&path.0);
     let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("checkpoint command history"));
     drop(ports);
@@ -130,7 +130,6 @@ fn segmented_command_checkpoint_is_exact_current_without_decoding_audit_populati
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn process_graceful_checkpoint_close_crash_matrix_reaches_exact_dirty_ends() {
@@ -145,7 +144,6 @@ fn process_graceful_checkpoint_close_crash_matrix_reaches_exact_dirty_ends() {
     .enumerate()
     {
         let path = TestDatabasePath::new(&format!("graceful-stage-crash-{ordinal}"));
-        prepare_legacy_clean_start_fixture(&path.0);
         let _ = prepare_committed_command_database(&path.0);
         let ports = open_operational_completed_fixture(RedbStore::open(&path.0).expect("open to seed CLEAN"));
         assert_eq!(
@@ -179,6 +177,11 @@ fn process_graceful_checkpoint_close_crash_matrix_reaches_exact_dirty_ends() {
         assert!(
             !clean_fast,
             "every pre-CLEAN crash must leave lifecycle DIRTY"
+        );
+        assert_eq!(
+            startup_clean_close_decline(&path.0),
+            Some("state_not_clean"),
+            "{mode}: every pre-CLEAN crash must leave lifecycle DIRTY"
         );
         assert!(
             bounded_dirty,

@@ -1,30 +1,15 @@
 //! Genuine initialized and activated catalog fixtures for recovery tests.
+//!
+//! Every fixture starts from the production Fresh V3 recipe
+//! (`initialize_database`), the only store this release opens (ADR-0399).
 
 use super::*;
-
-/// Selects predecessor bytes only for tests of V1 bounded-start compatibility.
-pub(super) fn prepare_legacy_clean_start_fixture(path: &Path) {
-    let mut store = RedbStore::open(path).expect("open V1 compatibility fixture");
-    riffdb_storage_redb::initialize_legacy_database_fixture(&mut store, database_id())
-        .expect("initialize V1 compatibility fixture");
-}
 
 pub(super) fn prepare_command_database(path: &Path) {
     let mut store = RedbStore::open(path).expect("open command recovery database");
     store
         .initialize_database(database_id())
         .expect("initialize command recovery database");
-    activate_command_catalog(store);
-}
-
-/// The same activated command database on an AuthoritativeStateCatalogV1
-/// source. New databases are always V2; proofs that must hold for both
-/// catalogs (the ADR-0182 bounded dirty path serves both since ADR-0260) run
-/// a V1 arm here.
-pub(super) fn prepare_v1_command_database(path: &Path) {
-    let mut store = RedbStore::open(path).expect("open V1 command recovery database");
-    riffdb_storage_redb::initialize_legacy_database_fixture(&mut store, database_id())
-        .expect("initialize V1 command recovery database");
     activate_command_catalog(store);
 }
 

@@ -91,10 +91,9 @@ fn follower_checkpoint_accepts_prefix_only_entities_via_seeded_chains() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// An under-reported but possible prefix count binds at load. A complete walk
-/// (a follower's) refuses it at its exact end. A primary of either catalog
-/// admits the ADR-0182 bounded dirty path (ADR-0260 for V2), which never
+/// (a follower's) refuses it at its exact end. A primary admits the ADR-0182
+/// bounded dirty path, which never
 /// consumes those counts: the accepted WP-760 boundary, corrected by the next
 /// complete walk.
 #[test]
@@ -150,34 +149,23 @@ fn under_reported_checkpoint_counts_fail_closed_on_the_complete_walk_only() {
         "a follower's complete walk refuses an under-reported below-S commits_count"
     );
 
-    // Written at S=head by a complete walk on each catalog version.
-    let checkpointed_primary = |name: &str, v1: bool| {
-        let primary = TestDatabasePath::new(name);
-        if v1 {
-            super::super::super::prepare_v1_command_database(&primary.0);
-        } else {
-            super::super::super::prepare_command_database(&primary.0);
-        }
-        let ports = open_operational(RedbStore::open(&primary.0).expect("open primary"));
-        commit_command_fixture(&ports, &command_fixture_at(1));
-        drop(ports);
-        super::super::super::strip_checkpoint_meta(&primary.0);
-        drop(super::super::super::complete_startup_pass(
-            RedbStore::open(&primary.0).expect("write the S=head checkpoint"),
-        ));
-        super::super::super::rewrite_checkpoint(&primary.0, under_report);
-        primary
-    };
-
-    for (name, v1) in [
-        ("v2-primary-count-mismatch", false),
-        ("v1-primary-count-mismatch", true),
-    ] {
-        let primary = checkpointed_primary(name, v1);
-        let (_, bounded_dirty) = super::super::super::startup_path_observation(&primary.0);
-        assert!(
-            bounded_dirty,
-            "{name}: a possible count admits the bounded dirty path, which does not consume it"
-        );
-    }
+    // Written at S=head by a complete walk on the current catalog. This release
+    // refuses every pre-V3 store (ADR-0399), so the former V1-catalog arm has
+    // no store to open.
+    let name = "v3-primary-count-mismatch";
+    let primary = TestDatabasePath::new(name);
+    super::super::super::prepare_command_database(&primary.0);
+    let ports = open_operational(RedbStore::open(&primary.0).expect("open primary"));
+    commit_command_fixture(&ports, &command_fixture_at(1));
+    drop(ports);
+    super::super::super::strip_checkpoint_meta(&primary.0);
+    drop(super::super::super::complete_startup_pass(
+        RedbStore::open(&primary.0).expect("write the S=head checkpoint"),
+    ));
+    super::super::super::rewrite_checkpoint(&primary.0, under_report);
+    let (_, bounded_dirty) = super::super::super::startup_path_observation(&primary.0);
+    assert!(
+        bounded_dirty,
+        "{name}: a possible count admits the bounded dirty path, which does not consume it"
+    );
 }
