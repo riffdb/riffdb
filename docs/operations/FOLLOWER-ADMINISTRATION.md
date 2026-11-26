@@ -384,9 +384,9 @@ There are two ways to clear the finding:
   the primary restarted mid-request, replays that request: it writes
   nothing, returns `acknowledged` when the record is present, and writes the
   request's missing terminal audit row exactly once. A replay that finds no
-  record reports `StorageUnavailable` with nothing written, closing an
-  unfinished request's audit as `Failed`; run the command again with a new
-  request ID. A retry with a new request ID reports
+  record reports `OutcomeUnknown` and writes nothing, not even an audit
+  row, because the original request may still be running; retry later with
+  the same request ID, or run the command again with a new request ID. A retry with a new request ID reports
   `already_acknowledged` when the first write landed. Two concurrent
   acknowledgements serialize on the primary's maintenance owner: exactly
   one writes the record, and the other reports `already_acknowledged`, or

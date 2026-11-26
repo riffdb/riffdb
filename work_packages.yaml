@@ -39835,8 +39835,14 @@ work_packages:
       once. A replay reports acknowledged when the record is present. The record binds no
       request ID (changing its frame needs a record), so a replay of a request that
       originally reported already_acknowledged also reports acknowledged; both name the
-      same durable state. A replay that finds nothing recorded writes nothing, reports
-      storage_unavailable and closes an open start as Failed.
+      same durable state. Third review reversed the first replay closure rule. A replay
+      settles the replayed Started row only on a found outcome or a failure after which the
+      record may be durable. A replay that finds nothing recorded, is refused, or fails
+      with nothing written appends no terminal row and leaves the start open for the
+      request that owns it, as AbandonSaga does; nothing recorded reports outcome_unknown,
+      because the original may still be running. A replay skips the post-reservation
+      reauthorization, whose refusal would close the original's start, and relies on the
+      authorization taken at its begin, since it writes nothing.
     - Failures after the acknowledgement's rename (the directory sync and the custody
       check) are OutcomeUnknown, audited OutcomeUncertain; only re-join failures are
       RefusedLedgerConflict, and failures up to and including the rename are retryable

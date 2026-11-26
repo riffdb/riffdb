@@ -251,3 +251,68 @@ fn a_replayed_request_rederives_its_outcome_without_a_second_terminal_row() {
         );
     });
 }
+
+#[test]
+fn a_duplicate_of_an_in_flight_request_leaves_its_start_open() {
+    run_async(async {
+        let mut h = ServiceHarness::operations();
+        let (port, mut accepted) = owner();
+        let service = h.promotion_receipt_owner(port);
+        let (original_context, _original_cancel) = h.context(46);
+        let original = service.acknowledge_promotion_receipt_loss(
+            original_context,
+            AcknowledgePromotionReceiptLossRequest::new(),
+        );
+        // The original's job runs on its own: the owner accepts it and holds
+        // it there.
+        let (mode, held) = accepted.recv().await.unwrap();
+        assert_eq!(mode, PromotionReceiptLossAcknowledgementMode::Acknowledge);
+        // A duplicate replays under the original's open start and finds
+        // nothing recorded yet.
+        let (duplicate_context, _duplicate_cancel) = h.context(46);
+        let duplicate = service.acknowledge_promotion_receipt_loss(
+            duplicate_context,
+            AcknowledgePromotionReceiptLossRequest::new(),
+        );
+        let (duplicate, ()) = tokio::join!(duplicate, async {
+            let (mode, replay) = accepted.recv().await.unwrap();
+            assert_eq!(mode, PromotionReceiptLossAcknowledgementMode::Replay);
+            replay.complete(Err(
+                PromotionReceiptLossAcknowledgementPortError::NotRecorded,
+            ));
+        });
+        assert_eq!(
+            kind(&duplicate.unwrap_err()),
+            Some(PublicErrorKind::OutcomeUnknown),
+            "the original may still write"
+        );
+        // The original then writes the record and appends the only terminal
+        // row.
+        held.complete(Ok(AcknowledgePromotionReceiptLossResult::Acknowledged));
+        assert_eq!(
+            original.await.unwrap(),
+            AcknowledgePromotionReceiptLossResult::Acknowledged
+        );
+        // A later replay reports the recorded outcome and appends nothing.
+        let (context, _cancel) = h.context(46);
+        let call = service.acknowledge_promotion_receipt_loss(
+            context,
+            AcknowledgePromotionReceiptLossRequest::new(),
+        );
+        let (completed, ()) = tokio::join!(call, async {
+            let (mode, sender) = accepted.recv().await.unwrap();
+            assert_eq!(mode, PromotionReceiptLossAcknowledgementMode::Replay);
+            sender.complete(Ok(AcknowledgePromotionReceiptLossResult::Acknowledged));
+        });
+        assert_eq!(
+            completed.unwrap(),
+            AcknowledgePromotionReceiptLossResult::Acknowledged
+        );
+        drop(service);
+        h.stop_coordinator();
+        assert_eq!(
+            h.audit_phases(46),
+            [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded]
+        );
+    });
+}

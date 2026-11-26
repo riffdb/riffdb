@@ -144,7 +144,13 @@ async fn acknowledge(
     let attempt = acknowledge_after_begin(&service, &context, &policy, &begun, mode).await;
     let phase = attempt.phase();
     let submitted = attempt.submitted;
-    let finished = if replayed {
+    let finished = if replayed && !attempt.settles_replay() {
+        // The request it replays may still be running and may yet write:
+        // leave its `Started` row open for that request, as AbandonSaga
+        // does, and append nothing.
+        begun.leave_replayed_start_open();
+        Ok(())
+    } else if replayed {
         begun.finish_replay(&service, &context, phase).await
     } else {
         begun
@@ -174,6 +180,18 @@ struct Attempt {
 }
 
 impl Attempt {
+    /// Whether a replay may settle the replayed request's `Started` row: only
+    /// a found outcome or a failure after which the record may be durable.
+    /// A refusal, a replay that found nothing recorded and a failure that
+    /// wrote nothing leave it to the request it replays.
+    const fn settles_replay(&self) -> bool {
+        match &self.result {
+            Ok(AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict) => false,
+            Ok(_) => true,
+            Err(_) => self.uncertain,
+        }
+    }
+
     const fn before_submit(result: ServiceResult<AcknowledgePromotionReceiptLossResult>) -> Self {
         Self {
             result,
@@ -223,12 +241,15 @@ async fn acknowledge_after_begin(
     .await
     {
         Ok(Ok(Ok(result))) => (Ok(result), false),
-        // Nothing was written: the owner was busy or storage unavailable, or
-        // a replay found nothing recorded for the request it replays.
-        Ok(Ok(Err(
-            PromotionReceiptLossAcknowledgementPortError::Unavailable
-            | PromotionReceiptLossAcknowledgementPortError::NotRecorded,
-        ))) => (Err(PublicError::storage_unavailable().into()), false),
+        // Nothing was written: the owner was busy or storage unavailable.
+        Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::Unavailable))) => {
+            (Err(PublicError::storage_unavailable().into()), false)
+        }
+        // A replay found nothing recorded. The request it replays may still
+        // be running, so its outcome is unknown; this replay wrote nothing.
+        Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::NotRecorded))) => {
+            (Err(PublicError::outcome_unknown().into()), false)
+        }
         // The record was renamed into place and may be durable.
         Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::OutcomeUnknown))) => {
             (Err(PublicError::outcome_unknown().into()), true)
@@ -269,9 +290,14 @@ async fn reserve(
         Err(error) => return Err(controlled_failure(error)),
     };
     // Current authority is re-checked after capacity is reserved and before
-    // the record is written, so a revocation in between is honoured.
-    let authorization = begun.reauthorize(service, context).await?;
-    validate_authorization(service, &authorization, policy)?;
+    // the record is written, so a revocation in between is honoured. A
+    // replay writes nothing and must not close the replayed request's
+    // `Started` row, which a refused re-check would do, so it relies on the
+    // authorization taken at its begin.
+    if !begun.replayed() {
+        let authorization = begun.reauthorize(service, context).await?;
+        validate_authorization(service, &authorization, policy)?;
+    }
     Ok(permit)
 }
 

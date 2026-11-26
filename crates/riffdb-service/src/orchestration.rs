@@ -718,6 +718,12 @@ impl BegunInvocation {
         self.replayed
     }
 
+    /// Settles a replay without appending anything, leaving the replayed
+    /// request's `Started` row open for the request that owns it.
+    pub(crate) fn leave_replayed_start_open(&self) {
+        self.lifecycle.force_terminal_settled_for_pre_admission();
+    }
+
     /// Appends a replayed request's terminal row. Storage admits it only while
     /// the request's `Started` row is open, so it is written exactly once: a
     /// conflict means the terminal row is already durable, which settles this
