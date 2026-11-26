@@ -40163,17 +40163,46 @@ work_packages:
       multi-threaded cargo test, the native_source_row_commitment and copy_progress pool-charge
       assertions can fail, because they share the global locator pool with tests running
       concurrently. They pass under nextest and with one test thread.
+      Review pass on ADR-0398 (fixture verdicts APPROVE; scope widening approved), RED then GREEN
+      at the public boundary. In tests/recovery/contract_migration_recovery.rs (REP-011),
+      a_startup_rollback_keeps_the_store_bound_to_its_role_state first failed with "the first
+      restart was refused with ReadinessDisconnected", because the startup rollback minted a new
+      identity after the role state was bound; GREEN, a node with a v2 primary role state rolls a
+      contract migration back at startup, keeps its identity and role-state bytes, and is accepted
+      at two later restarts. In tests/replication_follower/store_instance.rs (REP-011), a v1 role
+      state first failed with "kind=config reason=role_state_of_another_store"; GREEN, it is
+      refused as an invalid role state (kind=config, follower configuration invalid) with a store
+      and without one, nothing changed and no store created. A v2 role state with a missing,
+      empty, malformed or non-v7 identity and a valid CRC is refused the same way. A store whose
+      follower record has no identity first failed with "rewritten ... first difference at
+      Some(112)" (the maintenance recovery check opened it for writing before decode refused it);
+      GREEN, it is refused with kind=maintenance_storage class=CorruptData and is byte-for-byte
+      unchanged. GREEN under nextest on the default leg, riffdb-server all targets 967,
+      riffdb-storage-redb 2108, riffdb-storage-api 691, riffdb-proto 238, riffdb-cli
+      online_format_upgrade 18, and the durable-format manifest check; on the V3 leg,
+      riffdb-storage-redb 2116, and replication_follower with contract_migration_recovery 73. Clippy with -D
+      warnings is clean on riffdb-storage-redb and riffdb-server for all targets and features.
     known_limitations: |-
       A data directory copied into an empty directory still bootstraps as the store it was copied
       from. The copy carries both the store and its identity, so never clone a data directory or a
       pod volume to make a replica; bootstrap one instead. The directory lock is an advisory flock
-      local to one host, so a network filesystem shared between hosts is not protected. A store with
-      no instance identity, or a v1 role state, is refused at startup with RoleStateOfAnotherStore
-      or InvalidFollowerConfiguration, and nothing changes; operators remove the role state or
-      create a new database. ADR-0398 decision 6 (in-place upgrade) is not built, pending the
+      local to one host, so a network filesystem shared between hosts is not protected. Under
+      ADR-0399 decision 11, a v1 role state is refused at startup as an invalid role state
+      (InvalidFollowerConfiguration), with or without a store beside it, and nothing changes. A
+      store whose follower record has no instance identity is refused as CorruptData before any
+      open for writing, and nothing changes, unless the store was not closed cleanly: redb's
+      repairing open still runs before decode refuses it, so such a store is repaired and then
+      refused. Operators set server.mode to the node's intended role before removing a role state,
+      or create a new database. ADR-0398 decision 6 (in-place upgrade) is not built, pending the
       amending record that removes every pre-1.0 upgrade path. Online upgrade of a database other
       than `default` in a multi-database daemon times out at stage catch-up, because the stage
       follower serves its store as `default` while the CLI polls it under the source alias.
+
+      The header of fixtures/compatibility/main-record-registries-v1.txt still describes the
+      conversion admission of main builds, which no store without an instance identity can reach
+      now; WP-998 deletes that file with the conversion host. The promotion_mid_backfill
+      replication tests are timing-sensitive under load on the base commit as on this branch; they
+      are not ignored.
 
       These tests are ignored with "ADR-0399: conversion/upgrade path removed by WP-998". They
       exercise the conversion host, previous-binary conversion or the offline format upgrade on
@@ -40287,17 +40316,25 @@ work_packages:
       format preflight.
     - Identities are minted in the server through DatabaseIdCandidateSource, because storage takes
       no ambient entropy. Minting happens at create, backup restore, pre-fence repair, archive
-      publish and contract-migration rollback. Bootstrap adopts the identity an AttachedFollower
-      role state records and mints one otherwise. Every follower-state rewrite and the online
+      publish. A contract-migration rollback is not a new store; it restores the backup the same
+      operation took of the same store and keeps the identity that backup records. Bootstrap
+      adopts the identity of the AttachedFollower role state bound at startup, passed through the
+      database configuration rather than read again, and mints one otherwise. Every follower-state rewrite and the online
       migration stage carry the identity forward. A primary fence never rewrites the follower state
       and only checks that it is detached, which replaces the WP-976 cut's byte comparison.
     - The role state is schema riffdb.replication.role-state/v2, with store_instance_id under the
       CRC, in the same file. Binding compares both the database id and the instance identity that
-      probe_store_identity reads. A mismatch, a store without an identity, or a v1 role state is
-      RoleStateOfAnotherStore.
+      probe_store_identity reads. A mismatch is RoleStateOfAnotherStore. A v1 role state, or one
+      whose identity is missing or malformed, is InvalidFollowerConfiguration with or without a
+      store (ADR-0399 decision 11). A store without an identity is refused as CorruptData by a
+      read-only check before the maintenance recovery check and the store open, which open the
+      engine for writing.
     - No upgrade or conversion code carries an identity forward. Pre-V3 changelog activation takes
       the fixture identity only in test-fixture builds; release builds refuse it with
       IncompatibleFormat.
+    - Test-fixture identities are derived from the database id and the store's file name, so
+      fixture stores of one database with different file names have distinct, reproducible
+      identities.
     - As a coordinator-approved minor scope edit, tests about retention, source capture or graceful close
       built their store by upgrading the genuine redb 4.2.0 fixture. They now start from a Fresh
       current-format store with two audited storage-recovery commands (native_source_admission

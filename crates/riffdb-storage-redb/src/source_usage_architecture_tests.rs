@@ -633,7 +633,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "startup_v3_activation.rs",
         "install_compatible_history",
         1,
-        &["56fb997d164f77af69708d80b577017413baf26c37f8027b2db97ee4ba9e064f"],
+        &["fd91a091d44a2ed0aab94b0675ea6f213a171331c2a92c996284afcf928905e8"],
     ),
     (
         "startup_v3_tests.rs",
@@ -900,7 +900,7 @@ fn raw_source_absence_recipe_files_match_reviewed_native_helpers() {
 const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     (
         "changelog_v3_activation.rs",
-        "7f00c3fbebedc3879a70021f46234f8cb6168d35192b925c55a215b743dcd0db",
+        "3843a9eb3e850a7cf8b3f8f066d1e25d2da6f5323523f4f7918f2748c6747f6a",
     ),
     (
         "changelog_v3_write.rs",
@@ -933,7 +933,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "startup_v3_activation.rs",
-        "80649cfff6eb2e7e2d76a0147f5504187b15c3d85b57dcf5a32fae3c957f7d1d",
+        "ed58bd97d834feae0fe1ea7018285a2d06b5588f76616517f3cb1b3a1e4f69e7",
     ),
     (
         // Renewed for `RedbWriteAccess::require_catalog_v3_saga_rows`
@@ -945,7 +945,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     ),
     (
         "store/initialization.rs",
-        "12ebec02284c8da9b9c72c8d57b7fce98f204caa40c19b50b1ca9a60f647a004",
+        "e3ffb67f2de9451c1736eee96ea387e4d8275ab281ad66678bf1e1bac896c30c",
     ),
     (
         "store_export_ledger.rs",

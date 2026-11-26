@@ -324,6 +324,136 @@ fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
     let database_id = deterministic_database_id()?;
     seed_predecessor(&database, database_id)?;
     let parent = ValidatedContractBundle::decode(PARENT)?;
+    let operation_id =
+        riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
+            1_785_000_000_000,
+            [0x49; 10],
+        )?;
+    let (maintenance, _) = published_successor(&database, &backup_root, database_id, operation_id)?;
+    drop(maintenance);
+
+    OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&database)?
+        .sync_all()?;
+
+    let specification =
+        legacy_daemon(&database, &backup_root, &capability_keys, &idempotency_keys)?;
+    let mut process = ChildProcessController::spawn(&specification)?;
+    process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
+    process.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+
+    let (maintenance, reconciliation) = RedbMaintenanceStorage::open(&database, &backup_root)?;
+    let terminal = maintenance
+        .read_contract_migration_receipt(operation_id)?
+        .ok_or_else(|| test_failure("rollback receipt disappeared"))?;
+    if terminal.current_phase() != ContractMigrationReceiptPhaseV1::FailedRolledBack
+        || reconciliation.migration_receipts() != [terminal]
+    {
+        return Err(test_failure(
+            "published validation failure did not converge to rollback",
+        ));
+    }
+    drop(maintenance);
+    let history = validated_history(&database)?;
+    if history
+        .active()
+        .is_none_or(|active| active.bundle_hash() != parent.bundle_hash())
+    {
+        return Err(test_failure(
+            "rollback did not restore the exact predecessor",
+        ));
+    }
+    Ok(())
+}
+
+// A node whose store is bound by a v2 role state crashes after its startup
+// contract migration entered `RollingBack`. The next start finishes the
+// rollback, which restores this operation's backup of this same store, so the
+// store keeps its instance identity (ADR-0398 decision 3) and the role state
+// keeps binding it: the node is accepted at that start and at the two after.
+// req: REP-011
+#[test]
+fn a_startup_rollback_keeps_the_store_bound_to_its_role_state() -> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let database = temporary.path().join("riffdb.redb");
+    let backup_root = temporary.path().join("backups");
+    let capability_keys = temporary.path().join("capability.keys");
+    let idempotency_keys = temporary.path().join("idempotency.keys");
+    write_protected_file(&capability_keys, CAPABILITY_KEYS)?;
+    write_protected_file(&idempotency_keys, IDEMPOTENCY_KEYS)?;
+
+    let database_id = deterministic_database_id()?;
+    seed_predecessor(&database, database_id)?;
+    let parent = ValidatedContractBundle::decode(PARENT)?;
+    let operation_id =
+        riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
+            1_785_000_000_000,
+            [0x4b; 10],
+        )?;
+    let (maintenance, receipt) =
+        published_successor(&database, &backup_root, database_id, operation_id)?;
+    let next = receipt.advance(ContractMigrationReceiptPhaseV1::RollingBack)?;
+    maintenance.replace_contract_migration_receipt(&receipt, &next)?;
+    drop(maintenance);
+
+    let identity = riffdb_storage_redb::probe_store_identity(&database)?
+        .and_then(|probed| probed.store_instance)
+        .ok_or_else(|| test_failure("the published store records no instance identity"))?;
+    let role_state = temporary.path().join("replication-role-state-v1.json");
+    write_primary_role_state(&role_state, database_id, identity)?;
+    let written = fs::read(&role_state)?;
+
+    let specification =
+        legacy_daemon(&database, &backup_root, &capability_keys, &idempotency_keys)?;
+    for start in ["the rollback", "the first restart", "the second restart"] {
+        let mut process = ChildProcessController::spawn(&specification)?;
+        process
+            .wait_for_readiness(READY_PREFIX, START_TIMEOUT)
+            .map_err(|error| test_failure(format!("{start} was refused: {error:?}")))?;
+        process.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+    }
+    if fs::read(&role_state)? != written {
+        return Err(test_failure("the role state changed"));
+    }
+    let after = riffdb_storage_redb::probe_store_identity(&database)?
+        .and_then(|probed| probed.store_instance);
+    if after != Some(identity) {
+        return Err(test_failure(
+            "the rollback changed the store's instance identity",
+        ));
+    }
+    let (maintenance, _) = RedbMaintenanceStorage::open(&database, &backup_root)?;
+    let terminal = maintenance
+        .read_contract_migration_receipt(operation_id)?
+        .ok_or_else(|| test_failure("rollback receipt disappeared"))?;
+    if terminal.current_phase() != ContractMigrationReceiptPhaseV1::FailedRolledBack {
+        return Err(test_failure("the startup rollback did not finish"));
+    }
+    drop(maintenance);
+    let history = validated_history(&database)?;
+    if history
+        .active()
+        .is_none_or(|active| active.bundle_hash() != parent.bundle_hash())
+    {
+        return Err(test_failure(
+            "rollback did not restore the exact predecessor",
+        ));
+    }
+    Ok(())
+}
+
+/// Drives an accepted migration of `database` through backup, stage, apply
+/// and publication, leaving its receipt in `ValidatingPublished` with the
+/// migrated successor published.
+fn published_successor(
+    database: &Path,
+    backup_root: &Path,
+    database_id: DatabaseId,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+) -> TestResult<(RedbMaintenanceStorage, ContractMigrationReceiptV1)> {
+    let parent = ValidatedContractBundle::decode(PARENT)?;
     let candidate = ValidatedContractBundle::decode(CANDIDATE)?;
     let migration = MigrationBundleV1::decode(MIGRATION)?;
     let plan = ValidatedMigrationPlan::from_lineage_artifacts(
@@ -332,11 +462,6 @@ fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
         migration.clone(),
     )
     .map_err(|finding| test_failure(format!("migration plan failed: {}", finding.code())))?;
-    let operation_id =
-        riffdb_types::ContractMigrationOperationId::from_unix_milliseconds_and_random(
-            1_785_000_000_000,
-            [0x49; 10],
-        )?;
     let mut receipt = accepted_receipt(
         database_id,
         operation_id,
@@ -344,7 +469,7 @@ fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
         plan.candidate(),
         &migration,
     )?;
-    let (maintenance, _) = RedbMaintenanceStorage::open(&database, &backup_root)?;
+    let (maintenance, _) = RedbMaintenanceStorage::open(database, backup_root)?;
     maintenance.accept_contract_migration(&receipt, CANDIDATE, MIGRATION)?;
     for phase in [
         ContractMigrationReceiptPhaseV1::Draining,
@@ -386,15 +511,17 @@ fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
     maintenance.publish_contract_migration_stage(operation_id)?;
     let next = receipt.advance(ContractMigrationReceiptPhaseV1::ValidatingPublished)?;
     maintenance.replace_contract_migration_receipt(&receipt, &next)?;
-    drop(maintenance);
+    Ok((maintenance, next))
+}
 
-    OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&database)?
-        .sync_all()?;
-
-    let specification = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))?
+/// The single-database daemon over `database`, configured by its flags.
+fn legacy_daemon(
+    database: &Path,
+    backup_root: &Path,
+    capability_keys: &Path,
+    idempotency_keys: &Path,
+) -> TestResult<ChildProcessSpec> {
+    Ok(ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd"))?
         .arg("--database")?
         .arg(database.as_os_str())?
         .arg("--listen")?
@@ -410,33 +537,45 @@ fn invalid_published_successor_rolls_back_before_readiness() -> TestResult<()> {
         .arg("--capability-keys")?
         .arg(capability_keys.as_os_str())?
         .arg("--idempotency-keys")?
-        .arg(idempotency_keys.as_os_str())?;
-    let mut process = ChildProcessController::spawn(&specification)?;
-    process.wait_for_readiness(READY_PREFIX, START_TIMEOUT)?;
-    process.shutdown_cleanly(b"shutdown\n", STOP_TIMEOUT)?;
+        .arg(idempotency_keys.as_os_str())?)
+}
 
-    let (maintenance, reconciliation) = RedbMaintenanceStorage::open(&database, &backup_root)?;
-    let terminal = maintenance
-        .read_contract_migration_receipt(operation_id)?
-        .ok_or_else(|| test_failure("rollback receipt disappeared"))?;
-    if terminal.current_phase() != ContractMigrationReceiptPhaseV1::FailedRolledBack
-        || reconciliation.migration_receipts() != [terminal]
-    {
-        return Err(test_failure(
-            "published validation failure did not converge to rollback",
-        ));
-    }
-    drop(maintenance);
-    let history = validated_history(&database)?;
-    if history
-        .active()
-        .is_none_or(|active| active.bundle_hash() != parent.bundle_hash())
-    {
-        return Err(test_failure(
-            "rollback did not restore the exact predecessor",
-        ));
-    }
+/// Writes the `Primary` role state a promoted node persists, recorded for
+/// the store `identity`. The checksum covers the compact encoding of the
+/// same object without it, in declaration order, as the daemon recomputes.
+fn write_primary_role_state(
+    path: &Path,
+    database_id: DatabaseId,
+    identity: riffdb_types::StoreInstanceId,
+) -> TestResult<()> {
+    let canonical = format!(
+        "{{\"schema\":\"riffdb.replication.role-state/v2\",\"database_alias\":\"default\",\
+         \"store_instance_id\":\"{}\",\"state\":{{\"role\":\"primary\",\"database_id\":\"{}\",\
+         \"history_incarnation\":1,\"leadership_epoch\":1}}}}",
+        identity, database_id,
+    );
+    let file = format!(
+        "{},\"crc32c_hex\":\"{:08x}\"}}",
+        &canonical[..canonical.len() - 1],
+        crc32c(canonical.as_bytes())
+    );
+    write_protected_file(path, file.as_bytes())?;
     Ok(())
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }
 
 // req: CVT-004
@@ -547,11 +686,7 @@ fn rollback_after_post_publish_open_and_partial_stage_tmp_recovery() -> TestResu
         .replace_contract_migration_receipt(&receipt, &next)
         .map_err(|e| test_failure(format!("replace receipt RollingBack: {e:?}")))?;
     maintenance
-        .rollback_contract_migration(
-            operation_id,
-            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
-                .unwrap(),
-        )
+        .rollback_contract_migration(operation_id)
         .map_err(|e| test_failure(format!("rollback_contract_migration: {e:?}")))?;
     drop(maintenance);
 

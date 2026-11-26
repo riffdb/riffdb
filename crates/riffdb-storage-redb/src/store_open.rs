@@ -70,6 +70,7 @@ impl OwnedEngineOpen {
                 ),
             ),
             EngineMedium::File(path) => {
+                crate::store_identity_probe::refuse_undecodable_follower_record(path)?;
                 // Preserve Builder::create's exact opening and exclusive-lock
                 // behavior; the wrapper only compares checkpoint commit writes.
                 let file = std::fs::OpenOptions::new()

@@ -40,17 +40,31 @@ fn key(namespace: N) -> Result<&'static str, StorageError> {
 /// live owner commits through SharedRedb and drops/aborts on any staging error.
 /// No older receipt is synthesized. The supplied fence is rechecked against
 /// transaction-current retained metadata, never an independent latest view.
+/// Isolated fixtures stage an unnamed store; startup stages through
+/// [`stage_validated_at`].
+#[cfg(test)]
 pub(crate) fn stage_validated(
     transaction: &mut WriteTransaction,
     lineage: ChangelogLineageV3,
     frontier: DualFrontier,
+) -> Result<ChangelogHistoryStateV3, StorageError> {
+    stage_validated_at(transaction, lineage, frontier, std::path::Path::new(""))
+}
+
+/// [`stage_validated`] for the store at `store`, whose file name a test
+/// build's activation identity is derived from.
+pub(crate) fn stage_validated_at(
+    transaction: &mut WriteTransaction,
+    lineage: ChangelogLineageV3,
+    frontier: DualFrontier,
+    store: &std::path::Path,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
     // This existing activation installs only V1 roots. A supported codec does
     // not authorize upgrading their catalog or omitting required V2 admission.
     if lineage.catalog_digest() != AuthoritativeStateCatalogV1.digest() {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
-    let store_instance = activated_store_instance(lineage)?;
+    let store_instance = activated_store_instance(lineage, store)?;
     stage(transaction, lineage, frontier, None, store_instance)
 }
 
@@ -61,14 +75,15 @@ pub(crate) fn stage_validated(
 /// the test build, which no release writes, activate with a fixture identity.
 fn activated_store_instance(
     lineage: ChangelogLineageV3,
+    store: &std::path::Path,
 ) -> Result<riffdb_types::StoreInstanceId, StorageError> {
     #[cfg(any(test, feature = "test-fixtures"))]
     {
-        crate::store::fixture_store_instance_id(lineage.database_id())
+        crate::store::fixture_store_instance_id(lineage.database_id(), store)
     }
     #[cfg(not(any(test, feature = "test-fixtures")))]
     {
-        let _ = lineage;
+        let _ = (lineage, store);
         Err(storage_error(StorageErrorKind::IncompatibleFormat))
     }
 }
@@ -105,11 +120,12 @@ pub(crate) fn stage_validated_completed(
     lineage: ChangelogLineageV3,
     frontier: DualFrontier,
     proof: &crate::startup::CompleteRegistryValidation,
+    store: &std::path::Path,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
     if lineage.catalog_digest() != AuthoritativeStateCatalogV1.digest() {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
-    let store_instance = activated_store_instance(lineage)?;
+    let store_instance = activated_store_instance(lineage, store)?;
     stage(transaction, lineage, frontier, Some(proof), store_instance)
 }
 
@@ -315,7 +331,7 @@ fn stage(
 }
 
 /// Isolated format/crash fixtures have no live publication owner. Production
-/// always stages through `stage_validated` and commits through SharedRedb.
+/// always stages through `stage_validated_at` and commits through SharedRedb.
 #[cfg(test)]
 pub(crate) fn activate_validated(
     mut transaction: WriteTransaction,

@@ -1489,7 +1489,7 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
         1
     );
     assert_eq!(activation.matches("transaction.commit()").count(), 0);
-    assert!(activation.contains("changelog_v3_activation::stage_validated("));
+    assert!(activation.contains("changelog_v3_activation::stage_validated_at("));
     let checkpoint = without_whitespace(&production_source(
         source_dir.join("store_journal_checkpoint.rs"),
     ));

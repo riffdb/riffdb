@@ -9,7 +9,7 @@
 // req: REP-011
 use super::data_directory::assert_refused_with;
 use super::promoted_restart::maintenance_terminal;
-use super::refused_cutover::{Role, crc32c, write_private};
+use super::refused_cutover::{Role, crc32c, write_envelope, write_private};
 use super::refused_start::{assert_unchanged, snapshot, stopped_populated_primary};
 use super::{primary_fence, proxy, support::*, workload};
 use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, v1};
@@ -335,4 +335,178 @@ async fn restored_store_refuses_the_role_state_of_its_source() {
     let mut refused = fixture.spawn(FOLLOWER, Some("follower"));
     assert_refused_with(&mut refused, "role_state_of_another_store");
     assert_unchanged(&before, &snapshot(fixture.root()));
+}
+
+/// The role state schema of the earlier release, which records no store.
+const ROLE_STATE_SCHEMA_V1: &str = "riffdb.replication.role-state/v1";
+/// The closed evidence of a refused role state: a configuration refusal that
+/// names no ownership reason.
+const INVALID_ROLE_STATE: &str = "riffdbd-test-failure-v1\tkind=config";
+
+fn primary_role(lineage: riffdb_storage_api::ChangelogLineageV3) -> Role {
+    Role::Primary {
+        database_id: lineage.database_id().to_string(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+    }
+}
+
+/// Starts `node` and asserts it is refused as holding an invalid role state
+/// before it serves, with no byte under the fixture root changed.
+fn assert_invalid_role_state_refused(fixture: &Fixture, node: &str) {
+    let before = snapshot(fixture.root());
+    let mut refused = fixture.spawn(node, None);
+    #[cfg(feature = "test-fixtures")]
+    assert_eq!(
+        refused
+            .wait_for_readiness("riffdbd-", STARTUP_TIMEOUT)
+            .unwrap(),
+        INVALID_ROLE_STATE,
+        "the daemon must refuse the role state as invalid before it serves"
+    );
+    assert!(
+        !refused
+            .wait_for_exit(STARTUP_TIMEOUT)
+            .unwrap()
+            .status
+            .success(),
+        "the daemon must refuse to start"
+    );
+    assert_unchanged(&before, &snapshot(fixture.root()));
+}
+
+// A role state of the earlier v1 schema records no store instance, so it
+// binds no store: it is refused as an invalid role state (ADR-0399 decision
+// 11), beside a store and with none, and nothing changes. The v1 role state
+// carries the checksum its release wrote.
+// req: REP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_v1_role_state_is_refused_as_invalid_with_and_without_a_store() {
+    let fixture = Fixture::new();
+    let (lineage, _) = stopped_populated_primary(&fixture).await;
+    let role = primary_role(lineage);
+    write_envelope(
+        &fixture.data_directory(PRIMARY).join(ROLE_STATE),
+        ROLE_STATE_SCHEMA_V1,
+        "state",
+        &role,
+    );
+    assert_invalid_role_state_refused(&fixture, PRIMARY);
+
+    let directory = fixture.data_directory(FOLLOWER);
+    fs::create_dir_all(&directory).unwrap();
+    assert!(!fixture.database(FOLLOWER).exists());
+    write_envelope(
+        &directory.join(ROLE_STATE),
+        ROLE_STATE_SCHEMA_V1,
+        "state",
+        &role,
+    );
+    assert_invalid_role_state_refused(&fixture, FOLLOWER);
+    assert!(!fixture.database(FOLLOWER).exists());
+}
+
+// A v2 role state whose checksum is valid but whose store instance identity
+// is missing, or is not a UUIDv7, binds no store: it is refused as an invalid
+// role state and nothing changes.
+// req: REP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_state_with_a_missing_or_malformed_identity_is_refused_as_invalid() {
+    let fixture = Fixture::new();
+    let (lineage, _) = stopped_populated_primary(&fixture).await;
+    let role = primary_role(lineage);
+    let path = fixture.data_directory(PRIMARY).join(ROLE_STATE);
+
+    write_envelope(&path, ROLE_STATE_SCHEMA, "state", &role);
+    assert_invalid_role_state_refused(&fixture, PRIMARY);
+
+    for malformed in [
+        "",
+        "not-a-store-instance",
+        // A UUID of version 4, not 7.
+        "01936f2a-5b00-4c00-8a00-000000000001",
+    ] {
+        write_role_state(&path, malformed, &role);
+        assert_invalid_role_state_refused(&fixture, PRIMARY);
+    }
+
+    // The same role state recorded for the store's own identity binds it.
+    let own = riffdb_storage_redb::probe_store_identity(fixture.database(PRIMARY))
+        .unwrap()
+        .and_then(|probed| probed.store_instance)
+        .unwrap();
+    write_role_state(&path, &own.to_string(), &role);
+    let mut primary = fixture.start(PRIMARY, None);
+    stop(&mut primary);
+}
+
+// A store whose follower record carries no instance identity, as an earlier
+// build wrote it, is refused at startup and nothing changes: this release
+// neither mints an identity for it nor serves it (ADR-0399 decision 11).
+// req: REP-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_whose_follower_record_has_no_identity_is_refused_and_unchanged() {
+    let fixture = Fixture::new();
+    stopped_populated_primary(&fixture).await;
+    strip_store_instance(&fixture.database(PRIMARY));
+    assert_eq!(
+        riffdb_storage_redb::probe_store_identity(fixture.database(PRIMARY))
+            .map(|probed| probed.map(|probed| probed.store_instance)),
+        Err(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::CorruptData,
+            None
+        )),
+    );
+
+    let before = snapshot(fixture.root());
+    let mut refused = fixture.spawn(PRIMARY, None);
+    #[cfg(feature = "test-fixtures")]
+    assert_eq!(
+        refused
+            .wait_for_readiness("riffdbd-", STARTUP_TIMEOUT)
+            .unwrap(),
+        "riffdbd-test-failure-v1\tkind=maintenance_storage class=CorruptData",
+        "the daemon must refuse the store as corrupt before it opens it for writing"
+    );
+    assert!(
+        !refused
+            .wait_for_exit(STARTUP_TIMEOUT)
+            .unwrap()
+            .status
+            .success(),
+        "the daemon must refuse to start"
+    );
+    assert_unchanged(&before, &snapshot(fixture.root()));
+}
+
+/// Rewrites the follower record of the stopped store at `database` as an
+/// earlier build wrote it: the same record without field 3, the store
+/// instance identity, framed and checksummed as a current record.
+fn strip_store_instance(database: &Path) {
+    use redb::{ReadableDatabase as _, TableDefinition};
+    let meta = TableDefinition::<&str, &[u8]>::new("meta");
+    let key = riffdb_storage_api::AuthoritativeNamespaceV1::ReplicationFollowerState
+        .metadata_key()
+        .unwrap();
+    let engine = redb::Database::open(database).unwrap();
+    let record = {
+        let read = engine.begin_read().unwrap();
+        let table = read.open_table(meta).unwrap();
+        table.get(key).unwrap().unwrap().value().to_vec()
+    };
+    // The compact header is 16 bytes; the identity, field 3, is the last
+    // field of the payload: tag 0x1a, length 16, then the identity.
+    let payload = &record[16..];
+    let field = payload.len() - 18;
+    assert_eq!(&payload[field..field + 2], &[0x1a, 0x10]);
+    let stripped = riffdb_proto::durable::encode_current_payload_after_structural_proof::<
+        riffdb_proto::storage::v1::StoredReplicationFollowerStateV3,
+    >(&payload[..field])
+    .unwrap();
+    let write = engine.begin_write().unwrap();
+    {
+        let mut table = write.open_table(meta).unwrap();
+        table.insert(key, stripped.as_slice()).unwrap();
+    }
+    write.commit().unwrap();
 }

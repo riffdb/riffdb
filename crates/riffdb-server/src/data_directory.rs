@@ -213,27 +213,22 @@ fn read_role_states(
     config: &ServerConfig,
     current_directory: &Path,
     bind: impl Fn(&DatabaseConfig) -> bool,
-) -> Result<Vec<Option<PersistedReplicationRoleV1>>, ServerConfigError> {
+) -> Result<Vec<Option<VerifiedRoleState>>, ServerConfigError> {
     let mut roles = Vec::with_capacity(config.databases().len());
     for database in config.databases() {
         let database_path = resolved_database_path(database, current_directory);
-        let verified = match load_role_state_with_store_instance(&database_path, database.alias()) {
-            Ok(verified) => verified,
-            Err(RoleStateReadError::Invalid) => {
-                return Err(ServerConfigError::InvalidFollowerConfiguration);
-            }
-            Err(RoleStateReadError::WithoutStoreInstance) => {
-                return Err(ServerConfigError::RoleStateOfAnotherStore {
-                    alias: database.alias().clone(),
-                });
-            }
-        };
+        // An invalid role state, including one of the earlier v1 schema, is
+        // refused with or without a store (ADR-0399 decision 11).
+        let verified = load_role_state_with_store_instance(&database_path, database.alias())
+            .map_err(|RoleStateReadError::Invalid| {
+                ServerConfigError::InvalidFollowerConfiguration
+            })?;
         if let Some(verified) = &verified
             && bind(database)
         {
             bind_to_store(database, verified, &database_path)?;
         }
-        roles.push(verified.map(|verified| verified.role));
+        roles.push(verified);
     }
     Ok(roles)
 }

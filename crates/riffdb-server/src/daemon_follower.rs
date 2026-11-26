@@ -333,29 +333,19 @@ pub(super) async fn connect(
 }
 
 /// The instance identity a store bootstrapped here takes (`ADR-0398` decision
-/// 3): the one a follower role state records, since that role state was bound
-/// at startup and names the store it is for, and otherwise a new one. It is
-/// used only when no store exists, since an existing store keeps its own.
+/// 3): the one the follower role state bound at startup records, since that
+/// role state names the store it is for, and otherwise a new one. The role
+/// state is read once, at startup; this never reads it again. It is used only
+/// when no store exists, since an existing store keeps its own.
 fn bootstrap_store_instance(
     database: &DatabaseConfig,
 ) -> Result<riffdb_types::StoreInstanceId, ReplicationFailure> {
-    match crate::replication_role_state::load_role_state_with_store_instance(
-        database.database_path(),
-        database.alias(),
-    ) {
-        Ok(Some(verified))
-            if matches!(
-                verified.role,
-                crate::replication_role_state::PersistedReplicationRoleV1::AttachedFollower { .. }
-            ) =>
-        {
-            Ok(verified.store_instance)
-        }
-        Ok(_) => crate::identifiers::ProductionIdentifierSources::new()
+    match database.bound_store_instance() {
+        Some(store_instance) => Ok(store_instance),
+        None => crate::identifiers::ProductionIdentifierSources::new()
             .database_ids()
             .next_store_instance_id()
             .map_err(|_| ReplicationFailure::Unavailable),
-        Err(_) => Err(ReplicationFailure::Unavailable),
     }
 }
 

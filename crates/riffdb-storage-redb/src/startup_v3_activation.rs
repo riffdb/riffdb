@@ -96,12 +96,14 @@ impl PendingV3Activation {
                 lineage,
                 DualFrontier::new(application, administration),
                 proof,
+                shared.database_path_for_snapshot(),
             )?;
         } else {
-            crate::changelog_v3_activation::stage_validated(
+            crate::changelog_v3_activation::stage_validated_at(
                 &mut transaction,
                 lineage,
                 DualFrontier::new(application, administration),
+                shared.database_path_for_snapshot(),
             )?;
         }
         shared.commit_durable(transaction)?;

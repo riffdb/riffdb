@@ -381,7 +381,10 @@ fn synthetic_control(
         generation,
     );
     let follower = ReplicationFollowerStateV3::attached(
-        crate::store::fixture_store_instance_id(source.database_id())?,
+        crate::store::fixture_store_instance_id(
+            source.database_id(),
+            std::path::Path::new("follower.redb"),
+        )?,
         source,
         evidence.applied(),
         Some(anchor),

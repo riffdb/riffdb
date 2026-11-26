@@ -226,6 +226,9 @@ pub(crate) struct DatabaseConfig {
     projections_root: PathBuf,
     /// Configured columnar projection definitions (field names unresolved until startup).
     projections: Vec<ConfiguredProjection>,
+    /// The store instance identity an attached-follower role state records,
+    /// set when that role state is read and bound at startup (`ADR-0398`).
+    bound_store_instance: Option<riffdb_types::StoreInstanceId>,
 }
 
 /// One configured columnar projection before contract-bundle resolution.
@@ -331,6 +334,17 @@ impl DatabaseConfig {
             self.outbox = None;
         }
         self.follower = follower;
+    }
+    /// The store instance identity the attached-follower role state bound at
+    /// startup records; `None` without one.
+    pub(crate) const fn bound_store_instance(&self) -> Option<riffdb_types::StoreInstanceId> {
+        self.bound_store_instance
+    }
+    pub(crate) fn set_bound_store_instance(
+        &mut self,
+        store_instance: Option<riffdb_types::StoreInstanceId>,
+    ) {
+        self.bound_store_instance = store_instance;
     }
     pub(crate) fn replication(&self) -> &ReplicationQuorumConfig {
         &self.replication
@@ -582,6 +596,7 @@ impl ServerConfig {
                     current_directory.join("projections").into_os_string(),
                 )?)?,
                 projections: parse_projection_documents(top_level_projections)?,
+                bound_store_instance: None,
             }]
         } else {
             parse_named_databases(
@@ -1520,6 +1535,7 @@ fn parse_named_databases(
                 backup_root,
                 projections_root,
                 projections: parse_projection_documents(document.projections)?,
+                bound_store_instance: None,
             })
         })
         .collect()

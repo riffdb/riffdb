@@ -397,14 +397,10 @@ fn finish_rollback(
     receipt: ContractMigrationReceiptV1,
     inputs: &MigrationDriverInputs<'_>,
 ) -> Result<(ContractMigrationReceiptV1, CheckedRedbStartup), MigrationDriverError> {
-    // The rollback restores a backup over the store, which makes a new store
-    // (ADR-0398 decision 3).
-    let store_instance = inputs
-        .database_ids
-        .next_store_instance_id()
-        .map_err(|_| MigrationDriverError)?;
+    // The rollback restores this operation's backup of this same store, so the
+    // store keeps its instance identity (ADR-0398 decision 3).
     storage
-        .rollback_contract_migration(receipt.operation_id(), store_instance)
+        .rollback_contract_migration(receipt.operation_id())
         .map_err(|_| MigrationDriverError)?;
     let restored = open_database(storage, inputs)?;
     if restored

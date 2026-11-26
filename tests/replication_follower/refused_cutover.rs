@@ -635,6 +635,11 @@ pub(super) struct Evidence {
 #[derive(Serialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub(super) enum Role {
+    Primary {
+        database_id: String,
+        history_incarnation: u64,
+        leadership_epoch: u64,
+    },
     DemotedStandby {
         database_id: String,
         history_incarnation: u64,

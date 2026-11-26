@@ -195,9 +195,11 @@ and again before an online inventory reload provisions an added database:
 - **The role state is the store's.** Every store has an instance identity, a
   UUIDv7 assigned once when the store is made: when a database is created,
   when a follower bootstraps its store, and when a backup or archive is
-  restored (each restore makes a new store). Promotion, demotion, switchover
-  and online migration keep it, and no backup, bootstrap transfer or
-  replication stream carries it into another store. Every role state
+  restored (each restore makes a new store). Promotion, demotion, switchover,
+  online migration and a contract-migration rollback keep it (the rollback
+  restores the backup the same migration took of the same store), and no
+  backup, bootstrap transfer or replication stream carries it into another
+  store. Every role state
   (schema `riffdb.replication.role-state/v2`; the file name is unchanged)
   records the database and the store instance it was written for. Under the
   lock, `riffdbd` reads each role state once, checks it, and only then applies
@@ -211,11 +213,17 @@ and again before an online inventory reload provisions an added database:
   refused with
   `RDB-CONFIG-0001: the replication role state beside database '<alias>' was
   not written for that store; ...`; a reload reports
-  `role_state_of_another_store`. A role state of the earlier
-  `riffdb.replication.role-state/v1` schema, and a store with no instance
-  identity, written by an earlier build, are refused the same way: this
-  release does not upgrade them. Remove the role state, or create a new
-  database.
+  `role_state_of_another_store`.
+- **Role states and stores of an earlier build.** A role state of the earlier
+  `riffdb.replication.role-state/v1` schema records no store instance, so it
+  binds no store. It is refused as an invalid role state, with or without a
+  store beside it, as is a role state whose store instance identity is
+  missing or malformed:
+  `RDB-CONFIG-0001: follower source configuration is invalid or incomplete`.
+  A store whose replication follower record carries no instance identity,
+  written by an earlier build, is refused as corrupt before it is opened for
+  writing. This release upgrades neither: keep the earlier build for that
+  store, or create a new database.
 - **A role state without its store.** A follower role state with no store
   beside it is applied: the follower bootstraps a new store from its recorded
   source, which must serve the recorded database, and the new store takes the
@@ -231,10 +239,13 @@ other daemon or give each daemon its own data directory. Remove a role state
 only when it was copied in from another node or another database, or to start
 a new database where a primary's store is gone; the role state a node wrote
 for its own store is what keeps a promoted or demoted node in its role across
-restarts. A Helm `StatefulSet` gives each pod its own persistent volume and
-therefore its own data directory. After an in-place restore, remove the role
-state beside the restored store: it was written for the store the backup
-replaced.
+restarts. Before you remove one, set `server.mode` in the configuration to
+the role the node should have: without its role state, a node starts in its
+configured mode, so a promoted primary configured as a follower would start
+as a follower again. A Helm `StatefulSet` gives each pod its own persistent
+volume and therefore its own data directory. After an in-place restore, set
+`server.mode` and then remove the role state beside the restored store: it was
+written for the store the backup replaced.
 
 Two cases have nothing to compare against. A follower role state copied into
 an empty data directory still bootstraps a store under it. Copying a whole data

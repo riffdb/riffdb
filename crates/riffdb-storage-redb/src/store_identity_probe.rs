@@ -90,6 +90,21 @@ pub fn probe_store_identity(
     .map(Some)
 }
 
+/// Refuses, before the engine is opened for writing, a cleanly closed store
+/// whose follower record does not decode, such as one an earlier build wrote
+/// without the store's instance identity (ADR-0399 decision 11). Opening the
+/// engine for writing rewrites its header even when nothing is committed, so
+/// a refusal after it would change the store. It reads through a read-only
+/// open and writes nothing. A store with no follower record yet is left to
+/// its own validation, and a store that cannot be opened read-only, such as
+/// one that was not closed cleanly, is left to the open that repairs it.
+pub(crate) fn refuse_undecodable_follower_record(database_path: &Path) -> Result<(), StorageError> {
+    let Ok(database) = redb::ReadOnlyDatabase::open(database_path) else {
+        return Ok(());
+    };
+    read_in(&database, crate::follower_lifecycle::store_instance).map(|_| ())
+}
+
 fn database_file_exists(database_path: &Path) -> Result<bool, StorageError> {
     match std::fs::symlink_metadata(database_path) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(true),

@@ -446,7 +446,11 @@ impl Fixture {
         // it is (ADR-0398 decision 3).
         let follower = encode_replication_follower_state_v3(
             riffdb_storage_api::ReplicationFollowerStateV3::detached(
-                crate::fixture_store_instance_id(self.history.lineage().database_id()).unwrap(),
+                crate::fixture_store_instance_id(
+                    self.history.lineage().database_id(),
+                    std::path::Path::new("primary-fence.redb"),
+                )
+                .unwrap(),
             ),
         )
         .unwrap();

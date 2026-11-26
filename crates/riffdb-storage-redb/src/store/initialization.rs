@@ -12,16 +12,25 @@ impl DatabaseInitializationPort for RedbStore {
     }
 }
 
-/// Test fixture: the store instance identity fixture stores of `database_id`
-/// take. It is derived from the database id, so a fixture is reproducible; no
-/// release path derives an identity, each mints one (ADR-0398 decision 3).
+/// Test fixture: the store instance identity the fixture store `store` of
+/// `database_id` takes. It is derived from the database id and the store's
+/// file name, so a fixture is reproducible wherever its directory is, and two
+/// fixture stores of one database with different file names have different
+/// identities. No release path derives an identity, each mints one (ADR-0398
+/// decision 3).
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
-pub fn fixture_store_instance_id(database_id: DatabaseId) -> Result<StoreInstanceId, StorageError> {
+pub fn fixture_store_instance_id(
+    database_id: DatabaseId,
+    store: &std::path::Path,
+) -> Result<StoreInstanceId, StorageError> {
     use sha2::Digest as _;
+    let name = store.file_name().unwrap_or_default().as_encoded_bytes();
     let digest = sha2::Sha256::new()
-        .chain_update(b"riffdb/test-fixture/store-instance/v1")
+        .chain_update(b"riffdb/test-fixture/store-instance/v2")
         .chain_update(database_id.as_bytes())
+        .chain_update(u64::try_from(name.len()).unwrap_or(u64::MAX).to_be_bytes())
+        .chain_update(name)
         .finalize();
     let mut random = [0_u8; 10];
     random.copy_from_slice(&digest[..10]);
@@ -121,7 +130,7 @@ impl RedbStore {
     ) -> Result<DatabaseInitializationResult, StorageError> {
         self.initialize_source(
             candidate,
-            fixture_store_instance_id(candidate)?,
+            fixture_store_instance_id(candidate, &self.shared.path)?,
             SourceCreation::ProjectionSourceFixtureV3,
         )
     }
@@ -135,7 +144,7 @@ impl RedbStore {
     ) -> Result<DatabaseInitializationResult, StorageError> {
         self.initialize_source(
             candidate,
-            fixture_store_instance_id(candidate)?,
+            fixture_store_instance_id(candidate, &self.shared.path)?,
             SourceCreation::LegacyFixture,
         )
     }
@@ -151,7 +160,7 @@ impl RedbStore {
     ) -> Result<DatabaseInitializationResult, StorageError> {
         self.initialize_source(
             candidate,
-            fixture_store_instance_id(candidate)?,
+            fixture_store_instance_id(candidate, &self.shared.path)?,
             SourceCreation::CURRENT,
         )
     }

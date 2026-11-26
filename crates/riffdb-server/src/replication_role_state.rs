@@ -34,6 +34,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{FollowerSourceConfig, ServerConfig, ServerConfigError, ServerMode};
 use crate::process_graph::FollowerDemotionReplayEvidence;
 
+/// The earlier schema, which records no store instance; it is never read as
+/// a role state.
+#[cfg(test)]
 const ROLE_STATE_SCHEMA_V1: &str = "riffdb.replication.role-state/v1";
 const ROLE_STATE_SCHEMA_V2: &str = "riffdb.replication.role-state/v2";
 const ROLE_STATE_FILE_NAME: &str = "replication-role-state-v1.json";
@@ -360,13 +363,6 @@ struct RoleStateEnvelopeV2 {
     crc32c_hex: String,
 }
 
-/// Only the schema, read first so an earlier-schema role state is told apart
-/// from a malformed one.
-#[derive(Deserialize)]
-struct RoleStateSchema {
-    schema: String,
-}
-
 /// A CRC-verified role state and the store instance it was written for.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct VerifiedRoleState {
@@ -377,11 +373,9 @@ pub(crate) struct VerifiedRoleState {
 /// Why a present role state is not applied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RoleStateReadError {
-    /// Unreadable, malformed, of another alias, or failing its CRC.
+    /// Unreadable, malformed, of another alias or of the earlier v1 schema,
+    /// failing its CRC, or without a well-formed store instance identity.
     Invalid,
-    /// Of the earlier schema, which records no store instance: it cannot be
-    /// bound to any store.
-    WithoutStoreInstance,
 }
 
 /// Computes the `<data_dir>/replication-role-state-v1.json` path for `database_path` and `alias`.
@@ -482,9 +476,9 @@ pub(crate) fn load_verified_role_state(
 }
 
 /// Loads and CRC32C-verifies the role state with the store instance it was
-/// written for. A missing or malformed identity is an invalid role state; a
-/// role state of the earlier schema is told apart, since it can be bound to
-/// no store.
+/// written for. A missing or malformed identity is an invalid role state, and
+/// so is one of the earlier v1 schema, which records no store instance and
+/// binds no store (ADR-0399 decision 11).
 pub(crate) fn load_role_state_with_store_instance(
     database_path: &Path,
     alias: &DatabaseAlias,
@@ -507,10 +501,6 @@ pub(crate) fn load_role_state_with_store_instance(
         .map_err(|_| invalid)?;
     if bytes.len() as u64 > MAX_ROLE_STATE_BYTES {
         return Err(invalid);
-    }
-    let schema: RoleStateSchema = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-    if schema.schema == ROLE_STATE_SCHEMA_V1 {
-        return Err(RoleStateReadError::WithoutStoreInstance);
     }
     let envelope: RoleStateEnvelopeV2 = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
     if envelope.schema != ROLE_STATE_SCHEMA_V2 || envelope.database_alias != alias.as_str() {
@@ -694,7 +684,7 @@ pub(crate) fn reconstruct_history_point(
 /// once, under the data-directory lock (`crate::data_directory`).
 pub(crate) fn apply_persisted_role_overrides(
     config: &mut ServerConfig,
-    roles: &[Option<PersistedReplicationRoleV1>],
+    roles: &[Option<VerifiedRoleState>],
 ) -> Result<(), ServerConfigError> {
     if roles.len() != config.databases().len() {
         return Err(ServerConfigError::InvalidFollowerConfiguration);
@@ -702,16 +692,20 @@ pub(crate) fn apply_persisted_role_overrides(
     let mut any_override = false;
     let mut any_follower = false;
     for (db, persisted) in config.databases_mut().iter_mut().zip(roles) {
-        if let Some(persisted) = persisted {
+        if let Some(verified) = persisted {
             any_override = true;
-            match persisted {
+            match &verified.role {
                 PersistedReplicationRoleV1::Primary { .. }
                 | PersistedReplicationRoleV1::DemotedStandby { .. } => {
                     db.set_follower_override(None);
+                    db.set_bound_store_instance(None);
                 }
-                PersistedReplicationRoleV1::AttachedFollower { .. } => {
-                    let source_cfg = resolve_attached_follower_config(persisted)?;
+                role @ PersistedReplicationRoleV1::AttachedFollower { .. } => {
+                    let source_cfg = resolve_attached_follower_config(role)?;
                     db.set_follower_override(Some(source_cfg));
+                    // A follower that bootstraps a missing store gives it
+                    // this identity, so the role state keeps binding it.
+                    db.set_bound_store_instance(Some(verified.store_instance));
                 }
             }
         }
@@ -808,7 +802,7 @@ mod tests {
         assert!(load_verified_role_state(&db_path, &alias).is_err());
 
         // The identity is covered by the CRC, and an earlier-schema role state
-        // is told apart from a malformed one.
+        // is invalid.
         let other = format_uuid_hyphenated(
             StoreInstanceId::from_unix_milliseconds_and_random(1_700_000_000_000, [8; 10])
                 .unwrap()
@@ -827,7 +821,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             load_role_state_with_store_instance(&db_path, &alias),
-            Err(RoleStateReadError::WithoutStoreInstance)
+            Err(RoleStateReadError::Invalid)
         );
         assert!(load_verified_role_state(&db_path, &alias).is_err());
 

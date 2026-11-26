@@ -435,6 +435,11 @@ impl RedbMaintenanceStorage {
                     // startup format preflight owns fail-closed reporting.
                     Ok(false)
                 } else {
+                    // Opening the engine for writing rewrites its header, so a
+                    // store this build refuses is refused before that open.
+                    crate::store_identity_probe::refuse_undecodable_follower_record(
+                        &self.database_file,
+                    )?;
                     match lock_existing_target(&self.database_file)? {
                         Some(database) => {
                             drop(database);
@@ -1059,12 +1064,14 @@ impl RedbMaintenanceStorage {
     }
 
     /// Restores the exact operation backup and advances restore-rewind incarnation.
-    /// The rolled-back store is a restore, so it records `store_instance`, a
-    /// newly minted instance identity (ADR-0398 decision 3).
+    ///
+    /// The rollback is not a new store: this operation took the backup from
+    /// this same store, so the rolled-back store keeps the instance identity
+    /// the backup records, which is the store's own (ADR-0398 decision 3). A
+    /// role state bound to the store before the rollback stays bound after it.
     pub fn rollback_contract_migration(
         &self,
         operation_id: ContractMigrationOperationId,
-        store_instance: riffdb_types::StoreInstanceId,
     ) -> Result<(), StorageError> {
         self.verify_path_ownership()?;
         let receipt = self
@@ -1108,14 +1115,17 @@ impl RedbMaintenanceStorage {
         if has_backup_journal {
             copy_new_synced(&source_journal, &rollback_journal)?;
         }
-        {
+        let store_instance = {
             let _history = crate::history_stub::HistoryResolver::register_backup(
                 manifest.database_id(),
                 &self.named_backup_directory(backup_name),
             );
             let database = redb::Database::open(&rollback).map_err(crate::error::database_error)?;
             crate::history_stub::hydrate_history_stubs(&database)?;
-        }
+            let read = redb::ReadableDatabase::begin_read(&database)
+                .map_err(crate::error::transaction_error)?;
+            crate::follower_lifecycle::required_store_instance(&read)?
+        };
         // The rollback restores the backup the receipt named, validated above,
         // so its anchor binds that selection (ADR-0326 decision 11).
         crate::backup::stamp_history_incarnation_for_selection(
