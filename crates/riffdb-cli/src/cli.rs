@@ -1610,6 +1610,11 @@ pub(crate) struct FollowerSelectionArgs {
 pub(crate) enum FollowerCommand {
     /// Inspects replication role, frontiers, lag sequences, and registered followers.
     Status,
+    /// Operator only: acknowledges that this retired promotion's external
+    /// receipt is lost, quieting the standing `promotion_receipt_missing`
+    /// health finding. Audited; it binds only this store's own retired
+    /// promotion and never lifts a fence.
+    AcknowledgeReceiptLoss,
     /// Coordinates a lossless primary-to-follower switchover and delta re-attachment (`RPO = 0`).
     Switchover {
         #[command(flatten)]

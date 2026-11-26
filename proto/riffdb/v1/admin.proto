@@ -38,6 +38,9 @@ enum HealthComponentKind {
   HEALTH_COMPONENT_KIND_OUTBOX = 5;
   HEALTH_COMPONENT_KIND_VECTOR_STALENESS = 6;
   HEALTH_COMPONENT_KIND_REPLICATION = 7;
+  // ADR-0379 decision 11: a retired promotion's external receipt. Reported
+  // only while its standing finding is raised or acknowledged.
+  HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT = 8;
 }
 
 enum HealthComponentStatus {
@@ -47,11 +50,24 @@ enum HealthComponentStatus {
   HEALTH_COMPONENT_STATUS_UNAVAILABLE = 3;
 }
 
+// ADR-0379 decision 11: the standing finding of a retired promotion whose
+// external receipt is absent. It never lowers readiness.
+enum PromotionReceiptFinding {
+  PROMOTION_RECEIPT_FINDING_UNSPECIFIED = 0;
+  // Reason promotion_receipt_missing: the component is DEGRADED.
+  PROMOTION_RECEIPT_FINDING_PROMOTION_RECEIPT_MISSING = 1;
+  // An operator acknowledgement of this promotion is present beside the
+  // ledger: the component is HEALTHY.
+  PROMOTION_RECEIPT_FINDING_ACKNOWLEDGED = 2;
+}
+
 message HealthComponent {
   HealthComponentKind component = 1;
   HealthComponentStatus status = 2;
   // Present only on the replication component; absent on unavailable observations.
   ReplicationStatistics replication = 3;
+  // Present exactly on the promotion_receipt component.
+  optional PromotionReceiptFinding promotion_receipt = 4;
 }
 
 enum ReplicationRole {
@@ -1145,4 +1161,28 @@ message AbandonSagaResponse {
     Unit not_found = 1;
     AbandonedSaga abandoned = 2;
   }
+}
+
+// Operator acknowledgement of a retired promotion's lost external receipt
+// (ADR-0379 decision 11). Administration surface only: no MCP tool and no
+// application SDK call reaches it. It binds the store's own retired promotion,
+// quiets its standing finding and never lifts a fence.
+message AcknowledgePromotionReceiptLossRequest {
+  bytes request_id = 1;
+}
+
+enum PromotionReceiptLossAcknowledgement {
+  PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_UNSPECIFIED = 0;
+  // This request wrote the acknowledgement.
+  PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ACKNOWLEDGED = 1;
+  // A matching acknowledgement was already present.
+  PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ALREADY_ACKNOWLEDGED = 2;
+  // The promotion's exact receipt is present: nothing is lost.
+  PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_RECEIPT_PRESENT = 3;
+  // The store holds no retired promotion.
+  PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION = 4;
+}
+
+message AcknowledgePromotionReceiptLossResponse {
+  PromotionReceiptLossAcknowledgement outcome = 1;
 }

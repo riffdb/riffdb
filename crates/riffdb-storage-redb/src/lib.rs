@@ -88,6 +88,7 @@ mod promotion_retirement_fixtures;
 #[doc(hidden)]
 pub use promotion_retirement_fixtures::{
     PromotionRetirementPlantFixture, plant_promotion_retirement_fixture,
+    rebind_receipt_loss_acknowledgement_fixture,
 };
 mod follower_lifecycle;
 mod format_preflight;
@@ -440,9 +441,10 @@ pub use maintenance::{
     conversion_dry_run_required_bytes,
 };
 pub use maintenance::{
-    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptLossAcknowledgementV1,
-    PromotionRetirementOutcomeV1, ReadyPromotionConversionV1, RetiredPromotionJoinV1,
-    RetiredPromotionReceiptV1, RetiredPromotionV1, ValidatedPromotionSourceV1,
+    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,
+    PromotionReceiptLossAcknowledgementV1, PromotionRetirementOutcomeV1,
+    ReadyPromotionConversionV1, RetiredPromotionJoinV1, RetiredPromotionReceiptV1,
+    RetiredPromotionV1, ValidatedPromotionSourceV1,
 };
 #[doc(hidden)]
 pub use maintenance::{

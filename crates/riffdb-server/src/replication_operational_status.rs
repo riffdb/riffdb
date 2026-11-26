@@ -85,6 +85,12 @@ impl ProductionOperationalStatusPort {
             };
             let snapshot = OperationalHealthSnapshot::new(components)
                 .map_err(|_| OperationalStatusError::Integrity)?;
+            let snapshot = attach_promotion_receipt(
+                snapshot,
+                base.promotion_receipt
+                    .as_ref()
+                    .and_then(riffdb_storage_redb::PromotionReceiptFindingV1::receipt),
+            )?;
             let snapshot = attach_storage_scrub(
                 snapshot,
                 base.storage_scrub

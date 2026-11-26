@@ -538,6 +538,51 @@ delegate_operation! {
 }
 
 impl AdministrationApplication for LifecycleApplicationService {
+    fn acknowledge_promotion_receipt_loss(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::AcknowledgePromotionReceiptLossRequest,
+    ) -> ServiceFuture<'_, riffdb_service::AcknowledgePromotionReceiptLossResult> {
+        const OPERATION: ServiceOperationV1 = ServiceOperationV1::AcknowledgePromotionReceiptLoss;
+        match self.route.try_acquire_cutover_permit() {
+            None => {
+                let Some(service) = self.admit(OPERATION) else {
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    service
+                        .acknowledge_promotion_receipt_loss(context, request)
+                        .await
+                })
+            }
+            Some(CutoverPermitAttempt::Immediate(guard)) => {
+                let Some(service) = self.admit(OPERATION) else {
+                    drop(guard);
+                    return unavailable();
+                };
+                Box::pin(async move {
+                    let _guard = guard;
+                    service
+                        .acknowledge_promotion_receipt_loss(context, request)
+                        .await
+                })
+            }
+            Some(CutoverPermitAttempt::Rejected(err)) => Box::pin(async move { Err(err.into()) }),
+            Some(CutoverPermitAttempt::Parked(parked_fut)) => {
+                let route = Arc::clone(&self.route);
+                Box::pin(async move {
+                    let _guard = parked_fut.await?;
+                    let Some(service) = route.admit_authenticated(OPERATION) else {
+                        return Err(PublicError::storage_unavailable().into());
+                    };
+                    service
+                        .acknowledge_promotion_receipt_loss(context, request)
+                        .await
+                })
+            }
+        }
+    }
+
     fn abandon_saga(
         &self,
         context: RequestContext,
@@ -1940,6 +1985,24 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
 }
 
 impl AdministrationApplication for ProductionApplicationService {
+    fn acknowledge_promotion_receipt_loss(
+        &self,
+        context: RequestContext,
+        request: riffdb_service::AcknowledgePromotionReceiptLossRequest,
+    ) -> ServiceFuture<'_, riffdb_service::AcknowledgePromotionReceiptLossResult> {
+        if !self.ensure_primary_lease_valid() {
+            return unavailable();
+        }
+        Box::pin(async move {
+            let result = self
+                .service
+                .acknowledge_promotion_receipt_loss(context, request)
+                .await?;
+            self.wait_for_current_changelog_quorum().await?;
+            Ok(result)
+        })
+    }
+
     fn abandon_saga(
         &self,
         context: RequestContext,

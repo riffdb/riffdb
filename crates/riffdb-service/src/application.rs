@@ -228,6 +228,20 @@ pub trait AdministrationApplication: Send + Sync {
         Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
     }
 
+    /// Acknowledges the loss of the store's retired promotion receipt
+    /// (`ADR-0379` decision 11): an audited capability-administration command
+    /// that writes the bounded external acknowledgement, quiets the standing
+    /// `promotion_receipt_missing` finding and never lifts a fence.
+    /// Administration gRPC and CLI only, never MCP or the application SDK
+    /// surface.
+    fn acknowledge_promotion_receipt_loss(
+        &self,
+        _context: RequestContext,
+        _request: crate::AcknowledgePromotionReceiptLossRequest,
+    ) -> ServiceFuture<'_, crate::AcknowledgePromotionReceiptLossResult> {
+        Box::pin(async { Err(riffdb_errors::PublicError::storage_unavailable().into()) })
+    }
+
     /// Retires exactly the selected registration generation through durable audit.
     fn retire_follower(
         &self,

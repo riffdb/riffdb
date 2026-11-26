@@ -5059,6 +5059,20 @@ pub enum HealthComponentKind {
     VectorStaleness,
     /// Sequence-only replication progress (ADR-0178).
     Replication,
+    /// A retired promotion's external receipt (ADR-0379 decision 11),
+    /// reported only while its standing finding is raised or acknowledged.
+    PromotionReceipt,
+}
+
+/// The standing finding of a retired promotion whose external receipt is
+/// absent (ADR-0379 decision 11). It never lowers readiness.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PromotionReceiptFinding {
+    /// Reason `promotion_receipt_missing`: the component is degraded.
+    PromotionReceiptMissing,
+    /// A matching operator acknowledgement is present: the component is
+    /// healthy.
+    Acknowledged,
 }
 
 /// Closed status of one health component.
@@ -5078,13 +5092,34 @@ pub struct ComponentHealth {
     component: HealthComponentKind,
     status: HealthComponentStatus,
     replication: Option<crate::ReplicationStatistics>,
+    promotion_receipt: Option<PromotionReceiptFinding>,
 }
 
 impl ComponentHealth {
-    /// Creates one closed component signal.
+    /// Creates one closed component signal. The promotion-receipt component
+    /// is built only by [`Self::promotion_receipt`], which carries its finding.
     #[must_use]
     pub const fn new(component: HealthComponentKind, status: HealthComponentStatus) -> Self {
-        Self { component, status, replication: None }
+        Self { component, status, replication: None, promotion_receipt: None }
+    }
+    /// Creates the promotion-receipt component from its standing finding:
+    /// degraded while the receipt is missing, healthy once acknowledged.
+    #[must_use]
+    pub const fn promotion_receipt(finding: PromotionReceiptFinding) -> Self {
+        Self {
+            component: HealthComponentKind::PromotionReceipt,
+            status: match finding {
+                PromotionReceiptFinding::PromotionReceiptMissing => HealthComponentStatus::Degraded,
+                PromotionReceiptFinding::Acknowledged => HealthComponentStatus::Healthy,
+            },
+            replication: None,
+            promotion_receipt: Some(finding),
+        }
+    }
+    /// The promotion-receipt finding; other component identities have none.
+    #[must_use]
+    pub const fn promotion_receipt_finding(self) -> Option<PromotionReceiptFinding> {
+        self.promotion_receipt
     }
     /// Creates the sole replication component from observed progress.
     #[must_use]
@@ -5095,6 +5130,7 @@ impl ComponentHealth {
             component: HealthComponentKind::Replication,
             status: if healthy { HealthComponentStatus::Healthy } else { HealthComponentStatus::Degraded },
             replication: Some(progress),
+            promotion_receipt: None,
         }
     }
     /// Includes the source's checked registration-policy observation. Configured
@@ -5472,6 +5508,13 @@ fn canonicalize_health_components(
     {
         return Err(ServiceDtoError::Duplicate);
     }
+    // The promotion-receipt component exists only with its finding.
+    if components.iter().any(|component| {
+        (component.component() == HealthComponentKind::PromotionReceipt)
+            != component.promotion_receipt.is_some()
+    }) {
+        return Err(ServiceDtoError::OutOfRange);
+    }
     Ok(())
 }
 
@@ -5527,6 +5570,7 @@ fn classify_health_for_role(
         matches!(component.component(),
             HealthComponentKind::Projection | HealthComponentKind::Outbox
                 | HealthComponentKind::VectorStaleness | HealthComponentKind::Replication
+                | HealthComponentKind::PromotionReceipt
         ) && component.status() != HealthComponentStatus::Healthy
     }) { HealthStatus::Degraded } else { HealthStatus::Ready }
 }
@@ -11638,6 +11682,48 @@ contract OutcomeShapes version 1 {
                 ),
             ]),
             Err(ServiceDtoError::Duplicate)
+        );
+    }
+
+    // req: PRT-005
+    /// ADR-0379 decision 11: a missing promotion receipt degrades only its
+    /// own component and keeps readiness; an acknowledged loss is healthy.
+    #[test]
+    fn promotion_receipt_finding_degrades_health_without_withdrawing_readiness() {
+        let version = Some(ContractVersion::new(1).expect("version"));
+        let ready = || vec![
+            ComponentHealth::new(HealthComponentKind::AuthoritativeStorage, HealthComponentStatus::Healthy),
+            ComponentHealth::new(HealthComponentKind::Catalog, HealthComponentStatus::Healthy),
+            ComponentHealth::new(
+                HealthComponentKind::CommitCoordinator,
+                HealthComponentStatus::Healthy,
+            ),
+        ];
+        for (finding, status, overall) in [
+            (
+                PromotionReceiptFinding::PromotionReceiptMissing,
+                HealthComponentStatus::Degraded,
+                HealthStatus::Degraded,
+            ),
+            (PromotionReceiptFinding::Acknowledged, HealthComponentStatus::Healthy, HealthStatus::Ready),
+        ] {
+            let component = ComponentHealth::promotion_receipt(finding);
+            assert_eq!(component.status(), status);
+            assert_eq!(component.promotion_receipt_finding(), Some(finding));
+            let mut components = ready();
+            components.push(component);
+            let snapshot = OperationalHealthSnapshot::new(components).expect("components");
+            assert_eq!(classify_health(version, snapshot.components(), None), overall);
+        }
+        let mut bare = ready();
+        bare.push(ComponentHealth::new(
+            HealthComponentKind::PromotionReceipt,
+            HealthComponentStatus::Degraded,
+        ));
+        assert_eq!(
+            OperationalHealthSnapshot::new(bare),
+            Err(ServiceDtoError::OutOfRange),
+            "the component carries its finding"
         );
     }
 

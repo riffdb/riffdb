@@ -57,7 +57,7 @@ const MAX_COMMIT_COLLECTION_ITEMS: usize = 4_096;
 const MAX_DIAGNOSTICS: usize = 32;
 const MAX_EXPECTED_TOKENS: usize = 16;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_AUTHENTICATED_HEALTH_COMPONENTS: usize = 7;
+const MAX_AUTHENTICATED_HEALTH_COMPONENTS: usize = 8;
 const MAX_BUILD_STRING_BYTES: usize = 128;
 const MAX_COMMAND_EXPLAIN_ITEMS: usize = 4_096;
 const MAX_COMMAND_BATCH_ITEMS: usize = 16;
@@ -2904,6 +2904,22 @@ fn validate_health_response(message: &v1::HealthResponse) -> Result<(), PublicWi
                         if component.status != v1::HealthComponentStatus::Unavailable as i32 => return Err(PublicWireError::MissingRequiredField),
                     (v1::HealthComponentKind::Replication, None) | (_, None) => {},
                     (_, Some(_)) => return Err(PublicWireError::NonCanonical),
+                }
+                // ADR-0379 decision 11: the finding is present exactly on the
+                // promotion_receipt component; a missing receipt degrades it
+                // and an acknowledged loss leaves it healthy.
+                match (kind, component.promotion_receipt) {
+                    (v1::HealthComponentKind::PromotionReceipt, Some(finding)) => {
+                        let expected = match v1::PromotionReceiptFinding::try_from(finding) {
+                            Ok(v1::PromotionReceiptFinding::PromotionReceiptMissing) => v1::HealthComponentStatus::Degraded,
+                            Ok(v1::PromotionReceiptFinding::Acknowledged) => v1::HealthComponentStatus::Healthy,
+                            _ => return Err(PublicWireError::InvalidEnum),
+                        };
+                        if component.status != expected as i32 { return Err(PublicWireError::InconsistentFields); }
+                    }
+                    (v1::HealthComponentKind::PromotionReceipt, None) => return Err(PublicWireError::MissingRequiredField),
+                    (_, Some(_)) => return Err(PublicWireError::NonCanonical),
+                    (_, None) => {}
                 }
                 previous = component.component;
             }
@@ -7594,7 +7610,7 @@ fn preflight_prebootstrap_health(input: &[u8]) -> Result<(), PublicWireError> {
 }
 
 fn preflight_health_component(input: &[u8]) -> Result<(), PublicWireError> {
-    preflight_nested_message(input, 3, &[], &[], &[
+    preflight_nested_message(input, 4, &[], &[], &[
         NestedRule { field: 3, preflight: preflight_replication_statistics },
     ], &[])
 }
@@ -12270,6 +12286,30 @@ fn validate_abandon_saga_response(message: &v1::AbandonSagaResponse) -> Result<(
 impl_public_message!(v1::AbandonSagaRequest, MAX_PUBLIC_REQUEST_BYTES, 3, &[], &[], preflight_abandon_saga, validate_abandon_saga);
 impl_public_message!(v1::AbandonSagaResponse, MAX_PUBLIC_RESPONSE_BYTES, 2, &[], &[&[1, 2]], preflight_abandon_saga_response, validate_abandon_saga_response);
 
+// Operator acknowledgement of a retired promotion's lost receipt (ADR-0379
+// decision 11).
+fn preflight_acknowledge_promotion_receipt_loss(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 1, &[], &[], &[], &[])
+}
+fn preflight_acknowledge_promotion_receipt_loss_response(input: &[u8]) -> Result<(), PublicWireError> {
+    preflight_nested_message(input, 1, &[], &[], &[], &[])
+}
+fn validate_acknowledge_promotion_receipt_loss(
+    message: &v1::AcknowledgePromotionReceiptLossRequest,
+) -> Result<(), PublicWireError> {
+    request_id(&message.request_id)
+}
+fn validate_acknowledge_promotion_receipt_loss_response(
+    message: &v1::AcknowledgePromotionReceiptLossResponse,
+) -> Result<(), PublicWireError> {
+    match v1::PromotionReceiptLossAcknowledgement::try_from(message.outcome) {
+        Ok(v1::PromotionReceiptLossAcknowledgement::Unspecified) | Err(_) => Err(PublicWireError::InvalidEnum),
+        Ok(_) => Ok(()),
+    }
+}
+impl_public_message!(v1::AcknowledgePromotionReceiptLossRequest, MAX_PUBLIC_REQUEST_BYTES, 1, &[], &[], preflight_acknowledge_promotion_receipt_loss, validate_acknowledge_promotion_receipt_loss);
+impl_public_message!(v1::AcknowledgePromotionReceiptLossResponse, MAX_PUBLIC_RESPONSE_BYTES, 1, &[], &[], preflight_acknowledge_promotion_receipt_loss_response, validate_acknowledge_promotion_receipt_loss_response);
+
 #[cfg(test)]
 mod application_reimport_tests {
     use super::*;
@@ -12621,7 +12661,7 @@ impl_public_message!(v1::DemotePrimaryToFollowerResponse, MAX_PUBLIC_RESPONSE_BY
 /// Registry schema version used for this generated validation inventory.
 pub const GENERATED_OPERATION_REGISTRY_VERSION: u32 = 1;
 /// Number of public semantic operations covered by generated validation.
-pub const GENERATED_PUBLIC_OPERATION_COUNT: usize = 64;
+pub const GENERATED_PUBLIC_OPERATION_COUNT: usize = 65;
 /// Descriptor-checked registry row used by generated validation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GeneratedPublicValidationMessage {
@@ -12708,6 +12748,7 @@ pub const GENERATED_PUBLIC_VALIDATION_MESSAGES: &[GeneratedPublicValidationMessa
     GeneratedPublicValidationMessage { tag: 62, operation: "PromoteFollower", request: "riffdb.v1.PromoteFollowerRequest", request_fields: 6, response: "riffdb.v1.PromoteFollowerResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 63, operation: "RecoverCommandOutcome", request: "riffdb.v1.ExecuteCommandRequest", request_fields: 4, response: "riffdb.v1.GetOutcomeResponse", response_fields: 2, request_bytes: 8388608, response_bytes: 4194304 },
     GeneratedPublicValidationMessage { tag: 64, operation: "AbandonSaga", request: "riffdb.v1.AbandonSagaRequest", request_fields: 3, response: "riffdb.v1.AbandonSagaResponse", response_fields: 2, request_bytes: 1048576, response_bytes: 4194304 },
+    GeneratedPublicValidationMessage { tag: 65, operation: "AcknowledgePromotionReceiptLoss", request: "riffdb.v1.AcknowledgePromotionReceiptLossRequest", request_fields: 1, response: "riffdb.v1.AcknowledgePromotionReceiptLossResponse", response_fields: 1, request_bytes: 1048576, response_bytes: 4194304 },
 ];
 /// Descriptor-checked audit-exempt maintenance declaration (ADR-0203).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

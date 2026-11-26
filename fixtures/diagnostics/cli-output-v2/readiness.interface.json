@@ -29,7 +29,8 @@
     "projection",
     "outbox",
     "vector_staleness",
-    "replication"
+    "replication",
+    "promotion_receipt"
   ],
   "statuses": [
     "healthy",
@@ -39,7 +40,7 @@
     "initializing_bootstrap"
   ],
   "bounds": {
-    "components": 7,
+    "components": 8,
     "diagnostics": 32,
     "diagnostic_bytes": 65536
   },

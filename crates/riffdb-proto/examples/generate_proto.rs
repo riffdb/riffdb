@@ -976,6 +976,7 @@ const EXPECTED_METHODS: &[(&str, &str, bool)] = &[
     ("AdminService", "PromoteFollower", false),
     ("AdminService", "DemotePrimaryToFollower", false),
     ("AdminService", "AbandonSaga", false),
+    ("AdminService", "AcknowledgePromotionReceiptLoss", false),
     ("AdminService", "Stats", false),
     ("AdminService", "StartApplicationInstallation", false),
     ("CommandService", "Execute", false),
@@ -1031,11 +1032,16 @@ const DISCOVERY_PAGE_BOUNDARIES: [(&str, usize, bool, &str); 4] = [
     ("limit-500-exact-end", 500, false, "exact_end"),
 ];
 
-const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 29] = [
+const WP137_OPTIONAL_COVERAGE: [(&str, &str, &str); 30] = [
     (
         "riffdb.v1.AuthenticatedHealth.storage_scrub",
         "AdminService.Health:response:authenticated",
         "AdminService.Health:response:scrub-failed",
+    ),
+    (
+        "riffdb.v1.HealthComponent.promotion_receipt",
+        "AdminService.Health:response:authenticated",
+        "AdminService.Health:response:promotion-receipt-missing",
     ),
     (
         "riffdb.v1.StorageScrubHealth.incident_id",
@@ -4626,6 +4632,44 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
         "riffdb.v1.HealthResponse",
         &scrub_failed,
     );
+    // ADR-0379 decision 11: a retired promotion's missing receipt degrades
+    // only its own component; readiness is kept. An acknowledged loss leaves
+    // the component healthy.
+    for (representation, finding, status, overall) in [
+        (
+            "promotion-receipt-missing",
+            v1::PromotionReceiptFinding::PromotionReceiptMissing,
+            v1::HealthComponentStatus::Degraded,
+            v1::HealthStatus::Degraded,
+        ),
+        (
+            "promotion-receipt-acknowledged",
+            v1::PromotionReceiptFinding::Acknowledged,
+            v1::HealthComponentStatus::Healthy,
+            v1::HealthStatus::Ready,
+        ),
+    ] {
+        let mut finding_health = public_authenticated_health();
+        if let Some(v1::health_response::Result::Authenticated(health)) =
+            finding_health.result.as_mut()
+        {
+            health.status = overall as i32;
+            health.components.push(v1::HealthComponent {
+                component: v1::HealthComponentKind::PromotionReceipt as i32,
+                status: status as i32,
+                replication: None,
+                promotion_receipt: Some(finding as i32),
+            });
+        }
+        append_client_vector(
+            &mut output,
+            "AdminService.Health",
+            "response",
+            representation,
+            "riffdb.v1.HealthResponse",
+            &finding_health,
+        );
+    }
 
     append_client_vector(
         &mut output,

@@ -21,6 +21,8 @@ pub struct HealthComponent {
     pub status: i32,
     #[prost(message, optional, tag = "3")]
     pub replication: ::core::option::Option<ReplicationStatistics>,
+    #[prost(enumeration = "PromotionReceiptFinding", optional, tag = "4")]
+    pub promotion_receipt: ::core::option::Option<i32>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReplicationFrontier {
@@ -1282,6 +1284,16 @@ pub mod abandon_saga_response {
         Abandoned(super::AbandonedSaga),
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AcknowledgePromotionReceiptLossRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub request_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AcknowledgePromotionReceiptLossResponse {
+    #[prost(enumeration = "PromotionReceiptLossAcknowledgement", tag = "1")]
+    pub outcome: i32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum PreBootstrapLifecycle {
@@ -1362,6 +1374,7 @@ pub enum HealthComponentKind {
     Outbox = 5,
     VectorStaleness = 6,
     Replication = 7,
+    PromotionReceipt = 8,
 }
 impl HealthComponentKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1378,6 +1391,7 @@ impl HealthComponentKind {
             Self::Outbox => "HEALTH_COMPONENT_KIND_OUTBOX",
             Self::VectorStaleness => "HEALTH_COMPONENT_KIND_VECTOR_STALENESS",
             Self::Replication => "HEALTH_COMPONENT_KIND_REPLICATION",
+            Self::PromotionReceipt => "HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1393,6 +1407,7 @@ impl HealthComponentKind {
             "HEALTH_COMPONENT_KIND_OUTBOX" => Some(Self::Outbox),
             "HEALTH_COMPONENT_KIND_VECTOR_STALENESS" => Some(Self::VectorStaleness),
             "HEALTH_COMPONENT_KIND_REPLICATION" => Some(Self::Replication),
+            "HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT" => Some(Self::PromotionReceipt),
             _ => None,
         }
     }
@@ -1425,6 +1440,39 @@ impl HealthComponentStatus {
             "HEALTH_COMPONENT_STATUS_HEALTHY" => Some(Self::Healthy),
             "HEALTH_COMPONENT_STATUS_DEGRADED" => Some(Self::Degraded),
             "HEALTH_COMPONENT_STATUS_UNAVAILABLE" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PromotionReceiptFinding {
+    Unspecified = 0,
+    PromotionReceiptMissing = 1,
+    Acknowledged = 2,
+}
+impl PromotionReceiptFinding {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROMOTION_RECEIPT_FINDING_UNSPECIFIED",
+            Self::PromotionReceiptMissing => {
+                "PROMOTION_RECEIPT_FINDING_PROMOTION_RECEIPT_MISSING"
+            }
+            Self::Acknowledged => "PROMOTION_RECEIPT_FINDING_ACKNOWLEDGED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROMOTION_RECEIPT_FINDING_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROMOTION_RECEIPT_FINDING_PROMOTION_RECEIPT_MISSING" => {
+                Some(Self::PromotionReceiptMissing)
+            }
+            "PROMOTION_RECEIPT_FINDING_ACKNOWLEDGED" => Some(Self::Acknowledged),
             _ => None,
         }
     }
@@ -2980,6 +3028,57 @@ impl ApplicationReimportFailure {
                 Some(Self::ObservationMismatch)
             }
             "APPLICATION_REIMPORT_FAILURE_CANCELLED" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PromotionReceiptLossAcknowledgement {
+    Unspecified = 0,
+    Acknowledged = 1,
+    AlreadyAcknowledged = 2,
+    ReceiptPresent = 3,
+    NoRetiredPromotion = 4,
+}
+impl PromotionReceiptLossAcknowledgement {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_UNSPECIFIED",
+            Self::Acknowledged => "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ACKNOWLEDGED",
+            Self::AlreadyAcknowledged => {
+                "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ALREADY_ACKNOWLEDGED"
+            }
+            Self::ReceiptPresent => {
+                "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_RECEIPT_PRESENT"
+            }
+            Self::NoRetiredPromotion => {
+                "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION"
+            }
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_UNSPECIFIED" => {
+                Some(Self::Unspecified)
+            }
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ACKNOWLEDGED" => {
+                Some(Self::Acknowledged)
+            }
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ALREADY_ACKNOWLEDGED" => {
+                Some(Self::AlreadyAcknowledged)
+            }
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_RECEIPT_PRESENT" => {
+                Some(Self::ReceiptPresent)
+            }
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION" => {
+                Some(Self::NoRetiredPromotion)
+            }
             _ => None,
         }
     }

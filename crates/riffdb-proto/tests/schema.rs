@@ -505,7 +505,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         }
     }
     methods.sort();
-    assert_eq!(methods.len(), 81);
+    assert_eq!(methods.len(), 82);
     let descriptor_order = descriptors
         .file
         .iter()
@@ -629,6 +629,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             "PromoteFollower",
             "DemotePrimaryToFollower",
             "AbandonSaga",
+            "AcknowledgePromotionReceiptLoss",
         ]
     );
     assert_eq!(
@@ -833,6 +834,8 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
         "AbandonSagaRequest",
         "AbandonedSaga",
         "AbandonSagaResponse",
+        "AcknowledgePromotionReceiptLossRequest",
+        "AcknowledgePromotionReceiptLossResponse",
     ];
     assert!(
         completed
@@ -844,7 +847,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        326
+        328
     );
     assert_eq!(
         messages

@@ -293,6 +293,7 @@ fn capability_cancellation_guard_outlives_invocation_construction() {
     assert!(handler.contains("lifecycle_guard.complete(completion)"));
 }
 
+// req: PRT-005
 #[test]
 fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_surface() {
     let services = include_str!("../../../proto/riffdb/v1/services.proto");
@@ -308,7 +309,7 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
             .lines()
             .filter(|line| line.trim_start().starts_with("rpc "))
             .count(),
-        70
+        71
     );
     assert_eq!(services.matches("rpc ExecuteBatch(").count(), 1);
     for rpc in [
@@ -337,6 +338,7 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
         "rpc ApplyApplicationReimportPage(",
         "rpc GetApplicationReimport(",
         "rpc CancelApplicationReimport(",
+        "rpc AcknowledgePromotionReceiptLoss(",
     ] {
         assert_eq!(services.matches(rpc).count(), 1, "missing exact {rpc}");
     }
@@ -355,6 +357,9 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
     assert!(!normalized.contains("campaign"));
     assert!(!normalized.contains("export"));
     assert!(!normalized.contains("reimport"));
+    assert!(!normalized.contains("acknowledgepromotionreceiptloss"));
+    assert!(!normalized.contains("acknowledge_promotion_receipt_loss"));
+    assert!(!normalized.contains("receipt_loss"));
 
     for (surface, source) in [
         (
@@ -390,6 +395,8 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
             "retire_follower",
             "promotefollower",
             "promote_follower",
+            "acknowledgepromotionreceiptloss",
+            "acknowledge_promotion_receipt_loss",
         ] {
             assert!(!normalized.contains(operation), "{surface}: {operation}");
         }

@@ -1834,6 +1834,11 @@ fn normal_v1_method(path: &str) -> Option<(ServiceOperationV1, bool, bool)> {
         "/riffdb.v1.AdminService/AbandonSaga" => {
             Some((ServiceOperationV1::AbandonSaga, false, false))
         }
+        "/riffdb.v1.AdminService/AcknowledgePromotionReceiptLoss" => Some((
+            ServiceOperationV1::AcknowledgePromotionReceiptLoss,
+            false,
+            false,
+        )),
         "/riffdb.v1.AdminService/FenceReplicationPrimary" => {
             Some((ServiceOperationV1::FenceReplicationPrimary, false, false))
         }
@@ -4967,6 +4972,31 @@ impl AdminService for GrpcApplication {
             Self::finish_normal_invocation(request_id, principal, deadline);
         let result = map_service(service.abandon_saga(context, request).await)?;
         Ok(Response::new(crate::abandon_saga_result_to_proto(result)?))
+    }
+
+    async fn acknowledge_promotion_receipt_loss(
+        &self,
+        request: Request<v1::AcknowledgePromotionReceiptLossRequest>,
+    ) -> Result<Response<v1::AcknowledgePromotionReceiptLossResponse>, Status> {
+        let (metadata, _peer, message) = split_request(request);
+        let lifecycle = self.select_lifecycle(&metadata)?;
+        let (service, principal, deadline) = self.normal_batch_invocation_with(
+            lifecycle.as_ref(),
+            ServiceOperationV1::AcknowledgePromotionReceiptLoss,
+            &metadata,
+        )?;
+        let (request_id, request) =
+            crate::acknowledge_promotion_receipt_loss_request_from_proto(message)?;
+        let (context, _cancellation) =
+            Self::finish_normal_invocation(request_id, principal, deadline);
+        let result = map_service(
+            service
+                .acknowledge_promotion_receipt_loss(context, request)
+                .await,
+        )?;
+        Ok(Response::new(
+            crate::acknowledge_promotion_receipt_loss_result_to_proto(result),
+        ))
     }
 
     async fn retire_follower(

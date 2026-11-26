@@ -910,6 +910,7 @@ impl ProductionGraphBuilder {
             )
             .with_storage_scrub(scrub_status.clone())
             .with_archive_status(archive_status.clone())
+            .with_promotion_receipt_finding(maintenance.promotion_receipt_finding())
             .with_replication(
                 replication_observations,
                 configured_voter_ids.clone(),
@@ -1010,6 +1011,9 @@ impl ProductionGraphBuilder {
         .with_tokenized_text(tokenized_text)
         .with_vector_projection(vector_projection)
         .with_offline_maintenance(offline_maintenance)
+        .with_promotion_receipt_loss_acknowledgement(
+            maintenance.promotion_receipt_loss_acknowledgement(&blocking),
+        )
         .with_contract_migration(migration)
         .with_application_installation(installation);
         let providers = providers

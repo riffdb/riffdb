@@ -169,7 +169,7 @@ fn every_client_vector_passes_its_strict_public_boundary() {
         }
         count += 1;
     }
-    assert_eq!(count, 180);
+    assert_eq!(count, 182);
     assert_eq!(rpcs.len(), 31);
     assert_eq!(request_rpcs, rpcs);
     assert_eq!(visible_rpcs, rpcs);
@@ -1542,6 +1542,51 @@ fn expected_enum_values() -> BTreeSet<String> {
             "HEALTH_COMPONENT_KIND_REPLICATION",
         ),
         (
+            "riffdb.v1.HealthComponentKind",
+            8,
+            "HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptFinding",
+            0,
+            "PROMOTION_RECEIPT_FINDING_UNSPECIFIED",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptFinding",
+            1,
+            "PROMOTION_RECEIPT_FINDING_PROMOTION_RECEIPT_MISSING",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptFinding",
+            2,
+            "PROMOTION_RECEIPT_FINDING_ACKNOWLEDGED",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptLossAcknowledgement",
+            0,
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_UNSPECIFIED",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptLossAcknowledgement",
+            1,
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ACKNOWLEDGED",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptLossAcknowledgement",
+            2,
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ALREADY_ACKNOWLEDGED",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptLossAcknowledgement",
+            3,
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_RECEIPT_PRESENT",
+        ),
+        (
+            "riffdb.v1.PromotionReceiptLossAcknowledgement",
+            4,
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION",
+        ),
+        (
             "riffdb.v1.StorageScrubHealthState",
             0,
             "STORAGE_SCRUB_HEALTH_STATE_UNSPECIFIED",
@@ -1790,6 +1835,11 @@ fn expected_optional_registry() -> BTreeSet<String> {
             "AdminService.Health:response:scrub-failed",
         ),
         (
+            "riffdb.v1.HealthComponent.promotion_receipt",
+            "AdminService.Health:response:authenticated",
+            "AdminService.Health:response:promotion-receipt-missing",
+        ),
+        (
             "riffdb.v1.RegisterFollowerRequest.expires_at_application_sequence",
             "AdminService.RegisterFollower:request:no-expiry",
             "AdminService.RegisterFollower:request:configured-expiry",
@@ -1990,6 +2040,15 @@ fn optional_field_present(field: &str, vector: &FixtureVector<'_>) -> bool {
         "riffdb.v1.AuthenticatedHealth.storage_scrub" => storage_scrub(vector).is_some(),
         "riffdb.v1.StorageScrubHealth.incident_id" => {
             storage_scrub(vector).is_some_and(|scrub| scrub.incident_id.is_some())
+        }
+        "riffdb.v1.HealthComponent.promotion_receipt" => {
+            match strict_decode::<v1::HealthResponse>(vector, "riffdb.v1.HealthResponse").result {
+                Some(v1::health_response::Result::Authenticated(health)) => health
+                    .components
+                    .iter()
+                    .any(|component| component.promotion_receipt.is_some()),
+                _ => false,
+            }
         }
         "riffdb.v1.RegisterFollowerRequest.expires_at_application_sequence" => {
             strict_decode::<v1::RegisterFollowerRequest>(
@@ -2341,7 +2400,7 @@ fn assert_unspecified_enum_rejected(enumeration: &str, message_type: &str, bytes
 #[test]
 fn wp137_enum_optional_and_page_registry_is_complete() {
     let (vectors, registry) = fixture_sections();
-    assert_eq!(vectors.len(), 180);
+    assert_eq!(vectors.len(), 182);
 
     let expected_enums = expected_enum_values();
     let expected_optionals = expected_optional_registry();

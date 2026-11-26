@@ -84,12 +84,20 @@ impl RedbMaintenanceStorage {
         }) {
             return Err(corrupt());
         }
-        self.write_promotion_retirement(
+        let (retirement, outcome) = self.write_promotion_retirement(
             &record,
             PromotionReceiptEvidenceV1::Joined,
             Placement::InitialCutover,
-        )
-        .map(|(_, outcome)| outcome)
+        )?;
+        // The receipt was just joined: this owner holds the retired promotion
+        // with no standing finding (`ADR-0379` decision 11).
+        self.promotion_receipt_finding.set_present(
+            super::promotion_reconciliation::RetiredPromotionV1 {
+                control: record,
+                retirement,
+            },
+        );
+        Ok(outcome)
     }
 
     /// The closed retirement commit (`ADR-0379` decisions 2 to 4): one durable

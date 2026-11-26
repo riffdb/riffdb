@@ -50,6 +50,14 @@ impl AdministrationApplication for RiffDbService {
         self.abandon_saga_operation(context, request)
     }
 
+    fn acknowledge_promotion_receipt_loss(
+        &self,
+        context: RequestContext,
+        request: crate::AcknowledgePromotionReceiptLossRequest,
+    ) -> ServiceFuture<'_, crate::AcknowledgePromotionReceiptLossResult> {
+        self.acknowledge_promotion_receipt_loss_operation(context, request)
+    }
+
     fn fence_replication_primary(
         &self,
         context: RequestContext,

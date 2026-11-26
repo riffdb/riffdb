@@ -1076,6 +1076,10 @@ enum OperationKind {
     },
     GetHealth,
     GetStatistics,
+    /// `ADR-0379` decision 11: the operator acknowledgement of a retired
+    /// promotion's lost external receipt. It names no target: the store's own
+    /// retired promotion is the only one it can bind.
+    AcknowledgePromotionReceiptLoss,
     CreateCapability {
         target: CapabilityCreateTargetFacts,
     },
@@ -1488,6 +1492,13 @@ impl OperationRequest {
         Self(OperationKind::GetStatistics)
     }
 
+    /// Constructs the operator acknowledgement of a retired promotion's lost
+    /// external receipt (`ADR-0379` decision 11).
+    #[must_use]
+    pub const fn acknowledge_promotion_receipt_loss() -> Self {
+        Self(OperationKind::AcknowledgePromotionReceiptLoss)
+    }
+
     /// Constructs a capability-create authorization request with complete target facts.
     #[must_use]
     pub const fn create_capability(target: CapabilityCreateTargetFacts) -> Self {
@@ -1832,6 +1843,9 @@ impl OperationRequest {
             OperationKind::TraceProvenance { .. } => ServiceOperationV1::TraceProvenance,
             OperationKind::GetHealth => ServiceOperationV1::GetHealth,
             OperationKind::GetStatistics => ServiceOperationV1::GetStatistics,
+            OperationKind::AcknowledgePromotionReceiptLoss => {
+                ServiceOperationV1::AcknowledgePromotionReceiptLoss
+            }
             OperationKind::CreateCapability { .. } => ServiceOperationV1::CreateCapability,
             OperationKind::RevokeCapability { .. }
             | OperationKind::RevokeAbsentCapability { .. } => ServiceOperationV1::RevokeCapability,
@@ -2097,6 +2111,10 @@ impl OperationRequest {
             }
             OperationKind::GetHealth => PermissionRequirement::Kind(Kind::ReadHealth),
             OperationKind::GetStatistics => PermissionRequirement::Kind(Kind::ReadStatistics),
+            // Promotion's own administration authority (`ADR-0379` decision 11).
+            OperationKind::AcknowledgePromotionReceiptLoss => {
+                PermissionRequirement::Kind(Kind::AdministerCapabilities)
+            }
             OperationKind::CreateCapability { .. } => {
                 PermissionRequirement::Either(Kind::CreateCapability, Kind::AdministerCapabilities)
             }
@@ -2145,6 +2163,7 @@ impl OperationRequest {
             | OperationKind::TailEvents { .. }
             | OperationKind::TraceProvenance { .. }
             | OperationKind::GetStatistics
+            | OperationKind::AcknowledgePromotionReceiptLoss
             | OperationKind::ListPendingOutboxDeliveries { .. } => {
                 Some(&GLOBAL_ONLY_OPERATION_SCOPE)
             }
@@ -2234,6 +2253,7 @@ impl OperationRequest {
             | OperationKind::ReplayEvents { .. }
             | OperationKind::TailEvents { .. }
             | OperationKind::TraceProvenance { .. }
+            | OperationKind::AcknowledgePromotionReceiptLoss
             | OperationKind::ListPendingOutboxDeliveries { .. } => PartitionRequirement::AllOnly,
             _ => PartitionRequirement::None,
         }
@@ -2360,6 +2380,9 @@ impl OperationRequest {
             OperationKind::StartApplicationInstallation { .. } => {
                 Some(AuditClass::ControlPlaneMutation)
             }
+            OperationKind::AcknowledgePromotionReceiptLoss => {
+                Some(AuditClass::ControlPlaneMutation)
+            }
             OperationKind::GetApplicationInstallation { .. } => {
                 Some(AuditClass::AdministrativeRead)
             }
@@ -2416,6 +2439,7 @@ impl OperationRequest {
             | OperationKind::CreateCapability { .. }
             | OperationKind::RevokeCapability { .. }
             | OperationKind::RevokeAbsentCapability { .. }
+            | OperationKind::AcknowledgePromotionReceiptLoss
             | OperationKind::ListPendingOutboxDeliveries { .. } => {
                 OutputClassification::AdministrativeRedactedData
             }
@@ -2913,6 +2937,7 @@ mod tests {
             OperationRequest::trace_provenance(ProvenanceSelector::Commit(CommitSequence::first())),
             OperationRequest::get_health(),
             OperationRequest::get_statistics(),
+            OperationRequest::acknowledge_promotion_receipt_loss(),
             OperationRequest::create_capability(create_target()),
             OperationRequest::revoke_capability(revoke_target(), RevocationReasonCodeV1::Requested),
             OperationRequest::list_pending_outbox_deliveries(NonZeroU16::new(10).expect("nonzero")),
@@ -2990,7 +3015,7 @@ mod tests {
     #[test]
     fn request_inventory_covers_every_shared_operation() {
         let requests = requests();
-        assert_eq!(requests.len(), 51);
+        assert_eq!(requests.len(), 52);
         // Migration, export, reimport, follower lifecycle and saga abandon
         // (authorized in-service as an unscoped orchestrator) have dedicated
         // current-policy request types:

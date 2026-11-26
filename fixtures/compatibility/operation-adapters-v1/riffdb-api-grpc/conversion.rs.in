@@ -4485,6 +4485,9 @@ pub fn health_result_to_proto(
                         HealthComponentKind::VectorStaleness => {
                             v1::HealthComponentKind::VectorStaleness
                         }
+                        HealthComponentKind::PromotionReceipt => {
+                            v1::HealthComponentKind::PromotionReceipt
+                        }
                     };
                     let status = match component.status() {
                         HealthComponentStatus::Healthy => v1::HealthComponentStatus::Healthy,
@@ -4497,6 +4500,17 @@ pub fn health_result_to_proto(
                         component: kind as i32,
                         status: status as i32,
                         replication: component.replication_statistics().map(crate::replication_progress::encode_statistics),
+                        promotion_receipt: component.promotion_receipt_finding().map(|finding| {
+                            let finding = match finding {
+                                riffdb_service::PromotionReceiptFinding::PromotionReceiptMissing => {
+                                    v1::PromotionReceiptFinding::PromotionReceiptMissing
+                                }
+                                riffdb_service::PromotionReceiptFinding::Acknowledged => {
+                                    v1::PromotionReceiptFinding::Acknowledged
+                                }
+                            };
+                            finding as i32
+                        }),
                     }
                 })
                 .collect();

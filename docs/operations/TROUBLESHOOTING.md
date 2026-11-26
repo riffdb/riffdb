@@ -247,11 +247,20 @@ as acknowledged under quorum commit durability.
 primary's retired promotion is missing; the primary stays ready"`, reason
 `promotion_receipt_missing`) is logged at each start of a catalog V3 primary
 whose promotion is retired but whose receipt file is absent from
-`maintenance/replication_promotion/`. The primary serves normally: its lineage
-holds the promotion's retirement record, so readiness no longer depends on the
-receipt. Restore the exact receipt file from a backup of the maintenance
-directory; the next start matches it and stops logging. A receipt that
-contradicts the retirement is not a lost receipt and refuses the start. See
+`maintenance/replication_promotion/`. Authenticated health reports overall
+status `degraded` with a `promotion_receipt` component whose finding is
+`promotion_receipt_missing`. The primary serves normally and stays ready: its
+lineage holds the promotion's retirement record, so readiness no longer
+depends on the receipt.
+
+Restore the exact receipt file, with its owner-only permissions, from a backup
+of the maintenance directory; the next start matches it, stops logging, and
+reports no `promotion_receipt` component. If no backup holds it, run
+`riffdb follower acknowledge-receipt-loss` with a capability-administration
+credential. The audited command records the loss for this promotion only, and
+health then reports the component as `healthy` with finding `acknowledged`.
+A receipt that contradicts the retirement is not a lost receipt: it refuses
+the start, and the acknowledgement never lifts that refusal. See
 [follower administration](FOLLOWER-ADMINISTRATION.md#promotion-retirement-and-a-lost-promotion-receipt).
 
 When the `outbox` health component reports `degraded`, check `RDB-LOG-0305`

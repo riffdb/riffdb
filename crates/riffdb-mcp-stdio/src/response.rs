@@ -3133,6 +3133,7 @@ fn health_component(value: i32) -> Result<&'static str, ResponseConversionError>
         Some(v1::HealthComponentKind::Outbox) => Ok("outbox"),
         Some(v1::HealthComponentKind::VectorStaleness) => Ok("vector_staleness"),
         Some(v1::HealthComponentKind::Replication) => Ok("replication"),
+        Some(v1::HealthComponentKind::PromotionReceipt) => Ok("promotion_receipt"),
         Some(v1::HealthComponentKind::Unspecified) | None => Err(ResponseConversionError),
     }
 }
@@ -3178,6 +3179,7 @@ mod tests {
                     administration_lag_sequences: known.then_some(0),
                     registered_followers: None,
                 }),
+                promotion_receipt: None,
             };
             let output =
                 serde_json::to_value(HealthComponent::try_from(component).unwrap()).unwrap();

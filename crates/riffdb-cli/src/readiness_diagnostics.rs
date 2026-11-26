@@ -52,6 +52,7 @@ impl ReadinessDiagnostic {
                 v1::HealthComponentKind::Outbox => "outbox",
                 v1::HealthComponentKind::VectorStaleness => "vector_staleness",
                 v1::HealthComponentKind::Replication => "replication",
+                v1::HealthComponentKind::PromotionReceipt => "promotion_receipt",
                 v1::HealthComponentKind::Unspecified => return None,
             },
         })
@@ -115,6 +116,9 @@ impl ReadinessDiagnostic {
                 Some(v1::HealthComponentKind::AuthoritativeStorage) => {
                     "inspect authoritative-storage health and incident logs; retry after the component becomes healthy"
                 }
+                Some(v1::HealthComponentKind::PromotionReceipt) => {
+                    "restore the exact promotion receipt into the receipt ledger, or acknowledge its loss with `riffdb follower acknowledge-receipt-loss`"
+                }
                 Some(v1::HealthComponentKind::CommitCoordinator) => {
                     "inspect commit-coordinator health and incident logs; retry after the component becomes healthy"
                 }
@@ -168,10 +172,10 @@ fn observations(selected: &DatabaseAlias, health: &v1::HealthResponse) -> Vec<Re
     if health.authentication_audience.is_empty() {
         return vec![ReadinessDiagnostic::simple(Cause::AudienceMissing)];
     }
-    if authenticated.components.len() > 7 {
+    if authenticated.components.len() > 8 {
         return vec![ReadinessDiagnostic::simple(Cause::MissingEvidence)];
     }
-    let mut components = Vec::with_capacity(7);
+    let mut components = Vec::with_capacity(8);
     for observation in &authenticated.components {
         let (Ok(component), Ok(status)) = (
             v1::HealthComponentKind::try_from(observation.component),
@@ -210,6 +214,22 @@ pub(crate) fn role_provisioning_ready(health: &v1::AuthenticatedHealth) -> bool 
     if health.status == HealthStatus::Ready as i32 {
         return true;
     }
+    // A primary still acknowledging its followers' administration prefix, and
+    // a retired promotion's missing receipt (ADR-0379 decision 11), degrade
+    // health without withdrawing readiness. Nothing else does.
+    let tolerated_degradation = |component: &v1::HealthComponent| {
+        component.status == Status::Degraded as i32
+            && ((component.component == Kind::PromotionReceipt as i32)
+                || (component.component == Kind::Replication as i32
+                    && component.replication.as_ref().is_some_and(|replication| {
+                        replication.role == v1::ReplicationRole::Primary as i32
+                            && replication.acknowledged_frontier.is_some()
+                            && replication.application_lag_sequences == Some(0)
+                            && replication
+                                .administration_lag_sequences
+                                .is_some_and(|lag| lag > 0)
+                    })))
+    };
     health.status == HealthStatus::Degraded as i32
         && [
             Kind::AuthoritativeStorage,
@@ -222,22 +242,9 @@ pub(crate) fn role_provisioning_ready(health: &v1::AuthenticatedHealth) -> bool 
                 component.component == kind as i32 && component.status == Status::Healthy as i32
             })
         })
-        && health.components.iter().any(|component| {
-            component.component == Kind::Replication as i32
-                && component.status == Status::Degraded as i32
-        })
+        && health.components.iter().any(tolerated_degradation)
         && health.components.iter().all(|component| {
-            component.status == Status::Healthy as i32
-                || (component.component == Kind::Replication as i32
-                    && component.status == Status::Degraded as i32
-                    && component.replication.as_ref().is_some_and(|replication| {
-                        replication.role == v1::ReplicationRole::Primary as i32
-                            && replication.acknowledged_frontier.is_some()
-                            && replication.application_lag_sequences == Some(0)
-                            && replication
-                                .administration_lag_sequences
-                                .is_some_and(|lag| lag > 0)
-                    }))
+            component.status == Status::Healthy as i32 || tolerated_degradation(component)
         })
 }
 
@@ -271,11 +278,13 @@ mod tests {
                             component: v1::HealthComponentKind::Outbox as i32,
                             status: v1::HealthComponentStatus::Unavailable as i32,
                             replication: None,
+                            promotion_receipt: None,
                         },
                         v1::HealthComponent {
                             component: v1::HealthComponentKind::Projection as i32,
                             status: v1::HealthComponentStatus::Degraded as i32,
                             replication: None,
+                            promotion_receipt: None,
                         },
                     ],
                     ..Default::default()

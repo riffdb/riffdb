@@ -696,6 +696,15 @@ impl ServiceResponseCharge for crate::FollowerAdministrationResult {
         fixed_charge(4)
     }
 }
+impl sealed::Sealed for crate::AcknowledgePromotionReceiptLossResult {}
+impl ServiceResponseCharge for crate::AcknowledgePromotionReceiptLossResult {
+    fn service_response_charge_v1(
+        &self,
+    ) -> Result<ServiceResponseChargeV1, ServiceResponseChargeOverflow> {
+        // One closed outcome enum.
+        fixed_charge(2)
+    }
+}
 impl sealed::Sealed for crate::FenceReplicationPrimaryResult {}
 impl ServiceResponseCharge for crate::FenceReplicationPrimaryResult {
     fn service_response_charge_v1(

@@ -16434,6 +16434,9 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Follower {
             command: FollowerCommand::Switchover { .. },
         } => CommandIdentity::FollowerSwitchover,
+        TopLevel::Follower {
+            command: FollowerCommand::AcknowledgeReceiptLoss,
+        } => CommandIdentity::FollowerAcknowledgeReceiptLoss,
         TopLevel::Server {
             command: ServerCommand::Health,
         } => CommandIdentity::ServerHealth,
@@ -17285,6 +17288,9 @@ async fn follower_command(
         FollowerCommand::Status => CommandIdentity::FollowerStatus,
         FollowerCommand::Failover { .. } => CommandIdentity::FollowerFailover,
         FollowerCommand::Switchover { .. } => CommandIdentity::FollowerSwitchover,
+        FollowerCommand::AcknowledgeReceiptLoss => {
+            CommandIdentity::FollowerAcknowledgeReceiptLoss
+        }
     };
     let metadata = match required_metadata(identity, config, environment) {
         Ok(metadata) => metadata,
@@ -17297,6 +17303,24 @@ async fn follower_command(
     // Validate the entire selection before opening a transport connection.
     let (register, retire) = match command {
         FollowerCommand::Switchover { .. } => return invalid_input(identity),
+        FollowerCommand::AcknowledgeReceiptLoss => {
+            let mut client = match connect(config).await {
+                Ok(client) => client,
+                Err(error) => return client_error(identity, &error),
+            };
+            return match client
+                .acknowledge_promotion_receipt_loss(
+                    v1::AcknowledgePromotionReceiptLossRequest {
+                        request_id: first_request_id,
+                    },
+                    &metadata,
+                )
+                .await
+            {
+                Ok(response) => render_promotion_receipt_loss_acknowledgement(identity, &response),
+                Err(error) => client_error(identity, &error),
+            };
+        }
         FollowerCommand::Status => {
             let mut client = match connect(config).await {
                 Ok(client) => client,
@@ -17787,6 +17811,29 @@ fn render_follower_promotion(
             application_rpo: receipt.application_rpo.to_string(),
         },
     )
+}
+
+/// ADR-0379 decision 11: every outcome is a success; only `acknowledged` and
+/// `already_acknowledged` change what health reports.
+fn render_promotion_receipt_loss_acknowledgement(
+    identity: CommandIdentity,
+    response: &v1::AcknowledgePromotionReceiptLossResponse,
+) -> Terminal {
+    use v1::PromotionReceiptLossAcknowledgement as Outcome;
+    #[derive(Serialize)]
+    struct Summary {
+        status: &'static str,
+    }
+    let status = match Outcome::try_from(response.outcome) {
+        Ok(Outcome::Acknowledged) => "acknowledged",
+        Ok(Outcome::AlreadyAcknowledged) => "already_acknowledged",
+        Ok(Outcome::ReceiptPresent) => "receipt_present",
+        Ok(Outcome::NoRetiredPromotion) => "no_retired_promotion",
+        Ok(Outcome::Unspecified) | Err(_) => {
+            return local_error(identity, "output_render_failed", "output rendering failed");
+        }
+    };
+    success(identity, status, &Summary { status })
 }
 
 fn render_primary_fence(
@@ -21334,6 +21381,7 @@ query GetDocument(
                             application_lag_sequences: Some(3),
                             administration_lag_sequences: Some(0),
                         }),
+                        promotion_receipt: None,
                     }],
                     storage_scrub: None,
                     started_at: Some(v1::Timestamp {

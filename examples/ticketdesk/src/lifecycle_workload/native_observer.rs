@@ -282,6 +282,7 @@ mod tests {
                             component: v1::HealthComponentKind::Outbox as i32,
                             status: v1::HealthComponentStatus::Healthy as i32,
                             replication: None,
+                            promotion_receipt: None,
                         }],
                         ..Default::default()
                     },

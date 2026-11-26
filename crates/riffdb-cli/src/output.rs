@@ -106,6 +106,7 @@ pub(crate) enum CommandIdentity {
     FollowerStatus,
     FollowerFailover,
     FollowerSwitchover,
+    FollowerAcknowledgeReceiptLoss,
     ServerHealth,
     ServerUpgradeCheck,
     BackupCreate,
@@ -220,6 +221,7 @@ impl CommandIdentity {
             Self::FollowerStatus => "follower.status",
             Self::FollowerFailover => "follower.failover",
             Self::FollowerSwitchover => "follower.switchover",
+            Self::FollowerAcknowledgeReceiptLoss => "follower.acknowledge-receipt-loss",
             Self::ServerHealth => "server.health",
             Self::ServerUpgradeCheck => "server.upgrade_check",
             Self::BackupCreate => "backup.create",
@@ -3534,6 +3536,7 @@ impl Serialize for HealthComponentDto<'_> {
             Ok(v1::HealthComponentKind::Outbox) => "outbox",
             Ok(v1::HealthComponentKind::VectorStaleness) => "vector_staleness",
             Ok(v1::HealthComponentKind::Replication) => "replication",
+            Ok(v1::HealthComponentKind::PromotionReceipt) => "promotion_receipt",
             _ => return Err(S::Error::custom("health component")),
         };
         let status = match v1::HealthComponentStatus::try_from(self.0.status) {
@@ -3547,6 +3550,17 @@ impl Serialize for HealthComponentDto<'_> {
         map.serialize_entry("status", status)?;
         if let Some(value) = &self.0.replication {
             map.serialize_entry("replication", &ReplicationStatisticsDto(value))?;
+        }
+        // ADR-0379 decision 11: the standing finding of a retired promotion.
+        if let Some(finding) = self.0.promotion_receipt {
+            let finding = match v1::PromotionReceiptFinding::try_from(finding) {
+                Ok(v1::PromotionReceiptFinding::PromotionReceiptMissing) => {
+                    "promotion_receipt_missing"
+                }
+                Ok(v1::PromotionReceiptFinding::Acknowledged) => "acknowledged",
+                _ => return Err(S::Error::custom("promotion receipt finding")),
+            };
+            map.serialize_entry("promotion_receipt", finding)?;
         }
         map.end()
     }
@@ -3749,6 +3763,7 @@ mod tests {
                     administration_lag_sequences: known.then_some(0),
                     registered_followers: None,
                 }),
+                promotion_receipt: None,
             };
             let output = serde_json::to_value(HealthComponentDto(&component)).unwrap();
             let progress = &output["replication"];
@@ -5139,6 +5154,7 @@ mod tests {
             "outbox" => v1::HealthComponentKind::Outbox,
             "vector_staleness" => v1::HealthComponentKind::VectorStaleness,
             "replication" => v1::HealthComponentKind::Replication,
+            "promotion_receipt" => v1::HealthComponentKind::PromotionReceipt,
             unknown => panic!("unknown health component {unknown}"),
         };
         let status = match value["status"].as_str().expect("component status") {
@@ -5147,10 +5163,19 @@ mod tests {
             "unavailable" => v1::HealthComponentStatus::Unavailable,
             unknown => panic!("unknown component status {unknown}"),
         };
+        let promotion_receipt = value["promotion_receipt"].as_str().map(|finding| {
+            let finding = match finding {
+                "promotion_receipt_missing" => v1::PromotionReceiptFinding::PromotionReceiptMissing,
+                "acknowledged" => v1::PromotionReceiptFinding::Acknowledged,
+                unknown => panic!("unknown promotion receipt finding {unknown}"),
+            };
+            finding as i32
+        });
         v1::HealthComponent {
             component: component as i32,
             status: status as i32,
             replication: None,
+            promotion_receipt,
         }
     }
 

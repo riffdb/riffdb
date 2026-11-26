@@ -173,8 +173,8 @@ fn generated_adapters_reproduce_frozen_public_fixtures_byte_for_byte() {
 #[test]
 fn generated_inventory_covers_every_registry_operation_in_tag_order() {
     assert_eq!(riffdb_proto::GENERATED_OPERATION_REGISTRY_VERSION, 1);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 64);
-    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 64);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_OPERATION_COUNT, 65);
+    assert_eq!(riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES.len(), 65);
     let stream = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[60];
     assert_eq!((stream.tag, stream.operation), (0x3d, "StreamChangelog"));
     assert_eq!(
@@ -234,6 +234,27 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
         )
     );
     assert_eq!((abandon.request_fields, abandon.response_fields), (3, 2));
+    // The operator acknowledgement of a lost promotion receipt (`ADR-0379`
+    // decision 11).
+    let acknowledgement = &riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES[64];
+    assert_eq!(
+        (acknowledgement.tag, acknowledgement.operation),
+        (0x41, "AcknowledgePromotionReceiptLoss")
+    );
+    assert_eq!(
+        (acknowledgement.request, acknowledgement.response),
+        (
+            "riffdb.v1.AcknowledgePromotionReceiptLossRequest",
+            "riffdb.v1.AcknowledgePromotionReceiptLossResponse"
+        )
+    );
+    assert_eq!(
+        (
+            acknowledgement.request_fields,
+            acknowledgement.response_fields
+        ),
+        (1, 1)
+    );
     for (index, entry) in riffdb_proto::GENERATED_PUBLIC_VALIDATION_MESSAGES
         .iter()
         .enumerate()

@@ -841,13 +841,14 @@ Manages audited follower retention policy and permanent primary fencing
 Usage: riffdb follower [OPTIONS] <COMMAND>
 
 Commands:
-  status         Inspects replication role, frontiers, lag sequences, and registered followers
-  switchover     Coordinates a lossless primary-to-follower switchover and delta re-attachment (`RPO = 0`)
-  failover       Fences the primary and promotes this follower in one audited cutover sequence
-  promote        Promotes a follower using the configured source's authenticated fence proof
-  fence-primary  Permanently fences this primary; it may remain unavailable if promotion fails
-  register       Registers or exactly replays the selected immutable policy
-  retire         Retires only the original generation reported by registration
+  status                    Inspects replication role, frontiers, lag sequences, and registered followers
+  acknowledge-receipt-loss  Operator only: acknowledges that this retired promotion's external receipt is lost, quieting the standing `promotion_receipt_missing` health finding. Audited; it binds only this store's own retired promotion and never lifts a fence
+  switchover                Coordinates a lossless primary-to-follower switchover and delta re-attachment (`RPO = 0`)
+  failover                  Fences the primary and promotes this follower in one audited cutover sequence
+  promote                   Promotes a follower using the configured source's authenticated fence proof
+  fence-primary             Permanently fences this primary; it may remain unavailable if promotion fails
+  register                  Registers or exactly replays the selected immutable policy
+  retire                    Retires only the original generation reported by registration
 
 Options:
       --config <PATH>
@@ -3649,6 +3650,27 @@ Options:
 Inspects replication role, frontiers, lag sequences, and registered followers
 
 Usage: riffdb follower status [OPTIONS]
+
+Options:
+      --config <PATH>
+      --endpoint <HTTP_OR_HTTPS_ENDPOINT>
+      --database <DATABASE>
+      --output <human|json|json-v2>        [possible values: human, json, json-v2]
+      --max-attempts <1..10>
+      --credential-file <PATH>
+      --tls-trust-root <PATH>
+      --tls-server-name <SERVER_NAME>
+      --tls-client-cert <PATH>
+      --tls-client-key <PATH>
+  -h, --help                               Print help
+```
+
+#### `riffdb follower acknowledge-receipt-loss`
+
+```text
+Operator only: acknowledges that this retired promotion's external receipt is lost, quieting the standing `promotion_receipt_missing` health finding. Audited; it binds only this store's own retired promotion and never lifts a fence
+
+Usage: riffdb follower acknowledge-receipt-loss [OPTIONS]
 
 Options:
       --config <PATH>

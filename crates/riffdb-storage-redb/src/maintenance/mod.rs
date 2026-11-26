@@ -85,9 +85,10 @@ pub use store::{
     RedbMigrationDiskReservation, conversion_dry_run_required_bytes,
 };
 pub use store::{
-    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptLossAcknowledgementV1,
-    PromotionRetirementOutcomeV1, ReadyPromotionConversionV1, RetiredPromotionJoinV1,
-    RetiredPromotionReceiptV1, RetiredPromotionV1, ValidatedPromotionSourceV1,
+    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,
+    PromotionReceiptLossAcknowledgementV1, PromotionRetirementOutcomeV1,
+    ReadyPromotionConversionV1, RetiredPromotionJoinV1, RetiredPromotionReceiptV1,
+    RetiredPromotionV1, ValidatedPromotionSourceV1,
 };
 
 #[cfg(feature = "test-fixtures")]

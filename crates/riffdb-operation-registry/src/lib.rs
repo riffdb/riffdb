@@ -247,7 +247,7 @@ macro_rules! declaration {
 }
 
 /// Exactly one declaration per [`ServiceOperationV1`], in stable tag order.
-pub const OPERATIONS: [OperationDeclaration; 64] = [
+pub const OPERATIONS: [OperationDeclaration; 65] = [
     declaration_with_types!(
         ValidateContract,
         "riffdb.v1",
@@ -1014,6 +1014,26 @@ pub const OPERATIONS: [OperationDeclaration; 64] = [
             OPERATOR_AUDIENCE
         )
     },
+    // Operator acknowledgement of a retired promotion's lost external receipt
+    // (`ADR-0379` decision 11): the administration gRPC surface and the CLI
+    // only, never MCP or the application SDK surface. It reuses promotion's
+    // administration authority and only quiets the standing finding.
+    OperationDeclaration {
+        ingress: &[
+            ServiceIngressKindV1::Grpc,
+            ServiceIngressKindV1::InProcessTestComparison,
+        ],
+        ..declaration!(
+            AcknowledgePromotionReceiptLoss,
+            "riffdb.v1",
+            "AcknowledgePromotionReceiptLossRequest",
+            "AcknowledgePromotionReceiptLossResponse",
+            AdministerCapabilities,
+            IdempotentMutation,
+            OperatorProtected,
+            OPERATOR_AUDIENCE
+        )
+    },
 ];
 
 /// Complete registry declaration for one public receipted offline-maintenance
@@ -1195,6 +1215,28 @@ mod tests {
         assert_eq!(entry.proto_response, "riffdb.v1.PromoteFollowerResponse");
     }
 
+    // req: PRT-005
+    #[test]
+    fn receipt_loss_acknowledgement_is_operator_only_grpc_administration() {
+        let entry = declaration(ServiceOperationV1::AcknowledgePromotionReceiptLoss);
+        assert_eq!(entry.operation.tag(), 0x41);
+        assert_eq!(
+            entry.permission,
+            CapabilityPermissionKindV1::AdministerCapabilities
+        );
+        assert_eq!(entry.idempotency, IdempotencyClass::IdempotentMutation);
+        assert_eq!(entry.audiences, OPERATOR_AUDIENCE);
+        assert_eq!(
+            entry.output_redaction,
+            OutputRedactionClass::OperatorProtected
+        );
+        assert!(!entry.ingress.contains(&ServiceIngressKindV1::McpHttp));
+        assert_eq!(
+            entry.proto_request,
+            "riffdb.v1.AcknowledgePromotionReceiptLossRequest"
+        );
+    }
+
     // req: REP-003, REP-005
     #[test]
     fn replication_stream_has_its_own_auditable_service_operation() {
@@ -1309,6 +1351,7 @@ mod tests {
                     | ServiceOperationV1::PromoteFollower
                     | ServiceOperationV1::RecoverCommandOutcome
                     | ServiceOperationV1::AbandonSaga
+                    | ServiceOperationV1::AcknowledgePromotionReceiptLoss
             );
             assert_eq!(
                 entry.ingress,

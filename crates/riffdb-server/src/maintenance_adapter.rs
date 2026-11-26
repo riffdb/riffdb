@@ -600,6 +600,30 @@ impl MaintenanceController {
         ))
     }
 
+    /// The standing promotion-receipt finding of the installed owner
+    /// (`ADR-0379` decision 11), shared with authenticated health. `None` only
+    /// while no owner is installed.
+    pub(crate) fn promotion_receipt_finding(
+        &self,
+    ) -> Option<riffdb_storage_redb::PromotionReceiptFindingV1> {
+        let slot = self.storage.read().ok()?;
+        slot.ordinary_ref()
+            .ok()
+            .map(RedbMaintenanceStorage::promotion_receipt_finding)
+    }
+
+    /// Creates the lost promotion-receipt acknowledgement port on one blocking
+    /// driver (`ADR-0379` decision 11).
+    pub(crate) fn promotion_receipt_loss_acknowledgement(
+        &self,
+        driver: &BlockingPortDriver,
+    ) -> Arc<dyn riffdb_service::PromotionReceiptLossAcknowledgementPort> {
+        let controller = self.clone();
+        Arc::new(ServerPromotionReceiptLossAcknowledgement {
+            acknowledge: driver.executor(move |()| acknowledge_promotion_receipt_loss(&controller)),
+        })
+    }
+
     /// Creates one graph-generation migration port over current read authority.
     pub(crate) fn migration_coordinator(
         &self,
@@ -785,6 +809,69 @@ type ContractMigrationLineageResolution = Option<(
     Option<ContractMigrationOperationId>,
     riffdb_types::ContractLineage,
 )>;
+
+struct ServerPromotionReceiptLossAcknowledgement {
+    acknowledge: BlockingPortExecutor<
+        (),
+        riffdb_service::AcknowledgePromotionReceiptLossResult,
+        riffdb_service::PromotionReceiptLossAcknowledgementPortError,
+    >,
+}
+
+impl riffdb_service::PromotionReceiptLossAcknowledgementPort
+    for ServerPromotionReceiptLossAcknowledgement
+{
+    fn reserve_acknowledgement(
+        &self,
+        control: &RequestControl,
+    ) -> PortFuture<'_, riffdb_service::PromotionReceiptLossAcknowledgementPermit, PortAdmissionError>
+    {
+        let reservation = self.acknowledge.reserve(control);
+        Box::pin(async move { reservation })
+    }
+}
+
+impl fmt::Debug for ServerPromotionReceiptLossAcknowledgement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ServerPromotionReceiptLossAcknowledgement([EXCLUSIVE_OWNER])")
+    }
+}
+
+/// Writes the acknowledgement on the installed owner under its exclusive
+/// slot lock. The owner re-takes its retired ledger join first, so a
+/// contradictory receipt refuses as `Fenced` and nothing is written.
+fn acknowledge_promotion_receipt_loss(
+    controller: &MaintenanceController,
+) -> Result<
+    riffdb_service::AcknowledgePromotionReceiptLossResult,
+    riffdb_service::PromotionReceiptLossAcknowledgementPortError,
+> {
+    use riffdb_service::{
+        AcknowledgePromotionReceiptLossResult as Outcome,
+        PromotionReceiptLossAcknowledgementPortError as PortError,
+    };
+    use riffdb_storage_redb::PromotionReceiptLossAcknowledgementV1 as Stored;
+    let mut slot = controller
+        .storage
+        .try_write()
+        .map_err(|_| PortError::Unavailable)?;
+    let mut owner = slot.ordinary_mut().map_err(|_| PortError::Unavailable)?;
+    match owner.acknowledge_joined_promotion_receipt_loss() {
+        Ok(Stored::Acknowledged) => Ok(Outcome::Acknowledged),
+        Ok(Stored::AlreadyAcknowledged) => Ok(Outcome::AlreadyAcknowledged),
+        Ok(Stored::ReceiptPresent) => Ok(Outcome::ReceiptPresent),
+        Ok(Stored::NoRetiredPromotion) => Ok(Outcome::NoRetiredPromotion),
+        Err(error)
+            if matches!(
+                error.kind(),
+                StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown
+            ) =>
+        {
+            Err(PortError::Unavailable)
+        }
+        Err(_) => Err(PortError::Fenced),
+    }
+}
 
 struct ServerContractMigrationCoordinator {
     lineage: BlockingPortExecutor<

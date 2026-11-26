@@ -67,8 +67,8 @@ mod promotion_cutover;
 mod promotion_reconciliation;
 pub(crate) use promotion_reconciliation::PromotionValidationBinding;
 pub use promotion_reconciliation::{
-    PromotionDiscoveryV1, PromotionReceiptLossAcknowledgementV1, RetiredPromotionJoinV1,
-    RetiredPromotionReceiptV1, RetiredPromotionV1,
+    PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementV1,
+    RetiredPromotionJoinV1, RetiredPromotionReceiptV1, RetiredPromotionV1,
 };
 #[path = "promotion_retirement_store.rs"]
 mod promotion_retirement;
@@ -341,6 +341,7 @@ pub struct RedbMaintenanceStorage {
     migrations_directory_guard: PinnedDirectory,
     promotion_directory_guard: Option<PinnedDirectory>,
     reconciled_promotion: Option<promotion_reconciliation::ReconciledPromotionReceipt>,
+    promotion_receipt_finding: promotion_reconciliation::PromotionReceiptFindingV1,
     ownership_lock_path: PathBuf,
     ownership_lock: crate::source_execution_domain::ConfiguredMaintenanceLockV1,
     source_execution: Option<crate::source_execution_domain::ConfiguredSourceExecutionDomainV1>,
@@ -523,6 +524,8 @@ impl RedbMaintenanceStorage {
             migrations_directory_guard,
             promotion_directory_guard,
             reconciled_promotion: None,
+            promotion_receipt_finding: promotion_reconciliation::PromotionReceiptFindingV1::default(
+            ),
             ownership_lock_path,
             ownership_lock: crate::source_execution_domain::ConfiguredMaintenanceLockV1::original(
                 ownership_lock,

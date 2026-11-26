@@ -404,6 +404,30 @@ fn operator_status_reports_database_and_leadership_identity() -> TestResult<()> 
     Ok(())
 }
 
+// ADR-0379 decision 11 at the CLI boundary: on a store with no retired
+// promotion the audited acknowledgement succeeds as `no_retired_promotion`,
+// writes nothing, and health reports no promotion_receipt component.
+// req: PRT-005
+#[test]
+fn receipt_loss_acknowledgement_reports_no_retired_promotion_on_an_unpromoted_primary()
+-> TestResult<()> {
+    let mut harness = Harness::start(&resolve_riffdbd_binary()?)?;
+    harness.bootstrap_and_deploy()?;
+    let acknowledged = harness.authenticated(&["follower", "acknowledge-receipt-loss"])?;
+    assert_status(&acknowledged, "no_retired_promotion")?;
+    let health = harness.authenticated(&["server", "health"])?;
+    let components = health["result"]["components"]
+        .as_array()
+        .ok_or("health components")?;
+    assert!(
+        components
+            .iter()
+            .all(|component| component["component"] != "promotion_receipt"),
+        "no finding without a retired promotion: {health}"
+    );
+    Ok(())
+}
+
 fn scrambled_permissions(request: &str) -> TestResult<String> {
     let mut request: Value = serde_json::from_str(request)?;
     let permissions = request["grant"]["permissions"].as_array_mut().unwrap();

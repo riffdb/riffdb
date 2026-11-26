@@ -21,6 +21,7 @@ mod error;
 #[cfg(feature = "server")]
 mod projected_query_conversion;
 #[cfg(feature = "server")]
+mod promotion_receipt_conversion;
 mod saga_admin_conversion;
 #[cfg(feature = "server")]
 mod server;
@@ -55,6 +56,7 @@ pub use error::*;
 #[cfg(feature = "server")]
 pub use projected_query_conversion::*;
 #[cfg(feature = "server")]
+pub use promotion_receipt_conversion::*;
 pub use saga_admin_conversion::*;
 #[cfg(feature = "server")]
 pub use server::*;

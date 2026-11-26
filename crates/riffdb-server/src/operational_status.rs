@@ -54,6 +54,7 @@ pub(crate) struct ProductionOperationalStatusPort {
     vector_storage: Option<SharedRedbOperationalPorts>,
     storage_scrub: Option<crate::scrub_worker::BackgroundScrubStatus>,
     archive_status: Option<crate::archive_worker::ArchiveWorkersStatus>,
+    promotion_receipt: Option<riffdb_storage_redb::PromotionReceiptFindingV1>,
 }
 
 impl ProductionOperationalStatusPort {
@@ -76,6 +77,7 @@ impl ProductionOperationalStatusPort {
             vector_storage: Some(vector_storage),
             storage_scrub: None,
             archive_status: None,
+            promotion_receipt: None,
         }
     }
 
@@ -86,6 +88,16 @@ impl ProductionOperationalStatusPort {
         status: crate::scrub_worker::BackgroundScrubStatus,
     ) -> Self {
         self.storage_scrub = Some(status);
+        self
+    }
+
+    /// Reports the standing promotion-receipt finding (`ADR-0379` decision 11)
+    /// from the maintenance owner's last retired ledger join.
+    pub(crate) fn with_promotion_receipt_finding(
+        mut self,
+        finding: Option<riffdb_storage_redb::PromotionReceiptFindingV1>,
+    ) -> Self {
+        self.promotion_receipt = finding;
         self
     }
 
@@ -117,6 +129,7 @@ impl ProductionOperationalStatusPort {
             vector_storage: None,
             storage_scrub: None,
             archive_status: None,
+            promotion_receipt: None,
         }
     }
 }
@@ -140,6 +153,7 @@ impl OperationalStatusPort for ProductionOperationalStatusPort {
                 vector_storage: self.vector_storage.clone(),
                 storage_scrub: self.storage_scrub.clone(),
                 archive_status: self.archive_status.clone(),
+                promotion_receipt: self.promotion_receipt.clone(),
             })
                 as BoxPortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
         });
@@ -189,6 +203,7 @@ struct OperationalHealthPermit {
     vector_storage: Option<SharedRedbOperationalPorts>,
     storage_scrub: Option<crate::scrub_worker::BackgroundScrubStatus>,
     archive_status: Option<crate::archive_worker::ArchiveWorkersStatus>,
+    promotion_receipt: Option<riffdb_storage_redb::PromotionReceiptFindingV1>,
 }
 
 impl PortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
@@ -232,6 +247,12 @@ impl PortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
             } else {
                 snapshot
             };
+            let snapshot = attach_promotion_receipt(
+                snapshot,
+                self.promotion_receipt
+                    .as_ref()
+                    .and_then(riffdb_storage_redb::PromotionReceiptFindingV1::receipt),
+            )?;
             attach_storage_scrub(
                 snapshot,
                 self.storage_scrub
@@ -313,6 +334,31 @@ fn required_health_snapshot(
             status,
         ));
     }
+    OperationalHealthSnapshot::new(components).map_err(|_| OperationalStatusError::Integrity)
+}
+
+/// ADR-0379 decision 11: a retired promotion whose receipt is absent reports
+/// a degraded `promotion_receipt` component, and one whose loss is
+/// acknowledged reports it healthy with the acknowledged finding. Readiness
+/// is never lowered. A present receipt, or no retired promotion, reports no
+/// component.
+fn attach_promotion_receipt(
+    snapshot: OperationalHealthSnapshot,
+    receipt: Option<riffdb_storage_redb::RetiredPromotionReceiptV1>,
+) -> Result<OperationalHealthSnapshot, OperationalStatusError> {
+    let finding = match receipt {
+        None | Some(riffdb_storage_redb::RetiredPromotionReceiptV1::Present) => {
+            return Ok(snapshot);
+        }
+        Some(riffdb_storage_redb::RetiredPromotionReceiptV1::Missing) => {
+            riffdb_service::PromotionReceiptFinding::PromotionReceiptMissing
+        }
+        Some(riffdb_storage_redb::RetiredPromotionReceiptV1::Acknowledged) => {
+            riffdb_service::PromotionReceiptFinding::Acknowledged
+        }
+    };
+    let mut components = snapshot.into_components();
+    components.push(ComponentHealth::promotion_receipt(finding));
     OperationalHealthSnapshot::new(components).map_err(|_| OperationalStatusError::Integrity)
 }
 

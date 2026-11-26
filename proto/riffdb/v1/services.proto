@@ -108,4 +108,5 @@ service AdminService {
   rpc PromoteFollower(PromoteFollowerRequest) returns (PromoteFollowerResponse);
   rpc DemotePrimaryToFollower(DemotePrimaryToFollowerRequest) returns (DemotePrimaryToFollowerResponse);
   rpc AbandonSaga(AbandonSagaRequest) returns (AbandonSagaResponse);
+  rpc AcknowledgePromotionReceiptLoss(AcknowledgePromotionReceiptLossRequest) returns (AcknowledgePromotionReceiptLossResponse);
 }

@@ -208,6 +208,8 @@ pub struct ServiceProviders {
     pub(crate) maintenance: Option<Arc<dyn OfflineMaintenanceCoordinatorPort>>,
     pub(crate) migration: Option<Arc<dyn ContractMigrationCoordinatorPort>>,
     pub(crate) installation: Option<Arc<dyn ApplicationInstallationCoordinatorPort>>,
+    pub(crate) promotion_receipt_loss_acknowledgement:
+        Option<Arc<dyn crate::PromotionReceiptLossAcknowledgementPort>>,
     pub(crate) application_export: Option<Arc<dyn ApplicationExportCoordinatorPort>>,
     pub(crate) application_reimport: Option<Arc<dyn ApplicationReimportCoordinatorPort>>,
     pub(crate) operational: Arc<dyn OperationalStatusPort>,
@@ -282,6 +284,7 @@ impl ServiceProviders {
             maintenance: None,
             migration: None,
             installation: None,
+            promotion_receipt_loss_acknowledgement: None,
             application_export: None,
             application_reimport: None,
             operational,
@@ -460,6 +463,17 @@ impl ServiceProviders {
         migration: Arc<dyn ContractMigrationCoordinatorPort>,
     ) -> Self {
         self.migration = Some(migration);
+        self
+    }
+
+    /// Installs the server-private owner of the lost promotion-receipt
+    /// acknowledgement (`ADR-0379` decision 11).
+    #[must_use]
+    pub fn with_promotion_receipt_loss_acknowledgement(
+        mut self,
+        port: Arc<dyn crate::PromotionReceiptLossAcknowledgementPort>,
+    ) -> Self {
+        self.promotion_receipt_loss_acknowledgement = Some(port);
         self
     }
 

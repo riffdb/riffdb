@@ -583,3 +583,26 @@ fn commit_receipt(
     transaction.commit().map_err(commit_error)?;
     Ok(after)
 }
+
+/// Rebinds a well-formed `replication_promotion_receipt_loss_acknowledgement/v1`
+/// frame to another control sequence and reseals its checksum, as an
+/// operator's acknowledgement of a different promotion of the same lineage
+/// would read (`ADR-0379` decision 11). `None` for a frame of the wrong size.
+#[doc(hidden)]
+#[must_use]
+pub fn rebind_receipt_loss_acknowledgement_fixture(
+    frame: &[u8],
+    control_sequence: u64,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    const CONTROL_SEQUENCE: std::ops::Range<usize> = 73..81;
+    const CHECKSUM: usize = 113;
+    if frame.len() != CHECKSUM + 32 {
+        return None;
+    }
+    let mut frame = frame[..CHECKSUM].to_vec();
+    frame[CONTROL_SEQUENCE].copy_from_slice(&control_sequence.to_be_bytes());
+    let checksum: [u8; 32] = Sha256::digest(&frame).into();
+    frame.extend_from_slice(&checksum);
+    Some(frame)
+}

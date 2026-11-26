@@ -170,6 +170,53 @@ pub enum PromotionReceiptLossAcknowledgementV1 {
     NoRetiredPromotion,
 }
 
+/// The standing promotion-receipt finding of one maintenance owner
+/// (`ADR-0379` decision 11): the last retired ledger join it took, shared
+/// read-only with the running server's health. A refused join and a discovery
+/// of no retired promotion clear it. Constant size: one join per owner.
+#[derive(Clone, Default)]
+pub struct PromotionReceiptFindingV1(Arc<std::sync::Mutex<Option<RetiredPromotionJoinV1>>>);
+
+impl PromotionReceiptFindingV1 {
+    /// The receipt state of the last retired join, or `None` when this owner
+    /// holds no retired promotion. A poisoned cell reports `None` only after
+    /// the owner that poisoned it has already failed its operation.
+    #[must_use]
+    pub fn receipt(&self) -> Option<RetiredPromotionReceiptV1> {
+        self.current().map(|joined| joined.receipt)
+    }
+
+    fn current(&self) -> Option<RetiredPromotionJoinV1> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(in crate::maintenance) fn set_present(&self, promotion: RetiredPromotionV1) {
+        self.set(Some(RetiredPromotionJoinV1 {
+            promotion,
+            receipt: RetiredPromotionReceiptV1::Present,
+        }));
+    }
+
+    fn set(&self, joined: Option<RetiredPromotionJoinV1>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = joined;
+    }
+}
+
+impl std::fmt::Debug for PromotionReceiptFindingV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("PromotionReceiptFindingV1")
+            .field(&self.receipt())
+            .finish()
+    }
+}
+
 /// Exact committed audit/control/anchor binding. Source recovery additionally
 /// joins the external attempt under the exclusive ledger owner. A verified
 /// private backup may use this binding for fenced validation only.
@@ -331,6 +378,23 @@ impl RedbMaintenanceStorage {
         &mut self,
         retired: RetiredPromotionV1,
     ) -> Result<RetiredPromotionJoinV1, StorageError> {
+        let joined = self.join_retired_ledger(retired);
+        self.promotion_receipt_finding
+            .set(joined.as_ref().ok().cloned());
+        joined
+    }
+
+    /// The standing promotion-receipt finding of this owner, shared with the
+    /// running server's health (`ADR-0379` decision 11).
+    #[must_use]
+    pub fn promotion_receipt_finding(&self) -> PromotionReceiptFindingV1 {
+        self.promotion_receipt_finding.clone()
+    }
+
+    fn join_retired_ledger(
+        &mut self,
+        retired: RetiredPromotionV1,
+    ) -> Result<RetiredPromotionJoinV1, StorageError> {
         self.reconciled_promotion = None;
         let control = &retired.control;
         let inventory = self.promotion_receipts()?;
@@ -390,6 +454,29 @@ impl RedbMaintenanceStorage {
         let Some(joined) = self.join_retired_promotion()? else {
             return Ok(PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion);
         };
+        self.acknowledge_joined(joined)
+    }
+
+    /// The same acknowledgement on a running server, whose store is open and
+    /// so is never inspected again: it binds the retired promotion this owner
+    /// last joined, and re-takes that ledger join first, so a contradictory
+    /// receipt, another unresolved attempt or a temporary planted since start
+    /// refuses and fences exactly as a start would. With no retired join held
+    /// it reports [`PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion`].
+    pub fn acknowledge_joined_promotion_receipt_loss(
+        &mut self,
+    ) -> Result<PromotionReceiptLossAcknowledgementV1, StorageError> {
+        let Some(held) = self.promotion_receipt_finding.current() else {
+            return Ok(PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion);
+        };
+        let joined = self.join_retired(held.promotion)?;
+        self.acknowledge_joined(joined)
+    }
+
+    fn acknowledge_joined(
+        &mut self,
+        joined: RetiredPromotionJoinV1,
+    ) -> Result<PromotionReceiptLossAcknowledgementV1, StorageError> {
         Ok(match joined.receipt {
             RetiredPromotionReceiptV1::Present => {
                 PromotionReceiptLossAcknowledgementV1::ReceiptPresent
@@ -399,6 +486,11 @@ impl RedbMaintenanceStorage {
             }
             RetiredPromotionReceiptV1::Missing => {
                 self.write_receipt_loss_acknowledgement(joined.promotion.retirement())?;
+                self.promotion_receipt_finding
+                    .set(Some(RetiredPromotionJoinV1 {
+                        promotion: joined.promotion,
+                        receipt: RetiredPromotionReceiptV1::Acknowledged,
+                    }));
                 PromotionReceiptLossAcknowledgementV1::Acknowledged
             }
         })
@@ -489,6 +581,9 @@ impl RedbMaintenanceStorage {
             }
         };
         self.verify_admissible_promotion_files(&file, &marker)?;
+        if !matches!(found, PromotionDiscoveryV1::Retired(_)) {
+            self.promotion_receipt_finding.set(None);
+        }
         Ok(found)
     }
 

@@ -326,14 +326,58 @@ with no promotion validation walk, also when the receipt file has been lost.
 
 If a retired promotion's receipt is absent, the primary stays ready and
 `riffdbd` logs `RDB-LOG-0307` (`replication`, warning, reason
-`promotion_receipt_missing`) at every start. Restore the exact receipt file
-from a backup of the maintenance directory to clear it. A receipt that is
-present but contradicts the retirement, or any other unresolved promotion
-attempt, still refuses the start. This release has no command that
-acknowledges the loss; a `promotion-receipt-loss-acknowledgement.v1` file
-beside the ledger is written only by the storage conversion's explicit
-lost-ledger acceptance, silences the finding for that one promotion, is
-ignored for any other promotion, and never lifts a refusal.
+`promotion_receipt_missing`) at every start. Authenticated health then carries
+a `promotion_receipt` component with status `degraded` and finding
+`promotion_receipt_missing`. The finding degrades the overall health status
+but never withdraws readiness: the commit coordinator, storage, and every
+other readiness component stay as they were, and `riffdb server readiness`
+does not treat it as a blocker.
+
+There are two ways to clear the finding:
+
+- Restore the exact receipt file from a backup of the maintenance directory,
+  keeping its owner-only permissions. The next start matches it, and health
+  reports no `promotion_receipt` component.
+- When no backup holds the receipt, acknowledge the loss:
+
+  ```bash
+  riffdb follower acknowledge-receipt-loss
+  ```
+
+  The command is on the administration gRPC surface
+  (`AdminService/AcknowledgePromotionReceiptLoss`) and the CLI only; there is
+  no MCP tool and no application SDK call for it. It requires a credential with
+  capability administration (`AdministerCapabilities`), runs on the primary,
+  and writes a `Started` and a terminal service-audit row, or a `Denied` row
+  for a principal without that permission. It takes no target: it binds only
+  the store's own retired promotion, re-joins the receipt ledger first, and
+  writes `promotion-receipt-loss-acknowledgement.v1` beside the ledger. Health
+  then reports the `promotion_receipt` component as `healthy` with finding
+  `acknowledged`, the start no longer logs `RDB-LOG-0307`, and readiness is
+  unchanged. The result `status` is one of:
+
+  | Status | Meaning |
+  | --- | --- |
+  | `acknowledged` | This request wrote the acknowledgement. |
+  | `already_acknowledged` | A matching acknowledgement was already present; nothing was written. |
+  | `receipt_present` | The exact receipt is present; nothing is lost and nothing was written. |
+  | `no_retired_promotion` | The store holds no retired promotion; nothing was written. |
+
+  The command is idempotent: a retry after `OutcomeUnknown` reports
+  `already_acknowledged` when the first write landed.
+
+An acknowledgement binds the exact database identity, incarnation, epoch,
+catalog digest, and retirement control record of one promotion. A file that
+names any other promotion, or whose bytes do not match, is ignored, so the
+finding returns and a new acknowledgement may be written in its place. The
+storage conversion's explicit lost-ledger acceptance writes the same record.
+
+A receipt that is present but contradicts the retirement, or any other
+unresolved promotion attempt, still refuses the start, and an acknowledgement
+never lifts that refusal. If such a receipt appears while the primary runs, the
+acknowledgement command re-joins the ledger, refuses with `InternalDefect`, and
+withdraws readiness exactly as the next start would refuse. Never delete
+receipts to bypass recovery.
 
 ## Standby client failover and read-replica routing
 

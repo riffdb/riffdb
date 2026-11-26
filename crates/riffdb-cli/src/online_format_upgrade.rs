@@ -3840,6 +3840,7 @@ mod tests {
                             application_lag_sequences: None,
                             administration_lag_sequences: None,
                         }),
+                        promotion_receipt: None,
                     }],
                     started_at: None,
                     build: None,

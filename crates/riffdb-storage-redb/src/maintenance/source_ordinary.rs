@@ -90,6 +90,11 @@ pub trait SourceMaintenanceAccessV1:
         &mut self,
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
     ) -> Result<(), StorageError>;
+    /// Delegates the running server's lost-receipt acknowledgement (`ADR-0379`
+    /// decision 11) without changing ownership.
+    fn acknowledge_joined_promotion_receipt_loss(
+        &mut self,
+    ) -> Result<crate::maintenance::PromotionReceiptLossAcknowledgementV1, StorageError>;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn publish_sealed_archive_restore(
         &mut self,
@@ -251,6 +256,11 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     ) -> Result<(), StorageError> {
         RedbMaintenanceStorage::persist_promotion_receipt(self, receipt)
     }
+    fn acknowledge_joined_promotion_receipt_loss(
+        &mut self,
+    ) -> Result<crate::maintenance::PromotionReceiptLossAcknowledgementV1, StorageError> {
+        RedbMaintenanceStorage::acknowledge_joined_promotion_receipt_loss(self)
+    }
     fn publish_sealed_archive_restore(
         &mut self,
         sealed: crate::maintenance::RedbSealedArchiveRestore,
@@ -408,6 +418,11 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
         receipt: &riffdb_storage_api::ReplicationPromotionReceiptV1,
     ) -> Result<(), StorageError> {
         self.owner.persist_promotion_receipt(receipt)
+    }
+    fn acknowledge_joined_promotion_receipt_loss(
+        &mut self,
+    ) -> Result<crate::maintenance::PromotionReceiptLossAcknowledgementV1, StorageError> {
+        self.owner.acknowledge_joined_promotion_receipt_loss()
     }
     fn publish_sealed_archive_restore(
         &mut self,

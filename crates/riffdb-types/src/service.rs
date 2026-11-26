@@ -143,11 +143,15 @@ pub enum ServiceOperationV1 {
     /// End one stuck `CompensationFailed` saga as `AbortedUncompensated`
     /// (`ADR-0381` decision 9). Operator administration only.
     AbandonSaga,
+    /// Acknowledge the loss of a retired promotion's external receipt
+    /// (`ADR-0379` decision 11). Operator administration only; it quiets the
+    /// standing finding and never lifts a fence.
+    AcknowledgePromotionReceiptLoss,
 }
 
 impl ServiceOperationV1 {
     /// Every accepted v1 service operation, in tag order.
-    pub const ALL: [Self; 64] = [
+    pub const ALL: [Self; 65] = [
         Self::ValidateContract,
         Self::ExplainCommand,
         Self::DeployContract,
@@ -212,6 +216,7 @@ impl ServiceOperationV1 {
         Self::PromoteFollower,
         Self::RecoverCommandOutcome,
         Self::AbandonSaga,
+        Self::AcknowledgePromotionReceiptLoss,
     ];
 
     /// Returns the stable v1 semantic tag.
@@ -282,6 +287,7 @@ impl ServiceOperationV1 {
             Self::PromoteFollower => 0x3e,
             Self::RecoverCommandOutcome => 0x3f,
             Self::AbandonSaga => 0x40,
+            Self::AcknowledgePromotionReceiptLoss => 0x41,
         }
     }
 
@@ -353,6 +359,7 @@ impl ServiceOperationV1 {
             0x3e => Some(Self::PromoteFollower),
             0x3f => Some(Self::RecoverCommandOutcome),
             0x40 => Some(Self::AbandonSaga),
+            0x41 => Some(Self::AcknowledgePromotionReceiptLoss),
             _ => None,
         }
     }
@@ -721,6 +728,10 @@ impl ServiceAuditTargetsV1 {
                 self.as_slice(),
                 [] | [ServiceAuditTargetV1::ReplicationFollower(_)]
             ),
+            // The acknowledgement names no request-selected target: the
+            // retired promotion it binds is the store's own, recorded in the
+            // external acknowledgement (`ADR-0379` decision 11).
+            ServiceOperationV1::AcknowledgePromotionReceiptLoss => self.is_empty(),
             _ => true,
         }
     }
@@ -890,7 +901,7 @@ mod tests {
 
     #[test]
     fn service_operation_registry_is_exact_and_closed() {
-        let expected: Vec<u8> = (0x01..=0x40).collect();
+        let expected: Vec<u8> = (0x01..=0x41).collect();
         assert_eq!(
             ServiceOperationV1::ALL
                 .into_iter()
@@ -949,7 +960,11 @@ mod tests {
             ServiceOperationV1::from_tag(0x40),
             Some(ServiceOperationV1::AbandonSaga)
         );
-        assert_eq!(ServiceOperationV1::from_tag(0x41), None);
+        assert_eq!(
+            ServiceOperationV1::from_tag(0x41),
+            Some(ServiceOperationV1::AcknowledgePromotionReceiptLoss)
+        );
+        assert_eq!(ServiceOperationV1::from_tag(0x42), None);
         assert_eq!(ServiceOperationV1::from_tag(u8::MAX), None);
     }
 

@@ -1952,7 +1952,7 @@ fn named_query_permissions_require_exact_bounded_module_and_symbol_identity() {
 }
 
 #[test]
-// req: REP-004
+// req: REP-004, PRT-005
 fn health_and_subscription_closed_bounds_are_checked() {
     let pre_bootstrap = v1::HealthResponse {
         result: Some(v1::health_response::Result::PreBootstrap(
@@ -2010,19 +2010,23 @@ fn health_and_subscription_closed_bounds_are_checked() {
                     v1::HealthComponentKind::Outbox,
                     v1::HealthComponentKind::VectorStaleness,
                     v1::HealthComponentKind::Replication,
+                    v1::HealthComponentKind::PromotionReceipt,
                 ]
                 .into_iter()
                 .map(|kind| v1::HealthComponent {
                     component: kind as i32,
                     replication: None,
-                    status: if matches!(
-                        kind,
+                    promotion_receipt: (kind == v1::HealthComponentKind::PromotionReceipt)
+                        .then_some(v1::PromotionReceiptFinding::PromotionReceiptMissing as i32),
+                    status: match kind {
                         v1::HealthComponentKind::VectorStaleness
-                            | v1::HealthComponentKind::Replication
-                    ) {
-                        v1::HealthComponentStatus::Unavailable as i32
-                    } else {
-                        v1::HealthComponentStatus::Healthy as i32
+                        | v1::HealthComponentKind::Replication => {
+                            v1::HealthComponentStatus::Unavailable as i32
+                        }
+                        v1::HealthComponentKind::PromotionReceipt => {
+                            v1::HealthComponentStatus::Degraded as i32
+                        }
+                        _ => v1::HealthComponentStatus::Healthy as i32,
                     },
                 })
                 .collect(),
@@ -2046,7 +2050,63 @@ fn health_and_subscription_closed_bounds_are_checked() {
         database_alias: "default".to_owned(),
         authentication_audience: "riffdb-grpc-loopback".to_owned(),
     };
-    validate_public_message(&authenticated).expect("seven canonical health components");
+    validate_public_message(&authenticated).expect("eight canonical health components");
+    // The promotion-receipt finding is carried exactly on its own component,
+    // and its status follows the finding.
+    for (kind, status, finding, valid) in [
+        (
+            v1::HealthComponentKind::PromotionReceipt,
+            v1::HealthComponentStatus::Healthy,
+            Some(v1::PromotionReceiptFinding::Acknowledged),
+            true,
+        ),
+        (
+            v1::HealthComponentKind::PromotionReceipt,
+            v1::HealthComponentStatus::Healthy,
+            Some(v1::PromotionReceiptFinding::PromotionReceiptMissing),
+            false,
+        ),
+        (
+            v1::HealthComponentKind::PromotionReceipt,
+            v1::HealthComponentStatus::Degraded,
+            Some(v1::PromotionReceiptFinding::Acknowledged),
+            false,
+        ),
+        (
+            v1::HealthComponentKind::PromotionReceipt,
+            v1::HealthComponentStatus::Degraded,
+            None,
+            false,
+        ),
+        (
+            v1::HealthComponentKind::PromotionReceipt,
+            v1::HealthComponentStatus::Degraded,
+            Some(v1::PromotionReceiptFinding::Unspecified),
+            false,
+        ),
+        (
+            v1::HealthComponentKind::Catalog,
+            v1::HealthComponentStatus::Degraded,
+            Some(v1::PromotionReceiptFinding::PromotionReceiptMissing),
+            false,
+        ),
+    ] {
+        let mut value = authenticated.clone();
+        let Some(v1::health_response::Result::Authenticated(report)) = value.result.as_mut() else {
+            unreachable!()
+        };
+        report.components = vec![v1::HealthComponent {
+            component: kind.into(),
+            status: status.into(),
+            replication: None,
+            promotion_receipt: finding.map(Into::into),
+        }];
+        assert_eq!(
+            validate_public_message(&value).is_ok(),
+            valid,
+            "{kind:?} {status:?} {finding:?}"
+        );
+    }
     let encoded = authenticated.encode_to_vec();
     assert_eq!(
         decode_public_message::<v1::HealthResponse>(&encoded),
@@ -2121,6 +2181,7 @@ fn health_and_subscription_closed_bounds_are_checked() {
             component: kind.into(),
             status: status.into(),
             replication: progress,
+            promotion_receipt: None,
         }];
         assert_eq!(
             decode_public_message::<v1::HealthResponse>(&value.encode_to_vec()).is_ok(),
@@ -2138,6 +2199,7 @@ fn health_and_subscription_closed_bounds_are_checked() {
         component: v1::HealthComponentKind::VectorStaleness as i32,
         status: v1::HealthComponentStatus::Unavailable as i32,
         replication: None,
+        promotion_receipt: None,
     });
     assert_eq!(
         validate_public_message(&too_many),
@@ -2186,6 +2248,7 @@ fn storage_scrub_health_member_is_closed_and_incident_only_when_failed() {
                         component: v1::HealthComponentKind::AuthoritativeStorage as i32,
                         status: storage as i32,
                         replication: None,
+                        promotion_receipt: None,
                     }],
                     started_at: Some(v1::Timestamp {
                         seconds: 1,

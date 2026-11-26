@@ -2,7 +2,9 @@
 //! readiness only once its retirement is durable, every process cut around
 //! the retirement converges to one retired, ready primary, and a retired
 //! store restarts, runs maintenance with its ledger intact or lost, stays
-//! fenced on a contradictory receipt and seeds a new follower.
+//! fenced on a contradictory receipt and seeds a new follower. A retired store
+//! whose receipt is lost stays ready with a standing finding that only the
+//! exact receipt or an audited acknowledgement clears.
 // req: PRT-001, PRT-002, PRT-004, CVT-005
 use super::{
     primary_fence, promoted_restart::maintenance_terminal, support::*, switchover_lineage, workload,
@@ -13,6 +15,7 @@ use riffdb_storage_api::{
 };
 use riffdb_storage_redb::{PromotionDiscoveryV1 as Found, RedbMaintenanceStorage};
 use riffdb_testkit_server::process::ChildProcessController;
+use riffdb_types::{ServiceAuditPhaseV1, ServiceOperationV1};
 use std::os::unix::process::ExitStatusExt;
 
 const RECONCILIATION: &str = "RIFFDB_PROMOTION_RECONCILIATION_CRASH_EDGE";
@@ -225,6 +228,336 @@ async fn every_cut_around_the_retirement_converges_to_one_retired_ready_primary(
         stop(&mut primary);
         assert_one_exact_retirement(&fixture);
     }
+}
+
+async fn authenticated_health(
+    fixture: &Fixture,
+    admin: &CallMetadata,
+    seed: u8,
+) -> v1::AuthenticatedHealth {
+    let health = fixture
+        .client("follower")
+        .await
+        .health(
+            v1::HealthRequest {
+                request_id: Some(request_id(seed)),
+            },
+            admin,
+        )
+        .await
+        .expect("authenticated health");
+    let Some(v1::health_response::Result::Authenticated(health)) = health.result else {
+        panic!("authenticated health expected: {health:?}")
+    };
+    health
+}
+
+const LEDGER: &str = "follower-backups/.maintenance/replication_promotion";
+const ACKNOWLEDGEMENT: &str =
+    "follower-backups/.maintenance/promotion-receipt-loss-acknowledgement.v1";
+
+/// The promotion-receipt component, if health reports one: its status and
+/// finding.
+fn promotion_receipt(
+    health: &v1::AuthenticatedHealth,
+) -> Option<(v1::HealthComponentStatus, v1::PromotionReceiptFinding)> {
+    let mut found = health.components.iter().filter(|component| {
+        component.component == v1::HealthComponentKind::PromotionReceipt as i32
+    });
+    let component = found.next()?;
+    assert!(found.next().is_none(), "one component: {health:?}");
+    Some((
+        v1::HealthComponentStatus::try_from(component.status).unwrap(),
+        v1::PromotionReceiptFinding::try_from(component.promotion_receipt.unwrap()).unwrap(),
+    ))
+}
+
+/// The finding never lowers readiness: every core component stays healthy.
+fn assert_ready_core(health: &v1::AuthenticatedHealth) {
+    for kind in [
+        v1::HealthComponentKind::AuthoritativeStorage,
+        v1::HealthComponentKind::Catalog,
+        v1::HealthComponentKind::CommitCoordinator,
+    ] {
+        assert!(
+            health
+                .components
+                .iter()
+                .any(|component| component.component == kind as i32
+                    && component.status == v1::HealthComponentStatus::Healthy as i32),
+            "{kind:?} stays healthy: {health:?}"
+        );
+    }
+    assert_ne!(
+        health.status,
+        v1::HealthStatus::NotReady as i32,
+        "{health:?}"
+    );
+}
+
+async fn acknowledge(
+    fixture: &Fixture,
+    metadata: &CallMetadata,
+    seed: u8,
+) -> Result<v1::PromotionReceiptLossAcknowledgement, riffdb_client_rust::ClientError> {
+    fixture
+        .client("follower")
+        .await
+        .acknowledge_promotion_receipt_loss(
+            v1::AcknowledgePromotionReceiptLossRequest {
+                request_id: request_id(seed),
+            },
+            metadata,
+        )
+        .await
+        .map(|response| {
+            v1::PromotionReceiptLossAcknowledgement::try_from(response.outcome).unwrap()
+        })
+}
+
+/// Copies the flat receipt ledger with its owner-only permissions, as an
+/// operator restoring it from a backup would.
+fn copy_ledger(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir(to).unwrap();
+    std::fs::set_permissions(to, std::fs::metadata(from).unwrap().permissions()).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        assert!(
+            entry.file_type().unwrap().is_file(),
+            "a flat receipt ledger"
+        );
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+type AcknowledgementAuditRow = (ServiceAuditPhaseV1, Vec<u8>, Option<String>);
+
+/// The acknowledgement's service-audit rows, in order: phase, request and
+/// principal, read from the stopped store.
+fn acknowledgement_audit(fixture: &Fixture) -> Vec<AcknowledgementAuditRow> {
+    switchover_lineage::audit_rows(&fixture.database("follower"))
+        .into_iter()
+        .filter_map(|(_, row)| match row {
+            Audit::Service(record)
+                if record.operation() == ServiceOperationV1::AcknowledgePromotionReceiptLoss =>
+            {
+                assert!(record.targets().is_empty(), "the command names no target");
+                Some((
+                    record.phase(),
+                    record.request_id().as_bytes().to_vec(),
+                    record
+                        .principal()
+                        .map(|principal| principal.principal_id().as_str().to_owned()),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// PRT-005 over real catalog V3 daemons: a retired store whose receipt is
+// absent stays ready and reports the degraded promotion_receipt component;
+// restoring the exact receipt clears it; the audited acknowledgement reports
+// it acknowledged across restarts and is denied without administration
+// authority; an acknowledgement of another promotion is ignored; and an
+// acknowledgement beside a contradictory receipt does not lift the fence.
+// req: PRT-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retired_store_without_its_receipt_stays_ready_and_reports_the_finding() {
+    use v1::PromotionReceiptFinding as Finding;
+    use v1::PromotionReceiptLossAcknowledgement as Outcome;
+    let fixture = Fixture::with_node_directories(&[]);
+    let Fenced {
+        mut primary,
+        mut follower,
+        admin,
+        request,
+        ..
+    } = fenced(&fixture, &[]).await;
+    promote(&fixture, &admin, request).await;
+    stop(&mut primary);
+    let health = authenticated_health(&fixture, &admin, 149).await;
+    assert_eq!(
+        promotion_receipt(&health),
+        None,
+        "a joined receipt: {health:?}"
+    );
+    stop(&mut follower);
+    let ledger = fixture.root().join(LEDGER);
+    let saved = fixture.root().join("saved-promotion-ledger");
+    copy_ledger(&ledger, &saved);
+
+    // The receipt is lost: ready, degraded, with the standing finding.
+    std::fs::remove_dir_all(&ledger).unwrap();
+    follower = fixture.start("follower", Some("follower"));
+    let health = authenticated_health(&fixture, &admin, 150).await;
+    assert_eq!(
+        health.status,
+        v1::HealthStatus::Degraded as i32,
+        "ready and degraded: {health:?}"
+    );
+    assert_ready_core(&health);
+    assert_eq!(
+        promotion_receipt(&health),
+        Some((
+            v1::HealthComponentStatus::Degraded,
+            Finding::PromotionReceiptMissing
+        ))
+    );
+    // Still a ready primary: offline maintenance runs.
+    backup(&fixture, &admin, 151).await;
+    stop(&mut follower);
+
+    // Restoring the exact receipt clears the finding.
+    assert!(!ledger.exists(), "no receipt was rewritten while lost");
+    copy_ledger(&saved, &ledger);
+    follower = fixture.start("follower", Some("follower"));
+    let health = authenticated_health(&fixture, &admin, 153).await;
+    assert_eq!(promotion_receipt(&health), None, "restored: {health:?}");
+    assert_eq!(
+        acknowledge(&fixture, &admin, 154).await.unwrap(),
+        Outcome::ReceiptPresent
+    );
+    stop(&mut follower);
+    let acknowledgement = fixture.root().join(ACKNOWLEDGEMENT);
+    assert!(!acknowledgement.exists(), "nothing was lost");
+
+    // Lost again. Authority without capability administration is denied,
+    // audited, and acknowledges nothing.
+    std::fs::remove_dir_all(&ledger).unwrap();
+    follower = fixture.start("follower", Some("follower"));
+    let fence = CallMetadata::authenticated(
+        BearerCredential::new(
+            &primary_fence::create_fence_capability_with_seed(
+                &mut fixture.client("follower").await,
+                &admin,
+                155,
+            )
+            .await,
+        )
+        .unwrap(),
+    );
+    let denied = acknowledge(&fixture, &fence, 156).await;
+    assert!(
+        matches!(&denied, Err(riffdb_client_rust::ClientError::Public(public))
+            if public.kind() == riffdb_errors::PublicErrorKind::AuthorizationDenied),
+        "{denied:?}"
+    );
+    assert!(!acknowledgement.exists(), "a denial writes nothing");
+    let health = authenticated_health(&fixture, &admin, 157).await;
+    assert_eq!(
+        promotion_receipt(&health),
+        Some((
+            v1::HealthComponentStatus::Degraded,
+            Finding::PromotionReceiptMissing
+        ))
+    );
+
+    // The audited acknowledgement: acknowledged, healthy and ready again,
+    // and a retry is idempotent.
+    assert_eq!(
+        acknowledge(&fixture, &admin, 158).await.unwrap(),
+        Outcome::Acknowledged
+    );
+    let health = authenticated_health(&fixture, &admin, 159).await;
+    assert_eq!(
+        promotion_receipt(&health),
+        Some((v1::HealthComponentStatus::Healthy, Finding::Acknowledged))
+    );
+    assert_ready_core(&health);
+    assert_eq!(
+        acknowledge(&fixture, &admin, 160).await.unwrap(),
+        Outcome::AlreadyAcknowledged
+    );
+    stop(&mut follower);
+    let audit = acknowledgement_audit(&fixture);
+    let rows = |seed: u8| {
+        audit
+            .iter()
+            .filter(|(_, request, _)| *request == request_id(seed))
+            .map(|(phase, _, principal)| (*phase, principal.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows(156),
+        [(
+            ServiceAuditPhaseV1::Denied,
+            Some("replication-test-fence-operator".to_owned())
+        )],
+        "the denial is audited: {audit:?}"
+    );
+    for seed in [154, 158, 160] {
+        let rows = rows(seed);
+        assert_eq!(
+            rows.iter().map(|(phase, _)| *phase).collect::<Vec<_>>(),
+            [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
+            "audited before and after: {audit:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|(_, principal)| principal.is_some() && *principal == rows[0].1),
+            "one authenticated principal: {audit:?}"
+        );
+    }
+
+    // The acknowledgement is durable across a restart.
+    follower = fixture.start("follower", Some("follower"));
+    let health = authenticated_health(&fixture, &admin, 161).await;
+    assert_eq!(
+        promotion_receipt(&health),
+        Some((v1::HealthComponentStatus::Healthy, Finding::Acknowledged))
+    );
+    stop(&mut follower);
+
+    // An acknowledgement of another promotion is ignored.
+    let original = std::fs::read(&acknowledgement).unwrap();
+    let record = current_promotion(&owner(&fixture)).unwrap();
+    let other = riffdb_storage_redb::rebind_receipt_loss_acknowledgement_fixture(
+        &original,
+        record.administration_sequence().get() + 1,
+    )
+    .unwrap();
+    std::fs::write(&acknowledgement, other).unwrap();
+    follower = fixture.start("follower", Some("follower"));
+    let health = authenticated_health(&fixture, &admin, 162).await;
+    assert_eq!(
+        promotion_receipt(&health),
+        Some((
+            v1::HealthComponentStatus::Degraded,
+            Finding::PromotionReceiptMissing
+        )),
+        "another promotion's acknowledgement: {health:?}"
+    );
+    assert_eq!(
+        acknowledge(&fixture, &admin, 163).await.unwrap(),
+        Outcome::Acknowledged
+    );
+    stop(&mut follower);
+    assert_eq!(std::fs::read(&acknowledgement).unwrap(), original);
+
+    // An acknowledgement beside a contradictory receipt does not lift the
+    // fence: the same operation still only attempted refuses the start.
+    let mut owner = owner(&fixture);
+    let attempt = record.attempt();
+    owner
+        .persist_promotion_receipt(&ReplicationPromotionReceiptV1::attempted(
+            attempt.request(),
+            attempt.request_id(),
+            attempt.principal().clone(),
+            attempt.approval_id().cloned(),
+            attempt.timestamp(),
+        ))
+        .unwrap();
+    drop(owner);
+    assert!(acknowledgement.exists());
+    let refused = fixture.spawn("follower", Some("follower"));
+    let readiness = refused
+        .wait_for_readiness("riffdbd-", STARTUP_TIMEOUT)
+        .unwrap();
+    assert!(
+        readiness.starts_with("riffdbd-test-failure-v1\t"),
+        "an acknowledged loss beside a contradictory receipt stays fenced: {readiness}"
+    );
 }
 
 async fn backup(fixture: &Fixture, admin: &CallMetadata, seed: u8) {

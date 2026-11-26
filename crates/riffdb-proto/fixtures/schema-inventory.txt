@@ -2237,6 +2237,10 @@ messages
     3 event_id optional .riffdb.v1.EventId
     4 lease_token optional bytes
     5 history_incarnation optional uint64
+  riffdb.v1.AcknowledgePromotionReceiptLossRequest fields=1
+    1 request_id optional bytes
+  riffdb.v1.AcknowledgePromotionReceiptLossResponse fields=1
+    1 outcome optional .riffdb.v1.PromotionReceiptLossAcknowledgement
   riffdb.v1.ActiveDiscoveryCatalogFence fields=4
     1 contract_lineage optional string
     2 contract_version optional uint64
@@ -3099,10 +3103,11 @@ messages
     1 request_id optional bytes
   riffdb.v1.GetReactiveWakeupResponse fields=1
     1 generation optional bytes
-  riffdb.v1.HealthComponent fields=3
+  riffdb.v1.HealthComponent fields=4
     1 component optional .riffdb.v1.HealthComponentKind
     2 status optional .riffdb.v1.HealthComponentStatus
     3 replication optional .riffdb.v1.ReplicationStatistics
+    4 promotion_receipt optional .riffdb.v1.PromotionReceiptFinding proto3-optional oneof=_promotion_receipt
   riffdb.v1.HealthDatabaseLineage fields=2
     1 database_id optional bytes
     2 leadership_epoch optional uint64
@@ -4486,7 +4491,7 @@ enums
     3 FOLLOWER_ADMINISTRATION_REFUSAL_REGISTRATION_MISSING_OR_STALE
     4 FOLLOWER_ADMINISTRATION_REFUSAL_EXPIRY_REACHED
     5 FOLLOWER_ADMINISTRATION_REFUSAL_CAPACITY_EXHAUSTED
-  riffdb.v1.HealthComponentKind values=8
+  riffdb.v1.HealthComponentKind values=9
     0 HEALTH_COMPONENT_KIND_UNSPECIFIED
     1 HEALTH_COMPONENT_KIND_AUTHORITATIVE_STORAGE
     2 HEALTH_COMPONENT_KIND_CATALOG
@@ -4495,6 +4500,7 @@ enums
     5 HEALTH_COMPONENT_KIND_OUTBOX
     6 HEALTH_COMPONENT_KIND_VECTOR_STALENESS
     7 HEALTH_COMPONENT_KIND_REPLICATION
+    8 HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT
   riffdb.v1.HealthComponentStatus values=4
     0 HEALTH_COMPONENT_STATUS_UNSPECIFIED
     1 HEALTH_COMPONENT_STATUS_HEALTHY
@@ -4601,6 +4607,16 @@ enums
     4 PROJECTION_LIFECYCLE_DEGRADED
     5 PROJECTION_LIFECYCLE_REBUILDING
     6 PROJECTION_LIFECYCLE_INVALID
+  riffdb.v1.PromotionReceiptFinding values=3
+    0 PROMOTION_RECEIPT_FINDING_UNSPECIFIED
+    1 PROMOTION_RECEIPT_FINDING_PROMOTION_RECEIPT_MISSING
+    2 PROMOTION_RECEIPT_FINDING_ACKNOWLEDGED
+  riffdb.v1.PromotionReceiptLossAcknowledgement values=5
+    0 PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_UNSPECIFIED
+    1 PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ACKNOWLEDGED
+    2 PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_ALREADY_ACKNOWLEDGED
+    3 PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_RECEIPT_PRESENT
+    4 PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION
   riffdb.v1.PublicErrorKind values=15
     0 PUBLIC_ERROR_KIND_UNSPECIFIED
     1 PUBLIC_ERROR_KIND_VALIDATION
@@ -4720,6 +4736,7 @@ services
     PromoteFollower .riffdb.v1.PromoteFollowerRequest -> .riffdb.v1.PromoteFollowerResponse (unary)
     DemotePrimaryToFollower .riffdb.v1.DemotePrimaryToFollowerRequest -> .riffdb.v1.DemotePrimaryToFollowerResponse (unary)
     AbandonSaga .riffdb.v1.AbandonSagaRequest -> .riffdb.v1.AbandonSagaResponse (unary)
+    AcknowledgePromotionReceiptLoss .riffdb.v1.AcknowledgePromotionReceiptLossRequest -> .riffdb.v1.AcknowledgePromotionReceiptLossResponse (unary)
   riffdb.v1.ApplicationSessionService
     Open .riffdb.v1.ApplicationSessionRequest -> .riffdb.v1.ApplicationSessionResponse (bidirectional-streaming)
   riffdb.v1.CommandService
