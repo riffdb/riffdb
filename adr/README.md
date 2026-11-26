@@ -429,7 +429,7 @@ record with no front matter.
 | [0394](0394-restore-rpcs-as-a-named-exception-to-authentication-before-decoding.md) | Restore RPCs as a Named Exception to Authentication Before Decoding | Accepted | surface |
 | [0395](0395-catalog-v3-lossless-switchover-writes-no-inheritance-fact.md) | Catalog V3 Lossless Switchover Writes No Inheritance Fact | Accepted | guarantee |
 | [0396](0396-conversion-removes-sealed-journal-extents-before-the-active-journal.md) | Conversion Removes Sealed Journal Extents Before the Active Journal | Accepted | guarantee |
-| [0397](0397-a-retained-chain-holds-at-most-one-primary-fence-of-its-own-lineage.md) | A Retained Chain Holds At Most One Primary Fence Of Its Own Lineage | Proposed | guarantee |
+| [0397](0397-a-retained-chain-holds-at-most-one-primary-fence-of-its-own-lineage.md) | A Retained Chain Holds At Most One Primary Fence Of Its Own Lineage | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented

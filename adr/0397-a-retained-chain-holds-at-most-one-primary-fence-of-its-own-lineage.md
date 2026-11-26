@@ -1,11 +1,11 @@
 ---
 adr: "0397"
 title: A Retained Chain Holds At Most One Primary Fence Of Its Own Lineage
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-25
-accepted: null
-acceptance: null
+accepted: 2026-11-26
+acceptance: 'maintainer, in session, 2026-11-26: exact text accepted as it stands at 4bfffe601'
 requires: [ADR-0260, ADR-0325, ADR-0379]
 amends: []
 supersedes: []
