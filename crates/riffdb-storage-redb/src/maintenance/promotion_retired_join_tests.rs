@@ -448,8 +448,8 @@ fn a_replay_changes_no_custody_join_or_finding() {
         "the join was not revoked: maintenance is still admitted"
     );
 
-    // A recorded acknowledgement is reported, still without updating the
-    // finding: only an acknowledgement or a start re-joins.
+    // A recorded acknowledgement is reported, and the finding reports it
+    // (ADR-0379 decision 11), still without a re-join.
     owner.arm_promotion_test_controller(RedbMaintenanceTestController::return_at(
         RedbMaintenanceFailpoint::AfterAcknowledgementRename,
     ));
@@ -467,8 +467,8 @@ fn a_replay_changes_no_custody_join_or_finding() {
     );
     assert_eq!(
         owner.promotion_receipt_finding().receipt(),
-        Some(RetiredPromotionReceiptV1::Missing),
-        "a replay leaves the finding as it was"
+        Some(RetiredPromotionReceiptV1::Acknowledged),
+        "a matching record marks the finding acknowledged"
     );
     assert!(owner.reconcile().is_ok());
 }

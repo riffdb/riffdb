@@ -178,8 +178,9 @@ pub enum PromotionReceiptLossAcknowledgementV1 {
 pub enum PromotionReceiptLossAcknowledgementModeV1 {
     /// A new request: write the acknowledgement when the receipt is missing.
     Acknowledge,
-    /// A replayed request, whose own outcome may already be durable:
-    /// read-only, it reports only whether the acknowledgement is recorded.
+    /// A replayed request, whose own outcome may already be durable: it
+    /// reports whether the acknowledgement is recorded, taking no custody or
+    /// join, and marks a recorded one on the finding.
     Replay,
 }
 
@@ -215,8 +216,9 @@ impl PromotionReceiptLossAcknowledgementFailureV1 {
 
 /// The standing promotion-receipt finding of one maintenance owner
 /// (`ADR-0379` decision 11): the last retired ledger join it took, shared
-/// read-only with the running server's health. Only a successful join or a
-/// discovery of no retired promotion replaces it; a refused join leaves it.
+/// read-only with the running server's health. Only a successful join, a
+/// discovery of no retired promotion, or a replay that finds a matching
+/// acknowledgement replaces it; a refused join leaves it.
 /// Constant size: one join per owner.
 #[derive(Clone, Default)]
 pub struct PromotionReceiptFindingV1(Arc<std::sync::Mutex<Option<RetiredPromotionJoinV1>>>);
@@ -532,10 +534,12 @@ impl RedbMaintenanceStorage {
     /// the next start applies the contradictory-receipt rule. With no retired
     /// join held it reports
     /// [`PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion`]. A
-    /// [`PromotionReceiptLossAcknowledgementModeV1::Replay`] is read-only: it
-    /// takes no custody, no join and no finding update, and only reads
-    /// whether an acknowledgement for the held retired promotion is recorded,
-    /// reporting [`PromotionReceiptLossAcknowledgementV1::Acknowledged`] or
+    /// [`PromotionReceiptLossAcknowledgementModeV1::Replay`] takes no custody,
+    /// no join and no revocation: it only reads whether an acknowledgement
+    /// for the held retired promotion is recorded, reporting
+    /// [`PromotionReceiptLossAcknowledgementV1::Acknowledged`] (and marking
+    /// the finding acknowledged, as ADR-0379 decision 11 requires while a
+    /// matching acknowledgement is present) or
     /// [`PromotionReceiptLossAcknowledgementV1::NotRecorded`].
     pub fn acknowledge_joined_promotion_receipt_loss(
         &mut self,
@@ -589,18 +593,25 @@ impl RedbMaintenanceStorage {
         }
     }
 
-    /// The read-only replay: whether the acknowledgement beside the ledger
-    /// binds the retired promotion this owner holds. It changes no custody,
-    /// join or finding.
+    /// The replay: whether the acknowledgement beside the ledger binds the
+    /// retired promotion this owner holds. It changes no custody or join; a
+    /// matching record marks the finding acknowledged, its only effect.
     fn replayed_promotion_receipt_loss(
-        &self,
+        &mut self,
     ) -> Result<PromotionReceiptLossAcknowledgementV1, PromotionReceiptLossAcknowledgementFailureV1>
     {
         let Some(held) = self.promotion_receipt_finding.current() else {
             return Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded);
         };
         match self.receipt_loss_acknowledged(held.promotion.retirement()) {
-            Ok(true) => Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged),
+            Ok(true) => {
+                self.promotion_receipt_finding
+                    .set(Some(RetiredPromotionJoinV1 {
+                        promotion: held.promotion,
+                        receipt: RetiredPromotionReceiptV1::Acknowledged,
+                    }));
+                Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged)
+            }
             Ok(false) => Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded),
             Err(error) => Err(PromotionReceiptLossAcknowledgementFailureV1::from_join(
                 &error,

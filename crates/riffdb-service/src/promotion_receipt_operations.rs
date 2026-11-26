@@ -89,8 +89,8 @@ pub enum PromotionReceiptLossAcknowledgementMode {
     /// A new request: write the acknowledgement when the receipt is missing.
     Acknowledge,
     /// A replay of this caller's request whose `Started` audit row is
-    /// already durable: read-only, it reports only whether the
-    /// acknowledgement is recorded.
+    /// already durable: it takes no custody or join, reports whether the
+    /// acknowledgement is recorded, and marks a recorded one on the finding.
     Replay,
 }
 

@@ -39808,7 +39808,9 @@ work_packages:
       original's Started and Succeeded. an_unavailable_or_refused_replay_leaves_the_in_flight_start_open
       covers the unavailable and refusal branches of settles_replay; neither appends a row.
       The storage test a_replay_changes_no_custody_join_or_finding fails with LedgerConflict
-      when Replay is routed through the join and passes read-only. The service lib, commit
+      when Replay is routed through the join. It passes when Replay leaves an unjoinable
+      receipt's finding Missing and marks a matching record's finding Acknowledged
+      (fifth review). The service lib, commit
       audit, storage audit and retired_join, and audit integration tests pass on the default
       leg; the service promotion_receipt, storage retired_join and V3 retired_promotion
       daemon tests pass on the V3 leg. ./scripts/acceptance --wp WP-995 --crate-only passes
@@ -39878,8 +39880,9 @@ work_packages:
       anything, and writes nothing. Non-replaying operations still map both to
       storage_unavailable as before. A replay reads only whether the acknowledgement
       record binds the held retired promotion; it takes no ledger custody, does not
-      re-join, and leaves the finding cell, so a recorded acknowledgement found by replay
-      clears the finding at the next acknowledgement or start. A replay settles the
+      re-join and revokes nothing. Fifth review added its one owner effect. A matching
+      record marks the finding cell Acknowledged, because ADR-0379 decision 11 has the
+      component report acknowledged while a matching acknowledgement is present. A replay settles the
       Started row only when it finds the record or fails uncertainly; an unavailable read
       returns storage_unavailable and appends nothing. A torn or malformed record read by
       a replay is corruption and maps through the existing join classification.

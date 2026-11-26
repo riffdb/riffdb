@@ -385,17 +385,15 @@ There are two ways to clear the finding:
   to the request's recorded `Started` audit row: it applies only when that
   row names the same principal, ingress and targets as the caller. Any other
   caller reusing the request ID is refused with `IdempotencyKeyReuse`, and
-  nothing is read or written. A replay is read-only: it takes no ledger
-  custody, does not re-join the ledger and does not change the standing
-  finding. It only reads whether the acknowledgement record is present,
-  returns `acknowledged` when it is, and then writes the request's missing
-  terminal audit row exactly once. A replay that finds no record reports
+  nothing is read or written. A replay takes no ledger custody and does not
+  re-join the ledger. It only reads whether the acknowledgement record is
+  present. When it is, the replay returns `acknowledged`, the component
+  reports the finding as acknowledged, and the request's missing terminal
+  audit row is written exactly once. A replay that finds no record reports
   `OutcomeUnknown` and writes nothing, not even an audit row, because the
   original request may still be running; retry later with the same request
   ID, or run the command again with a new request ID. A replay that cannot
-  read the record reports `StorageUnavailable`, also writing nothing. The
-  standing finding is cleared by the next acknowledgement with a new request
-  ID, which reports `already_acknowledged`, or by the next start. A retry
+  read the record reports `StorageUnavailable`, also writing nothing. A retry
   with a new request ID reports
   `already_acknowledged` when the first write landed. Two concurrent
   acknowledgements serialize on the primary's maintenance owner: exactly
