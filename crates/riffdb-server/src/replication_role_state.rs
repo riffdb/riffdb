@@ -306,6 +306,15 @@ pub(crate) enum PersistedReplicationRoleV1 {
 }
 
 impl PersistedReplicationRoleV1 {
+    /// The database every role variant records, the identity that binds the
+    /// role state to its store; `None` when the recorded value is malformed.
+    pub(crate) fn database_id(&self) -> Option<DatabaseId> {
+        let (Self::Primary { database_id, .. }
+        | Self::DemotedStandby { database_id, .. }
+        | Self::AttachedFollower { database_id, .. }) = self;
+        parse_uuid_bytes(database_id).and_then(|bytes| DatabaseId::from_bytes(bytes).ok())
+    }
+
     pub(crate) fn with_demoted_from(mut self, evidence: DemotedFromEvidenceV1) -> Self {
         if let Self::AttachedFollower { demoted_from, .. } = &mut self {
             *demoted_from = Some(Box::new(evidence));

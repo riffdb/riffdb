@@ -5030,7 +5030,7 @@ fn target_directory_state(path: &Path) -> Result<TargetDirectoryState, StorageEr
 /// Opens `path` with the default engine configuration. When this is the
 /// process's first engine open after a crash, redb's whole-file repair runs
 /// here; record it so the store's later open reports it as its own.
-fn open_recording_repair(path: &Path) -> Result<Database, redb::DatabaseError> {
+pub(crate) fn open_recording_repair(path: &Path) -> Result<Database, redb::DatabaseError> {
     let repaired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = std::sync::Arc::clone(&repaired);
     let mut builder = Database::builder();

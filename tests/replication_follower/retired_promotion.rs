@@ -166,7 +166,7 @@ async fn every_cut_around_the_retirement_converges_to_one_retired_ready_primary(
         (RETIREMENT, "committed", true),
         (RECONCILIATION, "retired", true),
     ] {
-        let fixture = Fixture::with_node_directories(&[]);
+        let fixture = Fixture::with_peers(&[]);
         let Fenced {
             mut primary,
             mut follower,
@@ -367,7 +367,7 @@ fn acknowledgement_audit(fixture: &Fixture) -> Vec<AcknowledgementAuditRow> {
 async fn a_retired_store_without_its_receipt_stays_ready_and_reports_the_finding() {
     use v1::PromotionReceiptFinding as Finding;
     use v1::PromotionReceiptLossAcknowledgement as Outcome;
-    let fixture = Fixture::with_node_directories(&[]);
+    let fixture = Fixture::with_peers(&[]);
     let Fenced {
         mut primary,
         mut follower,
@@ -571,7 +571,7 @@ async fn a_retired_store_without_its_receipt_stays_ready_and_reports_the_finding
 async fn a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness() {
     use v1::PromotionReceiptFinding as Finding;
     use v1::PromotionReceiptLossAcknowledgement as Outcome;
-    let fixture = Fixture::with_node_directories(&[]);
+    let fixture = Fixture::with_peers(&[]);
     let Fenced {
         mut primary,
         mut follower,
@@ -845,7 +845,7 @@ async fn backup(fixture: &Fixture, admin: &CallMetadata, seed: u8) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_retired_store_maintains_with_or_without_its_ledger_and_stays_fenced_on_a_contradiction()
 {
-    let fixture = Fixture::with_node_directories(&["seeded"]);
+    let fixture = Fixture::with_peers(&["seeded"]);
     let Fenced {
         mut primary,
         mut follower,

@@ -20,6 +20,8 @@ mod columnar_reads;
 mod conversion_host_cli;
 #[path = "replication_follower/conversion_refusals.rs"]
 mod conversion_refusals;
+#[path = "replication_follower/data_directory.rs"]
+mod data_directory;
 #[path = "replication_follower/exact_reads.rs"]
 mod exact_reads;
 #[path = "replication_follower/export.rs"]

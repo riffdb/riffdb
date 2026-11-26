@@ -59,7 +59,7 @@ fn copy_store(from: &Fixture, to: &Fixture) {
     let source = from.database("primary");
     let target = to.database("primary");
     let name = source.file_name().unwrap().to_str().unwrap().to_owned();
-    for entry in fs::read_dir(from.root()).unwrap() {
+    for entry in fs::read_dir(from.data_directory("primary")).unwrap() {
         let entry = entry.unwrap();
         let file = entry.file_name().into_string().unwrap();
         if let Some(suffix) = file.strip_prefix(&name) {
@@ -579,7 +579,7 @@ async fn the_dry_run_prepares_a_copy_and_never_changes_the_original() {
         )
     };
 
-    let inside = fixture.root().join("inside-scratch");
+    let inside = fixture.data_directory("primary").join("inside-scratch");
     fs::create_dir(&inside).unwrap();
     assert_refused(
         &dry_run(&inside, &[]),

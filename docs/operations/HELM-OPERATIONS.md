@@ -103,7 +103,9 @@ follower switchover`), `riffdbd` atomically writes and fsyncs a CRC32C-verified
 `/var/lib/riffdb/data/replication-role-state-v1.json` record on its persistent
 data volume. On container restart or rolling image update, that persisted role
 overrides the static bootstrap `server.mode` in `riffdbd.toml` (failing closed
-if tampered or corrupted). Set `server.rollOnConfigChange: false` during HA
+if tampered or corrupted, or if it was written for another store). Each pod's
+volume is its own data directory; never mount one volume into two pods (see
+[One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory)). Set `server.rollOnConfigChange: false` during HA
 operations when you want `ConfigMap` edits to remain decoupled from automatic
 StatefulSet pod restarts.
 

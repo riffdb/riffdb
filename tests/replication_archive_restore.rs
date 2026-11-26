@@ -223,7 +223,7 @@ async fn scenario(
     stop(&mut process);
 
     let database = fixture.database("primary");
-    let root = database.parent().unwrap();
+    let root = fixture.root();
     let config = root.join("primary.toml");
     let original = fs::read_to_string(&config).unwrap();
     let binding = format!(

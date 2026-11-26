@@ -141,7 +141,7 @@ async fn seeded(fixture: &Fixture) -> (ChildProcessController, CallMetadata) {
 async fn public_offline_scrub_drives_the_complete_validation_path() {
     let fixture = Fixture::new();
     let (mut process, admin) = seeded(&fixture).await;
-    let root = fixture.database("primary").parent().unwrap().to_path_buf();
+    let root = fixture.root().to_path_buf();
 
     let (id, accepted) = start_scrub(&fixture, &admin).await;
     assert_eq!(

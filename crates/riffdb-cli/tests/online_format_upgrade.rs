@@ -899,10 +899,6 @@ fn active_and_sibling_database_online_upgrade_stages_are_not_destroyed_by_cleanu
     let bins = Binaries::resolve(work)?;
     let certs = TlsMaterial::copy_from_fixtures(work)?;
 
-    let shared_data_dir = work.join("shared-data");
-    fs::create_dir_all(&shared_data_dir)?;
-    fs::set_permissions(&shared_data_dir, fs::Permissions::from_mode(0o700))?;
-
     let setup_shared_primary = |name: &str,
                                 db_file: &str|
      -> TestResult<(
@@ -929,7 +925,11 @@ fn active_and_sibling_database_online_upgrade_stages_are_not_destroyed_by_cleanu
             fs::create_dir_all(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
-        let db_path = shared_data_dir.join(db_file);
+        // Each daemon owns its own data directory (`ADR-0353` decision 4).
+        let data_dir = work.join(format!("{name}-data"));
+        fs::create_dir_all(&data_dir)?;
+        fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
+        let db_path = data_dir.join(db_file);
         let cfg = node_dir.join("server.toml");
         let body = format!(
             r#"[server]
@@ -1110,7 +1110,7 @@ projections_root = {projections:?}
             )));
         }
         let mut found = None;
-        for entry in fs::read_dir(&shared_data_dir)?.flatten() {
+        for entry in fs::read_dir(alpha_db.parent().ok_or("alpha data directory")?)?.flatten() {
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else {
                 continue;
@@ -1196,15 +1196,18 @@ projections_root = {projections:?}
         "concurrent same-database online upgrade killed active stage_pid {active_alpha_stage_pid}"
     );
 
-    // Seed two unowned dead orphan stage directories in `shared-data/`: one belonging to `alpha.redb`
-    // and one belonging to `beta.redb`. Upgrading `beta.redb` must sweep ONLY `beta`'s orphan and
-    // leave BOTH `alpha`'s active stage AND `alpha`'s dead orphan untouched!
+    // Seed two unowned dead orphan stage directories beside `beta.redb`: one belonging to
+    // `alpha.redb`'s database (as a copied or restored directory can carry) and one belonging to
+    // `beta.redb`. Upgrading `beta.redb` must sweep ONLY `beta`'s orphan and leave BOTH `alpha`'s
+    // active stage AND `alpha`'s dead orphan untouched! Two daemons never share one data
+    // directory (`ADR-0353` decision 4), so each store lives in its own.
+    let beta_data_dir = beta_db.parent().ok_or("beta data directory")?.to_path_buf();
     let alpha_db_id = read_live_journal_database_id(&alpha_db)?.to_string();
     let beta_db_id = read_live_journal_database_id(&beta_db)?.to_string();
     let alpha_orphan_dir =
-        shared_data_dir.join(".riffdb-online-upgrade-aaaa000000000000aaaa000000000000");
+        beta_data_dir.join(".riffdb-online-upgrade-aaaa000000000000aaaa000000000000");
     let beta_orphan_dir =
-        shared_data_dir.join(".riffdb-online-upgrade-bbbb000000000000bbbb000000000000");
+        beta_data_dir.join(".riffdb-online-upgrade-bbbb000000000000bbbb000000000000");
     for (dir, db_id, hold) in [
         (
             &alpha_orphan_dir,
@@ -1233,7 +1236,7 @@ projections_root = {projections:?}
         )?;
     }
 
-    // 2. Concurrent upgrade of SIBLING database `beta.redb` sharing `shared_data_dir` MUST succeed,
+    // 2. Concurrent upgrade of the other database `beta.redb` MUST succeed,
     // sweep `beta_orphan_dir`, and NEVER touch `active_alpha_stage_dir`, `active_alpha_stage_pid`,
     // or `alpha_orphan_dir`!
     let beta_upgrade = run_admin_cli_json(

@@ -25,6 +25,12 @@ background directory construction finishes; bounded metadata reads remain
 available. Do not remove or modify private metadata to select a different path.
 See [Startup Integrity and Clean Restarts](STARTUP-INTEGRITY.md).
 
+If stderr reports `RDB-CONFIG-0001` saying the data directory is owned by
+another `riffdbd`, or that the replication role state was not written for the
+store, two nodes share one data directory or a role state was copied from
+another node. Give each daemon its own data directory; see
+[One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory).
+
 If stderr reports `RDB-FORMAT-0101`, keep the service stopped and inspect the
 same immutable decision explicitly. With operational logging on, the same
 refusal text appears as the `refusal` attribute of the `RDB-LOG-0004` start

@@ -429,7 +429,7 @@ pub use hooks::{RedbCheckpointTestPoint, RedbCheckpointTestSchedule};
 pub use hooks::{RedbTestController, RedbTestEvent, RedbTestOperation, RedbTestPhase};
 pub use journal::{
     COMPACT_EXTENT_DATA_BYTES, COMPACT_LAZY_SPARE_THRESHOLD_BYTES, COMPACT_MAX_JOURNAL_FRAME_BYTES,
-    JournalExtentProfile, read_live_journal_database_id,
+    JournalExtentProfile, probe_store_database_id, read_live_journal_database_id,
 };
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]

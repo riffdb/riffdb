@@ -82,7 +82,10 @@ async fn demotion_refused_by_store_state_at_startup_leaves_the_primary_store_byt
     let fixture = Fixture::new();
     let fenced = fenced_primary(&fixture, Some(End::Stop), End::Stop).await;
     assert!(
-        fixture.root().join("primary.redb.riffjournal").exists(),
+        fixture
+            .data_directory("primary")
+            .join("primary.redb.riffjournal")
+            .exists(),
         "a Standard primary keeps its journal beside the store"
     );
     let anchor = lossless_anchor(&fixture, &fenced);
@@ -381,7 +384,7 @@ struct Anchor {
 /// copy of the source store, so the store under test is never opened here.
 fn lossless_anchor(fixture: &Fixture, fenced: &Fenced) -> Anchor {
     let copy = tempfile::tempdir().unwrap();
-    for entry in fs::read_dir(fixture.root()).unwrap() {
+    for entry in fs::read_dir(fixture.data_directory("primary")).unwrap() {
         let entry = entry.unwrap();
         if entry.file_type().unwrap().is_file()
             && entry
@@ -562,7 +565,9 @@ fn forge_interrupted_demotion(
         })),
     };
     write_envelope(
-        &root.join("replication-role-state-v1.json"),
+        &fixture
+            .data_directory("primary")
+            .join("replication-role-state-v1.json"),
         "riffdb.replication.role-state/v1",
         "state",
         &Role::DemotedStandby {
@@ -577,7 +582,9 @@ fn forge_interrupted_demotion(
         },
     );
     write_envelope(
-        &root.join("replication-attachment-intent-v1.json"),
+        &fixture
+            .data_directory("primary")
+            .join("replication-attachment-intent-v1.json"),
         "riffdb.replication.attachment-intent/v1",
         "intent",
         &Intent {

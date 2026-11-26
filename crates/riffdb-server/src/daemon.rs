@@ -703,6 +703,12 @@ fn test_failure_evidence(error: &DaemonError) -> String {
             use std::fmt::Write as _;
             let _ = write!(evidence, " class={:?}", source.kind());
         }
+        DaemonError::Config(source) => {
+            if let Some(reason) = source.ownership_reason() {
+                use std::fmt::Write as _;
+                let _ = write!(evidence, " reason={reason}");
+            }
+        }
         _ => {}
     }
     evidence
@@ -745,6 +751,12 @@ fn run_from_process(
 ) -> Result<(), DaemonError> {
     crate::startup_census::mark_process_start();
     let config = ServerConfig::from_process_args().map_err(DaemonError::Config)?;
+    // Before anything is written, logs included: own every data directory for
+    // the process's lifetime and refuse a role state written for another store.
+    let current_directory = std::env::current_dir()
+        .map_err(|_| DaemonError::Config(crate::config::ServerConfigError::InvalidPath))?;
+    crate::data_directory::claim_and_verify(config.databases(), &current_directory)
+        .map_err(DaemonError::Config)?;
     *logging = Some(
         crate::operational_logging::RunningLogging::install(
             config.logging(),

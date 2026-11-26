@@ -142,7 +142,7 @@ async fn scenario(profile: &str, abort: Option<&str>) {
     relay.shutdown().await;
     // The daemon must reach restricted admission with neither a live source nor
     // a readable peer credential. Reconfigure the later retry to the real source.
-    let root = fixture.database("follower").parent().unwrap().to_path_buf();
+    let root = fixture.root().to_path_buf();
     std::fs::remove_file(root.join("replication.token")).unwrap();
     fixture.configure_follower(lineage, &replication);
     set_profile(&fixture, "follower", profile);

@@ -2156,6 +2156,29 @@ pub(crate) enum ServerConfigError {
     InvalidMcpConfiguration,
     InvalidHttpConfiguration,
     InvalidRedbCommitProfile,
+    /// Another `riffdbd` holds the data directory of this database
+    /// (`ADR-0353` decision 4: one daemon and one store per data directory).
+    DataDirectoryInUse {
+        alias: DatabaseAlias,
+    },
+    /// The runtime role state beside this database was not written for its
+    /// store: it names another database, or there is no store to bind it to.
+    RoleStateOfAnotherStore {
+        alias: DatabaseAlias,
+    },
+}
+
+impl ServerConfigError {
+    /// The closed reason of a data directory ownership refusal, naming no
+    /// path, identity or stored value.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) const fn ownership_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::DataDirectoryInUse { .. } => Some("data_directory_in_use"),
+            Self::RoleStateOfAnotherStore { .. } => Some("role_state_of_another_store"),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ServerConfigError {
@@ -2208,6 +2231,18 @@ impl fmt::Display for ServerConfigError {
             Self::InvalidMcpConfiguration => "configured MCP endpoint is invalid",
             Self::InvalidHttpConfiguration => "configured HTTP listener endpoint is invalid",
             Self::InvalidRedbCommitProfile => "configured redb commit profile is invalid",
+            Self::DataDirectoryInUse { alias } => {
+                return write!(
+                    formatter,
+                    "the data directory of database '{alias}' is owned by another riffdbd; run one daemon and one store per data directory"
+                );
+            }
+            Self::RoleStateOfAnotherStore { alias } => {
+                return write!(
+                    formatter,
+                    "the replication role state beside database '{alias}' was not written for that store; keep one store per data directory and remove a role state copied from another store"
+                );
+            }
         })
     }
 }

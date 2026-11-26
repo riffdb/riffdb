@@ -55,9 +55,10 @@ pub(super) struct Fixture {
     follower: ReservedPort,
     /// Further follower daemons, by name, for multi-voter clusters.
     peers: Vec<(String, ReservedPort)>,
-    /// Each node's store in its own data directory, so per-directory runtime
-    /// role state (`replication-role-state-v1.json`) is never shared.
-    node_directories: bool,
+    /// Every node's store directly under the root, one data directory for
+    /// all of them. A daemon owns its data directory for its lifetime, so
+    /// only the shared-directory refusal uses this layout.
+    shared_directory: bool,
 }
 
 impl Fixture {
@@ -66,22 +67,22 @@ impl Fixture {
     }
 
     /// A fixture with the primary, the follower and one further follower
-    /// daemon per name in `peers`, each on its own reserved port.
+    /// daemon per name in `peers`, each on its own reserved port. Every node
+    /// keeps its store in its own data directory, as real deployments do: a
+    /// daemon owns its data directory, and the runtime role state
+    /// (`replication-role-state-v1.json`) beside a store is that store's.
     pub(super) fn with_peers(peers: &[&str]) -> Self {
         Self::build(peers, false)
     }
 
-    /// A two-node fixture whose nodes keep separate data directories, as real
-    /// deployments do, for drills that persist runtime roles on both nodes.
-    #[cfg_attr(
-        not(riffdb_catalog_v3_leg),
-        allow(dead_code, reason = "the switchover drill runs on catalog V3")
-    )]
-    pub(super) fn with_node_directories(peers: &[&str]) -> Self {
-        Self::build(peers, true)
+    /// A two-node fixture whose stores share one data directory, a layout
+    /// `riffdbd` refuses while another daemon owns that directory.
+    #[allow(dead_code, reason = "used by the data directory refusal only")]
+    pub(super) fn with_shared_directory() -> Self {
+        Self::build(&[], true)
     }
 
-    fn build(peers: &[&str], node_directories: bool) -> Self {
+    fn build(peers: &[&str], shared_directory: bool) -> Self {
         let root = ScratchDir::new("replication-process").unwrap();
         let reservation_root = root
             .path()
@@ -110,7 +111,7 @@ impl Fixture {
             primary,
             follower,
             peers,
-            node_directories,
+            shared_directory,
         };
         for (name, bytes) in [
             ("capability.keys", CAPABILITY_KEYS),
@@ -137,7 +138,7 @@ impl Fixture {
             .chain(fixture.peers.iter().map(|(name, _)| name.as_str()))
             .collect::<Vec<_>>();
         for name in names {
-            if node_directories {
+            if !shared_directory {
                 fs::create_dir(fixture.root.path().join(name)).unwrap();
             }
             fs::create_dir(fixture.root.path().join(format!("{name}-backups"))).unwrap();
@@ -172,10 +173,17 @@ impl Fixture {
     }
 
     pub(super) fn database(&self, name: &str) -> PathBuf {
-        if self.node_directories {
-            return self.root.path().join(name).join(format!("{name}.redb"));
+        if self.shared_directory {
+            return self.root.path().join(format!("{name}.redb"));
         }
-        self.root.path().join(format!("{name}.redb"))
+        self.root.path().join(name).join(format!("{name}.redb"))
+    }
+
+    /// The data directory holding node `name`'s store and its runtime role
+    /// state.
+    #[allow(dead_code, reason = "not every fixture user inspects role state")]
+    pub(super) fn data_directory(&self, name: &str) -> PathBuf {
+        self.database(name).parent().unwrap().to_path_buf()
     }
 
     pub(super) fn configure_document_projection(&self, name: &str) {

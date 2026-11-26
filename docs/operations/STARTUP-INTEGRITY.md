@@ -167,6 +167,47 @@ invalidated proof or force a journal drain. See [retention configuration](../con
 for the maintenance bounds. The sustainable TicketDesk milestone separately
 measures the first successful write after restart.
 
+## One store per data directory
+
+A data directory is the directory that holds a database file. It also holds
+that store's runtime replication role,
+`<data_dir>/replication-role-state-v1.json` (prefixed with the alias for a
+named database other than `default`), which overrides the configured
+`server.mode` after a promotion or switchover. Give each node its own data
+directory. One `riffdbd` may keep several of its own databases in one data
+directory, because their role states are keyed by distinct aliases; two
+daemons may not.
+
+Two startup checks enforce this before `riffdbd` writes anything, its logs
+included:
+
+- **The data directory is owned.** `riffdbd` takes an exclusive advisory lock
+  on each data directory and holds it until the process exits, as etcd and
+  PostgreSQL hold theirs. The lock is on the directory itself and creates no
+  file. The operating system releases it when the process ends, so a crash
+  leaves nothing to remove. A second daemon whose database file is in a held
+  directory exits with
+  `RDB-CONFIG-0001: the data directory of database '<alias>' is owned by
+  another riffdbd; ...`.
+- **The role state is the store's.** Every role state records the database it
+  was written for. `riffdbd` reads the store's identity from its journal
+  header, or for a store without a journal (a follower's) through a read-only
+  engine open, and refuses a role state
+  that names another database, or that has no store beside it, with
+  `RDB-CONFIG-0001: the replication role state beside database '<alias>' was
+  not written for that store; ...`.
+
+Neither check has a flag, setting, or environment variable that bypasses it.
+Both refusals write nothing in the data directory. The one exception is the
+storage-engine crash repair a store without a journal needs before its
+identity can be read, the same repair any start of that store performs; it
+changes no record, marker, or sibling. To recover,
+stop the other daemon or give each daemon its own data directory. Remove a
+role state only when it was copied in from another node or another database;
+the role state a node wrote for its own store is what keeps a promoted or
+demoted node in its role across restarts. A Helm `StatefulSet` gives each pod
+its own persistent volume and therefore its own data directory.
+
 ## Assurance boundary
 
 A clean or bounded dirty restart is a continuity proof, not a full database

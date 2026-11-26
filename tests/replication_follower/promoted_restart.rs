@@ -154,7 +154,7 @@ pub(super) async fn cutover_pending_follower(fixture: &Fixture) -> CutoverPendin
     stop(&mut primary);
     relay.shutdown().await;
     // The old source cannot be contacted and its replication credential is gone.
-    let root = fixture.database("follower").parent().unwrap().to_path_buf();
+    let root = fixture.root().to_path_buf();
     std::fs::remove_file(root.join("replication.token")).unwrap();
     let request = ReplicationPromotionRequestV1::new(
         ReplicationPromotionOperationId::from_bytes(request_id(144).try_into().unwrap()).unwrap(),

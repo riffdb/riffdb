@@ -880,6 +880,7 @@ async fn delta_catch_up_coalesces_batches_tracks_lagging_warning_and_aborts_reke
                 !fixture
                     .root
                     .path()
+                    .join("primary")
                     .join(format!(".primary.redb.migration-{op_id}.stage"))
                     .exists()
             );
@@ -3436,6 +3437,8 @@ impl ClusterFixture {
             write_protected(&fixture.root.path().join(name), bytes);
         }
         for role in ["primary", "follower"] {
+            // Each node owns its own data directory (`ADR-0353` decision 4).
+            fs::create_dir_all(fixture.root.path().join(role)).expect("data directory");
             fs::create_dir_all(fixture.backups(role)).expect("backups dir");
             fs::create_dir_all(fixture.projections(role)).expect("projections dir");
             fs::write(fixture.config(role), fixture.render_config(role)).expect("write config");
@@ -3444,7 +3447,7 @@ impl ClusterFixture {
     }
 
     fn database(&self, role: &str) -> PathBuf {
-        self.root.path().join(format!("{role}.redb"))
+        self.root.path().join(role).join(format!("{role}.redb"))
     }
 
     fn backups(&self, role: &str) -> PathBuf {

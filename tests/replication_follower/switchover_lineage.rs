@@ -405,7 +405,7 @@ pub(super) fn scrub_passes(path: &std::path::Path) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_v3_switchover_writes_no_inheritance_fact_and_failover_does() {
-    let fixture = Fixture::with_node_directories(&[]);
+    let fixture = Fixture::with_peers(&[]);
     let Pair {
         mut a,
         mut b,

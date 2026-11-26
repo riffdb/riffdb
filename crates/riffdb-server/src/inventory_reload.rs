@@ -234,6 +234,13 @@ pub(crate) async fn reconcile_multi_database_inventory(
         return Ok(InventoryReconciliationSummary::default());
     }
 
+    // An added database joins the process's owned data directories, and its
+    // role state must be its store's, exactly as at startup (`ADR-0353`).
+    let current_directory =
+        std::env::current_dir().map_err(|_| InventoryReloadError::ProvisioningFailed)?;
+    crate::data_directory::claim_and_verify(added_configs.iter().copied(), &current_directory)
+        .map_err(|_| InventoryReloadError::ProvisioningFailed)?;
+
     // Phase 1: Open, validate, and build every newly added database graph before touching
     // any public route or deprovisioning any existing database.
     let mut prepared_additions = Vec::with_capacity(added_configs.len());

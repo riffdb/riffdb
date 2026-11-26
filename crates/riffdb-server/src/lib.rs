@@ -31,6 +31,7 @@ mod control_plane_host;
 mod cursor;
 pub mod cutover_hold_gate;
 mod daemon;
+mod data_directory;
 mod demotion_admission;
 mod exact_provider_checkpoint_custody;
 mod exact_provider_diagnostics;

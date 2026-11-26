@@ -447,7 +447,7 @@ fn fixture_conversion_is_idempotent_across_a_process_cut_in_each_phase() {
     // The conversion added exactly its five files and changed no other byte.
     let mut stripped = converted.clone();
     for suffix in FIXTURE_FILES {
-        let name = sibling(Path::new(database.file_name().unwrap()), suffix);
+        let name = sibling(database.strip_prefix(&root).unwrap(), suffix);
         assert!(stripped.remove(&name).is_some(), "{suffix} written");
     }
     assert_eq!(stripped, original);

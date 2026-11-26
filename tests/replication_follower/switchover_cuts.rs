@@ -78,7 +78,7 @@ fn forgeries(
 // the honest switchover then completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forged_field_17_references_are_refused_at_the_cutover_the_demotion_and_the_cold_open() {
-    let fixture = Fixture::with_node_directories(&[]);
+    let fixture = Fixture::with_peers(&[]);
     let Pair {
         mut a,
         mut b,
@@ -258,7 +258,7 @@ async fn every_cut_around_the_switchover_cutover_and_demotion_commits_converges(
         (DEMOTION, "before-commit", false),
         (DEMOTION, "committed", true),
     ] {
-        let fixture = Fixture::with_node_directories(&[]);
+        let fixture = Fixture::with_peers(&[]);
         let cut = [(variable, edge)];
         let (a_environment, b_environment) = if variable == CUTOVER {
             (&[][..], &cut[..])
@@ -465,7 +465,7 @@ fn lineage_at(lineage: ChangelogLineageV3, incarnation: u64, epoch: u64) -> Chan
 async fn a_failover_switchover_failover_chain_takes_the_origin_from_the_minting_inheritance_fact() {
     use riffdb_storage_api::StoredAdministrationAuditRecordV1 as Audit;
     const SEEDED: &str = "seeded";
-    let fixture = Fixture::with_node_directories(&[SEEDED]);
+    let fixture = Fixture::with_peers(&[SEEDED]);
     let Pair {
         mut a,
         mut b,

@@ -102,7 +102,7 @@ async fn live_promotion(profile: &str) {
     drop(client);
     stop(&mut primary);
     relay.shutdown().await;
-    let root = fixture.database("follower").parent().unwrap().to_path_buf();
+    let root = fixture.root().to_path_buf();
     std::fs::remove_file(root.join("replication.token")).unwrap();
     // Exact retries use current source authority and the original committed
     // result, even when the former primary and its credential are unavailable.
@@ -218,7 +218,7 @@ fn verify_retry_audit(fixture: &Fixture, receipt: &v1::FollowerPromotionReceipt)
     let path = fixture.database("follower");
     let mut owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
         &path,
-        path.parent().unwrap().join("follower-backups"),
+        fixture.root().join("follower-backups"),
     )
     .unwrap();
     let record = super::support::current_promotion(&owner).unwrap();
