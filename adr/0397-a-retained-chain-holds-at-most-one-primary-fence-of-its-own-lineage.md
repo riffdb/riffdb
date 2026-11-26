@@ -13,7 +13,7 @@ requirements: []
 packages: [WP-996]
 obligations:
   - id: one-fence-of-the-chains-own-lineage
-    description: Source open, write validation, the offline scrub and both forms of the paged retained-history walk refuse as corrupt a retained chain holding a second PrimaryFence receipt, or one whose fence record names a lineage other than the chain's, and accept the fenced former primary's single own-lineage fence.
+    description: Source open on the complete startup path (on the bounded path, the background scrub; Amendment 1), write validation, the offline scrub and both forms of the paged retained-history walk refuse as corrupt a retained chain holding a second PrimaryFence receipt, or one whose fence record names a lineage other than the chain's, and accept the fenced former primary's single own-lineage fence.
     package: WP-996
     proof: a_second_or_foreign_lineage_fence_in_the_retained_chain_is_refused
 review_triggers:
@@ -60,6 +60,26 @@ same chain also held that lineage's retirement receipt.
 4. **Shape unchanged.** WP-996's canonical byte-equality check stays. Only its
    lineage condition narrows, from "no later than the chain's" to "equal to the
    chain's".
+
+### Amendment 1: source open on the bounded startup path (proposed)
+
+Decision 2 and the obligation name source open among the checks. Source open
+runs the walker only on the complete startup path. On the bounded dirty startup
+path (ADR-0182), as a restarted fenced former primary takes, it walks no
+retained history before readiness. ADR-0325 decision 6 places the exhaustive
+retained-history checks in the scrubs, and the existing attribution 34 and 36
+checks already behave this way.
+
+1. **Source open.** Where source open runs the complete startup validation, it
+   refuses a chain that breaks decision 1 before readiness. On the bounded
+   startup path, the background scrub's walk refuses it as `CorruptData`, which
+   withdraws source authority (ADR-0260 decision 4). The offline scrub refuses
+   it on every store.
+2. **Checks.** The boundary test asserts, for each plant, either a refusal
+   before readiness or a bounded open followed by the background scrub's
+   `CorruptData` refusal, together with the offline scrub's refusal.
+3. **Unchanged.** Decisions 1, 3 and 4, the obligation's id, package and proof,
+   and the bounded startup path itself are unchanged.
 
 ## Options considered
 
