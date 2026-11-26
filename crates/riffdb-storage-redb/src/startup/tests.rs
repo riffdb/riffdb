@@ -168,8 +168,53 @@ fn initialized_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
     store
 }
 
+/// Retained metadata of a newly created Fresh V3 store: the initial set,
+/// except that the FreshV3 catalog origin consumed administration sequence 1.
+fn fresh_initial_metadata(id: DatabaseId) -> RetainedMetadataV1 {
+    let initial = RetainedMetadataV1::initial(id);
+    RetainedMetadataV1::new(
+        initial.storage_format_version(),
+        id,
+        initial.application_sequence(),
+        AdministrationSequenceAllocator::Next(
+            AdministrationSequence::new(2).expect("administration sequence after the origin"),
+        ),
+        initial.history_incarnation(),
+        None,
+        None,
+    )
+    .expect("Fresh initial metadata")
+}
+
+/// A Fresh V3 store created by the production recipe (ADR-0399 decision 2).
+fn fresh_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
+    let mut store = RedbStore::open(&path.0).expect("open store");
+    store
+        .initialize_fresh_v3_fixture(id)
+        .expect("initialize Fresh V3 store");
+    store
+}
+
 fn deployed_migration_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
     deployed_restore_readiness_fixture(&path.0, id)
+}
+
+/// `deployed_migration_store` over a Fresh V3 store.
+fn fresh_deployed_migration_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
+    fresh_deployed_restore_readiness_fixture(&path.0, id)
+}
+
+/// `deployed_restore_readiness_fixture` over a Fresh V3 store: the migration
+/// catalog is activated through the ordinary audited activation path.
+pub(super) fn fresh_deployed_restore_readiness_fixture(
+    path: &std::path::Path,
+    id: DatabaseId,
+) -> RedbStore {
+    let mut store = RedbStore::open(path).expect("open deployed fixture");
+    store
+        .initialize_fresh_v3_fixture(id)
+        .expect("initialize Fresh V3 deployed fixture");
+    activate_migration_catalog(store, path)
 }
 
 pub(super) fn deployed_restore_readiness_fixture(
@@ -180,6 +225,10 @@ pub(super) fn deployed_restore_readiness_fixture(
     store
         .initialize_legacy_fixture(id)
         .expect("initialize deployed fixture");
+    activate_migration_catalog(store, path)
+}
+
+fn activate_migration_catalog(store: RedbStore, path: &std::path::Path) -> RedbStore {
     let dormant = RedbDormantPorts {
         pending_v3_activation: None,
         shared: Arc::clone(&store.shared),
@@ -265,7 +314,7 @@ fn compiled_migration_entity_row(value: u64) -> StoredEntityRecordV1 {
     .expect("migration entity record")
 }
 
-fn seed_migration_entities(write: &redb::WriteTransaction, id: DatabaseId, values: &[u64]) {
+fn seed_migration_entities(write: &impl FixtureRowSink, id: DatabaseId, values: &[u64]) {
     let bundle = validated_migration_bundle();
     let command = bundle
         .bundle()
@@ -280,37 +329,30 @@ fn seed_migration_entities(write: &redb::WriteTransaction, id: DatabaseId, value
         command.plan_hash(),
     );
     let mut built = Vec::with_capacity(values.len());
-    {
-        let mut entities = write.open_table(ENTITIES).expect("entities table");
-        let mut heads = write
-            .open_table(crate::layout::ENTITY_CHAIN_HEADS)
-            .expect("entity chain heads table");
-        for (ordinal, &value) in values.iter().enumerate() {
-            let entity = compiled_migration_entity_row(value);
-            let encoded = codec::encode_entity_record_v1(&entity).expect("encode migration entity");
-            entities
-                .insert(entity.target().key().as_bytes(), encoded.as_bytes())
-                .expect("insert migration entity");
-            let head = test_genesis_entity_head(&entity, CommitSequence::first(), ordinal);
-            let encoded_head = riffdb_storage_api::encode_entity_chain_head_v1(&head)
-                .expect("encode migration entity head");
-            heads
-                .insert(entity.target().key().as_bytes(), encoded_head.as_bytes())
-                .expect("insert migration entity head");
-            built.push(entity);
-        }
+    for (ordinal, &value) in values.iter().enumerate() {
+        let entity = compiled_migration_entity_row(value);
+        let encoded = codec::encode_entity_record_v1(&entity).expect("encode migration entity");
+        write.put(
+            ENTITIES,
+            entity.target().key().as_bytes(),
+            encoded.as_bytes(),
+        );
+        let head = test_genesis_entity_head(&entity, CommitSequence::first(), ordinal);
+        let encoded_head = riffdb_storage_api::encode_entity_chain_head_v1(&head)
+            .expect("encode migration entity head");
+        write.put(
+            crate::layout::ENTITY_CHAIN_HEADS,
+            entity.target().key().as_bytes(),
+            encoded_head.as_bytes(),
+        );
+        built.push(entity);
     }
     let refs: Vec<&StoredEntityRecordV1> = built.iter().collect();
     let commit = history_commit(CommitSequence::first(), plan, &refs);
     {
-        let mut commits_table = write.open_table(COMMITS).expect("commits");
-        let mut outcomes = write.open_table(IDEMPOTENCY).expect("idempotency");
-        let mut provenance_table = write.open_table(PROVENANCE).expect("provenance");
         let key = keys::encode_application_sequence_key(commit.commit_sequence());
         let encoded = codec::encode_commit_record_v1(&commit).expect("encode commit");
-        commits_table
-            .insert(key.as_slice(), encoded.as_bytes())
-            .expect("insert commit");
+        write.put(COMMITS, key.as_slice(), encoded.as_bytes());
         let identity = IdempotencyIdentity::new(
             id,
             Environment::new("test").expect("environment"),
@@ -369,25 +411,25 @@ fn seed_migration_entities(write: &redb::WriteTransaction, id: DatabaseId, value
         .expect("provenance");
         let outcome_encoded = codec::encode_stored_outcome_v1(&outcome).expect("encode outcome");
         let identity_key = outcome.identity().storage_key().expect("identity key");
-        outcomes
-            .insert(identity_key.as_bytes(), outcome_encoded.as_bytes())
-            .expect("insert outcome");
+        write.put(
+            IDEMPOTENCY,
+            identity_key.as_bytes(),
+            outcome_encoded.as_bytes(),
+        );
         let provenance_encoded =
             codec::encode_provenance_record_v1(&provenance).expect("encode provenance");
         let provenance_key = keys::encode_provenance_key(commit.provenance_id());
-        provenance_table
-            .insert(provenance_key.as_slice(), provenance_encoded.as_bytes())
-            .expect("insert provenance");
+        write.put(
+            PROVENANCE,
+            provenance_key.as_slice(),
+            provenance_encoded.as_bytes(),
+        );
     }
     let next = commit.commit_sequence().checked_next().expect("next seq");
     let encoded_alloc =
         codec::encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::Next(next))
             .expect("allocator");
-    write
-        .open_table(META)
-        .expect("meta")
-        .insert(META_APPLICATION_SEQUENCE, encoded_alloc.as_bytes())
-        .expect("update allocator");
+    write.put_meta(META_APPLICATION_SEQUENCE, encoded_alloc.as_bytes());
 }
 
 fn compiled_migration_partition(value: u64) -> riffdb_types::PartitionKey {
@@ -422,11 +464,10 @@ fn compiled_migration_index_binding() -> riffdb_storage_api::DurableIndexSchemaB
     )
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn cached_bundle_bindings_preserve_index_cross_link_verdicts() {
     let path = TestDatabasePath::new("cached-index-bundle-binding");
-    let store = deployed_migration_store(&path, database_id(0xa4));
+    let store = fresh_deployed_migration_store(&path, database_id(0xa4));
     let transaction = store
         .shared
         .database
@@ -709,12 +750,11 @@ fn collect_historical(
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn initialized_empty_store_reaches_both_exact_ends_and_reopens() {
     let path = TestDatabasePath::new("empty");
     let id = database_id(0x11);
-    let store = initialized_store(&path, id);
+    let store = fresh_store(&path, id);
     let mut session = store
         .begin_structural_evidence(inputs())
         .expect("begin evidence");
@@ -748,11 +788,11 @@ fn initialized_empty_store_reaches_both_exact_ends_and_reopens() {
         panic!("empty V2 store must finish cleanly");
     };
     assert_eq!(opened.database_id(), id);
-    assert_eq!(opened.retained_metadata(), &RetainedMetadataV1::initial(id));
+    assert_eq!(opened.retained_metadata(), &fresh_initial_metadata(id));
     let (opened_id, opened_session, metadata, dormant) = opened.into_parts();
     assert_eq!(opened_id, id);
     assert!(opened_session.get() > 0);
-    assert_eq!(metadata, RetainedMetadataV1::initial(id));
+    assert_eq!(metadata, fresh_initial_metadata(id));
     drop(dormant);
 
     let reopened = RedbStore::open(&path.0).expect("reopen after handoff drop");
@@ -1093,12 +1133,11 @@ fn assert_authority_snapshot_unchanged(
     assert!(before.2 == after.2, "format marker bytes changed");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-012, STO-023, REC-001, REC-002, REC-004, PERF-019, END-004
 #[test]
 fn sealed_offline_scrub_is_exact_end_idempotent_and_byte_read_only() {
     let path = TestDatabasePath::new("sealed-offline-scrub");
-    certify_clean_close(initialized_store(&path, database_id(0x7a)));
+    certify_clean_close(fresh_store(&path, database_id(0x7a)));
     let before = complete_authority_snapshot(&path.0);
     let key = DigestKeyId::new(1).expect("digest key ID");
     let bind = || {
@@ -1126,10 +1165,16 @@ fn sealed_offline_scrub_is_exact_end_idempotent_and_byte_read_only() {
     let session = retained
         .begin_structural_evidence(inputs())
         .expect("inspect retained clean eligibility");
-    assert!(session.clean_close_fast_path());
+    // A catalog V3 certificate never grants bounded clean startup (ADR-0260
+    // decision 5). The gate checks the bounded roots only after the record is
+    // present, decodes, binds this identity and incarnation, and is still
+    // CLEAN, so this reason proves the scrub retained the certificate.
+    assert_eq!(
+        session.clean_close_declined_reason(),
+        Some("bounded_roots_unavailable")
+    );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, REC-004, END-004
 #[test]
 fn sealed_offline_scrub_refuses_exclusive_owner_and_corruption_without_mutation() {
@@ -1147,7 +1192,7 @@ fn sealed_offline_scrub_refuses_exclusive_owner_and_corruption_without_mutation(
     }
 
     let path = TestDatabasePath::new("sealed-offline-scrub-refusal");
-    certify_clean_close(initialized_store(&path, database_id(0x7b)));
+    certify_clean_close(fresh_store(&path, database_id(0x7b)));
     let key = DigestKeyId::new(1).expect("digest key ID");
     let bind = || {
         RedbOfflineIntegrityScrub::bind(
@@ -1609,12 +1654,11 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
     drop(session);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn migration_compare_mismatch_rolls_back_the_complete_catalog_batch() {
     let path = TestDatabasePath::new("migration-compare-mismatch");
     let id = database_id(0x18);
-    let store = deployed_migration_store(&path, id);
+    let store = fresh_deployed_migration_store(&path, id);
     let rows = [
         compiled_migration_legacy_row(1),
         compiled_migration_legacy_row(2),
@@ -1627,23 +1671,12 @@ fn migration_compare_mismatch_rolls_back_the_complete_catalog_batch() {
                 .into_bytes()
         })
         .collect::<Vec<_>>();
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("seed migration transaction");
-    {
-        seed_migration_entities(&write, id, &[1, 2]);
-        let mut table = write
-            .open_table(SECONDARY_INDEXES)
-            .expect("secondary index table");
+    plant_receipted(&store, |write| {
+        seed_migration_entities(write, id, &[1, 2]);
         for (row, envelope) in rows.iter().zip(&envelopes) {
-            table
-                .insert(row.key().as_bytes(), envelope.as_slice())
-                .expect("insert V1 migration row");
+            write.put(SECONDARY_INDEXES, row.key().as_bytes(), envelope.as_slice());
         }
-    }
-    write.commit().expect("commit V1 migration rows");
+    });
 
     let substituted = StoredIndexEntryV2::new(
         rows[1].key().clone(),
@@ -1781,11 +1814,10 @@ fn retained_metadata_decode_reads_all_six_categories_from_one_snapshot() {
     assert_eq!(observed.capability_bootstrap(), Some(marker));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn mismatched_retained_metadata_is_rejected_before_handoff() {
     let path = TestDatabasePath::new("retained-metadata-mismatch");
-    let store = initialized_store(&path, database_id(0x1a));
+    let store = fresh_store(&path, database_id(0x1a));
     let marker = CapabilityBootstrapMarkerV1::new(
         database_id(0x1b),
         capability_id(0x43),
@@ -2131,7 +2163,6 @@ fn same_count_value_drift_is_rejected_by_the_session_commit_epoch() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn evidence_requires_initialization_and_dropped_session_releases_the_open() {
     let path = TestDatabasePath::new("exclusive");
@@ -2144,7 +2175,7 @@ fn evidence_requires_initialization_and_dropped_session_releases_the_open() {
         StorageErrorKind::CorruptData
     );
 
-    let store = initialized_store(&path, database_id(0x44));
+    let store = fresh_store(&path, database_id(0x44));
     let session = store
         .begin_structural_evidence(inputs())
         .expect("begin evidence");
@@ -2298,6 +2329,59 @@ fn history_commit(
     .expect("history commit")
 }
 
+/// Destination of a populated history fixture's rows.
+trait FixtureRowSink {
+    fn put(
+        &self,
+        table: redb::TableDefinition<&'static [u8], &'static [u8]>,
+        key: &[u8],
+        value: &[u8],
+    );
+    fn put_meta(&self, key: &str, value: &[u8]);
+}
+
+impl FixtureRowSink for redb::WriteTransaction {
+    fn put(
+        &self,
+        table: redb::TableDefinition<&'static [u8], &'static [u8]>,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        self.open_table(table)
+            .expect("fixture table")
+            .insert(key, value)
+            .expect("insert fixture row");
+    }
+
+    fn put_meta(&self, key: &str, value: &[u8]) {
+        self.open_table(META)
+            .expect("meta")
+            .insert(key, value)
+            .expect("insert fixture metadata");
+    }
+}
+
+impl FixtureRowSink for crate::changelog_v3_write::CapturedImmediateWrite {
+    fn put(
+        &self,
+        table: redb::TableDefinition<&'static [u8], &'static [u8]>,
+        key: &[u8],
+        value: &[u8],
+    ) {
+        self.open_table(table)
+            .expect("fixture table")
+            .insert(key, value)
+            .expect("insert fixture row");
+    }
+
+    fn put_meta(&self, key: &str, value: &[u8]) {
+        self.open_table(META)
+            .expect("meta")
+            .insert(key, value)
+            .expect("insert fixture metadata");
+    }
+}
+
 fn write_entities_and_commits(
     store: &RedbStore,
     id: DatabaseId,
@@ -2310,20 +2394,92 @@ fn write_entities_and_commits(
         .database
         .begin_write()
         .expect("write history fixture");
+    stage_entities_and_commits(
+        &write,
+        id,
+        bundle,
+        entities,
+        commits,
+        AdministrationSequence::first(),
+    );
+    write.commit().expect("commit history fixture");
+}
+
+/// `write_entities_and_commits` on a Fresh V3 store: the same rows, planted
+/// in one direct receipted transaction so the retained V3 history covers
+/// them. The catalog activation takes the next administration sequence after
+/// the FreshV3 origin, which holds the first.
+fn plant_entities_and_commits(
+    store: &RedbStore,
+    id: DatabaseId,
+    bundle: &StoredContractBundleV1,
+    entities: &[StoredEntityRecordV1],
+    commits: &[StoredCommitRecordV1],
+) {
+    plant_receipted(store, |write| {
+        stage_entities_and_commits(
+            write,
+            id,
+            bundle,
+            entities,
+            commits,
+            AdministrationSequence::new(2).expect("administration sequence after the origin"),
+        );
+    });
+}
+
+/// Plants rows on a Fresh V3 store in one direct receipted transaction, so
+/// the retained V3 history covers them exactly as it covers ordinary writes.
+fn plant_receipted(
+    store: &RedbStore,
+    stage: impl FnOnce(&crate::changelog_v3_write::CapturedImmediateWrite),
+) {
+    plant_receipted_as(
+        store,
+        riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+        stage,
+    );
+}
+
+/// `plant_receipted` under the attribution that owns the planted namespace.
+fn plant_receipted_as(
+    store: &RedbStore,
+    attribution: riffdb_storage_api::ChangelogAttributionV3,
+    stage: impl FnOnce(&crate::changelog_v3_write::CapturedImmediateWrite),
+) {
+    let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+        &store.shared.database,
+        crate::RedbCommitProfile::Standard,
+        attribution,
+    )
+    .expect("begin receipted fixture");
+    stage(&write);
+    write
+        .finish()
+        .expect("receipt fixture")
+        .commit_for_test()
+        .expect("commit receipted fixture");
+}
+
+fn stage_entities_and_commits(
+    write: &impl FixtureRowSink,
+    id: DatabaseId,
+    bundle: &StoredContractBundleV1,
+    entities: &[StoredEntityRecordV1],
+    commits: &[StoredCommitRecordV1],
+    activation_sequence: AdministrationSequence,
+) {
     {
-        let mut table = write.open_table(CONTRACT_BUNDLES).expect("bundles");
         let key = keys::encode_contract_bundle_key(bundle.lineage(), bundle.contract_version())
             .expect("bundle key");
         let encoded = codec::encode_contract_bundle_v1(bundle).expect("encode bundle");
-        table
-            .insert(key.as_slice(), encoded.as_bytes())
-            .expect("insert bundle");
+        write.put(CONTRACT_BUNDLES, key.as_slice(), encoded.as_bytes());
     }
     // Activate the bundle so inspect_header / inspect_bundle_row produce
     // zero residuals on an intact control (C1 falsifiability).
     let pointer = ActiveCatalogPointerV1::from_bundle(bundle);
     let activation = StoredCatalogAdministrationV1::from_stored_parts(
-        AdministrationSequence::first(),
+        activation_sequence,
         request_id(0xe1),
         Timestamp::new(1, 0).expect("timestamp"),
         audit_principal(0xe2),
@@ -2334,140 +2490,128 @@ fn write_entities_and_commits(
     {
         let encoded_active =
             codec::encode_active_catalog_pointer_v1(&pointer).expect("encode active");
-        write
-            .open_table(CATALOG_ACTIVE)
-            .expect("active")
-            .insert(CATALOG_ACTIVE_KEY.as_slice(), encoded_active.as_bytes())
-            .expect("insert active");
+        write.put(
+            CATALOG_ACTIVE,
+            CATALOG_ACTIVE_KEY.as_slice(),
+            encoded_active.as_bytes(),
+        );
     }
     {
         let encoded_audit = codec::encode_administration_audit_record_v1(
             &StoredAdministrationAuditRecordV1::Catalog(activation),
         )
         .expect("encode catalog activation");
-        write
-            .open_table(AUDIT)
-            .expect("audit")
-            .insert(
-                keys::encode_audit_key(AdministrationSequence::first()).as_slice(),
-                encoded_audit.as_bytes(),
-            )
-            .expect("insert activation");
+        write.put(
+            AUDIT,
+            keys::encode_audit_key(activation_sequence).as_slice(),
+            encoded_audit.as_bytes(),
+        );
     }
-    {
-        let mut table = write.open_table(ENTITIES).expect("entities");
-        let mut heads = write
-            .open_table(crate::layout::ENTITY_CHAIN_HEADS)
-            .expect("entity chain heads");
-        for (ordinal, entity) in entities.iter().enumerate() {
-            let encoded = codec::encode_entity_record_v1(entity).expect("encode entity");
-            table
-                .insert(entity.target().key().as_bytes(), encoded.as_bytes())
-                .expect("insert entity");
-            let sequence = commits
-                .iter()
-                .find(|commit| {
-                    commit
-                        .entity_references()
-                        .iter()
-                        .any(|reference| reference.target() == entity.target())
-                })
-                .map(StoredCommitRecordV1::commit_sequence)
-                .unwrap_or_else(CommitSequence::first);
-            let head = test_genesis_entity_head(entity, sequence, ordinal);
-            let encoded_head = riffdb_storage_api::encode_entity_chain_head_v1(&head)
-                .expect("encode entity chain head");
-            heads
-                .insert(entity.target().key().as_bytes(), encoded_head.as_bytes())
-                .expect("insert entity chain head");
-        }
+    for (ordinal, entity) in entities.iter().enumerate() {
+        let encoded = codec::encode_entity_record_v1(entity).expect("encode entity");
+        write.put(
+            ENTITIES,
+            entity.target().key().as_bytes(),
+            encoded.as_bytes(),
+        );
+        let sequence = commits
+            .iter()
+            .find(|commit| {
+                commit
+                    .entity_references()
+                    .iter()
+                    .any(|reference| reference.target() == entity.target())
+            })
+            .map(StoredCommitRecordV1::commit_sequence)
+            .unwrap_or_else(CommitSequence::first);
+        let head = test_genesis_entity_head(entity, sequence, ordinal);
+        let encoded_head = riffdb_storage_api::encode_entity_chain_head_v1(&head)
+            .expect("encode entity chain head");
+        write.put(
+            crate::layout::ENTITY_CHAIN_HEADS,
+            entity.target().key().as_bytes(),
+            encoded_head.as_bytes(),
+        );
     }
-    {
-        let mut commits_table = write.open_table(COMMITS).expect("commits");
-        let mut outcomes = write.open_table(IDEMPOTENCY).expect("idempotency");
-        let mut provenance_table = write.open_table(PROVENANCE).expect("provenance");
-        for (ordinal, commit) in commits.iter().enumerate() {
-            let key = keys::encode_application_sequence_key(commit.commit_sequence());
-            let encoded = codec::encode_commit_record_v1(commit).expect("encode commit");
-            commits_table
-                .insert(key.as_slice(), encoded.as_bytes())
-                .expect("insert commit");
-            // Minimal reciprocal outcome/provenance so commit inspect noise
-            // does not drown entity-history findings.
-            let mut seed = [0x31u8; 32];
-            seed[0] = u8::try_from(ordinal.wrapping_add(1)).unwrap_or(1);
-            let identity = IdempotencyIdentity::new(
-                id,
-                Environment::new("test").expect("environment"),
-                TenantScope::Global,
-                commit.actor().principal_id().clone(),
-                commit.plan().contract_lineage().clone(),
-                commit.plan().command_id(),
-                IdempotencyKeyDigest::from_hmac_bytes(
-                    DigestKeyId::new(1).expect("digest key"),
-                    seed,
-                ),
-            );
-            let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
-            partition.push_u64(1).expect("partition");
-            let partition_key = partition.finish().expect("partition key");
-            let outcome = StoredOutcomeV1::new(
-                identity.clone(),
-                commit.commit_sequence(),
-                commit.admission_request_id(),
-                commit.plan().clone(),
-                commit.canonical_input_hash(),
-                commit.actor().clone(),
-                commit.logical_time(),
-                partition_key,
-                commit.partition_hash(),
-                commit.conflict_hashes().to_vec(),
-                commit.declared_outcome().clone(),
-                StoredAdmittedProvenanceClaimsV1::default(),
-                commit.provenance_id(),
-                commit.durability_mode(),
-            )
-            .expect("outcome");
-            let affected = commit
-                .entity_references()
-                .iter()
-                .map(|reference| {
-                    AffectedEntityV1::from_stored_parts(
-                        reference.target().clone(),
-                        reference.entity_version(),
-                    )
-                })
-                .collect();
-            let provenance = StoredProvenanceRecordV1::new(
-                commit.provenance_id(),
-                commit.commit_sequence(),
-                identity,
-                commit.admission_request_id(),
-                commit.plan().clone(),
-                commit.canonical_input_hash(),
-                commit.actor().clone(),
-                commit.logical_time(),
-                commit.partition_hash(),
-                commit.conflict_hashes().to_vec(),
-                commit.declared_outcome().outcome_id(),
-                affected,
-                commit.outbox_event_ids().to_vec(),
-                StoredAdmittedProvenanceClaimsV1::default(),
-            )
-            .expect("provenance");
-            let outcome_encoded =
-                codec::encode_stored_outcome_v1(&outcome).expect("encode outcome");
-            let identity_key = outcome.identity().storage_key().expect("identity key");
-            outcomes
-                .insert(identity_key.as_bytes(), outcome_encoded.as_bytes())
-                .expect("insert outcome");
-            let provenance_encoded =
-                codec::encode_provenance_record_v1(&provenance).expect("encode provenance");
-            let provenance_key = keys::encode_provenance_key(commit.provenance_id());
-            provenance_table
-                .insert(provenance_key.as_slice(), provenance_encoded.as_bytes())
-                .expect("insert provenance");
-        }
+    for (ordinal, commit) in commits.iter().enumerate() {
+        let key = keys::encode_application_sequence_key(commit.commit_sequence());
+        let encoded = codec::encode_commit_record_v1(commit).expect("encode commit");
+        write.put(COMMITS, key.as_slice(), encoded.as_bytes());
+        // Minimal reciprocal outcome/provenance so commit inspect noise
+        // does not drown entity-history findings.
+        let mut seed = [0x31u8; 32];
+        seed[0] = u8::try_from(ordinal.wrapping_add(1)).unwrap_or(1);
+        let identity = IdempotencyIdentity::new(
+            id,
+            Environment::new("test").expect("environment"),
+            TenantScope::Global,
+            commit.actor().principal_id().clone(),
+            commit.plan().contract_lineage().clone(),
+            commit.plan().command_id(),
+            IdempotencyKeyDigest::from_hmac_bytes(DigestKeyId::new(1).expect("digest key"), seed),
+        );
+        let mut partition = PartitionKeyBuilder::new(AggregateTypeId::first());
+        partition.push_u64(1).expect("partition");
+        let partition_key = partition.finish().expect("partition key");
+        let outcome = StoredOutcomeV1::new(
+            identity.clone(),
+            commit.commit_sequence(),
+            commit.admission_request_id(),
+            commit.plan().clone(),
+            commit.canonical_input_hash(),
+            commit.actor().clone(),
+            commit.logical_time(),
+            partition_key,
+            commit.partition_hash(),
+            commit.conflict_hashes().to_vec(),
+            commit.declared_outcome().clone(),
+            StoredAdmittedProvenanceClaimsV1::default(),
+            commit.provenance_id(),
+            commit.durability_mode(),
+        )
+        .expect("outcome");
+        let affected = commit
+            .entity_references()
+            .iter()
+            .map(|reference| {
+                AffectedEntityV1::from_stored_parts(
+                    reference.target().clone(),
+                    reference.entity_version(),
+                )
+            })
+            .collect();
+        let provenance = StoredProvenanceRecordV1::new(
+            commit.provenance_id(),
+            commit.commit_sequence(),
+            identity,
+            commit.admission_request_id(),
+            commit.plan().clone(),
+            commit.canonical_input_hash(),
+            commit.actor().clone(),
+            commit.logical_time(),
+            commit.partition_hash(),
+            commit.conflict_hashes().to_vec(),
+            commit.declared_outcome().outcome_id(),
+            affected,
+            commit.outbox_event_ids().to_vec(),
+            StoredAdmittedProvenanceClaimsV1::default(),
+        )
+        .expect("provenance");
+        let outcome_encoded = codec::encode_stored_outcome_v1(&outcome).expect("encode outcome");
+        let identity_key = outcome.identity().storage_key().expect("identity key");
+        write.put(
+            IDEMPOTENCY,
+            identity_key.as_bytes(),
+            outcome_encoded.as_bytes(),
+        );
+        let provenance_encoded =
+            codec::encode_provenance_record_v1(&provenance).expect("encode provenance");
+        let provenance_key = keys::encode_provenance_key(commit.provenance_id());
+        write.put(
+            PROVENANCE,
+            provenance_key.as_slice(),
+            provenance_encoded.as_bytes(),
+        );
     }
     // Advance application sequence past the highest commit so sequence
     // continuity does not flag a discontinuity.
@@ -2478,28 +2622,17 @@ fn write_entities_and_commits(
             ApplicationSequenceAllocator::Next(next),
         )
         .expect("allocator");
-        write
-            .open_table(META)
-            .expect("meta")
-            .insert(META_APPLICATION_SEQUENCE, encoded.as_bytes())
-            .expect("update allocator");
+        write.put_meta(META_APPLICATION_SEQUENCE, encoded.as_bytes());
     }
     // Administration allocator must match the single catalog activation.
     {
-        let next = AdministrationSequence::first()
-            .checked_next()
-            .expect("admin next");
+        let next = activation_sequence.checked_next().expect("admin next");
         let encoded = codec::encode_administration_sequence_allocator_v1(
             AdministrationSequenceAllocator::Next(next),
         )
         .expect("admin allocator");
-        write
-            .open_table(META)
-            .expect("meta")
-            .insert(META_ADMINISTRATION_SEQUENCE, encoded.as_bytes())
-            .expect("update admin allocator");
+        write.put_meta(META_ADMINISTRATION_SEQUENCE, encoded.as_bytes());
     }
-    write.commit().expect("commit history fixture");
 }
 
 fn test_genesis_entity_head(
@@ -3251,13 +3384,12 @@ fn entity_orphan_drain_on_single_finishing_page() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn entity_orphan_drain_after_reservation_clamp() {
     // NEW-1(b): structural_total in 240..=255 → reservation clamp splits the
     // would-be finishing page; follow-up page drains orphans.
     let path = TestDatabasePath::new("entity-orphan-clamp");
-    let store = initialized_store(&path, database_id(0x99));
+    let store = fresh_store(&path, database_id(0x99));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -3269,7 +3401,7 @@ fn entity_orphan_drain_after_reservation_clamp() {
     let ghost = history_entity(1, EntityVersion::first(), b"ghost", &bundle);
     // Probe baseline size with one commit, then pad commits to land total
     // in 240..=255.
-    write_entities_and_commits(
+    plant_entities_and_commits(
         &store,
         database_id(0x99),
         &bundle,
@@ -3311,7 +3443,7 @@ fn entity_orphan_drain_after_reservation_clamp() {
         ));
     }
     // Rewrite fixture with padded commits.
-    write_entities_and_commits(&store, database_id(0x99), &bundle, &[], &commits);
+    plant_entities_and_commits(&store, database_id(0x99), &bundle, &[], &commits);
     let mut session = store
         .begin_structural_evidence(inputs())
         .expect("begin structural");
@@ -3703,14 +3835,17 @@ fn capability_create_and_revoke_audits_are_checked_in_both_directions() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn duplicate_standalone_service_lifecycle_is_authoritative_corruption() {
     let path = TestDatabasePath::new("duplicate-service");
-    let store = initialized_store(&path, database_id(0x74));
+    let store = fresh_store(&path, database_id(0x74));
     let request_id = request_id(0x61);
+    // The FreshV3 origin holds administration sequence 1, so the two
+    // standalone audits take the next two sequences.
+    let first_sequence = AdministrationSequence::new(2).expect("first sequence");
+    let second_sequence = AdministrationSequence::new(3).expect("second sequence");
     let first = StoredServiceAuditRecordV1::from_stored_parts(
-        AdministrationSequence::first(),
+        first_sequence,
         request_id,
         Timestamp::new(1, 0).expect("timestamp"),
         ServiceOperationV1::GetHealth,
@@ -3723,7 +3858,7 @@ fn duplicate_standalone_service_lifecycle_is_authoritative_corruption() {
     )
     .expect("first standalone audit");
     let second = StoredServiceAuditRecordV1::from_stored_parts(
-        AdministrationSequence::new(2).expect("sequence"),
+        second_sequence,
         request_id,
         Timestamp::new(2, 0).expect("timestamp"),
         ServiceOperationV1::GetHealth,
@@ -3745,55 +3880,31 @@ fn duplicate_standalone_service_lifecycle_is_authoritative_corruption() {
     .expect("encode second service audit");
     let allocator =
         codec::encode_administration_sequence_allocator_v1(AdministrationSequenceAllocator::next(
-            AdministrationSequence::new(3).expect("allocator sequence"),
+            AdministrationSequence::new(4).expect("allocator sequence"),
         ))
         .expect("encode allocator");
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("write transaction");
-    {
-        let mut audit = write.open_table(AUDIT).expect("audit table");
-        audit
-            .insert(
-                keys::encode_audit_key(AdministrationSequence::first()).as_slice(),
-                encoded_first.as_bytes(),
-            )
-            .expect("insert first service audit");
-        audit
-            .insert(
-                keys::encode_audit_key(AdministrationSequence::new(2).expect("second sequence"))
-                    .as_slice(),
-                encoded_second.as_bytes(),
-            )
-            .expect("insert second service audit");
-    }
-    {
+    plant_receipted(&store, |write| {
+        write.put(
+            AUDIT,
+            keys::encode_audit_key(first_sequence).as_slice(),
+            encoded_first.as_bytes(),
+        );
+        write.put(
+            AUDIT,
+            keys::encode_audit_key(second_sequence).as_slice(),
+            encoded_second.as_bytes(),
+        );
         // Index rows present so lifecycle (not MissingCrossLink) is the defect.
-        let mut index = write
-            .open_table(AUDIT_BY_REQUEST)
-            .expect("audit-by-request table");
-        for sequence in [
-            AdministrationSequence::first(),
-            AdministrationSequence::new(2).expect("second sequence"),
-        ] {
+        for sequence in [first_sequence, second_sequence] {
             let key = keys::encode_audit_by_request_key(request_id, sequence);
             let encoded = codec::encode_service_audit_request_index_v1(
                 riffdb_storage_api::StoredServiceAuditRequestIndexV1::new(request_id, sequence),
             )
             .expect("encode index");
-            index
-                .insert(key.as_slice(), encoded.as_bytes())
-                .expect("insert index row");
+            write.put(AUDIT_BY_REQUEST, key.as_slice(), encoded.as_bytes());
         }
-    }
-    {
-        let mut meta = write.open_table(META).expect("metadata table");
-        meta.insert(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes())
-            .expect("advance allocator");
-    }
-    write.commit().expect("commit fixture");
+        write.put_meta(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes());
+    });
 
     let mut session = store
         .begin_structural_evidence(inputs())
@@ -3823,12 +3934,11 @@ fn duplicate_standalone_service_lifecycle_is_authoritative_corruption() {
     assert_eq!(repeated_error.kind(), StorageErrorKind::CorruptData);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REP-003, REC-001
 #[test]
 fn projection_frontier_and_marker_prefix_defects_are_derived_only() {
     let path = TestDatabasePath::new("before-first-marker");
-    let store = initialized_store(&path, database_id(0x75));
+    let store = fresh_store(&path, database_id(0x75));
     // Existing active V3 keeps derived-finding semantics. Initial activation
     // separately requires zero findings and cannot certify this damaged state.
     drop(open_cleanly(store));
@@ -4159,7 +4269,7 @@ fn oracle_commit(sequence: CommitSequence, plan: ExecutablePlanRef) -> StoredCom
 }
 
 fn populate_mixed_oracle_fixture(path: &TestDatabasePath, id: DatabaseId) {
-    let store = initialized_store(path, id);
+    let store = fresh_store(path, id);
     let lineage = ContractLineage::new("oracle-app").expect("lineage");
     let bundles = (1..=4)
         .map(|version| {
@@ -4212,69 +4322,54 @@ fn populate_mixed_oracle_fixture(path: &TestDatabasePath, id: DatabaseId) {
         ),
     ];
     let commit = oracle_commit(CommitSequence::first(), oracle_plan_ref(0x31));
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("write oracle fixture");
-    {
-        let mut table = write.open_table(CONTRACT_BUNDLES).expect("bundles");
+    plant_receipted(&store, |write| {
         for bundle in &bundles {
             let key = keys::encode_contract_bundle_key(bundle.lineage(), bundle.contract_version())
                 .expect("bundle key");
             let encoded = codec::encode_contract_bundle_v1(bundle).expect("encode bundle");
-            table
-                .insert(key.as_slice(), encoded.as_bytes())
-                .expect("insert bundle");
+            write.put(CONTRACT_BUNDLES, key.as_slice(), encoded.as_bytes());
         }
-    }
-    {
-        let mut table = write.open_table(CATALOG_ACTIVE).expect("active");
         let encoded = codec::encode_active_catalog_pointer_v1(&active).expect("encode active");
-        table
-            .insert(CATALOG_ACTIVE_KEY.as_slice(), encoded.as_bytes())
-            .expect("insert active");
-    }
-    {
-        let mut table = write.open_table(ENTITIES).expect("entities");
+        write.put(
+            CATALOG_ACTIVE,
+            CATALOG_ACTIVE_KEY.as_slice(),
+            encoded.as_bytes(),
+        );
         for entity in &entities {
             let encoded = codec::encode_entity_record_v1(entity).expect("encode entity");
-            table
-                .insert(entity.target().key().as_bytes(), encoded.as_bytes())
-                .expect("insert entity");
+            write.put(
+                ENTITIES,
+                entity.target().key().as_bytes(),
+                encoded.as_bytes(),
+            );
         }
-    }
-    {
-        let mut table = write.open_table(SECONDARY_INDEXES).expect("indexes");
         for row in &index_rows {
             let encoded = riffdb_storage_api::encode_index_entry_v1_fixture(row)
                 .expect("encode V1 index")
                 .into_bytes();
-            table
-                .insert(row.key().as_bytes(), encoded.as_slice())
-                .expect("insert index");
+            write.put(SECONDARY_INDEXES, row.key().as_bytes(), encoded.as_slice());
         }
-    }
-    {
-        let mut table = write.open_table(CAPABILITIES).expect("capabilities");
         for capability in &capabilities {
             let key = keys::encode_capability_key(capability.capability_id());
             let encoded =
                 codec::encode_capability_record_v1(capability).expect("encode capability");
-            table
-                .insert(key.as_slice(), encoded.as_bytes())
-                .expect("insert capability");
+            write.put(CAPABILITIES, key.as_slice(), encoded.as_bytes());
         }
-    }
-    {
-        let mut table = write.open_table(COMMITS).expect("commits");
         let key = keys::encode_application_sequence_key(commit.commit_sequence());
         let encoded = codec::encode_commit_record_v1(&commit).expect("encode commit");
-        table
-            .insert(key.as_slice(), encoded.as_bytes())
-            .expect("insert commit");
-    }
-    write.commit().expect("commit oracle fixture");
+        write.put(COMMITS, key.as_slice(), encoded.as_bytes());
+        // The receipt covers the planted commit only when the application
+        // allocator names it.
+        let next =
+            codec::encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::Next(
+                commit
+                    .commit_sequence()
+                    .checked_next()
+                    .expect("next sequence"),
+            ))
+            .expect("allocator");
+        write.put_meta(META_APPLICATION_SEQUENCE, next.as_bytes());
+    });
 }
 
 #[test]
@@ -4291,7 +4386,6 @@ fn historical_plan_sequence_self_oracle_empty() {
     ));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn historical_plan_sequence_self_oracle_mixed() {
     let path = TestDatabasePath::new("hist-oracle-mixed");
@@ -4348,7 +4442,6 @@ fn historical_plan_sequence_self_oracle_mixed() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn historical_evidence_sequence_matches_the_golden_fixture_byte_for_byte() {
     let path = TestDatabasePath::new("hist-sequence-golden");
@@ -4427,34 +4520,31 @@ fn historical_plan_memory_does_not_scale_with_live_row_count() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn historical_plan_sequence_self_oracle_commit_plans() {
     // Dedicated shape exercising collect_plan_locators via COMMITS rows.
     let path = TestDatabasePath::new("hist-oracle-plans");
     let id = database_id(0x83);
-    let store = initialized_store(&path, id);
+    let store = fresh_store(&path, id);
     let plans = [oracle_plan_ref(0x41), oracle_plan_ref(0x42)];
     let commits = [
         oracle_commit(CommitSequence::first(), plans[0].clone()),
         oracle_commit(CommitSequence::new(2).expect("seq"), plans[1].clone()),
     ];
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("write plan fixture");
-    {
-        let mut table = write.open_table(COMMITS).expect("commits");
+    plant_receipted(&store, |write| {
         for commit in &commits {
             let key = keys::encode_application_sequence_key(commit.commit_sequence());
             let encoded = codec::encode_commit_record_v1(commit).expect("encode commit");
-            table
-                .insert(key.as_slice(), encoded.as_bytes())
-                .expect("insert commit");
+            write.put(COMMITS, key.as_slice(), encoded.as_bytes());
         }
-    }
-    write.commit().expect("commit plan fixture");
+        // The receipt covers the planted commits only when the application
+        // allocator names them.
+        let next = codec::encode_application_sequence_allocator_v1(
+            ApplicationSequenceAllocator::Next(CommitSequence::new(3).expect("next sequence")),
+        )
+        .expect("allocator");
+        write.put_meta(META_APPLICATION_SEQUENCE, next.as_bytes());
+    });
     drop(store);
     let sequence = collect_historical_plan_sequence(&path.0);
     let plan_count = sequence
@@ -4652,7 +4742,7 @@ fn published_reactive_module_store(
     id: DatabaseId,
     count: u64,
 ) -> RedbStore {
-    let store = deployed_migration_store(path, id);
+    let store = fresh_deployed_migration_store(path, id);
     let dormant = RedbDormantPorts {
         pending_v3_activation: None,
         shared: Arc::clone(&store.shared),
@@ -4700,7 +4790,8 @@ fn audit_row_count(store: &RedbStore) -> u64 {
 }
 
 /// Installs one self-consistent reactive-module row that no publication
-/// record names. The audit stream and the allocator stay untouched, so the
+/// record names, under its own direct receipt so the retained V3 history
+/// covers it. The audit stream and the allocator stay untouched, so the
 /// orphan is the only invariant under test.
 fn install_orphan_reactive_module(store: &RedbStore) -> StoredReactiveModuleV1 {
     let contract = validated_migration_bundle()
@@ -4708,27 +4799,20 @@ fn install_orphan_reactive_module(store: &RedbStore) -> StoredReactiveModuleV1 {
         .expect("stored migration bundle");
     let orphan = reactive_fixture_module(&contract, 0x40);
     let encoded = codec::encode_reactive_module_v1(&orphan).expect("encode orphan module");
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("write orphan fixture");
-    {
-        let mut modules = write
-            .open_table(REACTIVE_MODULES)
-            .expect("reactive modules table");
-        modules
-            .insert(
+    plant_receipted_as(
+        store,
+        riffdb_storage_api::ChangelogAttributionV3::ReactiveModuleAdministration,
+        |write| {
+            write.put(
+                REACTIVE_MODULES,
                 keys::encode_reactive_module_key(orphan.module_hash()).as_slice(),
                 encoded.as_bytes(),
-            )
-            .expect("insert the orphaned reactive module row");
-    }
-    write.commit().expect("commit orphan fixture");
+            );
+        },
+    );
     orphan
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The startup publication proof is single-pass: the whole REACTIVE_MODULES
 /// phase decodes the audit stream ONCE, not once per retained row, and the
 /// findings are unchanged (none, on a cleanly published database).
@@ -4758,7 +4842,6 @@ fn reactive_publication_verification_decodes_the_audit_stream_once() {
         .expect("a clean structural pass must release the ports");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The single-pass proof still reports the orphan redb has always reported.
 #[test]
 fn a_reactive_module_without_a_publication_record_reports_missing_cross_link() {
@@ -4785,7 +4868,6 @@ fn a_reactive_module_without_a_publication_record_reports_missing_cross_link() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The verification must stay UNCONDITIONAL under the ADR-0019
 /// validated-prefix fast path, and its audit pass must not inherit that fast
 /// path's audit-suffix range: reactive-module rows are an additive structural
@@ -5409,6 +5491,27 @@ fn checkpointable_history_store(
     commits: u64,
 ) -> (RedbStore, StoredContractBundleV1) {
     let store = initialized_store(path, id);
+    let (bundle, entities, records) = checkpointable_history_rows(commits);
+    write_entities_and_commits(&store, id, &bundle, &entities, &records);
+    (store, bundle)
+}
+
+/// `checkpointable_history_store`'s exact rows on a Fresh V3 store, planted
+/// under one direct receipt (no events, outbox or command segments).
+fn fresh_planted_history_store(path: &TestDatabasePath, id: DatabaseId, commits: u64) -> RedbStore {
+    let store = fresh_store(path, id);
+    let (bundle, entities, records) = checkpointable_history_rows(commits);
+    plant_entities_and_commits(&store, id, &bundle, &entities, &records);
+    store
+}
+
+fn checkpointable_history_rows(
+    commits: u64,
+) -> (
+    StoredContractBundleV1,
+    Vec<StoredEntityRecordV1>,
+    Vec<StoredCommitRecordV1>,
+) {
     let bundle = stored_bundle("checkpoint-history", 1, b"checkpoint-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -5439,8 +5542,58 @@ fn checkpointable_history_store(
             )
         })
         .collect::<Vec<_>>();
-    write_entities_and_commits(&store, id, &bundle, &entities, &records);
-    (store, bundle)
+    (bundle, entities, records)
+}
+
+/// Database identity of the compiled storage-recovery command fixture; every
+/// idempotency identity its commands commit names it.
+fn command_fixture_database_id() -> DatabaseId {
+    DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10])
+        .expect("command fixture database ID")
+}
+
+/// `checkpointable_history_store` over a Fresh V3 store (ADR-0399 decision
+/// 2): `commits` real audited commands of the compiled storage-recovery
+/// contract, each through the admitted coordinator. Like the deployed
+/// migration fixture it is built through dormant ports without a validated
+/// open, so the caller's first open is still the complete startup.
+fn fresh_checkpointable_history_store(
+    path: &TestDatabasePath,
+    commits: u64,
+) -> (RedbStore, StoredContractBundleV1) {
+    let mut store = RedbStore::open(&path.0).expect("open store");
+    store
+        .initialize_fresh_v3_fixture(command_fixture_database_id())
+        .expect("initialize Fresh V3 store");
+    let dormant = RedbDormantPorts {
+        pending_v3_activation: None,
+        shared: Arc::clone(&store.shared),
+    };
+    drop(store);
+    let mut ports = dormant
+        .into_operational_after_catalog_validation()
+        .expect("fixture ports");
+    native_source_command_fixture::activate(&mut ports).expect("activate command catalog");
+    for ordinal in 1..=commits {
+        native_source_command_fixture::append(&ports, ordinal).expect("commit fixture command");
+    }
+    let bundle = {
+        let read = ports.shared.database.begin_read().expect("read bundle");
+        let table = read.open_table(CONTRACT_BUNDLES).expect("bundles");
+        let (_, encoded) = table
+            .first()
+            .expect("bundle lookup")
+            .expect("activated bundle");
+        riffdb_storage_api::proto_codec::decode_contract_bundle_v1(encoded.value())
+            .expect("decode activated bundle")
+            .into_parts()
+            .0
+    };
+    drop(ports);
+    (
+        RedbStore::open(&path.0).expect("reopen Fresh history store"),
+        bundle,
+    )
 }
 
 /// Drains historical evidence without asserting the catalog is inactive
@@ -5583,14 +5736,12 @@ fn checkpointed_administration_allocator_proves_only_the_suffix() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The graceful-shutdown checkpoint write must read row COUNTS, not rows: no
 /// history row may be iterated to build it, at any history length.
 #[test]
 fn the_shutdown_checkpoint_write_iterates_no_history_rows() {
     let path = TestDatabasePath::new("checkpoint-zero-walk");
-    let id = database_id(0x9b);
-    let (store, _bundle) = checkpointable_history_store(&path, id, 12);
+    let (store, _bundle) = fresh_checkpointable_history_store(&path, 12);
     {
         let transaction = store.shared.database.begin_read().expect("read");
         let rows = table_len(&transaction, COMMITS).expect("commit rows");
@@ -5666,12 +5817,10 @@ fn the_shutdown_checkpoint_write_iterates_no_history_rows() {
         .expect("the metadata-derived counts must survive verification");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn startup_republishes_once_and_shutdown_reuses_that_process_proof() {
     let path = TestDatabasePath::new("checkpoint-process-proof");
-    let id = database_id(0x99);
-    let (store, _bundle) = checkpointable_history_store(&path, id, 4);
+    let (store, _bundle) = fresh_checkpointable_history_store(&path, 4);
     let first_ports = open_cleanly(store);
     let first = {
         let read = first_ports
@@ -5740,12 +5889,10 @@ fn startup_republishes_once_and_shutdown_reuses_that_process_proof() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn an_uncertain_current_checkpoint_takes_the_full_repair_path() {
     let path = TestDatabasePath::new("checkpoint-current-corrupt");
-    let id = database_id(0x9a);
-    let (store, _bundle) = checkpointable_history_store(&path, id, 4);
+    let (store, _bundle) = fresh_checkpointable_history_store(&path, 4);
     let ports = open_cleanly(store);
 
     let write = ports
@@ -5791,12 +5938,10 @@ fn an_uncertain_current_checkpoint_takes_the_full_repair_path() {
         .expect("repaired proof must survive full validation");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn missing_checkpoint_head_snapshot_row_falls_back_and_repairs() {
     let path = TestDatabasePath::new("checkpoint-head-snapshot-corrupt");
-    let id = database_id(0x9f);
-    let (store, _bundle) = checkpointable_history_store(&path, id, 4);
+    let (store, _bundle) = fresh_checkpointable_history_store(&path, 4);
     let ports = open_cleanly(store);
     assert!(
         ports
@@ -5854,7 +5999,6 @@ fn missing_checkpoint_head_snapshot_row_falls_back_and_repairs() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The census the O(1) count source subtracts must advance with the lane that
 /// makes a terminal `ExecutionFailed` row durable. After one such commit the
 /// derived counts must still be byte-identical to the reference walk, which
@@ -5863,8 +6007,8 @@ fn missing_checkpoint_head_snapshot_row_falls_back_and_repairs() {
 #[test]
 fn a_committed_terminal_execution_failure_advances_the_census_it_is_counted_by() {
     let path = TestDatabasePath::new("checkpoint-census-maintenance");
-    let id = database_id(0x9e);
-    let (store, bundle) = checkpointable_history_store(&path, id, 4);
+    let id = command_fixture_database_id();
+    let (store, bundle) = fresh_checkpointable_history_store(&path, 4);
     let ports = open_cleanly(store);
     assert_eq!(
         ports.terminal_execution_failure_rows(),
@@ -5979,7 +6123,6 @@ fn session_execution_failure_census(path: &TestDatabasePath) -> u64 {
     census
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// The fail-closed claim, in code, under the ADR-0182 bounded dirty design:
 /// a maintained census that has drifted can never be silently *trusted as a
 /// skip permit it cannot back*. An impossible census is caught before the
@@ -5994,8 +6137,7 @@ fn session_execution_failure_census(path: &TestDatabasePath) -> u64 {
 #[test]
 fn a_drifted_terminal_census_is_refused_at_the_next_open() {
     let path = TestDatabasePath::new("checkpoint-census-drift");
-    let id = database_id(0x9c);
-    let (store, _bundle) = checkpointable_history_store(&path, id, 6);
+    let (store, _bundle) = fresh_checkpointable_history_store(&path, 6);
     let ports = open_cleanly(store);
 
     // Arm 1: an impossible census (more failures than terminal rows) is

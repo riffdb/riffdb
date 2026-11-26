@@ -1,4 +1,3 @@
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-013
 #[cfg(feature = "test-fixtures")]
 #[test]
@@ -22,7 +21,7 @@ fn graceful_close_drains_locator_builder_source_before_final_clean() {
         }
     }
     let path = TestDatabasePath::new("close-builder-source-green");
-    let (store, _) = checkpointable_history_store(&path, database_id(0xe8), 3);
+    let (store, _) = fresh_checkpointable_history_store(&path, 3);
     let ports = open_cleanly(store);
     assert_eq!(
         ports.complete_graceful_close().lifecycle(),
@@ -221,12 +220,11 @@ fn graceful_close_retains_exact_current_checkpoint_byte_for_byte() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-007, PERF-013, PERF-019
 #[test]
 fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
     let absent_path = TestDatabasePath::new("graceful-checkpoint-absent");
-    let (absent_store, _) = checkpointable_history_store(&absent_path, database_id(0xb2), 3);
+    let (absent_store, _) = fresh_checkpointable_history_store(&absent_path, 3);
     let absent_ports = open_cleanly(absent_store);
     let write = absent_ports
         .shared
@@ -259,7 +257,7 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
     assert_dirty_reopen_reaches_exact_ends(&absent_path);
 
     let invalid_path = TestDatabasePath::new("graceful-checkpoint-ineligible");
-    let (invalid_store, _) = checkpointable_history_store(&invalid_path, database_id(0xb3), 3);
+    let (invalid_store, _) = fresh_checkpointable_history_store(&invalid_path, 3);
     let invalid_ports = open_cleanly(invalid_store);
     let write = invalid_ports
         .shared
@@ -291,7 +289,7 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
 
     let unsupported_path = TestDatabasePath::new("graceful-checkpoint-unsupported");
     let (unsupported_store, _) =
-        checkpointable_history_store(&unsupported_path, database_id(0xb7), 3);
+        fresh_checkpointable_history_store(&unsupported_path, 3);
     let unsupported_ports = open_cleanly(unsupported_store);
     let write = unsupported_ports
         .shared
@@ -311,7 +309,7 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
     assert_ineligible_checkpoint_unchanged(&unsupported_path, unsupported_ports);
 
     let partial_path = TestDatabasePath::new("graceful-checkpoint-partial");
-    let (partial_store, _) = checkpointable_history_store(&partial_path, database_id(0xb8), 3);
+    let (partial_store, _) = fresh_checkpointable_history_store(&partial_path, 3);
     let partial_ports = open_cleanly(partial_store);
     let write = partial_ports
         .shared
@@ -338,7 +336,7 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
 
     let contradictory_path = TestDatabasePath::new("graceful-checkpoint-contradictory");
     let (contradictory_store, _) =
-        checkpointable_history_store(&contradictory_path, database_id(0xb9), 3);
+        fresh_checkpointable_history_store(&contradictory_path, 3);
     let contradictory_ports = open_cleanly(contradictory_store);
     let write = contradictory_ports
         .shared
@@ -357,7 +355,7 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
     assert_ineligible_checkpoint_unchanged(&contradictory_path, contradictory_ports);
 
     let exhausted_path = TestDatabasePath::new("graceful-checkpoint-exhausted");
-    let (exhausted_store, _) = checkpointable_history_store(&exhausted_path, database_id(0xba), 3);
+    let (exhausted_store, _) = fresh_checkpointable_history_store(&exhausted_path, 3);
     let exhausted_ports = open_cleanly(exhausted_store);
     let write = exhausted_ports
         .shared
@@ -413,7 +411,7 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
     assert_ineligible_checkpoint_unchanged(&exhausted_path, exhausted_ports);
 
     let stale_path = TestDatabasePath::new("graceful-checkpoint-stale-witness");
-    let (stale_store, _) = checkpointable_history_store(&stale_path, database_id(0xb4), 3);
+    let (stale_store, _) = fresh_checkpointable_history_store(&stale_path, 3);
     let stale_ports = open_cleanly(stale_store);
     assert_eq!(
         stale_ports.complete_graceful_close().lifecycle(),
@@ -478,7 +476,7 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
         ),
     ] {
         let path = TestDatabasePath::new(&format!("graceful-stage-failure-{ordinal}"));
-        let (store, _) = checkpointable_history_store(&path, database_id(0xc0 + ordinal), 4);
+        let (store, _) = fresh_checkpointable_history_store(&path, 4);
         let ports = open_cleanly(store);
         ports.write_clean_close_lifecycle().expect("seed CLEAN");
         drop(ports);
@@ -515,7 +513,7 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
     }
 
     let before_path = TestDatabasePath::new("graceful-clean-before-commit");
-    let (store, _) = checkpointable_history_store(&before_path, database_id(0xb5), 4);
+    let (store, _) = fresh_checkpointable_history_store(&before_path, 4);
     let ports = open_cleanly(store);
     ports.write_clean_close_lifecycle().expect("seed CLEAN");
     drop(ports);
@@ -557,7 +555,7 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
     ));
 
     let after_path = TestDatabasePath::new("graceful-clean-after-commit");
-    let (store, _) = checkpointable_history_store(&after_path, database_id(0xb6), 4);
+    let (store, _) = fresh_checkpointable_history_store(&after_path, 4);
     let ports = open_cleanly(store);
     ports.write_clean_close_lifecycle().expect("seed CLEAN");
     drop(ports);
@@ -583,7 +581,14 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
     let mut session = reopened
         .begin_structural_evidence(inputs())
         .expect("bounded successor session");
-    assert!(session.clean_close_fast_path());
+    // A catalog V3 certificate never grants bounded clean startup (ADR-0260
+    // decision 5). The gate checks the bounded roots only after the record is
+    // present, decodes, binds this identity and incarnation, and is CLEAN, so
+    // this reason proves the uncertain commit durably wrote CLEAN.
+    assert_eq!(
+        session.clean_close_declined_reason(),
+        Some("bounded_roots_unavailable")
+    );
     let structural_end = finish_structural(&mut session);
     let historical_end = drain_historical(&mut session);
     assert!(matches!(

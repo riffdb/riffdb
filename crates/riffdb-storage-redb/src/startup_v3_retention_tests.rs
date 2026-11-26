@@ -3,7 +3,6 @@
 use super::*;
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeTransactionV3, ChangelogAttributionV3 as A,
-    ChangelogLineageV3, LeadershipEpochV1,
 };
 
 fn initialized(path: &TestDatabasePath) {
@@ -11,22 +10,18 @@ fn initialized(path: &TestDatabasePath) {
 }
 
 fn initialized_with_identity(path: &TestDatabasePath, id: DatabaseId) {
-    let (store, _) = checkpointable_history_store(path, id, 3);
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        riffdb_types::DualFrontier::new(
-            CommitSequence::new(3),
-            Some(AdministrationSequence::first()),
-        ),
-    )
-    .unwrap();
-    // The open below is the store's FIRST open under the current record
-    // registry, so it takes the complete path and writes the validated-prefix
-    // checkpoint: receipts [activation, prefix-checkpoint, dirty]. The prune
-    // below then invalidates that checkpoint in its first transaction.
+    // The populated rows are planted on a Fresh V3 store under one receipt
+    // (ADR-0399 decision 2). The open below is the store's FIRST validated
+    // open, so it takes the complete path and writes the validated-prefix
+    // checkpoint. The prune below then invalidates that checkpoint in its
+    // first transaction.
+    let store = fresh_planted_history_store(path, id, 3);
     drop(open_cleanly(store));
 }
+
+/// Receipts of `initialized`: the FreshV3 origin, the planted rows, the
+/// validated-prefix checkpoint and the dirty activation.
+const STARTING_RECEIPTS: usize = 4;
 
 fn receipts(path: &Path) -> Vec<AuthoritativeTransactionV3> {
     let store = RedbStore::open(path).unwrap();
@@ -42,13 +37,12 @@ fn receipts(path: &Path) -> Vec<AuthoritativeTransactionV3> {
         .collect()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicity() {
     let path = TestDatabasePath::new("v3-offline-prune");
     initialized(&path);
     let original = receipts(&path.0);
-    assert_eq!(original.len(), 3);
+    assert_eq!(original.len(), STARTING_RECEIPTS);
     let commands = {
         let database = redb::Database::open(&path.0).unwrap();
         let read = database.begin_read().unwrap();
@@ -74,7 +68,7 @@ fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicit
     for (before, after) in original.iter().zip(after.iter()) {
         assert_eq!(before.encode().unwrap(), after.encode().unwrap());
     }
-    let invalidation = &after[3];
+    let invalidation = &after[STARTING_RECEIPTS];
     assert_eq!(invalidation.attribution(), A::RetentionPrune);
     assert_eq!(invalidation.mutations().len(), 1);
     assert_eq!(
@@ -82,7 +76,7 @@ fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicit
         N::ValidatedPrefixCheckpoint
     );
     assert!(invalidation.mutations()[0].value().is_none());
-    let pruned = &after[4];
+    let pruned = &after[STARTING_RECEIPTS + 1];
     assert_eq!(pruned.attribution(), A::RetentionPrune);
     assert_eq!(pruned.mutations().len(), 4);
     for (key, value) in &commands[..2] {
@@ -130,7 +124,7 @@ fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicit
     );
     assert_eq!(
         pruned.binding().covered_frontier,
-        original[0].binding().covered_frontier
+        original.last().unwrap().binding().covered_frontier
     );
     assert_eq!(offline.prune_to(2).unwrap().watermark_sequence, 2);
     assert_eq!(receipts(&path.0), after);
@@ -138,7 +132,7 @@ fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicit
     let complete = receipts(&path.0);
     assert_eq!(
         complete.len(),
-        6,
+        STARTING_RECEIPTS + 3,
         "absent checkpoint is not another authoritative transition"
     );
     for (before, after) in after.iter().zip(complete.iter()) {
@@ -151,7 +145,6 @@ fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicit
     assert!(!ports.clean_close_fast_startup());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_prune_preserves_per_transaction_refusal_unknown_and_retry_semantics() {
     use crate::{RedbOfflineRetention, RedbTestController, RedbTestOperation};
@@ -178,18 +171,22 @@ fn actual_v3_prune_preserves_per_transaction_refusal_unknown_and_retry_semantics
                 }
             );
             let expected = match (operation, committed) {
-                (RedbTestOperation::RetentionPruneCheckpointDelete, false) => 3,
-                (RedbTestOperation::RetentionPruneSubrange, true) => 5,
-                _ => 4,
+                (RedbTestOperation::RetentionPruneCheckpointDelete, false) => STARTING_RECEIPTS,
+                (RedbTestOperation::RetentionPruneSubrange, true) => STARTING_RECEIPTS + 2,
+                _ => STARTING_RECEIPTS + 1,
             };
             assert_eq!(receipts(&path.0).len(), expected);
             let offline = RedbOfflineRetention::bind(&path.0);
             assert_eq!(
                 offline.status().unwrap().watermark_sequence,
-                if expected == 5 { 2 } else { 0 }
+                if expected == STARTING_RECEIPTS + 2 {
+                    2
+                } else {
+                    0
+                }
             );
             offline.prune_to(2).unwrap();
-            assert_eq!(receipts(&path.0).len(), 5);
+            assert_eq!(receipts(&path.0).len(), STARTING_RECEIPTS + 2);
         }
     }
 }
@@ -203,14 +200,13 @@ fn actual_v3_prune_process_child() {
     panic!("prune crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_prune_crashes_keep_checkpoint_invalidation_and_subrange_atomic() {
     for (edge, expected) in [
-        ("checkpoint-staged", 3),
-        ("checkpoint-committed", 4),
-        ("subrange-staged", 4),
-        ("subrange-committed", 5),
+        ("checkpoint-staged", STARTING_RECEIPTS),
+        ("checkpoint-committed", STARTING_RECEIPTS + 1),
+        ("subrange-staged", STARTING_RECEIPTS + 1),
+        ("subrange-committed", STARTING_RECEIPTS + 2),
     ] {
         let path = TestDatabasePath::new("v3-prune-crash");
         initialized(&path);
@@ -240,18 +236,21 @@ fn actual_v3_prune_crashes_keep_checkpoint_invalidation_and_subrange_atomic() {
             let offline = crate::RedbOfflineRetention::bind(&path.0);
             assert_eq!(
                 offline.status().unwrap().watermark_sequence,
-                if expected == 5 { 2 } else { 0 }
+                if expected == STARTING_RECEIPTS + 2 {
+                    2
+                } else {
+                    0
+                }
             );
         }
         crate::RedbOfflineRetention::bind(&path.0)
             .prune_to(2)
             .unwrap();
-        assert_eq!(receipts(&path.0).len(), 5);
+        assert_eq!(receipts(&path.0).len(), STARTING_RECEIPTS + 2);
         drop(open_cleanly(RedbStore::open(&path.0).unwrap()));
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, STO-012, END-008, END-009
 #[test]
 fn offline_pruned_backup_restore_resolves_its_own_retained_journal_after_source_closes() {
