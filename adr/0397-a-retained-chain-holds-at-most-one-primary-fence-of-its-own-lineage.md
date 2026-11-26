@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-25
 accepted: 2026-11-26
-acceptance: 'maintainer, in session, 2026-11-26: exact text accepted as it stands at 4bfffe601'
+acceptance: 'maintainer, in session, 2026-11-26: exact text accepted as it stands at 4bfffe601; Amendment 1 accepted in session, 2026-11-26, exact text as it stands at 65916160b'
 requires: [ADR-0260, ADR-0325, ADR-0379]
 amends: []
 supersedes: []
@@ -61,7 +61,7 @@ same chain also held that lineage's retirement receipt.
    lineage condition narrows, from "no later than the chain's" to "equal to the
    chain's".
 
-### Amendment 1: source open on the bounded startup path (proposed)
+### Amendment 1: source open on the bounded startup path (accepted 2026-11-26)
 
 Decision 2 and the obligation name source open among the checks. Source open
 runs the walker only on the complete startup path. On the bounded dirty startup

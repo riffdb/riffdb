@@ -1,11 +1,11 @@
 ---
 adr: "0398"
 title: Each Store Carries an Instance Identity That Binds Its Role State
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-26
-accepted: null
-acceptance: null
+accepted: 2026-11-26
+acceptance: 'maintainer, in session, 2026-11-26: exact text accepted as it stands at f78e791c0'
 requires: [ADR-0186, ADR-0353, ADR-0359]
 amends:
   - ADR-0353 decision 4 by moving the persisted role state to schema `riffdb.replication.role-state/v2`, which records the instance identity of the store it was written for (decision 3).
