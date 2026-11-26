@@ -3040,6 +3040,7 @@ pub enum PromotionReceiptLossAcknowledgement {
     AlreadyAcknowledged = 2,
     ReceiptPresent = 3,
     NoRetiredPromotion = 4,
+    RefusedLedgerConflict = 5,
 }
 impl PromotionReceiptLossAcknowledgement {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -3058,6 +3059,9 @@ impl PromotionReceiptLossAcknowledgement {
             }
             Self::NoRetiredPromotion => {
                 "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION"
+            }
+            Self::RefusedLedgerConflict => {
+                "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_REFUSED_LEDGER_CONFLICT"
             }
         }
     }
@@ -3078,6 +3082,9 @@ impl PromotionReceiptLossAcknowledgement {
             }
             "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION" => {
                 Some(Self::NoRetiredPromotion)
+            }
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_REFUSED_LEDGER_CONFLICT" => {
+                Some(Self::RefusedLedgerConflict)
             }
             _ => None,
         }

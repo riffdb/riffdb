@@ -560,6 +560,197 @@ async fn a_retired_store_without_its_receipt_stays_ready_and_reports_the_finding
     );
 }
 
+// PRT-005 at runtime: the acknowledgement re-joins the receipt ledger as it
+// stands while the daemon runs. A ledger restored after start is taken into
+// custody and reported as receipt_present; a ledger that cannot be joined is
+// a typed refusal that leaves readiness and the standing finding unchanged,
+// and a retry acknowledges once the ledger is joinable again.
+// req: PRT-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness() {
+    use v1::PromotionReceiptFinding as Finding;
+    use v1::PromotionReceiptLossAcknowledgement as Outcome;
+    let fixture = Fixture::with_node_directories(&[]);
+    let Fenced {
+        mut primary,
+        mut follower,
+        admin,
+        request,
+        ..
+    } = fenced(&fixture, &[]).await;
+    promote(&fixture, &admin, request).await;
+    stop(&mut primary);
+    stop(&mut follower);
+    let ledger = fixture.root().join(LEDGER);
+    let saved = fixture.root().join("saved-promotion-ledger");
+    copy_ledger(&ledger, &saved);
+    let missing = Some((
+        v1::HealthComponentStatus::Degraded,
+        Finding::PromotionReceiptMissing,
+    ));
+
+    // The ledger is lost before start and restored while the daemon runs.
+    std::fs::remove_dir_all(&ledger).unwrap();
+    follower = fixture.start("follower", Some("follower"));
+    let health = authenticated_health(&fixture, &admin, 200).await;
+    assert_eq!(promotion_receipt(&health), missing);
+    copy_ledger(&saved, &ledger);
+    assert_eq!(
+        acknowledge(&fixture, &admin, 201).await.unwrap(),
+        Outcome::ReceiptPresent,
+        "a ledger restored at runtime is joined"
+    );
+    let health = authenticated_health(&fixture, &admin, 202).await;
+    assert_eq!(promotion_receipt(&health), None, "restored: {health:?}");
+    assert_ready_core(&health);
+    backup(&fixture, &admin, 203).await;
+    stop(&mut follower);
+    let acknowledgement = fixture.root().join(ACKNOWLEDGEMENT);
+    assert!(!acknowledgement.exists());
+
+    // A contradictory ledger, the same operation still only attempted, kept
+    // aside to plant while the daemon runs.
+    std::fs::remove_dir_all(&ledger).unwrap();
+    let mut owner = owner(&fixture);
+    let record = current_promotion(&owner).unwrap();
+    let attempt = record.attempt();
+    owner
+        .persist_promotion_receipt(&ReplicationPromotionReceiptV1::attempted(
+            attempt.request(),
+            attempt.request_id(),
+            attempt.principal().clone(),
+            attempt.approval_id().cloned(),
+            attempt.timestamp(),
+        ))
+        .unwrap();
+    drop(owner);
+    let contradictory = fixture.root().join("contradictory-promotion-ledger");
+    copy_ledger(&ledger, &contradictory);
+    std::fs::remove_dir_all(&ledger).unwrap();
+    follower = fixture.start("follower", Some("follower"));
+    let standing = |health: &v1::AuthenticatedHealth| {
+        assert_eq!(
+            health.status,
+            v1::HealthStatus::Degraded as i32,
+            "readiness is unchanged: {health:?}"
+        );
+        assert_ready_core(health);
+        assert_eq!(promotion_receipt(health), missing, "the finding stands");
+    };
+    standing(&authenticated_health(&fixture, &admin, 205).await);
+
+    // A ledger directory that fails custody refuses the re-join: typed,
+    // nothing written, readiness and the finding unchanged.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(&ledger).unwrap();
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert_eq!(
+        acknowledge(&fixture, &admin, 206).await.unwrap(),
+        Outcome::RefusedLedgerConflict
+    );
+    assert!(!acknowledgement.exists(), "a refusal writes nothing");
+    standing(&authenticated_health(&fixture, &admin, 207).await);
+    std::fs::remove_dir(&ledger).unwrap();
+
+    // A contradictory receipt planted at runtime refuses the same way and
+    // does not lift its fence; the next start applies it.
+    copy_ledger(&contradictory, &ledger);
+    assert_eq!(
+        acknowledge(&fixture, &admin, 208).await.unwrap(),
+        Outcome::RefusedLedgerConflict
+    );
+    assert!(!acknowledgement.exists(), "a refusal writes nothing");
+    standing(&authenticated_health(&fixture, &admin, 209).await);
+    std::fs::remove_dir_all(&ledger).unwrap();
+
+    // The refusals left the join intact. Two concurrent retries serialize on
+    // the exclusive maintenance owner: exactly one writes the record, and the
+    // other either finds it already present or finds the owner busy and
+    // writes nothing (storage_unavailable, safe to retry).
+    let (first, second) = tokio::join!(
+        acknowledge(&fixture, &admin, 210),
+        acknowledge(&fixture, &admin, 213)
+    );
+    let outcomes = [&first, &second];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, Ok(Outcome::Acknowledged)))
+            .count(),
+        1,
+        "exactly one concurrent acknowledgement writes: {first:?} {second:?}"
+    );
+    assert!(
+        outcomes.iter().all(|outcome| match outcome {
+            Ok(outcome) => matches!(
+                outcome,
+                Outcome::Acknowledged | Outcome::AlreadyAcknowledged
+            ),
+            Err(riffdb_client_rust::ClientError::Public(public)) => {
+                public.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable
+            }
+            Err(_) => false,
+        }),
+        "{first:?} {second:?}"
+    );
+    let written = std::fs::read(&acknowledgement).unwrap();
+    let health = authenticated_health(&fixture, &admin, 211).await;
+    assert_eq!(
+        promotion_receipt(&health),
+        Some((v1::HealthComponentStatus::Healthy, Finding::Acknowledged))
+    );
+    assert_ready_core(&health);
+    // The maintenance the join admits still runs.
+    backup(&fixture, &admin, 216).await;
+
+    // The same request identity replayed is refused before anything runs:
+    // its audit start conflicts with the original, so it writes no audit row
+    // and no record and reports storage_unavailable.
+    let replayed = acknowledge(&fixture, &admin, 210).await;
+    assert!(
+        matches!(&replayed, Err(riffdb_client_rust::ClientError::Public(public))
+            if public.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable),
+        "{replayed:?}"
+    );
+    assert_eq!(std::fs::read(&acknowledgement).unwrap(), written);
+    stop(&mut follower);
+
+    let audit = acknowledgement_audit(&fixture);
+    let phases = |seed: u8| {
+        audit
+            .iter()
+            .filter(|(_, request, _)| *request == request_id(seed))
+            .map(|(phase, _, _)| *phase)
+            .collect::<Vec<_>>()
+    };
+    for seed in [206, 208] {
+        assert_eq!(
+            phases(seed),
+            [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Failed],
+            "a refusal is audited as failed: {audit:?}"
+        );
+    }
+    assert_eq!(
+        phases(201),
+        [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
+        "{audit:?}"
+    );
+    for (seed, outcome) in [(210, &first), (213, &second)] {
+        let terminal = if outcome.is_ok() {
+            ServiceAuditPhaseV1::Succeeded
+        } else {
+            ServiceAuditPhaseV1::Failed
+        };
+        assert_eq!(
+            phases(seed),
+            [ServiceAuditPhaseV1::Started, terminal],
+            "one start and one terminal row, the replay adding none: {audit:?}"
+        );
+    }
+}
+
 async fn backup(fixture: &Fixture, admin: &CallMetadata, seed: u8) {
     let mut client = fixture.client("follower").await;
     let operation_id = request_id(seed);

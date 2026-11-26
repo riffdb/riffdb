@@ -372,16 +372,25 @@ impl RedbMaintenanceStorage {
 
     /// Joins a retired promotion that [`Self::discover_promotion`] returned
     /// under this owner, so a caller that already discovered it does not open
-    /// the inspection engine again. Replaces this owner's join; a refusal
-    /// revokes it.
+    /// the inspection engine again. A successful join replaces this owner's
+    /// join and its standing finding; a refusal, transient or not, leaves both
+    /// exactly as they were, so a failed runtime re-join neither erases the
+    /// finding nor blocks the maintenance the earlier join admitted.
     pub fn join_retired(
         &mut self,
         retired: RetiredPromotionV1,
     ) -> Result<RetiredPromotionJoinV1, StorageError> {
-        let joined = self.join_retired_ledger(retired);
-        self.promotion_receipt_finding
-            .set(joined.as_ref().ok().cloned());
-        joined
+        let previous = self.reconciled_promotion.take();
+        match self.join_retired_ledger(retired) {
+            Ok(joined) => {
+                self.promotion_receipt_finding.set(Some(joined.clone()));
+                Ok(joined)
+            }
+            Err(error) => {
+                self.reconciled_promotion = previous;
+                Err(error)
+            }
+        }
     }
 
     /// The standing promotion-receipt finding of this owner, shared with the
@@ -459,18 +468,31 @@ impl RedbMaintenanceStorage {
 
     /// The same acknowledgement on a running server, whose store is open and
     /// so is never inspected again: it binds the retired promotion this owner
-    /// last joined, and re-takes that ledger join first, so a contradictory
-    /// receipt, another unresolved attempt or a temporary planted since start
-    /// refuses and fences exactly as a start would. With no retired join held
-    /// it reports [`PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion`].
+    /// last joined and re-takes that ledger join as the ledger now stands. A
+    /// receipt ledger restored since start is taken into custody when it is
+    /// owner-only, so an exact restored receipt reports
+    /// [`PromotionReceiptLossAcknowledgementV1::ReceiptPresent`]. A
+    /// contradictory receipt, another unresolved attempt, a temporary or an
+    /// unsafe ledger refuses with nothing written and this owner's join,
+    /// finding and ledger custody unchanged; the next start applies the
+    /// contradictory-receipt rule. With no retired join held it reports
+    /// [`PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion`].
     pub fn acknowledge_joined_promotion_receipt_loss(
         &mut self,
     ) -> Result<PromotionReceiptLossAcknowledgementV1, StorageError> {
         let Some(held) = self.promotion_receipt_finding.current() else {
             return Ok(PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion);
         };
-        let joined = self.join_retired(held.promotion)?;
-        self.acknowledge_joined(joined)
+        let adopted = self.adopt_restored_promotion_directory()?;
+        match self.join_retired(held.promotion) {
+            Ok(joined) => self.acknowledge_joined(joined),
+            Err(error) => {
+                if adopted {
+                    self.release_adopted_promotion_directory();
+                }
+                Err(error)
+            }
+        }
     }
 
     fn acknowledge_joined(

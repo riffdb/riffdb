@@ -336,8 +336,12 @@ does not treat it as a blocker.
 There are two ways to clear the finding:
 
 - Restore the exact receipt file from a backup of the maintenance directory,
-  keeping its owner-only permissions. The next start matches it, and health
-  reports no `promotion_receipt` component.
+  keeping the ledger directory's owner-only permissions. The next start
+  matches it, and health reports no `promotion_receipt` component. On a
+  running primary, run the acknowledgement command below after restoring: it
+  re-joins the ledger as it now stands, takes an owner-only restored ledger
+  into custody, reports `receipt_present`, and clears the finding without a
+  restart.
 - When no backup holds the receipt, acknowledge the loss:
 
   ```bash
@@ -350,8 +354,9 @@ There are two ways to clear the finding:
   capability administration (`AdministerCapabilities`), runs on the primary,
   and writes a `Started` and a terminal service-audit row, or a `Denied` row
   for a principal without that permission. It takes no target: it binds only
-  the store's own retired promotion, re-joins the receipt ledger first, and
-  writes `promotion-receipt-loss-acknowledgement.v1` beside the ledger. Health
+  the store's own retired promotion, re-joins the receipt ledger as it stands
+  first, and writes `promotion-receipt-loss-acknowledgement.v1` beside the
+  ledger. Health
   then reports the `promotion_receipt` component as `healthy` with finding
   `acknowledged`, the start no longer logs `RDB-LOG-0307`, and readiness is
   unchanged. The result `status` is one of:
@@ -363,21 +368,39 @@ There are two ways to clear the finding:
   | `receipt_present` | The exact receipt is present; nothing is lost and nothing was written. |
   | `no_retired_promotion` | The store holds no retired promotion; nothing was written. |
 
-  The command is idempotent: a retry after `OutcomeUnknown` reports
-  `already_acknowledged` when the first write landed.
+  When the receipt ledger as it stands cannot be joined to the retired
+  promotion (a contradictory or unresolved receipt, or a ledger directory
+  that is not an owner-only directory), the command is refused: the CLI exits
+  with error code `receipt_ledger_conflict`, and the gRPC response carries the
+  outcome `PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_REFUSED_LEDGER_CONFLICT`.
+  Nothing is written, the audit records `Started` then `Failed`, and
+  readiness and the standing finding stay exactly as they were. Correct the
+  ledger and run the command again.
+
+  The command is idempotent: a retry with a new request ID after
+  `OutcomeUnknown` reports `already_acknowledged` when the first write
+  landed. `OutcomeUnknown` is returned, and audited as `OutcomeUncertain`,
+  whenever the primary may have accepted the write but cannot confirm it.
+  Reusing the request ID of an earlier acknowledgement is refused with
+  `StorageUnavailable` before anything runs, with no new audit row. Two
+  concurrent acknowledgements serialize on the primary's maintenance owner:
+  exactly one writes the record, and the other reports
+  `already_acknowledged`, or `StorageUnavailable` with nothing written when
+  the owner is busy, and can be retried.
 
 An acknowledgement binds the exact database identity, incarnation, epoch,
-catalog digest, and retirement control record of one promotion. A file that
-names any other promotion, or whose bytes do not match, is ignored, so the
-finding returns and a new acknowledgement may be written in its place. The
+catalog digest, and retirement control record of one promotion. Only a
+well-formed record for another promotion is ignored: the finding returns, and
+a new acknowledgement may be written in its place. A torn record, or one with
+the wrong size, magic, or checksum, is corruption and refuses the start. The
 storage conversion's explicit lost-ledger acceptance writes the same record.
 
 A receipt that is present but contradicts the retirement, or any other
 unresolved promotion attempt, still refuses the start, and an acknowledgement
-never lifts that refusal. If such a receipt appears while the primary runs, the
-acknowledgement command re-joins the ledger, refuses with `InternalDefect`, and
-withdraws readiness exactly as the next start would refuse. Never delete
-receipts to bypass recovery.
+never lifts that refusal. If such a receipt appears while the primary runs,
+the acknowledgement command is refused as described above and readiness is
+unchanged; the next start applies the refusal. Never delete receipts to
+bypass recovery.
 
 ## Standby client failover and read-replica routing
 

@@ -1587,6 +1587,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_NO_RETIRED_PROMOTION",
         ),
         (
+            "riffdb.v1.PromotionReceiptLossAcknowledgement",
+            5,
+            "PROMOTION_RECEIPT_LOSS_ACKNOWLEDGEMENT_REFUSED_LEDGER_CONFLICT",
+        ),
+        (
             "riffdb.v1.StorageScrubHealthState",
             0,
             "STORAGE_SCRUB_HEALTH_STATE_UNSPECIFIED",

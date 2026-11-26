@@ -17829,6 +17829,13 @@ fn render_promotion_receipt_loss_acknowledgement(
         Ok(Outcome::AlreadyAcknowledged) => "already_acknowledged",
         Ok(Outcome::ReceiptPresent) => "receipt_present",
         Ok(Outcome::NoRetiredPromotion) => "no_retired_promotion",
+        Ok(Outcome::RefusedLedgerConflict) => {
+            return local_error(
+                identity,
+                "receipt_ledger_conflict",
+                "the receipt ledger cannot be joined to the retired promotion; nothing was written",
+            );
+        }
         Ok(Outcome::Unspecified) | Err(_) => {
             return local_error(identity, "output_render_failed", "output rendering failed");
         }

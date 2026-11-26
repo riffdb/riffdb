@@ -255,7 +255,12 @@ depends on the receipt.
 
 Restore the exact receipt file, with its owner-only permissions, from a backup
 of the maintenance directory; the next start matches it, stops logging, and
-reports no `promotion_receipt` component. If no backup holds it, run
+reports no `promotion_receipt` component. On a running primary,
+`riffdb follower acknowledge-receipt-loss` after the restore reports
+`receipt_present` and clears the finding without a restart. If the command
+fails with `receipt_ledger_conflict`, the ledger holds a contradictory or
+unresolved receipt or is not an owner-only directory; nothing was written and
+readiness is unchanged. If no backup holds it, run
 `riffdb follower acknowledge-receipt-loss` with a capability-administration
 credential. The audited command records the loss for this promotion only, and
 health then reports the component as `healthy` with finding `acknowledged`.

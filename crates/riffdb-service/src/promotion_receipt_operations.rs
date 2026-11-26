@@ -5,9 +5,11 @@
 //! audited before and after through the ordinary service-audit lifecycle. It
 //! names no target: the only promotion it can bind is the store's own retired
 //! promotion, which the server-private port re-joins with the external ledger
-//! before writing, so a contradictory receipt still fences and an
-//! acknowledgement for another promotion is never matched. It is reachable
-//! from the administration gRPC surface and the CLI only.
+//! as it stands before writing. A ledger that cannot be joined is a typed
+//! refusal that changes nothing, so the acknowledgement never lifts a fence
+//! and never lowers readiness, and an acknowledgement for another promotion is
+//! never matched. It is reachable from the administration gRPC surface and the
+//! CLI only.
 
 use std::sync::Arc;
 
@@ -44,9 +46,11 @@ impl AcknowledgePromotionReceiptLossRequest {
     }
 }
 
-/// What the acknowledgement found and did. Every variant is a success: the
-/// command is idempotent, and only a written or already present
-/// acknowledgement changes what health reports.
+/// What the acknowledgement found and did. The command is idempotent, and
+/// only a written or already present acknowledgement, or a joined present
+/// receipt, changes what health reports. A refusal is a typed outcome, not a
+/// readiness failure (`ADR-0379` decision 11: the finding never lowers
+/// readiness).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AcknowledgePromotionReceiptLossResult {
     /// This request wrote the acknowledgement.
@@ -57,17 +61,21 @@ pub enum AcknowledgePromotionReceiptLossResult {
     ReceiptPresent,
     /// The store holds no retired promotion.
     NoRetiredPromotion,
+    /// The receipt ledger as it stands cannot be joined to the retired
+    /// promotion: it holds a contradictory or unresolved receipt, or its
+    /// directory fails custody. Nothing was written, and readiness and the
+    /// standing finding are unchanged; the next start applies the
+    /// contradictory-receipt rule. A retry acknowledges once the ledger is
+    /// joinable again.
+    RefusedLedgerConflict,
 }
 
 /// Server-private failures of the acknowledgement port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PromotionReceiptLossAcknowledgementPortError {
-    /// Storage was temporarily unavailable; nothing was acknowledged.
+    /// The owner was busy or storage was temporarily unavailable; nothing
+    /// was acknowledged.
     Unavailable,
-    /// The retired ledger join refused: a contradictory receipt, another
-    /// unresolved attempt or a temporary fences the store, and the
-    /// acknowledgement does not lift it.
-    Fenced,
 }
 
 /// Permit for one acknowledgement on the exclusive maintenance owner.
@@ -114,26 +122,62 @@ async fn acknowledge(
             AuditScope::Intrinsic,
         )
         .await?;
-    let result = acknowledge_after_begin(&service, &context, &policy, &begun).await;
-    let phase = match &result {
-        Ok(_) => ServiceAuditPhaseV1::Succeeded,
-        Err(ServiceFailure::Cancelled | ServiceFailure::DeadlineExceeded) => {
-            ServiceAuditPhaseV1::Cancelled
-        }
-        Err(
-            ServiceFailure::Public(_)
-            | ServiceFailure::ResponseTooLarge
-            | ServiceFailure::EmergencyInternal(_),
-        ) => ServiceAuditPhaseV1::Failed,
-    };
+    let attempt = acknowledge_after_begin(&service, &context, &policy, &begun).await;
+    let phase = attempt.phase();
+    let submitted = attempt.submitted;
     if let Err(audit_failure) = begun
         .finish(&service, &context, phase, ServiceAuditLinkV1::None)
         .await
     {
         service.note_audit_failure_with_cause(OPERATION, audit_failure.cause());
-        return Err(PublicError::storage_unavailable().into());
+        // Once the owner accepted the work the record may be durable even
+        // though its terminal audit row is not: report the uncertainty, which
+        // a retry resolves, rather than a plain unavailability.
+        return Err(if submitted {
+            PublicError::outcome_unknown().into()
+        } else {
+            PublicError::storage_unavailable().into()
+        });
     }
-    result
+    attempt.result
+}
+
+/// One attempt's result and whether the exclusive owner accepted it, which
+/// decides the terminal audit phase.
+struct Attempt {
+    result: ServiceResult<AcknowledgePromotionReceiptLossResult>,
+    submitted: bool,
+}
+
+impl Attempt {
+    const fn before_submit(result: ServiceResult<AcknowledgePromotionReceiptLossResult>) -> Self {
+        Self {
+            result,
+            submitted: false,
+        }
+    }
+
+    /// The terminal phase. A refusal records `Failed` with nothing written;
+    /// any failure after the owner accepted the work records
+    /// `OutcomeUncertain`, since the record may already be durable.
+    fn phase(&self) -> ServiceAuditPhaseV1 {
+        match (&self.result, self.submitted) {
+            (Ok(AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict), _) => {
+                ServiceAuditPhaseV1::Failed
+            }
+            (Ok(_), _) => ServiceAuditPhaseV1::Succeeded,
+            (Err(ServiceFailure::Public(public)), true)
+                if public.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable =>
+            {
+                ServiceAuditPhaseV1::Failed
+            }
+            (Err(_), true) => ServiceAuditPhaseV1::OutcomeUncertain,
+            (Err(ServiceFailure::Cancelled | ServiceFailure::DeadlineExceeded), false) => {
+                ServiceAuditPhaseV1::Cancelled
+            }
+            (Err(_), false) => ServiceAuditPhaseV1::Failed,
+        }
+    }
 }
 
 async fn acknowledge_after_begin(
@@ -141,7 +185,43 @@ async fn acknowledge_after_begin(
     context: &RequestContext,
     policy: &OperationRequest,
     begun: &BegunInvocation,
-) -> ServiceResult<AcknowledgePromotionReceiptLossResult> {
+) -> Attempt {
+    let permit = match reserve(service, context, policy, begun).await {
+        Ok(permit) => permit,
+        Err(failure) => return Attempt::before_submit(Err(failure)),
+    };
+    let receipt = match permit.submit(()) {
+        Ok(receipt) => receipt,
+        Err(error) => return Attempt::before_submit(Err(admission_failure(error))),
+    };
+    let result = match wait_with_control(
+        context.control(),
+        service.providers.deadline_scheduler.as_ref(),
+        receipt,
+    )
+    .await
+    {
+        Ok(Ok(Ok(result))) => Ok(result),
+        // Nothing was written: the owner was busy or storage unavailable.
+        Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::Unavailable))) => {
+            Err(PublicError::storage_unavailable().into())
+        }
+        // The owner accepted the work and may have written the record; a
+        // retry reports it as already acknowledged.
+        Ok(Err(PortDriverStopped)) | Err(_) => Err(PublicError::outcome_unknown().into()),
+    };
+    Attempt {
+        result,
+        submitted: true,
+    }
+}
+
+async fn reserve(
+    service: &RiffDbServiceInner,
+    context: &RequestContext,
+    policy: &OperationRequest,
+    begun: &BegunInvocation,
+) -> ServiceResult<PromotionReceiptLossAcknowledgementPermit> {
     validate_authorization(service, begun.initial_authorization(), policy)?;
     let port = service
         .providers
@@ -164,26 +244,7 @@ async fn acknowledge_after_begin(
     // the record is written, so a revocation in between is honoured.
     let authorization = begun.reauthorize(service, context).await?;
     validate_authorization(service, &authorization, policy)?;
-    let receipt = permit.submit(()).map_err(admission_failure)?;
-    match wait_with_control(
-        context.control(),
-        service.providers.deadline_scheduler.as_ref(),
-        receipt,
-    )
-    .await
-    {
-        Ok(Ok(Ok(result))) => Ok(result),
-        Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::Unavailable))) => {
-            Err(PublicError::storage_unavailable().into())
-        }
-        // The fence stands: the store would refuse to start, so readiness is
-        // withdrawn here too rather than reporting an acknowledgement.
-        Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::Fenced))) => {
-            Err(service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity))
-        }
-        // The write may have landed; a retry reports it as already acknowledged.
-        Ok(Err(PortDriverStopped)) | Err(_) => Err(PublicError::outcome_unknown().into()),
-    }
+    Ok(permit)
 }
 
 fn validate_authorization(
@@ -234,3 +295,7 @@ fn controlled_failure(error: ControlledWaitError) -> ServiceFailure {
         ControlledWaitError::DeadlineExceeded => ServiceFailure::DeadlineExceeded,
     }
 }
+
+#[cfg(test)]
+#[path = "promotion_receipt_operations_tests.rs"]
+mod tests;

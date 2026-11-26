@@ -838,8 +838,10 @@ impl fmt::Debug for ServerPromotionReceiptLossAcknowledgement {
 }
 
 /// Writes the acknowledgement on the installed owner under its exclusive
-/// slot lock. The owner re-takes its retired ledger join first, so a
-/// contradictory receipt refuses as `Fenced` and nothing is written.
+/// slot lock. The owner re-takes its retired ledger join first: a busy owner
+/// or unavailable storage is retryable, and a ledger that cannot be joined
+/// (a contradictory or unresolved receipt, or failed custody) is the typed
+/// refusal, with nothing written and readiness and the finding unchanged.
 fn acknowledge_promotion_receipt_loss(
     controller: &MaintenanceController,
 ) -> Result<
@@ -869,7 +871,7 @@ fn acknowledge_promotion_receipt_loss(
         {
             Err(PortError::Unavailable)
         }
-        Err(_) => Err(PortError::Fenced),
+        Err(_) => Ok(Outcome::RefusedLedgerConflict),
     }
 }
 

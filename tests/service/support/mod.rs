@@ -286,12 +286,46 @@ impl ServiceHarness {
         )
     }
 
+    /// The operations service with the server-private lost promotion-receipt
+    /// acknowledgement owner installed (`ADR-0379` decision 11).
+    pub(crate) fn promotion_receipt_owner(
+        &self,
+        port: Arc<dyn riffdb_service::PromotionReceiptLossAcknowledgementPort>,
+    ) -> RiffDbService {
+        let coordinator = self.coordinator.as_ref().expect("running coordinator");
+        self.service_with_providers(
+            database_id(),
+            environment(),
+            self.policy.clone(),
+            ServiceExecutors::new(
+                coordinator.administration_audit_executor(),
+                coordinator.control_plane_executor(),
+                coordinator.command_executor(),
+                coordinator.command_idempotency_inspector(Arc::new(FixedDigestProvider)),
+            ),
+            |providers| providers.with_promotion_receipt_loss_acknowledgement(port),
+        )
+    }
+
     fn service_with_policy(
         &self,
         database: DatabaseId,
         environment: Environment,
         policy: Arc<dyn riffdb_service::CurrentPolicyPort>,
         executors: ServiceExecutors,
+    ) -> RiffDbService {
+        self.service_with_providers(database, environment, policy, executors, |providers| {
+            providers
+        })
+    }
+
+    fn service_with_providers(
+        &self,
+        database: DatabaseId,
+        environment: Environment,
+        policy: Arc<dyn riffdb_service::CurrentPolicyPort>,
+        executors: ServiceExecutors,
+        extend: impl FnOnce(ServiceProviders) -> ServiceProviders,
     ) -> RiffDbService {
         let providers = ServiceProviders::new(
             Arc::clone(&self.ports) as Arc<dyn CatalogReadPort>,
@@ -310,6 +344,7 @@ impl ServiceHarness {
             Arc::clone(&self.cursor_tokens) as Arc<dyn CursorTokenGenerator>,
             Arc::new(FixedCursorClock),
         );
+        let providers = extend(providers);
         RiffDbService::new(
             ServiceIdentity::new(
                 database,

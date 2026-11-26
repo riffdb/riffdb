@@ -439,6 +439,33 @@ pub(crate) fn rebind_receipt_loss_acknowledgement(
 }
 
 impl RedbMaintenanceStorage {
+    /// Takes a receipt ledger directory restored since this owner opened into
+    /// custody, after verifying it is a real owner-only directory. Returns
+    /// whether it adopted one; an unsafe directory is corruption and is not
+    /// adopted.
+    pub(in crate::maintenance) fn adopt_restored_promotion_directory(
+        &mut self,
+    ) -> Result<bool, StorageError> {
+        if self.promotion_directory_guard.is_some() {
+            return Ok(false);
+        }
+        let Some(directory) = self
+            .maintenance_directory_guard
+            .child_directory(OsStr::new(PROMOTIONS_DIRECTORY_NAME))?
+        else {
+            return Ok(false);
+        };
+        directory.verify_private()?;
+        self.promotion_directory_guard = Some(directory);
+        Ok(true)
+    }
+
+    /// Gives up a ledger directory adopted for a join that then refused, so
+    /// the refusal leaves this owner's custody exactly as it was.
+    pub(in crate::maintenance) fn release_adopted_promotion_directory(&mut self) {
+        self.promotion_directory_guard = None;
+    }
+
     /// Whether the acknowledgement beside the ledger binds exactly
     /// `retirement`'s promotion. An acknowledgement for another promotion is
     /// ignored; a torn or malformed one is corruption.

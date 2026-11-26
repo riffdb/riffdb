@@ -33,6 +33,7 @@ pub fn acknowledge_promotion_receipt_loss_result_to_proto(
         AcknowledgePromotionReceiptLossResult::AlreadyAcknowledged => Wire::AlreadyAcknowledged,
         AcknowledgePromotionReceiptLossResult::ReceiptPresent => Wire::ReceiptPresent,
         AcknowledgePromotionReceiptLossResult::NoRetiredPromotion => Wire::NoRetiredPromotion,
+        AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict => Wire::RefusedLedgerConflict,
     };
     v1::AcknowledgePromotionReceiptLossResponse {
         outcome: outcome as i32,
@@ -51,6 +52,7 @@ mod tests {
             AcknowledgePromotionReceiptLossResult::AlreadyAcknowledged,
             AcknowledgePromotionReceiptLossResult::ReceiptPresent,
             AcknowledgePromotionReceiptLossResult::NoRetiredPromotion,
+            AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict,
         ] {
             let wire = acknowledge_promotion_receipt_loss_result_to_proto(result);
             riffdb_proto::validate_public_message(&wire).expect("valid response");
