@@ -172,7 +172,6 @@ fn bootstrap_repository_crash_child() {
         .unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_repository_repeated_cleanup_crashes_preserve_the_follower_fence() {
     use redb::ReadableDatabase;
@@ -186,7 +185,7 @@ fn bootstrap_repository_repeated_cleanup_crashes_preserve_the_follower_fence() {
         "repository-directory-deleted",
         "repository-parent-synced",
     ] {
-        let (scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        let (scope, ports) = crate::maintenance::bootstrap_stage_tests::fresh_source();
         let root = scope.join("source-artifacts");
         let repository = ports.bootstrap_repository(&root).unwrap();
         let mut build = repository.begin(HoldId::new([0x77; 16]).unwrap()).unwrap();

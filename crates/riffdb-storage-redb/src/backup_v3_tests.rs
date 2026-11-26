@@ -5,48 +5,25 @@ use crate::changelog_v3_activation::{HISTORY, SOURCE_HOLDS};
 use redb::ReadableTableMetadata;
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeTransactionV3, ChangelogAttributionV3,
-    ChangelogHistoryStateV3, ChangelogLineageV3, LeadershipEpochV1, ReplicationFollowerStateV3,
-    proto_codec::*,
+    ChangelogHistoryStateV3, ReplicationFollowerStateV3, proto_codec::*,
 };
-use riffdb_types::DualFrontier;
 use std::collections::BTreeMap;
 
+/// A Fresh V3 source with an operator hold, registered source holds and a
+/// dirty clean-close lifecycle: the replication-local progress a restored copy
+/// must detach. Its follower state stays the Fresh source's own `Detached`:
+/// catalog V3 validation refuses attached follower progress beside source
+/// history as corrupt, so no valid current-format source carries it.
 fn fixture(path: &Path) {
     let mut store = crate::RedbStore::open(path).unwrap();
     let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0xd9; 10]).unwrap();
-    store.initialize_legacy_fixture(id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(id).unwrap();
     drop(store);
     crate::RedbOfflineRetention::bind(path)
         .add_hold("restore-fixture", 0, "retained")
         .unwrap();
     let database = Database::open(path).unwrap();
     let history = read_history(&database);
-    let write = database.begin_write().unwrap();
-    {
-        let mut meta = write.open_table(META).unwrap();
-        let follower = ReplicationFollowerStateV3::attached(
-            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
-                .unwrap(),
-            history.lineage(),
-            history.tail(),
-            Some(history.tail()),
-        )
-        .unwrap();
-        meta.insert(
-            N::ReplicationFollowerState.metadata_key().unwrap(),
-            encode_replication_follower_state_v3(follower)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
-    }
-    write.commit().unwrap();
     let write = database.begin_write().unwrap();
     {
         use riffdb_storage_api::{
@@ -109,15 +86,14 @@ fn metadata(database: &Database) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_atomically() {
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-stamp");
     let path = scope.join("db.redb");
     fixture(&path);
     let database = Database::open(&path).unwrap();
-    let before = metadata(&database);
     let old = read_history(&database);
+    let before_image = image(&database);
     assert_eq!(old.tail().sequence().get(), 2);
     drop(database);
     stamp_history_incarnation(
@@ -137,8 +113,14 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
     assert_eq!(history.anchor(), history.tail());
     assert_eq!(history.minimum_resume(), history.tail());
     assert_eq!(history.tail().sequence().get(), 1);
-    assert_eq!(history.tail().frontier(), old.tail().frontier());
+    // Catalog V3: the anchor covers the predecessor frontier plus exactly its
+    // own inheritance fact at the next administration sequence.
+    assert_eq!(
+        history.tail().frontier(),
+        restore_anchor_frontier(old.lineage().catalog_digest(), old.tail().frontier()).unwrap()
+    );
     let after = metadata(&database);
+    let (attributed, _) = attributed(&before_image, &image(&database));
     assert!(!after.contains_key(N::CleanCloseLifecycle.metadata_key().unwrap()));
     for namespace in N::ALL.into_iter().filter(|n| {
         !n.requires_v3_activation() && *n != N::HistoryIncarnation && *n != N::CleanCloseLifecycle
@@ -146,7 +128,7 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
         if let Some(key) = namespace.metadata_key() {
             assert_eq!(
                 after.get(key),
-                before.get(key),
+                attributed.get(key),
                 "unchanged namespace {namespace:?}"
             );
         }
@@ -163,7 +145,14 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
     )
     .unwrap();
     assert_eq!(receipt.attribution(), ChangelogAttributionV3::RestoreAnchor);
-    assert!(receipt.mutations().is_empty());
+    assert_eq!(
+        receipt.binding().predecessor_frontier,
+        old.tail().frontier()
+    );
+    assert_eq!(
+        receipt.binding().covered_frontier,
+        history.tail().frontier()
+    );
     assert_eq!(receipt.binding().predecessor, None);
     assert_eq!(receipt.binding().prior_history_hash, [0; 32]);
     assert!(read.open_table(SOURCE_HOLDS).unwrap().is_empty().unwrap());
@@ -191,12 +180,14 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
     drop(crate::RedbStore::open(&path).expect("reanchored V3 reopens without repair"));
 }
 
+type Authority = BTreeMap<(u16, Vec<u8>), Vec<u8>>;
+
 #[derive(Debug, Eq, PartialEq)]
 struct Image {
     metadata: BTreeMap<String, Vec<u8>>,
     history: BTreeMap<Vec<u8>, Vec<u8>>,
     holds: BTreeMap<Vec<u8>, Vec<u8>>,
-    authority: BTreeMap<(u16, Vec<u8>), Vec<u8>>,
+    authority: Authority,
 }
 
 fn image(database: &Database) -> Image {
@@ -249,7 +240,43 @@ fn image(database: &Database) -> Image {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
+/// A catalog V3 restore anchor attributes every change it makes. Applies the
+/// successor's single anchor receipt to the predecessor image and returns the
+/// metadata and replicated authority the successor must hold exactly.
+fn attributed(before: &Image, after: &Image) -> (BTreeMap<String, Vec<u8>>, Authority) {
+    assert_eq!(after.history.len(), 1);
+    let anchor =
+        AuthoritativeTransactionV3::decode(after.history.values().next().unwrap()).unwrap();
+    assert_eq!(anchor.attribution(), ChangelogAttributionV3::RestoreAnchor);
+    let mut metadata = before.metadata.clone();
+    let mut authority = before.authority.clone();
+    for mutation in anchor.mutations() {
+        let namespace = mutation.namespace();
+        if namespace.metadata_key().is_some() {
+            let key = String::from_utf8(mutation.key().to_vec()).unwrap();
+            match mutation.value() {
+                Some(value) => metadata.insert(key, value.to_vec()),
+                None => metadata.remove(&key),
+            };
+        }
+        let Some(v1) = namespace.as_v1() else {
+            continue;
+        };
+        if v1.class() != riffdb_storage_api::ReplicationAuthorityClassV1::ReplicatedAuthoritative
+            || v1.is_retired_locator_table()
+            || matches!(v1, N::HistoryIncarnation | N::RetentionWatermark)
+        {
+            continue;
+        }
+        let key = (v1.tag(), mutation.key().to_vec());
+        match mutation.value() {
+            Some(value) => authority.insert(key, value.to_vec()),
+            None => authority.remove(&key),
+        };
+    }
+    (metadata, authority)
+}
+
 #[test]
 fn actual_restore_refuses_corrupt_v3_before_mutation_including_equal_incarnation_retry() {
     for arm in 0..5 {
@@ -322,7 +349,6 @@ fn actual_restore_refuses_corrupt_v3_before_mutation_including_equal_incarnation
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_restore_refuses_backwards_incarnation_without_changing_the_new_anchor() {
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-backwards");
@@ -363,7 +389,6 @@ fn restore_stamp_process_child() {
     panic!("requested restore crash edge did not fire");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
     for edge in [
@@ -395,7 +420,7 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
                 assert_eq!(recovered.lineage().history_incarnation(), 2);
                 assert_eq!(recovered.tail().sequence().get(), 1);
                 let after = image(&database);
-                assert_eq!(after.authority, before.authority);
+                assert_eq!(after.authority, attributed(&before, &after).1);
                 assert!(after.holds.is_empty());
                 assert_eq!(after.history.len(), 1);
                 assert_eq!(
@@ -424,7 +449,7 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
         )
         .unwrap();
         let after = image(&Database::open(&path).unwrap());
-        assert_eq!(after.authority, before.authority);
+        assert_eq!(after.authority, attributed(&before, &after).1);
         for _ in 0..2 {
             stamp_history_incarnation(
                 &path,
@@ -439,7 +464,6 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_restore_rebinds_unpruned_watermark_without_inventing_a_chain_root() {
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-watermark");
@@ -467,7 +491,7 @@ fn actual_v3_restore_rebinds_unpruned_watermark_without_inventing_a_chain_root()
     .unwrap();
     let database = Database::open(&path).unwrap();
     let after = image(&database);
-    assert_eq!(after.authority, before.authority);
+    assert_eq!(after.authority, attributed(&before, &after).1);
     let rebound = decode_retention_watermark_v1(&after.metadata[META_RETENTION_WATERMARK])
         .unwrap()
         .into_parts()
@@ -481,7 +505,6 @@ fn actual_v3_restore_rebinds_unpruned_watermark_without_inventing_a_chain_root()
     assert_eq!(read_history(&database).tail().sequence().get(), 1);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_stamp_receipts_the_exact_transition_and_retry_is_read_only() {
     let scope = crate::test_path::ScopedDirectory::new("v3-watermark-receipt");
@@ -537,7 +560,6 @@ fn actual_watermark_stamp_receipts_the_exact_transition_and_retry_is_read_only()
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_stamp_refuses_corrupt_v3_even_on_equal_watermark_retry() {
     let scope = crate::test_path::ScopedDirectory::new("v3-watermark-corruption");
@@ -561,7 +583,6 @@ fn actual_watermark_stamp_refuses_corrupt_v3_even_on_equal_watermark_retry() {
     assert_eq!(image(&Database::open(&path).unwrap()), before);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_stamp_refuses_missing_root_binding_and_unrooted_nonzero_stamp() {
     for arm in 0..4 {
@@ -623,7 +644,6 @@ fn watermark_stamp_process_child() {
     panic!("requested watermark crash edge did not fire");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_watermark_process_crashes_preserve_whole_receipts_and_idempotent_retries() {
     for edge in [
@@ -701,19 +721,12 @@ fn actual_watermark_process_crashes_preserve_whole_receipts_and_idempotent_retri
         for _ in 0..2 {
             stamp_retention_watermark(&path, 0).unwrap();
             assert_eq!(image(&Database::open(&path).unwrap()), after);
-            // This restore fixture deliberately retains attached follower
-            // metadata. ADR-0186 amendment 2 forbids interpreting it as a
-            // source-mode database; refusal must also preserve the crash image.
-            assert_eq!(
-                crate::RedbStore::open(&path).err().unwrap().kind(),
-                StorageErrorKind::InvariantViolation
-            );
+            drop(crate::RedbStore::open(&path).unwrap());
             assert_eq!(image(&Database::open(&path).unwrap()), after);
         }
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REP-003, STO-012
 #[test]
 fn borrowed_restore_watermark_preserves_unpruned_absence_and_refuses_fabricated_chain_root() {

@@ -5925,16 +5925,12 @@ mod tests {
         database_id
     }
 
-    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: REC-001, REC-006, END-001
     #[test]
     fn owned_materialization_preserves_native_restore_without_retired_locator_tables() {
         let root = TestRoot::new("owned-native-required-locators");
         let source = root.join("source.redb");
-        {
-            let mut store = RedbStore::open(&source).unwrap();
-            store.initialize_legacy_fixture(database_id()).unwrap();
-        }
+        initialize(&source);
         {
             let database = Database::open(&source).unwrap();
             let read = database.begin_read().unwrap();
@@ -6184,16 +6180,12 @@ mod tests {
         drop(materialization);
     }
 
-    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: REC-001, REC-006, END-001
     #[test]
     fn owned_materialization_compatibility_completes_before_authorization() {
         let root = TestRoot::new("owned-native-compatibility-completion");
         let source = root.join("source.redb");
-        {
-            let mut store = RedbStore::open(&source).unwrap();
-            store.initialize_legacy_fixture(database_id()).unwrap();
-        }
+        initialize(&source);
         let backup = root.join("backup");
         let expected = RedbOfflineBackup::bind(&source, &backup)
             .create_offline_backup(&build_metadata())

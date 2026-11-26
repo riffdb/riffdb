@@ -2,7 +2,6 @@
 // req: REP-007, AFC-007
 use super::*;
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_requires_durable_exact_receipt_and_preserves_original_manifest() {
     use redb::ReadableDatabase;
@@ -19,7 +18,7 @@ fn archive_publication_requires_durable_exact_receipt_and_preserves_original_man
         "publish",
     ] {
         let scope = crate::test_path::ScopedDirectory::new("archive-publication");
-        let (backup, _) = crate::maintenance::archive_backup_tests::backup(&scope);
+        let (backup, _) = crate::maintenance::archive_backup_tests::backup_current_source(&scope);
         let backups = scope.join("backups");
         fs::create_dir(&backups).unwrap();
         let named = backups.join("baseline");
@@ -122,7 +121,16 @@ fn archive_publication_requires_durable_exact_receipt_and_preserves_original_man
                 .unwrap()
                 .unwrap();
             assert_eq!(history.lineage().history_incarnation(), 2);
-            assert_eq!(history.tail().frontier(), frontier);
+            // The anchor covers the restored stop plus its own catalog V3
+            // inheritance fact (ADR-0326 decision 14).
+            assert_eq!(
+                history.tail().frontier(),
+                crate::backup::restore_anchor_frontier(
+                    history.lineage().catalog_digest(),
+                    frontier
+                )
+                .unwrap()
+            );
             assert!(!crate::follower_lifecycle::is_attached(&read).unwrap());
         } else if mode == "nonempty-target" {
             assert!(matches!(
@@ -170,7 +178,7 @@ fn publication_id() -> OfflineMaintenanceOperationId {
 }
 fn create_admitted(scope: &crate::test_path::ScopedDirectory) -> OfflineMaintenanceReceiptV3 {
     use riffdb_types::*;
-    let (backup, _) = crate::maintenance::archive_backup_tests::backup(scope);
+    let (backup, _) = crate::maintenance::archive_backup_tests::backup_current_source(scope);
     let backups = scope.join("backups");
     fs::create_dir(&backups).unwrap();
     let named = backups.join("baseline");
@@ -361,49 +369,41 @@ fn crash_and_recover(mode: &str) {
         .unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_before_stamp() {
     crash_and_recover("before-stamp");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_incarnation_stamp() {
     crash_and_recover("restore-incarnation-stamped");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_journal_creation() {
     crash_and_recover("restore-journal-created");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_source_validation() {
     crash_and_recover("restore-source-validated");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_before_target_publication() {
     crash_and_recover("before-publish");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_target_publication() {
     crash_and_recover("after-publish");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_recovers_after_parent_sync() {
     crash_and_recover("after-sync");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_publication_reconciliation_requires_exact_retained_stage_and_target_bytes() {
     let scope = crate::test_path::ScopedDirectory::new("archive-reconcile");

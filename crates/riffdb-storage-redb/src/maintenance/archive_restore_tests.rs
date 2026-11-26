@@ -168,11 +168,11 @@ fn archive_restore_replays_current_v2_source_without_transferring_primary_admiss
     replayed.discard().unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_replays_verified_full_backup_through_the_real_follower_applier() {
     let scope = crate::test_path::ScopedDirectory::new("archive-replay");
-    let (backup, original) = crate::maintenance::archive_backup_tests::backup(&scope);
+    let (backup, original) =
+        crate::maintenance::archive_backup_tests::backup_current_source(&scope);
     let (repository, last) = archive(&scope, &backup);
     fs::write(scope.join("configured.redb"), b"current database untouched").unwrap();
     let stage = materialize(&scope, &backup, "stage");
@@ -227,12 +227,12 @@ fn archive_restore_replays_verified_full_backup_through_the_real_follower_applie
     assert!(!path.exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_preflight_refuses_damaged_or_foreign_archives_without_changing_copied_bytes() {
     for mode in 0..3 {
         let scope = crate::test_path::ScopedDirectory::new("archive-replay-preflight");
-        let (backup, history) = crate::maintenance::archive_backup_tests::backup(&scope);
+        let (backup, history) =
+            crate::maintenance::archive_backup_tests::backup_current_source(&scope);
         let (repository, _) = archive(&scope, &backup);
         let repository = if mode == 1 {
             drop(repository);
@@ -272,11 +272,10 @@ fn archive_restore_preflight_refuses_damaged_or_foreign_archives_without_changin
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_rejects_an_applier_for_another_file_even_with_the_same_history() {
     let scope = crate::test_path::ScopedDirectory::new("archive-replay-wrong-owner");
-    let (backup, history) = crate::maintenance::archive_backup_tests::backup(&scope);
+    let (backup, history) = crate::maintenance::archive_backup_tests::backup_current_source(&scope);
     let (repository, _) = archive(&scope, &backup);
     let stage = materialize(&scope, &backup, "stage")
         .begin_archive_replay(repository, &AtomicBool::new(false))
@@ -299,11 +298,10 @@ fn archive_restore_rejects_an_applier_for_another_file_even_with_the_same_histor
     assert!(!scope.join("stage").exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_drops_a_partial_private_replay_on_later_corruption() {
     let scope = crate::test_path::ScopedDirectory::new("archive-replay-late-corruption");
-    let (backup, _) = crate::maintenance::archive_backup_tests::backup(&scope);
+    let (backup, _) = crate::maintenance::archive_backup_tests::backup_current_source(&scope);
     let (repository, last) = archive(&scope, &backup);
     let stage = materialize(&scope, &backup, "stage")
         .begin_archive_replay(repository, &AtomicBool::new(false))
@@ -343,7 +341,6 @@ fn archive_restore_crash_child() {
     panic!("crash boundary did not fire");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_crashes_rebuild_the_private_stage_from_the_original_backup() {
     for edge in [
@@ -353,7 +350,7 @@ fn archive_restore_crashes_rebuild_the_private_stage_from_the_original_backup() 
         "frame-applied",
     ] {
         let scope = crate::test_path::ScopedDirectory::new("archive-replay-crash");
-        let (backup, _) = crate::maintenance::archive_backup_tests::backup(&scope);
+        let (backup, _) = crate::maintenance::archive_backup_tests::backup_current_source(&scope);
         let (repository, last) = archive(&scope, &backup);
         drop(repository);
         fs::write(scope.join("configured.redb"), b"untouched current").unwrap();
@@ -395,12 +392,12 @@ fn archive_restore_crashes_rebuild_the_private_stage_from_the_original_backup() 
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_restore_retries_replay_the_frozen_prefix_after_archive_advances() {
     for empty in [false, true] {
         let scope = crate::test_path::ScopedDirectory::new("archive-replay-frozen");
-        let (backup, original) = crate::maintenance::archive_backup_tests::backup(&scope);
+        let (backup, original) =
+            crate::maintenance::archive_backup_tests::backup_current_source(&scope);
         let (repository, last) = archive(&scope, &backup);
         let first = repository.frames().next().unwrap().unwrap().0;
         assert_ne!(first.covered(), last);

@@ -321,6 +321,45 @@ fn bootstrap_source_releases_only_complete_artifacts_with_a_durable_exact_hold()
     );
 }
 
+/// An open Fresh V3 source with six acknowledged outbox transitions: the
+/// current-format equivalent of the shared source-control fixture, whose
+/// database the bootstrap crash children reopen as an ordinary store.
+pub(super) fn fresh_source() -> (
+    crate::test_path::ScopedDirectory,
+    crate::RedbOperationalPorts,
+) {
+    let scope = crate::test_path::ScopedDirectory::new("bootstrap-source-fresh");
+    let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
+    store
+        .initialize_fresh_v3_fixture(
+            riffdb_types::DatabaseId::from_unix_milliseconds_and_random(
+                1_700_000_000_000,
+                [0x73; 10],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let ports = crate::RedbOperationalPorts {
+        shared: store.shared,
+    };
+    for byte in 1..=6u8 {
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &ports.shared.database,
+            crate::RedbCommitProfile::Hardened,
+            ChangelogAttributionV3::OutboxTransition,
+        )
+        .unwrap();
+        write
+            .open_table(crate::layout::OUTBOX_STATUS)
+            .unwrap()
+            .insert(b"opaque-retention-key".as_slice(), [byte].as_slice())
+            .unwrap();
+        write.finish().unwrap().commit(&ports.shared).unwrap();
+    }
+    ports.shared.rebuild_test_source_indexes().unwrap();
+    (scope, ports)
+}
+
 #[test]
 fn bootstrap_source_crash_child() {
     let Some(directory) = std::env::var_os("RIFFDB_BOOTSTRAP_SOURCE_CRASH_PATH") else {
@@ -340,7 +379,6 @@ fn bootstrap_source_crash_child() {
     panic!("requested source crash did not fire");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_source_crashes_cannot_release_partial_artifacts_or_lose_registered_holds() {
     use redb::{ReadableDatabase, ReadableTableMetadata};
@@ -351,7 +389,7 @@ fn bootstrap_source_crashes_cannot_release_partial_artifacts_or_lose_registered_
         "hold-receipted",
         "hold-committed",
     ] {
-        let (scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        let (scope, ports) = fresh_source();
         let database_path = scope.join("db.redb");
         drop(ports);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());

@@ -3,11 +3,10 @@
 use super::*;
 use std::sync::Arc;
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn archive_preparation_empty_suffix_keeps_the_backup_frontier_and_selection() {
     let scope = crate::test_path::ScopedDirectory::new("archive-empty-preparation");
-    let (backup, history) = crate::maintenance::archive_backup_tests::backup(&scope);
+    let (backup, history) = crate::maintenance::archive_backup_tests::backup_current_source(&scope);
     let repository = crate::RedbVerifiedArchiveBackup::open(&backup)
         .unwrap()
         .open_archive(
