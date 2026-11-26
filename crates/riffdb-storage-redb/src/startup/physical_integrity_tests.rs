@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// A deployed Fresh V3 store with the indexed migration contract active.
+fn fresh_deployed_migration_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
+    crate::fresh_store_fixture::fresh_deployed_store(&path.0, id, validated_migration_bundle())
+}
+
 fn verification_directory(path: &Path) -> PathBuf {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name().unwrap());
@@ -10,7 +15,6 @@ fn verification_directory(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[test]
 fn offline_copy_custody_excludes_a_native_writer_in_another_process_until_released() {
@@ -28,7 +32,7 @@ fn offline_copy_custody_excludes_a_native_writer_in_another_process_until_releas
         return;
     }
     let path = TestDatabasePath::new("scrub-copy-lock");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x72)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x72)));
     let primary = std::fs::read(&path.0).unwrap();
     let child = |expected| {
         let status = Command::new(std::env::current_exe().unwrap())
@@ -45,12 +49,11 @@ fn offline_copy_custody_excludes_a_native_writer_in_another_process_until_releas
     child("released");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-005, REC-008
 #[test]
 fn offline_scrub_refuses_damaged_existing_journal_without_rewriting_any_original() {
     let path = TestDatabasePath::new("scrub-damaged-journal");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x71)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x71)));
     let primary = std::fs::read(&path.0).unwrap();
     let journal = crate::journal::journal_path(&path.0);
     let mut damaged = std::fs::read(&journal).unwrap();
@@ -63,13 +66,12 @@ fn offline_scrub_refuses_damaged_existing_journal_without_rewriting_any_original
     assert_eq!(std::fs::read(&path.0).unwrap(), primary);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_copy_refuses_capacity_growth_cancellation_and_replaced_original_binding() {
     use redb::StorageBackend;
     let path = TestDatabasePath::new("scrub-copy-binding");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x6f)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x6f)));
     let primary = std::fs::read(&path.0).unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
     let copy =
@@ -101,14 +103,13 @@ fn offline_copy_refuses_capacity_growth_cancellation_and_replaced_original_bindi
     assert!(!verification_directory(&path.0).exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[cfg(unix)]
 #[test]
 fn offline_copy_preserves_unknown_scratch_and_refuses_original_hardlink_substitution() {
     use std::os::unix::fs::PermissionsExt;
     let path = TestDatabasePath::new("scrub-copy-unknown");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x70)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x70)));
     let primary = std::fs::read(&path.0).unwrap();
     let directory = verification_directory(&path.0);
     std::fs::create_dir(&directory).unwrap();
@@ -138,12 +139,11 @@ fn offline_copy_preserves_unknown_scratch_and_refuses_original_hardlink_substitu
         .unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_physical_and_logical_scrub_preserves_all_original_bytes_and_releases_copy() {
     let path = TestDatabasePath::new("scrub-physical-clean");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x6b)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x6b)));
     let primary = std::fs::read(&path.0).unwrap();
     let authority = complete_authority_snapshot(&path.0);
     for _ in 0..2 {
@@ -158,12 +158,11 @@ fn offline_physical_and_logical_scrub_preserves_all_original_bytes_and_releases_
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_scrub_refuses_engine_repair_and_preserves_original() {
     let path = TestDatabasePath::new("scrub-repair-refusal");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x6c)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x6c)));
     let mut primary = std::fs::read(&path.0).unwrap();
     assert_eq!(&primary[..9], b"redb\x1a\x0a\xa9\x0d\x0a");
     assert_eq!(primary[9] & 2, 0, "clean engine recovery flag");
@@ -180,12 +179,11 @@ fn offline_scrub_refuses_engine_repair_and_preserves_original() {
     assert!(!verification_directory(&path.0).exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[test]
 fn offline_scrub_cancellation_refuses_receipt_and_releases_private_capabilities() {
     let path = TestDatabasePath::new("scrub-physical-cancel");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x6d)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x6d)));
     let primary = std::fs::read(&path.0).unwrap();
     let cancellation = Arc::new(AtomicBool::new(true));
     let result = RedbOfflineIntegrityScrub::from_inputs(&path.0, inputs())
@@ -204,7 +202,6 @@ fn offline_scrub_cancellation_refuses_receipt_and_releases_private_capabilities(
         .unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-008
 #[test]
 fn offline_copy_process_exit_releases_custody_and_next_scrub_reclaims_owned_scratch() {
@@ -218,7 +215,7 @@ fn offline_copy_process_exit_releases_custody_and_next_scrub_reclaims_owned_scra
         std::process::exit(77);
     }
     let path = TestDatabasePath::new("scrub-copy-exit");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x6e)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x6e)));
     let primary = std::fs::read(&path.0).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "startup::tests::physical_integrity::offline_copy_process_exit_releases_custody_and_next_scrub_reclaims_owned_scratch"])
@@ -248,22 +245,53 @@ fn contract_bytes(path: &Path) -> Vec<Vec<u8>> {
         .collect()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
+/// Every byte span of `file` that holds one retained V3 history receipt.
+fn history_receipt_spans(path: &Path, file: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let database = redb::ReadOnlyDatabase::open(path).unwrap();
+    let read = database.begin_read().unwrap();
+    let receipts: Vec<Vec<u8>> = read
+        .open_table(crate::changelog_v3_activation::HISTORY)
+        .unwrap()
+        .iter()
+        .unwrap()
+        .map(|row| row.unwrap().1.value().to_vec())
+        .collect();
+    let mut spans = Vec::new();
+    for receipt in receipts {
+        spans.extend(
+            file.windows(receipt.len())
+                .enumerate()
+                .filter(|(_, value)| *value == receipt.as_slice())
+                .map(|(index, _)| index..index + receipt.len()),
+        );
+    }
+    spans
+}
+
 // req: REC-001, REC-002, REC-006, REC-008
 #[test]
 fn offline_scrub_detects_engine_tree_damage_with_unchanged_valid_envelopes_and_preserves_original()
 {
     let path = TestDatabasePath::new("scrub-physical-tree-damage");
-    certify_clean_close(deployed_migration_store(&path, database_id(0x6a)));
+    certify_clean_close(fresh_deployed_migration_store(&path, database_id(0x6a)));
     let original_records = contract_bytes(&path.0);
     assert_eq!(original_records.len(), 1);
     let mut bytes = std::fs::read(&path.0).unwrap();
     assert!(bytes.len() <= 8 * 1024 * 1024);
     let needle = &original_records[0];
+    // A V3 store also retains the activation's catalog-administration
+    // receipt, whose mutation carries the same envelope as its post-image.
+    // Only the CONTRACT_BUNDLES row is the live contract envelope.
+    let receipts = history_receipt_spans(&path.0, &bytes);
     let occurrences: Vec<_> = bytes
         .windows(needle.len())
         .enumerate()
         .filter_map(|(index, value)| (value == needle).then_some(index))
+        .filter(|index| {
+            !receipts
+                .iter()
+                .any(|span| span.contains(index) && span.contains(&(index + needle.len() - 1)))
+        })
         .collect();
     assert_eq!(occurrences.len(), 1, "one live canonical contract envelope");
     // The exact pinned 4.x leaf layout ignores byte 1 when decoding pairs,

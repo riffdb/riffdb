@@ -40,7 +40,6 @@ fn captured_original_prefix_requires_an_application_prune_fence() {
     ));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, REC-001
 #[test]
 fn original_capture_retains_same_history_and_actual_engine_identity() {
@@ -58,7 +57,9 @@ fn original_capture_retains_same_history_and_actual_engine_identity() {
         original.captured_history().tail().frontier().application(),
         Some(original.captured_through())
     );
-    assert!(original.tentative_source_locator().is_none());
+    // A catalog V3 capture records its tentative Next source locator
+    // (`capture_original_prefix_with_claim`); only V1/V2 captures had none.
+    assert!(original.tentative_source_locator().is_some());
     let alias = crate::RedbOperationalPorts {
         shared: Arc::clone(&ports.shared),
     };

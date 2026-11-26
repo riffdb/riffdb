@@ -18,7 +18,6 @@ fn ordinary_commits(ports: &crate::RedbOperationalPorts, count: u16) -> Vec<Stor
         .map(|row| row.value().clone())
         .collect()
 }
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, STO-020, REC-001
 #[test]
 fn original_cursor_admits_before_decode_retains_exact_graph_and_releases_last_charge() {
@@ -67,8 +66,13 @@ fn original_cursor_admits_before_decode_retains_exact_graph_and_releases_last_ch
         budget.try_acquire_worker().is_err(),
         "prefix retains pruning/worker custody after cursor drop"
     );
+    let with_prefix = budget.observation().unwrap();
     drop(prefix);
-    assert_eq!(budget.observation().unwrap(), baseline);
+    super::native_source_capture_budget::assert_capture_released(
+        baseline,
+        with_prefix,
+        budget.observation().unwrap(),
+    );
     assert!(budget.try_acquire_worker().is_ok());
 }
 // req: PRJ-004, STO-012, REC-001

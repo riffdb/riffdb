@@ -12,6 +12,44 @@ fn inputs() -> StartupValidationInputs {
     )
 }
 
+const RESTORE_READINESS_CONTRACT: &str = r#"
+contract RestoreReadiness version 1 {
+  entity Row {
+    key (id: u64)
+    field value: u64
+  }
+
+  aggregate Rows {
+    root Row
+    partition_by id
+    conflict_key (id)
+  }
+
+  command CreateRow {
+    input req_id: uuid
+    input id: u64
+    input value: u64
+    idempotency_key req_id
+    create Row(id) as row else AlreadyExists {}
+    set row.value = value
+    return Created {}
+  }
+}
+"#;
+
+/// The contract the deployed Fresh source store activates.
+fn restore_readiness_bundle() -> &'static riffdb_catalog::ValidatedContractBundle {
+    static BUNDLE: std::sync::OnceLock<riffdb_catalog::ValidatedContractBundle> =
+        std::sync::OnceLock::new();
+    BUNDLE.get_or_init(|| {
+        riffdb_catalog::ValidatedContractBundle::from_compiler_bundle(
+            riffdb_contract_compiler::compile_contract_source(RESTORE_READINESS_CONTRACT)
+                .expect("compile restore readiness contract"),
+        )
+        .expect("validate restore readiness bundle")
+    })
+}
+
 fn fixture(
     corrupt_entity: bool,
 ) -> (
@@ -23,7 +61,8 @@ fn fixture(
     let root = crate::test_path::ScopedDirectory::new("restore-readiness");
     let source = root.join("source.redb");
     let id = DatabaseId::from_unix_milliseconds_and_random(1700000000000, [0x64; 10]).unwrap();
-    let store = crate::startup::tests::deployed_restore_readiness_fixture(&source, id);
+    let store =
+        crate::fresh_store_fixture::fresh_deployed_store(&source, id, restore_readiness_bundle());
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     let (catalog, structural, historical) =
         RedbOfflineIntegrityScrub::walk_session(&mut session).unwrap();
@@ -92,7 +131,6 @@ fn fixture(
     (root, backup, target)
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_proof() {
     let (root, backup, target) = fixture(true);
@@ -137,6 +175,9 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
     let mut session = store
         .begin_published_restore_readiness(inputs(), retained.history_incarnation())
         .unwrap();
+    // A catalog V3 background scrub validates the Fresh origin against the
+    // anchor its own engine's startup installed, so it runs on this engine.
+    let engine = Arc::clone(&session.scan.shared);
     assert!(session.bounded_dirty_startup_path());
     let (catalog, structural, historical) =
         RedbOfflineIntegrityScrub::walk_session(&mut session).unwrap();
@@ -151,7 +192,7 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
     };
     assert_eq!(POPULATION_COUNTS.with(|count| count.get()), 0);
     drop(opened);
-    let store = RedbStore::open(stage.join(crate::backup::DATABASE_ARTIFACT_FILE_NAME)).unwrap();
+    let store = RedbStore { shared: engine };
     let mut scrub = store
         .begin_structural_evidence_for(inputs(), EvidenceOpenPurpose::BackgroundScrub)
         .unwrap();
@@ -167,7 +208,6 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
     assert!(!root.join("configured.redb").exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_rejects_corrupt_bounded_root_before_authorization() {
     let (root, backup, _) = fixture(false);
@@ -190,7 +230,6 @@ fn restore_readiness_rejects_corrupt_bounded_root_before_authorization() {
     assert!(!root.join("configured.redb").exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_reuses_complete_history_only_for_the_same_receipt_stamp() {
     let (root, backup, _) = fixture(false);
@@ -262,7 +301,6 @@ fn receipt_stamp_backup() -> (crate::test_path::ScopedDirectory, PathBuf) {
     (root, backup)
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrows_original_backup_extents_without_private_copies() {
@@ -325,7 +363,6 @@ fn restore_readiness_borrows_original_backup_extents_without_private_copies() {
     assert!(!root.join("configured.redb").exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_receipt_stamp_retains_original_extents_until_the_anchor_and_close() {
     let (root, backup) = receipt_stamp_backup();
@@ -376,7 +413,6 @@ fn restore_readiness_receipt_stamp_retains_original_extents_until_the_anchor_and
     assert!(!root.join("configured.redb").exists());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_receipt_stamp_cannot_close_without_removing_predecessor_references() {
     let (root, backup) = receipt_stamp_backup();
@@ -394,7 +430,6 @@ fn restore_readiness_receipt_stamp_cannot_close_without_removing_predecessor_ref
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_receipt_stamp_refuses_missing_replaced_and_same_length_changed_extents() {
     for mode in 0..3 {
@@ -456,7 +491,6 @@ fn restore_readiness_receipt_stamp_refuses_missing_replaced_and_same_length_chan
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_extent_cursors_are_independent_and_read_only() {
@@ -493,7 +527,6 @@ fn restore_readiness_borrowed_extent_cursors_are_independent_and_read_only() {
     owned.validate_readiness(inputs()).unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_backup_mutations_invalidate_already_open_cursors() {
@@ -568,7 +601,6 @@ fn restore_readiness_borrowed_backup_mutations_invalidate_already_open_cursors()
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_cursor_cancellation_is_sticky_and_preserves_backup() {
@@ -596,7 +628,6 @@ fn restore_readiness_borrowed_cursor_cancellation_is_sticky_and_preserves_backup
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn restore_readiness_borrowed_reader_must_release_before_stamp_retirement() {
@@ -642,7 +673,6 @@ fn copied_extent_paths(stage: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn restore_readiness_preserves_owned_preparation_with_or_without_retired_locator_tables() {
     for legacy_tables_present in [false, true] {
@@ -733,7 +763,6 @@ fn foreign_capacity_backup_fixture() -> (crate::test_path::ScopedDirectory, Path
     (root, source_backup)
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn other_supported_extent_capacity_uses_complete_copy_and_hydration() {
@@ -773,7 +802,6 @@ fn private_capacity_conversion_process_child() {
     panic!("private conversion crash boundary was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn interrupted_private_capacity_conversion_preserves_backup_and_refuses_partial_stage() {

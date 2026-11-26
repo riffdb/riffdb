@@ -5,14 +5,11 @@ use riffdb_storage_api::{
     AuthoritativeTransactionV3, ChangelogAttributionV3 as A, ChangelogLineageV3, LeadershipEpochV1,
 };
 
+/// A Fresh V3 store: the production recipe writes its V3 history (the
+/// `V3Activation` origin at sequence 1) in the creating transaction.
 fn v3_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
-    let store = initialized_store(path, id);
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        riffdb_types::DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let mut store = RedbStore::open(&path.0).unwrap();
+    store.initialize_fresh_v3_fixture(id).unwrap();
     store
 }
 
@@ -189,7 +186,6 @@ fn actual_fresh_activation_crashes_leave_exact_inactive_or_complete_v3_and_retry
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     let path = TestDatabasePath::new("v3-startup-full-bounded");
@@ -250,9 +246,17 @@ fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     for expected_len in [6, 8] {
         let store = RedbStore::open(&path.0).unwrap();
         let session = store.begin_structural_evidence(inputs()).unwrap();
+        // ADR-0260 decision 5, extended to catalog V3 by ADR-0384 decision 3:
+        // an admission-governed source declines its clean certificate for
+        // bounded clean startup (`clean_roots_available` admits catalog V1
+        // only), consumes it, and takes the bounded dirty path instead.
         assert!(
-            session.scan.clean_close_fast,
-            "complete V3 roots retain bounded startup"
+            !session.scan.clean_close_fast && session.bounded_dirty_startup_path(),
+            "a catalog V3 clean certificate is declined for the bounded dirty path"
+        );
+        assert_eq!(
+            session.scan.clean_close_declined_reason,
+            Some(crate::clean_close::CleanCloseDeclineReason::BoundedRootsUnavailable)
         );
         assert_eq!(
             session.scan.structural_counts[3..],
@@ -275,7 +279,6 @@ fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 /// ADR-0182 Decision 1: the bounded dirty header decodes no command history,
 /// yet still proves the administration allocator against the durable tail. A
 /// physical AUDIT row at or beyond the allocator (a sequence the next
@@ -443,7 +446,6 @@ fn actual_v3_full_startup_preserves_all_three_exact_source_fences() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_full_startup_refuses_substituted_source_fences_without_writes() {
     use riffdb_storage_api::{
@@ -577,7 +579,6 @@ fn actual_v3_full_startup_bounds_combined_source_hold_population() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_startup_and_scrub_refuse_missing_or_corrupt_interior_history_before_writes() {
     for arm in 0..3 {
@@ -692,7 +693,6 @@ fn v3_actual_startup_process_child() {
     panic!("requested startup/close crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_v3_startup_process_crashes_recover_complete_prefix_and_lifecycle_receipts() {
     // ADR-0182: the direct edges (mutations/receipt/roots/committed) crash the
@@ -708,7 +708,7 @@ fn actual_v3_startup_process_crashes_recover_complete_prefix_and_lifecycle_recei
         ("committed", 2),
     ] {
         let path = TestDatabasePath::new("v3-actual-startup-crash-complete");
-        let store = initialized_store(&path, database_id(0xd3));
+        let store = v3_store(&path, database_id(0xd3));
         drop(store);
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -792,7 +792,6 @@ fn actual_v3_startup_process_crashes_recover_complete_prefix_and_lifecycle_recei
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: REP-002, REP-003, REC-001
 fn follower_uses_existing_structural_and_catalog_validators_without_local_receipts() {
@@ -851,6 +850,13 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
             .unwrap()
             .retain(|_, _| false)
             .unwrap();
+        // An attached follower carries no primary admission; a catalog V3
+        // source's admission row is source-only, like its history above.
+        write
+            .open_table(META)
+            .unwrap()
+            .remove(crate::primary_admission_roots::key().unwrap())
+            .unwrap();
         store.shared.commit_durable(write).unwrap();
         drop(store);
         for _ in 0..2 {
@@ -896,7 +902,6 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: REP-002, REP-003, REC-001
 fn newly_materialized_follower_preserves_validated_prefix_and_reopens_with_unchanged_validation() {
@@ -1043,7 +1048,8 @@ fn verified_materialized_history_journal_checks_match_fresh_validation_and_detec
         &crate::journal::JournalFileHeader::with_frontiers(
             id,
             None,
-            Some(riffdb_types::AdministrationSequence::new(1).unwrap()),
+            // One past the Fresh origin, which is administration 1.
+            Some(riffdb_types::AdministrationSequence::new(2).unwrap()),
             [0; 32],
         ),
     )

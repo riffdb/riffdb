@@ -5,7 +5,6 @@ use riffdb_storage_api::{
     AuthoritativeScanReader, CommitScanRequest, OwnedSnapshotReader, StorageScanLimit,
 };
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, STO-020, REC-001
 #[test]
 fn complete_original_capture_admits_terminal_source_work_before_returning() {
@@ -59,8 +58,34 @@ fn complete_original_capture_admits_terminal_source_work_before_returning() {
     let captured = ports.capture_original_prefix_retention().unwrap();
     assert_eq!(captured.captured_history(), after_history);
     assert!(captured.belongs_to_ports(&ports));
+    let held = budget.observation().unwrap();
     drop(captured);
-    assert_eq!(budget.observation().unwrap(), baseline);
+    assert_capture_released(baseline, held, budget.observation().unwrap());
+}
+
+/// A catalog V3 Original capture keeps its decoded active-catalog pointer and
+/// checked Fresh origin as budget allocations for the lease's life (a V1 or
+/// V2 capture keeps neither; `capture_original_prefix_with_claim`). Dropping
+/// the lease releases exactly what it held: every gauge returns to
+/// `baseline`, and the cumulative release counter grows by exactly the live
+/// allocations observed while it was `held`.
+pub(super) fn assert_capture_released(
+    baseline: riffdb_types::exact_provider_budget_v1::BudgetObservation,
+    held: riffdb_types::exact_provider_budget_v1::BudgetObservation,
+    after: riffdb_types::exact_provider_budget_v1::BudgetObservation,
+) {
+    assert!(
+        held.allocations > baseline.allocations,
+        "a catalog V3 capture holds its pointer and origin allocations"
+    );
+    assert_eq!(
+        after,
+        riffdb_types::exact_provider_budget_v1::BudgetObservation {
+            released_allocations: held.released_allocations
+                + (held.allocations - baseline.allocations),
+            ..baseline
+        }
+    );
 }
 
 fn append_genuine_journaled_audit(ports: &mut crate::RedbOperationalPorts) {
@@ -166,7 +191,6 @@ fn terminal_stub_uses_only_the_originating_resolver_and_releases_source_work() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, STO-020, REC-001
 #[test]
 fn terminal_fold_releases_primary_gate_while_same_capture_and_workspace_remain_pinned() {
@@ -218,14 +242,8 @@ fn terminal_fold_releases_primary_gate_while_same_capture_and_workspace_remain_p
     let captured = capture.join().unwrap().unwrap();
     assert_eq!(captured.captured_history(), expected);
     assert!(captured.belongs_to_ports(&ports));
+    let budget = ports.shared.database.source_working_budget();
+    let held = budget.observation().unwrap();
     drop(captured);
-    assert_eq!(
-        ports
-            .shared
-            .database
-            .source_working_budget()
-            .observation()
-            .unwrap(),
-        before
-    );
+    assert_capture_released(before, held, budget.observation().unwrap());
 }
