@@ -39776,6 +39776,19 @@ work_packages:
       check-sdk-runtimes and handbook check fail only on Node 26 or the missing tsc, and
       check-container-startup needs release binaries. ./scripts/check-catalog-v3-leg runs
       8678 tests and all pass; its only unlisted pending failure is campaign 3 (missing tsc).
+      Re-review fixes. The runtime daemon test now replays the writer's request ID, cuts the
+      daemon after the record is durable and replays that ID twice after restart, and fails
+      after the rename; it asserts the original outcome and exactly one terminal row per
+      request. With replay disabled it fails RED with StorageUnavailable at the same-ID
+      replay. Storage unit tests prove a transient re-join failure keeps the join and the
+      finding, a post-rename failure is OutcomeUnknown, and a replay never writes; service
+      tests prove replay and the post-rename uncertain audit. The V3 retired_promotion and
+      both legs' retired_join tests pass. ./scripts/acceptance --wp WP-995 --base 6e21e0f9
+      passes 16 of 21 steps. nextest runs 8500 tests and 8498 pass; the failures are
+      zero_downtime_evolution campaign 3 (missing tsc) and
+      a_same_operation_reapply_completes_once_on_the_promoted_primary_and_its_follower,
+      which aborted with DiskUnavailable under the full run and passes alone. The other
+      failing steps are the same environment-only ones.
     decisions_taken:
     - The builder widened allowed_paths by one file,
       examples/ticketdesk/src/lifecycle_workload/native_observer.rs, because the new proto3
@@ -39814,8 +39827,27 @@ work_packages:
       audit append failing after submission also reports outcome_unknown.
     - Two concurrent acknowledgements serialize on the exclusive maintenance owner; one
       writes, and the other reports already_acknowledged or, when the owner is busy,
-      storage_unavailable with nothing written. Reusing a request ID is refused by the
-      service audit start with storage_unavailable and no new row.
+      storage_unavailable with nothing written.
+    - Re-review reversed the replay rule. A request whose Started row is already durable is
+      replayed under that row, as AbandonSaga replays. The service begins through
+      begin_replayable_invocation, the owner re-joins in a read-only replay mode, and the
+      terminal row is appended only while the Started row is open, so it is written exactly
+      once. A replay reports acknowledged when the record is present. The record binds no
+      request ID (changing its frame needs a record), so a replay of a request that
+      originally reported already_acknowledged also reports acknowledged; both name the
+      same durable state. A replay that finds nothing recorded writes nothing, reports
+      storage_unavailable and closes an open start as Failed.
+    - Failures after the acknowledgement's rename (the directory sync and the custody
+      check) are OutcomeUnknown, audited OutcomeUncertain; only re-join failures are
+      RefusedLedgerConflict, and failures up to and including the rename are retryable
+      storage_unavailable. The storage owner returns a closed failure class instead of a
+      StorageError so the adapter no longer maps every other error to a refusal.
+    - Test seams are the maintenance failpoints BeforeRetiredLedgerJoin and
+      AfterAcknowledgementRename for unit tests, and the test-fixtures environment edge
+      RIFFDB_PROMOTION_ACKNOWLEDGEMENT_EDGE (fail-renamed, abort-synced) for real daemons,
+      following the retirement crash edge.
+    - saga_admin_conversion in riffdb-api-grpc is gated behind the server feature, fixing
+      the no-feature build that WP-954 broke.
     - MAX_AUTHENTICATED_HEALTH_COMPONENTS rises from 7 to 8 so every component kind can be
       reported at once.
     - The operation is global-only with an all-partition constraint and empty audit
