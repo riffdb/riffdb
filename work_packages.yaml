@@ -37411,19 +37411,17 @@ work_packages:
   - Any verify-first item in ADR-0380 Consequences proves false.
 
 - id: WP-960
-  name: Replication protocol revision refusal and upgrade enforcement
+  name: Replication protocol revision refusal
   tier: guarantee
   depends_on: [WP-959]
-  objective: Implement ADR-0380 decision 19. Refuse the other side of the protocol
-    revision at the stream handshake, refuse an in-flight format 1 receipt before
-    any format mutation with the offline abort as remedy, complete a published
-    format 1 cutover, and document and test the offline upgrade (every node
-    stopped, no migration in flight, binaries replaced, nodes started); no
-    mixed-version or mixed-order upgrade is supported. Verify first that the
-    refusal precedes any format mutation and ADR-0384's conversion. It claims
-    pending CQA-016 once ADR-0380's acceptance commit adds it to SPEC.
+  objective: Implement ADR-0380 decision 19 as ADR-0399 amends it. Refuse the other
+    side of the protocol revision at the stream handshake on both roles, with a typed
+    outcome and no stall, and a follower health finding. No format 1 receipt reaches
+    the new binary (ADR-0399 refuses every earlier store), so no format 1 refusal,
+    offline abort, format 1 completion, old-binary fixture or offline upgrade test is
+    built.
   requirements: [REP-003, REP-010, MIG-024, CQA-016]
-  required_adrs: [ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
+  required_adrs: [ADR-0399, ADR-0380, ADR-0352, ADR-0337, ADR-0353, ADR-0387]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -37438,19 +37436,16 @@ work_packages:
   - release/**
   deliverables:
   - Handshake protocol revision with typed refusal on both roles and a follower health finding.
-  - Refusal before format mutation for in-flight format 1 receipts, naming the operation, and the offline abort.
-  - Old-binary fixtures, the offline upgrade test, upgrade handbook page, release notes.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-960
   - ./scripts/check-adr-obligations
   - ./scripts/check-requirement-coverage
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: An old peer is refused with a typed outcome and no stall on both roles,
-    and an offline upgrade of a quiescent cluster preserves data and contract.
+  exit_gate: An old peer is refused with a typed outcome and no stall on both roles.
   standing_design_tests:
-    interface_safety: No flag or configuration starts a new binary over an in-flight old-format migration.
-    scale: One receipt read and one sidecar check per stage at start-up.
+    interface_safety: No flag or configuration admits a peer of another protocol revision.
+    scale: One revision comparison per stream handshake.
   human_review_triggers:
   - A mixed-version pair replicates, or a refusal stalls or retries without a typed finding.
   - A format mutation precedes the in-flight refusal, or a published format 1 cutover is stranded.
@@ -38114,12 +38109,26 @@ work_packages:
       campaigns are on the leg's pending list); the default leg passes on both.
 
 - id: WP-970
-  name: Switch production to catalog V3 and refuse uncut stores
+  name: Switch production to catalog V3 and refuse every earlier store
   tier: guarantee
-  depends_on: [WP-966, WP-967, WP-968, WP-977]
-  objective: Implement ADR-0384 decisions 1, 2, 4, 13 and 15 in the running server. Production creates Fresh V3 stores at epoch 2, writer 4, minimum reader 4; the daemon refuses every inventory other than the final marker pair or no store before any engine open, an unknown one such as writer 3 with the unknown-format refusal, opens the final pair with its ordinary repairing open and decides on the in-store facts before any marker advance, opens a store only on the marker pair, catalog V3 and FreshV3 origin or V2ToV3 with the completion fact, and refuses epoch-1, catalog V2 (at any writer) and incomplete stores, V2 backups and V2 archive destinations with the typed refusals; every store and backup carries the v1 fence marker; a non-V3 peer is refused and the negotiation is removed; upgrade-check and cargo riffdb upgrade report the conversion; REP-010's tags move to the catalog refusal test; the leg configuration, pending list and V3 leg are deleted because V3 is the default, and scripts/check-catalog-v3-leg then proves the default leg creates only catalog V3 stores.
+  depends_on: [WP-966, WP-967, WP-968]
+  objective: Implement ADR-0384 decisions 1 to 4 as ADR-0399 amends them, and ADR-0399
+    decisions 2, 3, 5 and 9. Production creates Fresh V3 stores carrying the marker pair
+    (v2 marker at epoch 2, writer 4, minimum reader 4, and the v1 fence marker written
+    first). Format preflight opens only that exact pair or no store, and refuses every
+    other inventory before any engine open with RDB-FORMAT-0101 unsupported_format and
+    action create_new_database, changing no file; after the ordinary repairing open it
+    serves only catalog V3 with origin FreshV3 and refuses any other origin, including
+    V2ToV3, with markers and logical content unchanged. Restore refuses an earlier
+    backup before replacing the target and archive extension refuses an earlier
+    destination. No marker is advanced at open (OnlineCompatibleAdvance leaves the open
+    path; WP-998 deletes the enum). A non-V3 peer is refused and the catalog negotiation
+    is removed; REP-010's tags move to the catalog refusal test. The leg configuration,
+    pending list and V3 leg are deleted because V3 is the only catalog, and
+    scripts/check-catalog-v3-leg then proves the default leg creates only catalog V3
+    stores.
   requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-012, CVT-013, CVT-014, PRT-009]
-  required_adrs: [ADR-0384, ADR-0379, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  required_adrs: [ADR-0399, ADR-0384, ADR-0379, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -38133,12 +38142,11 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - Fresh V3 as the only creation recipe and the new format identity, with manifest, release edges and version topology updated.
-  - Completion-keyed open and the typed refusals for every uncut, incomplete or V2-backup case.
+  - Fresh V3 as the only creation recipe and the release format identity, with manifest and version topology updated.
+  - Exact-pair open with the FreshV3 origin check, and the typed unsupported_format refusal on daemon and follower start, restore, archive replay and extension, and offline maintenance, each changing no file.
+  - The ADR-0399 obligation test a_store_written_by_an_earlier_release_is_refused_at_startup_and_changes_nothing, tagged CVT-012, built from frozen marker bytes (v0.2.5's v1 marker, main writers 1 and 2, an unknown writer) and a planted V2ToV3 origin under the release pair, asserting every file in the data directory and backup root byte-identical.
   - Removal of the catalog-version negotiation and the follower catalog field handling.
-  - zero_downtime_evolution campaign_1, re-attributed from WP-968 on 2026-11-25, passes on the V3 leg once the negotiation is removed and leaves the pending list.
-  - upgrade-check and cargo riffdb upgrade reporting the conversion as the only action.
-  - Tests that the pinned v0.2.5 and previous main binaries refuse a converted store, a Fresh V3 store and their backups without offering an upgrade, and that a converted store starts and commits.
+  - zero_downtime_evolution campaign_1, re-attributed from WP-968 on 2026-11-25, passes as a same-format rolling restart and switchover without simulated older markers, and leaves the pending list.
   - Simulator, testkit and every harness on V3; leg configuration, pending list and V3 leg removed; the leg script kept as the default-leg V3 witness.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-970
@@ -38146,14 +38154,16 @@ work_packages:
   - ./scripts/check-generated
   - ./scripts/check-version-topology
   - ./scripts/ci-all
-  exit_gate: "Only catalog V3 runs: every earlier store is refused typed, serves after conversion or bootstrap, and earlier binaries refuse the result."
+  exit_gate: "Only catalog V3 runs, and every earlier store, backup and archive is refused typed with every file unchanged."
   standing_design_tests:
-    interface_safety: No surface selects a catalog or runs an uncut or incompletely converted store.
+    interface_safety: No surface selects a catalog or format, or opens, converts or force-starts an earlier store.
     scale: No per-catalog branch remains in a running path.
   human_review_triggers:
   - A running server opens or replicates a catalog V2 store or restores a V2 backup.
   - A typed refusal changes a byte of the refused store.
   - The open decision is keyed on the marker alone, or follows a marker advance.
+  - Any path advances a marker at open.
+  - A refusal changes, moves or deletes any file.
 - id: WP-971
   name: Multi-node endurance orchestration, fault injection, manifest, and receipt validator
   tier: guarantee
@@ -38162,9 +38172,9 @@ work_packages:
     a harness with no scenarios of its own. It takes the topology as data
     (slots, placement, disks, links), so workstation containers and separate
     cloud machines run the same code; the cloud topology file stays
-    operator-local. It starts, tracks, and stops the 0.2.5 cluster and the
-    profile A and profile B clusters, obtains the published 0.2.5 artifact and
-    checks it against the pinned digest and its published checksums, registers
+    operator-local. It starts, tracks, and stops the history-phase cluster and
+    the profile A and profile B clusters on the candidate (ADR-0399 replaces the
+    0.2.5 pre-phase; no 0.2.5 artifact is fetched or run), registers
     each attempt in the evidence ledger before creating machines, enforces the
     ADR-0386 cumulative pre-measurement deadline and phase deadlines with
     automatic teardown, binds provider records, rejects a committed cloud
@@ -38176,7 +38186,7 @@ work_packages:
     It claims pending END-013, END-018, and END-019 (ADR-0385) and END-025 and
     END-026 (ADR-0386) once their acceptance commits add them to SPEC.
   requirements: [END-005, END-007, END-025, END-026, END-013, END-018, END-019]
-  required_adrs: [ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
+  required_adrs: [ADR-0399, ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -38222,14 +38232,13 @@ work_packages:
     linearizable primary reads and read-your-token causal reads, exactly-once
     idempotency, a single writable primary by incarnation and probe,
     contract-version monotonicity, event and consumer conservation, quiescent
-    replica and projection equality, the before-and-after conversion
-    comparison, profile B's derived loss range, recovery bounds, honest
+    replica and projection equality, profile B's derived loss range, recovery bounds, honest
     percentiles, and explained retries. The result-class table is derived from
     SPEC's commit-state semantics. Estimated 4,000 to 6,000 lines.
     It claims pending END-015, END-016, END-017, END-020, and END-021 once
     ADR-0385's acceptance commit adds them to SPEC.
   requirements: [END-007, END-008, REP-004, REP-005, END-015, END-016, END-017, END-020, END-021]
-  required_adrs: [ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
+  required_adrs: [ADR-0399, ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -38243,7 +38252,7 @@ work_packages:
   deliverables:
   - History record format and recorders for Rust, Go, TypeScript, and Python workers.
   - Linear-time checker for the per-key append model, the idempotency rule, the primary rule, and the version rule, with a bounded minimal counterexample on failure.
-  - Injected-defect tests proving the checker reports a lost acknowledged write, a visible failed write, a duplicate effect, a non-prefix or stale read, a causal read missing its token's writes, two primaries, a version regression, a misclassified error, a non-conserved consumer effect, a saga conservation break, an ANN result out of scope or below recall, `history_pruned` sent to a follower inside its hold budget, a projection invalidated by a prune, a conversion that drops a row, a profile B range that differs from the derived one, an overflowed latency sample, and an unexplained retry.
+  - Injected-defect tests proving the checker reports a lost acknowledged write, a visible failed write, a duplicate effect, a non-prefix or stale read, a causal read missing its token's writes, two primaries, a version regression, a misclassified error, a non-conserved consumer effect, a saga conservation break, an ANN result out of scope or below recall, `history_pruned` sent to a follower inside its hold budget, a projection invalidated by a prune, a profile B range that differs from the derived one, an overflowed latency sample, and an unexplained retry.
   - Latency histogram with exact maximum and no overflow bucket, shared by the four languages.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-972
@@ -38311,11 +38320,11 @@ work_packages:
   depends_on: [WP-971, WP-972, WP-973]
   objective: Implement ADR-0385 decisions 9, 11, and 19, the frozen
     57-scenario catalog of the design page as scheduled action sequences with
-    their witnesses, and the 45-minute shake-down; the upgrade pre-phase and
-    conversion oracle of decisions 8 and 14 are completed under WP-975. Built incrementally. The 14 scenarios marked "now"
+    their witnesses, and the 45-minute shake-down; the history phase that
+    ADR-0399 puts in place of the upgrade pre-phase is completed under WP-975. Built incrementally. The 14 scenarios marked "now"
     come first; each remaining scenario is enabled when the package it names
     is complete (WP-950 to WP-960, the catalog foundation WP-965 to WP-970,
-    WP-976 to WP-979, the ADR-0387 control plane WP-983 to WP-985 for every
+    WP-978, WP-979 and WP-998, the ADR-0387 control plane WP-983 to WP-985 for every
     failover, partition, and membership scenario, and the ADR-0384 decision
     19(a) projection packages),
     and until then the receipt lists it as skipped and is partial. Estimated
@@ -38323,7 +38332,7 @@ work_packages:
     It claims pending END-014 and END-023 once ADR-0385's acceptance commit
     adds them to SPEC.
   requirements: [END-005, END-006, END-008, REP-005, REP-006, REP-011, END-014, END-023]
-  required_adrs: [ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
+  required_adrs: [ADR-0399, ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -38345,12 +38354,12 @@ work_packages:
   - ./scripts/check-adr-obligations
   - ./scripts/ci-all
   exit_gate: A local shake-down, starting on a fresh candidate store while
-    any U1 prerequisite (WP-956, WP-965 to WP-970, WP-976 to WP-979, WP-983,
+    any U1 prerequisite (WP-965 to WP-970, WP-978, WP-979, WP-998, WP-983,
     WP-984, and the projection successor) is open, runs every
     scenario marked "now" with its witness and a clean oracle verdict under
     both commit profiles, lists every other scenario as skipped with its
-    prerequisite, and the receipt is partial; the pre-phase, its conversion
-    test, and the full catalog with none skipped are WP-975's.
+    prerequisite, and the receipt is partial; the history phase and the full
+    catalog with none skipped are WP-975's.
   standing_design_tests:
     interface_safety: Scenarios act only through operator commands, signals, relays, and files a deployment exposes; no stopped-store edit or synthetic observation satisfies one.
     scale: Each scenario has a bounded duration and a bounded recovery wait; the schedule validator rejects overlap that would hide a failure.
@@ -38360,27 +38369,27 @@ work_packages:
 - id: WP-975
   name: Twenty-four-hour multi-node qualification for release 0.3.0
   tier: guarantee
-  depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-956, WP-957, WP-958, WP-959, WP-960, WP-965, WP-966, WP-967, WP-968, WP-969, WP-970, WP-976, WP-977, WP-978, WP-979, WP-983, WP-984, WP-985]
+  depends_on: [WP-974, WP-950, WP-951, WP-952, WP-953, WP-954, WP-955, WP-957, WP-958, WP-959, WP-960, WP-965, WP-966, WP-967, WP-968, WP-970, WP-978, WP-979, WP-998, WP-983, WP-984, WP-985]
   objective: Implement ADR-0385 decisions 1, 8, 14, and 19 and ADR-0386
-    decision 5. Run the calibration, complete the upgrade pre-phase and prove
-    its conversion by the public-surface comparison of ADR-0385 decision 14,
-    enable the scenarios whose prerequisites close after WP-974, run a
-    shake-down of the full catalog with none skipped and the pre-phase at
+    decision 5, as ADR-0399 amends them. Run the calibration, run the history
+    phase on the candidate (ADR-0399 decision 11) in place of the upgrade
+    pre-phase, enable the scenarios whose prerequisites close after WP-974, run a
+    shake-down of the full catalog with none skipped and the history phase at
     campaign rates and the manifest's operation count (refusing the freeze
     unless the decision 19 freeze-fit sum is at most 3.0 hours, or while any
     catalog prerequisite is not a registered package ID),
     freeze the manifest, catalog, schedule, thresholds, error table, and
-    hardware inventory, then run the exact frozen attempt (pre-phase, profile
+    hardware inventory, then run the exact frozen attempt (history phase, profile
     A for 24 uninterrupted hours, profile B for three) on the release
     candidate inside the 148 machine-hour budget, preserve every attempt, and
     wire release-receipt verification into the release-tag check. The
     projection dependencies are the ADR-0384 decision 19(a) packages once
     registered, added to `depends_on` as each is registered. Estimated 2,000
     to 3,500 lines plus the run.
-    It claims pending END-012, END-017, END-022, and END-024 once ADR-0385's
-    acceptance commit adds them to SPEC.
+    It claims END-012, END-017 and END-024. END-022 is withdrawn by ADR-0399 and
+    stays claimed here only until WP-998 deletes it from SPEC and this list.
   requirements: [END-005, END-006, END-007, END-008, REP-004, REP-005, REP-006, REP-011, END-012, END-017, END-022, END-024]
-  required_adrs: [ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
+  required_adrs: [ADR-0399, ADR-0385, ADR-0386, ADR-0387, ADR-0146, ADR-0178, ADR-0265, ADR-0337, ADR-0352, ADR-0353, ADR-0375]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -38557,6 +38566,13 @@ work_packages:
       full-suite load (OutcomeUnknown, a different test each run) and pass in isolation."
 
 - id: WP-977
+  closure:
+    status: superseded
+    evidence: adr/0399-pre-1-0-releases-refuse-older-stores-instead-of-upgrading-them.md
+    decision: Cancelled. ADR-0399, accepted by the maintainer on 2026-11-26, removes the
+      conversion, so neither the below-anchor deletion owner nor the completion fact has a
+      subject, and WP-970 needs nothing from it. Built on an unmerged branch (40bd2f3cf,
+      bfb08f5d0), which is not merged. CVT-011 stays claimed here until WP-998 deletes it.
   name: Below-anchor deletion owner and the catalog-cut completion fact
   tier: guarantee
   depends_on: [WP-976]
@@ -38595,12 +38611,16 @@ work_packages:
   - The owner deletes at or above the anchor.
 
 - id: WP-978
-  name: Remove catalog V1 and V2 running paths and the online epoch upgrade
+  name: Remove catalog V1 and V2 running paths
   tier: guarantee
-  depends_on: [WP-970]
-  objective: Implement ADR-0384 decision 19(b) for 0.3.0. Remove every catalog V1 and V2 running path, the revision-1 writers, the V2 creation recipe, the in-place writer advance at ordinary start, the online loopback epoch upgrade and its release edge, and the server's V2 restore and archive replay. Catalog V2 recovery, validation and the epoch-1 reader remain only in the conversion host; declarations and frozen vectors stay.
+  depends_on: [WP-998]
+  objective: Implement ADR-0384 decision 19(b) as ADR-0399 completes it in 0.3.0. Remove
+    every catalog V1 and V2 running path, the revision-1 writers, the V2 creation recipe,
+    and the server's V2 restore and archive replay. Nothing keeps a catalog V2 reader;
+    the conversion host is gone (WP-998). Catalog V1 and V2 declarations, revision-1
+    records and frozen vectors stay registered as reserved identities (VER-007).
   requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
-  required_adrs: [ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
+  required_adrs: [ADR-0399, ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -38614,28 +38634,34 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - Deletion of the listed paths, with the conversion tests of WP-969 to WP-977 still green; AFC-014's tags move to the conversion's upgrade-check and health tests.
-  - An architecture check that catalog V2 recovery and validation are reachable only from the conversion host.
+  - Deletion of the listed paths, with WP-970's refusal tests unchanged and every frozen vector still decoding.
+  - An architecture check that no catalog V1 or V2 reader is reachable from any binary.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-978
   - ./scripts/check-adr-obligations
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: No running path names catalog V1 or V2, and every conversion obligation still passes.
+  exit_gate: No path names catalog V1 or V2 except registered declarations and frozen vectors.
   standing_design_tests:
     interface_safety: Removing paths adds no surface; the refusals of WP-970 are unchanged.
     scale: Not applicable; this package only deletes code.
   human_review_triggers:
   - A frozen vector or a decodable declaration is removed.
-  - Conversion host code becomes reachable from the running server.
+  - A catalog V1 or V2 reader survives in any binary.
 
 - id: WP-979
   name: Catalog V3 handbook, SPEC and release notes
   tier: guarantee
   depends_on: [WP-978]
-  objective: Implement the documentation of ADR-0384 decisions 13, 15, 17 and 18. The single 0.3.0 upgrade procedure with the dry run, the backup and fenced-node rules, the compatibility page and the release-note entry, consistent with ADR-0380 decision 19.
+  objective: Document ADR-0399 decisions 3, 4 and 13 and the catalog V3 switch.
+    docs/upgrade-removal.md loses the pre-upgrade preflight, single-node online epoch
+    upgrade, corrupt_swap_journal recovery, stopped-node storage conversion and offline
+    backup-bound upgrade sections and gains a section on releases before 1.0 with the
+    refusal and its remedy; the source convenience upgrade becomes binary replacement
+    with rollback on a refusal; the HA section becomes a same-format rolling restart with
+    switchover.
   requirements: [AFC-013, AFC-014]
-  required_adrs: [ADR-0384, ADR-0353]
+  required_adrs: [ADR-0399, ADR-0384, ADR-0353]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -38645,19 +38671,19 @@ work_packages:
   - release/**
   - scripts/**
   deliverables:
-  - Handbook upgrade, compatibility, backup and replication pages; docs/compatibility.md and docs/performance/alpha-endurance.md no longer state catalog V2.
-  - The release-note entry for the conversion, its refusals and the procedure.
+  - Handbook upgrade, compatibility, backup and replication pages; docs/compatibility.md, docs/reference/ERRORS.md (RDB-FORMAT-0101 unsupported_format), docs/operations/TROUBLESHOOTING.md, docs/configuration.md, docs/CONTRIBUTING.md (no pinned binaries) and docs/performance/alpha-endurance.md updated, and the CATALOG-V3 architecture pages marked historical where they describe the conversion.
+  - The ADR-0399 decision 13 release-note line in release/RELEASE_NOTES.md.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-979
   - ./scripts/handbook check
   - ./scripts/check-adr-obligations
-  exit_gate: The handbook and release notes, consistent with the SPEC text of ADR-0384 decision 21, describe one offline conversion and nothing else as the 0.3.0 upgrade.
+  exit_gate: The handbook and release notes state that 0.3.0 refuses every earlier store, backup and archive with no upgrade, and nothing presents a conversion, online or offline upgrade as available.
   standing_design_tests:
     interface_safety: The documented procedure offers no unsafe order or skipped step.
     scale: Not applicable; documentation only.
   human_review_triggers:
-  - The SPEC amendment says more than decision 13 states.
-  - Any page presents an online or mixed-version upgrade as available.
+  - The SPEC text says more than ADR-0399 decision 10 states.
+  - Any page presents a conversion, online, offline or mixed-version upgrade as available.
 
 - id: WP-980
   name: Probe OpenRaft 0.10 fit for the control plane before any binding
@@ -39664,16 +39690,16 @@ work_packages:
   - Any verify-first item in ADR-0392 Consequences proves false.
 
 - id: WP-992
-  name: Sidecar binding, converted-store first open, and stores pruned before sources
+  name: Sidecar binding and stores pruned before sources
   tier: guarantee
   depends_on: [WP-991]
-  objective: Implement ADR-0392 decisions 7 to 9. Bind the sidecar to
-    its store, bind and keep a converted store's sidecar until its first
-    rollover, publish sources for converted stores, count zero-event pruned
-    ranges as read, and report every other unsourced projection as
-    SourceUnavailable with retention held.
+  objective: Implement ADR-0392 decisions 7 to 9 without the converted-store
+    parts, which ADR-0399 removes (no store is converted; ADR-0392 is still
+    proposed and must be revised to match before this package builds). Bind the
+    sidecar to its store, count zero-event pruned ranges as read, and report
+    every other unsourced projection as SourceUnavailable with retention held.
   requirements: [REC-003, PRJ-003, PRJ-004]
-  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380]
+  required_adrs: [ADR-0392, ADR-0324, ADR-0248, ADR-0240, ADR-0246, ADR-0182, ADR-0017, ADR-0384, ADR-0387, ADR-0380, ADR-0399]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -39688,18 +39714,15 @@ work_packages:
   - scripts/**
   deliverables:
   - The sidecar binding record with its fixture, discard rules, and binding rewrite after a Fork, restore or Fork anchor.
-  - First open of an ADR-0384 converted store: binding, inherited-generation exemption, source publication and rollover.
   - The zero-event tombstone rule and the per-identity SourceUnavailable finding, status and retention hold.
-  - Converted-store fixtures from the pinned v0.2.5 and previous-main binaries; docs/upgrade-removal.md updated.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-992
   - ./scripts/check-adr-obligations
   - ./scripts/check-requirement-coverage
   - ./scripts/check-generated
   - ./scripts/ci-all
-  exit_gate: A foreign sidecar is discarded, a converted store binds its sidecar
-    and rolls every generation over to a seeded one, and an unsourced
-    projection is reported with retention held.
+  exit_gate: A foreign sidecar is discarded and an unsourced projection is
+    reported with retention held.
   standing_design_tests:
     interface_safety: No operation accepts a retained-point origin or serves an unsourced projection under a later origin.
     scale: One binding record per sidecar, one finding per unsourced identity, and no scan beyond the retained tail.
@@ -40059,7 +40082,7 @@ work_packages:
   depends_on: [WP-968]
   objective: ADR-0353 decision 1 persists runtime role transitions in <data_dir>/replication-role-state-v1.json, which assumes one daemon and one store per data directory. Nothing enforces that. role_state_path is keyed only by the alias in the database file's directory, and load_verified_role_state checks schema, alias and CRC only, so two daemons whose database files share a directory silently read and overwrite each other's role. The WP-968 review found this on 2026-11-25 when a switchover drill broke. Make the daemon fail closed on that layout using standard practice, an exclusive data-directory lock or a role state bound to its store's identity, so a role state written for another store is never applied. Prefer a fix inside ADR-0353 decision 1. If the role-state format must change, stop and request a record.
   requirements: []
-  required_adrs: [ADR-0353, ADR-0398]
+  required_adrs: [ADR-0353, ADR-0398, ADR-0399]
   allowed_paths:
   - work_packages.yaml
   - crates/**
@@ -40069,6 +40092,7 @@ work_packages:
   - Startup refuses, with a typed operator error and nothing changed, when another daemon owns the data directory or when the role state belongs to another store.
   - Real-daemon tests, RED then GREEN, covering two daemons configured over one data directory and a role state copied in from another store.
   - Handbook note in the operations pages on one store per data directory.
+  - Under ADR-0399, no in-place identity upgrade and no v1 role-state rewrite; a v1 role state is refused as an invalid role state, and a current-format store without an instance identity is refused as corrupt with nothing changed.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-997
   - ./scripts/check-catalog-v3-leg
@@ -40080,3 +40104,60 @@ work_packages:
   human_review_triggers:
   - The role-state file format changes.
   - A valid single-daemon layout, including Helm StatefulSets, is refused.
+- id: WP-998
+  name: Remove the storage conversion, upgrade tools and pinned earlier binaries
+  tier: guarantee
+  depends_on: [WP-970]
+  objective: Implement ADR-0399 decisions 6, 7 and 8 and the withdrawals of decision 10.
+    Delete the riffdbd --convert-storage host and everything only it reaches (intake, dry
+    run, marker raise and restore, cut, saga row conversion, the post-cut retirement
+    writer, catalog V2 recovery and predecessor validation, the epoch-1 reader), riffdb
+    storage upgrade with and without --online, riffdb server upgrade-check, the
+    OnlineCompatibleAdvance, OnlineEpochUpgrade and OfflineInPlace actions and every
+    release edge, the storage step of scripts/release-source-upgrade (cargo riffdb
+    upgrade then replaces binaries only and restores them on a refusal), the pinned
+    earlier binaries and their CI job, and the main-registry allow-list. Keep every
+    registered declaration and frozen vector (VER-007). Delete CVT-006 to CVT-011,
+    PRT-006, PRT-007, PRT-008, SGC-012 and END-022 from SPEC.md and from every package's
+    requirements (WP-956, WP-969, WP-975, WP-976, WP-977) in the commit that deletes
+    their last tags, never reusing an identifier, and update Appendix E.
+  requirements: [AFC-005, AFC-009, AFC-014, VER-006, VER-008]
+  required_adrs: [ADR-0399, ADR-0384, ADR-0353, ADR-0379, ADR-0381]
+  allowed_paths:
+  - work_packages.yaml
+  - adr/README.md
+  - SPEC.md
+  - Cargo.toml
+  - Cargo.lock
+  - .config/**
+  - .github/workflows/**
+  - proto/**
+  - crates/**
+  - tests/**
+  - fixtures/**
+  - scripts/**
+  - xtask/**
+  - release/**
+  - docs/**
+  deliverables:
+  - Deletion of crates/riffdb-server/src/daemon_storage_conversion.rs, daemon_storage_conversion_intake.rs, daemon_storage_conversion_fixture.rs, crates/riffdb-server/tests/fixtures/storage_conversion_daemon.rs and the --convert-storage argument; crates/riffdb-storage-redb/src/conversion_admission.rs, saga_conversion.rs, maintenance/conversion_cut.rs, conversion_intake.rs, conversion_marker.rs, native_source_fresh/cut.rs, startup/offline_predecessor.rs and startup/offline_predecessor/**, format_upgrade.rs, format_upgrade_space.rs and format_upgrade_space_tests.rs, the compatible-advance and offline-upgrade marker writers, and the conversion branches of the promotion retirement code.
+  - Deletion of crates/riffdb-cli/src/online_format_upgrade.rs and crates/riffdb-cli/tests/online_format_upgrade.rs, the storage upgrade and server upgrade-check commands and their generated adapters and fixtures.
+  - Deletion of tests/storage_recovery/conversion_classes.rs, conversion_cut.rs, conversion_host_cli.rs, conversion_intake.rs, previous_binaries.rs, storage_conversion_host.rs, tests/replication_follower/conversion_refusals.rs, and the conversion parts of the remaining storage-recovery tests.
+  - Deletion of fixtures/compatibility/previous-binaries-v1.json, fixtures/compatibility/main-record-registries-v1.txt, scripts/build-previous-binaries, scripts/generate-main-record-registries and the previous-binaries CI job and cache; a release-pair table with no edge; the version topology marking catalog V2 and epoch-1 decoders retired.
+  - An architecture check that no convert-storage argument, storage upgrade command, release edge or catalog V2 reader remains.
+  - The withdrawn requirement identifiers deleted from SPEC.md and the package lists, with requirement coverage clean.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-998
+  - ./scripts/check-adr-obligations
+  - ./scripts/check-requirement-coverage
+  - ./scripts/check-generated
+  - ./scripts/check-version-topology
+  - ./scripts/ci-all
+  exit_gate: No path reads an earlier format or advances a marker, CI builds no earlier binary, every frozen vector still decodes, and WP-970's refusal tests pass unchanged.
+  standing_design_tests:
+    interface_safety: Removal adds no surface; WP-970's typed refusal is unchanged and no command converts, imports or force-starts an earlier store.
+    scale: Not applicable; this package only deletes code, tests and CI work.
+  human_review_triggers:
+  - A frozen vector or registered declaration is removed.
+  - A refusal test is weakened instead of a path being deleted.
+  - A withdrawn requirement identifier is reused.
