@@ -40088,6 +40088,9 @@ work_packages:
   - crates/**
   - tests/**
   - docs/**
+  - proto/**
+  - release/durable-format-manifest-v1.json
+  - release/distribution/manifest-v1.json
   deliverables:
   - Startup refuses, with a typed operator error and nothing changed, when another daemon owns the data directory or when the role state belongs to another store.
   - Real-daemon tests, RED then GREEN, covering two daemons configured over one data directory and a role state copied in from another store.
