@@ -27,6 +27,18 @@ pub(crate) fn require_reconciled_source_open(
 ) -> Result<(), StorageError> {
     match current_promotion(transaction)? {
         CurrentPromotion::None | CurrentPromotion::Retired(..) => Ok(()),
+        // Inside the stopped-node conversion only: a converted store's catalog
+        // V2 promotion, reconciled before the cut, is retired after step (vi)'s
+        // validation (`ADR-0384` decisions 10 and 12).
+        CurrentPromotion::Unretired(record)
+            if crate::changelog_v3_roots::converted_predecessor_scope_active()
+                && record.attempt().selection().is_some_and(|selection| {
+                    selection.published_lineage().catalog_digest()
+                        == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+                }) =>
+        {
+            Ok(())
+        }
         CurrentPromotion::Unretired(_) => Err(storage_error(StorageErrorKind::Unavailable)),
     }
 }
@@ -218,10 +230,18 @@ fn current_record_and_lineage(
     {
         return Ok(None);
     }
+    let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+    // A converted store's anchor is its `V2ToV3` cut, whose fact keeps the
+    // catalog V2 predecessor history: the promotion's control row is found
+    // from that predecessor anchor and matched against the predecessor
+    // lineage, which differs from the current one only in the catalog digest
+    // (`ADR-0384` decision 12).
+    let named =
+        crate::native_source_fresh::cut::read_cut_predecessor(&audit, current)?.unwrap_or(current);
     // A promotion's anchor covers exactly start/control/success, so its control
     // key is determined by the retained anchor even after history reclamation.
     // This is one bounded lookup, preserving the existing V1 CLEAN open path.
-    let Some(sequence) = current
+    let Some(sequence) = named
         .anchor()
         .frontier()
         .administration()
@@ -230,7 +250,6 @@ fn current_record_and_lineage(
     else {
         return Ok(None);
     };
-    let audit = transaction.open_table(AUDIT).map_err(table_error)?;
     let Some(value) = audit
         .get(crate::keys::encode_audit_key(sequence).as_slice())
         .map_err(precommit_storage_error)?
@@ -240,13 +259,14 @@ fn current_record_and_lineage(
     // Catalog V2 writes promotion revision 1 and catalog V3 revision 2
     // (ADR-0325 decision 2); the outer record identity selects the decoder.
     // The published lineage is the lineage the promotion's anchor created.
+    let published = named.lineage();
     let lineage = current.lineage();
     Ok(decode_control(value.value())?
         .filter(|record| {
             record
                 .attempt()
                 .selection()
-                .is_some_and(|selection| selection.published_lineage() == lineage)
+                .is_some_and(|selection| selection.published_lineage() == published)
         })
         .map(|record| (record, lineage)))
 }
@@ -635,6 +655,21 @@ pub(crate) fn validate_record(
     {
         return Err(corrupt());
     }
+    // On a converted store the catalog V2 promotion is checked against the
+    // predecessor history its `V2ToV3` cut fact keeps, which differs from the
+    // converted lineage only in the catalog digest (`ADR-0384` decision 12).
+    let retained = if expected.lineage().catalog_digest()
+        == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+        && retained.lineage().catalog_digest()
+            == riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+    {
+        match crate::native_source_fresh::cut::read_cut_predecessor(audit, retained)? {
+            Some(predecessor) => predecessor,
+            None => return Err(corrupt()),
+        }
+    } else {
+        retained
+    };
     for row in record.service_audits().map_err(|_| corrupt())? {
         let encoded = encode_service_audit_record_v3(&row).map_err(codec_error)?;
         if audit

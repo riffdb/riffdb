@@ -48,8 +48,17 @@ mod archive_reconciliation;
 mod archive_receipts;
 use archive_receipts::{archive_receipt_file_name, read_archive_receipt_file};
 
+#[path = "conversion_cut.rs"]
+mod conversion_cut;
 #[path = "conversion_intake.rs"]
 mod conversion_intake;
+pub use conversion_cut::ConvertedRecordsV1;
+#[path = "conversion_marker.rs"]
+mod conversion_marker;
+pub use conversion_marker::{
+    ConversionMarkerInventoryV1, ConversionOriginalMarkerV1, conversion_v1_fence_marker,
+    conversion_v2_marker,
+};
 #[path = "inspection_engine.rs"]
 mod inspection_engine;
 pub(crate) use conversion_intake::IntakeCustody;

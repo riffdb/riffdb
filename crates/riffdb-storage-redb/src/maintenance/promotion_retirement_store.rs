@@ -42,7 +42,7 @@ pub struct ValidatedPromotionSourceV1 {
 
 /// Where the retirement transaction may land.
 #[derive(Clone, Copy)]
-enum Placement {
+pub(in crate::maintenance) enum Placement {
     /// Writer one: the roots are exactly the promotion's initial cutover state,
     /// so the retirement is the first transaction after the anchor.
     InitialCutover,
@@ -120,115 +120,130 @@ impl RedbMaintenanceStorage {
                 return Err(storage_error(StorageErrorKind::Unavailable));
             }
         }
-        let lineage = Retirement::lineage_for_control(record).map_err(|_| corrupt())?;
         let (file, marker) = self.open_promotion_files()?;
         let inspection = InspectionEngine::open(&file)?;
         self.verify_promotion_files(&file, &marker)?;
         let database = inspection.into_writable(&file)?;
-        let mut transaction = database.begin_write().map_err(transaction_error)?;
-        transaction.set_two_phase_commit(true);
-        transaction
-            .set_durability(Durability::Immediate)
-            .map_err(|_| invariant())?;
-        retirement_edge("opened");
-        let before = crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
-            .ok_or_else(corrupt)?;
-        if before.lineage() != lineage {
-            return Err(corrupt());
-        }
-        if matches!(placement, Placement::InitialCutover)
-            && before
-                != crate::promotion_cutover::history_in(
-                    record,
-                    &transaction
-                        .open_table(crate::layout::AUDIT)
-                        .map_err(table_error)?,
-                )?
-        {
-            return Err(corrupt());
-        }
-        let tables = table_inventory(&transaction)?;
-        let (existing, stored_control) = {
-            let audit = transaction
-                .open_table(crate::layout::AUDIT)
-                .map_err(table_error)?;
-            let index = transaction
-                .open_table(crate::layout::AUDIT_BY_REQUEST)
-                .map_err(table_error)?;
-            let stored_control = audit
-                .get(crate::keys::encode_audit_key(record.administration_sequence()).as_slice())
-                .map_err(precommit_storage_error)?
-                .ok_or_else(corrupt)?
-                .value()
-                .to_vec();
-            if decode_control(&stored_control)?.as_ref() != Some(record) {
-                return Err(corrupt());
-            }
-            (retirement_of(record, &audit, &index)?, stored_control)
-        };
-        if let Some(existing) = existing {
-            transaction.abort().map_err(precommit_storage_error)?;
-            return Ok((existing, PromotionRetirementOutcomeV1::AlreadyRetired));
-        }
-        let retirement = Retirement::for_control(record, &stored_control, before.tail(), evidence)
-            .map_err(|_| corrupt())?;
-        let receipt = retirement_receipt(&retirement)?;
-        for mutation in receipt.mutations() {
-            if !tables.contains(mutation.namespace().table()) {
-                return Err(corrupt());
-            }
-            check_predecessor(&transaction, mutation)?;
-        }
-        // Freeze every encoded root before touching authority.
-        let after = before.advance(&receipt).map_err(|_| corrupt())?;
-        let encoded_receipt = receipt.encode().map_err(|_| corrupt())?;
-        let encoded_history = encode_changelog_history_state_v3(after).map_err(codec_error)?;
-        let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
-            .map_err(codec_error)?;
-        for mutation in receipt.mutations() {
-            apply_mutation(&transaction, mutation)?;
-        }
-        retirement_edge("audit");
-        {
-            let mut history = transaction.open_table(HISTORY).map_err(table_error)?;
-            if history
-                .insert(
-                    receipt.binding().sequence.get().to_be_bytes().as_slice(),
-                    encoded_receipt.as_slice(),
-                )
-                .map_err(precommit_storage_error)?
-                .is_some()
-            {
-                return Err(corrupt());
-            }
-        }
-        {
-            let mut meta = transaction.open_table(META).map_err(table_error)?;
-            for (key, value) in [
-                (N::ChangelogHistoryState, encoded_history.as_bytes()),
-                (N::NextChangelogTransaction, allocator.as_bytes()),
-            ] {
-                meta.insert(key.metadata_key().ok_or_else(corrupt)?, value)
-                    .map_err(precommit_storage_error)?;
-            }
-            // A certificate of the earlier clean close no longer describes
-            // these roots; the next open takes the complete validation.
-            meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
-                .map_err(precommit_storage_error)?;
-        }
-        if crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
-            != Some(after)
-        {
-            return Err(corrupt());
-        }
-        retirement_edge("roots");
-        self.verify_promotion_files(&file, &marker)?;
-        transaction.commit().map_err(commit_error)?;
-        retirement_edge("committed");
-        self.verify_promotion_files(&file, &marker)?;
-        Ok((retirement, PromotionRetirementOutcomeV1::Retired))
+        commit_promotion_retirement(&database, record, evidence, placement, &|| {
+            self.verify_promotion_files(&file, &marker)
+        })
     }
 }
+
+/// The retirement transaction on an engine the caller holds exclusively;
+/// `verify` re-checks the caller's file custody before and after the commit.
+pub(in crate::maintenance) fn commit_promotion_retirement(
+    database: &redb::Database,
+    record: &Record,
+    evidence: PromotionReceiptEvidenceV1,
+    placement: Placement,
+    verify: &dyn Fn() -> Result<(), StorageError>,
+) -> Result<(Retirement, PromotionRetirementOutcomeV1), StorageError> {
+    let lineage = Retirement::lineage_for_control(record).map_err(|_| corrupt())?;
+    let mut transaction = database.begin_write().map_err(transaction_error)?;
+    transaction.set_two_phase_commit(true);
+    transaction
+        .set_durability(Durability::Immediate)
+        .map_err(|_| invariant())?;
+    retirement_edge("opened");
+    let before = crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)?
+        .ok_or_else(corrupt)?;
+    if before.lineage() != lineage {
+        return Err(corrupt());
+    }
+    if matches!(placement, Placement::InitialCutover)
+        && before
+            != crate::promotion_cutover::history_in(
+                record,
+                &transaction
+                    .open_table(crate::layout::AUDIT)
+                    .map_err(table_error)?,
+            )?
+    {
+        return Err(corrupt());
+    }
+    let tables = table_inventory(&transaction)?;
+    let (existing, stored_control) = {
+        let audit = transaction
+            .open_table(crate::layout::AUDIT)
+            .map_err(table_error)?;
+        let index = transaction
+            .open_table(crate::layout::AUDIT_BY_REQUEST)
+            .map_err(table_error)?;
+        let stored_control = audit
+            .get(crate::keys::encode_audit_key(record.administration_sequence()).as_slice())
+            .map_err(precommit_storage_error)?
+            .ok_or_else(corrupt)?
+            .value()
+            .to_vec();
+        if decode_control(&stored_control)?.as_ref() != Some(record) {
+            return Err(corrupt());
+        }
+        (retirement_of(record, &audit, &index)?, stored_control)
+    };
+    if let Some(existing) = existing {
+        transaction.abort().map_err(precommit_storage_error)?;
+        return Ok((existing, PromotionRetirementOutcomeV1::AlreadyRetired));
+    }
+    let retirement = Retirement::for_control(record, &stored_control, before.tail(), evidence)
+        .map_err(|_| corrupt())?;
+    let receipt = retirement_receipt(&retirement)?;
+    for mutation in receipt.mutations() {
+        if !tables.contains(mutation.namespace().table()) {
+            return Err(corrupt());
+        }
+        check_predecessor(&transaction, mutation)?;
+    }
+    // Freeze every encoded root before touching authority.
+    let after = before.advance(&receipt).map_err(|_| corrupt())?;
+    let encoded_receipt = receipt.encode().map_err(|_| corrupt())?;
+    let encoded_history = encode_changelog_history_state_v3(after).map_err(codec_error)?;
+    let allocator = encode_changelog_transaction_allocator_v3(after.expected_allocator())
+        .map_err(codec_error)?;
+    for mutation in receipt.mutations() {
+        apply_mutation(&transaction, mutation)?;
+    }
+    retirement_edge("audit");
+    {
+        let mut history = transaction.open_table(HISTORY).map_err(table_error)?;
+        if history
+            .insert(
+                receipt.binding().sequence.get().to_be_bytes().as_slice(),
+                encoded_receipt.as_slice(),
+            )
+            .map_err(precommit_storage_error)?
+            .is_some()
+        {
+            return Err(corrupt());
+        }
+    }
+    {
+        let mut meta = transaction.open_table(META).map_err(table_error)?;
+        for (key, value) in [
+            (N::ChangelogHistoryState, encoded_history.as_bytes()),
+            (N::NextChangelogTransaction, allocator.as_bytes()),
+        ] {
+            meta.insert(key.metadata_key().ok_or_else(corrupt)?, value)
+                .map_err(precommit_storage_error)?;
+        }
+        // A certificate of the earlier clean close no longer describes
+        // these roots; the next open takes the complete validation.
+        meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
+            .map_err(precommit_storage_error)?;
+    }
+    if crate::changelog_v3_roots::validate_retained_history_for_write(&transaction)? != Some(after)
+    {
+        return Err(corrupt());
+    }
+    retirement_edge("roots");
+    verify()?;
+    transaction.commit().map_err(commit_error)?;
+    retirement_edge("committed");
+    verify()?;
+    Ok((retirement, PromotionRetirementOutcomeV1::Retired))
+}
+
+impl RedbMaintenanceStorage {}
 
 /// What the pre-cut promotion step of ADR-0384's conversion found.
 pub enum PreparedPromotionConversionV1 {

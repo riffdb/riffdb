@@ -174,7 +174,15 @@ impl OriginContextCellV1 {
             || value.original_publication_point.frontier().administration()
                 != Some(value.head.anchor_control)
             || value.head.anchor_control < value.head.administration
-            || value.predecessor_cut.is_some()
+            || value.predecessor_cut.is_some_and(|predecessor| {
+                // A converted store's origin head is its `V2ToV3` fact, which
+                // directly follows its catalog V2 predecessor's tail.
+                value.head.role != ControlRoleV1::CatalogOrigin
+                    || predecessor.lineage().catalog_digest()
+                        != riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
+                    || predecessor.tail().sequence().checked_next()
+                        != Some(value.original_publication_point.sequence())
+            })
         {
             return Err(corrupt());
         }

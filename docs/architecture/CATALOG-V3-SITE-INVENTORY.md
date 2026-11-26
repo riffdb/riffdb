@@ -392,3 +392,46 @@ The host implements these premises as follows (WP-969):
   the collector stops, and the old binary never ships it. The intake
   therefore compares the archive's dual frontier with the tail's.
   `unshipped` counts application commits plus administration transactions.
+
+## 17. Marker floor, cut and post-cut steps (WP-976, 2026-11-26)
+
+`ADR-0384` decision 10 (iv) to (vi), decisions 11 to 13, as amended by
+`ADR-0396`. Run by `tests/storage_recovery/conversion_cut.rs`,
+`conversion_intake.rs`, `storage_conversion_host.rs`,
+`online_migration_cutover_matrix.rs` and
+`tests/replication_follower/conversion_refusals.rs` against both pinned
+binaries. **P** rows ran.
+
+| Premise | Result | Evidence |
+|---|---|---|
+| attribution 18's closed shape admits the cut's Audit put and the saga-table puts | holds | **P**: the cut commit (Audit fact, administration allocator, registry, source allocator) and every post-cut saga commit (`ApplicationInstallationCampaigns` only, at most 64 rows each, frontier unchanged) pass the V3 receipt validation and the host's step (vi) validation. |
+| no post-cut reader needs a pre-cut history row | holds for validation; readers not yet run | **P**: after the cut, the history state's anchor, minimum resume and tail are all the cut point, and the host's V3 validation passes. No release daemon opens a converted store until WP-970. Until then, outcome lookup, export, consumers, projection catch-up and point-in-time recovery cannot be run over one, and WP-977's deletion is the first step that relies on this premise. |
+| full V3 validation accepts rows below the anchor | holds only under a scope | **P**: the ordinary retained-history walk starts at the anchor's predecessor chain and refuses predecessor-lineage rows. Inside the conversion, `ConvertedPredecessorRowsScopeV1` starts the walk at minimum resume, and the host separately validates the row at the predecessor's tail as its terminal receipt. The rows below stay until WP-977 deletes them. |
+| a fenced V2 store can reach the host | it cannot | `ADR-0384` decision 8 and decision 17: `validate_source_evidence` forces Fenced admission for a current-lineage fence, so the intake refuses `fenced_store` before any marker changes. Proved by `fenced_and_promoted_stores_are_refused_until_their_receipts_resolve` (previous main) and `v025_attached_fenced_and_promoted_stores_meet_the_same_refusals` (v0.2.5). No fence receipt exists below a cut. |
+
+As built:
+
+- **Markers.** The original marker bytes are saved atomically to
+  `<db>.riffdb-format-original` (staging file, fsync, rename, directory
+  fsync). Then the v1 fence marker (epoch 2, writer 4, zero registry and
+  compatibility digests, frozen by
+  `fixtures/compatibility/conversion-v1-fence-marker-v1.hex`) is written,
+  then the v2 marker (epoch 2, layout 1, minimum reader 4, writer 4). On a
+  catalog V2 store, a failure or rerun refusal restores in reverse order and
+  then deletes the saved file. After the cut, the host deletes the saved file
+  first, on every run.
+- **The cut.** One direct Hardened commit under `StorageFormatMigration`
+  writes the `V2ToV3` fact (frozen by
+  `fixtures/compatibility/catalog-v2-to-v3-cut-v1.hex`), the V3 catalog root
+  and admission, and the anchor history state. It also removes every
+  validated Retired registration and the two predecessor-only `META` rows.
+  The cold owner reconstructs the anchor from the fact alone.
+- **Promotion after the cut.** `current_record` finds the catalog V2 control
+  row through the cut fact's predecessor anchor. The host reconciles the
+  receipt by the sibling rule and retires the promotion at the tail after
+  step (vi)'s validation. A refusal after the cut is `cut_committed`, which
+  names the old-binary backup. Inside the conversion scope only, the
+  reconciled-source open admits that one unretired catalog V2 promotion.
+- **Dry run.** The dry run performs every step on the copy. It skips only the
+  loss-acknowledgement write to the original's backup root, and reports the
+  predicted cut receipt, retirement, saga-row count and final size.

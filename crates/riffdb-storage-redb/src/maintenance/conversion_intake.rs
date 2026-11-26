@@ -104,9 +104,9 @@ pub struct ConversionIntakeV1 {
 /// (`ADR-0384` decision 9), which reads the original's maintenance store
 /// read-only and writes nothing to the backup root.
 pub struct ConversionStoreV1<'owner> {
-    owner: &'owner RedbMaintenanceStorage,
-    database: PathBuf,
-    parent: PinnedDirectory,
+    pub(super) owner: &'owner RedbMaintenanceStorage,
+    pub(super) database: PathBuf,
+    pub(super) parent: PinnedDirectory,
     /// The predecessor registry admission for this store's database, set by
     /// [`ConversionStoreV1::assess`] and revoked when the store drops.
     admission: std::sync::OnceLock<crate::conversion_admission::ConversionAdmission>,
@@ -305,24 +305,9 @@ impl ConversionStoreV1<'_> {
             return Ok(Some(R::UnresolvedPromotionOrFence));
         }
         if let Some(record) = crate::promotion_cutover::current_record(read)? {
-            let attempt = inventory
-                .receipts()
-                .iter()
-                .find(|attempt| attempt.request_id() == record.attempt().request_id());
-            match attempt {
-                None if inventory.receipts().is_empty() && accept_missing_promotion_receipt => {
-                    *joined = Some(false);
-                }
-                None if inventory.receipts().is_empty() => {
-                    return Ok(Some(R::PromotionReceiptMissing));
-                }
-                Some(attempt)
-                    if attempt.monotonically_extends(record.attempt())
-                        && attempt.phase() == ReplicationPromotionPhaseV1::Succeeded =>
-                {
-                    *joined = Some(true);
-                }
-                _ => return Ok(Some(R::PromotionReceiptContradicts)),
+            match join_promotion_receipt(&inventory, &record, accept_missing_promotion_receipt) {
+                Ok(evidence) => *joined = Some(evidence),
+                Err(refusal) => return Ok(Some(refusal)),
             }
         }
         Ok(None)
@@ -491,7 +476,37 @@ const MAX_INTAKE_CONTROLS: u64 = 4096;
 /// is refused as corrupt). V1 promotions therefore do not exist either:
 /// v0.2.5's promotion cutover and fence writers require catalog V2 and
 /// poc-v0.1.0 has no promotion.
-fn catalog_of(history: &ChangelogHistoryStateV3) -> Result<ConversionCatalogV1, StorageError> {
+/// ADR-0379 decision 13's receipt join of the committed promotion `record`:
+/// the exact `Succeeded` receipt of its attempt joins (`true`); with no
+/// promotion receipt of any kind present, only the operator's explicit
+/// acceptance records the loss (`false`); anything else refuses. Shared by
+/// intake and by the post-cut retirement, which repeats it.
+pub(super) fn join_promotion_receipt(
+    inventory: &riffdb_storage_api::ReplicationPromotionReceiptInventoryV1,
+    record: &riffdb_storage_api::StoredPromotionAdministrationV1,
+    accept_missing_promotion_receipt: bool,
+) -> Result<bool, ConversionIntakeRefusalV1> {
+    use ConversionIntakeRefusalV1 as R;
+    let attempt = inventory
+        .receipts()
+        .iter()
+        .find(|attempt| attempt.request_id() == record.attempt().request_id());
+    match attempt {
+        None if inventory.receipts().is_empty() && accept_missing_promotion_receipt => Ok(false),
+        None if inventory.receipts().is_empty() => Err(R::PromotionReceiptMissing),
+        Some(attempt)
+            if attempt.monotonically_extends(record.attempt())
+                && attempt.phase() == ReplicationPromotionPhaseV1::Succeeded =>
+        {
+            Ok(true)
+        }
+        _ => Err(R::PromotionReceiptContradicts),
+    }
+}
+
+pub(super) fn catalog_of(
+    history: &ChangelogHistoryStateV3,
+) -> Result<ConversionCatalogV1, StorageError> {
     let digest = history.lineage().catalog_digest();
     if digest == riffdb_storage_api::AuthoritativeStateCatalogV2.digest() {
         Ok(ConversionCatalogV1::V2)

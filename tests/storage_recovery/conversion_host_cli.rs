@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 pub(crate) const HOST_DEADLINE: Duration = Duration::from_secs(300);
-pub(crate) const PREPARED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"prepared\"}]}";
+pub(crate) const CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"converted\"}]}";
 pub(crate) const UNCHANGED: &str = "the store was not changed";
 
 /// One bounded host process: `binary --convert-storage default [host args]
@@ -155,9 +155,11 @@ pub(crate) fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-pub(crate) fn assert_prepared(output: &Output) {
+/// The complete conversion: the final marker pair, the cut and every
+/// post-cut step (`ADR-0384` decisions 10 to 13).
+pub(crate) fn assert_converted(output: &Output) {
     assert!(output.status.success(), "{}", stderr(output));
-    assert_eq!(stdout(output), PREPARED, "{}", stderr(output));
+    assert_eq!(stdout(output), CONVERTED, "{}", stderr(output));
 }
 
 /// A typed refusal that changed nothing, naming its step, reason and remedy.

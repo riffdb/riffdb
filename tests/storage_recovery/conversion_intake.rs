@@ -16,7 +16,7 @@ mod previous_binaries;
 mod host_cli;
 
 use host_cli::{
-    HOST_DEADLINE, LogicalContent, assert_prepared, assert_refused, assert_same_bytes, convert,
+    HOST_DEADLINE, LogicalContent, assert_converted, assert_refused, assert_same_bytes, convert,
     convert_paused, logical_content, snapshot, stderr, stdout,
 };
 use previous_binaries::{Pinned, bootstrap, commit_workload, served, start, start_refused};
@@ -118,6 +118,29 @@ fn present_siblings(database: &Path) -> Vec<String> {
 }
 
 const FIXTURE_HOST: &str = env!("CARGO_BIN_EXE_riffdbd-storage-conversion-fixture");
+
+/// The production conversion stopped right after step (iii), before the
+/// marker floor (`ADR-0384` decision 10): the store is prepared and
+/// validated, and its markers are as found.
+fn prepare_only(config: &Path) -> std::process::Output {
+    convert(
+        Path::new(FIXTURE_HOST),
+        config,
+        &[],
+        &[
+            ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+            ("RIFFDB_TEST_CONVERSION_CUT", "validated"),
+        ],
+    )
+}
+
+fn assert_prepared_only(output: &std::process::Output) {
+    assert!(
+        !output.status.success() && stdout(output).is_empty(),
+        "{}",
+        stderr(output)
+    );
+}
 
 /// The store-owned siblings' bytes, and of them the journal files' bytes, by
 /// the dry run's own rule.
@@ -229,7 +252,7 @@ fn assert_same_logical_rows(before: &LogicalContent, after: &LogicalContent) {
 // req: CVT-006, CVT-007, AFC-013, AFC-014, REC-001, STO-012
 /// A store v0.2.5 wrote and stopped is accepted by the production host only:
 /// the release daemon still refuses to open it, and the host of the previous
-/// main build has no conversion for it. The host recovers, hydrates and makes
+/// main build only prepares it. The host recovers, hydrates and makes
 /// it journal-free under its unchanged marker, validates the predecessor, and
 /// v0.2.5 then serves it exactly as before; a rerun repeats the steps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -245,13 +268,19 @@ async fn the_host_prepares_a_v025_store_that_v025_still_serves() {
     let census = history_stub_census_fixture(&database).unwrap();
     assert!(census.commits.0 > 0 && census.history.0 > 0, "{census:?}");
 
-    // The host of the build before WP-969 registers no conversion (RED).
+    // The pinned previous main build has WP-969's intake but no cut: its
+    // host only prepares the store, under the markers as found.
     let previous = convert(&Pinned::PreviousMain.binary(), &config, &[], &[]);
-    assert_refused(&previous, "format", "no_conversion");
-    assert_eq!(logical_content(&database), before);
+    assert_eq!(
+        stdout(&previous),
+        "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"prepared\"}]}",
+        "{}",
+        stderr(&previous)
+    );
+    assert_eq!(marker_files(&database), markers);
+    assert_same_logical_rows(&before, &logical_content(&database));
 
-    let output = convert(Path::new(RIFFDBD), &config, &[], &[]);
-    assert_prepared(&output);
+    assert_prepared_only(&prepare_only(&config));
     assert_eq!(marker_files(&database), markers);
     for file in journal_files(&database) {
         assert!(!file.exists(), "{}", file.display());
@@ -285,7 +314,7 @@ async fn the_host_prepares_a_v025_store_that_v025_still_serves() {
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
 
     // A rerun repeats intake, preparation and validation.
-    assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+    assert_prepared_only(&prepare_only(&config));
     assert_eq!(marker_files(&database), markers);
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
 }
@@ -399,7 +428,7 @@ async fn previous_main_stores_at_each_older_listed_registry_are_prepared() {
         let config = fixture.config("primary");
         relabel_registry(&fixture.database("primary"), digest);
         start_refused(Path::new(RIFFDBD), &config);
-        assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+        assert_converted(&convert(Path::new(RIFFDBD), &config, &[], &[]));
         start_refused(Path::new(RIFFDBD), &config);
     }
 }
@@ -515,7 +544,7 @@ async fn step_ii_process_cuts_leave_stores_their_writer_serves() {
             }
             start_refused(&other, &config);
             serves(&writer.binary(), &fixture, &operator, &expected).await;
-            assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+            assert_prepared_only(&prepare_only(&config));
             assert_eq!(marker_files(&database), markers, "{writer:?} {cut}");
             for file in journal_files(&database) {
                 assert!(!file.exists(), "{writer:?} {cut}: {}", file.display());
@@ -594,7 +623,7 @@ async fn the_dry_run_prepares_a_copy_and_never_changes_the_original() {
     let report = stdout(&output);
     assert!(
         report.starts_with(&format!(
-            "{{\"schema\":\"riffdbd-storage-conversion-dry-run/v1\",\"database_alias\":\"default\",\"catalog\":\"v2\",\"outcome\":\"prepared\",\"copied_bytes\":{copied},\"final_bytes\":"
+            "{{\"schema\":\"riffdbd-storage-conversion-dry-run/v1\",\"database_alias\":\"default\",\"outcome\":\"converted\",\"copied_bytes\":{copied},\"final_bytes\":"
         )),
         "{report}"
     );
@@ -760,7 +789,7 @@ async fn an_unshipped_archive_tail_is_refused_and_a_shipped_one_is_not() {
     // longer collects history, and the store is prepared.
     let document = fs::read_to_string(&config).unwrap();
     fs::write(&config, document.replace("backup = 'baseline'\n", "")).unwrap();
-    assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+    assert_converted(&convert(Path::new(RIFFDBD), &config, &[], &[]));
 }
 
 // req: CVT-006, CVT-007
@@ -784,12 +813,7 @@ async fn a_pruned_v025_store_is_prepared_and_still_served() {
         stderr(&pruned)
     );
     serves(&Pinned::V025.binary(), &fixture, &operator, &expected).await;
-    assert_prepared(&convert(
-        Path::new(RIFFDBD),
-        &fixture.config("primary"),
-        &[],
-        &[],
-    ));
+    assert_prepared_only(&prepare_only(&fixture.config("primary")));
     for file in journal_files(&database) {
         assert!(!file.exists(), "{}", file.display());
     }
@@ -929,7 +953,7 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
         "{}",
         stdout(&output)
     );
-    assert_prepared(&convert(Path::new(RIFFDBD), &config, &[], &[]));
+    assert_converted(&convert(Path::new(RIFFDBD), &config, &[], &[]));
 }
 
 // req: CVT-006

@@ -1550,7 +1550,7 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_online_migration_in_flight_is_refused_until_the_previous_build_completes_it() {
     use conversion_host_cli::{
-        assert_prepared, assert_refused, assert_same_bytes, convert, repaired_logical_content,
+        assert_converted, assert_refused, assert_same_bytes, convert, repaired_logical_content,
         snapshot,
     };
     use previous_binaries::{Pinned, bootstrap_administrator};
@@ -1646,7 +1646,7 @@ async fn an_online_migration_in_flight_is_refused_until_the_previous_build_compl
     assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
     drop(client);
     fixture.stop(&mut resumed);
-    assert_prepared(&convert(riffdbd, &fixture.config("primary"), &[], &[]));
+    assert_converted(&convert(riffdbd, &fixture.config("primary"), &[], &[]));
 }
 
 /// The lineage of the cleanly stopped store at `database`, read only.
@@ -1867,7 +1867,7 @@ async fn apply_online_migration(
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
-    use conversion_host_cli::{assert_prepared, convert};
+    use conversion_host_cli::{assert_converted, convert};
     let fixture = previous_cluster(
         previous_binaries::Pinned::PreviousMain,
         "conversion-promoted-after-migration",
@@ -1876,7 +1876,7 @@ async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
     )
     .await;
     let riffdbd = Path::new(env!("CARGO_BIN_EXE_riffdbd"));
-    assert_prepared(&convert(riffdbd, &fixture.config("follower"), &[], &[]));
+    assert_converted(&convert(riffdbd, &fixture.config("follower"), &[], &[]));
 }
 
 // req: CVT-006, REP-005
@@ -1890,7 +1890,7 @@ async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_root_from_another_promotion_contradicts_the_promotion_record() {
     use conversion_host_cli::{
-        assert_prepared, assert_refused, assert_same_bytes, convert, snapshot,
+        assert_converted, assert_refused, assert_same_bytes, convert, snapshot,
     };
     use previous_binaries::Pinned;
     let own = previous_cluster(Pinned::PreviousMain, "conversion-receipt-own", false, true).await;
@@ -1945,7 +1945,7 @@ async fn a_backup_root_from_another_promotion_contradicts_the_promotion_record()
     assert_same_bytes(&original, &snapshot(own.root.path()));
 
     put(&mine, &theirs);
-    assert_prepared(&convert(riffdbd, &own.config("follower"), &[], &[]));
+    assert_converted(&convert(riffdbd, &own.config("follower"), &[], &[]));
 }
 
 /// A real daemon whose online migration worker is parked inside the
@@ -4411,18 +4411,20 @@ fn reserve_non_ephemeral_listener(
     )
 }
 
-// req: CVT-006, REP-002, REP-005
+// req: CVT-006, REP-002, REP-005, PRT-006, CVT-010
 /// v0.2.5 attaches, fences and promotes as main does, so its replicated
 /// stores meet the same refusals. A registered follower attached to its
 /// primary, both v0.2.5, is refused as an attached follower and the primary
 /// for its live registration; once the primary is fenced and the follower
-/// promoted, the fenced primary is refused as fenced and the promoted store is
-/// prepared. No refusal changes a byte.
+/// promoted, the fenced primary is refused as fenced (`ADR-0384` decisions 8
+/// and 17) and the promoted store is converted, its promotion retired after
+/// the cut even when the run is cut before the retirement. No refusal
+/// changes a byte.
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v025_attached_fenced_and_promoted_stores_meet_the_same_refusals() {
     use conversion_host_cli::{
-        assert_prepared, assert_refused, assert_same_bytes, convert, snapshot,
+        assert_converted, assert_refused, assert_same_bytes, convert, snapshot,
     };
     use previous_binaries::Pinned;
     let riffdbd = Path::new(env!("CARGO_BIN_EXE_riffdbd"));
@@ -4450,5 +4452,40 @@ async fn v025_attached_fenced_and_promoted_stores_meet_the_same_refusals() {
 
     let promoted = previous_cluster(Pinned::V025, "conversion-v025-promoted", false, true).await;
     refused(&promoted, "primary", &[], "fenced_store");
-    assert_prepared(&convert(riffdbd, &promoted.config("follower"), &[], &[]));
+    // PRT-006: a process cut after the catalog cut and before the promotion
+    // retirement leaves a store a rerun completes, joining the succeeded
+    // receipt again and retiring the promotion after the cut.
+    let config = promoted.config("follower");
+    let cut = convert(
+        Path::new(env!("CARGO_BIN_EXE_riffdbd-storage-conversion-fixture")),
+        &config,
+        &[],
+        &[
+            ("RIFFDB_TEST_CONVERSION_REGISTRY", "production"),
+            ("RIFFDB_TEST_CONVERSION_CUT", "converted-validated"),
+        ],
+    );
+    assert!(
+        !cut.status.success(),
+        "{}",
+        conversion_host_cli::stderr(&cut)
+    );
+    for pinned in [Pinned::V025, Pinned::PreviousMain] {
+        assert!(!previous_binaries::start_refused(&pinned.binary(), &config).is_empty());
+    }
+    assert_converted(&convert(riffdbd, &config, &[], &[]));
+    let scratch = tempfile::tempdir().unwrap();
+    let report = conversion_host_cli::stdout(&convert(
+        riffdbd,
+        &config,
+        &[
+            std::ffi::OsStr::new("--dry-run"),
+            scratch.path().as_os_str(),
+        ],
+        &[],
+    ));
+    assert!(
+        report.contains("\"retirement\":\"") && !report.contains("\"retirement\":null"),
+        "{report}"
+    );
 }

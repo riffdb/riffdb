@@ -426,7 +426,8 @@ pub use maintenance::{
     ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1,
     CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
     ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,
-    ConversionPredecessorV1, ConversionStoreV1, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+    ConversionMarkerInventoryV1, ConversionOriginalMarkerV1, ConversionPredecessorV1,
+    ConversionStoreV1, ConvertedRecordsV1, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
     RedbArchiveFrames, RedbArchiveProjectionRebuild, RedbArchiveRepository,
     RedbArchiveRestoreStage, RedbBootstrapCandidate, RedbBootstrapCatalogSession,
     RedbBootstrapCustodyRead, RedbBootstrapMaterializationInput, RedbBootstrapMaterializer,
@@ -438,7 +439,7 @@ pub use maintenance::{
     RedbPublishedBootstrapCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
     RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedBootstrapCandidate,
     RedbValidatedPrivateArchiveRestore, RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
-    conversion_dry_run_required_bytes,
+    conversion_dry_run_required_bytes, conversion_v1_fence_marker, conversion_v2_marker,
 };
 pub use maintenance::{
     PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,

@@ -19,14 +19,21 @@
 //!    validation, the legacy-controls commitment, the hold observation and the
 //!    promotion receipt join.
 //!
-//! The marker floor and the cut that follow are not registered yet, so the
-//! run reports the conversion as `prepared` and changes no marker. A dry run
-//! does all of this on a copy in a scratch directory and deletes it.
+//! 4. raises the marker floor (decision 10 (iv), decision 13): the original
+//!    markers saved atomically, the v1 fence, then the final v2 marker;
+//! 5. commits the one cut (decision 11), deletes the saved markers, converts
+//!    the saga rows and deletes the `.sagalog` (decision 10 (v));
+//! 6. validates everything at and above the cut anchor (decision 10 (vi)).
+//!
+//! A rerun that finds raised markers on a catalog V2 store restores the
+//! saved markers in reverse order and repeats from intake; on a converted
+//! store it repeats the post-cut steps, each idempotent. A dry run does all
+//! of this on a copy in a scratch directory and deletes it.
 use super::*;
 use riffdb_storage_api::{AlphaFormatEpoch, DurableFormatWriter, StorageError, StorageErrorKind};
 use riffdb_storage_redb::{
     ConversionArchiveV1, ConversionCatalogV1, ConversionDryRunRefusalV1, ConversionIntakeRefusalV1,
-    ConversionPredecessorV1, ConversionStoreV1,
+    ConversionMarkerInventoryV1, ConversionPredecessorV1, ConversionStoreV1, ConvertedRecordsV1,
 };
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -198,9 +205,13 @@ fn catalog_token(catalog: ConversionCatalogV1) -> &'static str {
     }
 }
 
-/// What a completed intake, preparation and validation established.
+/// What a completed run established: the predecessor its intake validated,
+/// when this run validated one, and whether the store is now converted.
 struct Prepared {
     predecessor: Option<ConversionPredecessorV1>,
+    converted: bool,
+    saga_rows: u64,
+    records: Option<ConvertedRecordsV1>,
 }
 
 impl Run<'_> {
@@ -209,14 +220,6 @@ impl Run<'_> {
         &mut self,
         inventory: FormatInventory,
     ) -> Result<String, ConversionStop> {
-        let Some(predecessor) = predecessor(inventory) else {
-            return Err(self.refused(
-                "format",
-                FOREIGN_FORMAT,
-                Some(inventory),
-                RefusedStore::Unchanged,
-            ));
-        };
         let owner: &RedbMaintenanceStorage = self.owner;
         let Some(scratch) = self.options.dry_run.as_deref() else {
             let store = owner.conversion_store().map_err(|_| {
@@ -227,12 +230,28 @@ impl Run<'_> {
                     RefusedStore::Unchanged,
                 )
             })?;
-            let prepared = self.prepare(&store, predecessor, inventory)?;
+            let prepared = self.run_on(&store, inventory)?;
             return Ok(match prepared.predecessor {
-                None => report(self.alias, "none", &[]),
-                Some(_) => report(self.alias, "none", &[(CATALOG_CONVERSION, "prepared")]),
+                None if !prepared.converted => report(self.alias, "none", &[]),
+                _ => report(self.alias, "raised", &[(CATALOG_CONVERSION, "converted")]),
             });
         };
+        if predecessor(inventory).is_none()
+            && !matches!(
+                self.owner
+                    .conversion_store()
+                    .and_then(|store| store.conversion_marker_inventory()),
+                Ok(ConversionMarkerInventoryV1::PartlyRaised(_)
+                    | ConversionMarkerInventoryV1::Raised(_))
+            )
+        {
+            return Err(self.refused(
+                "format",
+                FOREIGN_FORMAT,
+                Some(inventory),
+                RefusedStore::Unchanged,
+            ));
+        }
         let copy = match owner.begin_conversion_dry_run(scratch, scratch_limit()) {
             Ok(Ok(copy)) => copy,
             Ok(Err(refusal)) => {
@@ -270,7 +289,7 @@ impl Run<'_> {
         edge("copied");
         let copied = copy.store_bytes();
         let outcome = self
-            .prepare(&copy, predecessor, inventory)
+            .run_on(&copy, inventory)
             .map(|prepared| (prepared, copy.store_bytes()));
         // A scratch filesystem that ran short during recovery, hydration or
         // any later step fails the dry run with the refusal its space check
@@ -312,12 +331,7 @@ impl Run<'_> {
                 fault: ConversionFault::new("unavailable"),
             });
         };
-        Ok(dry_run_report(
-            self.alias,
-            prepared.predecessor,
-            copied,
-            final_bytes,
-        ))
+        Ok(dry_run_report(self.alias, &prepared, copied, final_bytes))
     }
 
     fn prepare(
@@ -356,7 +370,12 @@ impl Run<'_> {
         }
         if intake.catalog == ConversionCatalogV1::V3 {
             // Created under catalog V3: there is nothing to convert.
-            return Ok(Prepared { predecessor: None });
+            return Ok(Prepared {
+                predecessor: None,
+                converted: false,
+                saga_rows: 0,
+                records: None,
+            });
         }
         edge("assessed");
         let unprepared = |phase, error: StorageError| ConversionStop::Unprepared {
@@ -387,7 +406,152 @@ impl Run<'_> {
         edge("validated");
         Ok(Prepared {
             predecessor: Some(validated),
+            converted: false,
+            saga_rows: 0,
+            records: None,
         })
+    }
+
+    /// The whole conversion on `store`, the held store or a dry run's copy,
+    /// from whichever inventory decision 13 lets a run or rerun find.
+    fn run_on(
+        &self,
+        store: &ConversionStoreV1<'_>,
+        inventory: FormatInventory,
+    ) -> Result<Prepared, ConversionStop> {
+        let unprepared = |phase, error: StorageError| ConversionStop::Unprepared {
+            alias: self.alias.clone(),
+            phase,
+            fault: fault(&error),
+        };
+        let foreign = || {
+            self.refused(
+                "format",
+                FOREIGN_FORMAT,
+                Some(inventory),
+                RefusedStore::Unchanged,
+            )
+        };
+        let mut inventory = inventory;
+        match store.conversion_marker_inventory() {
+            Ok(ConversionMarkerInventoryV1::Original(_)) => {}
+            Ok(
+                found @ (ConversionMarkerInventoryV1::PartlyRaised(_)
+                | ConversionMarkerInventoryV1::Raised(_)),
+            ) => {
+                let catalog = store
+                    .conversion_catalog()
+                    .map_err(|error| unprepared("marker", error))?;
+                match (catalog, found) {
+                    (ConversionCatalogV1::V3, ConversionMarkerInventoryV1::Raised(_)) => {
+                        return self.after_cut(store, None);
+                    }
+                    (ConversionCatalogV1::V2, found)
+                        if found != ConversionMarkerInventoryV1::Raised(None) =>
+                    {
+                        // Decision 10 (iv): a rerun on a catalog V2 store
+                        // restores the saved markers and repeats (i) to (iii).
+                        store
+                            .restore_conversion_marker(&edge)
+                            .map_err(|error| unprepared("marker_restore", error))?;
+                        edge("restored");
+                        inventory = decide_inventory(store.database_path()).map_err(|refusal| {
+                            self.refused("format", refusal, None, RefusedStore::Unchanged)
+                        })?;
+                    }
+                    _ => return Err(foreign()),
+                }
+            }
+            Ok(_) => return Err(foreign()),
+            Err(error) => return Err(unprepared("marker", error)),
+        }
+        let Some(predecessor) = predecessor(inventory) else {
+            return Err(foreign());
+        };
+        let prepared = self.prepare(store, predecessor, inventory)?;
+        let Some(validated) = prepared.predecessor else {
+            return Ok(prepared);
+        };
+        // Decision 10 (iv): the marker floor, after every step that may still
+        // refuse with the store unchanged.
+        if let Err(error) = store.raise_conversion_marker(&edge) {
+            let restored = store.restore_conversion_marker(&edge).is_ok();
+            return Err(self.interrupted("marker", CATALOG_CONVERSION, fault(&error), restored));
+        }
+        // Decision 11: the one cut. A failure before it commits restores the
+        // markers; no row has changed.
+        if let Err(error) = store.commit_conversion_cut(&validated, &edge) {
+            let restored = store.conversion_catalog().ok() == Some(ConversionCatalogV1::V2)
+                && store.restore_conversion_marker(&edge).is_ok();
+            return Err(self.interrupted("cut", CATALOG_CONVERSION, fault(&error), restored));
+        }
+        self.after_cut(store, Some(validated))
+    }
+
+    /// Decision 10 (iv) to (vi) after the cut, each step idempotent: the
+    /// saved markers deleted, the saga rows converted and the `.sagalog`
+    /// deleted, then the complete validation at and above the anchor.
+    fn after_cut(
+        &self,
+        store: &ConversionStoreV1<'_>,
+        predecessor: Option<ConversionPredecessorV1>,
+    ) -> Result<Prepared, ConversionStop> {
+        // The cut has committed: a failure leaves a partly converted store
+        // that only a rerun of this binary completes.
+        let unprepared = |phase, error: StorageError| {
+            self.interrupted(phase, CATALOG_CONVERSION, fault(&error), false)
+        };
+        store
+            .remove_saved_original_marker()
+            .map_err(|error| unprepared("marker", error))?;
+        edge("original-removed");
+        let saga_rows = store
+            .convert_sagas_after_cut(&edge)
+            .map_err(|error| unprepared("sagas", error))?;
+        store
+            .validate_converted(self.inputs.clone(), Arc::new(AtomicBool::new(false)))
+            .map_err(|error| unprepared("validate_converted", error))?;
+        edge("converted-validated");
+        // Decision 12: the retirement, after (vi), with the receipt join
+        // repeated against the maintenance store.
+        match store
+            .retire_converted_promotion(self.options.accept_missing_promotion_receipt)
+            .map_err(|error| unprepared("promotion_retirement", error))?
+        {
+            Ok(_) => edge("promotion-retired"),
+            Err(refusal) => {
+                return Err(self.refused(
+                    "promotion_retirement",
+                    post_cut_refusal(refusal),
+                    None,
+                    RefusedStore::CutCommitted,
+                ));
+            }
+        }
+        let records = store
+            .converted_records()
+            .map_err(|error| unprepared("records", error))?;
+        Ok(Prepared {
+            predecessor,
+            converted: true,
+            saga_rows,
+            records: Some(records),
+        })
+    }
+}
+
+/// Decision 10's post-cut receipt refusals: once the cut has committed the
+/// old binary no longer opens the store, so its backup is the remedy.
+fn post_cut_refusal(refusal: ConversionIntakeRefusalV1) -> ConversionRefusal {
+    match refusal {
+        ConversionIntakeRefusalV1::PromotionReceiptMissing => ConversionRefusal::new(
+            "promotion_receipt_missing",
+            "the committed promotion's receipt is gone from the maintenance store; rerun with --accept-missing-promotion-receipt to record its loss, or restore the verified backup taken with the old binary before the conversion",
+        ),
+        _ => ConversionRefusal::new(
+            "promotion_receipt_contradicts",
+            "the maintenance store's promotion receipt contradicts the committed promotion; restore the verified backup taken with the old binary before the conversion, with the backup root that belongs to it",
+        ),
     }
 }
 
@@ -396,28 +560,52 @@ const STORE_UNREADABLE: ConversionRefusal = ConversionRefusal::new(
     "the store could not be read under the exclusive owner; start it with the binary that wrote it, stop it and run the conversion again",
 );
 
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+}
+
+/// Decision 9's report: the outcome, the sizes, the counts and the exact
+/// records the real run writes, which the copy's run wrote byte for byte.
 fn dry_run_report(
     alias: &DatabaseAlias,
-    predecessor: Option<ConversionPredecessorV1>,
+    prepared: &Prepared,
     copied_bytes: u64,
     final_bytes: u64,
 ) -> String {
-    let Some(predecessor) = predecessor else {
+    let Some(records) = prepared.records.as_ref() else {
         return format!(
             "{{\"schema\":\"{DRY_RUN_REPORT_SCHEMA}\",\"database_alias\":\"{}\",\"catalog\":\"v3\",\"outcome\":\"nothing_to_convert\",\"copied_bytes\":{copied_bytes},\"final_bytes\":{final_bytes}}}",
             alias.as_str()
         );
     };
-    let promotion = match predecessor.promotion_receipt_joined {
-        None => "none",
-        Some(true) => "joined",
-        Some(false) => "accepted_missing",
+    let predecessor = match &prepared.predecessor {
+        None => String::from("\"catalog\":\"v3\""),
+        Some(predecessor) => format!(
+            "\"catalog\":\"{}\",\"legacy_control_count\":{},\"retired_registrations\":{},\"promotion_receipt\":\"{}\"",
+            catalog_token(predecessor.catalog),
+            predecessor.legacy_control_count,
+            predecessor.retired_policies,
+            match predecessor.promotion_receipt_joined {
+                None => "none",
+                Some(true) => "joined",
+                Some(false) => "accepted_missing",
+            },
+        ),
     };
+    let retirement = records
+        .retirement
+        .as_deref()
+        .map_or_else(|| String::from("null"), |row| format!("\"{}\"", hex(row)));
     format!(
-        "{{\"schema\":\"{DRY_RUN_REPORT_SCHEMA}\",\"database_alias\":\"{}\",\"catalog\":\"{}\",\"outcome\":\"prepared\",\"copied_bytes\":{copied_bytes},\"final_bytes\":{final_bytes},\"legacy_control_count\":{},\"retired_registrations\":{},\"promotion_receipt\":\"{promotion}\"}}",
+        "{{\"schema\":\"{DRY_RUN_REPORT_SCHEMA}\",\"database_alias\":\"{}\",\"outcome\":\"converted\",\"copied_bytes\":{copied_bytes},\"final_bytes\":{final_bytes},{predecessor},\"saga_rows\":{},\"cut_receipt\":\"{}\",\"retirement\":{retirement}}}",
         alias.as_str(),
-        catalog_token(predecessor.catalog),
-        predecessor.legacy_control_count,
-        predecessor.retired_policies,
+        prepared.saga_rows,
+        hex(&records.cut_receipt),
     )
 }

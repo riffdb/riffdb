@@ -8,7 +8,7 @@
 //! `tests/storage_recovery/online_migration_cutover_matrix.rs`.
 // req: CVT-006
 use super::conversion_host_cli::{
-    assert_prepared, assert_refused, assert_same_bytes, convert, repaired_logical_content,
+    assert_converted, assert_refused, assert_same_bytes, convert, repaired_logical_content,
     snapshot, stderr, stdout,
 };
 use super::previous_binaries::{Pinned, bootstrap_administrator};
@@ -197,10 +197,10 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
     stop(&mut primary);
     let report = dry_run(&fixture.config("primary"), &[]);
     assert!(report.contains("\"retired_registrations\":1,"), "{report}");
-    assert_prepared(&host(&fixture.config("primary"), &[]));
+    assert_converted(&host(&fixture.config("primary"), &[]));
 }
 
-// req: REP-005, REC-001
+// req: REP-005, REC-001, PRT-006, PRT-007
 /// A registered follower attached and its primary was fenced, all by the
 /// pinned previous main build; the follower's public live promotion was
 /// interrupted once its attempt was durable, and the host refuses that store
@@ -213,7 +213,9 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
 /// open (`ADR-0384` decision 8): the host refuses the fenced primary as fenced, and the dry run joins the promoted store's record to the
 /// succeeded receipt. With the receipt gone the host refuses it as missing
 /// unless the operator accepts that with `--accept-missing-promotion-receipt`,
-/// and then prepares it. No refusal changes logical content or any other file.
+/// and then converts it, retiring the promotion after the cut as the dry run
+/// predicted (`ADR-0384` decision 12); the joined dry run retires it too.
+/// No refusal changes logical content or any other file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
     use riffdb_client_rust::BearerCredential;
@@ -435,6 +437,8 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
         report.contains("\"promotion_receipt\":\"joined\""),
         "{report}"
     );
+    // PRT-006: the copy's run retires the joined promotion after the cut.
+    assert!(!report.contains("\"retirement\":null"), "{report}");
 
     let mut removed = 0;
     for entry in fs::read_dir(&receipts).unwrap() {
@@ -462,7 +466,28 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
         report.contains("\"promotion_receipt\":\"accepted_missing\""),
         "{report}"
     );
-    assert_prepared(&host(&fixture.config("follower"), &[accept]));
+    let retirement = |report: &str| {
+        report
+            .split("\"retirement\":")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .unwrap()
+            .to_owned()
+    };
+    let predicted = retirement(&report);
+    assert_ne!(predicted, "null", "{report}");
+    // PRT-007: the real run retires the promotion as the dry run predicted,
+    // and a rerun of the converted store, which no longer needs the
+    // acceptance, finds the same retirement and changes nothing.
+    assert_converted(&host(&fixture.config("follower"), &[accept]));
+    let follower = fixture.database("follower");
+    let converted = repaired_logical_content(&follower);
+    assert_converted(&host(&fixture.config("follower"), &[]));
+    assert_eq!(
+        retirement(&dry_run(&fixture.config("follower"), &[])),
+        predicted
+    );
+    assert!(converted == repaired_logical_content(&follower));
 }
 
 // req: REC-001
@@ -569,7 +594,7 @@ async fn an_open_maintenance_receipt_left_by_a_crash_is_refused() {
     );
     drop(client);
     stop(&mut primary);
-    assert_prepared(&host(&fixture.config("primary"), &[]));
+    assert_converted(&host(&fixture.config("primary"), &[]));
 }
 
 // req: CVT-006
@@ -678,8 +703,8 @@ async fn a_drained_archive_is_not_refused() {
     stop(&mut collecting);
     assert!(archive.join("CURRENT").exists());
     let report = dry_run(&config, &[]);
-    assert!(report.contains("\"outcome\":\"prepared\""), "{report}");
-    assert_prepared(&host(&config, &[]));
+    assert!(report.contains("\"outcome\":\"converted\""), "{report}");
+    assert_converted(&host(&config, &[]));
 }
 
 // req: CVT-006, PRJ-004
@@ -774,7 +799,7 @@ async fn a_lagging_derived_provider_is_refused_until_it_catches_up() {
             &[OsStr::new("--dry-run"), scratch.path().as_os_str()],
         );
         if output.status.success() {
-            assert_prepared(&host(&config, &[]));
+            assert_converted(&host(&config, &[]));
             return;
         }
         assert_refused(&output, "intake", reason);
@@ -984,5 +1009,5 @@ async fn a_lagging_projection_is_refused_until_it_is_detached() {
         .output()
         .unwrap();
     assert!(detached.status.success(), "{}", stderr(&detached));
-    assert_prepared(&host(&config, &[]));
+    assert_converted(&host(&config, &[]));
 }

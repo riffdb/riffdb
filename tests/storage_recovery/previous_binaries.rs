@@ -336,6 +336,63 @@ pub(crate) async fn bootstrap(client: &mut RiffDbClient, scratch: &Path) -> Oper
     operator
 }
 
+/// Bootstraps the first capability over the public API with every command and
+/// saga of `source`, and deploys `source`, as an operator of the binary that
+/// serves `client` would.
+pub(crate) async fn bootstrap_contract(
+    client: &mut RiffDbClient,
+    scratch: &Path,
+    source: &str,
+) -> Operator {
+    use v1::capability_permission::Permission;
+    let compiled = riffdb_contract_compiler::compile_contract_source(source).unwrap();
+    let lineage = compiled.lineage().as_str().to_owned();
+    // In the canonical permission order the grant validation requires.
+    let permissions = [
+        Permission::ReadContract(v1::Unit {}),
+        Permission::DeployContract(v1::Unit {}),
+    ]
+    .into_iter()
+    .chain(compiled.commands().iter().map(|command| {
+        Permission::InvokeCommand(v1::LineageScopedStableId {
+            contract_lineage: lineage.clone(),
+            stable_id: command.command_id().get(),
+        })
+    }))
+    .chain([Permission::AdministerCapabilities(v1::Unit {})])
+    .chain(compiled.schema().saga_plans().iter().map(|saga| {
+        Permission::ExecuteSaga(v1::SagaPermission {
+            contract_lineage: lineage.clone(),
+            saga_name: saga.name().to_owned(),
+        })
+    }))
+    .collect();
+    let operator = bootstrap_capability(
+        client,
+        scratch,
+        "conversion-saga-operator",
+        "replication-process-test",
+        permissions,
+        Vec::new(),
+    )
+    .await;
+    client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id(),
+                source: source.to_owned(),
+                expected_active_version: None,
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: Vec::new(),
+                retire_serving_versions_before: None,
+            },
+            &operator.metadata,
+        )
+        .await
+        .expect("deploy the contract");
+    operator
+}
+
 /// Bootstraps the first capability over the public API, as an administrator
 /// of the binary that serves `client` would: administers capabilities and
 /// deploys, reads contracts, health and statistics, for `audience`. Deploys

@@ -44,7 +44,7 @@ const FIXTURE_FILES: [&str; 5] = [FENCE, A_PLAN, A_LEDGER, B_PLAN, B_LEDGER];
 const NOTHING_TO_CONVERT: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[]}";
 const CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"converted\"},{\"name\":\"fixture-b\",\"outcome\":\"converted\"}]}";
 const ALREADY_CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"already_raised\",\"conversions\":[{\"name\":\"fixture-a\",\"outcome\":\"already_converted\"},{\"name\":\"fixture-b\",\"outcome\":\"already_converted\"}]}";
-const PREPARED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"none\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"prepared\"}]}";
+const CATALOG_CONVERTED: &str = "{\"schema\":\"riffdbd-storage-conversion/v1\",\"database_alias\":\"default\",\"marker\":\"raised\",\"conversions\":[{\"name\":\"catalog-v3\",\"outcome\":\"converted\"}]}";
 const UNCHANGED: &str = "the store was not changed";
 const RESTORED: &str = "the original marker was restored";
 const PARTLY: &str = "an earlier run already partly converted the store";
@@ -385,16 +385,15 @@ fn conversion_host_refuses_a_live_or_foreign_store_without_changing_a_byte() {
     fs::write(&marker, &marker_bytes).unwrap();
     assert_eq!(snapshot(&root), original);
 
-    // The production registry runs the catalog conversion's intake,
-    // preparation and predecessor validation (ADR-0384 decisions 7 to 10
-    // (iii), WP-969): a catalog V2 store is made journal-free under its
-    // unchanged marker and reported prepared; a catalog V3 store has nothing
-    // to convert. The configuration is resolved as a start resolves it, from
+    // The production registry runs the whole catalog conversion (ADR-0384
+    // decisions 7 to 13, WP-969 and WP-976): a catalog V2 store is converted
+    // under the final marker pair; a catalog V3 store has nothing to
+    // convert. The configuration is resolved as a start resolves it, from
     // the environment when no flag names it.
     let expected = if cfg!(riffdb_catalog_v3_leg) {
         NOTHING_TO_CONVERT
     } else {
-        PREPARED
+        CATALOG_CONVERTED
     };
     assert_converted(&host(RIFFDBD, "default", &config, &[]), expected);
     let config_path = fixture.config("primary");
@@ -405,11 +404,19 @@ fn conversion_host_refuses_a_live_or_foreign_store_without_changing_a_byte() {
         &[("RIFFDB_CONFIG", config_path.to_str().unwrap())],
     );
     assert_converted(&output, expected);
-    assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
-
-    // The store still starts as it did.
-    let mut process = fixture.start("primary", None);
-    stop(&mut process);
+    if cfg!(riffdb_catalog_v3_leg) {
+        assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+        // The store still starts as it did.
+        let mut process = fixture.start("primary", None);
+        stop(&mut process);
+    } else {
+        // The converted store carries the final v2 marker, which no binary
+        // before the release switch opens (`ADR-0384` decision 13).
+        assert_eq!(
+            fs::read(&marker).unwrap(),
+            riffdb_storage_redb::conversion_v2_marker()
+        );
+    }
 }
 
 // req: PRT-008, REC-001, REC-004, STO-012

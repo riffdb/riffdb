@@ -82,9 +82,11 @@ mod retained_publication;
 pub use store::{
     CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
     ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,
-    ConversionPredecessorV1, ConversionStoreV1, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
+    ConversionMarkerInventoryV1, ConversionOriginalMarkerV1, ConversionPredecessorV1,
+    ConversionStoreV1, ConvertedRecordsV1, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
     RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
-    RedbMigrationDiskReservation, conversion_dry_run_required_bytes,
+    RedbMigrationDiskReservation, conversion_dry_run_required_bytes, conversion_v1_fence_marker,
+    conversion_v2_marker,
 };
 pub use store::{
     PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,

@@ -251,9 +251,11 @@ or failure restores the original marker, so the previous binary opens the
 store again. After that, every step is idempotent and the same command
 completes the conversion.
 
-**This build registers the first half of the catalog conversion**: its
-intake, preparation and predecessor validation, and no marker change or cut
-yet. It accepts a store
+**This build registers the catalog conversion up to and including its
+post-cut steps.** It runs the intake, preparation, predecessor validation,
+the marker change, the catalog cut, the saga-row conversion, validation of
+the converted store and the promotion retirement. It does not yet delete the
+history below the cut or write the completion fact. It accepts a store
 written by v0.2.5 (epoch 1, writer 5) or by a main build (epoch 2, writer 1
 or 2). It refuses every other inventory, including epoch 2 writer 3, as
 `foreign_format` before opening the engine. Under the owner it then:
@@ -272,18 +274,38 @@ or 2). It refuses every other inventory, including epoch 2 writer 3, as
    - removes the sealed journal extents, then the locator snapshot, then the
      active and working journal files (the `.sagalog` stays);
    - syncs the directory;
-3. completely validates the predecessor.
+3. completely validates the predecessor;
+4. saves the original marker bytes to `<db>.riffdb-format-original`, written
+   atomically. It then writes the v1 fence marker (epoch 2, writer 4),
+   followed by the v2 marker (epoch 2, writer 4, minimum reader 4);
+5. commits the catalog cut in one transaction. The cut records the
+   `V2ToV3` fact, installs the catalog V3 roots and removes the validated
+   `Retired` follower registrations. It then deletes the saved original
+   marker file;
+6. rewrites every saga row in the V2 layout, pinning each committed step to
+   the capability that ran it, or listing it as underivable when no evidence
+   names one. It then deletes any `.sagalog`;
+7. validates the converted store at and above the cut. A promoted store's
+   promotion is then retired, with its receipt joined, or recorded as absent
+   under `--accept-missing-promotion-receipt`.
 
-Each prepared state is one the binary that wrote the store still opens and
-serves. The run then prints:
+Each state up to step 3 is one the binary that wrote the store still opens
+and serves. From step 4 on, no earlier binary opens the store, and neither
+does this release's daemon. The run then prints:
 
 ```text
-{"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"none","conversions":[{"name":"catalog-v3","outcome":"prepared"}]}
+{"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"raised","conversions":[{"name":"catalog-v3","outcome":"converted"}]}
 ```
 
-The store is still the predecessor's catalog. Rerunning repeats the three
-steps. A store created under catalog V3 has nothing to convert and gets
-`"conversions":[]`. The release daemon itself still refuses a v0.2.5 store.
+A failure or rerun refusal before the cut restores the saved original
+markers in reverse order and deletes the saved file. After the cut, a rerun
+repeats steps 6 and 7, skipping rows already converted, and never allocates
+twice. After the cut, a promotion receipt that has vanished or contradicts
+the store is refused as `promotion_receipt_missing` or
+`promotion_receipt_contradicts`. The refusal states that the cut has
+committed and that the backup taken with the old binary is the only way
+back. A store created under catalog V3 has nothing to convert and gets
+`"conversions":[]`.
 
 Two host flags may follow the alias, before the start arguments:
 
@@ -293,9 +315,14 @@ Two host flags may follow the alias, before the start arguments:
   `riffdbd-storage-conversion-dry-run/v1` line and deletes the copy:
   - It holds the original's owner throughout and never opens the original's
     engine.
-  - The line reports the catalog, the copied and final bytes, the
-    legacy-control and retired-registration counts, and the promotion
-    receipt join.
+  - It runs every step, the cut included, on the copy. It writes nothing to
+    the backup root.
+  - The line reports the outcome and the catalog. It also reports the
+    copied and final bytes, the legacy-control, retired-registration and
+    saga-row counts, and the promotion receipt join. It ends with the
+    predicted cut receipt and retirement record as hex (`null` when the
+    store has no promotion to retire). A real run on the same store writes
+    the same records, byte for byte.
   - It refuses a scratch directory that is missing, inside the data
     directory or not empty.
   - It refuses a filesystem with less than the copied bytes plus one more
@@ -348,7 +375,9 @@ line. An invalid invocation (`--convert-storage` without an alias, a host flag
 given twice or after the start arguments, or `--dry-run` without a
 directory) exits with status 2. A stop during preparation or validation reads
 `... phase=prepare|validate conversion=catalog-v3 class=<class>; no marker was
-changed ...`, and the same command completes it.
+changed ...`, and the same command completes it. A stop from the marker
+change on reads `... the store is partly converted: run the same command
+again to complete it`, and names its phase, for example `validate_converted`.
 
 Run the host only while every daemon of the node is stopped. A daemon that
 is starting reconciles a pending follower attachment intent (reading the
@@ -376,8 +405,8 @@ When operational logging cannot start, the same refusal is the plain line
 remedy=convert_storage: stop the node and rerun the offline storage conversion:
 riffdbd --convert-storage <ALIAS>`. Neither names a path, alias or stored value.
 Rerun the conversion above for that database alias. A catalog V2
-store keeps its V1 saga rows unchanged. The saga conversion that rewrites V1
-rows and folds the `.sagalog` is not registered in this release.
+store keeps its V1 saga rows until the conversion's cut has committed. The
+conversion's step 6 then rewrites them and deletes the `.sagalog`.
 
 ### Offline Backup-Bound Upgrade Procedure
 

@@ -464,6 +464,9 @@ enum RefusedStore {
     /// unchanged markers and logical content, and the recovered store was
     /// refused; its writer still serves it.
     PreparedOnly,
+    /// The catalog cut has committed, by this run or an earlier one, and no
+    /// earlier binary opens the store; the post-cut step was refused.
+    CutCommitted,
 }
 
 /// Why a run ended without completing.
@@ -547,6 +550,9 @@ impl fmt::Display for ConversionStop {
                     }
                     RefusedStore::MarkerLeftRaised => {
                         "this run changed nothing; an earlier run raised the conversion marker and whether a conversion had committed is not known, because its progress could not be read, so the marker was left raised and only a rerun of this binary completes the conversion"
+                    }
+                    RefusedStore::CutCommitted => {
+                        "the catalog cut has committed and no earlier binary opens the store; only a rerun of this binary completes the conversion, and the verified backup taken with the old binary before the conversion is the only way back"
                     }
                 })
             }
