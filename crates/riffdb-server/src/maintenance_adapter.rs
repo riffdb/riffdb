@@ -620,7 +620,8 @@ impl MaintenanceController {
     ) -> Arc<dyn riffdb_service::PromotionReceiptLossAcknowledgementPort> {
         let controller = self.clone();
         Arc::new(ServerPromotionReceiptLossAcknowledgement {
-            acknowledge: driver.executor(move |()| acknowledge_promotion_receipt_loss(&controller)),
+            acknowledge: driver
+                .executor(move |mode| acknowledge_promotion_receipt_loss(&controller, mode)),
         })
     }
 
@@ -812,7 +813,7 @@ type ContractMigrationLineageResolution = Option<(
 
 struct ServerPromotionReceiptLossAcknowledgement {
     acknowledge: BlockingPortExecutor<
-        (),
+        riffdb_service::PromotionReceiptLossAcknowledgementMode,
         riffdb_service::AcknowledgePromotionReceiptLossResult,
         riffdb_service::PromotionReceiptLossAcknowledgementPortError,
     >,
@@ -837,41 +838,48 @@ impl fmt::Debug for ServerPromotionReceiptLossAcknowledgement {
     }
 }
 
-/// Writes the acknowledgement on the installed owner under its exclusive
-/// slot lock. The owner re-takes its retired ledger join first: a busy owner
-/// or unavailable storage is retryable, and a ledger that cannot be joined
-/// (a contradictory or unresolved receipt, or failed custody) is the typed
-/// refusal, with nothing written and readiness and the finding unchanged.
+/// Runs the acknowledgement on the installed owner under its exclusive slot
+/// lock. The owner re-takes its retired ledger join first: a busy owner or
+/// unavailable storage is retryable with nothing written; a ledger that
+/// cannot be joined (a contradictory or unresolved receipt, or failed
+/// custody) is the typed refusal, with nothing written and readiness and the
+/// finding unchanged; and a failure after the record was renamed into place
+/// is an unknown outcome. A replay never writes.
 fn acknowledge_promotion_receipt_loss(
     controller: &MaintenanceController,
+    mode: riffdb_service::PromotionReceiptLossAcknowledgementMode,
 ) -> Result<
     riffdb_service::AcknowledgePromotionReceiptLossResult,
     riffdb_service::PromotionReceiptLossAcknowledgementPortError,
 > {
     use riffdb_service::{
         AcknowledgePromotionReceiptLossResult as Outcome,
+        PromotionReceiptLossAcknowledgementMode as Mode,
         PromotionReceiptLossAcknowledgementPortError as PortError,
     };
-    use riffdb_storage_redb::PromotionReceiptLossAcknowledgementV1 as Stored;
+    use riffdb_storage_redb::{
+        PromotionReceiptLossAcknowledgementFailureV1 as Failure,
+        PromotionReceiptLossAcknowledgementModeV1 as StoredMode,
+        PromotionReceiptLossAcknowledgementV1 as Stored,
+    };
     let mut slot = controller
         .storage
         .try_write()
         .map_err(|_| PortError::Unavailable)?;
     let mut owner = slot.ordinary_mut().map_err(|_| PortError::Unavailable)?;
-    match owner.acknowledge_joined_promotion_receipt_loss() {
+    let mode = match mode {
+        Mode::Acknowledge => StoredMode::Acknowledge,
+        Mode::Replay => StoredMode::Replay,
+    };
+    match owner.acknowledge_joined_promotion_receipt_loss(mode) {
         Ok(Stored::Acknowledged) => Ok(Outcome::Acknowledged),
         Ok(Stored::AlreadyAcknowledged) => Ok(Outcome::AlreadyAcknowledged),
         Ok(Stored::ReceiptPresent) => Ok(Outcome::ReceiptPresent),
         Ok(Stored::NoRetiredPromotion) => Ok(Outcome::NoRetiredPromotion),
-        Err(error)
-            if matches!(
-                error.kind(),
-                StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown
-            ) =>
-        {
-            Err(PortError::Unavailable)
-        }
-        Err(_) => Ok(Outcome::RefusedLedgerConflict),
+        Ok(Stored::NotRecorded) => Err(PortError::NotRecorded),
+        Err(Failure::Unavailable) => Err(PortError::Unavailable),
+        Err(Failure::LedgerConflict) => Ok(Outcome::RefusedLedgerConflict),
+        Err(Failure::OutcomeUnknown) => Err(PortError::OutcomeUnknown),
     }
 }
 

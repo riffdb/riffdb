@@ -377,16 +377,21 @@ There are two ways to clear the finding:
   readiness and the standing finding stay exactly as they were. Correct the
   ledger and run the command again.
 
-  The command is idempotent: a retry with a new request ID after
-  `OutcomeUnknown` reports `already_acknowledged` when the first write
-  landed. `OutcomeUnknown` is returned, and audited as `OutcomeUncertain`,
-  whenever the primary may have accepted the write but cannot confirm it.
-  Reusing the request ID of an earlier acknowledgement is refused with
-  `StorageUnavailable` before anything runs, with no new audit row. Two
-  concurrent acknowledgements serialize on the primary's maintenance owner:
-  exactly one writes the record, and the other reports
-  `already_acknowledged`, or `StorageUnavailable` with nothing written when
-  the owner is busy, and can be retried.
+  The command is idempotent. `OutcomeUnknown` is returned, and audited as
+  `OutcomeUncertain`, whenever the primary may have written the record but
+  cannot confirm it, including a failure after the record was moved into
+  place. Retrying with the same request ID, after `OutcomeUnknown` or after
+  the primary restarted mid-request, replays that request: it writes
+  nothing, returns `acknowledged` when the record is present, and writes the
+  request's missing terminal audit row exactly once. A replay that finds no
+  record reports `StorageUnavailable` with nothing written, closing an
+  unfinished request's audit as `Failed`; run the command again with a new
+  request ID. A retry with a new request ID reports
+  `already_acknowledged` when the first write landed. Two concurrent
+  acknowledgements serialize on the primary's maintenance owner: exactly
+  one writes the record, and the other reports `already_acknowledged`, or
+  `StorageUnavailable` with nothing written when the owner is busy, and can
+  be retried.
 
 An acknowledgement binds the exact database identity, incarnation, epoch,
 catalog digest, and retirement control record of one promotion. Only a

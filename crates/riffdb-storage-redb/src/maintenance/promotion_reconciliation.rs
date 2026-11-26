@@ -168,12 +168,57 @@ pub enum PromotionReceiptLossAcknowledgementV1 {
     ReceiptPresent,
     /// The current lineage holds no retired promotion.
     NoRetiredPromotion,
+    /// A replay found the receipt still missing and no acknowledgement
+    /// recorded: the request it replays wrote nothing, and the replay writes
+    /// nothing either.
+    NotRecorded,
+}
+
+/// Whether a running server's acknowledgement may write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromotionReceiptLossAcknowledgementModeV1 {
+    /// A new request: write the acknowledgement when the receipt is missing.
+    Acknowledge,
+    /// A replayed request, whose own outcome may already be durable: re-join
+    /// and report what is recorded, never writing.
+    Replay,
+}
+
+/// Why a running server's acknowledgement has no result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromotionReceiptLossAcknowledgementFailureV1 {
+    /// Storage was temporarily unavailable before anything was renamed into
+    /// place: nothing was acknowledged, and a retry may succeed.
+    Unavailable,
+    /// The receipt ledger as it stands cannot be joined to the retired
+    /// promotion: it contradicts the retirement or fails custody. Nothing was
+    /// written.
+    LedgerConflict,
+    /// The acknowledgement was renamed into place but its durability or
+    /// custody could not be confirmed: it may be durable.
+    OutcomeUnknown,
+}
+
+impl PromotionReceiptLossAcknowledgementFailureV1 {
+    /// Classifies a re-join failure: a transient storage failure is
+    /// retryable, and any other refusal is a ledger conflict.
+    fn from_join(error: &StorageError) -> Self {
+        if matches!(
+            error.kind(),
+            StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown
+        ) {
+            Self::Unavailable
+        } else {
+            Self::LedgerConflict
+        }
+    }
 }
 
 /// The standing promotion-receipt finding of one maintenance owner
 /// (`ADR-0379` decision 11): the last retired ledger join it took, shared
-/// read-only with the running server's health. A refused join and a discovery
-/// of no retired promotion clear it. Constant size: one join per owner.
+/// read-only with the running server's health. Only a successful join or a
+/// discovery of no retired promotion replaces it; a refused join leaves it.
+/// Constant size: one join per owner.
 #[derive(Clone, Default)]
 pub struct PromotionReceiptFindingV1(Arc<std::sync::Mutex<Option<RetiredPromotionJoinV1>>>);
 
@@ -413,6 +458,7 @@ impl RedbMaintenanceStorage {
         retired: RetiredPromotionV1,
     ) -> Result<RetiredPromotionJoinV1, StorageError> {
         self.reconciled_promotion = None;
+        self.hit(RedbMaintenanceFailpoint::BeforeRetiredLedgerJoin, false)?;
         let control = &retired.control;
         let inventory = self.promotion_receipts()?;
         let present = inventory
@@ -481,24 +527,73 @@ impl RedbMaintenanceStorage {
     /// owner-only, so an exact restored receipt reports
     /// [`PromotionReceiptLossAcknowledgementV1::ReceiptPresent`]. A
     /// contradictory receipt, another unresolved attempt, a temporary or an
-    /// unsafe ledger refuses with nothing written and this owner's join,
-    /// finding and ledger custody unchanged; the next start applies the
-    /// contradictory-receipt rule. With no retired join held it reports
-    /// [`PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion`].
+    /// unsafe ledger refuses with
+    /// [`PromotionReceiptLossAcknowledgementFailureV1::LedgerConflict`],
+    /// nothing written and this owner's finding and ledger custody unchanged;
+    /// the next start applies the contradictory-receipt rule. With no retired
+    /// join held it reports
+    /// [`PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion`]. A
+    /// [`PromotionReceiptLossAcknowledgementModeV1::Replay`] never writes: it
+    /// reports a recorded acknowledgement as
+    /// [`PromotionReceiptLossAcknowledgementV1::Acknowledged`] and a missing
+    /// one as [`PromotionReceiptLossAcknowledgementV1::NotRecorded`].
     pub fn acknowledge_joined_promotion_receipt_loss(
         &mut self,
-    ) -> Result<PromotionReceiptLossAcknowledgementV1, StorageError> {
+        mode: PromotionReceiptLossAcknowledgementModeV1,
+    ) -> Result<PromotionReceiptLossAcknowledgementV1, PromotionReceiptLossAcknowledgementFailureV1>
+    {
         let Some(held) = self.promotion_receipt_finding.current() else {
             return Ok(PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion);
         };
-        let adopted = self.adopt_restored_promotion_directory()?;
-        match self.join_retired(held.promotion) {
-            Ok(joined) => self.acknowledge_joined(joined),
+        let adopted = self
+            .adopt_restored_promotion_directory()
+            .map_err(|error| PromotionReceiptLossAcknowledgementFailureV1::from_join(&error))?;
+        let joined = match self.join_retired(held.promotion) {
+            Ok(joined) => joined,
             Err(error) => {
                 if adopted {
                     self.release_adopted_promotion_directory();
                 }
-                Err(error)
+                return Err(PromotionReceiptLossAcknowledgementFailureV1::from_join(
+                    &error,
+                ));
+            }
+        };
+        match (joined.receipt, mode) {
+            (RetiredPromotionReceiptV1::Present, _) => {
+                Ok(PromotionReceiptLossAcknowledgementV1::ReceiptPresent)
+            }
+            (
+                RetiredPromotionReceiptV1::Acknowledged,
+                PromotionReceiptLossAcknowledgementModeV1::Acknowledge,
+            ) => Ok(PromotionReceiptLossAcknowledgementV1::AlreadyAcknowledged),
+            (
+                RetiredPromotionReceiptV1::Acknowledged,
+                PromotionReceiptLossAcknowledgementModeV1::Replay,
+            ) => Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged),
+            (
+                RetiredPromotionReceiptV1::Missing,
+                PromotionReceiptLossAcknowledgementModeV1::Replay,
+            ) => Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded),
+            (
+                RetiredPromotionReceiptV1::Missing,
+                PromotionReceiptLossAcknowledgementModeV1::Acknowledge,
+            ) => {
+                self.write_classified_receipt_loss_acknowledgement(joined.promotion.retirement())
+                    .map_err(|failure| match failure {
+                        AcknowledgementWriteFailure::NotWritten(_) => {
+                            PromotionReceiptLossAcknowledgementFailureV1::Unavailable
+                        }
+                        AcknowledgementWriteFailure::Uncertain(_) => {
+                            PromotionReceiptLossAcknowledgementFailureV1::OutcomeUnknown
+                        }
+                    })?;
+                self.promotion_receipt_finding
+                    .set(Some(RetiredPromotionJoinV1 {
+                        promotion: joined.promotion,
+                        receipt: RetiredPromotionReceiptV1::Acknowledged,
+                    }));
+                Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged)
             }
         }
     }

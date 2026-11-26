@@ -98,6 +98,8 @@ pub enum RedbMaintenanceFailpoint {
     AfterNativeIntentRemoval,
     /// After intent removal and receipts-directory synchronization.
     AfterNativeIntentDirectorySync,
+    BeforeRetiredLedgerJoin,
+    AfterAcknowledgementRename,
 }
 
 /// One redaction-safe observation from a maintenance test controller.

@@ -306,3 +306,120 @@ fn receipt_loss_acknowledgement_frame_round_trips_and_refuses_torn_or_foreign_fi
     std::fs::create_dir(acknowledgement(&scope)).unwrap();
     assert!(owner.receipt_loss_acknowledged(&retirement).is_err());
 }
+
+/// The running server's acknowledgement over a retired join whose receipt
+/// is missing.
+fn missing(
+    scope: &crate::test_path::ScopedDirectory,
+) -> (
+    RedbMaintenanceStorage,
+    StoredPromotionAdministrationV1,
+    StoredPromotionRetirementAdministrationV1,
+) {
+    let (mut owner, record, retirement) = retired(scope);
+    std::fs::remove_file(ledger_receipt(scope, &record)).unwrap();
+    owner.join_retired(promotion(&record, &retirement)).unwrap();
+    assert_eq!(
+        owner.promotion_receipt_finding().receipt(),
+        Some(RetiredPromotionReceiptV1::Missing)
+    );
+    (owner, record, retirement)
+}
+
+#[test]
+fn a_transient_rejoin_failure_keeps_the_join_and_the_finding() {
+    let scope = crate::test_path::ScopedDirectory::new("ack-transient-join");
+    let (mut owner, _, _) = missing(&scope);
+    owner.arm_promotion_test_controller(RedbMaintenanceTestController::return_at(
+        RedbMaintenanceFailpoint::BeforeRetiredLedgerJoin,
+    ));
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Acknowledge
+        ),
+        Err(PromotionReceiptLossAcknowledgementFailureV1::Unavailable)
+    );
+    assert!(!acknowledgement(&scope).exists(), "nothing was written");
+    assert!(
+        owner.reconcile().is_ok(),
+        "the earlier join still admits maintenance"
+    );
+    assert_eq!(
+        owner.promotion_receipt_finding().receipt(),
+        Some(RetiredPromotionReceiptV1::Missing),
+        "the finding survives"
+    );
+    // The failpoint fires once: the retry acknowledges.
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Acknowledge
+        ),
+        Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged)
+    );
+    assert_eq!(
+        owner.promotion_receipt_finding().receipt(),
+        Some(RetiredPromotionReceiptV1::Acknowledged)
+    );
+}
+
+#[test]
+fn a_failure_after_the_rename_is_an_unknown_outcome() {
+    let scope = crate::test_path::ScopedDirectory::new("ack-after-rename");
+    let (mut owner, _, _) = missing(&scope);
+    owner.arm_promotion_test_controller(RedbMaintenanceTestController::return_at(
+        RedbMaintenanceFailpoint::AfterAcknowledgementRename,
+    ));
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Acknowledge
+        ),
+        Err(PromotionReceiptLossAcknowledgementFailureV1::OutcomeUnknown),
+        "neither unavailable nor a ledger conflict: the record may be durable"
+    );
+    assert!(
+        acknowledgement(&scope).exists(),
+        "the record was renamed into place"
+    );
+    // A replay reports the record without writing; a new request finds it.
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Replay
+        ),
+        Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged)
+    );
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Acknowledge
+        ),
+        Ok(PromotionReceiptLossAcknowledgementV1::AlreadyAcknowledged)
+    );
+}
+
+#[test]
+fn a_replay_never_writes_and_a_ledger_conflict_keeps_the_finding() {
+    let scope = crate::test_path::ScopedDirectory::new("ack-replay-conflict");
+    let (mut owner, record, retirement) = missing(&scope);
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Replay
+        ),
+        Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded)
+    );
+    assert!(!acknowledgement(&scope).exists(), "a replay writes nothing");
+
+    // A ledger receipt that cannot be joined is a ledger conflict.
+    let _ = retirement;
+    std::fs::write(ledger_receipt(&scope, &record), b"not a receipt").unwrap();
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Acknowledge
+        ),
+        Err(PromotionReceiptLossAcknowledgementFailureV1::LedgerConflict)
+    );
+    assert!(!acknowledgement(&scope).exists());
+    assert_eq!(
+        owner.promotion_receipt_finding().receipt(),
+        Some(RetiredPromotionReceiptV1::Missing),
+        "a refusal leaves the finding"
+    );
+}

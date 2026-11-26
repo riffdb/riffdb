@@ -504,21 +504,82 @@ impl RedbMaintenanceStorage {
         &self,
         retirement: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
     ) -> Result<(), StorageError> {
-        self.verify_path_custody()?;
+        self.write_classified_receipt_loss_acknowledgement(retirement)
+            .map_err(AcknowledgementWriteFailure::into_error)
+    }
+
+    /// Writes the acknowledgement and says whether a failure can have left it
+    /// durable. Everything up to and including the rename leaves the final
+    /// name untouched on failure (a rename either happens or does not);
+    /// everything after it, the directory sync and the custody check, may
+    /// fail with the record already in place.
+    pub(in crate::maintenance) fn write_classified_receipt_loss_acknowledgement(
+        &self,
+        retirement: &riffdb_storage_api::StoredPromotionRetirementAdministrationV1,
+    ) -> Result<(), AcknowledgementWriteFailure> {
+        use AcknowledgementWriteFailure::{NotWritten, Uncertain};
+        self.verify_path_custody().map_err(NotWritten)?;
         let directory = &self.maintenance_directory_guard;
         let temporary = OsStr::new(RECEIPT_LOSS_ACKNOWLEDGEMENT_TEMP);
-        directory.remove_file_if_present(temporary)?;
-        let mut file = directory.create_new_file(temporary)?.into_std();
+        directory
+            .remove_file_if_present(temporary)
+            .map_err(NotWritten)?;
+        let mut file = directory
+            .create_new_file(temporary)
+            .map_err(NotWritten)?
+            .into_std();
         file.write_all(&encode_receipt_loss_acknowledgement(retirement))
-            .map_err(io_unavailable)?;
-        file.sync_all().map_err(io_unavailable)?;
-        if !directory.regular_file_matches(temporary, &file)? {
-            return Err(corrupt());
+            .map_err(|error| NotWritten(io_unavailable(error)))?;
+        file.sync_all()
+            .map_err(|error| NotWritten(io_unavailable(error)))?;
+        if !directory
+            .regular_file_matches(temporary, &file)
+            .map_err(NotWritten)?
+        {
+            return Err(NotWritten(corrupt()));
         }
-        directory.rename(temporary, OsStr::new(RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE))?;
-        directory.sync()?;
-        self.verify_path_custody()
+        directory
+            .rename(temporary, OsStr::new(RECEIPT_LOSS_ACKNOWLEDGEMENT_FILE))
+            .map_err(NotWritten)?;
+        self.hit(RedbMaintenanceFailpoint::AfterAcknowledgementRename, true)
+            .map_err(Uncertain)?;
+        acknowledgement_edge("renamed").map_err(Uncertain)?;
+        directory.sync().map_err(Uncertain)?;
+        acknowledgement_edge("synced").map_err(Uncertain)?;
+        self.verify_path_custody().map_err(Uncertain)
     }
+}
+
+/// A failed acknowledgement write, by whether the record can be durable.
+#[derive(Debug)]
+pub(in crate::maintenance) enum AcknowledgementWriteFailure {
+    /// Nothing was renamed into place.
+    NotWritten(StorageError),
+    /// The record was renamed into place and may be durable.
+    Uncertain(StorageError),
+}
+
+impl AcknowledgementWriteFailure {
+    fn into_error(self) -> StorageError {
+        match self {
+            Self::NotWritten(error) | Self::Uncertain(error) => error,
+        }
+    }
+}
+
+/// Test-only cuts after the acknowledgement's rename (`ADR-0379` decision 11):
+/// `fail-<edge>` fails there and `abort-<edge>` aborts the process there.
+fn acknowledgement_edge(_name: &str) -> Result<(), StorageError> {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Ok(edge) = std::env::var("RIFFDB_PROMOTION_ACKNOWLEDGEMENT_EDGE") {
+        if edge.strip_prefix("abort-") == Some(_name) {
+            crate::hooks::abort_without_core_dump();
+        }
+        if edge.strip_prefix("fail-") == Some(_name) {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+    }
+    Ok(())
 }
 
 fn canonical_request_id(text: &str) -> Result<RequestId, StorageError> {

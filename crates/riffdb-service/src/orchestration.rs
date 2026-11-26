@@ -68,6 +68,10 @@ pub(crate) struct BegunInvocation {
     audit_class: Option<AuditClass>,
     approval_id: Option<ApprovalId>,
     started: bool,
+    /// The request's `Started` row was already durable: this invocation
+    /// replays it, under the same row, and appends at most its missing
+    /// terminal row.
+    replayed: bool,
     deferred_start: AtomicBool,
     initial_authorization: Box<AuthorizedOperation>,
     /// Capability-view generation observed immediately *before* the begin evaluation.
@@ -77,6 +81,15 @@ pub(crate) struct BegunInvocation {
     /// revision-checked path for this invocation.
     policy_generation_at_begin: Option<u64>,
     lifecycle: Arc<OperationAuditLifecycle>,
+}
+
+/// What a begin does when the request's `Started` row is already durable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartConflict {
+    /// Refuse the request (the default for every operation).
+    Refuse,
+    /// Replay the request under its existing `Started` row.
+    Replay,
 }
 
 /// Retained audit authority after a one-use initial policy proof is consumed.
@@ -697,6 +710,34 @@ impl BegunInvocation {
     /// Returns the closed operation retained by this audit lifecycle.
     pub(crate) const fn operation(&self) -> ServiceOperationV1 {
         self.operation
+    }
+
+    /// Whether this invocation replays a request whose `Started` row was
+    /// already durable ([`RiffDbServiceInner::begin_replayable_invocation`]).
+    pub(crate) const fn replayed(&self) -> bool {
+        self.replayed
+    }
+
+    /// Appends a replayed request's terminal row. Storage admits it only while
+    /// the request's `Started` row is open, so it is written exactly once: a
+    /// conflict means the terminal row is already durable, which settles this
+    /// invocation with nothing written.
+    pub(crate) async fn finish_replay(
+        &self,
+        service: &RiffDbServiceInner,
+        context: &RequestContext,
+        phase: ServiceAuditPhaseV1,
+    ) -> Result<(), AuditAppendFailure> {
+        match self
+            .finish(service, context, phase, ServiceAuditLinkV1::None)
+            .await
+        {
+            Err(failure) if failure.cause() == AuditFailureCause::RequestConflict => {
+                self.lifecycle.force_terminal_settled_for_pre_admission();
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Borrows the initial proof only for preparation that precedes a capacity wait.
@@ -1642,8 +1683,38 @@ impl RiffDbServiceInner {
         targets: ServiceAuditTargetsV1,
         scope: AuditScope,
     ) -> ServiceResult<BegunInvocation> {
-        self.begin_invocation_with_start(context, request, targets, scope, false)
-            .await
+        self.begin_invocation_with_start(
+            context,
+            request,
+            targets,
+            scope,
+            false,
+            StartConflict::Refuse,
+        )
+        .await
+    }
+
+    /// Like [`Self::begin_invocation`], but a request whose `Started` row is
+    /// already durable is replayed under that row instead of refused: the
+    /// returned invocation reports [`BegunInvocation::replayed`], and its
+    /// [`BegunInvocation::finish_replay`] appends the terminal row only when
+    /// it is still missing. Only an operation whose effect is idempotent and
+    /// whose replay re-derives the recorded outcome may use it.
+    pub(crate) async fn begin_replayable_invocation(
+        &self,
+        context: &RequestContext,
+        request: OperationRequest,
+        targets: ServiceAuditTargetsV1,
+    ) -> ServiceResult<BegunInvocation> {
+        self.begin_invocation_with_start(
+            context,
+            request,
+            targets,
+            AuditScope::Intrinsic,
+            false,
+            StartConflict::Replay,
+        )
+        .await
     }
 
     pub(crate) async fn begin_compound_command_invocation(
@@ -1655,8 +1726,15 @@ impl RiffDbServiceInner {
         if request.operation() != ServiceOperationV1::ExecuteCommand {
             return Err(self.internal_failure(request.operation(), InternalDefect::ProofMismatch));
         }
-        self.begin_invocation_with_start(context, request, targets, AuditScope::Intrinsic, true)
-            .await
+        self.begin_invocation_with_start(
+            context,
+            request,
+            targets,
+            AuditScope::Intrinsic,
+            true,
+            StartConflict::Refuse,
+        )
+        .await
     }
 
     async fn begin_invocation_with_start(
@@ -1666,6 +1744,7 @@ impl RiffDbServiceInner {
         targets: ServiceAuditTargetsV1,
         scope: AuditScope,
         defer_command_start: bool,
+        start_conflict: StartConflict,
     ) -> ServiceResult<BegunInvocation> {
         let operation = request.operation();
         // ADR-0178 / SPEC 13.5 explicitly permit follower operational telemetry.
@@ -1796,6 +1875,7 @@ impl RiffDbServiceInner {
             return Err(self.internal_failure(operation, InternalDefect::ProofMismatch));
         }
         let started = audit_class.is_some() && !follower_statistics;
+        let mut replayed = false;
         let lifecycle = current_operation_audit_lifecycle(operation);
         if started {
             let panic_terminal =
@@ -1817,9 +1897,16 @@ impl RiffDbServiceInner {
                     )
                     .await
                 {
-                    lifecycle.fail_start();
-                    self.note_audit_failure_with_cause(operation, failure.cause());
-                    return Err(PublicError::storage_unavailable().into());
+                    if start_conflict == StartConflict::Replay
+                        && failure.cause() == AuditFailureCause::RequestConflict
+                    {
+                        // This request's `Started` row is already durable.
+                        replayed = true;
+                    } else {
+                        lifecycle.fail_start();
+                        self.note_audit_failure_with_cause(operation, failure.cause());
+                        return Err(PublicError::storage_unavailable().into());
+                    }
                 }
                 lifecycle.mark_durable_start();
             }
@@ -1836,6 +1923,7 @@ impl RiffDbServiceInner {
             audit_class,
             approval_id,
             started,
+            replayed,
             deferred_start: AtomicBool::new(defer_command_start && started),
             initial_authorization: authorization,
             policy_generation_at_begin,

@@ -22,7 +22,7 @@ use riffdb_types::{
     ServiceOperationV1, TenantScope,
 };
 
-use crate::orchestration::{AuditScope, BegunInvocation};
+use crate::orchestration::BegunInvocation;
 use crate::service::{MaintenanceInternalDefect, RiffDbServiceInner};
 use crate::wait::{ControlledWaitError, wait_with_control};
 use crate::{
@@ -76,11 +76,26 @@ pub enum PromotionReceiptLossAcknowledgementPortError {
     /// The owner was busy or storage was temporarily unavailable; nothing
     /// was acknowledged.
     Unavailable,
+    /// The record was renamed into place but its durability or custody could
+    /// not be confirmed: it may be durable.
+    OutcomeUnknown,
+    /// A replay found nothing recorded: the replayed request wrote nothing.
+    NotRecorded,
+}
+
+/// What one acknowledgement submission may do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromotionReceiptLossAcknowledgementMode {
+    /// A new request: write the acknowledgement when the receipt is missing.
+    Acknowledge,
+    /// A replay of a request whose `Started` audit row is already durable:
+    /// re-join and report what is recorded, never writing.
+    Replay,
 }
 
 /// Permit for one acknowledgement on the exclusive maintenance owner.
 pub type PromotionReceiptLossAcknowledgementPermit = BoxPortCapacityPermit<
-    (),
+    PromotionReceiptLossAcknowledgementMode,
     AcknowledgePromotionReceiptLossResult,
     PromotionReceiptLossAcknowledgementPortError,
 >;
@@ -114,21 +129,29 @@ async fn acknowledge(
 ) -> ServiceResult<AcknowledgePromotionReceiptLossResult> {
     ensure_control_open(&context)?;
     let policy = OperationRequest::acknowledge_promotion_receipt_loss();
+    // A request whose `Started` row is already durable (a retry after
+    // outcome_unknown or a crash) is replayed under that row: it re-derives
+    // the recorded outcome and appends its missing terminal row exactly once.
     let begun = service
-        .begin_invocation(
-            &context,
-            policy.clone(),
-            ServiceAuditTargetsV1::empty(),
-            AuditScope::Intrinsic,
-        )
+        .begin_replayable_invocation(&context, policy.clone(), ServiceAuditTargetsV1::empty())
         .await?;
-    let attempt = acknowledge_after_begin(&service, &context, &policy, &begun).await;
+    let replayed = begun.replayed();
+    let mode = if replayed {
+        PromotionReceiptLossAcknowledgementMode::Replay
+    } else {
+        PromotionReceiptLossAcknowledgementMode::Acknowledge
+    };
+    let attempt = acknowledge_after_begin(&service, &context, &policy, &begun, mode).await;
     let phase = attempt.phase();
     let submitted = attempt.submitted;
-    if let Err(audit_failure) = begun
-        .finish(&service, &context, phase, ServiceAuditLinkV1::None)
-        .await
-    {
+    let finished = if replayed {
+        begun.finish_replay(&service, &context, phase).await
+    } else {
+        begun
+            .finish(&service, &context, phase, ServiceAuditLinkV1::None)
+            .await
+    };
+    if let Err(audit_failure) = finished {
         service.note_audit_failure_with_cause(OPERATION, audit_failure.cause());
         // Once the owner accepted the work the record may be durable even
         // though its terminal audit row is not: report the uncertainty, which
@@ -142,11 +165,12 @@ async fn acknowledge(
     attempt.result
 }
 
-/// One attempt's result and whether the exclusive owner accepted it, which
-/// decides the terminal audit phase.
+/// One attempt's result, whether the exclusive owner accepted it, and whether
+/// the owner may have written, which together decide the terminal phase.
 struct Attempt {
     result: ServiceResult<AcknowledgePromotionReceiptLossResult>,
     submitted: bool,
+    uncertain: bool,
 }
 
 impl Attempt {
@@ -154,28 +178,24 @@ impl Attempt {
         Self {
             result,
             submitted: false,
+            uncertain: false,
         }
     }
 
-    /// The terminal phase. A refusal records `Failed` with nothing written;
-    /// any failure after the owner accepted the work records
-    /// `OutcomeUncertain`, since the record may already be durable.
-    fn phase(&self) -> ServiceAuditPhaseV1 {
-        match (&self.result, self.submitted) {
-            (Ok(AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict), _) => {
+    /// The terminal phase. A refusal or a failure that wrote nothing records
+    /// `Failed`; any failure after which the record may be durable records
+    /// `OutcomeUncertain`.
+    const fn phase(&self) -> ServiceAuditPhaseV1 {
+        match (&self.result, self.submitted, self.uncertain) {
+            (Ok(AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict), _, _) => {
                 ServiceAuditPhaseV1::Failed
             }
-            (Ok(_), _) => ServiceAuditPhaseV1::Succeeded,
-            (Err(ServiceFailure::Public(public)), true)
-                if public.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable =>
-            {
-                ServiceAuditPhaseV1::Failed
-            }
-            (Err(_), true) => ServiceAuditPhaseV1::OutcomeUncertain,
-            (Err(ServiceFailure::Cancelled | ServiceFailure::DeadlineExceeded), false) => {
+            (Ok(_), _, _) => ServiceAuditPhaseV1::Succeeded,
+            (Err(_), _, true) => ServiceAuditPhaseV1::OutcomeUncertain,
+            (Err(ServiceFailure::Cancelled | ServiceFailure::DeadlineExceeded), false, _) => {
                 ServiceAuditPhaseV1::Cancelled
             }
-            (Err(_), false) => ServiceAuditPhaseV1::Failed,
+            (Err(_), _, false) => ServiceAuditPhaseV1::Failed,
         }
     }
 }
@@ -185,34 +205,42 @@ async fn acknowledge_after_begin(
     context: &RequestContext,
     policy: &OperationRequest,
     begun: &BegunInvocation,
+    mode: PromotionReceiptLossAcknowledgementMode,
 ) -> Attempt {
     let permit = match reserve(service, context, policy, begun).await {
         Ok(permit) => permit,
         Err(failure) => return Attempt::before_submit(Err(failure)),
     };
-    let receipt = match permit.submit(()) {
+    let receipt = match permit.submit(mode) {
         Ok(receipt) => receipt,
         Err(error) => return Attempt::before_submit(Err(admission_failure(error))),
     };
-    let result = match wait_with_control(
+    let (result, uncertain) = match wait_with_control(
         context.control(),
         service.providers.deadline_scheduler.as_ref(),
         receipt,
     )
     .await
     {
-        Ok(Ok(Ok(result))) => Ok(result),
-        // Nothing was written: the owner was busy or storage unavailable.
-        Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::Unavailable))) => {
-            Err(PublicError::storage_unavailable().into())
+        Ok(Ok(Ok(result))) => (Ok(result), false),
+        // Nothing was written: the owner was busy or storage unavailable, or
+        // a replay found nothing recorded for the request it replays.
+        Ok(Ok(Err(
+            PromotionReceiptLossAcknowledgementPortError::Unavailable
+            | PromotionReceiptLossAcknowledgementPortError::NotRecorded,
+        ))) => (Err(PublicError::storage_unavailable().into()), false),
+        // The record was renamed into place and may be durable.
+        Ok(Ok(Err(PromotionReceiptLossAcknowledgementPortError::OutcomeUnknown))) => {
+            (Err(PublicError::outcome_unknown().into()), true)
         }
         // The owner accepted the work and may have written the record; a
-        // retry reports it as already acknowledged.
-        Ok(Err(PortDriverStopped)) | Err(_) => Err(PublicError::outcome_unknown().into()),
+        // retry reports it.
+        Ok(Err(PortDriverStopped)) | Err(_) => (Err(PublicError::outcome_unknown().into()), true),
     };
     Attempt {
         result,
         submitted: true,
+        uncertain,
     }
 }
 

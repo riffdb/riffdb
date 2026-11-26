@@ -442,6 +442,7 @@ pub use maintenance::{
 };
 pub use maintenance::{
     PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,
+    PromotionReceiptLossAcknowledgementFailureV1, PromotionReceiptLossAcknowledgementModeV1,
     PromotionReceiptLossAcknowledgementV1, PromotionRetirementOutcomeV1,
     ReadyPromotionConversionV1, RetiredPromotionJoinV1, RetiredPromotionReceiptV1,
     RetiredPromotionV1, ValidatedPromotionSourceV1,

@@ -94,7 +94,11 @@ pub trait SourceMaintenanceAccessV1:
     /// decision 11) without changing ownership.
     fn acknowledge_joined_promotion_receipt_loss(
         &mut self,
-    ) -> Result<crate::maintenance::PromotionReceiptLossAcknowledgementV1, StorageError>;
+        mode: crate::maintenance::PromotionReceiptLossAcknowledgementModeV1,
+    ) -> Result<
+        crate::maintenance::PromotionReceiptLossAcknowledgementV1,
+        crate::maintenance::PromotionReceiptLossAcknowledgementFailureV1,
+    >;
     /// Delegates the existing checked ordinary operation without changing ownership.
     fn publish_sealed_archive_restore(
         &mut self,
@@ -258,8 +262,12 @@ impl SourceMaintenanceAccessV1 for RedbMaintenanceStorage {
     }
     fn acknowledge_joined_promotion_receipt_loss(
         &mut self,
-    ) -> Result<crate::maintenance::PromotionReceiptLossAcknowledgementV1, StorageError> {
-        RedbMaintenanceStorage::acknowledge_joined_promotion_receipt_loss(self)
+        mode: crate::maintenance::PromotionReceiptLossAcknowledgementModeV1,
+    ) -> Result<
+        crate::maintenance::PromotionReceiptLossAcknowledgementV1,
+        crate::maintenance::PromotionReceiptLossAcknowledgementFailureV1,
+    > {
+        RedbMaintenanceStorage::acknowledge_joined_promotion_receipt_loss(self, mode)
     }
     fn publish_sealed_archive_restore(
         &mut self,
@@ -421,8 +429,12 @@ impl SourceMaintenanceAccessV1 for SourceOrdinaryMaintenanceV1<'_> {
     }
     fn acknowledge_joined_promotion_receipt_loss(
         &mut self,
-    ) -> Result<crate::maintenance::PromotionReceiptLossAcknowledgementV1, StorageError> {
-        self.owner.acknowledge_joined_promotion_receipt_loss()
+        mode: crate::maintenance::PromotionReceiptLossAcknowledgementModeV1,
+    ) -> Result<
+        crate::maintenance::PromotionReceiptLossAcknowledgementV1,
+        crate::maintenance::PromotionReceiptLossAcknowledgementFailureV1,
+    > {
+        self.owner.acknowledge_joined_promotion_receipt_loss(mode)
     }
     fn publish_sealed_archive_restore(
         &mut self,

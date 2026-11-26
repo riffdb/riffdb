@@ -67,7 +67,8 @@ mod promotion_cutover;
 mod promotion_reconciliation;
 pub(crate) use promotion_reconciliation::PromotionValidationBinding;
 pub use promotion_reconciliation::{
-    PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementV1,
+    PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementFailureV1,
+    PromotionReceiptLossAcknowledgementModeV1, PromotionReceiptLossAcknowledgementV1,
     RetiredPromotionJoinV1, RetiredPromotionReceiptV1, RetiredPromotionV1,
 };
 #[path = "promotion_retirement_store.rs"]
@@ -78,6 +79,7 @@ pub use promotion_retirement::{
 };
 #[path = "promotion_receipt_store.rs"]
 mod promotion_receipts;
+use promotion_receipts::AcknowledgementWriteFailure;
 #[cfg(feature = "test-fixtures")]
 pub(crate) use promotion_receipts::rebind_receipt_loss_acknowledgement;
 #[path = "restored_readiness.rs"]

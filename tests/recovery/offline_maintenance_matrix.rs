@@ -664,6 +664,8 @@ const fn failpoint_name(failpoint: RedbMaintenanceFailpoint) -> &'static str {
         RedbMaintenanceFailpoint::BeforeReceiptRename => "before-receipt-rename",
         RedbMaintenanceFailpoint::AfterReceiptRename => "after-receipt-rename",
         RedbMaintenanceFailpoint::AfterReceiptParentSync => "after-receipt-parent-sync",
+        RedbMaintenanceFailpoint::BeforeRetiredLedgerJoin => "before-retired-ledger-join",
+        RedbMaintenanceFailpoint::AfterAcknowledgementRename => "after-acknowledgement-rename",
         RedbMaintenanceFailpoint::AfterNamedBackupPublication => "after-named-backup-publication",
         RedbMaintenanceFailpoint::AfterStagedMaterialization => "after-staged-materialization",
         RedbMaintenanceFailpoint::BetweenReceiptWriteAndStagedStamp => {

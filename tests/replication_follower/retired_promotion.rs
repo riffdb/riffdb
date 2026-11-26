@@ -20,6 +20,7 @@ use std::os::unix::process::ExitStatusExt;
 
 const RECONCILIATION: &str = "RIFFDB_PROMOTION_RECONCILIATION_CRASH_EDGE";
 const RETIREMENT: &str = "RIFFDB_PROMOTION_RETIREMENT_CRASH_EDGE";
+const EDGE: &str = "RIFFDB_PROMOTION_ACKNOWLEDGEMENT_EDGE";
 
 /// A fenced primary and its attached follower, ready for promotion.
 struct Fenced {
@@ -665,10 +666,12 @@ async fn a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
     standing(&authenticated_health(&fixture, &admin, 209).await);
     std::fs::remove_dir_all(&ledger).unwrap();
 
-    // The refusals left the join intact. Two concurrent retries serialize on
-    // the exclusive maintenance owner: exactly one writes the record, and the
-    // other either finds it already present or finds the owner busy and
-    // writes nothing (storage_unavailable, safe to retry).
+    // The refusals left the standing finding in place, so the retried
+    // acknowledgement still binds the retired promotion. Two concurrent
+    // retries serialize on the exclusive maintenance owner: exactly one
+    // writes the record, and the other either finds it already present or
+    // finds the owner busy and writes nothing (storage_unavailable, safe to
+    // retry).
     let (first, second) = tokio::join!(
         acknowledge(&fixture, &admin, 210),
         acknowledge(&fixture, &admin, 213)
@@ -705,16 +708,59 @@ async fn a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
     // The maintenance the join admits still runs.
     backup(&fixture, &admin, 216).await;
 
-    // The same request identity replayed is refused before anything runs:
-    // its audit start conflicts with the original, so it writes no audit row
-    // and no record and reports storage_unavailable.
-    let replayed = acknowledge(&fixture, &admin, 210).await;
-    assert!(
-        matches!(&replayed, Err(riffdb_client_rust::ClientError::Public(public))
-            if public.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable),
-        "{replayed:?}"
+    // The writer's request identity replayed returns its outcome under its
+    // existing audit start, writing no record and no second terminal row.
+    let writer = if matches!(first, Ok(Outcome::Acknowledged)) {
+        210
+    } else {
+        213
+    };
+    assert_eq!(
+        acknowledge(&fixture, &admin, writer).await.unwrap(),
+        Outcome::Acknowledged
     );
     assert_eq!(std::fs::read(&acknowledgement).unwrap(), written);
+    stop(&mut follower);
+
+    // A crash after the record is durable and before its terminal audit row:
+    // the same request identity replayed after restart returns the original
+    // outcome and closes the orphaned start exactly once.
+    std::fs::remove_file(&acknowledgement).unwrap();
+    let mut cut = fixture.start_with_env("follower", Some("follower"), &[(EDGE, "abort-synced")]);
+    assert!(acknowledge(&fixture, &admin, 220).await.is_err());
+    let exit = cut
+        .wait_for_exit(std::time::Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(exit.status.signal(), Some(6), "the cut aborts");
+    assert!(
+        acknowledgement.exists(),
+        "the record was durable before the cut"
+    );
+    follower = fixture.start("follower", Some("follower"));
+    for _ in 0..2 {
+        assert_eq!(
+            acknowledge(&fixture, &admin, 220).await.unwrap(),
+            Outcome::Acknowledged,
+            "a replay returns the original outcome"
+        );
+    }
+    stop(&mut follower);
+
+    // A failure after the record was renamed into place is an unknown
+    // outcome, audited as uncertain; a new request finds the record.
+    std::fs::remove_file(&acknowledgement).unwrap();
+    follower = fixture.start_with_env("follower", Some("follower"), &[(EDGE, "fail-renamed")]);
+    let uncertain = acknowledge(&fixture, &admin, 222).await;
+    assert!(
+        matches!(&uncertain, Err(riffdb_client_rust::ClientError::Public(public))
+            if public.kind() == riffdb_errors::PublicErrorKind::OutcomeUnknown),
+        "{uncertain:?}"
+    );
+    assert!(acknowledgement.exists());
+    assert_eq!(
+        acknowledge(&fixture, &admin, 223).await.unwrap(),
+        Outcome::AlreadyAcknowledged
+    );
     stop(&mut follower);
 
     let audit = acknowledgement_audit(&fixture);
@@ -737,6 +783,17 @@ async fn a_runtime_acknowledgement_rejoins_the_ledger_without_lowering_readiness
         [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
         "{audit:?}"
     );
+    for (seed, terminal) in [
+        (220, ServiceAuditPhaseV1::Succeeded),
+        (222, ServiceAuditPhaseV1::OutcomeUncertain),
+        (223, ServiceAuditPhaseV1::Succeeded),
+    ] {
+        assert_eq!(
+            phases(seed),
+            [ServiceAuditPhaseV1::Started, terminal],
+            "exactly one terminal row: {audit:?}"
+        );
+    }
     for (seed, outcome) in [(210, &first), (213, &second)] {
         let terminal = if outcome.is_ok() {
             ServiceAuditPhaseV1::Succeeded
