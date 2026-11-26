@@ -84,30 +84,6 @@ obligations:
     description: Auto-issue start-up with a leaf but no CA fails closed with the daemon's RDB-LOG-0004 tls_auto_issue_ca_missing refusal and without minting a CA, and deleting leaf and CA together re-issues.
     package: WP-950
     proof: direct_tls_real_process_acceptance
-  - id: upgrade-swap-lock-and-identity
-    description: The online format upgrade refuses to swap while the database lock is held, even when the named predecessor pid is dead.
-    package: WP-950
-    proof: f09_f49_fresh_online_swap_refuses_dead_predecessor_pid_while_database_lock_is_held
-  - id: upgrade-predecessor-identity
-    description: The online format upgrade refuses to signal a live predecessor pid that is not riffdbd, with predecessor_identity_unverified.
-    package: WP-950
-    proof: f09_f49_promoted_stopped_resume_verifies_pid_identity_and_probes_database_lock
-  - id: upgrade-predecessor-backup-root
-    description: The online format upgrade refuses a predecessor that runs with another backup root before stopping it.
-    package: WP-950
-    proof: f09_f49_systemd_unit_with_another_backup_root_is_refused_before_it_is_stopped
-  - id: upgrade-backup-root-invalid
-    description: The online format upgrade refuses a relative backup root with backup_root_invalid.
-    package: WP-950
-    proof: f09_f49_relative_backup_root_is_refused_with_backup_root_invalid
-  - id: upgrade-lock-probe-failed
-    description: The online format upgrade refuses the swap with predecessor_lock_probe_failed when the owner lock cannot be verified.
-    package: WP-950
-    proof: f09_f49_unverifiable_owner_lock_refuses_the_swap_with_predecessor_lock_probe_failed
-  - id: upgrade-corrupt-journal-scoped
-    description: corrupt_swap_journal is scoped to its target database and reports journal_path.
-    package: WP-950
-    proof: f09_f49_corrupt_swap_journal_is_scoped_to_its_database_and_reports_journal_path
   - id: installer-stops-on-signal
     description: install-riffdb cleans up and exits non-zero on INT or TERM.
     package: WP-950

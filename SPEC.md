@@ -1210,12 +1210,7 @@ other outcome reports, and its receipt MUST name the retained
   no proposal wait.
 - `CQA-016`: A binary on either side of the ADR-0380 replication protocol
   revision MUST refuse the other at the stream handshake with a typed outcome
-  and no stall; the new binary MUST refuse a store with an old-format receipt in
-  an in-flight phase before any format mutation, with a typed error and an
-  offline abort that the new binary performs, MUST discard an old follower stage
-  and MUST complete an old published cutover; and an offline upgrade (every node
-  stopped, no migration in flight, binaries replaced, nodes started) MUST
-  preserve data and contract.
+  and no stall.
 - `CQA-017`: An offline apply under quorum acknowledgement MUST admit no
   application request under the successor until the required followers hold the
   cutover.
@@ -6591,15 +6586,11 @@ source-admission, authenticated-fence, promotion, retry and audit requirement.
 Its bounded dirty startup point-validates admission and referenced fence;
 retained-fence scrub failure withdraws source authority under ADR-0260.
 
-Only Fresh V3 creation, the offline conversion of ADR-0384 and the validated
-transition paths in ADR-0325 may establish V3 authority. A Fenced or
-unresolved-promotion predecessor cannot become Active through conversion.
-Preserve original retained administration facts and inherited source identities;
-predecessor HISTORY below a conversion's cut anchor is deleted as the native-cut
-paragraph states. Cache contents never certify authority, and no plan source
-closure is required. Publication and recovery require exact old or new
-transition evidence and attributed allocator state, with no inferred admission,
-counter reuse, automatic promotion or change to recovery gates.
+Only Fresh V3 creation and the validated transition paths in ADR-0325 may
+establish V3 authority; no conversion from catalog V2 exists. Cache contents
+never certify authority. Publication and recovery require exact transition
+evidence and attributed allocator state, with no inferred admission, counter
+reuse, automatic promotion or change to recovery gates.
 
 Follower configuration selects no catalog version; a follower binds catalog V3
 as a constant of the binary. The configured authenticated peer, checked local
@@ -6608,13 +6599,9 @@ receipts alone never authorize source writes or promotion.
 
 ### Native catalog cut and inherited source evidence
 
-ADR-0326 qualifies ADR-0325's original-history preservation boundary and
-ADR-0384 narrows it. The V2-to-V3 cut runs only in the offline conversion of a
-stopped node, as one exact same-incarnation and same-epoch cut on the existing
-receipt hash chain, after which the conversion deletes every predecessor HISTORY
-row below the cut anchor before any running server opens the store. Require
-complete predecessor validation and no live source holds or jobs; no projection
-source closure is required, and a cache cannot certify upgrade authority.
+No V2-to-V3 cut runs before 1.0 (ADR-0399). The `V2ToV3` variant stays
+registered with its frozen vector and has no writer; a store whose origin is not
+`FreshV3` is refused.
 
 Two new versioned records live in the existing authoritative Audit namespace:
 CatalogTransition (complete envelope at most 2 KiB), and SourceInheritance
@@ -6744,18 +6731,15 @@ evidence remains available for audit and is not silently discarded on failure. A
 promotion completes by retirement: once recovery has durably published the
 terminal Succeeded receipt and completed the full validation of the promoted
 source, the same exclusive owner records, as the first transaction after the
-promotion anchor (for an earlier release's promotion, at the tail of the offline
-conversion), an audited retirement of the exact promotion control record, and
-only then is the source ready. Readiness of a source whose current promotion is
-retired no longer depends on the presence of the external receipt; it depends on
-ordinary source validation and on the retirement matching the retained control
-record exactly. A present receipt that contradicts the retirement or the control
-record still fences readiness, and an absent one is a standing operator-visible
-finding until it is restored or acknowledged. A retirement is never inferred,
-never covers another promotion, and for a promotion committed by an earlier
-release is written only by the explicit offline conversion, which may accept an
-absent receipt only on an operator's explicit, recorded acceptance. A promotion
-without a retirement remains fenced by a missing or contradictory receipt.
+promotion anchor, an audited retirement of the exact promotion control record,
+and only then is the source ready. Readiness of a source whose current promotion
+is retired no longer depends on the presence of the external receipt; it depends
+on ordinary source validation and on the retirement matching the retained
+control record exactly. A present receipt that contradicts the retirement or the
+control record still fences readiness, and an absent one is a standing
+operator-visible finding until it is restored or acknowledged. A retirement is
+never inferred, never covers another promotion. A promotion without a retirement
+remains fenced by a missing or contradictory receipt.
 
 Register these named successor identities, bounds and compatibility fixtures
 through the existing registry and topology. This one SourceOnly domain is
@@ -6765,16 +6749,14 @@ Preserve existing record, changelog V3 frame and backup-manifest V1 bytes.
 A new catalog binding does not
 relabel old receipts. Incompatible old registry/catalog markers refuse before
 open or target replacement; no automatic migration or inferred admission state
-is authorized. Any explicit upgrade must preserve the original history and
-fence semantics and receive its normal migration proofs before activation.
+is authorized.
 
 - `PRT-001`: The retirement record and attribution MUST have frozen vectors;
   start-up inspection and lifecycle reciprocity MUST accept exactly one
   retirement under a promotion's request identity, after its Succeeded audit and
   matching its control row, and a retirement naming another lineage, control
   sequence or digest, preceding its control row, or second for one promotion
-  MUST be corruption at source open and in scrub; on a store converted from
-  catalog V2 the lineages compare as ADR-0384 decision 12 states.
+  MUST be corruption at source open and in scrub.
 - `PRT-002`: A catalog V3 promotion MUST NOT report completion or readiness
   before its retirement is durable, written only after the matching receipt is
   durably Succeeded and complete validation passed in the same owner, and a
@@ -6802,9 +6784,7 @@ fence semantics and receive its normal migration proofs before activation.
   test-fixtures conversion idempotently across a process cut in each phase,
   decide refusals before any change leaving the store byte-identical, and change
   its fixture marker only after preparation and before the first commit.
-- `PRT-009`: An earlier binary MUST refuse a catalog V3 store, backup or frame
-  carrying a retirement with a typed format refusal, and the frozen retirement
-  vectors MUST decode byte-identically.
+- `PRT-009`: The frozen retirement vectors MUST decode byte-identically.
 
 ## 13.6 MVP authorization
 
@@ -10826,7 +10806,7 @@ behavior:
   row.
 - `SGC-011`: The V2 saga encoding MUST round-trip its golden fixture, and a V1
   saga row or frame, or a `.sagalog` file, on a catalog V3 store MUST be a typed
-  format error naming the conversion.
+  format error.
 - `SGC-012`: The conversion MUST carry every saga held in rows, in the
   `.sagalog` and in journal saga frames, pin each committed effectful step or
   list it as underivable, write a revoked-capability saga so that it
@@ -10962,27 +10942,22 @@ behavior:
 - `AFC-004`: Within one alpha format epoch, a release pair MUST either preserve
   the database according to its manifest or refuse before mutation. Destructive
   reset is never an upgrade.
-- `AFC-005`: A breaking pre-1.0 epoch MUST be declared export/reimport-only, or
-  carried by an offline in-place conversion that an accepted decision record
-  defines, with release notes, expected downtime, unsupported data classes,
-  old-binary retention, and a complete tested ceremony; downgrade is not
-  implied.
-- `AFC-006`: A breaking-epoch ceremony MUST validate and back up old state, then
-  either export portable state, install an empty new epoch, reimport through
-  compiled behavior and reconcile observations, or run the accepted offline
-  in-place conversion and its validation, and MUST retain old artifacts until
-  validation.
+- `AFC-005`: Before 1.0, a release whose durable format differs from an earlier
+  release's MUST provide no upgrade path from it: it MUST refuse the earlier
+  store, backup and archive as AFC-003 requires, and its release notes MUST
+  state the break and that a new database must be created. Downgrade is not
+  supported.
+- `AFC-006`: Application export MUST remain a supported path for data out of a
+  store on every release; before 1.0 no release defines an import of another
+  format's export as an upgrade.
 - `AFC-007`: Backup manifests MUST state their compatible restore range and an
   incompatible restore MUST fail before replacing the target. A physical backup
   MUST NOT be represented as a universal migration format.
 - `AFC-008`: Format compatibility decisions MUST be generated from one owner
   registry and release-pair fixture matrix; decoder success alone is not
   evidence that an upgrade edge is supported.
-- `AFC-009`: Upgrade preflight MUST state required backup, free space, downtime,
-  one-way behavior, and exact next command without a force/ignore/reset option.
-  An explicit operator acceptance that an accepted decision record defines and
-  that the resulting store records durably, such as ADR-0379's `AbsentAccepted`
-  retirement, is not such an option.
+- `AFC-009`: A format refusal MUST state the retained and binary identities and
+  the remedy, and no refusal MAY offer a force, ignore, reset or convert option.
 - `AFC-010`: Release verification MUST reject an artifact lacking its exact
   durable-format manifest, fixture digest, upgrade table, export posture, or
   honest known limitations.
@@ -10992,27 +10967,19 @@ behavior:
 - `AFC-012`: No public application, operator, migration, restore, or startup
   path may reinterpret unsupported durable bytes, silently discard data, or
   claim compatibility from a best-effort decode.
-- `AFC-013`: `.riffdb-format-v2` on clean baseline `StorageFormatEpoch(2)` /
-  `FormatWriter(1)` MUST record `(storage_epoch, physical_layout_version,
-  min_reader_version, active_writer_version)` decoupled from SemVer release-pair
-  strings and unactivated additive record schemas. Primaries and attached
-  followers MUST open in place via
-  `DurableFormatAction::OnlineCompatibleAdvance`, without offline backup or
-  `2x`-disk copy, any store with matching `(storage_epoch,
-  physical_layout_version)`, `min_reader_version <= binary_reader_version` and
-  the authoritative catalog and completed catalog origin the binary accepts
-  (ADR-0384 decision 13), deciding them before any marker advance and failing
-  closed before logical mutation whenever epoch, layout, `min_reader_version`,
-  catalog or origin is incompatible; engine repair of allocator state is not a
-  logical mutation. A store whose authoritative catalog is V2 or whose epoch is
-  1 is refused with a typed error naming the offline conversion of a stopped
-  node, which runs in place and keeps every authoritative row; its followers are
-  bootstrapped again.
-- `AFC-014`: Physical epoch and catalog transitions before 1.0 MUST be offline
-  conversions of a stopped node or export/reimport, and no online staging path
-  exists. `server upgrade-check` and `cargo riffdb upgrade` MUST automate the
-  conversion preflight, report the conversion as the only action, and run
-  post-start authenticated health verification.
+- `AFC-013`: `.riffdb-format-v2` MUST record `(storage_epoch,
+  physical_layout_version, min_reader_version, active_writer_version)` decoupled
+  from SemVer release strings. Before 1.0 a binary MUST open a store only when
+  its marker pair equals the binary's exactly and its catalog is V3 with origin
+  `FreshV3`, deciding the markers before any engine open and catalog and origin
+  before any marker or logical change, and MUST refuse every other store with
+  the typed unsupported-format refusal, changing nothing; no marker is advanced
+  at open. Engine repair of allocator state is not a logical mutation.
+- `AFC-014`: Before 1.0 no epoch, catalog or writer transition has an online,
+  offline, in-place or staged upgrade path. `cargo riffdb upgrade` MUST only
+  replace binaries and verify post-start authenticated health, and when the new
+  daemon refuses the store it MUST restore the previous binaries and report the
+  refusal.
 - `CVT-001`: A store created by the Fresh V3 recipe MUST bootstrap its first
   capability, deploy a contract, commit, serve composite views and consumers,
   export, scrub with authority withdrawal, back up and reopen under both commit
@@ -11081,21 +11048,15 @@ behavior:
   cut during deletion or before the completion fact MUST be refused by both
   pinned earlier binaries and completed by a rerun; the completion fact MUST be
   written last.
-- `CVT-012`: The release daemon MUST refuse every marker inventory other than
-  the final pair or no store (which Fresh V3 creation initialises) before any
-  engine open, an unknown one such as an epoch-2 writer-3 store with the
-  unknown-format refusal, MUST open the final pair with its ordinary repairing
-  open and decide on the in-store facts before any marker advance, MUST start
-  after a crash of a running store, MUST open only a catalog V3 store whose
-  origin is `FreshV3`, or `V2ToV3` with the completion fact, and MUST refuse
-  with markers and logical content unchanged an epoch-1 store, a catalog V2
-  store at any writer, an incompletely converted store naming the rerun, a V2
-  backup and a V2 archive prefix; a converted store MUST start and commit, and
-  after follower bootstrap the cluster MUST serve.
+- `CVT-012`: The release daemon MUST refuse with the unsupported-format refusal,
+  before any engine open and with every file unchanged, every marker inventory
+  other than its own pair or no store (which Fresh V3 creation initialises);
+  MUST open its pair with the ordinary repairing open and refuse, with markers
+  and logical content unchanged, a store whose catalog is not V3 or whose origin
+  is not `FreshV3`; MUST start after a crash of a running store; and MUST refuse
+  an earlier backup or archive before replacing the target.
 - `CVT-013`: Every store and backup of this release MUST carry the v1 fence
-  marker, and the pinned v0.2.5 and previous main binaries MUST refuse a
-  converted store, a Fresh V3 store and a backup of either with a typed format
-  refusal, never an offered upgrade.
+  marker beside the v2 marker, each with a frozen vector.
 - `CVT-014`: After the switch the V3 leg check MUST prove that the default leg
   creates only catalog V3 stores.
 - `CVT-015`: On catalog V3 a lossless `riffdb follower switchover`, then a
@@ -11202,14 +11163,14 @@ behavior:
   classify an attempt `failed` whatever its host validity. Acceptance: the
   release-tag check refuses a missing receipt, one bound to another artifact,
   and every non-qualifying class.
-- `END-013`: The campaign MUST convert a historied 0.2.5 cluster by the one
-  supported offline procedure, then run the converted store for 24 hours as a
+- `END-013`: The campaign MUST build a historied store on the candidate by the
+  manifest's fixed history phase, then run that store for 24 hours as a
   quorum-acknowledged primary with three voters and one learner under an
   ADR-0387 control plane and automatic failover, then a local-acknowledgement
   pair under the hardened profile, every replica on its own machine and disk,
   under a closed manifest and inside its declared machine budget. Acceptance:
   the validator rejects a different topology, duration, placement, missing
-  pre-phase history, or an attempt over budget.
+  history phase, or an attempt over budget.
 - `END-014`: The schedule MUST run every scenario of a frozen catalog that
   combines retention, contract migration, promotion, retirement, restore, saga,
   client-recovery, hosted MCP, network, storage, clock, and certificate faults,
@@ -11223,18 +11184,15 @@ behavior:
   clean history from real daemons passes.
 - `END-016`: Evidence MUST prove at most one writable primary, contract versions
   that never regress, equal replica digests and projections equal to
-  recomputation at quiescent checkpoints every live node reaches, conservation
-  of committed events through the outbox and consumers, and an offline
-  conversion after which every pre-conversion row read through public surfaces
-  is present and unchanged except declared deltas. Acceptance: every injected
-  defect class is detected.
+  recomputation at quiescent checkpoints every live node reaches, and
+  conservation of committed events through the outbox and consumers. Acceptance:
+  every injected defect class is detected.
 - `END-017`: RPO MUST be zero for quorum-acknowledged writes; a
   local-acknowledgement promotion's loss MUST be non-zero and equal to the range
   derived from the follower frontier observed before the fence; every failover,
-  switchover pause, restart, restore, and the upgrade outage MUST stay within
-  the ceilings of ADR-0385 decision 15; latency MUST be reported with exact
-  maxima and no overflow bucket. Acceptance: the validator rejects each of those
-  violations.
+  switchover pause, restart, and restore MUST stay within the ceilings of
+  ADR-0385 decision 15; latency MUST be reported with exact maxima and no
+  overflow bucket. Acceptance: the validator rejects each of those violations.
 - `END-018`: Committed campaign evidence MUST describe machines by specification
   and slot only and MUST NOT contain addresses, hostnames, cloud resource names,
   zones, projects, accounts, credentials or their digests, process arguments, or
@@ -11408,17 +11366,19 @@ machine-checkable). Requirements trace to ADR-0118 §Proposed Decision items
   `retirement_candidate`, and `retired`. Retirement MUST require no supported
   writer, prior-release notice, upgrade/export/refusal evidence, frozen last-
   readable plus typed-refusal fixtures, complete release notes, permanent
-  identifier reservation, and an atomic topology/owner/generated/release
-  update; emergency notice omission requires a separate accepted security ADR.
+  identifier reservation, and an atomic topology/owner/generated/release update;
+  emergency notice omission requires a separate accepted security ADR. Before
+  1.0, a release that refuses every store of an earlier format (ADR-0399)
+  retires that format's decoders in the same release; its release note is the
+  notice, and its refusal fixtures are that format's frozen marker bytes.
 - `VER-007`: A retired decoder MUST fail closed and MUST NOT cause historical
   fixtures, Protobuf fields, enum values, durable tags, hashes, symbolic
   identities, or other published identifiers to be deleted or reused.
 - `VER-008`: Public compatibility guidance and every version-affecting release
-  note MUST distinguish application migration, same-epoch physical upgrade,
-  breaking-epoch offline conversion or symbolic export/reimport, source/API
-  compatibility, and decoder retirement, naming affected artifacts, last reader,
-  replacement, operator action, downtime, backup, and downgrade posture where
-  applicable.
+  note MUST distinguish application migration, a same-format release, a format
+  change that before 1.0 refuses earlier stores, source/API compatibility, and
+  decoder retirement, naming affected artifacts, operator action and downgrade
+  posture.
 
 ### 24.5.13 Compiler-declared secret outputs for named RiffQL
 

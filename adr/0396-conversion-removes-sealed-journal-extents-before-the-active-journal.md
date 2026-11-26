@@ -1,7 +1,7 @@
 ---
 adr: "0396"
 title: Conversion Removes Sealed Journal Extents Before the Active Journal
-status: accepted
+status: superseded
 tier: guarantee
 date: 2026-11-24
 accepted: 2026-11-24
@@ -10,6 +10,7 @@ requires: [ADR-0384]
 amends:
   - ADR-0384 decision 10 (ii)(c) by reordering the journal-file removal so the sealed extents and the locator snapshot go before the active journal and its siblings (decision 1).
 supersedes: []
+superseded_by: [ADR-0399]
 requirements: [CVT-007]
 packages: [WP-969]
 # No deferred obligation. The proof is the existing pending requirement

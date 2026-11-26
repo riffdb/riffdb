@@ -1,11 +1,11 @@
 ---
 adr: "0399"
 title: Pre-1.0 Releases Refuse Older Stores Instead of Upgrading Them
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-26
-accepted: null
-acceptance: null
+accepted: 2026-11-26
+acceptance: 'maintainer, in session, 2026-11-26: exact text accepted as it stands at 81c7aee13'
 requires: [ADR-0353, ADR-0384, ADR-0398]
 amends:
   - ADR-0384 by removing decisions 7 to 12, 14, 16, 17 and 18 (the conversion host, eligibility, dry run, run order, cut, retirement and deletion, what the conversion keeps, pruned stores, fenced primaries and the upgrade procedure); decision 1's clause keeping catalog V1 and V2 decodable for the host; decision 13's completion fact, intermediate inventories and rerun, keeping its marker pair and open rule as decision 2 here; decision 15 down to the typed refusal of an earlier backup or archive; decision 19(b), which WP-998 completes in 0.3.0; decision 20's CVT-006 to CVT-011 and the conversion owners; decision 21's text, replaced by decision 10 here; and the context's 2026-11-21 upgrade rule. Decisions 2 to 6 and 19(a) stand.

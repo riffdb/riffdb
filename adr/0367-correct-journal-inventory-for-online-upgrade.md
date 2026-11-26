@@ -1,7 +1,7 @@
 ---
 adr: "0367"
 title: Checked Store Inventory for Online Format Upgrade
-status: accepted
+status: superseded
 tier: guarantee
 date: 2026-11-18
 accepted: 2026-11-20
@@ -9,6 +9,7 @@ acceptance: 'maintainer, in session, 2026-11-20: "i approve"'
 requires: [ADR-0353]
 amends: []
 supersedes: []
+superseded_by: [ADR-0399]
 requirements: [AFC-014]
 packages: []
 obligations: []

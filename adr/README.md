@@ -399,7 +399,7 @@ record with no front matter.
 | [0364](0364-journal-recovery-after-a-discarded-tail.md) | Journal Recovery After a Discarded Tail | Accepted | guarantee |
 | [0365](0365-pre-release-application-and-operator-compatibility-repairs.md) | Pre-Release Application and Operator Compatibility Repairs | Accepted | surface |
 | [0366](0366-lease-and-commit-quorum-intersection.md) | Lease and Commit Quorum Intersection | Superseded | guarantee |
-| [0367](0367-correct-journal-inventory-for-online-upgrade.md) | Checked Store Inventory for Online Format Upgrade | Accepted | guarantee |
+| [0367](0367-correct-journal-inventory-for-online-upgrade.md) | Checked Store Inventory for Online Format Upgrade | Superseded | guarantee |
 | [0368](0368-preserve-row-and-vector-authority-in-subset-delegation.md) | Preserve Row and Vector Authority in Subset Delegation | Accepted | guarantee |
 | [0369](0369-security-hardening-reactive-policies-secrets-sagas-and-mcp.md) | Security Hardening for Reactive Row Policies, Secret Non-Disclosure, Saga Least Privilege, In-Transaction Deploy Auth, and MCP Namespace Reservation | Accepted | guarantee |
 | [0370](0370-coordinator-and-route-stop-class-policy.md) | Coordinator and route stop-class policy for request-shaped and transient failures | Accepted | guarantee |
@@ -428,10 +428,10 @@ record with no front matter.
 | [0393](0393-member-certificate-binding-for-the-raft-control-plane.md) | Member Certificate Binding For The Raft Control Plane | Accepted | guarantee |
 | [0394](0394-restore-rpcs-as-a-named-exception-to-authentication-before-decoding.md) | Restore RPCs as a Named Exception to Authentication Before Decoding | Accepted | surface |
 | [0395](0395-catalog-v3-lossless-switchover-writes-no-inheritance-fact.md) | Catalog V3 Lossless Switchover Writes No Inheritance Fact | Accepted | guarantee |
-| [0396](0396-conversion-removes-sealed-journal-extents-before-the-active-journal.md) | Conversion Removes Sealed Journal Extents Before the Active Journal | Accepted | guarantee |
+| [0396](0396-conversion-removes-sealed-journal-extents-before-the-active-journal.md) | Conversion Removes Sealed Journal Extents Before the Active Journal | Superseded | guarantee |
 | [0397](0397-a-retained-chain-holds-at-most-one-primary-fence-of-its-own-lineage.md) | A Retained Chain Holds At Most One Primary Fence Of Its Own Lineage | Accepted | guarantee |
 | [0398](0398-each-store-carries-an-instance-identity-that-binds-its-role-state.md) | Each Store Carries an Instance Identity That Binds Its Role State | Accepted | guarantee |
-| [0399](0399-pre-1-0-releases-refuse-older-stores-instead-of-upgrading-them.md) | Pre-1.0 Releases Refuse Older Stores Instead of Upgrading Them | Proposed | guarantee |
+| [0399](0399-pre-1-0-releases-refuse-older-stores-instead-of-upgrading-them.md) | Pre-1.0 Releases Refuse Older Stores Instead of Upgrading Them | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
