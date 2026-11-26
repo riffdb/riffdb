@@ -4,7 +4,6 @@
 //! whole primary redb read snapshot throughout evaluation.
 use super::*;
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, REC-001
 #[test]
 fn captured_original_prefix_requires_an_application_prune_fence() {

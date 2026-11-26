@@ -82,6 +82,8 @@ mod engine_owner;
 mod error;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
+#[cfg(test)]
+mod fresh_store_fixture;
 #[cfg(feature = "test-fixtures")]
 mod primary_fence_attribution_fixtures;
 #[cfg(feature = "test-fixtures")]

@@ -91,7 +91,6 @@ fn graceful_close_drains_locator_builder_source_before_final_clean() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-032, REC-001, TXN-042
 #[test]
 fn graceful_close_preserves_complete_protected_source_and_refuses_pending_reschedule() {
@@ -438,7 +437,6 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
     assert_dirty_reopen_reaches_exact_ends(&stale_path);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-007, PERF-013, PERF-019
 #[test]
 fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
@@ -853,7 +851,6 @@ fn independent_pending_close_capture(
     access
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-032, REC-001, TXN-042
 #[cfg(feature = "test-fixtures")]
 #[test]
@@ -958,7 +955,6 @@ fn graceful_close_drains_builder_waiting_for_publication_mutation_lease() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-032, REC-001, TXN-042
 #[cfg(feature = "test-fixtures")]
 #[test]

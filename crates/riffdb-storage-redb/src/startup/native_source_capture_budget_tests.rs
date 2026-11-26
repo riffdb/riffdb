@@ -100,7 +100,6 @@ fn append_genuine_journaled_audit_number(ports: &mut crate::RedbOperationalPorts
     assert_eq!(fence.wait().unwrap().len(), 1);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, STO-020, REC-001
 #[test]
 fn terminal_stub_uses_only_the_originating_resolver_and_releases_source_work() {

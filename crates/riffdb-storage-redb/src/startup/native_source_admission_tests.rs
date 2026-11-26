@@ -28,14 +28,7 @@ pub(super) fn fresh_command_fixture(directory: &std::path::Path) {
     let id =
         riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10])
             .unwrap();
-    // Ordinary current-format creation, as `initialize_database` makes it. The
-    // catalog V3 leg compiles the catalog V2 recipe out, and these tests assert
-    // a catalog V2 source (no tentative Next locator); there the V2 fixture
-    // recipe builds the same store and startup activates its changelog.
-    #[cfg(not(all(feature = "test-fixtures", riffdb_catalog_v3_leg)))]
     store.initialize_database(id).unwrap();
-    #[cfg(all(feature = "test-fixtures", riffdb_catalog_v3_leg))]
-    store.initialize_legacy_fixture(id).unwrap();
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     let structural = finish_structural(&mut session);
     let (_, historical) = session
@@ -221,7 +214,6 @@ fn open_existing_at(
     ports
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, END-008, REC-001, LOG-001
 #[test]
 fn source_capture_preserves_one_real_published_prune_without_draining_or_changing_outcomes() {
@@ -356,7 +348,6 @@ pub(super) fn complete_first_event(ports: &mut crate::RedbOperationalPorts) {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: END-007, END-008, STO-030, STO-032
 #[test]
 fn ordinary_retention_steps_observe_physical_bytes_without_a_checkpoint_wait() {
@@ -385,7 +376,6 @@ fn ordinary_retention_steps_observe_physical_bytes_without_a_checkpoint_wait() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, END-007, END-008
 #[test]
 fn captured_physical_pages_finish_off_gate_without_writer_turns_or_new_captures() {
@@ -543,7 +533,6 @@ fn source_drain_crash_child() {
     panic!("selected process crash edge must execute");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, LOG-001
 #[test]
 fn source_drain_process_crashes_preserve_acknowledged_prune_outcomes_and_provenance() {

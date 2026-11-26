@@ -23,13 +23,7 @@ fn inputs() -> StartupValidationInputs {
 fn source(path: &std::path::Path) -> crate::RedbOperationalPorts {
     let mut store = crate::RedbStore::open(path).unwrap();
     let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap();
-    store.initialize_legacy_fixture(id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(id).unwrap();
     crate::RedbOperationalPorts {
         shared: store.shared,
     }
@@ -61,7 +55,6 @@ fn transfer_from_ports(
     receiver.into_materialization_input().unwrap()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_constructs_a_new_exact_follower_and_passes_complete_startup_scrub() {
     let scope = crate::test_path::ScopedDirectory::new("bootstrap-materialize");
@@ -175,7 +168,6 @@ fn bootstrap_materialization_process_child() {
     panic!("requested materialization crash did not fire");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_materialization_crashes_preserve_atomic_rows_progress_and_seal() {
     use redb::ReadableDatabase;
@@ -316,7 +308,6 @@ fn complete_bootstrap_framing_cannot_bypass_authoritative_semantic_validation() 
     assert!(candidate.validate(inputs()).is_err());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[cfg(unix)]
 #[test]
 fn bootstrap_construction_exclusion_survives_validation_and_paths_cannot_be_rebound() {
@@ -349,7 +340,6 @@ fn bootstrap_construction_exclusion_survives_validation_and_paths_cannot_be_rebo
     assert!(RedbBootstrapMaterializer::open(&path, second_transfer()).is_err());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_materialization_accepts_valid_page_boundaries_without_repacking() {
     let scope = crate::test_path::ScopedDirectory::new("bootstrap-materialize-page-boundaries");
@@ -412,7 +402,6 @@ fn bootstrap_materialization_accepts_valid_page_boundaries_without_repacking() {
         .unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_catalog_preflight_retains_exclusion_and_cannot_grant_startup_ports() {
     let scope = crate::test_path::ScopedDirectory::new("bootstrap-catalog-preflight");
@@ -452,7 +441,6 @@ fn bootstrap_catalog_preflight_retains_exclusion_and_cannot_grant_startup_ports(
     candidate.validate(inputs()).unwrap();
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REP-002, REP-003, REC-001
 #[test]
 fn bootstrap_catalog_preflight_cancellation_releases_the_candidate_and_final_scrub_refuses_cancel()

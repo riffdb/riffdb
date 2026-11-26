@@ -187,8 +187,6 @@ mod tests {
     use super::*;
     use crate::layout::EVENTS;
     use crate::retention::RedbOfflineRetention;
-    use riffdb_storage_api::{ChangelogLineageV3, LeadershipEpochV1};
-    use riffdb_types::DualFrontier;
 
     // req: STO-001, STO-010, STO-012
     #[test]
@@ -233,7 +231,6 @@ mod tests {
         drop(primary);
     }
 
-    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     // req: STO-001, STO-010, STO-012, DX-014
     fn offline_storage_compact_reclaims_freed_pages_and_preserves_authoritative_state() {
@@ -243,13 +240,7 @@ mod tests {
             DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x91; 10]).unwrap();
 
         let mut store = RedbStore::open(&path).unwrap();
-        store.initialize_legacy_fixture(id).unwrap();
-        crate::changelog_v3_activation::activate_validated(
-            store.shared.database.begin_write().unwrap(),
-            ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        store.initialize_fresh_v3_fixture(id).unwrap();
         drop(store);
 
         // 1. Allocate large pages in the lower region of the file.

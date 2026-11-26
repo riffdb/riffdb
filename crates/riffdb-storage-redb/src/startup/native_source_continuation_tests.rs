@@ -1,7 +1,6 @@
 //! Actual native prune/drain qualification and preservation evidence.
 use super::*;
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-032, END-007, END-008, REC-001
 #[test]
 fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
@@ -230,7 +229,6 @@ fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, END-007, END-008, REC-001
 #[test]
 fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_generation_holes() {

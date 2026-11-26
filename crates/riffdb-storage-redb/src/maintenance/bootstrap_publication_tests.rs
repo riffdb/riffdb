@@ -17,7 +17,6 @@ fn candidate(scope: &crate::test_path::ScopedDirectory) -> RedbValidatedBootstra
         .unwrap()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_publication_preserves_lineage_and_holds_engine_exclusion_until_release() {
     let scope = crate::test_path::ScopedDirectory::new("bootstrap-publication");
@@ -65,7 +64,6 @@ fn bootstrap_publication_preserves_lineage_and_holds_engine_exclusion_until_rele
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_startup_cannot_release_a_store_after_an_uncertain_namespace_sync() {
     let scope = crate::test_path::ScopedDirectory::new("bootstrap-open-sync-failure");
@@ -95,7 +93,6 @@ fn follower_startup_cannot_release_a_store_after_an_uncertain_namespace_sync() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_publication_refuses_a_primary_and_a_live_follower_then_replaces_the_closed_follower() {
     let scope = crate::test_path::ScopedDirectory::new("bootstrap-publication-refusals");
@@ -213,7 +210,6 @@ fn candidate_from_source(
         .unwrap()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_publication_cannot_roll_a_follower_back_to_an_older_source_fence() {
     use redb::ReadableDatabase;
@@ -247,7 +243,6 @@ fn bootstrap_publication_cannot_roll_a_follower_back_to_an_older_source_fence() 
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_publication_rejects_substituted_candidates_markers_and_temporary_files() {
     for what in ["candidate", "marker", "temporary"] {
@@ -269,7 +264,6 @@ fn bootstrap_publication_rejects_substituted_candidates_markers_and_temporary_fi
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_publication_repeated_crashes_keep_a_recoverable_candidate_and_gate_partial_replacements()
  {

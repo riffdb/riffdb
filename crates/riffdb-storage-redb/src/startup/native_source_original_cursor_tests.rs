@@ -71,7 +71,6 @@ fn original_cursor_admits_before_decode_retains_exact_graph_and_releases_last_ch
     assert_eq!(budget.observation().unwrap(), baseline);
     assert!(budget.try_acquire_worker().is_ok());
 }
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, REC-001
 #[test]
 fn original_cursor_refuses_equal_lineage_foreign_engine_before_admission() {
@@ -110,7 +109,6 @@ fn original_cursor_refuses_equal_lineage_foreign_engine_before_admission() {
         1
     );
 }
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, REC-001, LOG-001
 #[test]
 fn original_cursor_keeps_captured_frontier_across_real_compiled_append() {
@@ -135,7 +133,6 @@ fn original_cursor_keeps_captured_frontier_across_real_compiled_append() {
     );
     assert_eq!(ordinary_commits(&ports, 3).len(), 3);
 }
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: PRJ-004, STO-012, REC-001, LOG-001
 #[test]
 fn original_cursor_survives_real_extent_rotation_and_fences_reclamation() {
