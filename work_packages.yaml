@@ -40246,6 +40246,11 @@ work_packages:
         a_pruned_v025_store_is_prepared_and_still_served
         a_live_registration_is_refused_and_a_retired_one_is_not
         a_scratch_filesystem_that_runs_short_mid_run_refuses_the_dry_run
+      tests/storage_recovery/online_migration_cutover_matrix.rs:
+        an_online_migration_in_flight_is_refused_until_the_previous_build_completes_it
+        a_promoted_follower_that_applied_a_completed_migration_is_prepared
+        a_backup_root_from_another_promotion_contradicts_the_promotion_record
+        v025_attached_fenced_and_promoted_stores_meet_the_same_refusals
     decisions_taken:
     - Ownership is a non-blocking exclusive flock on the data directory itself, the lock
       primitive owner.lock uses. owner.lock is not reused because it lives under backup_root,

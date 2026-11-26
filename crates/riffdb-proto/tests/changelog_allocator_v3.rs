@@ -48,7 +48,7 @@ fn v3_history_and_follower_roots_have_bounded_noninterchangeable_identities() {
         (
             "riffdb.storage.v1.StoredReplicationFollowerStateV3",
             72,
-            215,
+            233,
         ),
     ] {
         let schema = writable_record_schema(name).expect("complete activation requires both roots");

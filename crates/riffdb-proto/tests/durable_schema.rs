@@ -2627,9 +2627,11 @@ fn registry_completion_descriptor_is_exact_and_predecessor_digest_remains_frozen
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
+    // ADR-0398 added the store instance identity to the follower record in
+    // place, before 1.0, which changed this digest once.
     assert_eq!(
         digest_hex,
-        "1b3d9ea0b5d88a0b9500e6a150f2633e5555846191a770e45b435d01dfdf680c"
+        "d60a8ba7fc1555fb2c13be3349df93256a30e82cd54d9d16ccf13e4704e58152"
     );
     assert_ne!(digest, record_registry_digest());
 }

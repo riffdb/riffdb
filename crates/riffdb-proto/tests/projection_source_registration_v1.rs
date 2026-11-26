@@ -401,7 +401,7 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredReplicationFollowerStateV3",
-        "7527914d75424cc5e9f137a9e33ef67fb77666301ca23b3273ab22bb17b3b087",
+        "5aa878947408110dc323a3d8805604a07e64eaaf39fe1f554f2654825ce67dde",
     ),
     (
         "riffdb.storage.v1.StoredReplicationSourceHoldV1",
@@ -796,7 +796,7 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredReplicationFollowerStateV3",
-        "7527914d75424cc5e9f137a9e33ef67fb77666301ca23b3273ab22bb17b3b087",
+        "5aa878947408110dc323a3d8805604a07e64eaaf39fe1f554f2654825ce67dde",
     ),
     (
         "riffdb.storage.v1.StoredReplicationSourceHoldV1",

@@ -1549,6 +1549,7 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
 /// main build resumes the migration to completion; a completed migration does
 /// not refuse, and the store is prepared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn an_online_migration_in_flight_is_refused_until_the_previous_build_completes_it() {
     use conversion_host_cli::{
         assert_converted, assert_refused, assert_same_bytes, convert, repaired_logical_content,
@@ -1867,6 +1868,7 @@ async fn apply_online_migration(
 /// is a primary whose migration is complete, so the host prepares it.
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
     use conversion_host_cli::{assert_converted, convert};
     let fixture = previous_cluster(
@@ -1889,6 +1891,7 @@ async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
 /// own receipts restored the store is prepared.
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn a_backup_root_from_another_promotion_contradicts_the_promotion_record() {
     use conversion_host_cli::{
         assert_converted, assert_refused, assert_same_bytes, convert, snapshot,
@@ -4425,6 +4428,7 @@ fn reserve_non_ephemeral_listener(
 /// changes a byte.
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 async fn v025_attached_fenced_and_promoted_stores_meet_the_same_refusals() {
     use conversion_host_cli::{
         assert_converted, assert_refused, assert_same_bytes, convert, snapshot,
