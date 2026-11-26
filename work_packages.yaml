@@ -39789,6 +39789,16 @@ work_packages:
       a_same_operation_reapply_completes_once_on_the_promoted_primary_and_its_follower,
       which aborted with DiskUnavailable under the full run and passes alone. The other
       failing steps are the same environment-only ones.
+      Third review. The service test
+      a_duplicate_of_an_in_flight_request_leaves_its_start_open holds the original on the
+      owner while a same-ID duplicate replays. RED, the duplicate returned
+      storage_unavailable and closed the original's start as Failed. GREEN, it returns
+      outcome_unknown with no row; the original then appends the only terminal row,
+      Succeeded, and a later replay reports acknowledged. The service and V3 retired_promotion
+      tests pass on both legs. ./scripts/acceptance --wp WP-995 --crate-only passes 16 of 21
+      steps. nextest runs 5432 tests and 5430 pass; the failures are campaign 3 (missing
+      tsc) and writer_thread_panic_stops_the_coordinator_and_exits_the_daemon_nonzero,
+      which failed under the full run and passes alone.
     decisions_taken:
     - The builder widened allowed_paths by one file,
       examples/ticketdesk/src/lifecycle_workload/native_observer.rs, because the new proto3
