@@ -11,7 +11,7 @@
     },
     {
       "name": "previous-main",
-      "commit": "bd029f270dd7ceecfd319356cfb8016f6d44950e",
+      "commit": "32c0847bb26cfdd2ff481ec6cb0ecb2a3bf9ca7e",
       "release": "main",
       "bins": ["riffdbd", "riffdb"],
       "fixture_bins": [
