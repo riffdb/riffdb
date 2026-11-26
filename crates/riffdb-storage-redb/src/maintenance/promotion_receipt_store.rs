@@ -415,6 +415,29 @@ pub(crate) fn encode_receipt_loss_acknowledgement(
     frame
 }
 
+/// Rebinds a well-formed acknowledgement frame to another control sequence and
+/// reseals its checksum, as an acknowledgement of a different promotion of the
+/// same lineage would read. `None` for a frame of the wrong size or magic.
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn rebind_receipt_loss_acknowledgement(
+    frame: &[u8],
+    control_sequence: u64,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    const CONTROL_SEQUENCE: std::ops::Range<usize> = 9 + 16 + 8 + 8 + 32..9 + 16 + 8 + 8 + 32 + 8;
+    let body = RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES - 32;
+    if frame.len() != RECEIPT_LOSS_ACKNOWLEDGEMENT_BYTES
+        || &frame[..9] != RECEIPT_LOSS_ACKNOWLEDGEMENT_MAGIC
+    {
+        return None;
+    }
+    let mut frame = frame[..body].to_vec();
+    frame[CONTROL_SEQUENCE].copy_from_slice(&control_sequence.to_be_bytes());
+    let checksum: [u8; 32] = Sha256::digest(&frame).into();
+    frame.extend_from_slice(&checksum);
+    Some(frame)
+}
+
 impl RedbMaintenanceStorage {
     /// Whether the acknowledgement beside the ledger binds exactly
     /// `retirement`'s promotion. An acknowledgement for another promotion is

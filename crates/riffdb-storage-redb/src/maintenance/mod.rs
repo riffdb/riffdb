@@ -59,6 +59,8 @@ pub(crate) use restore_custody::{
 };
 mod staged;
 mod store;
+#[cfg(feature = "test-fixtures")]
+pub(crate) use store::rebind_receipt_loss_acknowledgement;
 #[cfg(unix)]
 pub use store::{
     SourceMaintenanceAccessV1, SourceOfflineStorageSlotV1, SourceOrdinaryMaintenanceV1,

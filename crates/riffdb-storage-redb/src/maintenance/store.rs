@@ -78,6 +78,8 @@ pub use promotion_retirement::{
 };
 #[path = "promotion_receipt_store.rs"]
 mod promotion_receipts;
+#[cfg(feature = "test-fixtures")]
+pub(crate) use promotion_receipts::rebind_receipt_loss_acknowledgement;
 #[path = "restored_readiness.rs"]
 mod restored_readiness;
 // Qualify the intent owner and inventory before native transfer activation.
