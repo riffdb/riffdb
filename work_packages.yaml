@@ -39731,6 +39731,58 @@ work_packages:
   human_review_triggers:
   - The acknowledgement is exposed on MCP or an application SDK surface.
   - The finding lowers readiness, or an acknowledgement lifts a contradictory-receipt fence.
+  closure:
+    status: complete
+    completed_at: '2026-11-25'
+    requirements_satisfied: [REP-005, PRT-005]
+    evidence: RED then GREEN at the public boundary on the catalog V3 leg in
+      tests/replication_follower/retired_promotion.rs
+      (a_retired_store_without_its_receipt_stays_ready_and_reports_the_finding, real riffdbd
+      processes). On the unpatched code it failed at the first lost-receipt health check
+      (status Ready, no promotion_receipt component). GREEN, it proves the degraded finding
+      with readiness and the core components unchanged and a backup still served, a restored
+      receipt clearing it, ReceiptPresent writing nothing, a fence-only principal denied with a
+      Denied service-audit row and nothing written, the admin acknowledgement (Started and
+      Succeeded rows) clearing it to acknowledged, AlreadyAcknowledged on retry, the state
+      surviving restart, an acknowledgement rebound to another promotion ignored and replaced,
+      and an acknowledgement beside a contradictory receipt leaving the start refused. The
+      default leg proves the CLI command over a real daemon
+      (receipt_loss_acknowledgement_reports_no_retired_promotion_on_an_unpromoted_primary) and
+      the wire, conversion, DTO and registry shapes. ./scripts/acceptance --wp WP-995 --base
+      6e21e0f9 (the widening commit) passes 10 of 15 steps; the five failures are
+      environment-only. nextest runs 8492 tests and 8491 pass, the failure being
+      zero_downtime_evolution campaign 3, which needs the TypeScript runtime npm install;
+      check-generated fails only its query-client step under Node 26 (`as const`), and every
+      later generator passes --check; check-sdk-runtimes and handbook check fail only on the
+      missing tsc; check-container-startup needs release binaries.
+      ./scripts/check-catalog-v3-leg runs 8674 tests with 8673 passing; its two unlisted
+      failures were zero_downtime_evolution campaign 3 (the same missing tsc) and the
+      storage sha2 confinement test, fixed in fef6f68b6 and passing since, with the three V3
+      retired_promotion tests passing; fixtures/catalog-v3-leg/pending.txt is unchanged.
+      check-adr-obligations, check-requirement-coverage and the MCP interface checkpoint
+      pass.
+    decisions_taken:
+    - The builder widened allowed_paths by one file,
+      examples/ticketdesk/src/lifecycle_workload/native_observer.rs, because the new proto3
+      optional HealthComponent.promotion_receipt field must be named in its struct literal;
+      the widening is its own commit, scope is checked from it, and it awaits the
+      orchestrator's review.
+    - The running server never re-inspects its open store. A finding cell on the maintenance
+      owner holds the last retired ledger join taken at start; health reads it and the
+      acknowledgement updates it.
+    - The runtime acknowledgement re-takes that ledger join before writing, so a
+      contradictory receipt or another attempt planted after start refuses. The service maps
+      that refusal to LowerIntegrity (InternalDefect, readiness withdrawn), matching the
+      refused start it predicts; an acknowledgement never lifts it.
+    - MAX_AUTHENTICATED_HEALTH_COMPONENTS rises from 7 to 8 so every component kind can be
+      reported at once.
+    - The operation is global-only with an all-partition constraint and empty audit
+      targets, and requires AdministerCapabilities, like the other operator-only
+      administration writes.
+    - The MCP fixed health schema names the new component value so riffdb_server_health
+      can render it; no MCP tool or application SDK facade acknowledges a loss, which the
+      gRPC architecture test asserts.
+    - The CLI result reports the outcome in the standard status field.
 - id: WP-996
   name: Primary fence attribution closed shape in retained-chain validation
   tier: guarantee
