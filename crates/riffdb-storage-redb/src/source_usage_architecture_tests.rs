@@ -343,12 +343,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "administration_v3_retention_tests.rs",
-        "changelog_history_reclamation_respects_checkpoint_and_fences",
-        1,
-        &["73733badbd34113f194417c96ad11bdc9b1696e7f3432062f985e3602b79ad6f"],
-    ),
-    (
-        "administration_v3_retention_tests.rs",
         "control_only_publication_pins_exact_history_without_advancing_application_frontier",
         1,
         &["e9b5e344c221821170337da7099617b1edbdba1d77bc1c925010d515d21ce73f"],
@@ -459,13 +453,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "changelog_v3_control_tests.rs",
         "initialize_store",
         1,
-        &["f1343a97cd56975e8897e3ce139139dfb1a2b26b5ec666c1232b705571aaae80"],
-    ),
-    (
-        "derived/tests/follower_projection.rs",
-        "setup",
-        1,
-        &["436e34a86c972069570c27add2c57d5e2900de26e5073f4e3fae321be3219abc"],
+        &["b422789cca7cceaad416a39b0b3105b8cd4477c0f66d8fc6c7400abf2ebd2508"],
     ),
     (
         "extent_reclamation.rs",
@@ -478,6 +466,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "contract_migration_stage_ports_fixture",
         1,
         &["25ef3ea1933222c7324e55d86e29f4686c3d6d2d1ebf7be80f82d2588560929c"],
+    ),
+    (
+        "fresh_store_fixture.rs",
+        "attach_follower_image",
+        1,
+        &["e9f589171e15c17cf76c3ecb732da82cc0c00aaecdadd74af4db77193ad4cfa3"],
     ),
     (
         "primary_fence_proof_tests.rs",
@@ -496,12 +490,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "missing_entities_table_on_point_query_is_backend_integrity",
         1,
         &["8a9988ce913fdc3c7b3bdcf4ba136e1421ae5d1b70fbba56736b59300319c64c"],
-    ),
-    (
-        "replication_administration_write_tests.rs",
-        "fixture",
-        1,
-        &["13d67933249f5f12fed3c46b13281b43568ce7b5ac911cebb365b8981d019533"],
     ),
     (
         "replication_administration_write_tests.rs",
@@ -836,20 +824,14 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     (
         "store_changelog_lifecycle_tests.rs",
         "follower_restart_lifecycle_must_preserve_the_exact_upstream_successor",
-        2,
-        &["2c2ff0950fe7a4de93ff5adfda868d2f07ed1fbc8af9511aa850f4ec11dfdc01"],
+        1,
+        &["7fddc8ab0c1351113148827fbcb7055ba9c28db1ff55b7a080d0a070bc79704a"],
     ),
     (
         "store_export_ledger.rs",
         "install_empty_legacy_table",
         1,
         &["0b1e87e637eb388c9bbce5cc435456141057598fb7ead8f1750a131361dd7a40"],
-    ),
-    (
-        "store_follower_tests.rs",
-        "fixture",
-        1,
-        &["1e7516f1d0914a0edc6e05609d36d104390ed40e32ca445ed5ea1b6489c3ab95"],
     ),
     (
         "store_graceful_close.rs",

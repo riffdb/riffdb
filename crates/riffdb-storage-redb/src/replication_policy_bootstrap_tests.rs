@@ -236,10 +236,9 @@ fn retirement_withholds_manifest_and_pages_from_an_already_held_source() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn held_artifact_does_not_keep_the_source_open_or_rebind_to_a_reopened_source() {
-    let (scope, ports, registration) = stored_registration();
+    let (scope, ports, registration) = stored_registration_fresh();
     let source = ports
         .prepare_replication_bootstrap_v3(
             &scope.join("held-source-lifetime"),
@@ -346,7 +345,6 @@ fn registered_bootstrap_crash_child() {
     panic!("selected bootstrap custody crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn registered_bootstrap_crashes_keep_complete_custody_and_policy() {
     use std::process::{Command, Stdio};
@@ -359,7 +357,7 @@ fn registered_bootstrap_crashes_keep_complete_custody_and_policy() {
         "attachment-receipted",
         "attachment-committed",
     ] {
-        let (scope, ports, registration) = stored_registration();
+        let (scope, ports, registration) = stored_registration_fresh();
         let policy = registration.after();
         let artifact = bootstrap(policy, history(&ports).tail());
         let attaching = edge.starts_with("attachment-");

@@ -2,7 +2,7 @@
 // req: REP-006, REC-001, STO-012
 use super::*;
 use riffdb_storage_api::{
-    ChangelogLineageV3, FollowerHoldBudget, LeadershipEpochV1,
+    FollowerHoldBudget, LeadershipEpochV1,
     ReplicationAdministrationAwaitingDecision, ReplicationAdministrationCandidateTransaction,
     ReplicationAdministrationCandidateV1, ReplicationAdministrationIntentV1,
     ReplicationAdministrationRequestV1 as Request, ReplicationAdministrationResultV1 as ResultV1,
@@ -20,7 +20,6 @@ fn reopen_operational(path: &std::path::Path) -> RedbOperationalPorts {
     .unwrap()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_service_result_links_exact_action_and_target_on_new_request_replay() {
     let (_scope, mut ports, selected) = fixture();
@@ -64,7 +63,7 @@ fn lifecycle_service_result_links_exact_action_and_target_on_new_request_replay(
         (
             ServiceOperationV1::RegisterFollower,
             selected,
-            AdministrationSequence::first(),
+            AdministrationSequence::new(2).unwrap(),
             false,
         ),
         (
@@ -125,23 +124,14 @@ fn fixture() -> (
     RedbOperationalPorts,
     ReplicationFollowerAuditTargetV1,
 ) {
-    let (path, mut ports) = initialized_ports_for_fixture("follower-lifecycle-writes", true);
+    // A Fresh V3 source records the capability bootstrap in its history.
+    let (path, mut ports) = initialized_ports_for_fixture("follower-lifecycle-writes", false);
     ports
         .bootstrap_capability(&bootstrap_intent(20, capability_id(3), digest(1), 10))
         .unwrap();
-    let mut write = ports.shared.database.begin_write().unwrap();
-    let lineage = ChangelogLineageV3::new(database_id(), 1, LeadershipEpochV1::initial()).unwrap();
-    crate::changelog_v3_activation::stage_validated(
-        &mut write,
-        lineage,
-        riffdb_types::DualFrontier::new(None, AdministrationSequence::new(2)),
-    )
-    .unwrap();
-    ports.shared.commit_durable(write).unwrap();
-    // The isolated V3 fixture write creates a new physical source. Give that
-    // source the genuine operational startup handoff before indexed reads or
-    // closed administration writes; manually constructing ports would leave
-    // its admitted command directory pending.
+    // Give the source the genuine operational startup handoff before indexed
+    // reads or closed administration writes; manually constructed ports would
+    // leave its admitted command directory pending.
     drop(ports);
     let ports = reopen_operational(&path.0);
     let target = ReplicationFollowerAuditTargetV1::new(
@@ -169,7 +159,6 @@ fn execute(ports: &RedbOperationalPorts, request: Request) -> ResultV1 {
         .unwrap()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: TXN-042, STO-032, REC-001
 #[test]
 fn control_publication_preserves_complete_locator_for_both_source_views() {
@@ -194,7 +183,6 @@ fn control_publication_preserves_complete_locator_for_both_source_views() {
     assert_eq!(audit_count(&ports), count + 1);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn registration_and_retirement_are_atomic_and_replay_the_original_receipt() {
     let (_scope, ports, target) = fixture();
@@ -211,7 +199,7 @@ fn registration_and_retirement_are_atomic_and_replay_the_original_receipt() {
     };
     assert_eq!(
         original.administration_sequence(),
-        AdministrationSequence::new(3).unwrap()
+        AdministrationSequence::new(4).unwrap()
     );
     assert_eq!(
         original.after().phase(),
@@ -229,7 +217,7 @@ fn registration_and_retirement_are_atomic_and_replay_the_original_receipt() {
     };
     assert_eq!(
         released.administration_sequence(),
-        AdministrationSequence::new(4).unwrap()
+        AdministrationSequence::new(5).unwrap()
     );
     assert_eq!(
         released.before(),
@@ -267,7 +255,6 @@ fn register(target: ReplicationFollowerAuditTargetV1) -> Request {
     )
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_refusals_and_abandonment_preserve_history_and_original_generation() {
     use riffdb_storage_api::{
@@ -353,7 +340,6 @@ fn lifecycle_refusals_and_abandonment_preserve_history_and_original_generation()
     assert_eq!(audit_count(&ports), 3);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_adopts_legacy_fence_and_retirement_releases_only_matching_bootstrap_custody() {
     use riffdb_storage_api::{
@@ -428,7 +414,6 @@ fn lifecycle_adopts_legacy_fence_and_retirement_releases_only_matching_bootstrap
     history(&ports);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_drains_published_journal_audit_before_assigning_its_sequence() {
     use riffdb_storage_api::ServiceAuditGroupAppend;
@@ -445,17 +430,16 @@ fn lifecycle_drains_published_journal_audit_before_assigning_its_sequence() {
     };
     assert_eq!(
         record.observed().frontier().administration(),
-        AdministrationSequence::new(3)
+        AdministrationSequence::new(4)
     );
     assert_eq!(
         record.administration_sequence(),
-        AdministrationSequence::new(4).unwrap()
+        AdministrationSequence::new(5).unwrap()
     );
     assert_eq!(audit_count(&ports), 4);
     history(&ports);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn registration_capacity_refuses_new_identity_but_preserves_legacy_adoption() {
     use riffdb_storage_api::{
@@ -526,7 +510,6 @@ fn replication_administration_crash_child() {
     panic!("selected crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn lifecycle_process_crashes_recover_complete_receipt_hold_and_allocator_or_neither() {
     use std::process::{Command, Stdio};

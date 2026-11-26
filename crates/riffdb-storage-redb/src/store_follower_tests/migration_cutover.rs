@@ -147,7 +147,6 @@ fn run_schedule(stage_has_derived: bool, publish_cut: Step, resume_cut: Option<S
     assert_eq!(stage_leftovers(&path), Vec::<String>::new(), "{label}");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_stage_cutover_is_idempotent_at_every_crash_point() {
     for stage_has_derived in [true, false] {
@@ -168,7 +167,6 @@ fn follower_stage_cutover_is_idempotent_at_every_crash_point() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn uninterrupted_follower_stage_cutover_promotes_the_stage_sidecar() {
     let scope = crate::test_path::ScopedDirectory::new("follower-cutover-clean");
@@ -187,7 +185,6 @@ fn uninterrupted_follower_stage_cutover_promotes_the_stage_sidecar() {
     assert_eq!(stage_leftovers(&path), Vec::<String>::new());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn repeated_publish_after_a_post_rename_failure_keeps_the_recorded_intent() {
     let scope = crate::test_path::ScopedDirectory::new("follower-cutover-republish");

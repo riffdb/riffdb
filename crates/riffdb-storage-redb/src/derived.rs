@@ -2571,28 +2571,6 @@ contract Recovery version 1 {
             .expect("commit derived control");
     }
 
-    fn install_control_on_primary(
-        ports: &RedbOperationalPorts,
-        physical_identity: &ProjectionIdentity,
-        control: &StoredProjectionControlV1,
-    ) {
-        let encoded = encode_projection_control_v1(control).expect("encode control");
-        let key = ProjectionFrontierKey::new(physical_identity.clone());
-        let encoded_key = encode_projection_frontier_key(&key);
-        let access = ports.begin_write().expect("begin primary control");
-        {
-            let mut controls = access
-                .transaction()
-                .expect("primary control transaction")
-                .open_table(PROJECTION_FRONTIER)
-                .expect("primary control table");
-            controls
-                .insert(encoded_key, encoded.as_bytes())
-                .expect("insert primary control");
-        }
-        access.commit().expect("commit primary control");
-    }
-
     // req: OUT-001, OUT-002, TXN-042
     #[test]
     fn armed_projection_control_transition_preserves_public_and_private_roles() {

@@ -52,7 +52,6 @@ fn assert_membership(applier: &RedbFollowerApplier, pending: bool, undelivered: 
     assert!(!more);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_updates_outbox_and_route_indexes_without_rebuilding_history() {
     let scope = crate::test_path::ScopedDirectory::new("follower-indexes");
@@ -112,7 +111,6 @@ fn follower_updates_outbox_and_route_indexes_without_rebuilding_history() {
     assert_eq!(applier.shared.transient_index_rebuilds(), 0);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_index_publication_releases_its_lock_across_durability() {
     let scope = crate::test_path::ScopedDirectory::new("follower-index-publication");
@@ -177,7 +175,6 @@ fn follower_index_publication_releases_its_lock_across_durability() {
     assert_membership(&applier, true, true, false);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_bad_index_transition_rolls_back_authority_and_fences_the_handle() {
     let scope = crate::test_path::ScopedDirectory::new("follower-index-refusal");
@@ -252,7 +249,6 @@ fn follower_index_process_child() {
     panic!("requested follower index crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_index_crashes_rebuild_only_the_durable_prefix_before_retry() {
     for edge in ["receipt", "roots", "committed", "indexes-published"] {

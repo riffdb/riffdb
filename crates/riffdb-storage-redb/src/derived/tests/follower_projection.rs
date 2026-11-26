@@ -4,23 +4,23 @@ use super::*;
 use redb::ReadableDatabase;
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeScanReader, ChangelogHistoryStateV3,
-    ChangelogLineageV3, CommitScanRequest, LeadershipEpochV1, ProjectionApplyRowObservation,
-    ProjectionApplySnapshotReader, ProjectionGenerationPosition, ReplicationFollowerStateV3,
-    StorageScanLimit,
+    CommitScanRequest, ProjectionApplyRowObservation, ProjectionApplySnapshotReader,
+    ProjectionGenerationPosition, StorageScanLimit,
 };
 
 fn setup(path: &std::path::Path) -> (ChangelogHistoryStateV3, StoredProjectionControlV1) {
     let mut store =
         RedbStore::open_with_commit_profile(path, crate::RedbCommitProfile::Hardened).unwrap();
-    store.initialize_legacy_fixture(database_id()).unwrap();
+    store.initialize_fresh_v3_fixture(database_id()).unwrap();
     let ports = crate::store::RedbDormantPorts {
         pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
     .unwrap();
+    // The source history records each command, as its upstream did.
     for n in 1..=2 {
-        seed_command(&ports, CommitSequence::new(n).unwrap(), 0);
+        seed_recorded_command(&ports, CommitSequence::new(n).unwrap());
     }
     let schema = recovery_projection_schema();
     let control = StoredProjectionControlV1::new(
@@ -37,40 +37,76 @@ fn setup(path: &std::path::Path) -> (ChangelogHistoryStateV3, StoredProjectionCo
     )
     .unwrap();
     install_control(&ports, schema.identity(), &control);
-    install_control_on_primary(&ports, schema.identity(), &control);
-    let history = crate::changelog_v3_activation::activate_validated(
-        ports.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(database_id(), 1, LeadershipEpochV1::initial()).unwrap(),
-        riffdb_types::DualFrontier::new(Some(CommitSequence::new(2).unwrap()), None),
+    install_recorded_control_on_primary(&ports, schema.identity(), &control);
+    let history = crate::changelog_v3_roots::validate_retained_history(
+        &ports.shared.database.begin_read().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        history.tail().frontier().application(),
+        Some(CommitSequence::new(2).unwrap())
+    );
+    crate::fresh_store_fixture::attach_follower_image(&ports.shared, history).unwrap();
+    (history, control)
+}
+
+/// Installs the primary projection control through the captured direct-write
+/// owner, so the Fresh V3 source history covers it.
+fn install_recorded_control_on_primary(
+    ports: &crate::RedbOperationalPorts,
+    physical_identity: &ProjectionIdentity,
+    control: &StoredProjectionControlV1,
+) {
+    let encoded = encode_projection_control_v1(control).unwrap();
+    let key = ProjectionFrontierKey::new(physical_identity.clone());
+    let key = encode_projection_frontier_key(&key);
+    let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+        &ports.shared.database,
+        crate::RedbCommitProfile::Hardened,
+        riffdb_storage_api::ChangelogAttributionV3::ProjectionControl,
     )
     .unwrap();
-    let write = ports.shared.database.begin_write().unwrap();
+    write
+        .open_table(PROJECTION_FRONTIER)
+        .unwrap()
+        .insert(key, encoded.as_bytes())
+        .unwrap();
+    write.finish().unwrap().commit(&ports.shared).unwrap();
+}
+
+/// Writes the same command rows as `seed_command(.., 0)` through the captured
+/// direct-write owner, so the Fresh V3 source history covers the command.
+fn seed_recorded_command(ports: &crate::RedbOperationalPorts, sequence: CommitSequence) {
+    let (commit, events) = command_graph_at(sequence, 0);
+    assert!(events.is_empty());
+    let encoded_commit = encode_commit_record_v1(&commit).unwrap();
+    let next = sequence.checked_next().map_or(
+        riffdb_storage_api::ApplicationSequenceAllocator::Exhausted,
+        riffdb_storage_api::ApplicationSequenceAllocator::Next,
+    );
+    let allocator = encode_application_sequence_allocator_v1(next).unwrap();
+    let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+        &ports.shared.database,
+        crate::RedbCommitProfile::Hardened,
+        riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+    )
+    .unwrap();
+    let key = encode_application_sequence_key(sequence);
+    assert!(
+        write
+            .open_table(COMMITS)
+            .unwrap()
+            .insert(key.as_slice(), encoded_commit.as_bytes())
+            .unwrap()
+            .is_none()
+    );
     write
         .open_table(META)
         .unwrap()
-        .insert(
-            N::ReplicationFollowerState.metadata_key().unwrap(),
-            riffdb_storage_api::proto_codec::encode_replication_follower_state_v3(
-                ReplicationFollowerStateV3::attached(
-                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
-                        .unwrap(),
-                    history.lineage(),
-                    history.tail(),
-                    None,
-                )
-                .unwrap(),
-            )
-            .unwrap()
-            .as_bytes(),
-        )
+        .insert(META_APPLICATION_SEQUENCE, allocator.as_bytes())
         .unwrap();
-    write
-        .open_table(crate::changelog_v3_activation::HISTORY)
-        .unwrap()
-        .retain(|_, _| false)
-        .unwrap();
-    ports.shared.commit_durable(write).unwrap();
-    (history, control)
+    write.finish().unwrap().commit(&ports.shared).unwrap();
 }
 
 fn open(path: &std::path::Path) -> crate::RedbFollowerApplier {
@@ -176,7 +212,6 @@ fn observe(applier: &crate::RedbFollowerApplier, n: u64, count: u64) {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authority() {
     let path = TestDatabasePath::new("follower-projection-replay");
@@ -253,7 +288,6 @@ fn follower_projection_replay_is_durable_idempotent_and_preserves_source_authori
     assert_eq!(authority(&path.0), before);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_projection_refusals_preserve_rows_and_fuse_the_writer() {
     for violation in [
@@ -403,7 +437,6 @@ fn follower_projection_process_child() {
     panic!("requested projection crash did not fire");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_projection_crashes_keep_rows_and_markers_atomic_without_authoritative_writes() {
     for edge in ["projection-staged", "projection-committed"] {
@@ -439,7 +472,6 @@ fn follower_projection_crashes_keep_rows_and_markers_atomic_without_authoritativ
 mod tests {
     use super::*;
 
-    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     #[test]
     fn follower_projection_preflight_rejects_incomplete_history_without_writing() {
         use riffdb_storage_api::{

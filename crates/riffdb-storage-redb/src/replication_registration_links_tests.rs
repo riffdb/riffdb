@@ -241,8 +241,38 @@ pub(crate) fn stored_registration() -> (
     crate::RedbOperationalPorts,
     Record,
 ) {
-    let (scope, ports, states) = crate::changelog_v3_control_tests::fixture();
+    stored_registration_over(crate::changelog_v3_control_tests::fixture())
+}
+
+/// The same stored registration over a Fresh V3 source population. Its record
+/// takes the administration sequence after the FreshV3 catalog origin.
+pub(crate) fn stored_registration_fresh() -> (
+    crate::test_path::ScopedDirectory,
+    crate::RedbOperationalPorts,
+    Record,
+) {
+    stored_registration_over(crate::changelog_v3_control_tests::fresh_fixture())
+}
+
+fn stored_registration_over(
+    (scope, ports, states): (
+        crate::test_path::ScopedDirectory,
+        crate::RedbOperationalPorts,
+        Vec<History>,
+    ),
+) -> (
+    crate::test_path::ScopedDirectory,
+    crate::RedbOperationalPorts,
+    Record,
+) {
     let history = *states.last().unwrap();
+    let administration = history
+        .tail()
+        .frontier()
+        .administration()
+        .map_or(AdministrationSequence::first(), |covered| {
+            covered.checked_next().unwrap()
+        });
     let hold = Hold::new(
         ReplicationSourceHoldIdV1::new([0x41; 16]).unwrap(),
         Kind::FollowerAcknowledgement,
@@ -259,7 +289,7 @@ pub(crate) fn stored_registration() -> (
     )
     .unwrap();
     let record = Record::new(
-        AdministrationSequence::first(),
+        administration,
         Timestamp::new(1_700_000_000, 0).unwrap(),
         Action::RegisterFollower,
         Target::new(

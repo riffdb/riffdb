@@ -3,7 +3,6 @@
 use super::*;
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeTransactionV3, ChangelogAttributionV3,
-    ChangelogLineageV3, LeadershipEpochV1,
 };
 use std::sync::Arc;
 
@@ -23,13 +22,7 @@ fn initialized_with_controller(
     let id =
         riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x73; 10])
             .unwrap();
-    store.initialize_legacy_fixture(id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        riffdb_types::DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(id).unwrap();
     store
 }
 
@@ -379,19 +372,16 @@ fn prefix_checkpoint_receipt_process_child() {
     panic!("the requested checkpoint crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_prefix_checkpoint_crashes_preserve_original_or_complete_receipted_proof() {
     checkpoint_crashes(false, false);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn invalid_optional_checkpoint_crashes_preserve_exact_preimage_or_atomic_replacement() {
     checkpoint_crashes(true, false);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-032, REC-001, REC-002, REC-005
 #[test]
 fn online_prefix_refresh_crashes_preserve_original_or_complete_validated_receipt() {

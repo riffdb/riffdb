@@ -350,20 +350,23 @@ fn chained_audit_batch_with_source_cut(
     let mut expected = Vec::new();
     let mut previous_hash = origin_hash;
     let mut allocator = history.expected_allocator();
-    for index in 1..=count {
-        let sequence = AdministrationSequence::new(index).unwrap();
-        let before = if index == 1 {
-            AdministrationSequenceAllocator::initial()
-        } else {
+    // Audits continue after the administration sequence the history already
+    // covers: none on an inactive-at-zero store, the catalog origin's
+    // sequence 1 on a Fresh V3 store.
+    let mut previous = history.tail().frontier().administration();
+    for _ in 1..=count {
+        let sequence = previous.map_or(AdministrationSequence::first(), |covered| {
+            covered.checked_next().unwrap()
+        });
+        let before = previous.map_or(AdministrationSequenceAllocator::initial(), |_| {
             AdministrationSequenceAllocator::Next(sequence)
-        };
-        let after =
-            AdministrationSequenceAllocator::Next(AdministrationSequence::new(index + 1).unwrap());
+        });
+        let after = AdministrationSequenceAllocator::Next(sequence.checked_next().unwrap());
         let next_allocator = allocator.allocate_one().unwrap().1;
         let unbound = JournalFrame::service_audit(
             database_id,
             None,
-            (index > 1).then(|| AdministrationSequence::new(index - 1).unwrap()),
+            previous,
             Some(sequence),
             1,
             previous_hash,
@@ -411,9 +414,10 @@ fn chained_audit_batch_with_source_cut(
         )));
         previous_hash = source.encode().unwrap().frame_hash();
         allocator = next_allocator;
+        previous = Some(sequence);
         sources.push(source);
         expected.push(receipt);
-        if include_source_cut && index == 2 {
+        if include_source_cut && sources.len() == 2 {
             use crate::journal::{SourceReceiptPreimage, SourceReclamationProof};
             use riffdb_storage_api::{
                 AuthoritativeTransactionV3, ChangelogHistoryPointV3 as Point,
@@ -471,7 +475,12 @@ fn chained_audit_batch_with_source_cut(
 
     let lane = crate::journal::JournalLane::open(
         &crate::journal::journal_path(path),
-        &crate::journal::JournalFileHeader::with_frontiers(database_id, None, None, origin_hash),
+        &crate::journal::JournalFileHeader::with_frontiers(
+            database_id,
+            None,
+            history.tail().frontier().administration(),
+            origin_hash,
+        ),
     )
     .unwrap();
     let mut frames = Vec::new();
@@ -516,7 +525,7 @@ fn chained_audit_batch_with_source_cut(
     let batch = JournalCheckpointBatch {
         database_id,
         checkpoint_sequence: None,
-        checkpoint_administration_sequence: None,
+        checkpoint_administration_sequence: history.tail().frontier().administration(),
         checkpoint_hash: origin_hash,
         last_sequence: None,
         last_administration_sequence: frames.last().unwrap().covered_administration_sequence,
@@ -998,14 +1007,7 @@ fn checkpoint_two_phase_commit_dirty_restart_child() {
     let mut store = RedbStore::open(&path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x79; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        lineage,
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(database_id).unwrap();
     store
         .shared
         .advance_dirty_lifecycle_before_activation(database_id, 1, None)
@@ -1022,7 +1024,7 @@ fn checkpoint_two_phase_commit_dirty_restart_child() {
     let first_batch = JournalCheckpointBatch {
         database_id,
         checkpoint_sequence: None,
-        checkpoint_administration_sequence: None,
+        checkpoint_administration_sequence: current_history.tail().frontier().administration(),
         checkpoint_hash: first_frame.previous_hash,
         last_sequence: None,
         last_administration_sequence: first_frame.covered_administration_sequence,
@@ -1043,7 +1045,6 @@ fn checkpoint_two_phase_commit_dirty_restart_child() {
     std::process::exit(93);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-002, REC-005, STO-032
 #[test]
 fn checkpoint_two_phase_commit_avoids_dirty_restart_engine_repair() {
@@ -1073,18 +1074,19 @@ fn checkpoint_two_phase_commit_avoids_dirty_restart_engine_repair() {
     let recovered_history = crate::changelog_v3_roots::validate_retained_history(&pin)
         .unwrap()
         .unwrap();
-    // 1 (activation) + 1 (dirty lifecycle) + 1 (checkpointed frame 1) + 1 (replayed suffix frame 2) = 4
+    // 1 (Fresh V3 origin) + 1 (dirty lifecycle) + 1 (checkpointed frame 1) + 1 (replayed suffix frame 2) = 4
     assert_eq!(recovered_history.tail().sequence().get(), 4);
+    // The two frames' audits follow the origin's administration sequence 1.
     let audit_table = pin.open_table(crate::layout::AUDIT).unwrap();
     assert!(
         audit_table
-            .get(crate::keys::encode_audit_key(AdministrationSequence::new(1).unwrap()).as_slice())
+            .get(crate::keys::encode_audit_key(AdministrationSequence::new(2).unwrap()).as_slice())
             .unwrap()
             .is_some()
     );
     assert!(
         audit_table
-            .get(crate::keys::encode_audit_key(AdministrationSequence::new(2).unwrap()).as_slice())
+            .get(crate::keys::encode_audit_key(AdministrationSequence::new(3).unwrap()).as_slice())
             .unwrap()
             .is_some()
     );

@@ -5,47 +5,17 @@ use riffdb_storage_api::{
     AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogLineageV3, LeadershipEpochV1,
 };
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: REP-002, REP-003
 fn follower_restart_lifecycle_must_preserve_the_exact_upstream_successor() {
-    use riffdb_storage_api::{
-        AuthoritativeNamespaceV1 as N, ReplicationFollowerStateV3,
-        proto_codec::encode_replication_follower_state_v3,
-    };
     let scope = crate::test_path::ScopedDirectory::new("v3-follower-lifecycle-conflict");
     let mut store = RedbStore::open(scope.join("db.redb")).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x74; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap();
-    let original = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        lineage,
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let original = store.initialize_fresh_v3_fixture(database_id).unwrap();
     // Isolated attached-root fixture: this is not a bootstrap implementation or
     // an alternative production attachment authority.
-    let attached = ReplicationFollowerStateV3::attached(
-        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
-        lineage,
-        original.tail(),
-        None,
-    )
-    .unwrap();
-    let write = store.shared.database.begin_write().unwrap();
-    write
-        .open_table(META)
-        .unwrap()
-        .insert(
-            N::ReplicationFollowerState.metadata_key().unwrap(),
-            encode_replication_follower_state_v3(attached)
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
-    store.shared.commit_durable(write).unwrap();
+    store.attach_fresh_v3_follower_fixture(original).unwrap();
     let epoch = store.shared.durable_commit_epoch();
     store
         .shared

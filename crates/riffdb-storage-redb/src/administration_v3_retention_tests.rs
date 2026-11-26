@@ -119,9 +119,9 @@ fn checkpoint(ports: &RedbOperationalPorts) -> ChangelogHistoryStateV3 {
     .unwrap()
 }
 
-fn authority(
-    snapshot: &dyn PublishedDurableSnapshot,
-) -> BTreeMap<(riffdb_storage_api::AuthoritativeNamespaceV1, Vec<u8>), Vec<u8>> {
+// Keyed by the closed V3 namespace tag: a Fresh V3 source also retains rows in
+// V3-only namespaces (its catalog origin's allocator and admission roots).
+fn authority(snapshot: &dyn PublishedDurableSnapshot) -> BTreeMap<(u16, Vec<u8>), Vec<u8>> {
     let mut cursor = snapshot.authoritative_state_v3().unwrap();
     let mut rows = BTreeMap::new();
     let mut ends = 0;
@@ -130,21 +130,24 @@ fn authority(
             Some(AuthoritativeStateStepV3::Row(row)) => {
                 let (namespace, key, value) = row.into_parts();
                 assert!(
-                    rows.insert(
-                        (
-                            namespace
-                                .as_v1()
-                                .expect("frozen predecessor audit inventory namespace"),
-                            key.into_vec()
-                        ),
-                        value.into_vec(),
-                    )
-                    .is_none()
+                    rows.insert((namespace.tag(), key.into_vec()), value.into_vec())
+                        .is_none()
                 );
             }
             Some(AuthoritativeStateStepV3::EndNamespace(_)) => ends += 1,
             None => {
-                assert_eq!(ends, 53);
+                // One end per replicated namespace of the store's catalog,
+                // which is V3 for a Fresh V3 source.
+                assert_eq!(
+                    ends,
+                    riffdb_storage_api::AuthoritativeStateCatalogV3
+                        .namespaces()
+                        .filter(|namespace| {
+                            namespace.class()
+                                == riffdb_storage_api::ReplicationAuthorityClassV1::ReplicatedAuthoritative
+                        })
+                        .count()
+                );
                 return rows;
             }
         }
@@ -152,7 +155,6 @@ fn authority(
     panic!("bounded audit fixture inventory did not end");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn changelog_history_reclamation_respects_checkpoint_and_fences() {
     let scope = crate::test_path::ScopedDirectory::new("v3-real-retention");
@@ -164,20 +166,10 @@ fn changelog_history_reclamation_respects_checkpoint_and_fences() {
         Arc::new(Observer(sender)),
     )
     .unwrap();
-    store
-        .initialize_legacy_fixture(super::tests::database_id())
+    let anchor = store
+        .initialize_fresh_v3_fixture(super::tests::database_id())
         .unwrap();
-    let lineage =
-        ChangelogLineageV3::new(super::tests::database_id(), 1, LeadershipEpochV1::initial())
-            .unwrap();
-    let mut transaction = store.shared.database.begin_write().unwrap();
-    let anchor = crate::changelog_v3_activation::stage_validated(
-        &mut transaction,
-        lineage,
-        riffdb_types::DualFrontier::INITIAL,
-    )
-    .unwrap();
-    store.shared.commit_durable(transaction).unwrap();
+    let lineage = anchor.lineage();
     let mut ports = RedbDormantPorts {
         pending_v3_activation: None,
         shared: store.shared,

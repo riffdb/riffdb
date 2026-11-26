@@ -54,7 +54,6 @@ fn journaled_source_crash_child() {
     panic!("selected journaled source crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn journaled_source_reclamation_crashes_preserve_atomic_floor_and_receipt() {
     use std::process::{Command, Stdio};
@@ -70,7 +69,7 @@ fn journaled_source_reclamation_crashes_preserve_atomic_floor_and_receipt() {
     ] {
         let scope = crate::test_path::ScopedDirectory::new("journaled-source-crash");
         let path = scope.join("db.redb");
-        let (ports, _) = initialize(&path);
+        let (ports, _) = initialize_fresh(&path);
         let before = history(&ports);
         let original: Vec<_> = ports
             .shared

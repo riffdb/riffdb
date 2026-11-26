@@ -5,7 +5,7 @@ use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeTransactionV3, ChangelogAttributionV3 as A,
     ChangelogLineageV3, LeadershipEpochV1,
 };
-use riffdb_types::{DatabaseId, DualFrontier};
+use riffdb_types::DatabaseId;
 
 #[test]
 fn tombstone_scan_includes_only_the_predecessor_and_requested_physical_range() {
@@ -108,13 +108,7 @@ fn prune_retained_plans_and_tombstone_length_refuse_bounds_before_buffer_growth(
 fn initialized(path: &Path) {
     let mut store = RedbStore::open(path).unwrap();
     let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0xd4; 10]).unwrap();
-    store.initialize_legacy_fixture(id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(id).unwrap();
 }
 
 fn read(path: &Path) -> (Vec<AuthoritativeTransactionV3>, Option<Vec<u8>>) {
@@ -139,7 +133,6 @@ fn read(path: &Path) -> (Vec<AuthoritativeTransactionV3>, Option<Vec<u8>>) {
     (receipts, holds)
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_operator_hold_changes_retain_exact_receipts_and_noops_do_not_allocate() {
     let scope = crate::test_path::ScopedDirectory::new("v3-offline-holds");
@@ -169,7 +162,10 @@ fn offline_operator_hold_changes_retain_exact_receipts_and_noops_do_not_allocate
         assert_eq!(mutation.namespace(), N::RetentionHolds);
         assert!(mutation.matches_prior(before.1.as_deref()));
         assert_eq!(mutation.value(), after.1.as_deref());
-        assert_eq!(receipt.binding().covered_frontier, DualFrontier::INITIAL);
+        assert_eq!(
+            receipt.binding().covered_frontier,
+            RedbStore::fresh_v3_origin_frontier()
+        );
         if step == 2 {
             offline.remove_hold("operator").unwrap();
         } else if step == 1 {
@@ -184,7 +180,6 @@ fn offline_operator_hold_changes_retain_exact_receipts_and_noops_do_not_allocate
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_hold_receipts_preserve_before_commit_and_unknown_outcomes() {
     for committed in [false, true] {
@@ -218,7 +213,6 @@ fn offline_hold_receipts_preserve_before_commit_and_unknown_outcomes() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_projection_holds_receipt_audit_allocator_and_hold_together() {
     let scope = crate::test_path::ScopedDirectory::new("v3-offline-projection-hold");
@@ -239,7 +233,7 @@ fn offline_projection_holds_receipt_audit_allocator_and_hold_together() {
             .administration()
             .unwrap()
             .get(),
-        1
+        2
     );
     for namespace in [N::RetentionHolds, N::NextAdministrationSequence, N::Audit] {
         assert!(
@@ -265,7 +259,7 @@ fn offline_projection_holds_receipt_audit_allocator_and_hold_together() {
             .administration()
             .unwrap()
             .get(),
-        2
+        3
     );
     assert_eq!(
         reattached.0[1].encode().unwrap(),
@@ -273,7 +267,6 @@ fn offline_projection_holds_receipt_audit_allocator_and_hold_together() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn offline_hold_refuses_interior_history_corruption_before_any_metadata_change() {
     let scope = crate::test_path::ScopedDirectory::new("v3-offline-hold-refusal");
@@ -346,7 +339,6 @@ fn offline_v3_hold_process_child() {
     panic!("hold crash edge not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn actual_offline_hold_process_crashes_preserve_original_or_complete_receipt() {
     for edge in ["mutations", "receipt", "roots", "committed"] {

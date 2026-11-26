@@ -19,40 +19,8 @@ fn fixture(path: &Path) -> ChangelogHistoryStateV3 {
     let mut store = RedbStore::open(path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x76; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
-    let write = store.shared.database.begin_write().unwrap();
-    write
-        .open_table(META)
-        .unwrap()
-        .insert(
-            N::ReplicationFollowerState.metadata_key().unwrap(),
-            encode_replication_follower_state_v3(
-                ReplicationFollowerStateV3::attached(
-                    riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
-                        .unwrap(),
-                    history.lineage(),
-                    history.tail(),
-                    None,
-                )
-                .unwrap(),
-            )
-            .unwrap()
-            .as_bytes(),
-        )
-        .unwrap();
-    // Source-only populations are never part of a follower bootstrap.
-    write
-        .open_table(crate::changelog_v3_activation::HISTORY)
-        .unwrap()
-        .retain(|_, _| false)
-        .unwrap();
-    store.shared.commit_durable(write).unwrap();
+    let history = store.initialize_fresh_v3_fixture(database_id).unwrap();
+    store.attach_fresh_v3_follower_fixture(history).unwrap();
     history
 }
 
@@ -131,7 +99,6 @@ fn require_follower_engine_repair(path: &Path) -> Vec<u8> {
     bytes
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001, REC-006, END-001
 #[test]
 fn private_archive_follower_refuses_repair_before_replay_and_projection_preparation() {
@@ -159,7 +126,6 @@ fn private_archive_follower_refuses_repair_before_replay_and_projection_preparat
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REP-003, REC-001, REC-006
 #[test]
 fn ordinary_published_follower_retains_engine_crash_recovery() {
@@ -176,7 +142,6 @@ fn ordinary_published_follower_retains_engine_crash_recovery() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_handle_refuses_source_state_and_never_exposes_source_activation() {
     let scope = crate::test_path::ScopedDirectory::new("follower-open");
@@ -210,7 +175,6 @@ fn follower_handle_refuses_source_state_and_never_exposes_source_activation() {
     assert!(dormant.into_operational_after_catalog_validation().is_err());
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_frame_is_one_durable_transaction_and_repeated_receipts_are_read_only() {
     let scope = crate::test_path::ScopedDirectory::new("follower-atomic-frame");
@@ -255,7 +219,6 @@ fn follower_frame_is_one_durable_transaction_and_repeated_receipts_are_read_only
     assert_eq!(reopened.shared.durable_commit_epoch(), 0);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_late_predecessor_failure_aborts_all_rows_and_fuses_the_applier() {
     let scope = crate::test_path::ScopedDirectory::new("follower-aborted-frame");
@@ -314,7 +277,6 @@ fn follower_apply_process_child() {
     panic!("requested follower crash edge did not fire");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_process_crashes_preserve_whole_frames_and_exact_retry_positions() {
     for edge in ["receipt", "roots", "committed"] {
@@ -371,7 +333,6 @@ fn follower_process_crashes_preserve_whole_frames_and_exact_retry_positions() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 // req: REP-004, REC-002
 fn follower_acknowledgement_crashes_never_allocate_or_rewrite_source_receipts() {
@@ -447,7 +408,6 @@ fn follower_acknowledgement_crashes_never_allocate_or_rewrite_source_receipts() 
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_refuses_substituted_frames_lineage_epoch_and_sequence_without_mutation() {
     for arm in 0..5 {
@@ -516,7 +476,6 @@ fn follower_refuses_substituted_frames_lineage_epoch_and_sequence_without_mutati
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_consumer_port_preserves_durable_position_across_reconnect() {
     let scope = crate::test_path::ScopedDirectory::new("follower-consumer-port");
@@ -539,7 +498,6 @@ fn follower_consumer_port_preserves_durable_position_across_reconnect() {
     assert_eq!(reopened.durable_position().unwrap(), next);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_never_copies_or_materializes_source_history_rows() {
     let scope = crate::test_path::ScopedDirectory::new("follower-source-only-history");
@@ -651,7 +609,6 @@ fn empty_history_requires_exact_attached_progress_and_no_source_controls() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn durable_applied_hash_rejects_changed_retry_payload_after_restart() {
     let scope = crate::test_path::ScopedDirectory::new("follower-retry-hash");
@@ -681,7 +638,6 @@ fn durable_applied_hash_rejects_changed_retry_payload_after_restart() {
     assert_eq!(applier.shared.durable_commit_epoch(), 0);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: EXP-006, EXP-007, EXP-009, REP-003
 #[test]
 fn follower_export_ledger_applies_complete_prefix_and_survives_exact_retry_restart() {

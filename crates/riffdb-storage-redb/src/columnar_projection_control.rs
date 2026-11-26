@@ -691,38 +691,6 @@ mod tests {
             .expect("commit history stamp");
     }
 
-    fn install_control_without_columnar_failpoint(
-        ports: &RedbOperationalPorts,
-        control: &StoredColumnarProjectionControlV1,
-        current_history_incarnation: u64,
-    ) {
-        let access = ports.begin_write().expect("begin control install");
-        let key = encode_columnar_projection_control_key(control.source()).expect("control key");
-        let value = encode_columnar_projection_control_v1(control).expect("control value");
-        let mut controls = access
-            .transaction()
-            .expect("control transaction")
-            .open_table(COLUMNAR_PROJECTION_CONTROLS)
-            .expect("open controls");
-        controls
-            .insert(key.as_slice(), value.as_bytes())
-            .expect("install control");
-        drop(controls);
-        let encoded = crate::codec::encode_history_incarnation_v1(current_history_incarnation)
-            .expect("encode current history");
-        let mut meta = access
-            .transaction()
-            .expect("metadata transaction")
-            .open_table(META)
-            .expect("open metadata");
-        meta.insert(META_HISTORY_INCARNATION, encoded.as_bytes())
-            .expect("install current history");
-        drop(meta);
-        access
-            .commit_for(RedbTestOperation::Initialization)
-            .expect("commit control fixture");
-    }
-
     // req: REC-001, PRJ-004, PRJ-006, PRJ-008, PRJ-009, PRJ-010
     #[test]
     fn columnar_history_reset_uses_transaction_current_incarnation() {
@@ -774,14 +742,31 @@ mod tests {
         );
     }
 
-    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
+    fn install_control_row(
+        ports: &RedbOperationalPorts,
+        control: &StoredColumnarProjectionControlV1,
+    ) {
+        let access = ports.begin_write().expect("begin control install");
+        let key = encode_columnar_projection_control_key(control.source()).expect("control key");
+        let value = encode_columnar_projection_control_v1(control).expect("control value");
+        access
+            .transaction()
+            .expect("control transaction")
+            .open_table(COLUMNAR_PROJECTION_CONTROLS)
+            .expect("open controls")
+            .insert(key.as_slice(), value.as_bytes())
+            .expect("install control");
+        access
+            .commit_for(RedbTestOperation::Initialization)
+            .expect("commit control fixture");
+    }
+
     // req: REC-001, PRJ-004, PRJ-006, PRJ-008, PRJ-009, PRJ-010
     #[test]
     fn columnar_history_reset_unknown_commit_rereads_exact_control() {
         let controller = RedbTestController::return_unknown_after_commit(
             RedbTestOperation::ColumnarProjectionControl,
         );
-        let (path, ports) = legacy_ports("columnar-history-reset-unknown", controller);
         let (source, definition) = source();
         let stale = StoredColumnarProjectionControlV1::initialize_fresh_v1(
             source.clone(),
@@ -791,7 +776,22 @@ mod tests {
             1,
         )
         .expect("stale fixture");
-        install_control_without_columnar_failpoint(&ports, &stale, 2);
+        // A Fresh V3 store retains the incarnation-1 control; the production
+        // offline restore stamp then advances its history to incarnation 2.
+        let (path, ports) = ports(
+            "columnar-history-reset-unknown",
+            RedbTestController::observe_index_migration(),
+        );
+        install_control_row(&ports, &stale);
+        drop(ports);
+        crate::backup::stamp_history_incarnation(&path.0, 2).expect("restore stamp");
+        let store = RedbStore::open_with_test_controller(&path.0, controller).expect("reopen");
+        let ports = RedbDormantPorts {
+            pending_v3_activation: None,
+            shared: store.shared,
+        }
+        .into_operational_after_catalog_validation()
+        .expect("operational");
 
         let error = ports
             .reset_for_current_history_incarnation(&stale)

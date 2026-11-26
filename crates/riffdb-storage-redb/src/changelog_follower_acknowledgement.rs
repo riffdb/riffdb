@@ -715,7 +715,6 @@ mod tests {
         );
     }
 
-    #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
     // req: REP-003, REP-006, REC-001, LOG-001, END-008
     #[test]
     fn follower_acknowledgement_process_crashes_preserve_atomic_hold_receipt_and_exact_retry() {
@@ -727,7 +726,7 @@ mod tests {
             "hold-committed",
             "normal",
         ] {
-            let (scope, ports, states) = crate::changelog_v3_control_tests::fixture();
+            let (scope, ports, states) = crate::changelog_v3_control_tests::fresh_fixture();
             let path = scope.join("db.redb");
             let mut control = ports.replication_source_control();
             let prior = Hold::new(

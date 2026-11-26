@@ -36,7 +36,6 @@ fn successor_fixture(history: ChangelogHistoryStateV3) -> Vec<u8> {
         .into_bytes()
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn follower_refuses_opaque_prefix_images_even_when_the_original_net_matches() {
     for valid in [false, true] {

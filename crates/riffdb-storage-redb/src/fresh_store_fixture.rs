@@ -37,6 +37,71 @@ impl crate::RedbStore {
         crate::changelog_v3_roots::validate_retained_history(&read)?
             .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData, None))
     }
+
+    /// The dual frontier a Fresh V3 store's history covers at creation: no
+    /// application commit, and administration sequence 1, which its FreshV3
+    /// catalog origin row occupies. A pre-V3 fixture activated at
+    /// `DualFrontier::INITIAL` had no such row, so every later administration
+    /// sequence of a ported test is one higher.
+    pub(crate) fn fresh_v3_origin_frontier() -> riffdb_types::DualFrontier {
+        riffdb_types::DualFrontier::new(None, Some(riffdb_types::AdministrationSequence::first()))
+    }
+
+    /// Turns this Fresh V3 store into the attached follower image that
+    /// staged bootstrap materializes at `history`: the follower state is
+    /// attached at that exact tail, and the source-only populations a
+    /// bootstrap never transfers (receipt rows, source holds, and the
+    /// primary-admission root) are absent. The replicated Audit origin row
+    /// stays, as it does in a materialized follower.
+    pub(crate) fn attach_fresh_v3_follower_fixture(
+        &self,
+        history: ChangelogHistoryStateV3,
+    ) -> Result<(), StorageError> {
+        attach_follower_image(&self.shared, history)
+    }
+}
+
+pub(crate) fn attach_follower_image(
+    shared: &crate::store::SharedRedb,
+    history: ChangelogHistoryStateV3,
+) -> Result<(), StorageError> {
+    let write = shared.database.begin_write().map_err(unavailable)?;
+    {
+        let mut meta = write.open_table(crate::layout::META).map_err(unavailable)?;
+        let state = riffdb_storage_api::proto_codec::encode_replication_follower_state_v3(
+            riffdb_storage_api::ReplicationFollowerStateV3::attached(
+                history.lineage(),
+                history.tail(),
+                None,
+            )
+            .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?,
+        )
+        .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+        meta.insert(
+            riffdb_storage_api::AuthoritativeNamespaceV1::ReplicationFollowerState
+                .metadata_key()
+                .ok_or_else(|| StorageError::new(StorageErrorKind::InvariantViolation, None))?,
+            state.as_bytes(),
+        )
+        .map_err(unavailable)?;
+        meta.remove(crate::primary_admission_roots::key()?)
+            .map_err(unavailable)?;
+        write
+            .open_table(crate::changelog_v3_activation::HISTORY)
+            .map_err(unavailable)?
+            .retain(|_, _| false)
+            .map_err(unavailable)?;
+        write
+            .open_table(crate::changelog_v3_activation::SOURCE_HOLDS)
+            .map_err(unavailable)?
+            .retain(|_, _| false)
+            .map_err(unavailable)?;
+    }
+    shared.commit_durable(write)
+}
+
+fn unavailable<E>(_: E) -> StorageError {
+    StorageError::new(StorageErrorKind::Unavailable, None)
 }
 
 /// A deployed Fresh V3 store: the production recipe creates it, `bundle` is

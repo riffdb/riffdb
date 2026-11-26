@@ -453,7 +453,6 @@ fn bootstrap_attachment_crash_child() {
     );
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn bootstrap_attachment_process_crashes_preserve_one_complete_fence_and_gap_free_tail() {
     for edge in [
@@ -462,7 +461,7 @@ fn bootstrap_attachment_process_crashes_preserve_one_complete_fence_and_gap_free
         "attachment-receipted",
         "attachment-committed",
     ] {
-        let (scope, ports, states) = fixture();
+        let (scope, ports, states) = super::fresh_fixture();
         let bootstrap = hold(Kind::Bootstrap, states[3]);
         ports
             .replication_source_control()

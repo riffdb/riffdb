@@ -102,6 +102,40 @@ fn initialize_store(mut store: RedbStore) -> (RedbOperationalPorts, Vec<Changelo
     )
     .unwrap();
     store.shared.commit_durable(transaction).unwrap();
+    populate(store, anchor)
+}
+
+/// The same six-receipt source population over a Fresh V3 store, for tests
+/// whose subject reopens the store and so needs this release's format.
+pub(crate) fn fresh_fixture() -> (
+    crate::test_path::ScopedDirectory,
+    RedbOperationalPorts,
+    Vec<ChangelogHistoryStateV3>,
+) {
+    let scope = crate::test_path::ScopedDirectory::new("v3-source-control-fresh");
+    let (ports, states) = initialize_fresh(&scope.join("db.redb"));
+    (scope, ports, states)
+}
+
+pub(crate) fn initialize_fresh(
+    path: &std::path::Path,
+) -> (RedbOperationalPorts, Vec<ChangelogHistoryStateV3>) {
+    initialize_fresh_store(RedbStore::open(path).unwrap())
+}
+
+pub(crate) fn initialize_fresh_store(
+    mut store: RedbStore,
+) -> (RedbOperationalPorts, Vec<ChangelogHistoryStateV3>) {
+    let database =
+        DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x73; 10]).unwrap();
+    let anchor = store.initialize_fresh_v3_fixture(database).unwrap();
+    populate(store, anchor)
+}
+
+fn populate(
+    store: RedbStore,
+    anchor: ChangelogHistoryStateV3,
+) -> (RedbOperationalPorts, Vec<ChangelogHistoryStateV3>) {
     let ports = RedbOperationalPorts {
         shared: store.shared,
     };
@@ -512,13 +546,11 @@ fn v3_source_control_crash_child() {
     panic!("selected crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 pub(crate) fn v3_source_control_crashes_leave_whole_holds_or_whole_reclamation() {
     source_control_crash_cases(false);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, REC-002
 #[test]
 fn online_receipt_reclamation_crashes_preserve_whole_history_and_resume_anchor() {
@@ -545,7 +577,7 @@ fn source_control_crash_cases(online: bool) {
         }
         let scope = crate::test_path::ScopedDirectory::new("v3-control-crash");
         let path = scope.join("db.redb");
-        let (ports, states) = initialize(&path);
+        let (ports, states) = initialize_fresh(&path);
         let initial = history(&ports);
         let original: Vec<_> = ports
             .shared
@@ -652,7 +684,6 @@ fn source_control_crash_cases(online: bool) {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: STO-030, STO-031, STO-032, REC-001, REC-002
 #[test]
 fn continuation_process_exit_never_reuses_a_certificate_at_recovery() {
@@ -660,7 +691,7 @@ fn continuation_process_exit_never_reuses_a_certificate_at_recovery() {
     for edge in ["continuation-qualified", "continuation-certificate"] {
         let scope = crate::test_path::ScopedDirectory::new("source-continuation-crash");
         let path = scope.join("db.redb");
-        let (ports, _) = initialize(&path);
+        let (ports, _) = initialize_fresh(&path);
         let original = history(&ports);
         drop(ports);
         let status = Command::new(std::env::current_exe().unwrap())

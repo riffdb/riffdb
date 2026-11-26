@@ -1,22 +1,14 @@
 //! Real dormant storage open over isolated V3 activation; not full readiness.
 // req: REP-003, REC-001, STO-012
 use super::*;
-use riffdb_storage_api::{ChangelogLineageV3, LeadershipEpochV1};
 
 fn initialized(path: &Path) -> (RedbStore, DatabaseId) {
     let mut store = RedbStore::open(path).unwrap();
     let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x74; 10]).unwrap();
-    store.initialize_legacy_fixture(id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(id).unwrap();
     (store, id)
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 fn dormant_store_reopens_complete_v3_without_legacy_migration_or_new_history() {
     let scope = crate::test_path::ScopedDirectory::new("v3-real-open");
@@ -42,7 +34,10 @@ fn dormant_store_reopens_complete_v3_without_legacy_migration_or_new_history() {
             .unwrap()
             .unwrap();
         assert_eq!(history.tail().sequence().get(), 1);
-        assert_eq!(history.tail().frontier(), DualFrontier::INITIAL);
+        assert_eq!(
+            history.tail().frontier(),
+            RedbStore::fresh_v3_origin_frontier()
+        );
     }
 }
 
