@@ -316,3 +316,108 @@ fn a_duplicate_of_an_in_flight_request_leaves_its_start_open() {
         );
     });
 }
+
+#[test]
+fn an_unavailable_or_refused_replay_leaves_the_in_flight_start_open() {
+    for (seed, replayed, expected) in [
+        (
+            47,
+            Err(PromotionReceiptLossAcknowledgementPortError::Unavailable),
+            Err(PublicErrorKind::StorageUnavailable),
+        ),
+        (
+            48,
+            Ok(AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict),
+            Ok(AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict),
+        ),
+    ] {
+        run_async(async move {
+            let mut h = ServiceHarness::operations();
+            let (port, mut accepted) = owner();
+            let service = h.promotion_receipt_owner(port);
+            let (context, _cancel) = h.context(seed);
+            let original = service.acknowledge_promotion_receipt_loss(
+                context,
+                AcknowledgePromotionReceiptLossRequest::new(),
+            );
+            let (mode, held) = accepted.recv().await.unwrap();
+            assert_eq!(mode, PromotionReceiptLossAcknowledgementMode::Acknowledge);
+            let (context, _cancel) = h.context(seed);
+            let duplicate = service.acknowledge_promotion_receipt_loss(
+                context,
+                AcknowledgePromotionReceiptLossRequest::new(),
+            );
+            let (duplicate, ()) = tokio::join!(duplicate, async {
+                let (mode, replay) = accepted.recv().await.unwrap();
+                assert_eq!(mode, PromotionReceiptLossAcknowledgementMode::Replay);
+                replay.complete(replayed);
+            });
+            assert_eq!(
+                duplicate.map_err(|failure| kind(&failure).unwrap()),
+                expected
+            );
+            held.complete(Ok(AcknowledgePromotionReceiptLossResult::Acknowledged));
+            assert_eq!(
+                original.await.unwrap(),
+                AcknowledgePromotionReceiptLossResult::Acknowledged
+            );
+            drop(service);
+            h.stop_coordinator();
+            assert_eq!(
+                h.audit_phases(seed),
+                [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
+                "the replay appended nothing; the original closed its own start"
+            );
+        });
+    }
+}
+
+#[test]
+fn another_principal_reusing_a_request_id_is_refused_without_reading_state() {
+    run_async(async {
+        let mut h = ServiceHarness::operations();
+        let (port, mut accepted) = owner();
+        let service = h.promotion_receipt_owner(port);
+        let (context, _cancel) = h.context(49);
+        let original = service.acknowledge_promotion_receipt_loss(
+            context,
+            AcknowledgePromotionReceiptLossRequest::new(),
+        );
+        let (mode, held) = accepted.recv().await.unwrap();
+        assert_eq!(mode, PromotionReceiptLossAcknowledgementMode::Acknowledge);
+
+        let other = h.policy.install_second_principal(Vec::new());
+        let (context, _cancel) = h.context_as(
+            49,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            other,
+        );
+        let reused = service
+            .acknowledge_promotion_receipt_loss(
+                context,
+                AcknowledgePromotionReceiptLossRequest::new(),
+            )
+            .await;
+        assert_eq!(
+            reused.map_err(|failure| kind(&failure)),
+            Err(Some(PublicErrorKind::IdempotencyKeyReuse))
+        );
+        assert!(
+            accepted.try_recv().is_err(),
+            "the owner was never asked to read or change anything"
+        );
+
+        held.complete(Ok(AcknowledgePromotionReceiptLossResult::Acknowledged));
+        assert_eq!(
+            original.await.unwrap(),
+            AcknowledgePromotionReceiptLossResult::Acknowledged
+        );
+        drop(service);
+        h.stop_coordinator();
+        assert_eq!(
+            h.audit_phases(49),
+            [ServiceAuditPhaseV1::Started, ServiceAuditPhaseV1::Succeeded],
+            "the reuse wrote no row and left the original's start to it"
+        );
+    });
+}

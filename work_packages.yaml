@@ -39799,6 +39799,21 @@ work_packages:
       steps. nextest runs 5432 tests and 5430 pass; the failures are campaign 3 (missing
       tsc) and writer_thread_panic_stops_the_coordinator_and_exits_the_daemon_nonzero,
       which failed under the full run and passes alone.
+      Fourth review. The service test
+      another_principal_reusing_a_request_id_is_refused_without_reading_state starts an
+      acknowledgement, then reuses its request ID as a second principal. RED, with a
+      PhaseConflict start also replaying, the reuse reached the owner in Replay mode and
+      returned outcome_unknown instead of IdempotencyKeyReuse. GREEN, it returns
+      IdempotencyKeyReuse, the owner receives nothing, and the audit holds only the
+      original's Started and Succeeded. an_unavailable_or_refused_replay_leaves_the_in_flight_start_open
+      covers the unavailable and refusal branches of settles_replay; neither appends a row.
+      The storage test a_replay_changes_no_custody_join_or_finding fails with LedgerConflict
+      when Replay is routed through the join and passes read-only. The service lib, commit
+      audit, storage audit and retired_join, and audit integration tests pass on the default
+      leg; the service promotion_receipt, storage retired_join and V3 retired_promotion
+      daemon tests pass on the V3 leg. ./scripts/acceptance --wp WP-995 --crate-only passes
+      16 of 21 steps. nextest runs 6473 tests and 6472 pass; the failure is campaign 3
+      (missing tsc). The other failing steps are the same environment-only ones.
     decisions_taken:
     - The builder widened allowed_paths by one file,
       examples/ticketdesk/src/lifecycle_workload/native_observer.rs, because the new proto3
@@ -39840,7 +39855,7 @@ work_packages:
       storage_unavailable with nothing written.
     - Re-review reversed the replay rule. A request whose Started row is already durable is
       replayed under that row, as AbandonSaga replays. The service begins through
-      begin_replayable_invocation, the owner re-joins in a read-only replay mode, and the
+      begin_replayable_invocation, the owner answers in a replay mode, and the
       terminal row is appended only while the Started row is open, so it is written exactly
       once. A replay reports acknowledged when the record is present. The record binds no
       request ID (changing its frame needs a record), so a replay of a request that
@@ -39853,6 +39868,21 @@ work_packages:
       because the original may still be running. A replay skips the post-reservation
       reauthorization, whose refusal would close the original's start, and relies on the
       authorization taken at its begin, since it writes nothing.
+    - Fourth review bound a replay to its principal and made it read-only, as standard
+      idempotency keys are. Storage reports a Started intent whose request already has a
+      Started row (open or terminated) with the same operation, principal, ingress,
+      targets and approval as the new ServiceAuditAppendResult MatchingStart, and any
+      other reuse as PhaseConflict; neither appends, and the audit executor keeps the
+      coordinator accepting for both. Only MatchingStart begins a replay. A PhaseConflict
+      on a replayable start is refused with IdempotencyKeyReuse before the owner is asked
+      anything, and writes nothing. Non-replaying operations still map both to
+      storage_unavailable as before. A replay reads only whether the acknowledgement
+      record binds the held retired promotion; it takes no ledger custody, does not
+      re-join, and leaves the finding cell, so a recorded acknowledgement found by replay
+      clears the finding at the next acknowledgement or start. A replay settles the
+      Started row only when it finds the record or fails uncertainly; an unavailable read
+      returns storage_unavailable and appends nothing. A torn or malformed record read by
+      a replay is corruption and maps through the existing join classification.
     - Failures after the acknowledgement's rename (the directory sync and the custody
       check) are OutcomeUnknown, audited OutcomeUncertain; only re-join failures are
       RefusedLedgerConflict, and failures up to and including the rename are retryable

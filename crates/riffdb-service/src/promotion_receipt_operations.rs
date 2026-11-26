@@ -88,8 +88,9 @@ pub enum PromotionReceiptLossAcknowledgementPortError {
 pub enum PromotionReceiptLossAcknowledgementMode {
     /// A new request: write the acknowledgement when the receipt is missing.
     Acknowledge,
-    /// A replay of a request whose `Started` audit row is already durable:
-    /// re-join and report what is recorded, never writing.
+    /// A replay of this caller's request whose `Started` audit row is
+    /// already durable: read-only, it reports only whether the
+    /// acknowledgement is recorded.
     Replay,
 }
 
@@ -181,13 +182,13 @@ struct Attempt {
 
 impl Attempt {
     /// Whether a replay may settle the replayed request's `Started` row: only
-    /// a found outcome or a failure after which the record may be durable.
-    /// A refusal, a replay that found nothing recorded and a failure that
-    /// wrote nothing leave it to the request it replays.
+    /// a found acknowledgement record or a failure after which the record may
+    /// be durable. Anything else (nothing recorded, a refusal, an
+    /// unavailable owner) leaves it to the request it replays.
     const fn settles_replay(&self) -> bool {
         match &self.result {
-            Ok(AcknowledgePromotionReceiptLossResult::RefusedLedgerConflict) => false,
-            Ok(_) => true,
+            Ok(AcknowledgePromotionReceiptLossResult::Acknowledged) => true,
+            Ok(_) => false,
             Err(_) => self.uncertain,
         }
     }

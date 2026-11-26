@@ -168,9 +168,8 @@ pub enum PromotionReceiptLossAcknowledgementV1 {
     ReceiptPresent,
     /// The current lineage holds no retired promotion.
     NoRetiredPromotion,
-    /// A replay found the receipt still missing and no acknowledgement
-    /// recorded: the request it replays wrote nothing, and the replay writes
-    /// nothing either.
+    /// A replay found no acknowledgement recorded for the held retired
+    /// promotion. The replay writes nothing.
     NotRecorded,
 }
 
@@ -179,8 +178,8 @@ pub enum PromotionReceiptLossAcknowledgementV1 {
 pub enum PromotionReceiptLossAcknowledgementModeV1 {
     /// A new request: write the acknowledgement when the receipt is missing.
     Acknowledge,
-    /// A replayed request, whose own outcome may already be durable: re-join
-    /// and report what is recorded, never writing.
+    /// A replayed request, whose own outcome may already be durable:
+    /// read-only, it reports only whether the acknowledgement is recorded.
     Replay,
 }
 
@@ -533,15 +532,19 @@ impl RedbMaintenanceStorage {
     /// the next start applies the contradictory-receipt rule. With no retired
     /// join held it reports
     /// [`PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion`]. A
-    /// [`PromotionReceiptLossAcknowledgementModeV1::Replay`] never writes: it
-    /// reports a recorded acknowledgement as
-    /// [`PromotionReceiptLossAcknowledgementV1::Acknowledged`] and a missing
-    /// one as [`PromotionReceiptLossAcknowledgementV1::NotRecorded`].
+    /// [`PromotionReceiptLossAcknowledgementModeV1::Replay`] is read-only: it
+    /// takes no custody, no join and no finding update, and only reads
+    /// whether an acknowledgement for the held retired promotion is recorded,
+    /// reporting [`PromotionReceiptLossAcknowledgementV1::Acknowledged`] or
+    /// [`PromotionReceiptLossAcknowledgementV1::NotRecorded`].
     pub fn acknowledge_joined_promotion_receipt_loss(
         &mut self,
         mode: PromotionReceiptLossAcknowledgementModeV1,
     ) -> Result<PromotionReceiptLossAcknowledgementV1, PromotionReceiptLossAcknowledgementFailureV1>
     {
+        if mode == PromotionReceiptLossAcknowledgementModeV1::Replay {
+            return self.replayed_promotion_receipt_loss();
+        }
         let Some(held) = self.promotion_receipt_finding.current() else {
             return Ok(PromotionReceiptLossAcknowledgementV1::NoRetiredPromotion);
         };
@@ -559,26 +562,14 @@ impl RedbMaintenanceStorage {
                 ));
             }
         };
-        match (joined.receipt, mode) {
-            (RetiredPromotionReceiptV1::Present, _) => {
+        match joined.receipt {
+            RetiredPromotionReceiptV1::Present => {
                 Ok(PromotionReceiptLossAcknowledgementV1::ReceiptPresent)
             }
-            (
-                RetiredPromotionReceiptV1::Acknowledged,
-                PromotionReceiptLossAcknowledgementModeV1::Acknowledge,
-            ) => Ok(PromotionReceiptLossAcknowledgementV1::AlreadyAcknowledged),
-            (
-                RetiredPromotionReceiptV1::Acknowledged,
-                PromotionReceiptLossAcknowledgementModeV1::Replay,
-            ) => Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged),
-            (
-                RetiredPromotionReceiptV1::Missing,
-                PromotionReceiptLossAcknowledgementModeV1::Replay,
-            ) => Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded),
-            (
-                RetiredPromotionReceiptV1::Missing,
-                PromotionReceiptLossAcknowledgementModeV1::Acknowledge,
-            ) => {
+            RetiredPromotionReceiptV1::Acknowledged => {
+                Ok(PromotionReceiptLossAcknowledgementV1::AlreadyAcknowledged)
+            }
+            RetiredPromotionReceiptV1::Missing => {
                 self.write_classified_receipt_loss_acknowledgement(joined.promotion.retirement())
                     .map_err(|failure| match failure {
                         AcknowledgementWriteFailure::NotWritten(_) => {
@@ -595,6 +586,25 @@ impl RedbMaintenanceStorage {
                     }));
                 Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged)
             }
+        }
+    }
+
+    /// The read-only replay: whether the acknowledgement beside the ledger
+    /// binds the retired promotion this owner holds. It changes no custody,
+    /// join or finding.
+    fn replayed_promotion_receipt_loss(
+        &self,
+    ) -> Result<PromotionReceiptLossAcknowledgementV1, PromotionReceiptLossAcknowledgementFailureV1>
+    {
+        let Some(held) = self.promotion_receipt_finding.current() else {
+            return Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded);
+        };
+        match self.receipt_loss_acknowledged(held.promotion.retirement()) {
+            Ok(true) => Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged),
+            Ok(false) => Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded),
+            Err(error) => Err(PromotionReceiptLossAcknowledgementFailureV1::from_join(
+                &error,
+            )),
         }
     }
 

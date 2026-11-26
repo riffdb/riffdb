@@ -1903,15 +1903,24 @@ impl RiffDbServiceInner {
                     )
                     .await
                 {
-                    if start_conflict == StartConflict::Replay
-                        && failure.cause() == AuditFailureCause::RequestConflict
-                    {
-                        // This request's `Started` row is already durable.
-                        replayed = true;
-                    } else {
-                        lifecycle.fail_start();
-                        self.note_audit_failure_with_cause(operation, failure.cause());
-                        return Err(PublicError::storage_unavailable().into());
+                    match (start_conflict, failure.cause()) {
+                        // This caller's own `Started` row for the request is
+                        // already durable: replay under it.
+                        (StartConflict::Replay, AuditFailureCause::MatchingStart) => {
+                            replayed = true;
+                        }
+                        // The request ID names another caller's start, or a
+                        // row that cannot be replayed: refuse, writing
+                        // nothing and reading no state.
+                        (StartConflict::Replay, AuditFailureCause::RequestConflict) => {
+                            lifecycle.fail_start();
+                            return Err(PublicError::idempotency_key_reuse().into());
+                        }
+                        (_, cause) => {
+                            lifecycle.fail_start();
+                            self.note_audit_failure_with_cause(operation, cause);
+                            return Err(PublicError::storage_unavailable().into());
+                        }
                     }
                 }
                 lifecycle.mark_durable_start();
@@ -2119,6 +2128,9 @@ impl RiffDbServiceInner {
             Err(AdministrationAuditExecutionError::PhaseConflict) => {
                 Err(AuditAppendFailure::request_conflict())
             }
+            Err(AdministrationAuditExecutionError::MatchingStart) => Err(AuditAppendFailure {
+                cause: AuditFailureCause::MatchingStart,
+            }),
             Err(error) if error.is_transient_storage_unavailable() => {
                 Err(AuditAppendFailure::request_scoped())
             }
@@ -2292,7 +2304,7 @@ impl RiffDbServiceInner {
                     );
                 }
             }
-            AuditFailureCause::RequestConflict => {}
+            AuditFailureCause::RequestConflict | AuditFailureCause::MatchingStart => {}
         }
     }
 }
@@ -2341,6 +2353,11 @@ pub(crate) enum AuditFailureCause {
     RequestScoped,
     /// Caller reused an already-recorded `request_id`; never stops readiness.
     RequestConflict,
+    /// A start named exactly the request's existing `Started` row (same
+    /// operation, principal, ingress, targets and approval); nothing was
+    /// appended. A request conflict for every non-replaying operation; never
+    /// stops readiness.
+    MatchingStart,
 }
 
 /// Consecutive request-scoped audit failures before permanent readiness stop.

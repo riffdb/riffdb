@@ -2888,6 +2888,36 @@ enum ServiceLifecycle {
     },
 }
 
+/// Whether a `Started` intent names exactly the request's existing `Started`
+/// row (open or terminated): the same operation, principal, ingress, targets
+/// and approval. Only such a start may be replayed.
+fn is_matching_start(
+    lifecycle: Option<&ServiceLifecycle>,
+    intent: &ServiceAuditAppendIntentV1,
+) -> bool {
+    intent.phase() == ServiceAuditPhaseV1::Started
+        && intent.principal().is_some()
+        && matches!(
+            lifecycle,
+            Some(ServiceLifecycle::Started { record: started, .. })
+                if started.request_id() == intent.request_id()
+                    && started.operation() == intent.operation()
+                    && started.principal() == intent.principal()
+                    && started.ingress() == intent.ingress()
+                    && started.targets() == intent.targets()
+                    && started.approval_id() == intent.approval_id()
+        )
+}
+
+/// The result of an intent that appended nothing.
+const fn conflict(matching: bool) -> ServiceAuditAppendResult {
+    if matching {
+        ServiceAuditAppendResult::MatchingStart
+    } else {
+        ServiceAuditAppendResult::PhaseConflict
+    }
+}
+
 fn service_common_matches(
     started: &StoredServiceAuditRecordV1,
     terminal: &StoredServiceAuditRecordV1,
@@ -3608,6 +3638,7 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
             .collect::<BTreeSet<_>>();
         let sequences_by_request = access.service_audit_sequences_for(&distinct_requests)?;
         let mut allowed = Vec::with_capacity(intents.len());
+        let mut matching = Vec::with_capacity(intents.len());
         for intent in intents {
             let audit = transaction.open_table(AUDIT).map_err(table_error)?;
             let sequences = sequences_by_request
@@ -3617,6 +3648,7 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
             let lifecycle =
                 service_lifecycle_in_write(&access, &audit, intent.request_id(), sequences)?;
             drop(audit);
+            matching.push(is_matching_start(lifecycle.as_ref(), intent));
             let phase_allowed = match lifecycle {
                 None => match intent.phase() {
                     ServiceAuditPhaseV1::Started => {
@@ -3654,7 +3686,10 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
             .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;
         if append_count == 0 {
             access.abort()?;
-            return Ok(vec![ServiceAuditAppendResult::PhaseConflict; intents.len()]);
+            return Ok(matching
+                .iter()
+                .map(|matching| conflict(*matching))
+                .collect());
         }
         let (assigned, next) = allocate_sequences(allocator, append_count)?;
         let mut assigned = assigned.into_iter();
@@ -3675,9 +3710,9 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
         let mut results = Vec::with_capacity(intents.len());
-        for record in records {
+        for (record, matching) in records.into_iter().zip(&matching) {
             let Some(record) = record else {
-                results.push(ServiceAuditAppendResult::PhaseConflict);
+                results.push(conflict(*matching));
                 continue;
             };
             append_audit_record_in_permitted_access(
@@ -3719,12 +3754,14 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
             .collect::<BTreeSet<_>>();
         let sequences_by_request = access.service_audit_sequences_for(&distinct_requests)?;
         let mut allowed = Vec::with_capacity(intents.len());
+        let mut matching = Vec::with_capacity(intents.len());
         for intent in intents {
             let sequences = sequences_by_request
                 .get(&intent.request_id())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let lifecycle = service_lifecycle_in_access(&access, intent.request_id(), sequences)?;
+            matching.push(is_matching_start(lifecycle.as_ref(), intent));
             let phase_allowed = match lifecycle {
                 None => match intent.phase() {
                     ServiceAuditPhaseV1::Started => {
@@ -3766,7 +3803,10 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         if selected.is_empty() {
             access.abort()?;
             return Ok(riffdb_storage_api::ServiceAuditGroupAppend::Complete(
-                vec![ServiceAuditAppendResult::PhaseConflict; intents.len()],
+                matching
+                    .iter()
+                    .map(|matching| conflict(*matching))
+                    .collect(),
             ));
         }
         let records = stage_checked_standalone_service_audit_group_in_write(&access, &selected)?;
@@ -3775,14 +3815,14 @@ impl ServiceAuditAppendRepository for RedbOperationalPorts {
         }
         let mut records = records.into_iter();
         let mut results = Vec::with_capacity(intents.len());
-        for allowed in allowed {
+        for (allowed, matching) in allowed.into_iter().zip(&matching) {
             if allowed {
                 let record = records
                     .next()
                     .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
                 results.push(ServiceAuditAppendResult::Appended(record));
             } else {
-                results.push(ServiceAuditAppendResult::PhaseConflict);
+                results.push(conflict(*matching));
             }
         }
         if records.next().is_some() {
@@ -6166,7 +6206,8 @@ mod tests {
                     assert_eq!(record.request_id(), intent.request_id());
                     record.administration_sequence().get()
                 }
-                ServiceAuditAppendResult::PhaseConflict => panic!("fresh request must append"),
+                ServiceAuditAppendResult::PhaseConflict
+                | ServiceAuditAppendResult::MatchingStart => panic!("fresh request must append"),
             })
             .collect::<Vec<_>>();
         let first = principal_sequence(&ports, 1);
@@ -6997,10 +7038,12 @@ mod tests {
         assert_eq!(count, 2);
 
         // Same RequestId cannot be re-admitted as a new Started lifecycle.
+        // The identical start is reported as matching its recorded row, and
+        // still appends nothing.
         let reuse = ports
             .append_service_audit(&started)
-            .expect("reuse attempt returns phase conflict, not success");
-        assert!(matches!(reuse, ServiceAuditAppendResult::PhaseConflict));
+            .expect("reuse attempt returns a conflict, not success");
+        assert!(matches!(reuse, ServiceAuditAppendResult::MatchingStart));
     }
     // req: REC-001, END-008, REP-002
     #[test]

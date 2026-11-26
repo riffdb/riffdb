@@ -93,6 +93,9 @@ pub enum AdministrationAuditExecutionError {
     InvalidInput(StorageValueError),
     /// Durable lifecycle state rejected this phase without allocating a sequence.
     PhaseConflict,
+    /// A start named exactly the request's existing `Started` row
+    /// ([`ServiceAuditAppendResult::MatchingStart`]); nothing was appended.
+    MatchingStart,
     /// The specialized atomic storage transition failed.
     Storage(StorageError),
     /// The coordinator stopped before it could report an accepted attempt.
@@ -120,6 +123,9 @@ impl fmt::Display for AdministrationAuditExecutionError {
             Self::InvalidInput(error) => error.fmt(formatter),
             Self::PhaseConflict => {
                 formatter.write_str("service audit phase conflicts with durable state")
+            }
+            Self::MatchingStart => {
+                formatter.write_str("service audit start matches the request's existing start")
             }
             Self::Storage(error) => error.fmt(formatter),
             Self::CoordinatorStopped => formatter.write_str("command coordinator stopped"),
@@ -257,6 +263,9 @@ fn append_prepared_administration_audit(
         ServiceAuditAppendResult::PhaseConflict => {
             Err(AdministrationAuditExecutionError::PhaseConflict)
         }
+        ServiceAuditAppendResult::MatchingStart => {
+            Err(AdministrationAuditExecutionError::MatchingStart)
+        }
     }
 }
 
@@ -275,6 +284,9 @@ fn append_administration_audit_fused_pair(
         ServiceAuditAppendResult::Appended(_) => Ok(()),
         ServiceAuditAppendResult::PhaseConflict => {
             Err(AdministrationAuditExecutionError::PhaseConflict)
+        }
+        ServiceAuditAppendResult::MatchingStart => {
+            Err(AdministrationAuditExecutionError::MatchingStart)
         }
     }
 }
@@ -317,6 +329,9 @@ fn append_administration_audit_group(
                     ServiceAuditAppendResult::Appended(_) => Ok(()),
                     ServiceAuditAppendResult::PhaseConflict => {
                         Err(AdministrationAuditExecutionError::PhaseConflict)
+                    }
+                    ServiceAuditAppendResult::MatchingStart => {
+                        Err(AdministrationAuditExecutionError::MatchingStart)
                     }
                 });
             }
@@ -387,6 +402,9 @@ impl SubmittedAuditGroup {
                 ServiceAuditAppendResult::Appended(_) => Ok(()),
                 ServiceAuditAppendResult::PhaseConflict => {
                     Err(AdministrationAuditExecutionError::PhaseConflict)
+                }
+                ServiceAuditAppendResult::MatchingStart => {
+                    Err(AdministrationAuditExecutionError::MatchingStart)
                 }
             });
         }
@@ -4236,7 +4254,11 @@ impl CommandWriter {
     ) {
         let result = self.operations.append_audit(input.as_ref());
         match &result {
-            Ok(()) | Err(AdministrationAuditExecutionError::PhaseConflict) => {}
+            Ok(())
+            | Err(
+                AdministrationAuditExecutionError::PhaseConflict
+                | AdministrationAuditExecutionError::MatchingStart,
+            ) => {}
             Err(AdministrationAuditExecutionError::Storage(error))
                 if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable => {}
             Err(AdministrationAuditExecutionError::Storage(error))
@@ -4275,7 +4297,11 @@ impl CommandWriter {
                 other => other,
             };
             match &result {
-                Ok(()) | Err(AdministrationAuditExecutionError::PhaseConflict) => {}
+                Ok(())
+                | Err(
+                    AdministrationAuditExecutionError::PhaseConflict
+                    | AdministrationAuditExecutionError::MatchingStart,
+                ) => {}
                 Err(AdministrationAuditExecutionError::Storage(error))
                     if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable => {}
                 Err(AdministrationAuditExecutionError::Storage(error))
@@ -4350,7 +4376,11 @@ impl CommandWriter {
         }
         for (completion, result) in completions.into_iter().zip(results) {
             match &result {
-                Ok(()) | Err(AdministrationAuditExecutionError::PhaseConflict) => {}
+                Ok(())
+                | Err(
+                    AdministrationAuditExecutionError::PhaseConflict
+                    | AdministrationAuditExecutionError::MatchingStart,
+                ) => {}
                 Err(AdministrationAuditExecutionError::Storage(error))
                     if error.kind() == riffdb_storage_api::StorageErrorKind::Unavailable => {}
                 Err(AdministrationAuditExecutionError::Storage(error))

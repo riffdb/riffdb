@@ -1619,7 +1619,7 @@ where
         .map_err(|error| classify_required_audit_write_error(error, lifecycle))?
     {
         ServiceAuditAppendResult::Appended(_) => Ok(()),
-        ServiceAuditAppendResult::PhaseConflict => {
+        ServiceAuditAppendResult::PhaseConflict | ServiceAuditAppendResult::MatchingStart => {
             lifecycle.stop();
             Err(internal_defect(
                 ControlPlaneExecutionErrorDetail::BootstrapPhaseConflict,

@@ -254,7 +254,8 @@ impl RedbWriteAccess {
                     riffdb_storage_api::ServiceAuditAppendResult::Appended(record) => {
                         Some(record.administration_sequence())
                     }
-                    riffdb_storage_api::ServiceAuditAppendResult::PhaseConflict => None,
+                    riffdb_storage_api::ServiceAuditAppendResult::PhaseConflict
+                    | riffdb_storage_api::ServiceAuditAppendResult::MatchingStart => None,
                 })
                 .next_back()
         };

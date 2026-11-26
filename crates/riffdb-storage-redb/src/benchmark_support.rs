@@ -1807,7 +1807,8 @@ impl ServiceAuditGrowthHarness {
                 .map_err(|_| EngineBenchmarkError::Engine)?
             {
                 ServiceAuditAppendResult::Appended(_) => {}
-                ServiceAuditAppendResult::PhaseConflict => {
+                ServiceAuditAppendResult::PhaseConflict
+                | ServiceAuditAppendResult::MatchingStart => {
                     return Err(EngineBenchmarkError::Engine);
                 }
             }

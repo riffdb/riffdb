@@ -530,6 +530,12 @@ pub enum ServiceAuditAppendResult {
     /// The request already has a start, standalone terminal, or terminal phase
     /// inconsistent with this attempted transition; no sequence was allocated.
     PhaseConflict,
+    /// A `Started` intent whose request already has a `Started` row, open or
+    /// terminated, naming the same operation, principal, ingress, targets and
+    /// approval. Nothing was appended. It is a phase conflict for every
+    /// operation except one that replays its own requests, which may adopt
+    /// that row as its start; any other existing row is a `PhaseConflict`.
+    MatchingStart,
 }
 
 /// Submitted standalone service-audit durability work.

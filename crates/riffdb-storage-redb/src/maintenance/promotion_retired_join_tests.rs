@@ -423,3 +423,52 @@ fn a_replay_never_writes_and_a_ledger_conflict_keeps_the_finding() {
         "a refusal leaves the finding"
     );
 }
+
+#[test]
+fn a_replay_changes_no_custody_join_or_finding() {
+    let scope = crate::test_path::ScopedDirectory::new("ack-replay-read-only");
+    let (mut owner, record, _) = missing(&scope);
+    // A ledger receipt that cannot be joined: an acknowledgement would refuse
+    // and revoke the join, but a replay never re-joins.
+    std::fs::write(ledger_receipt(&scope, &record), b"not a receipt").unwrap();
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Replay
+        ),
+        Ok(PromotionReceiptLossAcknowledgementV1::NotRecorded)
+    );
+    assert_eq!(
+        owner.promotion_receipt_finding().receipt(),
+        Some(RetiredPromotionReceiptV1::Missing)
+    );
+    assert!(!acknowledgement(&scope).exists(), "a replay writes nothing");
+    std::fs::remove_file(ledger_receipt(&scope, &record)).unwrap();
+    assert!(
+        owner.reconcile().is_ok(),
+        "the join was not revoked: maintenance is still admitted"
+    );
+
+    // A recorded acknowledgement is reported, still without updating the
+    // finding: only an acknowledgement or a start re-joins.
+    owner.arm_promotion_test_controller(RedbMaintenanceTestController::return_at(
+        RedbMaintenanceFailpoint::AfterAcknowledgementRename,
+    ));
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Acknowledge
+        ),
+        Err(PromotionReceiptLossAcknowledgementFailureV1::OutcomeUnknown)
+    );
+    assert_eq!(
+        owner.acknowledge_joined_promotion_receipt_loss(
+            PromotionReceiptLossAcknowledgementModeV1::Replay
+        ),
+        Ok(PromotionReceiptLossAcknowledgementV1::Acknowledged)
+    );
+    assert_eq!(
+        owner.promotion_receipt_finding().receipt(),
+        Some(RetiredPromotionReceiptV1::Missing),
+        "a replay leaves the finding as it was"
+    );
+    assert!(owner.reconcile().is_ok());
+}
