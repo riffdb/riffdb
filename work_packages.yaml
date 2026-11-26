@@ -38451,6 +38451,69 @@ work_packages:
   - A conversion commit precedes the marker steps, or a retirement is written on catalog V2.
   - The cut drops or rewrites an authoritative row, audit fact, consumer checkpoint or outbox row.
   - A post-cut reader is found to need a pre-cut history row.
+  closure:
+    status: complete
+    completed_at: '2026-11-26'
+    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-008, CVT-009, CVT-010, PRT-006, PRT-007, SGC-012]
+    evidence: ./scripts/acceptance --wp WP-976; ./scripts/check-catalog-v3-leg;
+      ./scripts/check-adr-obligations; tests/storage_recovery/conversion_cut.rs (stores of
+      both pinned binaries converted to the final marker pair with every kept row unchanged
+      except the cut's rows, refused by both pinned binaries and the release daemon, and a
+      rerun changing nothing; process cuts at the marker-saved, fence, raise, cut-preflight,
+      cut-roots, cut-receipt, cut-committed, original-removed, saga and converted-validated
+      edges, each refused by both pinned binaries and completed by a rerun to the same
+      store; the dry run of a stopped and a killed v0.2.5 store predicting the real cut
+      receipt and retirement byte for byte with the original unchanged and the copy gone;
+      sagas run by the previous main build folded to V1 rows, counted by the dry run and
+      rewritten in the V2 layout with every step pinned and no .sagalog left);
+      tests/storage_recovery/conversion_intake.rs (a retired registration removed by the
+      cut; step (ii) tests cut at the fixture host's validated edge);
+      tests/replication_follower/conversion_refusals.rs (a promoted previous-main store
+      retired as Joined after the cut, its rerun completing, and the absent receipt accepted
+      as AbsentAccepted; the fenced primary refused); online_migration_cutover_matrix.rs (a
+      promoted v0.2.5 store cut at converted-validated, refused by both pinned binaries and
+      completed by a rerun); storage_conversion_host.rs; unit vectors
+      the_fence_and_final_markers_match_their_frozen_vectors and
+      the_cut_fact_and_receipt_match_their_frozen_vectors; docs/architecture/CATALOG-V3-SITE-INVENTORY.md
+      section 17 (probes)
+    decision: The host raises the markers only after every conversion prepared, commits one
+      V2ToV3 cut, then converts saga rows, validates at and above the anchor and retires the
+      promotion; the dry run is the same run on a copy.
+    decisions_taken:
+    - The v1 fence marker carries all-zero registry and compatibility digests, since it names
+      an identity no binary opens through the v1 path; it is frozen by
+      fixtures/compatibility/conversion-v1-fence-marker-v1.hex.
+    - Rows below the anchor stay until WP-977. ConvertedPredecessorRowsScopeV1, a thread-local
+      scope entered only by the conversion's own steps, starts the retained walk at minimum
+      resume. Inside it only, the reconciled-source open admits the one unretired catalog V2
+      promotion, which step (vi) retires after validation.
+    - current_record and validate_record find a converted store's catalog V2 promotion
+      through the cut fact's predecessor history (ADR-0384 decision 12); a store without a
+      V2ToV3 fact keeps the ordinary check.
+    - The retirement transaction body is shared with the promotion retirement store so the
+      host retires at the tail after the cut; the dry run skips only the loss-acknowledgement
+      write to the original's backup root.
+    - Registration-link validation treats predecessor-lineage administration facts (catalog
+      digest the only difference) as granting no current hold, as for older lineages.
+    - A rerun that finds raised or partly raised markers on a catalog V2 store restores them
+      and decides the inventory again before preparing.
+    - No fence receipt can lie below a cut, because ADR-0384 decisions 8 and 17 refuse a
+      fenced store at intake; existing boundary tests prove it for both pinned binaries.
+    hazards:
+    - "CVT-009's full matrix is only partly covered: converted fixtures hold commands,
+      idempotency, a retired registration, pruned and promoted stores, but no fixture yet
+      holds outbox rows and consumer checkpoints together with every other class."
+    - "SGC-012 at the boundary covers saga rows folded from journal frames. A .sagalog fold
+      and a revoked-capability saga's compensation are covered only by saga_conversion's
+      unit tests; no released binary writes a .sagalog."
+    - "Post-cut readers (outcome lookup, export, consumers, projection catch-up, point-in-time
+      recovery) cannot run over a converted store until WP-970 lets a daemon open it; WP-977's
+      deletion is the first step relying on that premise."
+    - "The conversion scope is thread-local: a validation step that moves to another thread
+      would walk predecessor rows and refuse, failing closed."
+    - "The reviewed recipe digest of native_source_fresh.rs was renewed for the cut module."
+    - "promotion_mid_backfill tests of online_migration_cutover_matrix failed once each under
+      full-suite load (OutcomeUnknown, a different test each run) and pass in isolation."
 
 - id: WP-977
   name: Below-anchor deletion owner and the catalog-cut completion fact
