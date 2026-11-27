@@ -57,17 +57,23 @@ fn empty_baseline_cursor(seed: u64) -> EmptyBaselineCursor {
     rand_bytes[9] = seed_be[7] ^ 0xa5;
     let db_id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, rand_bytes)
         .expect("deterministic database id");
-    let lineage =
-        ChangelogLineageV3::new(db_id, 1, LeadershipEpochV1::new(1).expect("epoch 1")).unwrap();
+    // The only catalog an archive or a production peer accepts (ADR-0399).
+    let lineage = ChangelogLineageV3::new_with_catalog(
+        db_id,
+        1,
+        LeadershipEpochV1::new(1).expect("epoch 1"),
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+    )
+    .unwrap();
     let point = ChangelogHistoryPointV3::new(
         ChangelogTransactionSequence::new(1).expect("seq 1"),
         [0x11; 32],
         DualFrontier::new(CommitSequence::new(1), None),
     );
-    let steps = AuthoritativeNamespaceV1::ALL
-        .into_iter()
+    let steps = riffdb_storage_api::AuthoritativeStateCatalogV3
+        .namespaces()
         .filter(|ns| ns.class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative)
-        .map(|namespace| AuthoritativeStateStepV3::EndNamespace(namespace.into()))
+        .map(AuthoritativeStateStepV3::EndNamespace)
         .collect();
     EmptyBaselineCursor {
         history: ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
@@ -139,18 +145,22 @@ fn cursor_from_entities(
     entities: &BTreeMap<Vec<u8>, Vec<u8>>,
 ) -> ExactModelStateCursor {
     let mut steps = VecDeque::new();
-    for ns in AuthoritativeNamespaceV1::ALL
-        .into_iter()
+    for ns in riffdb_storage_api::AuthoritativeStateCatalogV3
+        .namespaces()
         .filter(|n| n.class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative)
     {
-        if ns == AuthoritativeNamespaceV1::Entities {
+        if ns
+            == riffdb_storage_api::AuthoritativeNamespaceV3::from(
+                AuthoritativeNamespaceV1::Entities,
+            )
+        {
             for (k, v) in entities {
                 steps.push_back(AuthoritativeStateStepV3::Row(
                     AuthoritativeStateRowV3::new(ns, k, v).unwrap(),
                 ));
             }
         }
-        steps.push_back(AuthoritativeStateStepV3::EndNamespace(ns.into()));
+        steps.push_back(AuthoritativeStateStepV3::EndNamespace(ns));
     }
     ExactModelStateCursor {
         history: ChangelogHistoryStateV3::new(lineage, anchor, tail, anchor).unwrap(),

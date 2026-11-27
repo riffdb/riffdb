@@ -126,30 +126,51 @@ mod tests {
     #[test]
     // req: REP-003, REP-005
     fn fence_wire_round_trip_preserves_existing_receipt_and_refuses_damage_or_contradiction() {
-        let hex = include_str!("../../../fixtures/replication/primary-fence-v1.hex")
-            .lines()
-            .find_map(|line| line.strip_prefix("receipt "))
-            .unwrap();
-        let record: Vec<_> = hex
-            .as_bytes()
-            .chunks_exact(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-            .collect();
-        let point = |seq, app, admin| {
+        fn bytes(hex: &str) -> Vec<u8> {
+            hex.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect()
+        }
+        let point = |seq: u64, app, admin| {
             Point::new(
                 Sequence::new(seq).unwrap(),
-                [9; 32],
+                [seq.to_be_bytes()[7]; 32],
                 DualFrontier::new(CommitSequence::new(app), AdministrationSequence::new(admin)),
             )
         };
         let anchor = point(1, 0, 0);
+        // WP-978 (ADR-0399): the frozen revision-1 receipt names reserved
+        // catalog V2 and is refused; the carried record is the registered
+        // catalog V3 fence vector (family 77, revision 2).
+        let frozen = bytes(
+            include_str!("../../../fixtures/replication/primary-fence-v1.hex")
+                .lines()
+                .find_map(|line| line.strip_prefix("receipt "))
+                .unwrap(),
+        );
+        assert!(
+            Evidence::from_fence_record(&frozen, point(8, 3, 2), anchor, point(10, 5, 3), anchor)
+                .is_err()
+        );
+        let record = bytes(
+            include_str!(
+                "../../../fixtures/proto/durable-catalog-bound-fencing-v2-wire-vectors.txt"
+            )
+            .lines()
+            .find_map(|line| line.strip_prefix("fence\t"))
+            .unwrap()
+            .split('\t')
+            .nth(2)
+            .unwrap(),
+        );
         let evidence =
-            Evidence::from_fence_record(&record, point(8, 3, 2), anchor, point(10, 5, 3), anchor)
+            Evidence::from_fence_record(&record, point(8, 3, 4), anchor, point(10, 11, 6), anchor)
                 .unwrap();
         let encoded = encode(&evidence).unwrap();
         assert_eq!(encoded.fence_record, record);
         assert_eq!(decode(encoded.clone()).unwrap(), evidence);
-        assert_eq!(evidence.application_rpo(), 2);
+        assert_eq!(evidence.application_rpo(), 8);
         for length in 0..record.len() {
             let mut damaged = encoded.clone();
             damaged.fence_record.truncate(length);
@@ -160,9 +181,9 @@ mod tests {
             match change {
                 0 => *damaged.fence_record.last_mut().unwrap() ^= 1,
                 1 => damaged.fence_record.push(0),
-                2 => damaged.applied = Some(super::point(point(8, 6, 2))),
-                3 => damaged.tail = Some(super::point(point(10, 6, 3))),
-                _ => damaged.minimum_resume = Some(super::point(point(9, 5, 2))),
+                2 => damaged.applied = Some(super::point(point(8, 12, 4))),
+                3 => damaged.tail = Some(super::point(point(10, 12, 6))),
+                _ => damaged.minimum_resume = Some(super::point(point(9, 11, 5))),
             }
             assert!(decode(damaged).is_err());
         }

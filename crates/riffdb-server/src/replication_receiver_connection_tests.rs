@@ -6,7 +6,7 @@ use crate::replication_publication::ReplicationPublication;
 use crate::replication_source::PublishedReplicationSource;
 use riffdb_service::{ReplicationPhase, ReplicationRequest};
 use riffdb_storage_api::{
-    AuthoritativeStateCatalogV1, ChangelogFrameV3, ChangelogPublicationPort,
+    AuthoritativeStateCatalogV3, ChangelogFrameV3, ChangelogPublicationPort,
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     StartupValidationInputs,
 };
@@ -179,11 +179,11 @@ fn wire_fixture() -> (Manifest, Vec<u8>, ReplicationRequest) {
             .collect()
     }
     let manifest = Manifest::decode(&unhex(include_str!(
-        "../../../fixtures/replication/bootstrap-manifest-v1.hex"
+        "../../../fixtures/replication/bootstrap-manifest-catalog-v3.hex"
     )))
     .unwrap();
     let page = unhex(
-        include_str!("../../../fixtures/replication/bootstrap-pages-v1.hex")
+        include_str!("../../../fixtures/replication/bootstrap-pages-catalog-v3.hex")
             .lines()
             .next()
             .unwrap(),
@@ -202,7 +202,7 @@ fn wire_fixture() -> (Manifest, Vec<u8>, ReplicationRequest) {
         after_hash: [0; 32],
         after_frontier: DualFrontier::INITIAL,
         readable_format: ChangelogFrameV3::IDENTITY.to_owned(),
-        catalog_digest: AuthoritativeStateCatalogV1.digest(),
+        catalog_digest: AuthoritativeStateCatalogV3.digest(),
         maximum_frame_bytes: riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
         maximum_transitions: riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
     };
@@ -211,15 +211,23 @@ fn wire_fixture() -> (Manifest, Vec<u8>, ReplicationRequest) {
 
 #[test]
 fn receiver_manifest_refuses_another_supported_catalog_with_matching_source_coordinates() {
-    let (manifest, _, mut request) = wire_fixture();
+    let (manifest, _, request) = wire_fixture();
     super::connection::validate_manifest(&request, manifest).unwrap();
-    request.catalog_digest = riffdb_storage_api::AuthoritativeStateCatalogV2.digest();
-    assert_eq!(
-        super::connection::validate_manifest(&request, manifest),
-        Err(Failure::Source(
-            riffdb_errors::ReplicationStreamErrorV3::UnsupportedCatalog
-        ))
-    );
+    // WP-978 (ADR-0399): a reserved catalog V1 or V2 identity in the request
+    // is the typed unsupported-catalog refusal, never a manifest match.
+    for reserved in [
+        riffdb_storage_api::AuthoritativeStateCatalogV1.digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV2.digest(),
+    ] {
+        let mut request = request.clone();
+        request.catalog_digest = reserved;
+        assert_eq!(
+            super::connection::validate_manifest(&request, manifest),
+            Err(Failure::Source(
+                riffdb_errors::ReplicationStreamErrorV3::UnsupportedCatalog
+            ))
+        );
+    }
 }
 
 #[tokio::test]

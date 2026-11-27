@@ -20,7 +20,16 @@ pub(super) fn evidence(seed: u8) -> Evidence {
             DualFrontier::new(None, AdministrationSequence::new(admin)),
         )
     };
-    let fence = Fence::new(
+    // The only catalog a production source serves (ADR-0399).
+    let lineage = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        database(1),
+        1,
+        LeadershipEpochV1::initial(),
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+    )
+    .unwrap();
+    let fence = Fence::new_catalog_bound(
+        lineage,
         AdministrationSequence::new(3).unwrap(),
         timestamp(150),
         ReplicationFenceOperationId::from_unix_milliseconds_and_random(
