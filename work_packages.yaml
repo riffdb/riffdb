@@ -39563,8 +39563,8 @@ work_packages:
   - A status read can report an unpublished receipt or a phase earlier than one it already reported on the same node.
   - Any writer's hold of the maintenance slot or the exclusion between maintenance custody holders changes.
   closure:
-    status: reopened
-    completed_at: null
+    status: complete
+    completed_at: '2026-11-27'
     requirements_satisfied: [MIG-018, MSC-001, MSC-002, MSC-003, MSC-004, MSC-005]
     evidence: Real daemons in online_migration_cutover_matrix (maintenance_status_reads.rs)
       prove maintenance_status_reads_answer_during_an_online_backup (MSC-001) and
@@ -39591,6 +39591,18 @@ work_packages:
       environment steps and the writer_fail_fast flake, which passes alone);
       ./scripts/check-allowed-paths --wp WP-988; ./scripts/check-adr-obligations;
       ./scripts/check-requirement-coverage; cargo clippy -D warnings and cargo fmt --check.
+      For ADR-0389 Amendment 2 (reopened), a_start_after_a_terminal_status_is_admitted in
+      online_migration_cutover_matrix holds an online backup and then an online scrub just after
+      its terminal rename, reads Succeeded, repeats the operation and sends a new start; it was
+      RED on the previous code, the repeated backup failing with StorageUnavailable. GREEN, the
+      repeats answer TERMINAL and the new starts are admitted, each on its first attempt, and
+      after an online restore reports Succeeded a repeat answers TERMINAL and a new backup is
+      admitted. only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot proves
+      in-crate that a holder whose receipt is not terminal is never waited for, that the wait
+      is bounded, and that the slot is free when the waiter wakes. The RED daemon tests
+      store_instance::restored_store_refuses_the_role_state_of_its_source and the two
+      promoted_restart backup tests pass unchanged, and offline_maintenance_recovery's
+      StorageUnavailable retry is removed.
     decision: The first receipt of an offline or online contract migration is published by
       temporary file, fsync and rename, as every later replacement already was (D-003
       implementation choice for decision 4). The reader checks path custody only and does not
@@ -39609,11 +39621,30 @@ work_packages:
       check is enough. A status read can report a phase renamed into place whose directory fsync
       has not completed. After a crash an earlier phase can then reappear, as decision 4's "last
       renamed into place" allows; both handbook pages say so. The exit gate was restated for
-      Amendment 1 in a plan scope edit.
-    hazards: A status read can now report Succeeded, or the formerly hidden ArtifactPublished,
-      while an online backup task still holds the slot for its last steps. A repeated start in
-      that window gets the retryable StorageUnavailable until WP-989 answers a repeat from its
-      receipt before custody. offline_maintenance_recovery retries only that error.
+      Amendment 1 in a plan scope edit. Regression after closure, fixed by ADR-0389 Amendment 2.
+      A status read reported an online backup's Succeeded receipt while the task still held the
+      slot for its directory sync and finish_ready, so an immediate start failed
+      try_write with StorageUnavailable (three replication_follower daemon tests); a repeat is
+      now answered from its published receipt and a new start waits, off the port pool, for a
+      finished task's release. Amendment 2 choices. Online backup, scrub and restore
+      preparation take the slot through write_for_online_task, which records the holding
+      operation and clears it only after the slot guard drops; a start waits only when that
+      holder's published receipt is terminal, on tokio spawn_blocking against a condvar, for at
+      most terminal_release_wait_ms (2,000), and then retries once on a fresh port-pool permit
+      that never waits again. Create, restore, retire and scrub repeats are answered from the
+      reader after a sync of the receipt directory, so the answer reports a durable receipt.
+      An archive restore's repeat stays on the slot path, whose owner re-replaces an existing V3
+      receipt; it waits like a new start when it meets a finished holder. A successful online
+      restore renames Succeeded in its cutover with admission closed and the status gate shut
+      until finish_ready, which runs after the slot is released, so its post-publication
+      cleanup needs no reordering; its preparation's FailedClosed rename is followed only by
+      the lifecycle transition and release.
+    hazards: Contract migration starts (ApplyContractMigration, CheckContractMigration) still
+      take the slot read with try_read and are not answered from the reader or waited, so one
+      sent while a finished online backup or scrub releases the slot can still return the
+      retryable StorageUnavailable; WP-989 owns decision 8 for them. A start whose wait
+      outlasts terminal_release_wait_ms returns StorageUnavailable until WP-989's busy
+      response.
 - id: WP-989
   name: Narrow maintenance custody and refuse conflicting controls and starts as MaintenanceBusy
   tier: guarantee
@@ -39655,7 +39686,6 @@ work_packages:
   - Keep and cite the existing test `a_follower_refuses_every_maintenance_start_as_follower_mode_until_promoted`, the proof of obligation follower-runs-no-maintenance.
   - The existing abort_that_outlives_the_worker_stop_wait test changed to expect busy for the pending Abort, late Pause and late Resume.
   - Updated pending-abort and pause paragraphs in docs/contracts/MIGRATIONS.md, busy handling in docs/backup-restore.md, and a release-notes entry for the breaking operator response change.
-  - Remove the StorageUnavailable retry from tests/maintenance/offline_maintenance_recovery.rs's terminal create retry; with decision 8 a repeated create after Succeeded is answered from its receipt.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-989
   - ./scripts/check-generated
