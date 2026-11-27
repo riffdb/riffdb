@@ -18,7 +18,8 @@ The repository must hold none of the machinery ADR-0399 removes:
      V2 identity, calls a catalog V1/V2 or revision-1 record codec, or names
      the legacy fixture store. Their declarations stay registered (VER-007);
      tests, `#[cfg(test)]`/`test-fixtures`-gated items and modules, and the
-     declaration files below may name them.
+     declaration files below may name them. A source file is exempt only when
+     every `mod` path that compiles it is gated, never by its name.
 
 Source trees, scripts, CI configuration, fixtures and every handbook page
 under docs/ are scanned. Decision records, SPEC, the package ledger, design
@@ -129,16 +130,14 @@ ITEM_KEYWORDS = re.compile(
 
 
 def production_rust(name: str) -> bool:
+    """A crate source file a binary may compile. Whether it is compiled only
+    for tests is decided by its gated `mod` declarations, never by its name."""
     parts = name.split("/")
     if len(parts) < 4 or parts[0] != "crates" or parts[2] != "src" or not name.endswith(".rs"):
         return False
-    # The test kits are dev-dependencies only; no binary links them.
-    if parts[1] in {"riffdb-testkit", "riffdb-testkit-server"}:
-        return False
-    base = parts[-1]
-    if "tests" in parts[3:-1] or base in {"tests.rs", "fixtures.rs"}:
-        return False
-    return not (base.endswith("_tests.rs") or base.endswith("_test.rs") or base.endswith("_fixtures.rs"))
+    # The test kits are dev-dependencies only; no shipped binary links them
+    # (scripts/check-shipped-binary-features proves the release builds).
+    return parts[1] not in {"riffdb-testkit", "riffdb-testkit-server"}
 
 
 def strip_comment(line: str) -> str:
@@ -163,17 +162,33 @@ def gated_lines(lines: list[str]) -> set[int]:
     gated: set[int] = set()
     index = 0
     while index < len(lines):
-        if not GATED_CFG.search(strip_comment(lines[index])):
+        found = GATED_CFG.search(strip_comment(lines[index]))
+        if not found:
             index += 1
             continue
         start = index
-        index += 1
-        while index < len(lines) and strip_comment(lines[index]).strip().startswith("#["):
+        # `#[cfg(test)] use x;` gates the rest of its own line, not the next.
+        rest = strip_comment(lines[index])[found.end() :]
+        while rest.strip().startswith("#["):
+            close = rest.find("]")
+            rest = rest[close + 1 :] if close >= 0 else ""
+        column = 0
+        if rest.strip():
+            column = len(strip_comment(lines[index])) - len(rest)
+            first = rest
+        else:
             index += 1
-        if index >= len(lines):
-            break
-        commas_end = not ITEM_KEYWORDS.match(lines[index])
-        stream = [(row, char) for row in range(index, len(lines)) for char in strip_comment(lines[row]) + "\n"]
+            while index < len(lines) and strip_comment(lines[index]).strip().startswith("#["):
+                index += 1
+            if index >= len(lines):
+                break
+            first = lines[index]
+        commas_end = not ITEM_KEYWORDS.match(first)
+        stream = [
+            (row, char)
+            for row in range(index, len(lines))
+            for char in (strip_comment(lines[row]) + "\n")[column if row == index else 0 :]
+        ]
         depth = 0
         arrow = False
         end = index
@@ -222,8 +237,23 @@ def module_file(root: Path, declaring: str, module: str, path_attribute: str | N
     return [str(directory / f"{module}.rs"), str(directory / module / "mod.rs")]
 
 
+def crate_roots(sources: set[str]) -> set[str]:
+    """The library and binary roots of every crate: `src/lib.rs`, `src/main.rs`
+    and `src/bin/**`."""
+    roots: set[str] = set()
+    for name in sources:
+        parts = name.split("/")
+        if len(parts) >= 4 and parts[0] == "crates" and parts[2] == "src":
+            if len(parts) == 4 and parts[3] in {"lib.rs", "main.rs"}:
+                roots.add(name)
+            elif parts[3] == "bin":
+                roots.add(name)
+    return roots
+
+
 def gated_modules(root: Path, names: list[str]) -> set[str]:
-    """Files compiled only for tests: declared by a gated `mod`, transitively."""
+    """Files compiled only for tests: every `mod` path from a crate root that
+    reaches them is gated. A file no root reaches is not exempt."""
     sources = {name for name in names if name.startswith("crates/") and name.endswith(".rs")}
     declared: dict[str, list[tuple[str, bool]]] = {}
     for name in sources:
@@ -232,6 +262,7 @@ def gated_modules(root: Path, names: list[str]) -> set[str]:
         except (OSError, UnicodeDecodeError):
             continue
         children: list[tuple[str, bool]] = []
+        inside_gated = gated_lines(lines)
         for number, line in enumerate(lines):
             match = MOD_DECLARATION.match(strip_comment(line))
             if not match:
@@ -241,7 +272,7 @@ def gated_modules(root: Path, names: list[str]) -> set[str]:
             while back >= 0 and strip_comment(lines[back]).strip().startswith("#["):
                 attributes.append(lines[back])
                 back -= 1
-            gated = any(GATED_CFG.search(attribute) for attribute in attributes)
+            gated = number in inside_gated or any(GATED_CFG.search(attribute) for attribute in attributes)
             path_attribute = None
             for attribute in attributes:
                 found = PATH_ATTRIBUTE.search(attribute)
@@ -252,16 +283,25 @@ def gated_modules(root: Path, names: list[str]) -> set[str]:
                 if normalized in sources:
                     children.append((normalized, gated))
         declared[name] = children
-    gated_files: set[str] = set()
-    changed = True
-    while changed:
-        changed = False
-        for parent, children in declared.items():
-            for child, gated in children:
-                if (gated or parent in gated_files) and child not in gated_files:
-                    gated_files.add(child)
-                    changed = True
-    return gated_files
+    # Reachable from a crate root through ungated declarations only: compiled
+    # into a production build whatever the file is called.
+    production = set(crate_roots(sources))
+    pending = list(production)
+    while pending:
+        parent = pending.pop()
+        for child, gated in declared.get(parent, []):
+            if not gated and child not in production:
+                production.add(child)
+                pending.append(child)
+    reached: set[str] = set(crate_roots(sources))
+    pending = list(reached)
+    while pending:
+        parent = pending.pop()
+        for child, _ in declared.get(parent, []):
+            if child not in reached:
+                reached.add(child)
+                pending.append(child)
+    return reached - production
 
 
 def reserved_catalog_readers(root: Path, names: list[str]) -> list[str]:
@@ -407,6 +447,13 @@ def self_test() -> None:
         "crates/s/src/frozen.rs": "pub fn f() { AuthoritativeStateCatalogV1.digest(); }\n",
         "crates/s/src/lib_reserved.rs": "pub fn g() { decode_authoritative_state_catalog_v2(&[]); }\n",
         "crates/s/src/store_tests.rs": "fn t() { store.initialize_legacy_fixture(id); }\n",
+        "crates/s/src/main.rs": (
+            "#[cfg(test)] use crate::AuthoritativeStateCatalogV1;\n"
+            "#[cfg(test)]\nmod store_tests;\n"
+            "#[cfg(test)]\nmod t {\n    #[path = \"inline_tests.rs\"]\n    mod inline;\n}\n"
+            "fn main() {}\n"
+        ),
+        "crates/s/src/inline_tests.rs": "fn i() { AuthoritativeStateCatalogV2.digest(); }\n",
         "crates/riffdb-storage-api/src/authoritative_catalog.rs": "pub struct AuthoritativeStateCatalogV1;\n",
     }
     with tempfile.TemporaryDirectory() as scratch:
@@ -430,10 +477,21 @@ def self_test() -> None:
             "    #[cfg(test)]\n    d if d == V3 => 3,\n"
             "    d if d == AuthoritativeStateCatalogV2.digest() => 2,\n}\n",
         ),
+        # A one-line gated `use` gates only its own line.
+        (
+            "crates/s/src/oneline.rs",
+            "#[cfg(test)] use crate::fixtures::frozen;\n"
+            "pub fn f() { AuthoritativeStateCatalogV1.digest(); }\n",
+        ),
+        # A test-named file compiled by an ungated `mod` is production code.
+        ("crates/s/src/store_tests.rs", "fn t() { store.initialize_legacy_fixture(id); }\n"),
     ):
+        extra = {name: body}
+        if name.endswith("store_tests.rs"):
+            extra["crates/s/src/lib.rs"] = "mod store_tests;\n"
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch) / "reader"
-            tree(base, {name: body})
+            tree(base, extra)
             errors = check(base)
             if not any(reader_rule in error and error.startswith(name) for error in errors):
                 raise SystemExit(f"self-test: planted reserved reader in {name} was not refused: {errors}")
