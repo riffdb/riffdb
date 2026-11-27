@@ -39577,7 +39577,15 @@ work_packages:
       maintenance_status_reads_answer_while_the_slot_is_held_and_awaited and by the architecture
       test maintenance_status_reads_take_no_slot_custody_or_receipt_lock. The reader is proven
       at storage level by receipt_reader_returns_a_whole_receipt_while_it_is_replaced and
-      receipt_reader_skips_unpublished_files_and_refuses_damaged_ones. Checks run are
+      receipt_reader_skips_unpublished_files_and_refuses_damaged_ones. Review fixes, each RED
+      first. a_status_read_racing_the_first_create_reports_absent_or_the_published_receipt failed
+      with Integrity and a failed-closed lifecycle when a V1 receipt was published between the
+      reader's steps (D1). a_reader_racing_the_first_offline_migration_receipt_sees_nothing_or_all_of_it
+      and a_reader_racing_the_first_online_migration_receipt_sees_nothing_or_all_of_it failed
+      with CorruptData against the previous in-place first write (D2).
+      a_missing_artifact_beside_a_changed_receipt_reports_the_new_receipt covers decision 5's
+      changed-receipt branch (D3). The MSC-004 daemon test now starts polling before Apply and
+      requires checked and changed rows never to decrease. Checks run are
       ./scripts/acceptance --wp WP-988 (passing apart from the known tsc and handbook TypeScript
       environment steps and the writer_fail_fast flake, which passes alone);
       ./scripts/check-allowed-paths --wp WP-988; ./scripts/check-adr-obligations;
@@ -39590,9 +39598,17 @@ work_packages:
       takes the length and kind from the open handle. It pins online_migrations lazily,
       because ordinary opens do not create it, never removes a temporary, and skips an
       operation directory whose first receipt is unpublished. A missing artifact triggers one
-      re-read of the receipt (decision 5), never lifecycle fail_closed. The exit gate's "both
-      return the published phase" is read under Amendment 1, so during the promotion cutover the
-      call returns the retryable StorageUnavailable at once.
+      re-read of the receipt (decision 5), never lifecycle fail_closed. An offline operation's
+      receipt kinds are read in one call; a receipt that a later step finds after an earlier
+      step saw it absent belongs to a racing start, so the read starts over once and a second
+      inconsistent pass is Integrity. No status read calls lifecycle fail_closed. The
+      reader's custody check is narrower than the owner's, verifying backup_root,
+      maintenance, receipts, migrations and online_migrations, not database_parent, staged,
+      retired, promotions or the ownership lock. Reads never act on those paths, so the narrower
+      check is enough. A status read can report a phase renamed into place whose directory fsync
+      has not completed. After a crash an earlier phase can then reappear, as decision 4's "last
+      renamed into place" allows; both handbook pages say so. The exit gate was restated for
+      Amendment 1 in a plan scope edit.
     hazards: A status read can now report Succeeded, or the formerly hidden ArtifactPublished,
       while an online backup task still holds the slot for its last steps. A repeated start in
       that window gets the retryable StorageUnavailable until WP-989 answers a repeat from its
