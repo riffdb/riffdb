@@ -105,7 +105,10 @@ the plain startup refusal line carries the same remedy and prose.
 
 | Remedy | Raised for | Operator action |
 |---|---|---|
-| `create_new_database` | A V1 saga row, a V1 saga journal frame, or a `.sagalog` file on a catalog V3 store (`ADR-0381`); a store, backup or archive written by another release: any marker inventory that carries another release's marker or fence, or a present store with no marker (refused before any engine open), or this release's pair over a store whose catalog is not V3 or whose origin is not `FreshV3` (`ADR-0399`). | `fix` is `create_a_new_database_with_this_release`. The daemon exits with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and binary identities and `action=create_new_database`, and changes nothing. Keep the earlier binary to read the old data; see [Upgrade and Removal](../upgrade-removal.md). |
+| `create_new_database` | A store, backup or archive written by another release: any marker inventory that carries another release's marker or fence, or a present store with no marker (refused before any engine open), or this release's pair over a store whose catalog is not V3 or whose origin is not `FreshV3` (`ADR-0399`). | `fix` is `create_a_new_database_with_this_release`. The daemon exits with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and binary identities and `action=create_new_database`. A marker refusal changes nothing; a catalog or origin refusal comes after the ordinary open, which may repair engine allocator state but changes no row and no marker. Keep the earlier binary to read the old data; see [Upgrade and Removal](../upgrade-removal.md). |
+| `create_new_database` | A `.sagalog` file beside a catalog V3 store (`ADR-0381`). | The daemon exits with `RDB-LOG-0004` class `IncompatibleFormat`, `remedy` `create_new_database` and the `fix` above, and changes nothing. |
+| `create_new_database` | A legacy V1 secondary-index row, or a V1 saga row or saga journal frame, found by a start-up that validates every table (`ADR-0381`, `ADR-0399`). | The daemon exits with `RDB-FORMAT-0101` naming the row kind, `reason=earlier_row_encoding` (index) or `reason=earlier_saga_encoding` (saga), and `action=create_new_database`. The open has committed its own lifecycle writes first; the logical content and format markers are unchanged. |
+| `create_new_database` | A V1 saga row or frame first read after a bounded start-up, which reads no saga row before readiness. | The daemon keeps serving. The storage read fails with `IncompatibleFormat` and this remedy, so that saga request fails and every saga worker claim pass fails; no saga advances. |
 
 A present store that holds only half of this release's own marker pair (the
 fence without the v2 marker, or the v2 marker without the fence) was left by an
@@ -115,7 +118,9 @@ nothing, and names the action: rerun the interrupted restore or initialization
 with this release, or have an operator review the database's marker files.
 
 An `IncompatibleFormat` refusal without a remedy has no in-place repair; see
-[Upgrade and Removal](../upgrade-removal.md) for supported formats.
+[Upgrade and Removal](../upgrade-removal.md) for supported formats. Under this
+release's markers, a store format version or durable-record registry that is
+not this release's is refused as corrupt data, since no release writes one.
 
 ## Unknown outcome
 

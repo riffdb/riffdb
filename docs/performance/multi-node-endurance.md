@@ -9,6 +9,12 @@ single-node [alpha endurance harness](alpha-endurance.md) and the TicketDesk
 lifecycle rehearsal (ADR-0265) remain what they are; this campaign reuses their
 conventions and replaces neither.
 
+Superseded in part: accepted ADR-0399 removed every storage conversion and
+upgrade before 1.0 (WP-998), so the upgrade pre-phase below, its conversion
+oracle and the scenarios that depend on a converted store cannot run as
+written. The proposed records must replace them before the campaign is built;
+nothing below describes a supported upgrade.
+
 Why it exists: the 72-hour alpha run drove one daemon with no follower at four
 operations per second, and the 24-hour TicketDesk rehearsal drove one primary
 and records itself as not qualifying. The only replication evidence is a short
@@ -390,9 +396,9 @@ before the freeze, and the campaign does not run "every declared edge".
      and the manifest's operation count keeps the lookups inside the
      pre-measurement deadline.
    Outbox rows and audit facts outside the public audit export have no public
-   read surface. They are not read privately: ADR-0384's pending requirement
-   CVT-009 on WP-976, a test-level proof, covers them (maintainer,
-   2026-11-21).
+   read surface and are not read privately. ADR-0384's pending requirement
+   CVT-009, the test-level proof once planned for them, was withdrawn with the
+   conversion (ADR-0399), so no proof covers them.
 6. **Hand-over.** The capacity probe runs, the `desk` contract migrates online
    to the campaign contract, `orders` and `wide` are created and seeded, and
    profile A starts with the candidate's clients.
@@ -752,8 +758,9 @@ follow-up commit then rewrites this section to point at the SPEC entries.
 | END-025, END-026 | WP-971 | former ADR-0386 obligations: budget and teardown, committed cloud topology |
 
 END-010's single-node receipt is not claimed by this campaign. The outbox
-rows and audit facts of the conversion rest on ADR-0384's pending requirement
-CVT-009 on WP-976 (docs/architecture/CATALOG-V3-PENDING-REQUIREMENTS.md).
+rows and audit facts of the conversion were to rest on ADR-0384's pending
+requirement CVT-009, withdrawn with the conversion by ADR-0399; no evidence
+covers them.
 
 Wording added to SPEC in the acceptance commit:
 

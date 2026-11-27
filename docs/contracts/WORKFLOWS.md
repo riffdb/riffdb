@@ -407,7 +407,7 @@ such step; earlier steps are not undone out of order.
 | `OutcomeNotSuccess` (`outcome_not_success`) | The compensating command returned a non-success outcome. | Abandon. Resume changes nothing. |
 | `DeniedUnderPin` (`denied_under_pin`) | The pinned capability's stored grant does not cover the compensation. Nothing committed. | Resume re-drives the same step under the same idempotency identity, or abandon. |
 | `NoHandler` (`no_handler`) | The step has an effect but declares no compensation. | Abandon. |
-| `AuthorityUnderivable` (`authority_underivable`) | The offline conversion found no capability to pin on the step. | Abandon. |
+| `AuthorityUnderivable` (`authority_underivable`) | No capability could be pinned on the step. Before 1.0 no release writes this reason (it was set only by the removed offline conversion); a store holding it is read as recorded. | Abandon. |
 
 **Abandon.** An operator ends a `CompensationFailed` saga with the
 administration RPC `AdminService/AbandonSaga` or the CLI:
@@ -425,11 +425,9 @@ validation error for any saga that is not `CompensationFailed`, because its
 compensation can still run. The reason must be 1 to 1,024 bytes.
 
 Abandon, the four reasons above and compensation under the pinned capability
-exist only on a store whose catalog is V3. On a catalog V2 store every saga
-keeps the earlier behaviour: compensation runs under the retained authority, a
-compensation that cannot proceed parks the saga `BlockedAuthority`, and
-abandon is refused with the same validation error for every saga until the
-store is converted to catalog V3 (see the saga rows note in
+exist on every store this release opens, because it creates and opens only
+catalog V3 stores. A catalog V2 store is another release's store: it is refused
+at start-up and never converted (see the saga rows note in
 [upgrade and removal](../upgrade-removal.md)).
 
 Abandon runs no command. In one fenced transition it ends the saga as

@@ -288,8 +288,9 @@ Unknown files, an absent current artifact, a legacy manifest without a physical
 range, stale or mixed identities, and checksum damage fail closed. Historical
 two- and three-file backups remain decodable for inspection and recovery with
 their source release; the current binary does not infer physical compatibility
-from successful decoding. Restore a legacy artifact with its source release
-before following `docs/compatibility.md`'s declared upgrade edge.
+from successful decoding. This release restores only its own backups: restore a
+legacy artifact with its source release, and create a new database with this
+release (`docs/compatibility.md`; there is no upgrade edge before 1.0).
 
 Extent creation reserves and physically zero-fills its fixed capacity before
 the database becomes ready. Insufficient space therefore fails during startup,

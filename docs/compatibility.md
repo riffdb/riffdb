@@ -106,13 +106,13 @@ The paragraphs below record the frozen encodings this release's identity
 carries; the epoch-1 writers they mention are refused, not read.
 
 The writer-3 registry adds private `StoredRecordRegistryV3` metadata with
-Pending or Completed state at the existing metadata key. Upgrade reconciles
-the acknowledged journal and installs Pending through a durable migration
-receipt. It grants no readiness shortcut. Only complete native structural and
+Pending or Completed state at the existing metadata key. A new database starts
+Pending, which grants no readiness shortcut. Only complete native structural and
 catalog-semantic validation can publish a Completed binding for the exact
 database, history incarnation and current registry, atomically with its
-validated-prefix completion receipt. Legacy V2 registry bytes remain readable
-and contain no independent completion witness.
+validated-prefix completion receipt. An online prune that removes the
+validated-prefix checkpoint keeps that binding, so the next startup stays
+bounded.
 
 Writer 4 adds logical journal frame V5 and its closed SourceReclamation kind.
 V2, V3 and V4 remain readable with their frozen semantics;
@@ -129,12 +129,10 @@ receipt reconstruction and can refuse work below the 16-MiB wire ceiling with
 the existing typed limit failure. Recovery checks the same bound before decoding
 recorded frames or applying mutations. There is no memory-limit override.
 
-A writer-3 source requires a newly verified matching immutable backup for its
-own upgrade. A completed older upgrade receipt can establish only that exact
-previous transition; it never substitutes for the new backup or permits a
-marker-only override. Upgrade preserves acknowledged commands, outcomes and
-provenance. Writer-3 binaries refuse the successor marker before opening the
-engine or replaying V5. Downgrade remains unsupported.
+A store written by an earlier writer is refused with `RDB-FORMAT-0101` and
+action `create_new_database`; this release provides no upgrade from it.
+Writer-3 binaries refuse this release's marker before opening the engine or
+replaying V5. Downgrade remains unsupported.
 
 Capability records follow a least-successor rule: ordinary grants remain V1,
 migration authority uses migration-only V2, installation authority uses V3,
@@ -181,13 +179,27 @@ with only those markers (or an empty container) resumes initialization on the
 next start.
 
 The daemon opens only a store whose durable-record registry is this release's
-own; it migrates no registry and rewrites no legacy index row at open
-(`ADR-0399`). A store holding another release's registry is refused with the
-incompatible-format error and left unchanged. A legacy V1 index row is found
-only by full startup validation, after the open has committed its own
-lifecycle writes; the daemon refuses it on every start with `RDB-FORMAT-0101
-unsupported_format ... reason=earlier_row_encoding ... action=create_new_database`,
-and the store's logical content and format markers are unchanged. A
+own; it migrates no registry, index row or saga row at open (`ADR-0399`).
+Another release's store is refused by its format markers before the engine
+opens. Under this release's markers no release writes another registry, so a
+mismatched registry is refused as corrupt data and left unchanged.
+
+Rows in an encoding this release does not read are refused, never rewritten:
+
+- A legacy V1 index row is found only by full startup validation, after the
+  open has committed its own lifecycle writes. The daemon refuses it on every
+  start with `RDB-FORMAT-0101 unsupported_format: the store holds a
+  secondary-index row encoding this release does not read;
+  reason=earlier_row_encoding ... action=create_new_database`.
+- A V1 saga row or saga journal frame read by full startup validation is
+  refused the same way with `reason=earlier_saga_encoding`. A startup that
+  validates only bounded roots (the usual case) does not read saga rows, so
+  the daemon serves, and the first read of that saga (a saga request or the
+  saga worker's claim pass) fails with the incompatible-format storage error.
+- A `.sagalog` file beside the store refuses startup with `RDB-LOG-0004`
+  class `IncompatibleFormat` and remedy `create_new_database`.
+
+In each case the store's logical content and format markers are unchanged. A
 matching clean lifecycle record is eligible only under this release's registry
 digest. Downgrade remains unsupported.
 
@@ -526,12 +538,9 @@ pruning, and current writer 4 adds frame version 5 (`SourceReclamation`). Frozen
 format and existing record encodings are unchanged. A binary for an earlier
 writer identity refuses a newer unit instead of attempting a downgrade.
 
-An existing predecessor unit requires the supported offline format upgrade,
-with an exact immutable backup created by its matching binary before upgrading.
-The upgrade validates the predecessor's registry and frozen compatibility corpus,
-binds its durable receipt to that backup, and replaces the marker atomically.
-It preserves application and administration frontiers. It has no online or
-backup-free upgrade mode. The journaled pruning path, crash recovery, cold
+An earlier writer's unit is refused with `RDB-FORMAT-0101` and action
+`create_new_database`; there is no offline or online format upgrade. The
+journaled pruning path, crash recovery, cold
 columnar projection retention advancement, automatic local outbox spooling, and
 interference qualification pass; see
 [Configuration](configuration.md#online-retention).

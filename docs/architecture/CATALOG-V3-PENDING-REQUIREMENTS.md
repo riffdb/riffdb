@@ -16,6 +16,11 @@ prose that cites these pending identifiers (ADR-0385,
 `docs/performance/multi-node-endurance.md`, `work_packages.yaml`).
 `WF-015` (ADR-0381 decision 14) is owned by WP-954.
 
+Historical: the records are accepted and SPEC holds the live identifiers.
+Accepted ADR-0399 withdrew CVT-006 to CVT-011, PRT-006 to PRT-008, SGC-012
+and END-022 with the storage conversion (WP-998); the conversion text below
+records what was planned, not a supported upgrade.
+
 This page is the source only until acceptance. The acceptance commits may
 touch only `adr/**`, `work_packages.yaml` and `SPEC.md`, so a later commit
 marks this page superseded by SPEC once the last of the three is accepted.

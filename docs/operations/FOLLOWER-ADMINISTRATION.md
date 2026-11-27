@@ -405,8 +405,7 @@ An acknowledgement binds the exact database identity, incarnation, epoch,
 catalog digest, and retirement control record of one promotion. Only a
 well-formed record for another promotion is ignored: the finding returns, and
 a new acknowledgement may be written in its place. A torn record, or one with
-the wrong size, magic, or checksum, is corruption and refuses the start. The
-storage conversion's explicit lost-ledger acceptance writes the same record.
+the wrong size, magic, or checksum, is corruption and refuses the start.
 
 A receipt that is present but contradicts the retirement, or any other
 unresolved promotion attempt, still refuses the start, and an acknowledgement

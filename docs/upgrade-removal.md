@@ -151,18 +151,27 @@ A catalog V3 store holds saga rows only in the `riffdb.saga.instance/v2`
 encoding, which records the capability that authorised each step
 (`ADR-0381`). On a catalog V3 store, a V1 saga row or saga journal frame, or a
 `.sagalog` file beside the database, is a typed `IncompatibleFormat` storage
-error; it is never treated as "not a saga". A `.sagalog` stops the daemon at
-start-up. A V1 row stops it at start-up when the start validates every table
-(after an unclean stop whose validation checkpoint it cannot use); otherwise
-the row, like a V1 journal frame, is refused when a saga is first read. The
-error carries the closed remedy `create_new_database`, and the daemon's
-failure event reads:
+error; it is never treated as "not a saga". Every case carries the closed
+remedy `create_new_database` and changes no row and no marker:
 
-```text
-RDB-LOG-0004 [server] server lifecycle failed {"cause":"startup","class":"IncompatibleFormat","diagnostic":"unsupported_format: this release does not open data written by another release; keep the earlier binary to read it and create a new database","fix":"create_a_new_database_with_this_release","remedy":"create_new_database"}
-```
+- A `.sagalog` stops the daemon at start-up, and its failure event reads:
 
-When operational logging cannot start, the same refusal is the plain line
+  ```text
+  RDB-LOG-0004 [server] server lifecycle failed {"cause":"startup","class":"IncompatibleFormat","diagnostic":"unsupported_format: this release does not open data written by another release; keep the earlier binary to read it and create a new database","fix":"create_a_new_database_with_this_release","remedy":"create_new_database"}
+  ```
+
+- A V1 saga row or frame stops the daemon at start-up only when the start
+  validates every table (a store whose first complete validation never
+  finished, or whose validation evidence the start cannot use). The failure
+  event is the typed refusal `RDB-FORMAT-0101: unsupported_format: the store
+  holds a saga row encoding this release does not read;
+  reason=earlier_saga_encoding ... action=create_new_database`.
+- Otherwise the start validates only bounded roots and reads no saga row, so
+  the daemon serves. The V1 row is refused when a saga is first read: that
+  saga request fails, and the saga worker's claim pass fails the same way on
+  every pass, so no saga advances.
+
+When operational logging cannot start, the `.sagalog` refusal is the plain line
 `riffdbd startup validation refused the database class=IncompatibleFormat
 remedy=create_new_database: unsupported_format: this release does not open
 data written by another release; keep the earlier binary to read it and create

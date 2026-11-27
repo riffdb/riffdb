@@ -14,10 +14,11 @@ The repository must hold none of the machinery ADR-0399 removes:
      marker raise, cut, saga row conversion, open-time registry migration)
      and no pinned earlier binary or main-record allow-list.
 
-Source trees, scripts, CI configuration, fixtures and the public CLI
-reference are scanned. Decision records, SPEC, the package ledger, design
-history under docs/architecture and release notes may name the removed
-machinery as history and are not scanned.
+Source trees, scripts, CI configuration, fixtures and every handbook page
+under docs/ are scanned. Decision records, SPEC, the package ledger, design
+history and review records (docs/architecture, docs/performance, docs/reviews)
+and release notes may name the removed machinery as history and are not
+scanned.
 """
 
 from __future__ import annotations
@@ -42,12 +43,16 @@ SCANNED_PREFIXES = (
     ".config/",
     "proto/",
     "fixtures/",
+    "docs/",
+)
+# Design history and review records under docs/ may name removed machinery.
+UNSCANNED_PREFIXES = (
+    "docs/architecture/",
+    "docs/performance/",
+    "docs/reviews/",
 )
 SCANNED_FILES = (
     "Cargo.toml",
-    "docs/reference/CLI.md",
-    "docs/upgrade-removal.md",
-    "docs/compatibility.md",
     "release/README.md",
 )
 TEXT_SUFFIXES = {
@@ -107,6 +112,8 @@ def scanned(name: str) -> bool:
         return False
     if Path(name).suffix not in TEXT_SUFFIXES:
         return False
+    if name.startswith(UNSCANNED_PREFIXES):
+        return False
     return name in SCANNED_FILES or name.startswith(SCANNED_PREFIXES)
 
 
@@ -149,7 +156,7 @@ def self_test() -> None:
     clean_pairs = json.dumps({"edges": []})
     planted = {
         "convert-storage argument": ("crates/a/src/lib.rs", 'let flag = "--convert-storage";\n'),
-        "storage upgrade command": ("docs/reference/CLI.md", "riffdb server upgrade-check\n"),
+        "storage upgrade command": ("docs/operations/RUNBOOK.md", "riffdb server upgrade-check\n"),
         "release edge": ("crates/b/src/lib.rs", "DurableFormatAction::OnlineCompatibleAdvance\n"),
         "catalog V2 reader": ("tests/x.rs", "use offline_predecessor::validate_for_conversion;\n"),
         "pinned earlier binary": (".github/workflows/ci.yml", "run: ./scripts/build-previous-binaries\n"),

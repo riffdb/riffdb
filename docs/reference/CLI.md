@@ -43,7 +43,7 @@ Commands:
   backup
   export       Exports one authorized symbolic application snapshot as canonical JSONL pages
   reimport     Reconstitutes one empty not-ready database from an exact portability export
-  storage      Inspects or upgrades one closed database's durable format
+  storage      Inspects, validates, restores or compacts one database's storage
   retention    Offline exclusive retention maintenance on a closed database file
   demo
 
@@ -968,7 +968,7 @@ Options:
 ### `riffdb storage`
 
 ```text
-Inspects or upgrades one closed database's durable format
+Inspects, validates, restores or compacts one database's storage
 
 Usage: riffdb storage [OPTIONS] <COMMAND>
 

@@ -257,7 +257,7 @@ pub(crate) enum TopLevel {
         #[command(subcommand)]
         command: ReimportCommand,
     },
-    /// Inspects or upgrades one closed database's durable format.
+    /// Inspects, validates, restores or compacts one database's storage.
     Storage {
         #[command(subcommand)]
         command: StorageCommand,

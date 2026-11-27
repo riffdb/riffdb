@@ -107,11 +107,10 @@ Existing operations keep their original checkpoint and cursor encoding.
 The ledger adds an authoritative storage namespace for export and re-import checkpoints. The release
 manifest and normal format preflight bind its exact registry/catalog inventory.
 A database from a different current-build manifest is refused before mutation;
-use its matching binary. No automatic conversion of an active V3 history or
-physical downgrade is introduced. Explicitly recognized pre-V3 offline upgrades
-retain legacy export records and install an empty ledger. Keep the required
-backup and follow [format compatibility](../compatibility.md) before changing
-binaries.
+use its matching binary. Before 1.0 no release converts or upgrades a store
+(`ADR-0399`), so a new database installs an empty ledger and an earlier store
+is refused, never converted. Export the earlier store's data with its own
+binary before changing binaries; see [format compatibility](../compatibility.md).
 
 ## Observe or cancel
 

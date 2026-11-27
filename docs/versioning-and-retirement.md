@@ -24,8 +24,8 @@ Classify a version-affecting change at the boundary that owns it:
 | `no_format_change` | Implementation changes but canonical bytes and public meaning do not | Retain the identity and prove the existing fixtures |
 | `additive_same_identity` | The accepted owner contract explicitly permits unknown/additive behavior | Add fixtures proving old and new peers retain their declared behavior |
 | `new_domain_identity` | The boundary needs a new representation or meaning | Add the identity, reader/writer window, lifecycle, fixtures, and release note |
-| `writer_transition` | A durable release in the same storage epoch changes its writer | Keep declared readers and provide the exact backup-required, receipted, one-way upgrade |
-| `breaking_epoch` | Existing durable state cannot be preserved by a supported same-epoch edge | Use the full backup and symbolic export/reimport ceremony; never reset in place |
+| `writer_transition` | A durable release in the same storage epoch changes its writer | Before 1.0 (`AFC-005`): refuse the earlier store, backup and archive with `create_new_database`; provide no upgrade |
+| `breaking_epoch` | Existing durable state cannot be preserved in the same epoch | Before 1.0: as `writer_transition`; application export remains the way data leaves the earlier store; never reset in place |
 
 Pre-1.0 SemVer permits a declared breaking minor release for public source or
 API surfaces. It does not permit a silent break. The exact generated
@@ -75,8 +75,8 @@ change must prove all of the following:
 1. no release in the supported window writes it;
 2. at least one previously published release carried it as read-only and
    announced its future removal;
-3. every supported upgrade, backup, application migration, or export/reimport
-   route either consumes it or refuses before mutation;
+3. every supported backup, application migration, or export route either
+   consumes it or refuses before mutation;
 4. frozen fixtures retain the last-readable behavior and new fixtures prove
    the typed refusal;
 5. release notes name affected artifacts, the last reader, replacement,
@@ -98,12 +98,13 @@ These mechanisms are intentionally different:
 - **Application migration** changes one symbolic application from an exact
   parent contract to an exact successor through a checked migration bundle. It
   does not rewrite the database physical format.
-- **Physical format upgrade** moves a database only along an exact
-  durable-manifest release edge. For the current 0.2.x series, that is the
-  backup-required one-way transitions from writers 0, 1, 2, 3, or 4 to writer 5.
-- **Symbolic export/reimport** is the portability path across a breaking storage
-  epoch. It exports public symbolic state and replays compiled behavior into an
-  empty new epoch; it is not a best-effort byte decoder.
+- **Physical format change** has no upgrade before 1.0 (`ADR-0399`,
+  `AFC-005`). For the current 0.2.x series, a release whose durable format
+  differs refuses an earlier store with `RDB-FORMAT-0101` and action
+  `create_new_database`. Keep the earlier binary to read the old data.
+- **Application export** is the supported path for data out of any store on
+  every release (`AFC-006`). Before 1.0 no release defines an import of another
+  format's export as an upgrade.
 - **Decoder retirement** removes current read support only after the evidence
   ceremony above. It neither migrates data nor authorizes a reset.
 
