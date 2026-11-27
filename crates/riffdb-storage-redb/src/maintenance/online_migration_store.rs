@@ -8,9 +8,9 @@ use riffdb_storage_api::{
 };
 
 pub(super) const ONLINE_MIGRATIONS_DIRECTORY_NAME: &str = "online_migrations";
-const ONLINE_MIGRATION_RECEIPT_FILE_NAME: &str = "online-receipt-v1";
+pub(super) const ONLINE_MIGRATION_RECEIPT_FILE_NAME: &str = "online-receipt-v1";
 const ONLINE_MIGRATION_RECEIPT_TEMP_FILE_NAME: &str = ".online-receipt-v1.tmp";
-const MAX_ONLINE_MIGRATION_RECEIPT_BYTES: u64 = 16 * 1024;
+pub(super) const MAX_ONLINE_MIGRATION_RECEIPT_BYTES: u64 = 16 * 1024;
 /// Default bounded I/O chunk size when materializing an online migration stage.
 pub const DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES: usize = 256 * 1024;
 
@@ -22,7 +22,7 @@ thread_local! {
 
 /// Runs the hook installed for the next receipt read on this thread, once.
 #[cfg(feature = "test-fixtures")]
-fn run_receipt_read_hook() {
+pub(super) fn run_receipt_read_hook() {
     if let Some(hook) = RECEIPT_READ_HOOK.with(|cell| cell.borrow_mut().take()) {
         hook();
     }
@@ -98,7 +98,10 @@ impl RedbMaintenanceStorage {
                     &directory.join(MIGRATION_BUNDLE_FILE_NAME),
                     migration_bundle,
                 )?;
-                write_new_synced(
+                // Published by rename, so a lock-free reader never sees a
+                // partly written first receipt (ADR-0389 decision 4).
+                publish_first_receipt(
+                    &directory.join(ONLINE_MIGRATION_RECEIPT_TEMP_FILE_NAME),
                     &directory.join(ONLINE_MIGRATION_RECEIPT_FILE_NAME),
                     &encoded,
                 )?;

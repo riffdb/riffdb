@@ -255,6 +255,106 @@ impl PinnedDirectory {
         }
     }
 
+    /// Opens `file`, a regular file directly inside this directory or, with
+    /// `subdirectory`, inside that direct child directory, exactly once and
+    /// without following a symbolic link at either name (ADR-0389 decision 1).
+    ///
+    /// One `openat` resolves each name, so a concurrent rename yields either
+    /// the old file or the new one, never a mixture, and the type is taken
+    /// from the open handle. `None` means a name does not exist. A symbolic
+    /// link or a file of another kind is refused as corrupt.
+    #[cfg(unix)]
+    pub(super) fn open_regular_once(
+        &self,
+        subdirectory: Option<&OsStr>,
+        file: &OsStr,
+    ) -> Result<Option<File>, StorageError> {
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::Errno;
+        use std::os::fd::AsFd;
+        let refused = |error: Errno| match error {
+            Errno::NOENT => Ok(None),
+            Errno::LOOP | Errno::NOTDIR => Err(corrupt()),
+            _ => Err(storage_error(StorageErrorKind::Unavailable)),
+        };
+        let file = checked_child_name(file)?;
+        let parent = match subdirectory {
+            None => None,
+            Some(name) => {
+                let name = checked_child_name(name)?;
+                match rustix::fs::openat(
+                    self.directory.as_fd(),
+                    name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(directory) => Some(directory),
+                    Err(error) => return refused(error),
+                }
+            }
+        };
+        let opened = match &parent {
+            Some(directory) => rustix::fs::openat(
+                directory,
+                file,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ),
+            None => rustix::fs::openat(
+                self.directory.as_fd(),
+                file,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ),
+        };
+        let opened = match opened {
+            Ok(opened) => File::from(opened),
+            Err(error) => return refused(error),
+        };
+        if !opened
+            .metadata()
+            .map_err(io_unavailable)?
+            .file_type()
+            .is_file()
+        {
+            return Err(corrupt());
+        }
+        Ok(Some(opened))
+    }
+
+    /// Portable form of the single open: the ambient path is checked for
+    /// links before it is opened.
+    #[cfg(not(unix))]
+    pub(super) fn open_regular_once(
+        &self,
+        subdirectory: Option<&OsStr>,
+        file: &OsStr,
+    ) -> Result<Option<File>, StorageError> {
+        let mut path = self.path.clone();
+        if let Some(name) = subdirectory {
+            path.push(checked_child_name(name)?);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(io_unavailable(error)),
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => return Err(corrupt()),
+            }
+        }
+        path.push(checked_child_name(file)?);
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata) if metadata.file_type().is_file() => {}
+            Ok(_) => return Err(corrupt()),
+        }
+        match File::open(&path) {
+            Ok(opened) if opened.metadata().map_err(io_unavailable)?.is_file() => Ok(Some(opened)),
+            Ok(_) => Err(corrupt()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_unavailable(error)),
+        }
+    }
+
     /// Opens one direct regular-file child through the retained capability.
     pub(crate) fn open_file(&self, name: &OsStr) -> Result<CapFile, StorageError> {
         self.open_file_with(name, CapOpenOptions::new().read(true))

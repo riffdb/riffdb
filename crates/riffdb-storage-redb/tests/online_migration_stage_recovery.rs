@@ -2514,3 +2514,148 @@ fn online_receipt_read_returns_a_whole_receipt_while_it_is_replaced() {
     );
     drop(ports);
 }
+
+// The lock-free receipt reader returns one whole published receipt while the
+// worker replaces it, and a later read never returns the replaced one.
+// req: MSC-004
+#[test]
+fn receipt_reader_returns_a_whole_receipt_while_it_is_replaced() {
+    use riffdb_storage_redb::MaintenanceMigrationReceiptV1 as Read;
+    use std::rc::Rc;
+    let root = TestRoot::new("reader-read-replace");
+    let database = root.join("database.redb");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let ports = open_operational_standard(&database, primary_database_id());
+    let history = ports
+        .shared_ports()
+        .read_current_history_state_v3()
+        .expect("read history");
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, root.join("backups")).expect("open maintenance");
+    let maintenance = Rc::new(maintenance);
+    let reader = maintenance.receipt_reader();
+    let op = operation_id(0x41);
+    let accepted = build_online_receipt(primary_database_id(), op);
+    let f = fixtures();
+    maintenance
+        .accept_online_contract_migration(&accepted, &f.candidate_bytes, &f.migration_bytes)
+        .expect("accept online migration");
+    let anchored = accepted
+        .clone()
+        .with_pinned_anchor(Some(history.lineage()), Some(history.tail()))
+        .expect("anchored receipt");
+    let writer = Rc::clone(&maintenance);
+    let replacement = anchored.clone();
+    let expected = accepted.clone();
+    RedbMaintenanceStorage::on_next_online_receipt_read_for_test(move || {
+        writer
+            .replace_online_contract_migration_receipt(&replacement, &expected)
+            .expect("replace the receipt mid-read");
+    });
+    let observed = reader
+        .read_contract_migration(op)
+        .expect("a reader never fails because the receipt was replaced")
+        .expect("the receipt exists");
+    assert!(
+        matches!(
+            observed.receipt(),
+            Read::Online(receipt) if *receipt == accepted || *receipt == anchored
+        ),
+        "the read returns one whole published receipt"
+    );
+    assert_eq!(observed.migration_bundle(), f.migration_bytes.as_slice());
+    assert_eq!(
+        reader
+            .read_contract_migration_receipt(op)
+            .expect("read after replacement"),
+        Some(Read::Online(anchored)),
+        "a read that starts after the replacement never reports the replaced receipt"
+    );
+    drop(ports);
+}
+
+// The reader mutates nothing: an unpublished temporary beside a receipt, and
+// an operation directory whose first receipt was never published, are left
+// alone and skipped. A missing artifact beside an unchanged receipt is an
+// integrity failure after one re-read, and a symbolic link is never followed.
+// req: MIG-024, MSC-004
+#[test]
+fn receipt_reader_skips_unpublished_files_and_refuses_damaged_ones() {
+    let root = TestRoot::new("reader-unpublished");
+    let database = root.join("database.redb");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, root.join("backups")).expect("open maintenance");
+    let reader = maintenance.receipt_reader();
+    assert_eq!(
+        reader
+            .latest_contract_migration_operation_id()
+            .expect("no migrations yet"),
+        None
+    );
+    let op = operation_id(0x42);
+    let f = fixtures();
+    maintenance
+        .accept_online_contract_migration(
+            &build_online_receipt(primary_database_id(), op),
+            &f.candidate_bytes,
+            &f.migration_bytes,
+        )
+        .expect("accept online migration");
+    let online = root
+        .join("backups")
+        .join(".maintenance")
+        .join("online_migrations");
+    let operation = online.join(op.to_string());
+    let temporary = operation.join(".online-receipt-v1.tmp");
+    std::fs::write(&temporary, b"a replacement being written").expect("plant temporary");
+    let unpublished = online.join(operation_id(0x43).to_string());
+    std::fs::create_dir(&unpublished).expect("unpublished operation directory");
+
+    assert_eq!(
+        reader
+            .latest_contract_migration_operation_id()
+            .expect("latest selection"),
+        Some(op)
+    );
+    assert_eq!(
+        reader
+            .read_contract_migration_receipt(operation_id(0x43))
+            .expect("an unpublished operation"),
+        None
+    );
+    assert!(
+        temporary.exists(),
+        "the reader removed a writer's temporary"
+    );
+    assert!(unpublished.exists());
+    std::fs::remove_dir(&unpublished).expect("remove unpublished directory");
+
+    let bundle = operation.join("migration.bundle");
+    let saved = std::fs::read(&bundle).expect("read bundle");
+    std::fs::remove_file(&bundle).expect("remove bundle");
+    assert_eq!(
+        reader
+            .read_contract_migration(op)
+            .expect_err("a missing artifact beside an unchanged receipt")
+            .kind(),
+        StorageErrorKind::CorruptData
+    );
+    std::os::unix::fs::symlink(&temporary, &bundle).expect("link the bundle");
+    assert_eq!(
+        reader
+            .read_contract_migration(op)
+            .expect_err("a linked artifact")
+            .kind(),
+        StorageErrorKind::CorruptData
+    );
+    std::fs::remove_file(&bundle).expect("remove link");
+    std::fs::remove_file(&temporary).expect("remove temporary");
+    std::fs::write(&bundle, saved).expect("restore bundle");
+    assert!(
+        reader
+            .read_contract_migration(op)
+            .expect("restored")
+            .is_some()
+    );
+}

@@ -79,7 +79,8 @@ pub use staged::{
 pub(crate) use store::PromotionValidationBinding;
 mod retained_publication;
 pub use store::{
-    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbMaintenanceOperationEvidence,
+    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
+    MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, RedbMaintenanceOperationEvidence,
     RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,
 };
 pub use store::{

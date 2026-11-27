@@ -86,6 +86,11 @@ pub(super) use native_recovery::{NativePublicationStartup, NativeStartupOwner};
 mod online_migration_store;
 pub use online_migration_store::DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES;
 use online_migration_store::ONLINE_MIGRATIONS_DIRECTORY_NAME;
+#[path = "receipt_reader.rs"]
+mod receipt_reader;
+pub use receipt_reader::{
+    MaintenanceMigrationReadV1, MaintenanceMigrationReceiptV1, MaintenanceReceiptReader,
+};
 
 const MAINTENANCE_DIRECTORY_NAME: &str = ".maintenance";
 const OWNERSHIP_LOCK_FILE_NAME: &str = "owner.lock";
@@ -343,6 +348,7 @@ pub struct RedbMaintenanceStorage {
     source_execution: Option<crate::source_execution_domain::ConfiguredSourceExecutionDomainV1>,
     test_controller: Option<RedbMaintenanceTestController>,
     retained_publication: super::retained_publication::RetainedPublicationSlot,
+    receipt_reader: MaintenanceReceiptReader,
 }
 
 impl std::fmt::Debug for RedbMaintenanceStorage {
@@ -517,6 +523,12 @@ impl RedbMaintenanceStorage {
             promotion_receipts::RECEIPT_LOSS_ACKNOWLEDGEMENT_TEMP,
         ))?;
         validate_reserved_inventory(&maintenance_directory)?;
+        let receipt_reader = MaintenanceReceiptReader::retain(
+            &backup_root_guard,
+            &maintenance_directory_guard,
+            &receipts_directory_guard,
+            &migrations_directory_guard,
+        )?;
 
         let storage = Self {
             control_custody: crate::control_store::ControlStoreCustody::new(),
@@ -544,6 +556,7 @@ impl RedbMaintenanceStorage {
             source_execution: None,
             test_controller,
             retained_publication: super::retained_publication::RetainedPublicationSlot::default(),
+            receipt_reader,
         };
         storage.verify_path_custody()?;
         Ok(storage)
@@ -605,6 +618,13 @@ impl RedbMaintenanceStorage {
             &crate::control_store_path(&self.database_file),
             &self.control_custody,
         )
+    }
+
+    /// The lock-free reader of this owner's published receipts (ADR-0389
+    /// decision 1). It stays valid while the owner is loaned out.
+    #[must_use]
+    pub fn receipt_reader(&self) -> MaintenanceReceiptReader {
+        self.receipt_reader.clone()
     }
 
     /// Returns the exact configured database file for server-private validation.
@@ -671,7 +691,10 @@ impl RedbMaintenanceStorage {
                     &directory.join(MIGRATION_BUNDLE_FILE_NAME),
                     migration_bundle,
                 )?;
-                write_new_synced(
+                // Published by rename, so a lock-free reader never sees a
+                // partly written first receipt (ADR-0389 decision 4).
+                publish_first_receipt(
+                    &directory.join(MIGRATION_RECEIPT_TEMP_FILE_NAME),
                     &directory.join(MIGRATION_RECEIPT_FILE_NAME),
                     &encode_migration_receipt(receipt)?,
                 )?;
@@ -2929,6 +2952,22 @@ impl TemporaryReceiptFile {
     fn sync_all(&self) -> Result<(), StorageError> {
         self.file.sync_all().map_err(io_unavailable)
     }
+}
+
+/// Publishes the first receipt of a new operation directory by writing a
+/// temporary file, syncing it and renaming it into place. The caller syncs
+/// the directory.
+fn publish_first_receipt(
+    temporary: &Path,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<(), StorageError> {
+    let mut file = TemporaryReceiptFile::create(temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(temporary, destination).map_err(io_unavailable)?;
+    file.published = true;
+    Ok(())
 }
 
 impl Drop for TemporaryReceiptFile {
