@@ -1400,6 +1400,21 @@ impl RedbMaintenanceStorage {
             ),
         ] {
             let mut removed_any = false;
+            // The fence leaves with the v2 marker artifact it stands beside.
+            if name == crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME {
+                let fence_path = stage.join(crate::backup::FENCE_MARKER_ARTIFACT_FILE_NAME);
+                match fs::symlink_metadata(&fence_path) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_unavailable(error)),
+                    Ok(metadata)
+                        if metadata.file_type().is_file() && !metadata.file_type().is_symlink() =>
+                    {
+                        fs::remove_file(&fence_path).map_err(io_unavailable)?;
+                        removed_any = true;
+                    }
+                    Ok(_) => return Err(corrupt()),
+                }
+            }
             if name == crate::backup::JOURNAL_ARTIFACT_FILE_NAME {
                 for sealed_name in crate::backup::sealed_artifact_names(&stage)? {
                     let sealed_path = stage.join(sealed_name);
@@ -3412,6 +3427,7 @@ fn validate_retired_stage_inventory(
 ) -> Result<(), StorageError> {
     let expected = BTreeSet::from([
         OsString::from(crate::backup::DATABASE_ARTIFACT_FILE_NAME),
+        OsString::from(crate::backup::FENCE_MARKER_ARTIFACT_FILE_NAME),
         OsString::from(crate::backup::FORMAT_MARKER_ARTIFACT_FILE_NAME),
         OsString::from(crate::backup::JOURNAL_ARTIFACT_FILE_NAME),
         OsString::from(crate::backup::MANIFEST_FILE_NAME),

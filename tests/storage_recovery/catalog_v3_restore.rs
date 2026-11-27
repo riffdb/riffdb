@@ -506,3 +506,104 @@ fn pre_fence_repair_refuses_a_catalog_v3_target_before_writing() {
     assert!(image(&restored) == before, "the refusal writes nothing");
     assert_eq!(read_history_incarnation(&restored).unwrap(), Some(1));
 }
+
+/// The fence artifact a backup of this release carries beside its v2 marker
+/// artifact (CVT-013).
+const BACKUP_FENCE: &str = "format-fence.riffdb";
+
+/// Every entry of `directory` with its bytes, so a refusal is checked to leave
+/// the restore target exactly as it was.
+fn directory_image(directory: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(directory)
+        .expect("read directory")
+        .map(|entry| {
+            let entry = entry.expect("directory entry");
+            (
+                entry.file_name(),
+                std::fs::read(entry.path()).expect("read entry"),
+            )
+        })
+        .collect()
+}
+
+/// CVT-013: every backup of this release carries the v1 fence marker beside
+/// its v2 marker artifact, byte-equal to this release's fence. Restore refuses
+/// a backup whose fence is missing or foreign as an unsupported format, and a
+/// malformed one as corrupt, before it changes the target.
+// req: CVT-013
+#[test]
+fn a_backup_carries_this_releases_fence_and_restore_refuses_any_other() {
+    use riffdb_storage_api::{
+        DurableFormatIdentity, DurableFormatMarkerV1, DurableFormatWriter, StorageErrorKind,
+        current_durable_format_fence_marker, encode_durable_format_marker_v1,
+    };
+    let origin = TestDatabasePath::new("cvt013-backup-fence");
+    committed_pruned_origin(&origin.0);
+    let root = origin.0.parent().expect("scope").to_path_buf();
+    let build = BackupBuildMetadataV1::new(
+        env!("CARGO_PKG_VERSION"),
+        "0123456789abcdef",
+        "rustc",
+        1,
+        vec!["cvt-013".to_owned()],
+    )
+    .expect("build metadata");
+    let backup = root.join("fenced.backup");
+    RedbOfflineBackup::bind(&origin.0, &backup)
+        .create_offline_backup(&build)
+        .expect("offline backup");
+    let fence = backup.join(BACKUP_FENCE);
+    let current_fence = current_durable_format_fence_marker();
+    let current = encode_durable_format_marker_v1(current_fence);
+    assert_eq!(
+        std::fs::read(&fence).expect("the backup carries the fence"),
+        current.to_vec(),
+        "the backup fence is this release's fence, byte for byte"
+    );
+
+    let foreign = encode_durable_format_marker_v1(DurableFormatMarkerV1::new(
+        DurableFormatIdentity::new(
+            current_fence.identity().epoch(),
+            DurableFormatWriter::new(current_fence.identity().writer().get() + 1),
+        ),
+        current_fence.registry_digest(),
+        current_fence.compatibility_fixture_digest(),
+    ));
+    let cases: [(&str, Option<Vec<u8>>, StorageErrorKind); 3] = [
+        ("missing", None, StorageErrorKind::IncompatibleFormat),
+        (
+            "foreign",
+            Some(foreign.to_vec()),
+            StorageErrorKind::IncompatibleFormat,
+        ),
+        (
+            "malformed",
+            Some(current[..current.len() - 1].to_vec()),
+            StorageErrorKind::CorruptData,
+        ),
+    ];
+    for (case, bytes, kind) in cases {
+        match &bytes {
+            None => std::fs::remove_file(&fence).expect("remove fence"),
+            Some(bytes) => std::fs::write(&fence, bytes).expect("plant fence"),
+        }
+        let target = root.join(format!("{case}.restored"));
+        std::fs::create_dir(&target).expect("restore directory");
+        std::fs::write(target.join("keep.txt"), b"unrelated").expect("target content");
+        let before = directory_image(&target);
+        let error = RedbOfflineRestore::bind(&backup, &target)
+            .restore_offline_backup(OfflineRestoreOverwritePolicyV1::ExplicitlyAllowDestructive)
+            .expect_err("restore refuses a backup without this release's fence");
+        assert_eq!(error.kind(), kind, "{case}");
+        assert_eq!(directory_image(&target), before, "{case}: target unchanged");
+    }
+    std::fs::write(&fence, current).expect("restore the fence");
+    let target = root.join("fenced.restored");
+    std::fs::create_dir(&target).expect("restore directory");
+    assert!(matches!(
+        RedbOfflineRestore::bind(&backup, &target)
+            .restore_offline_backup(OfflineRestoreOverwritePolicyV1::RefuseNonEmpty)
+            .expect("a fenced backup restores"),
+        OfflineRestoreResultV1::Restored { .. }
+    ));
+}

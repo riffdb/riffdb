@@ -208,6 +208,7 @@ fn check_private_archive_case_inner(
             for name in [
                 "database.redb",
                 "journal.riffextent",
+                "format-fence.riffdb",
                 "format.riffdb",
                 "manifest.riffdb",
             ] {

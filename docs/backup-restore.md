@@ -250,19 +250,27 @@ remains unqualified.
 
 ### Closed backup inventory
 
-New backups contain four fixed regular files:
+New backups contain five fixed regular files:
 
 ```text
 database.redb
 journal.riffextent
 format.riffdb
+format-fence.riffdb
 manifest.riffdb
 ```
 
 Retained journal history adds one regular file per sealed extent, named
 `journal.sealed.<20-digit-generation>.riffextent`. The manifest bounds this
-inventory and authenticates every sealed file in generation order. The four
+inventory and authenticates every sealed file in generation order. The five
 fixed files remain required even when there are no sealed extents.
+
+`format-fence.riffdb` is the permanent v1 fence marker every backup of this
+release carries beside its v2 marker (CVT-013). Its bytes must equal this
+release's fence exactly. Restore refuses a backup whose fence is missing or
+belongs to another release as `unsupported_format` (remedy
+`create_new_database`), and a fence that does not decode as corruption, before
+it discovers, creates, locks, stages or replaces the target.
 
 The manifest authenticates the redb checkpoint, the complete fixed-size
 durability-journal extent, and the exact pre-open format marker as one unit. It

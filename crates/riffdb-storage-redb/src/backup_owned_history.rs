@@ -29,6 +29,10 @@ pub(crate) struct OwnedBackupHistory {
     directory_observation: DirectoryObservation,
     manifest_file: File,
     manifest_continuity: ArtifactContinuity,
+    /// This release's fence (CVT-013), pinned beside the manifest; restore
+    /// never copies it, since the target is given its own fence.
+    fence_file: File,
+    fence_continuity: ArtifactContinuity,
     manifest_digest: BackupIntegrityChecksumV1,
     artifacts: Vec<Artifact>,
     cancelled: Arc<AtomicBool>,
@@ -87,6 +91,25 @@ impl OwnedBackupHistory {
         {
             return Err(corrupt());
         }
+        let fence_file = directory
+            .open_file(OsStr::new(FENCE_MARKER_ARTIFACT_FILE_NAME))?
+            .into_std();
+        let fence_continuity = ArtifactContinuity::read(&fence_file)?.ok_or_else(incompatible)?;
+        let fence_len = usize::try_from(fence_file.metadata().map_err(io_unavailable)?.len())
+            .map_err(|_| corrupt())?;
+        if fence_len != riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES
+            || fence_file.metadata().map_err(io_unavailable)?.nlink() != 1
+        {
+            return Err(corrupt());
+        }
+        let mut fence_bytes = vec![0; fence_len];
+        PositionalReader {
+            file: &fence_file,
+            offset: 0,
+        }
+        .read_exact(&mut fence_bytes)
+        .map_err(io_unavailable)?;
+        validate_backup_fence_bytes(&fence_bytes)?;
         let mut selected = vec![
             (
                 OsString::from(DATABASE_ARTIFACT_FILE_NAME),
@@ -140,6 +163,8 @@ impl OwnedBackupHistory {
             directory_observation: directory_observation(path)?,
             manifest_file,
             manifest_continuity,
+            fence_file,
+            fence_continuity,
             manifest_digest: BackupIntegrityChecksumV1::new(
                 Sha256::digest(&manifest_bytes).to_vec(),
             )
@@ -331,11 +356,24 @@ impl OwnedBackupHistory {
                 || !self
                     .directory
                     .regular_file_matches(OsStr::new(MANIFEST_FILE_NAME), &self.manifest_file)?
+                || !self.fence_matches()?
             {
                 return Err(corrupt());
             }
             self.directory.verify()
         })
+    }
+
+    /// The pinned fence is still the one acquisition validated.
+    fn fence_matches(&self) -> Result<bool, StorageError> {
+        Ok(
+            self.fence_file.metadata().map_err(io_unavailable)?.nlink() == 1
+                && ArtifactContinuity::read(&self.fence_file)? == Some(self.fence_continuity)
+                && self.directory.regular_file_matches(
+                    OsStr::new(FENCE_MARKER_ARTIFACT_FILE_NAME),
+                    &self.fence_file,
+                )?,
+        )
     }
 
     pub(crate) fn verify(&self) -> Result<(), StorageError> {
@@ -344,19 +382,22 @@ impl OwnedBackupHistory {
             #[cfg(test)]
             OWNED_BACKUP_INVENTORY_PASSES.with(|count| count.set(count.get() + 1));
             validate_backup_inventory(&self.path)?;
-            // Closed exact inventory: manifest plus only our recorded artifacts.
+            // Closed exact inventory: manifest and fence plus only our
+            // recorded artifacts.
             let mut count = 0;
             for entry in fs::read_dir(&self.path).map_err(io_unavailable)? {
                 let name = entry.map_err(io_unavailable)?.file_name();
                 count += 1;
-                if count > self.artifacts.len() + 1
+                if count > self.artifacts.len() + 2
                     || (name != MANIFEST_FILE_NAME
+                        && name != FENCE_MARKER_ARTIFACT_FILE_NAME
                         && !self.artifacts.iter().any(|a| a.name == name))
                 {
                     return Err(corrupt());
                 }
             }
-            if count != self.artifacts.len() + 1
+            if count != self.artifacts.len() + 2
+                || !self.fence_matches()?
                 || self
                     .manifest_file
                     .metadata()
@@ -1087,6 +1128,8 @@ impl OwnedBackupHistory {
             directory_observation,
             manifest_file,
             manifest_continuity,
+            fence_file,
+            fence_continuity,
             manifest_digest,
             artifacts,
             cancelled,
@@ -1098,6 +1141,8 @@ impl OwnedBackupHistory {
         inspection.inline(directory_observation)?;
         capacity::file(inspection, manifest_file)?;
         inspection.inline(manifest_continuity)?;
+        capacity::file(inspection, fence_file)?;
+        inspection.inline(fence_continuity)?;
         inspection.visit(manifest_digest)?;
         if artifacts.len() > riffdb_storage_api::MAX_BACKUP_ARTIFACT_CHECKSUMS {
             return Err(riffdb_types::OwnedCapacityInspectionErrorV1);

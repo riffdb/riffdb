@@ -1259,7 +1259,7 @@ fn ordinary_publication_without_a_retained_backup_keeps_full_content_validation(
 fn ordinary_publication_refuses_changed_original_artifacts_before_durable_intent() {
     use crate::maintenance::staged::transfer_tests::native_transfer_fixture_with_prepared_source;
     use std::os::unix::fs::FileExt;
-    for artifact in 0..5 {
+    for artifact in 0..6 {
         let scope = ScopedDirectory::new("publication-changed-original-content");
         let root = scope.join("fixture");
         fs::create_dir(&root).unwrap();
@@ -1276,8 +1276,8 @@ fn ordinary_publication_refuses_changed_original_artifacts_before_durable_intent
         originals.sort();
         assert_eq!(
             originals.len(),
-            5,
-            "exercise primary, active journal, marker, sealed extent and manifest"
+            6,
+            "exercise primary, fence, marker, active journal, sealed extent and manifest"
         );
         let original = &originals[artifact];
         let file = fs::OpenOptions::new()

@@ -1730,7 +1730,7 @@ fn named_backup_publication_retry_resolves_only_the_reserved_operation_artifact(
         fs::read_dir(&backup_directory)
             .expect("published backup")
             .count(),
-        4
+        5
     );
 
     let (manifest, identity) = storage

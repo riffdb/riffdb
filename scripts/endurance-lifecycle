@@ -684,7 +684,13 @@ def backup(environment: Path, state: dict[str, Any]) -> tuple[int, int, dict[str
         fail("endurance backup did not complete before its bounded deadline")
 
     backup_path = backup_root / name
-    expected = {"database.redb", "journal.riffextent", "format.riffdb", "manifest.riffdb"}
+    expected = {
+        "database.redb",
+        "journal.riffextent",
+        "format-fence.riffdb",
+        "format.riffdb",
+        "manifest.riffdb",
+    }
     actual = {
         path.name
         for path in backup_path.iterdir()

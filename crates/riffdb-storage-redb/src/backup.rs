@@ -48,6 +48,10 @@ pub(crate) const MANIFEST_FILE_NAME: &str = "manifest.riffdb";
 pub(crate) const DATABASE_ARTIFACT_FILE_NAME: &str = "database.redb";
 pub(crate) const JOURNAL_ARTIFACT_FILE_NAME: &str = "journal.riffextent";
 pub(crate) const FORMAT_MARKER_ARTIFACT_FILE_NAME: &str = "format.riffdb";
+/// The permanent v1 fence marker every backup of this release carries beside
+/// its v2 marker artifact (`ADR-0399` decision 5, CVT-013). Its bytes are this
+/// release's fence exactly, so it needs no manifest checksum or ordinal.
+pub(crate) const FENCE_MARKER_ARTIFACT_FILE_NAME: &str = "format-fence.riffdb";
 const MANIFEST_MAGIC: &[u8; 16] = b"RIFFDB-BACKUP\0\0\0";
 /// Retained sealed journal extents (ADR-0263 A5) follow the three fixed
 /// artifacts, one per extent in generation order.
@@ -810,6 +814,7 @@ impl OfflineBackupPersistencePort for RedbOfflineBackup {
             &format_marker_artifact_path,
         )?;
         validate_current_format_marker_artifact(&format_marker_artifact_path)?;
+        write_backup_fence(staging.path())?;
         let sealed_artifacts = stage_sealed_extents(
             &self.source_database,
             staging.path(),
@@ -905,6 +910,7 @@ pub(crate) fn create_online_snapshot_backup(
         &format_marker_artifact_path,
     )?;
     validate_current_format_marker_artifact(&format_marker_artifact_path)?;
+    write_backup_fence(staging.path())?;
     let checksums = vec![
         BackupArtifactChecksumV1::new(NonZeroU32::MIN, sha256_file(&artifact_path)?),
         BackupArtifactChecksumV1::new(
@@ -1007,6 +1013,7 @@ pub(crate) fn create_online_migration_snapshot_backup(
             &format_marker_artifact_path,
         )?;
         validate_current_format_marker_artifact(&format_marker_artifact_path)?;
+        write_backup_fence(staging.path())?;
         let checksums = vec![
             BackupArtifactChecksumV1::new(NonZeroU32::MIN, sha256_file(&artifact_path)?),
             BackupArtifactChecksumV1::new(
@@ -3858,6 +3865,7 @@ pub(crate) fn create_compatible_backup_fixture(
             &marker_artifact,
             &riffdb_storage_api::encode_durable_format_marker(marker),
         )?;
+        write_backup_fence(backup_directory)?;
         checksums.push(BackupArtifactChecksumV1::new(
             NonZeroU32::new(3).expect("marker artifact ordinal"),
             sha256_file(&marker_artifact)?,
@@ -4648,7 +4656,7 @@ fn validate_backup_inventory(directory: &Path) -> Result<(), StorageError> {
     if !metadata.file_type().is_dir() {
         return Err(corrupt());
     }
-    let mut names = Vec::with_capacity(4);
+    let mut names = Vec::with_capacity(5);
     let mut sealed = 0_usize;
     for entry in fs::read_dir(directory).map_err(io_unavailable)? {
         let entry = entry.map_err(io_unavailable)?;
@@ -4660,7 +4668,7 @@ fn validate_backup_inventory(directory: &Path) -> Result<(), StorageError> {
             }
             continue;
         }
-        if names.len() == 4 {
+        if names.len() == 5 {
             return Err(corrupt());
         }
         let metadata = fs::symlink_metadata(entry.path()).map_err(io_unavailable)?;
@@ -4681,21 +4689,75 @@ fn validate_backup_inventory(directory: &Path) -> Result<(), StorageError> {
         OsString::from(MANIFEST_FILE_NAME),
     ];
     post_journal.sort_unstable();
-    let mut current = [
+    let mut unfenced = [
         OsString::from(DATABASE_ARTIFACT_FILE_NAME),
         OsString::from(FORMAT_MARKER_ARTIFACT_FILE_NAME),
         OsString::from(JOURNAL_ARTIFACT_FILE_NAME),
         OsString::from(MANIFEST_FILE_NAME),
     ];
+    unfenced.sort_unstable();
+    let mut current = [
+        OsString::from(DATABASE_ARTIFACT_FILE_NAME),
+        OsString::from(FENCE_MARKER_ARTIFACT_FILE_NAME),
+        OsString::from(FORMAT_MARKER_ARTIFACT_FILE_NAME),
+        OsString::from(JOURNAL_ARTIFACT_FILE_NAME),
+        OsString::from(MANIFEST_FILE_NAME),
+    ];
     current.sort_unstable();
-    if names != legacy && names != post_journal && names != current {
+    // Earlier releases' shapes stay recognised so their refusal is the typed
+    // unsupported format, which `validate_manifest_inventory` returns once
+    // it finds no fence of this release.
+    if names != legacy && names != post_journal && names != unfenced && names != current {
         return Err(corrupt());
     }
-    // Sealed extents exist only beside the complete current artifact set.
-    if sealed != 0 && names != current {
+    // Sealed extents exist only beside the complete marker artifacts.
+    if sealed != 0 && names != current && names != unfenced {
         return Err(corrupt());
     }
     Ok(())
+}
+
+/// Writes this release's fence beside a staged backup's v2 marker artifact.
+fn write_backup_fence(directory: &Path) -> Result<(), StorageError> {
+    write_new_and_sync(
+        &directory.join(FENCE_MARKER_ARTIFACT_FILE_NAME),
+        &riffdb_storage_api::encode_durable_format_marker_v1(
+            riffdb_storage_api::current_durable_format_fence_marker(),
+        ),
+    )
+}
+
+/// CVT-013: a backup this release restores carries this release's fence
+/// exactly. An absent or foreign fence is an unsupported format; a fence that
+/// does not decode is corruption.
+pub(crate) fn validate_backup_fence_bytes(bytes: &[u8]) -> Result<(), StorageError> {
+    if bytes.len() != riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES {
+        return Err(corrupt());
+    }
+    let fence =
+        riffdb_storage_api::decode_durable_format_marker_v1(bytes).map_err(
+            |error| match error {
+                riffdb_storage_api::DurableFormatMarkerError::Malformed
+                | riffdb_storage_api::DurableFormatMarkerError::ChecksumMismatch => corrupt(),
+                riffdb_storage_api::DurableFormatMarkerError::UnknownVersion
+                | riffdb_storage_api::DurableFormatMarkerError::ManifestMismatch => incompatible(),
+            },
+        )?;
+    if fence != riffdb_storage_api::current_durable_format_fence_marker() {
+        return Err(incompatible());
+    }
+    Ok(())
+}
+
+fn validate_backup_fence(directory: &Path) -> Result<(), StorageError> {
+    let path = directory.join(FENCE_MARKER_ARTIFACT_FILE_NAME);
+    if !path.try_exists().map_err(io_unavailable)? {
+        return Err(incompatible());
+    }
+    validate_backup_fence_bytes(&read_bounded_file(
+        &path,
+        riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES,
+    )?)
 }
 
 fn validate_manifest_inventory(
@@ -4738,7 +4800,9 @@ fn validate_manifest_inventory(
     if expected != recorded {
         return Err(corrupt());
     }
-    Ok(())
+    // Structural damage is reported first; only then is a backup without
+    // this release's fence refused, before any restore touches its target.
+    validate_backup_fence(directory)
 }
 
 /// The backup artifacts that can hold the extent of `generation`: its sealed
@@ -7443,6 +7507,7 @@ mod tests {
             names,
             [
                 OsString::from(DATABASE_ARTIFACT_FILE_NAME),
+                OsString::from(FENCE_MARKER_ARTIFACT_FILE_NAME),
                 OsString::from(FORMAT_MARKER_ARTIFACT_FILE_NAME),
                 OsString::from(JOURNAL_ARTIFACT_FILE_NAME),
                 OsString::from(MANIFEST_FILE_NAME),
