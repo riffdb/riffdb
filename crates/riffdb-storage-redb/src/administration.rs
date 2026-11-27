@@ -3208,6 +3208,16 @@ fn service_link_is_valid(
             administration_sequence,
         } => {
             let audit = transaction.open_table(AUDIT).map_err(table_error)?;
+            // A catalog fact (the Fresh origin, a source inheritance fact) is
+            // never a principal's act, so no service result links to it.
+            let key = encode_audit_key(administration_sequence);
+            if audit
+                .get(key.as_slice())
+                .map_err(precommit_storage_error)?
+                .is_some_and(|row| crate::codec::is_catalog_fact_audit_row(row.value()))
+            {
+                return Ok(false);
+            }
             let commits = transaction.open_table(COMMITS).map_err(table_error)?;
             let events = transaction.open_table(EVENTS).map_err(table_error)?;
             let Some(target) =
@@ -3363,6 +3373,11 @@ fn service_link_is_valid_access(
             else {
                 return Ok(false);
             };
+            // A catalog fact (the Fresh origin, a source inheritance fact) is
+            // never a principal's act, so no service result links to it.
+            if crate::codec::is_catalog_fact_audit_row(&encoded) {
+                return Ok(false);
+            }
             let target = decoded_value(decode_administration_audit_record_v1(&encoded)?);
             Ok(match (intent.operation(), target) {
                 (operation, StoredAdministrationAuditRecordV1::Replication(record)) => {

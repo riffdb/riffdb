@@ -341,3 +341,75 @@ fn bootstrap_and_linked_service_audit_survive_reopen_and_replay() {
     ));
     assert_eq!(audit_count(&ports), 4);
 }
+
+/// A control-plane audit link naming a Fresh store's catalog origin (its
+/// administration sequence 1) is an ordinary non-match: the origin is a
+/// catalog fact, never a principal's act, so it resolves exactly like a link
+/// to an absent sequence rather than reporting a healthy store as corrupt.
+#[test]
+fn control_plane_link_to_the_fresh_catalog_origin_is_a_non_match() {
+    use riffdb_storage_api::AuditPrincipalV1;
+    use riffdb_types::{
+        AdministrationSequence, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceOperationV1,
+    };
+    let path = TestPath::new();
+    let mut store = RedbStore::open(&path.0).expect("open database");
+    assert_eq!(
+        store
+            .initialize_database(database_id())
+            .expect("initialize database"),
+        DatabaseInitializationResult::Installed(database_id())
+    );
+    let mut ports = open_operational(store);
+    let mut outcomes = Vec::new();
+    for (request, sequence) in [(50, 1), (51, 999)] {
+        let audit = |phase, link| {
+            ServiceAuditAppendIntentV1::new(
+                request_id(request),
+                Timestamp::new(20, 0).expect("timestamp"),
+                ServiceOperationV1::DeployContract,
+                phase,
+                AuditPrincipalV1::new(
+                    ActorId::new("operator").expect("actor"),
+                    ActorKind::Human,
+                    capability_id(),
+                    NonZeroU64::MIN,
+                ),
+                ServiceIngressKindV1::Grpc,
+                ServiceAuditTargetsV1::empty(),
+                None,
+                link,
+            )
+            .expect("audit intent")
+        };
+        assert!(matches!(
+            ports
+                .append_service_audit(&audit(
+                    ServiceAuditPhaseV1::Started,
+                    ServiceAuditLinkV1::None
+                ))
+                .expect("append start"),
+            ServiceAuditAppendResult::Appended(_)
+        ));
+        let terminal = audit(
+            ServiceAuditPhaseV1::Succeeded,
+            ServiceAuditLinkV1::ControlPlane {
+                administration_sequence: AdministrationSequence::new(sequence)
+                    .expect("administration sequence"),
+            },
+        );
+        outcomes.push(
+            ports
+                .append_service_audit(&terminal)
+                .map_err(|error| error.kind()),
+        );
+    }
+    assert!(
+        !matches!(outcomes[1], Ok(ServiceAuditAppendResult::Appended(_))),
+        "a link to an absent sequence never appends"
+    );
+    assert_eq!(
+        outcomes[0], outcomes[1],
+        "the catalog origin resolves as a non-match, not as corruption"
+    );
+}
