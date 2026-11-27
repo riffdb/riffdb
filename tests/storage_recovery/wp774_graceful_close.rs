@@ -39,7 +39,6 @@ fn crash_before_graceful_clean_commit_preserves_checkpoint_and_dirty_fallback() 
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
 }
 
-#[ignore = "WP-970: asserts the clean-close fast path, which admits only catalog V1 sources (clean_roots_available); every Fresh V3 source declines at bounded_roots_unavailable. Pending decision"]
 #[test]
 // req: STO-023, REC-001, REC-002, REC-004, PERF-019
 fn crash_after_graceful_clean_commit_preserves_checkpoint_and_atomic_clean() {
@@ -61,9 +60,12 @@ fn crash_after_graceful_clean_commit_preserves_checkpoint_and_atomic_clean() {
         "post-CLEAN crash must retain checkpoint bytes exactly"
     );
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
-    let (clean_fast, _) = startup_path_observation(&path.0);
-    assert!(
-        clean_fast,
+    // The complete CLEAN successor survives: its record, identity,
+    // incarnation and Clean state all verify, and only the catalog V1
+    // bounded-roots gate then declines it on a catalog V3 source.
+    assert_eq!(
+        startup_clean_close_decline(&path.0),
+        Some("bounded_roots_unavailable"),
         "post-commit crash must expose the complete CLEAN successor"
     );
     let store = RedbStore::open(&path.0).expect("reopen complete CLEAN successor");

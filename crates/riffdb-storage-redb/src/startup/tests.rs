@@ -871,7 +871,7 @@ fn fresh_full_startup_completes_its_captured_locator_owner_before_writes() {
         .unwrap();
 }
 
-#[ignore = "WP-970: asserts the clean-close fast path, which admits only catalog V1 sources (clean_roots_available); every Fresh V3 source declines at bounded_roots_unavailable. Pending decision"]
+#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
 // req: STO-023, PERF-019
 #[test]
 fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activation() {
@@ -1344,7 +1344,7 @@ fn complete_copy_preserves_clean_eligibility_but_registry_migration_invalidates_
     );
 }
 
-#[ignore = "WP-970: asserts the clean-close fast path, which admits only catalog V1 sources (clean_roots_available); every Fresh V3 source declines at bounded_roots_unavailable. Pending decision"]
+#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
 // req: STO-023, REC-004
 #[test]
 fn retention_hold_makes_prior_clean_certificate_ineligible() {
@@ -1386,7 +1386,7 @@ fn activate_without_certifying(store: RedbStore) {
     );
 }
 
-#[ignore = "WP-970: asserts the clean-close fast path, which admits only catalog V1 sources (clean_roots_available); every Fresh V3 source declines at bounded_roots_unavailable. Pending decision"]
+#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
 /// ADR-0311 permits four borrowed first-row probes to prove an empty directory
 /// during bounded activation. Derived reads then use that complete proof; they
 /// cannot trigger a hidden synchronous population walk.
@@ -1452,7 +1452,7 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
     assert_eq!(ports.transient_index_rebuilds(), 0);
 }
 
-#[ignore = "WP-970: asserts the clean-close fast path, which admits only catalog V1 sources (clean_roots_available); every Fresh V3 source declines at bounded_roots_unavailable. Pending decision"]
+#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
 /// A positively observed in-flight `Delivering` entry contradicts a clean
 /// certificate, and the contradiction takes the complete path.
 ///
@@ -1538,7 +1538,7 @@ fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_compl
     assert!(!handle.shared.outbox_delivering_proven_absent());
 }
 
-#[ignore = "WP-970: asserts the clean-close fast path, which admits only catalog V1 sources (clean_roots_available); every Fresh V3 source declines at bounded_roots_unavailable. Pending decision"]
+#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
 /// Every declined bounded startup names its precondition.
 ///
 /// Ten preconditions decline the ADR-0157 bounded path and all of them used

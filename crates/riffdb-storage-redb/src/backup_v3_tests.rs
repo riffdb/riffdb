@@ -721,8 +721,37 @@ fn actual_watermark_process_crashes_preserve_whole_receipts_and_idempotent_retri
         for _ in 0..2 {
             stamp_retention_watermark(&path, 0).unwrap();
             assert_eq!(image(&Database::open(&path).unwrap()), after);
-            drop(crate::RedbStore::open(&path).unwrap());
-            assert_eq!(image(&Database::open(&path).unwrap()), after);
+        }
+        // ADR-0186 amendment 2: attached follower metadata is never
+        // interpreted as a source-mode database. Plant it on the stamped
+        // image; the source open must refuse and preserve the image exactly.
+        let database = Database::open(&path).unwrap();
+        let write = database.begin_write().unwrap();
+        {
+            let mut meta = write.open_table(META).unwrap();
+            let follower = ReplicationFollowerStateV3::attached(
+                final_history.lineage(),
+                final_history.tail(),
+                Some(final_history.tail()),
+            )
+            .unwrap();
+            meta.insert(
+                N::ReplicationFollowerState.metadata_key().unwrap(),
+                encode_replication_follower_state_v3(follower)
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+        }
+        write.commit().unwrap();
+        let attached = image(&database);
+        drop(database);
+        for _ in 0..2 {
+            assert_eq!(
+                crate::RedbStore::open(&path).err().unwrap().kind(),
+                StorageErrorKind::InvariantViolation
+            );
+            assert_eq!(image(&Database::open(&path).unwrap()), attached);
         }
     }
 }
