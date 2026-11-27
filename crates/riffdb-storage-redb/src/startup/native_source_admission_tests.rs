@@ -106,7 +106,6 @@ pub(super) fn upgrade_fixture(directory: &std::path::Path) {
         .expect("explicit backup-bound predecessor upgrade");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-001, AFC-002, AFC-013, REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
@@ -416,7 +415,6 @@ fn captured_physical_pages_finish_off_gate_without_writer_turns_or_new_captures(
     assert_eq!(lane.physical_observations_for_test(), 1);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-005, REC-006, REC-007, STO-030, STO-032, END-008
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
@@ -630,7 +628,6 @@ fn registry_completion_upgrade_process_child() {
     upgrade_fixture(&std::path::PathBuf::from(path));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: AFC-001, AFC-002, REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]

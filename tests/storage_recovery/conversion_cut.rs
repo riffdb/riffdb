@@ -257,7 +257,6 @@ fn prepare_only(config: &Path) {
     assert!(!output.status.success(), "{}", stderr(&output));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-009, CVT-010, AFC-013, AFC-014
 /// The production host converts a store each pinned binary wrote: it raises
 /// the markers to the final pair, commits the one cut and its post-cut
@@ -294,7 +293,6 @@ async fn the_host_converts_stores_each_pinned_binary_wrote() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-009, CVT-010, AFC-013
 /// The host cut after each marker and cut edge: before the first marker
 /// write the writer still serves the store; from the v1 fence on neither
@@ -440,7 +438,6 @@ async fn marker_and_cut_process_cuts_rerun_to_the_same_converted_store() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-008
 /// A dry run on a cleanly stopped and on a crashed v0.2.5 Standard store
 /// runs the whole conversion on a copy: its outcome, predicted cut receipt,
@@ -632,7 +629,6 @@ async fn written_with_sagas(sagas: u64) -> Fixture {
     fixture
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: SGC-012, CVT-009
 /// Sagas the previous main build ran through its public API, held in its
 /// journal when it stopped, are carried by the conversion: step (ii) folds
@@ -700,7 +696,6 @@ async fn sagas_the_previous_build_ran_are_carried_into_the_v2_layout() {
     assert_eq!(logical_content(&database), content);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: SGC-012, CVT-010
 /// The saga rows convert in bounded batches, each its own commit, folding a
 /// legacy `.sagalog`: a later log revision replaces its row and a saga only
@@ -838,7 +833,6 @@ async fn saga_batch_process_cuts_rerun_to_the_same_converted_store() {
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-010
 /// A rerun on a raised catalog V2 store restores the saved markers in two
 /// file steps. When the second fails (the data directory is made read-only

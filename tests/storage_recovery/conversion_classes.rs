@@ -850,7 +850,6 @@ fn assert_kept(leg: Leg, prepared: &LogicalContent, converted: &LogicalContent) 
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-009
 /// A store each pinned binary wrote through its public API, holding entities,
 /// commits, events, an idempotency record, capabilities, an acknowledged

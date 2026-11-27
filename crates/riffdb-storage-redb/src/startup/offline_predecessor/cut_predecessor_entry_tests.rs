@@ -60,7 +60,6 @@ fn inputs(clock: Timestamp) -> StartupValidationInputs {
     )
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 #[test]
 #[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 fn actual_live_old_builder_blocks_cut_entry_until_joined_retirement_and_original_validation() {

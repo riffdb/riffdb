@@ -7,11 +7,10 @@
 use riffdb_catalog::CatalogHistoryOutcome;
 use riffdb_storage_api::{
     AuthoritativeStateCatalogV3, DatabaseIdentityProbe, DatabaseIdentityProbePort,
-    DatabaseInitializationPort, DatabaseInitializationResult, EvidencePageLimit,
-    ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    ReplicationPrimaryAdmissionReadPort, StartupValidationInputs, StructuralEvidenceCursor,
-    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome,
+    DatabaseInitializationResult, EvidencePageLimit, ReadableCapabilityDigestInventory,
+    ReadableDigestKey, ReadableIdempotencyDigestInventory, ReplicationPrimaryAdmissionReadPort,
+    StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
+    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
 };
 use riffdb_storage_redb::{RedbOperationalPorts, RedbStore};
 use riffdb_types::{DatabaseId, DigestKeyId, Timestamp};

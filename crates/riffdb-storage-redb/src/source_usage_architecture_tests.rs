@@ -468,10 +468,10 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["25ef3ea1933222c7324e55d86e29f4686c3d6d2d1ebf7be80f82d2588560929c"],
     ),
     (
-        "fresh_store_fixture.rs",
+        "fresh_store_fixture_tests.rs",
         "attach_follower_image",
         1,
-        &["e9f589171e15c17cf76c3ecb732da82cc0c00aaecdadd74af4db77193ad4cfa3"],
+        &["00de5d8dbca222d677ea9ffc63ec9d9d003b05ad80409e0fec75a67f064f4a97"],
     ),
     (
         "primary_fence_proof_tests.rs",
@@ -627,7 +627,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "startup_v3_tests.rs",
         "follower_uses_existing_structural_and_catalog_validators_without_local_receipts",
         1,
-        &["01efd307bc686d869251a81f637a49451ffefa84f1f80d2eee6ba9ebdddfffd9"],
+        &["96bd361f4e2c9c07833c5c4933adf68a69f57c2aee106c2b4ca528cb9c3ce282"],
     ),
     (
         "store.rs",
@@ -789,7 +789,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "store/initialization.rs",
         "initialize_source",
         1,
-        &["7ed208fcaf807185bf853511881377ba58c9c740c292ed3514ac40c6796b873c"],
+        &["4da266f972ea498b0db352e6514e167e70079fcf1a2480d5761c509cb6944f1c"],
     ),
     (
         "store/locator_publication_tests.rs",
@@ -882,7 +882,7 @@ fn raw_source_absence_recipe_files_match_reviewed_native_helpers() {
 const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     (
         "changelog_v3_activation.rs",
-        "58c83de690a2a081e59f4492df3cd49111067e38abcb130d6351d6f7bf9f864f",
+        "9972fa9c3732b316324255dbca08785899fa13f9f91ac370f863a9c53a38d2ea",
     ),
     (
         "changelog_v3_write.rs",
@@ -899,7 +899,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // cut transaction itself. It refuses unless the store is catalog V2
         // and every prior root matches, so no source row can exist before it.
         "native_source_fresh.rs",
-        "a95ba739e49b98eb345d41ff16c87899b184bc8aa0b726ccda44d4d677dceb65",
+        "9b92131a8b2c5d5ac3f6a051f4a8684e548b36ca45bfd178574b80baeea15b41",
     ),
     (
         // The `V2ToV3` cut (WP-976): its one write transaction refuses
@@ -923,11 +923,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // no write table. Renewed again for the conversion host's registry
         // admission (WP-969), which adds no durable write.
         "store.rs",
-        "79022d4c73b65f3c617f0a1c9f3b80806f016e19daee6f5dd2cd32c96f5ef5d9",
+        "3e6cefe0688edca7a11a1abe1fd60e4825853804edcf4a3301fed27e47895bc1",
     ),
     (
         "store/initialization.rs",
-        "a41967fb061df4b29fa180e5a8c4da0582404ce16dff3c42c2021f48e71cc269",
+        "f033f2e0ccdc553ad3fe51dc86ac6fe375f8868e4a91de3269ecc968b283c664",
     ),
     (
         "store_export_ledger.rs",

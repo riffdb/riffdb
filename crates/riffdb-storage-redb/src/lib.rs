@@ -83,6 +83,7 @@ mod error;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
 #[cfg(test)]
+#[path = "fresh_store_fixture_tests.rs"]
 mod fresh_store_fixture;
 #[cfg(feature = "test-fixtures")]
 mod primary_fence_attribution_fixtures;
@@ -503,6 +504,9 @@ pub use startup::{
     RedbOfflineIntegrityScrub, RedbStartupIndexMigrationPort, RedbStructuralEvidenceEnd,
     RedbStructuralEvidenceSession,
 };
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub use store::fixture_store_instance_id;
 #[doc(hidden)]
 pub use store::{REPAIR_PROGRESS_SENTINEL, reset_last_repair_progress_for_tests};
 pub use store::{
@@ -510,9 +514,6 @@ pub use store::{
     RedbFollowerProjectionRecovery, RedbFollowerRecoveryCatalogSession, RedbFollowerStore,
     RedbOperationalPorts, RedbStore, last_repair_progress_basis_points,
 };
-#[cfg(any(test, feature = "test-fixtures"))]
-#[doc(hidden)]
-pub use store::{creation_catalog_digest, fixture_store_instance_id};
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use switchover_forgery_fixture::{

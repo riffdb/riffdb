@@ -113,7 +113,6 @@ fn dry_run(config: &Path, extra: &[&OsStr]) -> String {
     stdout(&output)
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REP-002, REP-003
 /// An unregistered follower attached over the replication stream and applied
 /// its frames. The host refuses the follower's store as an attached follower,
@@ -160,7 +159,6 @@ async fn an_attached_follower_and_its_primarys_legacy_hold_are_refused() {
     assert_same_bytes(&original, &snapshot(fixture.root()));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REP-003
 /// A follower registration that never attached is live and refused with its
 /// count and the `riffdb follower retire` remedy, every byte unchanged; after
@@ -232,7 +230,6 @@ async fn a_live_registration_is_refused_and_a_retired_one_is_not() {
     assert_converted(&host(&fixture.config("primary"), &[]));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REP-005, REC-001, PRT-006, PRT-007
 /// A registered follower attached and its primary was fenced, all by the
 /// pinned previous main build; the follower's public live promotion was
@@ -578,7 +575,6 @@ async fn fenced_and_promoted_stores_are_refused_until_their_receipts_resolve() {
     assert_eq!(fs::read(&acknowledgement).unwrap(), acknowledged);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: REC-001
 /// The maintenance fixture aborts the daemon right after an offline backup's
 /// drain, leaving a non-terminal maintenance receipt and a store whose engine
@@ -687,7 +683,6 @@ async fn an_open_maintenance_receipt_left_by_a_crash_is_refused() {
     assert_converted(&host(&fixture.config("primary"), &[]));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006
 /// The archive's shipped frontier is read from its `CURRENT` manifest: a
 /// primary whose archive collector confirmed every commit after its base
@@ -799,7 +794,6 @@ async fn a_drained_archive_is_not_refused() {
     assert_converted(&host(&config, &[]));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006, PRJ-004
 /// The document board projection (`columnar_reads`' contract) is built while
 /// configured, then left behind the tail while the daemon runs without it:
@@ -1051,7 +1045,6 @@ async fn allocate_projected(
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006, PRJ-004
 /// The budget contract's projection applies the first allocation; its
 /// `<database>.derived` sidecar is then put back to that copy after two more

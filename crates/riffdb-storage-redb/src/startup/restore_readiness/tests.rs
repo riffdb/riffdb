@@ -37,19 +37,6 @@ contract RestoreReadiness version 1 {
 }
 "#;
 
-/// The contract the deployed Fresh source store activates.
-fn restore_readiness_bundle() -> &'static riffdb_catalog::ValidatedContractBundle {
-    static BUNDLE: std::sync::OnceLock<riffdb_catalog::ValidatedContractBundle> =
-        std::sync::OnceLock::new();
-    BUNDLE.get_or_init(|| {
-        riffdb_catalog::ValidatedContractBundle::from_compiler_bundle(
-            riffdb_contract_compiler::compile_contract_source(RESTORE_READINESS_CONTRACT)
-                .expect("compile restore readiness contract"),
-        )
-        .expect("validate restore readiness bundle")
-    })
-}
-
 fn fixture(
     corrupt_entity: bool,
 ) -> (
@@ -61,8 +48,11 @@ fn fixture(
     let root = crate::test_path::ScopedDirectory::new("restore-readiness");
     let source = root.join("source.redb");
     let id = DatabaseId::from_unix_milliseconds_and_random(1700000000000, [0x64; 10]).unwrap();
-    let store =
-        crate::fresh_store_fixture::fresh_deployed_store(&source, id, restore_readiness_bundle());
+    let store = crate::fresh_store_fixture::fresh_deployed_store_from_source(
+        &source,
+        id,
+        RESTORE_READINESS_CONTRACT,
+    );
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     let (catalog, structural, historical) =
         RedbOfflineIntegrityScrub::walk_session(&mut session).unwrap();

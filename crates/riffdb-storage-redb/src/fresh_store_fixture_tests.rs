@@ -5,10 +5,9 @@
 //! transaction. Tests whose subject is current behaviour start from one of
 //! these instead of a frozen pre-V3 fixture, which this release refuses.
 
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 use riffdb_storage_api::{
-    ChangelogHistoryStateV3, DatabaseInitializationPort, DatabaseInitializationResult,
-    StorageError, StorageErrorKind,
+    ChangelogHistoryStateV3, DatabaseInitializationResult, StorageError, StorageErrorKind,
 };
 use riffdb_types::DatabaseId;
 
@@ -68,22 +67,26 @@ pub(crate) fn attach_follower_image(
     let write = shared.database.begin_write().map_err(unavailable)?;
     {
         let mut meta = write.open_table(crate::layout::META).map_err(unavailable)?;
+        let key = riffdb_storage_api::AuthoritativeNamespaceV1::ReplicationFollowerState
+            .metadata_key()
+            .ok_or_else(|| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+        // The follower image keeps the store's own instance identity
+        // (ADR-0398 decision 2); only its attachment changes.
+        let own = riffdb_storage_api::proto_codec::decode_replication_follower_state_v3(
+            meta.get(key)
+                .map_err(unavailable)?
+                .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData, None))?
+                .value(),
+        )
+        .map_err(|_| StorageError::new(StorageErrorKind::CorruptData, None))?
+        .into_parts()
+        .0;
         let state = riffdb_storage_api::proto_codec::encode_replication_follower_state_v3(
-            riffdb_storage_api::ReplicationFollowerStateV3::attached(
-                history.lineage(),
-                history.tail(),
-                None,
-            )
-            .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?,
+            own.reattached(history.lineage(), history.tail(), None)
+                .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?,
         )
         .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
-        meta.insert(
-            riffdb_storage_api::AuthoritativeNamespaceV1::ReplicationFollowerState
-                .metadata_key()
-                .ok_or_else(|| StorageError::new(StorageErrorKind::InvariantViolation, None))?,
-            state.as_bytes(),
-        )
-        .map_err(unavailable)?;
+        meta.insert(key, state.as_bytes()).map_err(unavailable)?;
         meta.remove(crate::primary_admission_roots::key()?)
             .map_err(unavailable)?;
         write
@@ -108,6 +111,20 @@ fn unavailable<E>(_: E) -> StorageError {
 /// activated through the admitted catalog administration path, and the
 /// closed store is reopened for its test. This is the current-format
 /// replacement for a pre-V3 store with an activated catalog.
+/// A Fresh deployed store whose contract is compiled from `source` here, so
+/// tests outside the catalog adapters never import the catalog crate.
+pub(crate) fn fresh_deployed_store_from_source(
+    path: &std::path::Path,
+    id: DatabaseId,
+    source: &str,
+) -> crate::RedbStore {
+    let bundle = riffdb_catalog::ValidatedContractBundle::from_compiler_bundle(
+        riffdb_contract_compiler::compile_contract_source(source).expect("compile contract"),
+    )
+    .expect("validate contract bundle");
+    fresh_deployed_store(path, id, &bundle)
+}
+
 pub(crate) fn fresh_deployed_store(
     path: &std::path::Path,
     id: DatabaseId,

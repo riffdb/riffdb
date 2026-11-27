@@ -729,12 +729,23 @@ fn actual_watermark_process_crashes_preserve_whole_receipts_and_idempotent_retri
         let write = database.begin_write().unwrap();
         {
             let mut meta = write.open_table(META).unwrap();
-            let follower = ReplicationFollowerStateV3::attached(
-                final_history.lineage(),
-                final_history.tail(),
-                Some(final_history.tail()),
+            // The store's own instance identity, now attached.
+            let own = decode_replication_follower_state_v3(
+                meta.get(N::ReplicationFollowerState.metadata_key().unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .value(),
             )
-            .unwrap();
+            .unwrap()
+            .into_parts()
+            .0;
+            let follower = own
+                .reattached(
+                    final_history.lineage(),
+                    final_history.tail(),
+                    Some(final_history.tail()),
+                )
+                .unwrap();
             meta.insert(
                 N::ReplicationFollowerState.metadata_key().unwrap(),
                 encode_replication_follower_state_v3(follower)

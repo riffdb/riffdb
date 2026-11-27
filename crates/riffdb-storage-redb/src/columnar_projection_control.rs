@@ -784,7 +784,13 @@ mod tests {
         );
         install_control_row(&ports, &stale);
         drop(ports);
-        crate::backup::stamp_history_incarnation(&path.0, 2).expect("restore stamp");
+        crate::backup::stamp_history_incarnation(
+            &path.0,
+            2,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("restore stamp");
         let store = RedbStore::open_with_test_controller(&path.0, controller).expect("reopen");
         let ports = RedbDormantPorts {
             pending_v3_activation: None,

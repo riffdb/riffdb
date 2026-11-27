@@ -1540,7 +1540,6 @@ async fn crash_during_catching_up_resumes_online_migration_to_completion_on_daem
     fixture.stop(&mut resumed_primary);
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006
 /// WP-969, `ADR-0384` decision 8, on a store the pinned previous main build
 /// writes: its online contract migration, parked in the snapshot stage by
@@ -1861,7 +1860,6 @@ async fn apply_online_migration(
     wait_until_entity_present(follower_client, app, 1, 100, &[2]).await;
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006, MIG-023, REP-005
 /// A follower attached to a primary, both the pinned previous main build,
 /// applies the primary's completed online migration: its store holds the
@@ -1884,7 +1882,6 @@ async fn a_promoted_follower_that_applied_a_completed_migration_is_prepared() {
     assert_converted(&convert(riffdbd, &fixture.config("follower"), &[], &[]));
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006, REP-005
 /// Two followers, each written by the pinned previous main build, are
 /// promoted in two clusters. When one promoted store's backup root holds the
@@ -4420,7 +4417,6 @@ fn reserve_non_ephemeral_listener(
     )
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
 // req: CVT-006, REP-002, REP-005, PRT-006, CVT-010
 /// v0.2.5 attaches, fences and promotes as main does, so its replicated
 /// stores meet the same refusals. A registered follower attached to its
