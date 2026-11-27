@@ -20,15 +20,26 @@ advanced at open.
 - **Same-format restarts:** a release that changes no durable encoding keeps
   its identity, so patch releases and same-format rolling restarts, including
   `riffdb follower switchover`, open their stores as before.
-- **Any other store** (an earlier release's markers, a missing or partial
-  marker pair over an existing file, a newer release's markers, or this
-  release's markers over a store of another catalog or origin) is refused
-  with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and
-  binary identities, and the action `create_new_database`. The process exits
-  non-zero; nothing is created, repaired, moved or deleted, and no option
-  forces, resets or converts. Restore refuses an earlier backup before
-  replacing its target, and archive extension refuses an earlier archive
-  destination.
+- **Any other store** (an earlier release's markers, no marker over an
+  existing file, a newer release's markers, or this release's markers over a
+  store of another catalog or origin) is refused with `RDB-FORMAT-0101`,
+  reason `unsupported_format`, the retained and binary identities, and the
+  action `create_new_database`. The process exits non-zero, and no option
+  forces, resets or converts. A refusal decided from the markers comes before
+  any engine open and changes nothing. A refusal of this release's markers
+  over another catalog or origin comes after the ordinary open, which may
+  repair the engine's allocator state; it changes no row and no marker.
+  Restore refuses an earlier backup before replacing its target, and archive
+  extension refuses an earlier archive destination.
+- **This release's partial marker pair** (its fence marker beside a store
+  without the v2 marker, as a restore interrupted before its last step leaves
+  it, or its v2 marker without the fence) is not another release's store. It
+  is refused with `RDB-FORMAT-0101` as an ambiguous marker inventory, with
+  no retained identity and the action to rerun the interrupted restore or
+  initialization with this release, or to have an operator review the
+  database's marker files; nothing is changed. A completed rerun publishes
+  the pair and the daemon starts. Never copy a marker from another database
+  or remove one.
 - **Replication:** `StreamChangelog` binds catalog V3 as a constant of each
   binary. A peer offering another catalog receives the typed
   `UNSUPPORTED_CATALOG` refusal; no catalog version is negotiated, and a

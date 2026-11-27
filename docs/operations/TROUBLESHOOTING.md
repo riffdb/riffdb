@@ -53,6 +53,14 @@ this release to create a new database, and redeploy the application (see
 marker from another database, or look for a force, reset or convert flag;
 none exists.
 
+If stderr reports `RDB-FORMAT-0101` with a durable format marker inventory
+that is ambiguous, the store carries this release's markers but not the full
+pair: a restore or initialization was interrupted before its last step. It is
+not another release's database, and nothing was changed. Rerun the interrupted
+restore or initialization with this release; a completed rerun publishes the
+pair and the daemon starts. If no such operation was running, have an operator
+review the database's marker files before any change.
+
 If a restart reports corruption only when a particular record is used, that is
 the documented accessed-row integrity boundary, not evidence that validation was
 disabled. Keep the service stopped if the error affects required authority or

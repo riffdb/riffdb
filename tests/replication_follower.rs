@@ -30,6 +30,8 @@ mod exact_reads;
 mod export;
 #[path = "replication_follower/follower_maintenance.rs"]
 mod follower_maintenance;
+#[path = "replication_follower/interrupted_restore.rs"]
+mod interrupted_restore;
 #[path = "replication_follower/keep_up.rs"]
 mod keep_up;
 #[path = "replication_follower/live_promotion.rs"]

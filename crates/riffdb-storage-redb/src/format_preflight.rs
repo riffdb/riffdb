@@ -91,9 +91,8 @@ impl RedbDurableFormatPreflightError {
     pub const fn next_command(self) -> SafeFormatCommand {
         match self {
             Self::Unsupported(error) => error.next_command(),
-            Self::Unavailable | Self::AmbiguousInventory | Self::Marker(_) => {
-                SafeFormatCommand::UseMatchingBinary
-            }
+            Self::AmbiguousInventory => SafeFormatCommand::RerunInterruptedOperation,
+            Self::Unavailable | Self::Marker(_) => SafeFormatCommand::UseMatchingBinary,
         }
     }
 }
@@ -174,22 +173,26 @@ pub(crate) fn preflight_durable_format_path_with_media(
     };
     let current_marker = marker.is_none_or(|marker| marker == current_durable_format_marker());
     let current_fence = fence.is_none_or(|fence| fence == current_durable_format_fence_marker());
-    match database {
-        FileState::Absent | FileState::Empty => {
-            // Creation writes the fence first, then the v2 marker, then the
-            // container, so a v2 marker without the fence is never ours.
-            if current_marker && current_fence && (marker.is_none() || fence.is_some()) {
-                Ok(RedbDurableFormatPreflight::InitializeCurrent)
-            } else {
-                Err(unsupported(marker, fence))
-            }
+    if !(current_marker && current_fence) {
+        // Any marker of another release or build refuses, whatever else is
+        // present.
+        return Err(unsupported(marker, fence));
+    }
+    match (database, marker.is_some(), fence.is_some()) {
+        // Creation writes the fence first, then the v2 marker, then the
+        // container: no store, or the fence alone, resumes it.
+        (FileState::Absent | FileState::Empty, _, true)
+        | (FileState::Absent | FileState::Empty, false, false) => {
+            Ok(RedbDurableFormatPreflight::InitializeCurrent)
         }
-        FileState::Present => {
-            if marker.is_some() && fence.is_some() && current_marker && current_fence {
-                Ok(RedbDurableFormatPreflight::OpenCurrent)
-            } else {
-                Err(unsupported(marker, fence))
-            }
+        (FileState::Present, true, true) => Ok(RedbDurableFormatPreflight::OpenCurrent),
+        // A store no marker describes is an earlier release's (writer 0).
+        (FileState::Present, false, false) => Err(unsupported(None, None)),
+        // Only this release's markers, but not its pair: an interrupted
+        // restore or publication cut before the v2 marker, or a v2 marker
+        // whose fence is gone. Never another release's (AFC-003).
+        (_, true, false) | (FileState::Present, false, true) => {
+            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
         }
     }
 }
@@ -569,18 +572,30 @@ mod tests {
             preflight_durable_format_path(&database),
             Ok(RedbDurableFormatPreflight::OpenCurrent)
         );
-        // Either marker alone is not the pair.
-        fs::remove_file(durable_format_fence_marker_path(&database)).unwrap();
-        assert!(matches!(
-            preflight_durable_format_path(&database),
-            Err(RedbDurableFormatPreflightError::Unsupported(_))
-        ));
-        fs::write(durable_format_fence_marker_path(&database), fence_bytes()).unwrap();
-        fs::remove_file(durable_format_marker_path(&database)).unwrap();
-        assert!(matches!(
-            preflight_durable_format_path(&database),
-            Err(RedbDurableFormatPreflightError::Unsupported(_))
-        ));
+        // Either of this release's markers alone is not the pair, and not
+        // another release's store: it is ambiguous (AFC-003), names no
+        // retained identity and prescribes a rerun or review, never a new
+        // database.
+        for missing in [
+            durable_format_fence_marker_path(&database),
+            durable_format_marker_path(&database),
+        ] {
+            let kept = fs::read(&missing).unwrap();
+            fs::remove_file(&missing).unwrap();
+            let error = preflight_durable_format_path(&database).expect_err("partial pair");
+            assert_eq!(error, RedbDurableFormatPreflightError::AmbiguousInventory);
+            assert_eq!(error.current_identity(), None);
+            assert_eq!(
+                error.next_command(),
+                SafeFormatCommand::RerunInterruptedOperation
+            );
+            let text = error.to_string();
+            assert!(text.contains("ambiguous"), "{text}");
+            assert!(!text.contains("unsupported_format"), "{text}");
+            assert!(!text.contains("another release"), "{text}");
+            assert!(!text.contains("create a new database"), "{text}");
+            fs::write(&missing, kept).unwrap();
+        }
     }
 
     // req: AFC-002, AFC-013, CVT-012
@@ -679,8 +694,9 @@ mod tests {
             preflight_durable_format_path(&database),
             Ok(RedbDurableFormatPreflight::InitializeCurrent)
         );
-        // A crash after the fence alone resumes; a v2 marker without the
-        // fence was not written by this release.
+        // A crash after the fence alone resumes; this release's v2 marker
+        // without its fence is no initialization of ours, nor another
+        // release's: it is ambiguous (AFC-003).
         fs::remove_file(durable_format_marker_path(&database)).unwrap();
         assert_eq!(
             preflight_durable_format_path(&database),
@@ -688,10 +704,10 @@ mod tests {
         );
         publish_initialized_current_marker(&database, witness).expect("resume");
         fs::remove_file(durable_format_fence_marker_path(&database)).unwrap();
-        assert!(matches!(
+        assert_eq!(
             preflight_durable_format_path(&database),
-            Err(RedbDurableFormatPreflightError::Unsupported(_))
-        ));
+            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
+        );
         fs::write(durable_format_fence_marker_path(&database), fence_bytes()).unwrap();
         fs::write(&database, b"container").expect("write container");
         assert_eq!(

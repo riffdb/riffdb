@@ -524,6 +524,10 @@ pub enum SafeFormatCommand {
     ExportReimport,
     /// Use the binary named by the database's retained manifest.
     UseMatchingBinary,
+    /// This release's own inventory is incomplete or ambiguous, as an
+    /// interrupted restore or initialization leaves it (AFC-003): rerun that
+    /// operation with this release, or have an operator review the inventory.
+    RerunInterruptedOperation,
 }
 
 impl SafeFormatCommand {
@@ -538,6 +542,9 @@ impl SafeFormatCommand {
             Self::ExportReimport => "riffdb application export with the source release",
             Self::UseMatchingBinary => {
                 "run the RiffDB binary matching the database format manifest"
+            }
+            Self::RerunInterruptedOperation => {
+                "rerun the interrupted restore or initialization with this release, or have an operator review the database's marker files"
             }
         }
     }

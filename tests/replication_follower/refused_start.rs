@@ -245,7 +245,7 @@ fn sibling(database: &Path, suffix: &str) -> PathBuf {
 
 /// Starts `riffdbd` for `name` and returns its stderr once it exits; a daemon
 /// that does not exit within the startup bound has opened the store.
-fn refused_stderr(fixture: &Fixture, name: &str) -> String {
+pub(super) fn refused_stderr(fixture: &Fixture, name: &str) -> String {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
     let mut child = Command::new(env!("CARGO_BIN_EXE_riffdbd"))
