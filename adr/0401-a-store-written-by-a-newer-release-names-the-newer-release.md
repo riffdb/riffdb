@@ -1,22 +1,21 @@
 ---
 adr: "0401"
 title: A Store Written By A Newer Release Names The Newer Release
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-27
-accepted: null
-acceptance: null
+accepted: 2026-11-27
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at e147fda08'
 requires: [ADR-0399]
 amends:
   - ADR-0399 decisions 3 and 4, by giving a store, backup or archive written by a newer release its own remedy, `use_newer_release`, in place of `create_new_database`. Decisions 1, 2 and 5 to 13 stand.
 supersedes: []
-requirements: [AFC-009, AFC-013]
+requirements: [AFC-009, AFC-013, AFC-015]
 packages: [WP-999]
-obligations:
-  - id: newer-release-store-names-the-newer-release
-    package: WP-999
-    proof: real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newer_release
-    says: A daemon whose marker pair is older than the retained one exits with RDB-FORMAT-0101 unsupported_format and action use_newer_release, names both identities, never advises creating a new database, and changes no file in the data directory or backup root; restore of a newer backup refuses the same way before replacing the target.
+# The planned obligation newer-release-store-names-the-newer-release
+# (proof real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newer_release)
+# is registered at acceptance as pending requirement AFC-015, owned by WP-999.
+obligations: []
 review_triggers:
   - A newer-release refusal advises creating, resetting, moving or deleting a database, or offers any force, convert or downgrade option.
   - The newer-than ordering is applied to a corrupt, ambiguous or undecodable marker, or a remedy guesses an identity it did not decode.

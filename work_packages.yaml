@@ -40638,7 +40638,7 @@ work_packages:
     action use_newer_release instead of create_new_database, adding
     FormatRemedy::UseNewerRelease and SafeFormatCommand::UseNewerRelease, and update the
     handbook and error reference.
-  requirements: [AFC-009, AFC-013]
+  requirements: [AFC-009, AFC-013, AFC-015]
   required_adrs: [ADR-0401, ADR-0399]
   allowed_paths:
   - work_packages.yaml

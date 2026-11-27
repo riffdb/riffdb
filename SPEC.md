@@ -10964,6 +10964,12 @@ behavior:
   replace binaries and verify post-start authenticated health, and when the new
   daemon refuses the store it MUST restore the previous binaries and report the
   refusal.
+- `AFC-015`: A daemon whose marker pair is older than the retained one MUST
+  exit with `RDB-FORMAT-0101` `unsupported_format` and action
+  `use_newer_release`, name both identities, never advise creating a new
+  database, and change no file in the data directory or backup root; restore of
+  a newer backup MUST refuse the same way before replacing the target
+  (ADR-0401).
 - `CVT-001`: A store created by the Fresh V3 recipe MUST bootstrap its first
   capability, deploy a contract, commit, serve composite views and consumers,
   export, scrub with authority withdrawal, back up and reopen under both commit

@@ -433,7 +433,7 @@ record with no front matter.
 | [0398](0398-each-store-carries-an-instance-identity-that-binds-its-role-state.md) | Each Store Carries an Instance Identity That Binds Its Role State | Accepted | guarantee |
 | [0399](0399-pre-1-0-releases-refuse-older-stores-instead-of-upgrading-them.md) | Pre-1.0 Releases Refuse Older Stores Instead of Upgrading Them | Accepted | guarantee |
 | [0400](0400-withdraw-the-upgrade-obligations-adr-0399-left-standing.md) | Withdraw The Upgrade Obligations ADR-0399 Left Standing | Accepted | guarantee |
-| [0401](0401-a-store-written-by-a-newer-release-names-the-newer-release.md) | A Store Written By A Newer Release Names The Newer Release | Proposed | guarantee |
+| [0401](0401-a-store-written-by-a-newer-release-names-the-newer-release.md) | A Store Written By A Newer Release Names The Newer Release | Accepted | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
