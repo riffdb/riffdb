@@ -195,6 +195,10 @@ pub(crate) fn run_online(
         lifecycle
             .finish_ready(operation_id)
             .map_err(|_| DriverFault::Lifecycle)?;
+        #[cfg(feature = "test-fixtures")]
+        crate::maintenance_status_probe::observe(
+            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineTaskReady,
+        );
         Ok(())
     })();
     match result {

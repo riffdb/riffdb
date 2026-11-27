@@ -3,6 +3,7 @@
 //! contain no probe or hook.
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 /// Closed schedule points inside work that holds the maintenance slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +24,12 @@ pub enum MaintenanceStatusTestPoint {
     /// begins waiting for its release (ADR-0389 Amendment 2). Observed on the
     /// waiting blocking task; an observer must not block it.
     StartAwaitingTerminalRelease,
+    /// An online backup or scrub completed its lifecycle transition after its
+    /// terminal receipt, still holding the slot. An observer must not block it.
+    OnlineTaskReady,
+    /// An online backup, scrub or restore preparation released the slot and
+    /// cleared its holder record. An observer must not block it.
+    OnlineTaskReleased,
 }
 
 type Probe = dyn Fn(MaintenanceStatusTestPoint) + Send + Sync;
@@ -40,4 +47,17 @@ pub(crate) fn observe(point: MaintenanceStatusTestPoint) {
     if let Some(probe) = PROBE.get() {
         probe(point);
     }
+}
+
+static TERMINAL_RELEASE_WAIT: OnceLock<Duration> = OnceLock::new();
+
+/// Replaces `terminal_release_wait_ms` for this fixture process, before the
+/// daemon starts, so a fixture's waits do not depend on machine load.
+/// Production builds have no such setting.
+pub fn set_terminal_release_wait(wait: Duration) -> bool {
+    TERMINAL_RELEASE_WAIT.set(wait).is_ok()
+}
+
+pub(crate) fn terminal_release_wait() -> Option<Duration> {
+    TERMINAL_RELEASE_WAIT.get().copied()
 }

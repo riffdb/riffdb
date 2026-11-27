@@ -39604,9 +39604,15 @@ work_packages:
       waiting for the release and resolving as ALREADY_APPLIED. Review fixes, each RED first.
       The same test sends a backup and a retire reusing the finished scrub's operation ID while
       the scrub holds the slot; it was RED with StorageUnavailable and is GREEN with the stable
-      IdempotencyKeyReuse. Its waiting starts tolerate a wait the server ends past
-      terminal_release_wait_ms on a loaded machine, measured from the waiting marker's time,
-      by sending the start once more; a refusal sooner than that still fails.
+      IdempotencyKeyReuse. The fixture daemon sets a 30-second release wait through the
+      test-fixtures-only set_terminal_release_wait, so its waiting starts are never resent and
+      must be admitted within half that bound, which also exposes a lost wakeup; the in-crate
+      tests keep proving the production 2,000 ms bound. Decision 3 is proven directly, the
+      fixture records the points an online backup or scrub reaches between the end of its held
+      terminal receipt (after the rename and directory sync) and its holder release, through
+      new OnlineTaskReady and OnlineTaskReleased probes, and the test requires exactly the
+      lifecycle transition and the release, within 1 s. A temporary 2.5 s sleep after the backup's
+      terminal probe made it RED, holding the slot 2.5 s; the sleep was removed.
       waiting_starts_are_bounded_and_a_start_past_the_bound_is_refused_at_once was RED with
       the bound disabled, the extra start waiting until every earlier waiter had timed out.
       a_finished_holder_never_clears_the_next_holders_record was RED, A's release erasing B's

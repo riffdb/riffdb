@@ -142,7 +142,20 @@ struct HolderRelease<'a>(&'a OnlineTaskHolder, OfflineMaintenanceOperationId);
 impl Drop for HolderRelease<'_> {
     fn drop(&mut self) {
         self.0.clear(self.1);
+        #[cfg(feature = "test-fixtures")]
+        crate::maintenance_status_probe::observe(
+            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineTaskReleased,
+        );
     }
+}
+
+/// `terminal_release_wait_ms`, which only a fixture process may replace.
+fn release_wait() -> Duration {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(wait) = crate::maintenance_status_probe::terminal_release_wait() {
+        return wait;
+    }
+    TERMINAL_RELEASE_WAIT
 }
 
 impl<'a> OnlineTaskSlotGuard<'a> {
@@ -448,7 +461,7 @@ where
                         );
                         waiting
                             .online_task
-                            .await_release(holder, TERMINAL_RELEASE_WAIT)
+                            .await_release(holder, release_wait())
                     })
                     .await
                     .unwrap_or(false);

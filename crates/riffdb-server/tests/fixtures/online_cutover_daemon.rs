@@ -12,14 +12,26 @@ use riffdb_api_grpc::CutoverPermitAttempt;
 use riffdb_server::test_fixtures::{
     FollowerBackfillTestPoint, MaintenanceStatusTestPoint, OnlineCutoverTestPoint as Point,
     install_follower_backfill_probe, install_maintenance_status_probe,
-    install_online_cutover_probe,
+    install_online_cutover_probe, set_terminal_release_wait,
 };
 
 fn write_marker(dir: &Path, name: &str) {
+    write_marker_with(dir, name, b"1");
+}
+
+fn write_marker_with(dir: &Path, name: &str, contents: &[u8]) {
     let pending = dir.join(format!("{name}.pending"));
     let target = dir.join(name);
-    fs::write(&pending, b"1").expect("write pending marker");
+    fs::write(&pending, contents).expect("write pending marker");
     fs::rename(pending, target).expect("publish marker");
+}
+
+/// What a held online task did after its terminal hold returned: the
+/// fixture points it reached in order, and when the hold returned.
+struct AfterTerminal {
+    name: &'static str,
+    since: Instant,
+    points: Vec<&'static str>,
 }
 
 fn wait_for_marker(dir: &Path, name: &str, timeout: Duration) {
@@ -144,6 +156,12 @@ fn main() -> std::process::ExitCode {
         let terminal_holds = std::env::var_os("RIFFDB_MAINTENANCE_TERMINAL_HOLDS").is_some();
         let backup_terminal_held = AtomicBool::new(!terminal_holds);
         let scrub_terminal_held = AtomicBool::new(!terminal_holds);
+        if terminal_holds {
+            // A long wait, so a start's admission never depends on load and a
+            // lost wakeup shows as a wait to this bound.
+            assert!(set_terminal_release_wait(Duration::from_secs(30)));
+        }
+        let after_terminal: Mutex<Option<AfterTerminal>> = Mutex::new(None);
         assert!(install_maintenance_status_probe(move |point| {
             let (held, name) = match point {
                 MaintenanceStatusTestPoint::OnlineBackupArtifactBuild => {
@@ -163,10 +181,43 @@ fn main() -> std::process::ExitCode {
                     write_marker(&dir, "reached.StartAwaitingTerminalRelease");
                     return;
                 }
+                // Recorded after a held terminal receipt, never held.
+                MaintenanceStatusTestPoint::OnlineTaskReady => {
+                    if let Some(after) = after_terminal.lock().expect("after terminal").as_mut() {
+                        after.points.push("OnlineTaskReady");
+                    }
+                    return;
+                }
+                // Publishes what happened between the held terminal receipt
+                // and the release, and how long it took.
+                MaintenanceStatusTestPoint::OnlineTaskReleased => {
+                    let finished = after_terminal.lock().expect("after terminal").take();
+                    if let Some(mut after) = finished {
+                        let elapsed = after.since.elapsed().as_micros();
+                        after.points.push("OnlineTaskReleased");
+                        write_marker_with(
+                            &dir,
+                            &format!("released.{}", after.name),
+                            format!("{elapsed}\n{}", after.points.join(",")).as_bytes(),
+                        );
+                    }
+                    return;
+                }
             };
             if !held.swap(true, Ordering::AcqRel) {
                 write_marker(&dir, &format!("reached.{name}"));
                 wait_for_marker(&dir, &format!("release.{name}"), Duration::from_secs(120));
+                if matches!(
+                    point,
+                    MaintenanceStatusTestPoint::OnlineBackupTerminalReceipt
+                        | MaintenanceStatusTestPoint::OnlineScrubTerminalReceipt
+                ) {
+                    *after_terminal.lock().expect("after terminal") = Some(AfterTerminal {
+                        name,
+                        since: Instant::now(),
+                        points: Vec::new(),
+                    });
+                }
             }
         }));
     }

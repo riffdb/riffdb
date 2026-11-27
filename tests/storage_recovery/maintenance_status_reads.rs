@@ -483,25 +483,26 @@ fn restore_backup(operation: &[u8], name: &str) -> v1::RestoreOfflineBackupReque
     }
 }
 
-/// The server's `terminal_release_wait_ms`.
-const TERMINAL_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(2_000);
+/// The fixture daemon's `terminal_release_wait_ms` when its terminal holds
+/// are armed, far above any release, so admission never depends on load.
+const FIXTURE_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// ADR-0389 Amendment 2 decision 3's bound, generous for a loaded machine:
+/// after its terminal receipt, an online task does only its lifecycle
+/// transition and releases the slot.
+const TERMINAL_TO_RELEASE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Drives a start sent while the previous task still holds the slot after
 /// renaming its terminal receipt: the start must wait for that task's
-/// release instead of failing. The task is released only once the daemon
-/// reports the start waiting, so a start that refuses instead completes
-/// first and fails here.
-///
-/// `None` means the start returned `StorageUnavailable` at least
-/// `terminal_release_wait_ms` after the daemon wrote its waiting marker: the
-/// released task outlasted the server's wait on a loaded machine, which the
-/// server reports exactly so. The caller then sends the start once more. A
-/// refusal sooner than that is never tolerated.
+/// release instead of failing, and is admitted well before the fixture's long
+/// wait could end, so a lost wakeup fails here. The task is released only
+/// once the daemon reports the start waiting, so a start that refuses instead
+/// completes first and fails here.
 async fn admitted_after_release<T>(
     hold_dir: &Path,
     release: &str,
     start: impl std::future::Future<Output = Result<T, riffdb_client_rust::ClientError>>,
-) -> Option<T> {
+) -> T {
     let mut start = std::pin::pin!(start);
     tokio::select! {
         result = &mut start => panic!(
@@ -511,29 +512,48 @@ async fn admitted_after_release<T>(
         () = wait_for_barrier_file(hold_dir, START_AWAITING) => {}
     }
     let marker = hold_dir.join(START_AWAITING);
-    // The marker is written before the server's wait begins, so its time
-    // bounds the start of that wait from below.
+    // Written before the daemon's wait begins.
     let waiting_since = fs::metadata(&marker)
         .and_then(|metadata| metadata.modified())
         .expect("the waiting marker's time");
     fs::remove_file(&marker).expect("consume the waiting marker");
     release_barrier_file(hold_dir, release);
-    match start.await {
-        Ok(admitted) => Some(admitted),
-        Err(error)
-            if error.public_error().map(|public| public.kind())
-                == Some(PublicErrorKind::StorageUnavailable)
-                && waiting_since
-                    .elapsed()
-                    .is_ok_and(|waited| waited >= TERMINAL_RELEASE_WAIT) =>
-        {
-            None
-        }
+    let admitted = match start.await {
+        Ok(admitted) => admitted,
         Err(error) => panic!(
-            "a start after a terminal status was refused within the server's wait: {:?}",
+            "a start after a terminal status was refused: {:?}",
             error.public_error().map(|public| public.kind())
         ),
-    }
+    };
+    let waited = waiting_since
+        .elapsed()
+        .expect("the marker time is in the past");
+    assert!(
+        waited < FIXTURE_RELEASE_WAIT / 2,
+        "the start was admitted only after {waited:?}, near the wait's bound"
+    );
+    admitted
+}
+
+/// Asserts that the held online task, once its terminal hold returned, did
+/// nothing but its lifecycle transition and its release, within
+/// [`TERMINAL_TO_RELEASE`] (decision 3).
+async fn assert_prompt_release(hold_dir: &Path, task: &str) {
+    let name = format!("released.{task}");
+    wait_for_barrier_file(hold_dir, &name).await;
+    let measured = fs::read_to_string(hold_dir.join(&name)).expect("the release measurement");
+    let (elapsed, points) = measured
+        .split_once('\n')
+        .expect("an elapsed time and the points reached");
+    let elapsed = std::time::Duration::from_micros(elapsed.parse().expect("elapsed micros"));
+    assert_eq!(
+        points, "OnlineTaskReady,OnlineTaskReleased",
+        "{task} did more than its lifecycle transition and release"
+    );
+    assert!(
+        elapsed < TERMINAL_TO_RELEASE,
+        "{task} held the slot {elapsed:?} after its terminal receipt"
+    );
 }
 
 /// Asserts a start reusing another operation kind's ID is refused with the
@@ -605,20 +625,14 @@ async fn a_start_after_a_terminal_status_is_admitted() {
     );
     assert_eq!(migration_repeat.operation.as_ref(), Some(&migrated));
     let mut scrub_client = held.fixture.client("primary").await;
-    let scrub_started = match admitted_after_release(
+    let scrub_started = admitted_after_release(
         &hold_dir,
         "release.OnlineBackupTerminalReceipt",
         scrub_client.start_offline_storage_scrub(start_scrub(&scrub), &admin),
     )
-    .await
-    {
-        Some(started) => started,
-        None => scrub_client
-            .start_offline_storage_scrub(start_scrub(&scrub), &admin)
-            .await
-            .expect("the scrub is admitted once the backup has released"),
-    };
+    .await;
     assert_eq!(scrub_started.disposition, Disposition::Accepted as i32);
+    assert_prompt_release(&hold_dir, "OnlineBackupTerminalReceipt").await;
 
     wait_for_barrier_file(&hold_dir, "reached.OnlineScrubTerminalReceipt").await;
     let finished = wait_for_succeeded(&mut held.client, &admin, &scrub, false).await;
@@ -663,20 +677,14 @@ async fn a_start_after_a_terminal_status_is_admitted() {
     // A new contract migration start waits for the finished scrub's release.
     // It names the parent already migrated, so it resolves as applied.
     let mut migration_client = held.fixture.client("primary").await;
-    let migration_started = match admitted_after_release(
+    let migration_started = admitted_after_release(
         &hold_dir,
         "release.OnlineScrubTerminalReceipt",
         migration_client
             .apply_contract_migration(online_apply(&artifacts, operation_id(0x53)), &held.app),
     )
-    .await
-    {
-        Some(started) => started,
-        None => migration_client
-            .apply_contract_migration(online_apply(&artifacts, operation_id(0x53)), &held.app)
-            .await
-            .expect("the migration start is admitted once the scrub has released"),
-    };
+    .await;
+    assert_prompt_release(&hold_dir, "OnlineScrubTerminalReceipt").await;
     assert_eq!(
         migration_started.disposition,
         MigrationDisposition::AlreadyApplied as i32
