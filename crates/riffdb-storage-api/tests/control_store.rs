@@ -13,13 +13,15 @@ use riffdb_storage_api::control_store::{
     ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1,
     ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1,
     ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
-    ControlVoteV1, MAX_DESIGNATION_CHAIN_V1, decode_control_identity,
+    ControlVoteV1, MAX_CONTROL_ENDPOINT_BYTES_V1, MAX_CONTROL_MEMBERS_V1,
+    MAX_CONTROL_RECORD_BYTES_V1, MAX_CONTROL_SNAPSHOT_ID_BYTES_V1,
+    MAX_CONTROL_TLS_IDENTITY_BYTES_V1, MAX_DESIGNATION_CHAIN_V1, decode_control_identity,
     decode_control_initial_membership, decode_control_log_entry, decode_control_snapshot,
     decode_control_state_machine, decode_control_vote, encode_control_identity,
     encode_control_initial_membership, encode_control_log_entry, encode_control_snapshot,
     encode_control_state_machine, encode_control_vote,
 };
-use riffdb_types::{DatabaseId, LeadershipEpochV1};
+use riffdb_types::{DatabaseId, LeadershipEpochV1, MAX_REPLICATION_VOTERS_V1};
 
 const FIXTURE: &str = "../../fixtures/replication/control-plane-v1.hex";
 
@@ -784,4 +786,72 @@ fn the_designation_chain_is_bounded_ordered_and_ends_at_the_latest() {
         refused(&|message| message.designation_chain.clear()),
         Err(ControlCodecError::Invalid)
     );
+}
+
+/// The largest state the bounds admit: a full chain of designations with
+/// maximal varints, beside a joint membership of the most members, each with
+/// a maximal endpoint, TLS identity and hold. It and the snapshot carrying
+/// it with a maximal id encode within one control record.
+#[test]
+fn a_full_chain_beside_a_maximal_membership_fits_one_control_record() {
+    const BASE: u64 = u64::MAX / 4;
+    let mut state = seeded(BASE);
+    let total = u64::try_from(MAX_DESIGNATION_CHAIN_V1).unwrap();
+    for term in 1..=total {
+        let mut designated = designation(1 + term % 3, BASE + term);
+        designated.anchor = ControlDesignationAnchorV1 {
+            leadership_epoch: u64::MAX,
+            transaction_sequence: u64::MAX,
+            history_incarnation: u64::MAX,
+            history_hash: [0xff; 32],
+        };
+        designated.policy.acknowledgement_count = u32::MAX;
+        assert_eq!(
+            state.apply(&entry(
+                term,
+                term + 1,
+                ControlEntryPayloadV1::DesignatePrimary(designated)
+            )),
+            Ok(ControlApplyOutcomeV1::Applied)
+        );
+    }
+    assert_eq!(state.designation_chain.len(), MAX_DESIGNATION_CHAIN_V1);
+
+    let ids = (0..MAX_CONTROL_MEMBERS_V1)
+        .map(|at| node(u64::MAX - u64::try_from(at).unwrap()))
+        .collect::<Vec<_>>();
+    let member = ControlMemberV1 {
+        endpoint: "e".repeat(MAX_CONTROL_ENDPOINT_BYTES_V1),
+        tls_identity: "t".repeat(MAX_CONTROL_TLS_IDENTITY_BYTES_V1),
+        registration_hold: Some([0xff; 16]),
+    };
+    state.membership = ControlMembershipV1::new(
+        vec![
+            ids[..MAX_REPLICATION_VOTERS_V1].iter().copied().collect(),
+            ids[MAX_REPLICATION_VOTERS_V1..].iter().copied().collect(),
+        ],
+        ids.iter().map(|id| (*id, member.clone())).collect(),
+    )
+    .unwrap();
+    state.refused_entries = u64::MAX;
+
+    let encoded = encode_control_state_machine(&state).unwrap();
+    assert!(
+        encoded.len() <= MAX_CONTROL_RECORD_BYTES_V1,
+        "{}",
+        encoded.len()
+    );
+    assert_eq!(decode_control_state_machine(&encoded).unwrap(), state);
+    let snapshot = ControlSnapshotV1 {
+        last_log_id: state.last_applied,
+        snapshot_id: "s".repeat(MAX_CONTROL_SNAPSHOT_ID_BYTES_V1),
+        state,
+    };
+    let encoded = encode_control_snapshot(&snapshot).unwrap();
+    assert!(
+        encoded.len() <= MAX_CONTROL_RECORD_BYTES_V1,
+        "{}",
+        encoded.len()
+    );
+    assert_eq!(decode_control_snapshot(&encoded).unwrap(), snapshot);
 }
