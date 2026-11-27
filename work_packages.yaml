@@ -40552,8 +40552,11 @@ work_packages:
     - The storage API's StartupIndexMigrationPort, StructuralOpenOutcome and MigrationPort and
       the catalog's CatalogIndexMigrationDriver family are deleted; finish returns
       StructurallyOpened and catalog validation returns the validated history directly. A V1
-      index row is refused by both with IncompatibleFormat and the create_new_database remedy,
-      and the daemon maps it, like an earlier catalog or origin, to RDB-FORMAT-0101.
+      index row is refused by both with IncompatibleFormat and the create_new_database remedy.
+      The daemon reports it as RDB-FORMAT-0101 with reason=earlier_row_encoding and says the
+      logical content and format markers are unchanged, because full validation finds the row after
+      the open has committed its own lifecycle pages, which ADR-0399 decision 3 allows, so the
+      text claims neither an origin cause nor that no data was changed.
     - IndexMigrationRowEvidence, IndexMigrationSemanticRow and the V2 index-row validation stay,
       because served stores hold V2 index rows. ChangelogAttributionV3 IndexMigrationBatch and
       StorageFormatMigration, the V1 and legacy index-epoch decoders and the
@@ -40568,20 +40571,26 @@ work_packages:
       migration writers (store.rs, store_export_ledger.rs, layout.rs, native_source_fresh.rs)
       with no new table recipe; check-workspace-policy no longer lists the conversion fixture
       binary. No fixture was added or changed.
+    - ADR-0376 f68-release-source-upgrade-rollback still holds for the binary-only script. Its
+      proof f68_release_source_upgrade_rolls_back_on_candidate_failure_and_stop_timeout
+      (crates/riffdb-cli/tests/release_source_upgrade.rs) drives the real script with daemon
+      doubles through candidate readiness failure (stopped, running, and an unrestartable
+      predecessor), a pid that stops being riffdbd, and stop timeouts where the predecessor
+      never exits or exits after the rollback. Every case restores the previous binaries and
+      leaves a pid file only naming the one running predecessor. It failed with the rollback
+      or the pid-file removal disabled.
     known_limitations:
-    - Five accepted ADR obligations name proofs this package deleted at the brief's direction,
-      so check-adr-obligations fails until a human strikes them in the ADRs (outside this
-      package's paths) - ADR-0039 OBL-0039-3, ADR-0275 OBL-0275-1, ADR-0276 OBL-0276-1,
-      ADR-0277 OBL-0277-1, ADR-0278 OBL-0278-3 and ADR-0376 f68-release-source-upgrade-rollback.
+    - Five accepted ADR obligations name proofs of removed upgrade machinery, so
+      check-adr-obligations fails until an accepted ADR strikes them (outside this package's
+      paths) - ADR-0039 OBL-0039-3, ADR-0275 OBL-0275-1, ADR-0276 OBL-0276-1, ADR-0277
+      OBL-0277-1 and ADR-0278 OBL-0278-3.
     - ci-all was not run green here; zero_downtime_evolution, the check-generated Node 26 step,
       the handbook TypeScript step and check-container-startup fail on this host for missing
       tools, as before this package.
     hazards:
-    - The daemon maps any startup StorageError or CatalogError carrying IncompatibleFormat with
-      the create_new_database remedy to the RDB-FORMAT-0101 line, whose text says
-      origin=not_fresh_v3 even when the cause is an earlier row encoding.
+    - The daemon maps a startup StorageError with the create_new_database remedy outside the
+      evidence finish to the origin refusal (origin=not_fresh_v3); a future earlier-encoding
+      refusal raised elsewhere must map to reason=earlier_row_encoding itself.
     - The release-source-upgrade script now requires client.toml for its health check.
-    - A V1 index row is found only by full startup validation, after the open has committed its
-      own lifecycle writes, so the refused store file is not byte-identical afterwards although
-      the index row and application data are unchanged; the RDB-FORMAT-0101 text still says no
-      data was changed. Refusing before those writes would reorder startup and needs review.
+    - A store refused for a V1 index row is not byte-identical afterwards, because the open's
+      lifecycle pages are committed before full validation reaches the row (ADR-0399 decision 3).

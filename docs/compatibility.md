@@ -182,8 +182,12 @@ next start.
 
 The daemon opens only a store whose durable-record registry is this release's
 own; it migrates no registry and rewrites no legacy index row at open
-(`ADR-0399`). A store holding another release's registry, or a legacy V1 index
-row, is refused with the incompatible-format error and left unchanged. A
+(`ADR-0399`). A store holding another release's registry is refused with the
+incompatible-format error and left unchanged. A legacy V1 index row is found
+only by full startup validation, after the open has committed its own
+lifecycle writes; the daemon refuses it on every start with `RDB-FORMAT-0101
+unsupported_format ... reason=earlier_row_encoding ... action=create_new_database`,
+and the store's logical content and format markers are unchanged. A
 matching clean lifecycle record is eligible only under this release's registry
 digest. Downgrade remains unsupported.
 

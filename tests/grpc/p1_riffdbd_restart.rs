@@ -551,8 +551,17 @@ async fn real_riffdbd_refuses_a_v1_index_row_before_public_readiness() -> TestRe
             .unwrap_or_else(|| panic!("no failure event: {lines:?}"));
         assert!(
             failure.contains("RDB-FORMAT-0101: unsupported_format")
-                && failure.contains("action=create_new_database"),
+                && failure.contains("reason=earlier_row_encoding")
+                && failure.contains("action=create_new_database")
+                && failure.contains("the logical content and format markers are unchanged"),
             "the V1 index refusal is not the typed unsupported-format refusal: {failure}"
+        );
+        // The cause is the row encoding, not the origin, and the open committed
+        // its own lifecycle pages first, so the text claims neither
+        // (`ADR-0399` decision 3).
+        assert!(
+            !failure.contains("origin=not_fresh_v3") && !failure.contains("no data was changed"),
+            "the V1 index refusal misstates its cause or what changed: {failure}"
         );
         assert!(
             !failure.contains(temporary.path().to_string_lossy().as_ref()),
