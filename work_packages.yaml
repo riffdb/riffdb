@@ -40812,6 +40812,8 @@ work_packages:
   - crates/riffdb-api-grpc/**
   - crates/riffdb-proto/**
   - proto/**
+  - release/durable-format-manifest-v1.json
+  - release/distribution/manifest-v1.json
   - tests/**
   - fixtures/**
   - docs/**
