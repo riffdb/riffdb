@@ -47,8 +47,10 @@ operational logging on, the `RDB-LOG-0004` start failure record carries
 `remedy` `use_newer_release`, `fix`
 `run_the_newer_release_that_wrote_this_database` and the diagnostic "this
 database was written by a newer RiffDB release; run that release or a later
-one; this release changed nothing". Restore refuses a newer backup the same
-way, before changing its target.
+one; this release changed nothing". A follower start prints the same line
+and record as a primary start. Restore refuses a newer backup before changing
+its target, but `riffdb backup restore` reports only a failed restore,
+without the identities or the remedy.
 
 If stderr reports `RDB-FORMAT-0101 ... unsupported_format` with
 `action=create_new_database`, the database was written by another release (an

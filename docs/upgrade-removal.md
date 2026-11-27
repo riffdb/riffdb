@@ -33,17 +33,21 @@ advanced at open.
   extension refuses an earlier archive destination.
 - **A store written by a newer release** (its v2 marker names a greater
   storage epoch, or the same epoch and a greater writer, as a binary rollback
-  leaves it) is refused at the same point with the same code and reason, but
-  with the action `use_newer_release`: `RDB-FORMAT-0101 ... unsupported_format:
+  leaves it) is refused at the same point with the same code and reason, on
+  a primary or a follower start alike, but with the action
+  `use_newer_release`: `RDB-FORMAT-0101 ... unsupported_format:
   this database was written by a newer RiffDB release; run that release or a
   later one; this release changed nothing; retained=alpha-<epoch>.<writer>
   binary=alpha-<epoch>.<writer>; action=use_newer_release;
   fix=run_the_newer_release_that_wrote_this_database`. The database is
   current: reinstall the release that wrote it (the retained identity names
   its format), or a later one. Do not move the data aside or create a new
-  database. Restore refuses a newer backup the same way before replacing its
-  target. `cargo riffdb upgrade` restores the previous binaries after a
-  refused start; it never downgrades a store.
+  database. Restore refuses a newer backup before it stages a copy or
+  replaces the database, but `riffdb backup restore` reports only a failed
+  restore, without the identities or the remedy. A newer release's archive
+  destination carries no decoded identity and is refused with
+  `create_new_database`. `cargo riffdb upgrade` restores the previous
+  binaries after a refused start; it never downgrades a store.
 - **This release's partial marker pair** (its fence marker beside a store
   without the v2 marker, as a restore interrupted before its last step leaves
   it, or its v2 marker without the fence) is not another release's store. It
