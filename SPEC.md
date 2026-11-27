@@ -1243,7 +1243,10 @@ other outcome reports, and its receipt MUST name the retained
 - `MSC-002`: While a real daemon's promotion is held at a test barrier inside
   its cutover, after it takes maintenance custody and the slot and before
   startup reconciliation returns, `GetContractMigrationOperation` on that node
-  MUST return `Found`, not `StorageUnavailable`.
+  MUST return the retryable `StorageUnavailable` without waiting for custody,
+  the slot or the receipt lock; after the promotion installs the promoted
+  route, the same call MUST return `Found` for a migration completed before
+  the promotion.
 - `MSC-003`: With the maintenance slot write lock held and a second writer
   waiting for it, `GetOfflineMaintenanceOperation`,
   `GetContractMigrationOperation` and the installation migration receipt reader

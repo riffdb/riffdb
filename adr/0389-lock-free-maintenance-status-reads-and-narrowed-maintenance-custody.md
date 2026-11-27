@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-27, exact text as it stands at 2b139e763'
 requires: [ADR-0373, ADR-0352]
 amends: [ADR-0373]
 supersedes: []
@@ -115,7 +115,7 @@ The operations that stop waiting behind a long holder need none of A1 to A4 or R
 
 A promotion never meets a backup on the same node. A promotion runs only on a follower, and decision 10 refuses every maintenance start on a follower until the promotion has completed. That impossibility is itself proven at the public boundary. Custody orders the two anyway, so the guarantee does not depend on it. The single-database supervisor still awaits the online maintenance task before it completes a demotion. Locks are always taken in the order custody, receipt lock, slot, so the narrowing adds no deadlock.
 
-### Amendment 1: migration status during the promotion cutover (proposed 2026-11-27)
+### Amendment 1: migration status during the promotion cutover (accepted 2026-11-27)
 
 The Context names the slot hold as the reason a status read fails during the
 promotion cutover. On a real daemon the route goes first: on draining, the

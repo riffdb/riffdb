@@ -92,7 +92,10 @@ schedules can be explored; its public-boundary counterpart is
   While a real daemon's promotion is held at a test barrier inside its
   cutover, after it takes maintenance custody and the slot and before startup
   reconciliation returns, `GetContractMigrationOperation` on that node MUST
-  return `Found`, not `StorageUnavailable`.
+  return the retryable `StorageUnavailable` without waiting for custody, the
+  slot or the receipt lock; after the promotion installs the promoted route,
+  the same call MUST return `Found` for a migration completed before the
+  promotion (ADR-0389 Amendment 1).
 - `MSC-003` (WP-988; `maintenance_status_reads_answer_while_the_slot_is_held_and_awaited`):
   With the maintenance slot write lock held and a second writer waiting for
   it, `GetOfflineMaintenanceOperation`, `GetContractMigrationOperation` and
