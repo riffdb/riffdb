@@ -39597,7 +39597,11 @@ work_packages:
       RED on the previous code, the repeated backup failing with StorageUnavailable. GREEN, the
       repeats answer TERMINAL and the new starts are admitted, each on its first attempt, and
       after an online restore reports Succeeded a repeat answers TERMINAL and a new backup is
-      admitted. only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot proves
+      admitted. Extended for contract migration starts, it repeats the finished
+      ApplyContractMigration during each hold and sends a new ApplyContractMigration while the
+      scrub holds; that was RED on the previous code, the repeated migration failing with
+      StorageUnavailable, and is GREEN with the repeats answering TERMINAL and the new start
+      waiting for the release and resolving as ALREADY_APPLIED. only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot proves
       in-crate that a holder whose receipt is not terminal is never waited for, that the wait
       is bounded, and that the slot is free when the waiter wakes. The RED daemon tests
       store_instance::restored_store_refuses_the_role_state_of_its_source and the two
@@ -39634,17 +39638,22 @@ work_packages:
       that never waits again. Create, restore, retire and scrub repeats are answered from the
       reader after a sync of the receipt directory, so the answer reports a durable receipt.
       An archive restore's repeat stays on the slot path, whose owner re-replaces an existing V3
-      receipt; it waits like a new start when it meets a finished holder. A successful online
+      receipt; it waits like a new start when it meets a finished holder.
+      ApplyContractMigration and CheckContractMigration starts follow the same rules through the
+      same permit. A repeat whose receipt is published is answered from the reader's receipt and
+      artifacts after a sync of the operation directory and the migration directory, with the
+      slot path's kind, input hash, artifact and online-or-offline checks, the request's
+      artifacts compared through the length and SHA-256 the reader has verified. Any other
+      migration start that meets a finished holder waits, and each attempt still takes the slot
+      read for its whole run, receipt acceptance, the inline check and the trigger send. A successful online
       restore renames Succeeded in its cutover with admission closed and the status gate shut
       until finish_ready, which runs after the slot is released, so its post-publication
       cleanup needs no reordering; its preparation's FailedClosed rename is followed only by
       the lifecycle transition and release.
-    hazards: Contract migration starts (ApplyContractMigration, CheckContractMigration) still
-      take the slot read with try_read and are not answered from the reader or waited, so one
-      sent while a finished online backup or scrub releases the slot can still return the
-      retryable StorageUnavailable; WP-989 owns decision 8 for them. A start whose wait
-      outlasts terminal_release_wait_ms returns StorageUnavailable until WP-989's busy
-      response.
+    hazards: A start whose wait outlasts terminal_release_wait_ms returns StorageUnavailable
+      until WP-989's busy response. Two new starts woken by the same release race for the slot,
+      and the loser returns StorageUnavailable until WP-989's busy response, because its holder
+      is running, not finished.
 - id: WP-989
   name: Narrow maintenance custody and refuse conflicting controls and starts as MaintenanceBusy
   tier: guarantee
