@@ -237,7 +237,12 @@ fn stamped_store(path: &std::path::Path) {
         riffdb_storage_api::DatabaseInitializationResult::Installed(_)
     ));
     drop(store);
-    crate::stamp_history_incarnation(path, 3).unwrap();
+    crate::stamp_history_incarnation(
+        path,
+        3,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+    )
+    .unwrap();
 }
 
 /// The paged walk applies the same closed attribution-36 shape as the

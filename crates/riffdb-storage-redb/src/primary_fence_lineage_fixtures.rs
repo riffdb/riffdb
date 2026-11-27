@@ -17,9 +17,9 @@ use riffdb_storage_api::{
     AuthoritativeTransactionV3, BootstrapDigestCandidatesV1, BootstrapServiceAuditStartV1,
     CapabilityBootstrapAdministrationRepository, CapabilityBootstrapIntentV1,
     CapabilityRequestedRecordV1, ChangelogHistoryPointV3, ChangelogHistoryStateV3,
-    ChangelogLineageV3, DatabaseInitializationPort, EvidencePageLimit, FollowerHoldBudget,
-    NoChangelogPublicationPort, PrimaryFenceAwaitingDecision, PrimaryFenceCandidateTransaction,
-    PrimaryFenceCandidateV1, PrimaryFenceIntentV1, PrimaryFenceRequestV1, PrimaryFenceResultV1,
+    ChangelogLineageV3, EvidencePageLimit, FollowerHoldBudget, NoChangelogPublicationPort,
+    PrimaryFenceAwaitingDecision, PrimaryFenceCandidateTransaction, PrimaryFenceCandidateV1,
+    PrimaryFenceIntentV1, PrimaryFenceRequestV1, PrimaryFenceResultV1,
     PrimaryFenceSourceEvidenceV1, PrimaryFenceTransactionPort, ReadableCapabilityDigestInventory,
     ReadableDigestKey, ReadableIdempotencyDigestInventory,
     ReplicationAdministrationAwaitingDecision, ReplicationAdministrationCandidateTransaction,
@@ -342,8 +342,13 @@ fn promotion_attempt(
     );
     let selection = ReplicationPromotionSelectionV1::new(
         request,
-        ReplicationFollowerStateV3::attached(lineage, history.tail(), Some(history.anchor()))
-            .map_err(|_| invalid())?,
+        ReplicationFollowerStateV3::attached(
+            follower_store_instance(lineage.database_id())?,
+            lineage,
+            history.tail(),
+            Some(history.anchor()),
+        )
+        .map_err(|_| invalid())?,
         PrimaryFenceSourceEvidenceV1::new(fence, history.tail(), source).map_err(|_| invalid())?,
     )
     .map_err(|_| invalid())?;
@@ -369,6 +374,14 @@ fn promotion_attempt(
         ))
         .map_err(|_| invalid())?;
     Ok(attempt)
+}
+
+/// The fixture identity of the bootstrapped follower store, `follower.redb`,
+/// which its seal and its promotion selection both record.
+fn follower_store_instance(
+    database: riffdb_types::DatabaseId,
+) -> Result<riffdb_types::StoreInstanceId, StorageError> {
+    crate::store::fixture_store_instance_id(database, Path::new("follower.redb"))
 }
 
 /// Creates under `directory` a genuine source promoted by failover from a
@@ -401,7 +414,11 @@ pub fn promoted_source_fixture(directory: &Path) -> Result<PathBuf, StorageError
     let candidate = directory.join("candidate");
     let mut materializer = crate::RedbBootstrapMaterializer::create(&candidate, transfer)?;
     while materializer.copy_next_page()?.is_some() {}
-    drop(materializer.finish()?.validate(inputs()?)?);
+    drop(
+        materializer
+            .finish(follower_store_instance(history.lineage().database_id())?)?
+            .validate(inputs()?)?,
+    );
     let path = candidate.join("follower.redb");
     let mut owner = crate::RedbMaintenanceStorage::open_for_promotion_recovery(
         &path,

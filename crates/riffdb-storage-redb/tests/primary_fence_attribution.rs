@@ -15,10 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use riffdb_storage_api::{
-    DatabaseInitializationPort, DatabaseInitializationResult, EvidencePageLimit,
-    HistoricalEvidenceCursor, HistoricalEvidencePage, ReadableCapabilityDigestInventory,
-    ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
-    StorageErrorKind, StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
+    DatabaseInitializationResult, EvidencePageLimit, HistoricalEvidenceCursor,
+    HistoricalEvidencePage, ReadableCapabilityDigestInventory, ReadableDigestKey,
+    ReadableIdempotencyDigestInventory, StartupValidationInputs, StorageErrorKind,
+    StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
     StructuralEvidenceSession, StructuralFindingCode,
 };
 use riffdb_storage_redb::{PrimaryFenceAttributionPlantFixture as Plant, RedbStore};
@@ -94,8 +94,13 @@ fn planted(root: &TestRoot, creation: Creation, plant: Plant) -> PathBuf {
             DatabaseInitializationResult::Installed(id) if id == database_id
         ));
     }
-    riffdb_storage_redb::stamp_history_incarnation(&path, 3)
-        .expect("a later incarnation, under which an earlier one's fence is historical");
+    riffdb_storage_redb::stamp_history_incarnation(
+        &path,
+        3,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+            .expect("a store instance identity"),
+    )
+    .expect("a later incarnation, under which an earlier one's fence is historical");
     riffdb_storage_redb::plant_primary_fence_attribution_fixture(&path, plant)
         .expect("plant the receipt under the fence attribution");
     path
