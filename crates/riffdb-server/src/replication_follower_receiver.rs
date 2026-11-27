@@ -18,6 +18,11 @@ use riffdb_storage_api::{
 pub use worker::RunningFollowerReceiver;
 
 const REPORT_FRAMES: u8 = 32;
+/// How long a stream may stay quiet before a follower reopens it to
+/// acknowledge the durable appends it has not yet reported. Appends that
+/// arrive within it coalesce into one acknowledgement, and at most
+/// `REPORT_FRAMES` frames ever wait for one.
+const ACKNOWLEDGEMENT_QUIET: Duration = Duration::from_millis(20);
 
 impl BootstrapReceiverBuildJob {
     /// Retains the same construction slot and sole validated applier through
@@ -502,8 +507,14 @@ impl FollowerReceiver {
             crate::follower_online_migration::FollowerOnlineMigrationTracker::has_pending_backfill,
         );
         let base_deadline = stream.deadline;
+        // A durable append this stream's open has not reported is owed an
+        // acknowledgement. Frames that arrive within the quiet window share
+        // one; a window with none flushes it by an acknowledging reopen.
+        let acknowledgement_owed = self.report_pending && !stream.claim_pending;
         let item_deadline = if has_pending_backfill {
             base_deadline.min(Instant::now() + Duration::from_millis(200))
+        } else if acknowledgement_owed {
+            base_deadline.min(Instant::now() + ACKNOWLEDGEMENT_QUIET)
         } else {
             base_deadline
         };
@@ -551,7 +562,10 @@ impl FollowerReceiver {
                 // Only retain the open stream if `base_deadline` has not elapsed
                 // during the backfill slice; otherwise let the next iteration
                 // reconnect promptly so verified primary liveness refreshes (F-48).
-                if Instant::now() < base_deadline && step_outcome.is_ok() {
+                // An owed acknowledgement is flushed by the reopen instead.
+                if acknowledgement_owed {
+                    self.immediate_ack_flush = true;
+                } else if Instant::now() < base_deadline && step_outcome.is_ok() {
                     self.stream = Some(stream);
                 }
                 publication_attempt.complete();
@@ -559,6 +573,9 @@ impl FollowerReceiver {
             }
             // No storage work has started for this receive. Expiry closes only
             // the network stream; an uncertain claim remains pending for retry.
+            // A quiet stream owing an acknowledgement reopens at once to
+            // report the durable position.
+            self.immediate_ack_flush |= acknowledgement_owed;
             self.owner = Some(owner);
             publication_attempt.complete();
             return Ok(None);

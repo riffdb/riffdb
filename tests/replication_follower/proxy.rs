@@ -8,7 +8,7 @@ use riffdb_proto::v1;
 use riffdb_storage_api::{ChangelogFrameV3, ChangelogHistoryPointV3};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::{Channel, Identity, Server, ServerTlsConfig};
@@ -32,6 +32,9 @@ struct Trap {
 #[derive(Default)]
 struct Control {
     trap: Option<Trap>,
+    /// A sprung frame hold, kept until its release so a stream the follower
+    /// reopens meanwhile cannot deliver the held frame either.
+    gate: Option<(u64, watch::Receiver<bool>)>,
     resume: Option<ResumeCheck>,
     attached_frame: Option<oneshot::Sender<()>>,
     relayed_receipts: Vec<usize>,
@@ -142,7 +145,21 @@ impl ReplicationService for Relay {
                         state.relayed_receipts.push(receipts);
                     }
                 }
-                let trap = {
+                let covered = match &item.item {
+                    Some(v1::stream_changelog_response::Item::Frame(bytes)) => {
+                        ChangelogFrameV3::decode(bytes)
+                            .unwrap()
+                            .receipts()
+                            .last()
+                            .unwrap()
+                            .binding()
+                            .covered_frontier
+                            .application()
+                            .map(|sequence| sequence.get())
+                    }
+                    _ => None,
+                };
+                let gate = {
                     let mut state = control.lock().unwrap();
                     let matches = match (&state.trap, &item.item) {
                         (
@@ -164,13 +181,32 @@ impl ReplicationService for Relay {
                         }
                         _ => false,
                     };
-                    if matches { state.trap.take() } else { None }
+                    if let Some(Trap {
+                        target: Target::FrameAfter(after_commit),
+                        entered,
+                        release,
+                    }) = state.trap.take_if(|_| matches)
+                    {
+                        // The release outlives this stream: the hold stays
+                        // until the test releases it, whichever stream asks.
+                        let (open, shut) = watch::channel(false);
+                        state.gate = Some((after_commit, shut));
+                        tokio::spawn(async move {
+                            let _ = release.await;
+                            let _ = open.send(true);
+                        });
+                        let _ = entered.send(());
+                    }
+                    state
+                        .gate
+                        .as_ref()
+                        .filter(|(after, _)| covered.is_some_and(|covered| covered > *after))
+                        .map(|(_, shut)| shut.clone())
                 };
-                if let Some(trap) = trap {
-                    let _ = trap.entered.send(());
+                if let Some(mut gate) = gate {
                     tokio::select! {
                         _ = send.closed() => break,
-                        _ = trap.release => {},
+                        _ = gate.wait_for(|open| *open) => {},
                     }
                 }
                 if send.send(Ok(item)).await.is_err() {

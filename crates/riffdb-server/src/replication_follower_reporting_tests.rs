@@ -446,3 +446,73 @@ async fn continuous_receiver_terminal_refusals_require_validated_reopen() {
         );
     }
 }
+
+/// A source that keeps its first stream open, silent, once its frames are
+/// sent, as a primary's tail stream does when its writes pause.
+struct QuietPeer<'a> {
+    peer: &'a ReceiptPeer,
+    quiet: AtomicBool,
+}
+struct QuietStream(Box<dyn ReplicationItemSource>, bool);
+impl ReplicationSourcePort for QuietPeer<'_> {
+    fn open(
+        &self,
+        request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+        Box::pin(async move {
+            let quiet = !self.quiet.swap(true, Ordering::SeqCst);
+            Ok(Box::new(QuietStream(self.peer.open(request).await?, quiet))
+                as Box<dyn ReplicationItemSource>)
+        })
+    }
+}
+impl ReplicationItemSource for QuietStream {
+    fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
+        Box::pin(async move {
+            match self.0.next_item().await? {
+                None if self.1 => std::future::pending().await,
+                item => Ok(item),
+            }
+        })
+    }
+}
+
+/// A follower acknowledges each durable append batch once its stream falls
+/// quiet, without waiting for the source to close the stream, for a frame
+/// count, or for the stream's lifetime.
+// req: REP-002, REP-004
+#[tokio::test]
+async fn continuous_receiver_acknowledges_an_applied_batch_once_its_stream_falls_quiet() {
+    let (fixture, build) = fixture().await;
+    let peer = receipts(fixture.manifest, 2);
+    let quiet = QuietPeer {
+        peer: &peer,
+        quiet: AtomicBool::new(false),
+    };
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    receiver.advance(&quiet).await.unwrap().unwrap();
+    let applied = receiver.advance(&quiet).await.unwrap().unwrap();
+    // The stream stays open and silent. The bound only fails the test; the
+    // acknowledgement comes from the follower's own quiet window.
+    let flushed = tokio::time::timeout(Duration::from_secs(10), receiver.advance(&quiet))
+        .await
+        .expect("an applied batch must be acknowledged while the stream is quiet");
+    assert_eq!(flushed.unwrap(), None);
+    assert!(receiver.take_immediate_ack_flush());
+    assert_eq!(receiver.advance(&quiet).await.unwrap(), None);
+    {
+        let requests = peer.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(requests[0].phase, ReplicationPhase::Attach { .. }));
+        assert!(matches!(
+            requests[1].phase,
+            ReplicationPhase::Follower { hold_id } if hold_id == *fixture.manifest.fence().hold_id().as_bytes()
+        ));
+        assert_eq!(requests[1].after_sequence, applied.sequence().get());
+        assert_eq!(requests[1].after_hash, applied.history_hash());
+    }
+    receiver.close().await.unwrap();
+}
