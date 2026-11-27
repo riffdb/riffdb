@@ -72,6 +72,7 @@ EXPECTED_PACKAGES = %w[
   riffdb-outbox
   riffdb-policy
   riffdb-projection
+  riffdb-production-refusals
   riffdb-proto
   riffdb-query-compiler
   riffdb-query-executor

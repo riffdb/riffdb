@@ -32,7 +32,8 @@ LAYERS = [
 ].freeze
 
 SPECIAL = %w[riffdb-client-rust riffdb-driver-host riffdb-client-python-native].freeze
-COMPOSITION = %w[riffdb-sim riffdb-testkit riffdb-testkit-server riffdb-bench-root riffdb-ticketdesk].freeze
+COMPOSITION = %w[riffdb-sim riffdb-testkit riffdb-testkit-server riffdb-bench-root riffdb-ticketdesk
+                 riffdb-production-refusals].freeze
 
 # Same-layer and compatibility seams are exceptional by construction. Each
 # entry cites the accepted decision that owns the edge; an uncited entry is a

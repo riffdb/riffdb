@@ -2257,6 +2257,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "riffdb-production-refusals"
+version = "0.2.5"
+dependencies = [
+ "riffdb-proto",
+ "riffdb-storage-api",
+ "riffdb-types",
+]
+
+[[package]]
 name = "riffdb-projection"
 version = "0.2.5"
 dependencies = [

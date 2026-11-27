@@ -1,0 +1,22 @@
+[package]
+name = "riffdb-production-refusals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Public-boundary refusal tests built with the production feature set"
+
+# This package exists so its tests resolve riffdb-storage-api exactly as the
+# shipped binaries do: without `test-fixtures`, so the frozen catalog V1/V2
+# decoders are absent. Every other storage test build turns that feature on.
+# It must never depend on a test kit or enable a `test-fixtures` feature;
+# scripts/check-production-refusals proves the resolution and runs it alone.
+
+[dev-dependencies]
+riffdb-proto = { version = "0.2.5", path = "../riffdb-proto" }
+riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api" }
+riffdb-types = { version = "0.2.5", path = "../riffdb-types" }
+
+[lints]
+workspace = true

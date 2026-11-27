@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# req: AFC-013
+# Runs the public-boundary refusal tests in riffdb-production-refusals against
+# the production feature set. Every other storage test build enables
+# `test-fixtures` (frozen catalog V1/V2 decoders), so only this run observes
+# what riffdbd does with a reserved catalog. It first proves the package
+# resolves no `test-fixtures` feature, then runs its tests with the
+# requirement set, so a build that still carries the decoders fails.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd -- "$repo_root"
+package=riffdb-production-refusals
+
+tree="$(cargo tree --locked --quiet -p "$package" -e features,normal,dev,build)"
+if grep -F 'feature "test-fixtures"' <<<"$tree" >/dev/null; then
+    echo "check-production-refusals: $package resolves a test-fixtures feature:" >&2
+    grep -F 'feature "test-fixtures"' <<<"$tree" | head -5 >&2
+    exit 1
+fi
+
+RIFFDB_REQUIRE_PRODUCTION_FEATURES=1 cargo test --locked --quiet -p "$package" -- --test-threads 4
+echo "check-production-refusals: the production feature set refuses every reserved catalog."
