@@ -252,179 +252,14 @@ cluster; create new databases as described above.
 
 ### Stopped-Node Storage Conversion (`riffdbd --convert-storage`)
 
-`riffdbd --convert-storage <ALIAS> [start arguments]` is the daemon binary's
-host for in-place storage conversions of a stopped node. `<ALIAS>` names a
-database of the server configuration (`default` for a single-database
-configuration); the start arguments that follow are the ones `riffdbd` would
-start with, resolved the same way (flags, then `RIFFDB_*` environment, then
-the configuration document), so the host reaches exactly the database, backup
-root and digest key files a start of that database would use:
-
-```bash
-riffdbd --convert-storage default --config /etc/riffdb/server.toml
-```
-
-Before it takes any custody the host checks, read-only, that the configured
-database exists. It then takes the database's exclusive maintenance owner,
-which a running `riffdbd` holds for its whole life, so it refuses a live store,
-and a daemon started while the host runs is refused in turn. Taking the owner
-creates the backup root's `.maintenance` directory if no daemon has created it
-yet, as a start does. Under the owner the host reads the durable-format marker
-inventory without opening the engine, lets the registered conversions classify
-it (an interrupted conversion leaves intermediate inventories that only they
-recognise), and decides every refusal before it changes any byte. A conversion
-prepares under the markers as found, the marker changes only after every
-registered conversion has prepared, and conversions commit only under the
-changed marker. Until the first conversion commit lands (a commit that fails
-before any of its work is durable has not landed), a rerun prepares again and
-completes a marker change that an interruption left half done, and a refusal
-or failure restores the original marker, so the previous binary opens the
-store again. After that, every step is idempotent and the same command
-completes the conversion.
-
-**This build registers the catalog conversion up to and including its
-post-cut steps.** It runs the intake, preparation, predecessor validation,
-the marker change, the catalog cut, the saga-row conversion, validation of
-the converted store and the promotion retirement. It does not yet delete the
-history below the cut or write the completion fact. It accepts a store
-written by v0.2.5 (epoch 1, writer 5) or by a main build (epoch 2, writer 1
-or 2). It refuses every other inventory, including epoch 2 writer 3, as
-`foreign_format` before opening the engine. Under the owner it then:
-
-1. decides eligibility from reads only, refusing with the reasons below. It
-   reads the store's authoritative catalog first and refuses any catalog
-   other than V2 as `foreign_format` at the `intake` step; no released binary
-   writes a catalog V1 store. It also refuses as `foreign_format` a record
-   registry the store's writer never wrote: an epoch-1 store must carry
-   v0.2.5's registry, and an epoch-2 store one of the registries main builds
-   wrote, listed in `fixtures/compatibility/main-record-registries-v1.txt`;
-2. prepares the store under its unchanged markers:
-   - recovers the journal to the tail;
-   - hydrates every `COMMITS` and `HISTORY` stub and verifies none
-     remains;
-   - removes the sealed journal extents, then the locator snapshot, then the
-     active and working journal files (the `.sagalog` stays);
-   - syncs the directory;
-3. completely validates the predecessor;
-4. saves the original marker bytes to `<db>.riffdb-format-original`, written
-   atomically. It then writes the v1 fence marker (epoch 2, writer 4),
-   followed by the v2 marker (epoch 2, writer 4, minimum reader 4);
-5. commits the catalog cut in one transaction. The cut records the
-   `V2ToV3` fact, installs the catalog V3 roots and removes the validated
-   `Retired` follower registrations. It then deletes the saved original
-   marker file;
-6. rewrites every saga row in the V2 layout, pinning each committed step to
-   the capability that ran it, or listing it as underivable when no evidence
-   names one. Rows are read, converted and committed in batches of at most
-   64, each batch its own transaction. It then deletes any `.sagalog`;
-7. validates the converted store at and above the cut. A promoted store's
-   promotion is then retired, with its receipt joined, or recorded as absent
-   under `--accept-missing-promotion-receipt`. A promotion retired as absent
-   also gets the receipt-loss acknowledgement in the backup root; a rerun
-   writes it if a crash came between the two.
-
-Each state up to step 3 is one the binary that wrote the store still opens
-and serves. From step 4 on, no earlier binary serves the store, and neither
-does this release's daemon. A main build refuses it at its format preflight
-before opening the database. v0.2.5 first opens the database file to prove
-no other process holds it, which may repair the engine's allocator state,
-and then refuses at its format preflight; it changes no row. The run then prints:
-
-```text
-{"schema":"riffdbd-storage-conversion/v1","database_alias":"default","marker":"raised","conversions":[{"name":"catalog-v3","outcome":"converted"}]}
-```
-
-A failure or rerun refusal before the cut restores the saved original
-markers in reverse order and deletes the saved file. After a crash before
-the cut, a rerun first restores the saved markers the same way, then runs
-the conversion again from step 1. After the cut, a rerun repairs the
-engine if the crash left it to repair, then repeats steps 6 and 7, skipping
-rows already converted, and never allocates twice. After the cut, a promotion receipt that has vanished or contradicts
-the store is refused as `promotion_receipt_missing` or
-`promotion_receipt_contradicts`. The refusal states that the cut has
-committed and that the backup taken with the old binary is the only way
-back. A store created under catalog V3 has nothing to convert and gets
-`"conversions":[]`.
-
-Two host flags may follow the alias, before the start arguments:
-
-- `--accept-missing-promotion-receipt` accepts a promoted store whose backup
-  root holds no promotion receipt.
-- `--dry-run <SCRATCH_DIR>` runs the same steps on a copy, prints a
-  `riffdbd-storage-conversion-dry-run/v1` line and deletes the copy:
-  - It holds the original's owner throughout and never opens the original's
-    engine.
-  - It runs every step, the cut included, on the copy. It writes nothing to
-    the backup root.
-  - The line reports the outcome and the catalog. It also reports the
-    copied and final bytes, the legacy-control, retired-registration and
-    saga-row counts, and the promotion receipt join. It ends with the
-    predicted cut receipt and retirement record as hex (`null` when the
-    store has no promotion to retire). A real run on the same store writes
-    the same records, byte for byte.
-  - It refuses a scratch directory that is missing, inside the data
-    directory or not empty.
-  - It refuses a filesystem with less than the copied bytes plus one more
-    journal-file length of free space. That refusal prints
-    `reason=insufficient_scratch_space required_bytes=<n>`. A filesystem
-    that runs short later, during recovery, hydration or any later step on
-    the copy, gives the same refusal with the same count; the copy is
-    deleted either way.
-
-Any other store is refused. A refusal prints one line to standard error and
-exits with status 1:
-
-```text
-riffdbd storage conversion refused database_alias=<alias> step=<step> reason=<reason> [current=<identity> binary=<identity>]: <remedy>; <state>
-```
-
-Format refusals name the store's current format identity (or `unknown`) and
-the binary's. `<state>` is `the store was not changed`; or, when an earlier
-interrupted run had raised the conversion marker and nothing had committed,
-that the original marker was restored; or, when an earlier run had already
-committed part of a conversion, that this run changed nothing and only a rerun
-of the same binary completes it. Whether a commit has landed is read from each
-conversion's own record, separately from the checks that refused; only when
-that record cannot be read is a raised marker left raised, and the refusal
-says so. Resolve the refusal and run the same command again.
-
-| `reason` | Meaning |
-| --- | --- |
-| `invalid_database_alias`, `unknown_database_alias` | The alias is not a valid alias of the configuration. |
-| `digest_keys`, `digest_key_inventory`, `clock` | The start-up validation inputs could not be built as a start builds them. |
-| `store_in_use` | A running `riffdbd` or another maintenance owner holds the database, or its backup root is unavailable. |
-| `no_store` | The configured database does not exist. |
-| `foreign_format`, `format_unavailable` | The format marker inventory, or at the `intake` step the store's authoritative catalog, is unknown, ambiguous, corrupt or unreadable. |
-| `no_conversion` | The store is not of this binary's format and no registered conversion accepts it. |
-| `attached_follower`, `fenced_store` | The store is not converted: empty its data directory and bootstrap it from the converted primary. |
-| `live_registrations` (`registrations=<n>`), `legacy_holds` (`holds=<n>`) | Retire every follower with `riffdb follower retire` on the old primary first. |
-| `archive_behind` (`unshipped=<n>`), `projection_behind` (`projections=<n>`), `derived_provider_behind` (`providers=<n>`) | Start the old binary until the archive, projection or provider catches up, then stop it; start it with the provider configured, since only a configured provider catches up. A projection may instead be detached with the old binary's `riffdb retention projection-detach`: the conversion skips a detached projection, as retention does. An archive's count is the application commits and administration transactions it has not shipped; before its first frame the archive has shipped its base backup. |
-| `online_migration_in_flight`, `open_maintenance_receipt`, `unresolved_promotion` | Complete or abort the operation with the old binary first. A completed online migration does not refuse; a promotion attempt left open by an interruption does not refuse once a retry of the same operation succeeded or failed closed. |
-| `promotion_receipt_contradicts`, `promotion_receipt_missing` | The backup root does not belong to the store, or lacks the promotion receipt (`--accept-missing-promotion-receipt`). |
-| `store_unreadable` | The store could not be read under the owner. |
-| `scratch_unavailable`, `scratch_inside_data_directory`, `scratch_not_empty`, `insufficient_scratch_space`, `copy_failed` | The dry run's scratch directory cannot hold the copy. |
-
-A failure after the run has changed the store prints
-`riffdbd storage conversion stopped ... phase=<phase> conversion=<name> class=<class>`
-and names the rerun. Every refusal above is decided again, at `step=validation`, on the
-store recovered to its tail; such a refusal says the store was recovered and
-made journal-free under its unchanged markers and is still served by the
-binary that wrote it, and nothing was converted. Configuration errors print the usual `RDB-CONFIG-0001`
-line. An invalid invocation (`--convert-storage` without an alias, a host flag
-given twice or after the start arguments, or `--dry-run` without a
-directory) exits with status 2. A stop during preparation or validation reads
-`... phase=prepare|validate conversion=catalog-v3 class=<class>; no marker was
-changed ...`, and the same command completes it. A stop from the marker
-change on, including a rerun that cannot yet read the cut store, reads
-`... the store is partly converted: run the same command again to complete
-it`, and names its phase, for example `marker`, `marker_restore` or
-`validate_converted`.
-
-Run the host only while every daemon of the node is stopped. A daemon that
-is starting reconciles a pending follower attachment intent (reading the
-replication role state file and possibly removing the intent file) before it
-takes the exclusive owner, so those files are outside the host's custody
-until the daemon has been refused.
+`riffdbd --convert-storage` is not an upgrade path to 0.3.0, and no release
+before 1.0.0 provides one (`ADR-0399`). The flag remains in this build only
+until its removal. A store it has converted carries this release's marker
+pair over a catalog whose origin is `V2ToV3`, and 0.3.0 refuses that store
+after its ordinary open with `RDB-FORMAT-0101 unsupported_format` and the
+action `create_new_database`, changing no row. Do not run it; keep the
+earlier binary for the old data and create a new database as described
+above.
 
 **Saga rows on catalog V3 stores.** A catalog V3 store holds saga rows only in
 the `riffdb.saga.instance/v2` encoding, which records the capability that
@@ -445,9 +280,10 @@ When operational logging cannot start, the same refusal is the plain line
 `riffdbd startup validation refused the database class=IncompatibleFormat
 remedy=convert_storage: stop the node and rerun the offline storage conversion:
 riffdbd --convert-storage <ALIAS>`. Neither names a path, alias or stored value.
-Rerun the conversion above for that database alias. A catalog V2
-store keeps its V1 saga rows until the conversion's cut has committed. The
-conversion's step 6 then rewrites them and deletes the `.sagalog`.
+0.3.0 creates only catalog V3 stores, which hold no V1 saga row or
+`.sagalog`; a store that does was not created by this release. Do not run the
+conversion it names: keep the earlier binary for the old data and create a
+new database as described above.
 
 ### Offline Backup-Bound Upgrade Procedure
 
