@@ -11,6 +11,8 @@ mod follower_checkpoint;
 #[cfg(unix)]
 #[path = "follower_cutover_crash.rs"]
 mod follower_cutover_crash;
+#[path = "v3_reserved_catalog_frame.rs"]
+mod reserved_catalog_frame;
 #[path = "v3_store_instance_identity.rs"]
 mod store_instance_identity;
 

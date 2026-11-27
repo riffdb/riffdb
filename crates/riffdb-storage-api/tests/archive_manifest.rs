@@ -182,3 +182,58 @@ fn archive_manifest_refuses_checksumming_over_impossible_ranges_and_lengths() {
         );
     }
 }
+
+// req: AFC-013, CVT-012
+#[test]
+fn archive_manifest_naming_a_reserved_catalog_is_an_unsupported_format() {
+    use sha2::{Digest as _, Sha256};
+    // ADR-0399: an archive whose lineage binds the reserved catalog V1 or V2
+    // is another release's format. It is refused as unsupported, never
+    // decoded as an ordinary manifest and never reported as corrupt.
+    let (manifest, _) = first();
+    let encoded = manifest.encode();
+    // Magic, version, database ID, incarnation and epoch precede the catalog.
+    let catalog = 8 + 2 + 16 + 8 + 8;
+    let with_catalog = |digest: [u8; 32]| {
+        let mut bytes = encoded.clone();
+        bytes[catalog..catalog + 32].copy_from_slice(&digest);
+        let end = bytes.len() - 32;
+        let checksum: [u8; 32] = Sha256::digest(&bytes[..end]).into();
+        bytes[end..].copy_from_slice(&checksum);
+        bytes
+    };
+    let current = ArchiveManifestV1::decode(&with_catalog(AuthoritativeStateCatalogV3.digest()))
+        .expect("a catalog V3 manifest decodes");
+    assert_eq!(
+        current.lineage().catalog_digest(),
+        AuthoritativeStateCatalogV3.digest()
+    );
+    for reserved in [
+        AuthoritativeStateCatalogV1.digest(),
+        AuthoritativeStateCatalogV2.digest(),
+    ] {
+        assert_eq!(
+            ArchiveManifestV1::decode(&with_catalog(reserved)),
+            Err(ArchiveConsumerErrorV1::UnsupportedFormat)
+        );
+    }
+    // The frozen manifest an earlier build wrote is refused the same way.
+    let frozen = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/compatibility/earlier-formats-v1.hex"),
+    )
+    .unwrap();
+    let hex = frozen
+        .lines()
+        .find_map(|line| line.strip_prefix("catalog-v2-archive archive/CURRENT "))
+        .unwrap();
+    let bytes: Vec<u8> = hex
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    assert_eq!(
+        ArchiveManifestV1::decode(&bytes),
+        Err(ArchiveConsumerErrorV1::UnsupportedFormat)
+    );
+}
