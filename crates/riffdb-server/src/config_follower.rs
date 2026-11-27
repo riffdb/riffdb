@@ -126,7 +126,6 @@ pub(crate) struct ReplicationQuorumConfig {
     pub(crate) lease_duration: Duration,
     pub(crate) election_timeout: Duration,
     pub(crate) voters: Vec<String>,
-    pub(crate) voter_ids: Vec<ReplicationSourceHoldIdV1>,
 }
 
 impl Default for ReplicationQuorumConfig {
@@ -137,7 +136,6 @@ impl Default for ReplicationQuorumConfig {
             lease_duration: Duration::from_millis(3_000),
             election_timeout: Duration::from_millis(6_000),
             voters: Vec::new(),
-            voter_ids: Vec::new(),
         }
     }
 }
@@ -208,34 +206,15 @@ impl ReplicationQuorumDocument {
         {
             return Err(invalid());
         }
-        let mut voter_ids = Vec::with_capacity(voters.len());
-        for entry in &voters {
-            let (hold, _, _) =
-                crate::daemon::promotion::parse_voter_entry(entry).ok_or_else(invalid)?;
-            if voter_ids.contains(&hold) {
-                return Err(invalid());
-            }
-            voter_ids.push(hold);
-        }
-        if let CommitAcknowledgementMode::Quorum {
-            required_followers, ..
-        } = commit_acknowledgement
-            && !voter_ids.is_empty()
-        {
-            // A strict majority vote must intersect every successful commit
-            // quorum over the same set of follower hold identities.
-            let required = required_followers.get() as usize;
-            if !(voter_ids.len().div_ceil(2)..=voter_ids.len()).contains(&required) {
-                return Err(invalid());
-            }
-        }
+        // The voter population is the control plane's applied voter
+        // configuration (ADR-0387 decision 8), never this list, which the
+        // refusal above leaves empty.
         Ok(ReplicationQuorumConfig {
             commit_acknowledgement,
             auto_failover,
             lease_duration: Duration::from_millis(lease_ms),
             election_timeout: Duration::from_millis(election_ms),
             voters,
-            voter_ids,
         })
     }
 }

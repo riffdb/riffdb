@@ -13,16 +13,17 @@ pub(crate) struct ReplicationOperationalStatus {
     statistics: BlockingPortExecutor<(), OperationalStatisticsSnapshot, OperationalStatusError>,
 }
 impl ProductionOperationalStatusPort {
-    /// `voters` is the configured voter set. When present, the replication
-    /// health component counts followers, acknowledgements, lag, and degraded
-    /// registrations over those voters only, the population the quorum waits
-    /// and the retirement gate use (`ADR-0377` decision 9); without voters it
-    /// counts every follower registration. Statistics always count every
-    /// retained registration.
+    /// `voters` reads the voter population: the control plane's applied
+    /// voters (ADR-0387 decision 8), read at each observation. When present,
+    /// the replication health component counts followers, acknowledgements,
+    /// lag, and degraded registrations over those voters only, the
+    /// population the quorum waits and the retirement gate use (`ADR-0377`
+    /// decision 9); without a control plane it counts every follower
+    /// registration. Statistics always count every retained registration.
     pub(crate) fn with_replication(
         self,
         publications: Option<ReplicationPublishedSnapshots>,
-        voters: Option<Vec<ReplicationSourceHoldIdV1>>,
+        voters: Option<crate::control_plane_host::VoterPopulation>,
         driver: &BlockingPortDriver,
     ) -> ReplicationOperationalStatus {
         let base = self.clone();
@@ -62,6 +63,7 @@ impl ProductionOperationalStatusPort {
             let observation = if base.runtime.stop_reason().is_some() {
                 Err(OperationalStatusError::Unavailable)
             } else {
+                let voters = voters.as_ref().map(|population| population());
                 observe(source.as_ref(), voters.as_deref()).and_then(
                     |(progress, degraded, lineage)| {
                         ComponentHealth::replication_with_retention_degradation(progress, degraded)

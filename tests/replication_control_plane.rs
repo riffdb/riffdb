@@ -221,6 +221,33 @@ fn spawn(
     seed: Option<(&str, &str)>,
     initial: Option<&str>,
 ) -> ChildProcessController {
+    ChildProcessController::spawn(&spec(
+        fixture,
+        certificates,
+        leaf,
+        name,
+        id,
+        cluster,
+        mode,
+        seed,
+        initial,
+    ))
+    .unwrap()
+}
+
+/// The process of node `id`, as [`spawn`] starts it.
+#[allow(clippy::too_many_arguments)]
+fn spec(
+    fixture: &Fixture,
+    certificates: &Certificates,
+    leaf: &Leaf,
+    name: &str,
+    id: u64,
+    cluster: u16,
+    mode: Option<&str>,
+    seed: Option<(&str, &str)>,
+    initial: Option<&str>,
+) -> ChildProcessSpec {
     let root = fixture.root();
     let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-control-plane-fixture"))
         .unwrap()
@@ -261,7 +288,7 @@ fn spawn(
     if let Some(mode) = mode {
         spec = spec.arg("--mode").unwrap().arg(mode).unwrap();
     }
-    ChildProcessController::spawn(&spec).unwrap()
+    spec
 }
 
 /// Reads `process`'s lines until one starts with `wanted`, failing on a
@@ -980,4 +1007,330 @@ async fn three_daemons_form_a_control_group_over_verified_tls() {
     assert!([2, 3].contains(&elected));
     stop(&mut follower);
     stop(&mut second);
+}
+
+fn fresh_request_id() -> Vec<u8> {
+    riffdb_client_rust::generate_request_id()
+        .unwrap()
+        .into_bytes()
+        .to_vec()
+}
+
+fn follower_target(
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    hold: [u8; 16],
+) -> v1::ReplicationFollowerTarget {
+    v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: hold.to_vec(),
+    }
+}
+
+/// Registers `hold` with a budget of `budget` sequences; returns its
+/// registration generation.
+async fn register_hold(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    admin: &riffdb_client_rust::CallMetadata,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    hold: [u8; 16],
+    budget: u64,
+) -> u64 {
+    let Some(v1::register_follower_response::Result::Receipt(receipt)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: fresh_request_id(),
+                target: Some(follower_target(lineage, hold)),
+                hold_budget_sequences: budget,
+                expires_at_application_sequence: None,
+            },
+            admin,
+        )
+        .await
+        .unwrap()
+        .result
+    else {
+        panic!("registration receipt")
+    };
+    receipt.registration_generation
+}
+
+fn append_replication(fixture: &Fixture, name: &str, section: &str) {
+    let config = fixture.config(name);
+    let mut document = std::fs::read_to_string(&config).unwrap();
+    document.push_str("\n[server.replication]\n");
+    document.push_str(section);
+    std::fs::write(config, document).unwrap();
+}
+
+/// Returns once the primary releases an application write under a quorum of
+/// one: the write's same-key retry is answered only once a follower
+/// acknowledged it, so its success is the acknowledgement evidence.
+async fn await_quorum_acknowledged_write(
+    fixture: &Fixture,
+    application: &riffdb_client_rust::CallMetadata,
+    deadline: Instant,
+) {
+    use riffdb_ticketdesk::*;
+    let mut client = TicketDeskClient::new(
+        fixture.application_client().await,
+        application.clone(),
+        riffdb_client_rust::AttemptBudget::new(2).unwrap(),
+    );
+    let organization_id = riffdb_app_baseline_core::format_uuid([0x5a; 16]);
+    loop {
+        let attempt = client
+            .create_organization(CreateOrganizationInput {
+                name: "acknowledgement probe".into(),
+                organization_id: organization_id.clone(),
+                idempotency_key: "acknowledgement-probe".into(),
+            })
+            .await;
+        match attempt {
+            Ok(result) => {
+                assert!(matches!(
+                    result.outcome,
+                    CreateOrganizationOutcome::Created { .. }
+                ));
+                return;
+            }
+            Err(error) => assert!(
+                matches!(
+                    &error,
+                    riffdb_client_rust::ApplicationClientError::Client(client)
+                        if matches!(
+                            client.public_error().map(|public| public.kind()),
+                            Some(
+                                riffdb_errors::PublicErrorKind::OutcomeUnknown
+                                    | riffdb_errors::PublicErrorKind::StorageUnavailable
+                            )
+                        )
+                ),
+                "unexpected probe failure: {error:?}"
+            ),
+        }
+        assert!(Instant::now() < deadline, "the voter never acknowledged");
+    }
+}
+
+/// The primary's replication health component, read with the operator
+/// credential, and the registered-follower count the Statistics RPC reports.
+async fn replication_health_and_statistics(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    admin: &riffdb_client_rust::CallMetadata,
+) -> (v1::HealthComponent, Option<u32>) {
+    let health = client
+        .health(
+            v1::HealthRequest {
+                request_id: Some(fresh_request_id()),
+            },
+            admin,
+        )
+        .await
+        .unwrap();
+    let Some(v1::health_response::Result::Authenticated(health)) = health.result else {
+        panic!("authenticated primary health")
+    };
+    let component = health
+        .components
+        .into_iter()
+        .find(|component| component.component == v1::HealthComponentKind::Replication as i32)
+        .expect("one replication component");
+    let statistics = client
+        .stats(
+            v1::StatsRequest {
+                request_id: fresh_request_id(),
+            },
+            admin,
+        )
+        .await
+        .unwrap()
+        .replication
+        .expect("primary replication statistics");
+    (component, statistics.registered_followers)
+}
+
+/// With voters in the control plane's applied membership, the primary's
+/// replication health counts registered followers, acknowledgement, lag and
+/// budget degradation over the voters' registrations only, while Statistics
+/// report every registration (ADR-0377, voter-scoped operational health).
+/// The voters are the control-plane voter configuration (ADR-0387 decision
+/// 8): the primary, node 1, and the follower, node 2, whose member record
+/// carries its registration hold. A registration that is no member's never
+/// connects and is over its budget; it degrades health only while no
+/// control plane names the voters.
+// req: REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operational_health_counts_degraded_registrations_over_the_configured_voters() {
+    const VOTER: [u8; 16] = [0x01; 16];
+    const NON_VOTER: [u8; 16] = [0x74; 16];
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let ports = [fixture.reserve_port(), fixture.reserve_port()];
+    let cluster = |id: u64| ports[usize::try_from(id - 1).unwrap()].port();
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    // The non-voter may trail the application head by one sequence; the
+    // workload's application commits exhaust that budget.
+    register_hold(&mut client, &admin, lineage, NON_VOTER, 1).await;
+    workload::deploy(&mut client, &admin).await;
+    workload::run(&fixture, &mut client, &admin).await;
+    register_hold(&mut client, &admin, lineage, VOTER, 4096).await;
+    let application = riffdb_client_rust::CallMetadata::authenticated(
+        riffdb_client_rust::BearerCredential::new(
+            &workload::authority_token_with_seed(&mut client, &admin, 41).await,
+        )
+        .unwrap(),
+    );
+    fixture.configure_source_with_hold(
+        "follower",
+        lineage,
+        &replication,
+        &fixture.endpoint("primary"),
+        &hex(&VOTER),
+    );
+
+    // Without a control plane every registration counts, so the degraded
+    // non-voter degrades replication health.
+    let (component, registered) = replication_health_and_statistics(&mut client, &admin).await;
+    assert_eq!(registered, Some(2));
+    assert_eq!(
+        component.status,
+        v1::HealthComponentStatus::Degraded as i32,
+        "without voters every registration counts: {component:?}"
+    );
+    assert_eq!(
+        component
+            .replication
+            .and_then(|counters| counters.registered_followers),
+        Some(2)
+    );
+    drop(client);
+    stop(&mut primary);
+
+    // Persist the non-voter's degradation while the primary is stopped, so no
+    // maintenance write moves the tail after the acknowledgement evidence. The
+    // running primary's maintenance worker may have recorded it already.
+    {
+        use riffdb_storage_api::{
+            ReplicationRegistrationMaintenancePort,
+            ReplicationRegistrationMaintenanceResultV1 as Maintenance,
+        };
+        let ports = open_primary(&fixture.database("primary"));
+        let mut settled = false;
+        for _ in 0..8 {
+            match ports
+                .maintain_replication_registration(support::now())
+                .unwrap()
+            {
+                Maintenance::Idle => {
+                    settled = true;
+                    break;
+                }
+                Maintenance::HealthRecorded(_) => {}
+                Maintenance::Expired(_) => panic!("no registration carries an expiry"),
+            }
+        }
+        assert!(settled, "registration maintenance must settle");
+    }
+
+    // The follower acknowledges the application head; a write released
+    // under a quorum of one over every registration proves it.
+    append_replication(
+        &fixture,
+        "primary",
+        "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = 500\n",
+    );
+    let mut primary = fixture.start("primary", None);
+    let mut follower = fixture.start("follower", Some("follower"));
+    await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    stop(&mut follower);
+    stop(&mut primary);
+
+    // Both nodes restart in one control group of two voters: the primary,
+    // node 1, and the follower, node 2, recorded with its hold. The
+    // non-voter is no member.
+    let database = hex(lineage.database_id().as_bytes());
+    let record = |id: u64| format!("{id}@https://127.0.0.1:{}", cluster(id));
+    let held = format!("{}#{}", record(2), hex(&VOTER));
+    let members = format!("{},{held}", record(1));
+    let added = format!("{};voter:{},learner:{held}", hex(&CLUSTER), record(1));
+    let node = |id: u64| &certificates.nodes[usize::try_from(id - 1).unwrap()];
+    let mut seed = spawn(
+        &fixture,
+        &certificates,
+        node(1),
+        "primary",
+        1,
+        cluster(1),
+        None,
+        Some((database.as_str(), members.as_str())),
+        None,
+    );
+    expect_line(&seed, "riffdbd-ready-v1\t", deadline);
+    let mut follower = ChildProcessController::spawn(
+        &spec(
+            &fixture,
+            &certificates,
+            node(2),
+            "follower",
+            2,
+            cluster(2),
+            Some("follower"),
+            None,
+            Some(&added),
+        )
+        .env("RIFFDB_TEST_CONTROL_HOLD", hex(&VOTER))
+        .unwrap(),
+    )
+    .unwrap();
+    expect_line(&seed, &format!("{OBSERVED}\tformed\t2"), deadline);
+    expect_line(&follower, &format!("{OBSERVED}\tmember\t2"), deadline);
+
+    let mut client = fixture.client("primary").await;
+    let (component, registered) = replication_health_and_statistics(&mut client, &admin).await;
+    // Statistics count every retained registration; health counts the
+    // voters' only. The non-voter trails the application head by the whole
+    // workload, so any count that included it would show that lag.
+    assert_eq!(registered, Some(2));
+    let counters = component.replication.expect("replication counters");
+    assert_eq!(
+        counters.registered_followers,
+        Some(1),
+        "health must count the voter population: {component:?}"
+    );
+    assert_eq!(
+        counters.application_lag_sequences,
+        Some(0),
+        "the degraded non-voter's lag must not be counted: {component:?}"
+    );
+    // The voter acknowledged the tail before these reads; the reads' own
+    // service audit records can leave it a few administration sequences
+    // behind. Health is then exactly the voter's verdict: degraded by that lag
+    // alone, never by the non-voter's exhausted budget.
+    let administration_lag = counters
+        .administration_lag_sequences
+        .expect("administration lag over the acknowledging voter");
+    assert!(
+        administration_lag <= 4,
+        "only the reads' own audit can trail the voter: {component:?}"
+    );
+    let expected = if administration_lag == 0 {
+        v1::HealthComponentStatus::Healthy
+    } else {
+        v1::HealthComponentStatus::Degraded
+    };
+    assert_eq!(
+        component.status, expected as i32,
+        "a degraded non-voter must not degrade health: {component:?}"
+    );
+    drop(client);
+    stop(&mut follower);
+    stop(&mut seed);
 }

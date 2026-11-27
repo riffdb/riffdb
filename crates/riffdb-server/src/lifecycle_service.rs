@@ -1088,7 +1088,10 @@ pub(crate) struct ProductionApplicationService {
     environment: Environment,
     commit_acknowledgement: crate::config::CommitAcknowledgementMode,
     follower_ack_receiver: Option<tokio::sync::watch::Receiver<u64>>,
-    quorum_voters: Option<Vec<riffdb_storage_api::ReplicationSourceHoldIdV1>>,
+    /// The voter population acknowledgements count over: the control
+    /// plane's applied voters, read at each check; `None` without a control
+    /// plane, when every registration counts.
+    quorum_voters: Option<crate::control_plane_host::VoterPopulation>,
     /// Admission and release bound to the control plane (ADR-0387
     /// decision 5); `None` without one.
     control: Option<Arc<riffdb_commit::ControlAdmission>>,
@@ -1147,10 +1150,15 @@ impl ProductionApplicationService {
 
     pub(crate) fn with_quorum_voters(
         mut self,
-        quorum_voters: Option<Vec<riffdb_storage_api::ReplicationSourceHoldIdV1>>,
+        quorum_voters: Option<crate::control_plane_host::VoterPopulation>,
     ) -> Self {
         self.quorum_voters = quorum_voters;
         self
+    }
+
+    /// The voter population now, or `None` when every registration counts.
+    fn voters(&self) -> Option<Vec<riffdb_storage_api::ReplicationSourceHoldIdV1>> {
+        self.quorum_voters.as_ref().map(|population| population())
     }
 
     pub(crate) fn with_control_admission(
@@ -1240,7 +1248,6 @@ impl ProductionApplicationService {
         };
         let mut rx = ack_receiver.clone();
         let shared = self.storage.shared_read_ports();
-        let quorum_voters = self.quorum_voters.clone();
         tokio::time::timeout(timeout, async move {
             loop {
                 if !self.control_released(admission) {
@@ -1248,7 +1255,7 @@ impl ProductionApplicationService {
                 }
                 let _ = rx.borrow_and_update();
                 let progress = shared
-                    .observe_replication_source_progress_for_voters_v3(quorum_voters.as_deref())
+                    .observe_replication_source_progress_for_voters_v3(self.voters().as_deref())
                     .map_err(|_| PublicError::outcome_unknown())?;
                 if progress
                     .has_quorum_acknowledged_application_commit(commit_sequence, required_followers)
@@ -1285,9 +1292,8 @@ impl ProductionApplicationService {
             return Err(PublicError::outcome_unknown());
         };
         let shared = self.storage.shared_read_ports();
-        let quorum_voters = self.quorum_voters.clone();
         let initial_progress = shared
-            .observe_replication_source_progress_for_voters_v3(quorum_voters.as_deref())
+            .observe_replication_source_progress_for_voters_v3(self.voters().as_deref())
             .map_err(|_| PublicError::outcome_unknown())?;
         let target_point = initial_progress.history().tail();
         if shared
@@ -1308,7 +1314,7 @@ impl ProductionApplicationService {
                 }
                 let _ = rx.borrow_and_update();
                 let progress = shared
-                    .observe_replication_source_progress_for_voters_v3(quorum_voters.as_deref())
+                    .observe_replication_source_progress_for_voters_v3(self.voters().as_deref())
                     .map_err(|_| PublicError::outcome_unknown())?;
                 if shared
                     .has_quorum_acknowledged_changelog_point_v3(
@@ -2027,7 +2033,7 @@ impl AdministrationApplication for ProductionApplicationService {
                         .storage
                         .shared_read_ports()
                         .observe_replication_source_progress_for_voters_v3(
-                            self.quorum_voters.as_deref(),
+                            self.voters().as_deref(),
                         )
                     else {
                         return unavailable();
@@ -3474,7 +3480,7 @@ mod tests {
             },
             Some(ack_rx),
         )
-        .with_quorum_voters(Some(vec![voter_id]));
+        .with_quorum_voters(Some(Arc::new(move || vec![voter_id])));
 
         let err = service
             .wait_for_commit_quorum(None, commit_1)

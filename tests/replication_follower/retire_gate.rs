@@ -1,8 +1,9 @@
 //! Follower retirement admission over real daemons (`D-09`): a retirement
 //! commits once and is then held for the acknowledgement quorum, and
-//! operational health counts every degraded registration. The dead-voter skip
-//! and the configured voter population went with the hand-built election
-//! (ADR-0387 decisions 8 and 14).
+//! operational health counts every degraded registration when no control
+//! plane names the voters. The dead-voter skip went with the hand-built
+//! election (ADR-0387 decisions 8 and 14); the voter population is now the
+//! control plane's applied voters, proven in `replication_control_plane.rs`.
 // req: REP-003, REP-005, REP-006
 use super::support::*;
 use riffdb_client_rust::{CallMetadata, RiffDbClient, v1};

@@ -226,6 +226,52 @@ pub(crate) fn admission(
     )))
 }
 
+/// The running control plane, once started, whose applied state the data
+/// plane reads. Held weakly: the plane's own task owns it.
+static RUNNING: Mutex<Option<std::sync::Weak<ControlPlane>>> = Mutex::new(None);
+
+/// Reads the registration holds of the voter population: the voters, over
+/// every configuration, of the control plane's applied membership.
+pub(crate) type VoterPopulation =
+    Arc<dyn Fn() -> Vec<riffdb_storage_api::ReplicationSourceHoldIdV1> + Send + Sync>;
+
+/// The voter population replication health and quorum acknowledgement count
+/// over (ADR-0387 decision 8): `None` without a configured control plane,
+/// when every registration counts. With one, the registration holds its
+/// applied membership records for its voters; none until the plane runs, so
+/// a release that needs voter acknowledgements fails closed meanwhile. A
+/// voter whose record carries no hold, the primary itself, acknowledges
+/// nothing.
+pub(crate) fn voter_population() -> Option<VoterPopulation> {
+    SETTINGS.get()?;
+    Some(Arc::new(|| {
+        let plane = RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        plane.map_or_else(Vec::new, |plane| voter_holds(&plane.applied().membership))
+    }))
+}
+
+/// The registration holds `membership` records for its voters, in node-id
+/// order; bounded by the membership's member limit.
+fn voter_holds(
+    membership: &riffdb_storage_api::control_store::ControlMembershipV1,
+) -> Vec<riffdb_storage_api::ReplicationSourceHoldIdV1> {
+    let voters = membership
+        .configurations()
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    voters
+        .iter()
+        .filter_map(|voter| membership.members().get(voter)?.registration_hold)
+        .filter_map(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+        .collect()
+}
+
 /// Configures this process's control plane; only the first call takes effect.
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn install(settings: ControlPlaneSettings) -> bool {
@@ -342,6 +388,7 @@ async fn start(
             .ok()?,
     );
     plane.attach_frontier_source(Arc::new(HistoryFrontier { history, vote }));
+    *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
     lifecycle
         .install_control_plane(Arc::new(ControlPlaneEndpoint {
             plane: Arc::clone(&plane),
@@ -626,13 +673,26 @@ pub(crate) mod fixture {
         Some(bytes)
     }
 
-    /// Member `id`, whose certificate is valid for `node-<id>.example.com`.
-    fn member(id: ControlNodeIdV1, endpoint: &str) -> ControlMemberV1 {
+    /// Member `id`, whose certificate is valid for `node-<id>.example.com`,
+    /// recorded with the primary's registration hold for it, if any.
+    fn member(id: ControlNodeIdV1, endpoint: &str, hold: Option<[u8; 16]>) -> ControlMemberV1 {
         ControlMemberV1 {
             endpoint: endpoint.to_owned(),
             tls_identity: format!("node-{}.example.com", id.get()),
-            registration_hold: None,
+            registration_hold: hold,
         }
+    }
+
+    /// Parses one `id@endpoint` record, optionally followed by `#` and the
+    /// member's registration hold in 32 hex digits.
+    fn record(entry: &str) -> Option<(ControlNodeIdV1, ControlMemberV1)> {
+        let (id, rest) = entry.split_once('@')?;
+        let id = ControlNodeIdV1::new(id.parse().ok()?)?;
+        let (endpoint, hold) = match rest.split_once('#') {
+            Some((endpoint, hold)) => (endpoint, Some(hex(hold)?)),
+            None => (rest, None),
+        };
+        Some((id, member(id, endpoint, hold)))
     }
 
     /// Reads the fixture's control-plane settings from the environment:
@@ -644,12 +704,15 @@ pub(crate) mod fixture {
     /// - `RIFFDB_TEST_CONTROL_CERTIFICATE`, `RIFFDB_TEST_CONTROL_KEY`: the
     ///   node's member leaf, valid for `node-<id>.example.com`;
     /// - `RIFFDB_TEST_CONTROL_LISTEN`: the cluster listener's address;
+    /// - optionally, `RIFFDB_TEST_CONTROL_HOLD`: the primary's registration
+    ///   hold for this node in 32 hex digits, recorded in its member record;
     /// - on the seed node only, `RIFFDB_TEST_CONTROL_SEED`: the database id
     ///   in 32 hex digits, and `RIFFDB_TEST_CONTROL_MEMBERS`: comma-separated
-    ///   `id@endpoint`, its own first;
+    ///   `id@endpoint[#hold]`, its own first;
     /// - on any other node, `RIFFDB_TEST_CONTROL_INITIAL`: the `member add`
     ///   output it is started with, as `<cluster hex>;` followed by
-    ///   comma-separated `voter:id@endpoint` or `learner:id@endpoint`.
+    ///   comma-separated `voter:id@endpoint[#hold]` or
+    ///   `learner:id@endpoint[#hold]`.
     ///
     /// Returns `None` when a value is missing or malformed.
     fn settings(observe: fn(&str)) -> Option<ControlPlaneSettings> {
@@ -662,9 +725,7 @@ pub(crate) mod fixture {
         let mut seed = None;
         if let Some(database) = var("RIFFDB_TEST_CONTROL_SEED") {
             for entry in var("RIFFDB_TEST_CONTROL_MEMBERS")?.split(',').take(16) {
-                let (id, endpoint) = entry.split_once('@')?;
-                let id = ControlNodeIdV1::new(id.parse().ok()?)?;
-                members.push((id, member(id, endpoint)));
+                members.push(record(entry)?);
             }
             let (first, own) = members.first()?.clone();
             if first != me {
@@ -690,13 +751,17 @@ pub(crate) mod fixture {
             return None;
         }
         let listen: std::net::SocketAddr = var("RIFFDB_TEST_CONTROL_LISTEN")?.parse().ok()?;
+        let hold = match var("RIFFDB_TEST_CONTROL_HOLD") {
+            Some(text) => Some(hex(&text)?),
+            None => None,
+        };
         Some(ControlPlaneSettings {
             node_entropy,
             cluster_id,
             seed,
             initial,
             listen,
-            own: member(me, &format!("https://{listen}")),
+            own: member(me, &format!("https://{listen}"), hold),
             trust_root: PathBuf::from(var("RIFFDB_TEST_CONTROL_TRUST_ROOT")?),
             credential_file: PathBuf::from(var("RIFFDB_TEST_CONTROL_CREDENTIAL")?),
             certificate_chain: PathBuf::from(var("RIFFDB_TEST_CONTROL_CERTIFICATE")?),
@@ -714,15 +779,14 @@ pub(crate) mod fixture {
         })
     }
 
-    /// Parses `<cluster hex>;voter:id@endpoint,learner:id@endpoint,...`.
+    /// Parses `<cluster hex>;voter:id@endpoint[#hold],learner:...,...`.
     fn initial_membership(output: &str) -> Option<ControlInitialMembershipV1> {
         let (cluster, entries) = output.split_once(';')?;
         let mut voters = BTreeSet::new();
         let mut members = BTreeMap::new();
         for entry in entries.split(',').take(16) {
             let (role, entry) = entry.split_once(':')?;
-            let (id, endpoint) = entry.split_once('@')?;
-            let id = ControlNodeIdV1::new(id.parse().ok()?)?;
+            let (id, record) = record(entry)?;
             match role {
                 "voter" => {
                     voters.insert(id);
@@ -730,7 +794,7 @@ pub(crate) mod fixture {
                 "learner" => {}
                 _ => return None,
             }
-            members.insert(id, member(id, endpoint));
+            members.insert(id, record);
         }
         Some(ControlInitialMembershipV1 {
             cluster_id: ControlClusterIdV1::new(hex(cluster)?)?,

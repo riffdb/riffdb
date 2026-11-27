@@ -760,8 +760,9 @@ impl ProductionGraphBuilder {
                 ));
             }
         };
-        let configured_voter_ids = (!replication_quorum.voter_ids.is_empty())
-            .then(|| replication_quorum.voter_ids.clone());
+        // The voter population is the control plane's applied voters, when
+        // one is configured (ADR-0387 decision 8).
+        let configured_voter_ids = crate::control_plane_host::voter_population();
         // Admission and release bound to the control plane, when one is
         // configured, at the epoch the store writes at (ADR-0387 decision 5).
         let control_admission = crate::control_plane_host::admission(
