@@ -81,6 +81,8 @@ mod replication_follower_acknowledgement;
 pub mod replication_primary_admission;
 mod replication_primary_fence_evidence;
 pub mod replication_promotion;
+#[cfg(any(test, feature = "test-fixtures"))]
+mod reserved_catalogs;
 pub mod retention;
 pub mod saga;
 pub mod schema_binding;

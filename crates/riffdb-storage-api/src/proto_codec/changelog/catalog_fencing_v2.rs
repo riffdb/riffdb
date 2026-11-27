@@ -13,14 +13,14 @@ use super::super::{
 };
 use super::{decode_position, encode_position, history_from_wire, history_to_wire};
 use crate::{
-    AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, ChangelogLineageV3,
-    ChangelogTransactionSequence, EncodedPageItem, MAX_REPLICATION_PROMOTION_STEPS_V1,
-    PrimaryFenceSourceEvidenceV1, PromotionIncarnationFactReferenceV1,
-    ReplicationPrimaryAdmissionV1 as Admission, ReplicationPromotionFailureV1 as Failure,
-    ReplicationPromotionPhaseV1 as Phase, ReplicationPromotionReceiptV1 as Receipt,
-    ReplicationPromotionRequestV1 as Request, ReplicationPromotionSelectionV1 as Selection,
-    ReplicationPromotionStepV1 as Step, ReplicationSourceHoldIdV1,
-    StoredPrimaryFenceAdministrationV1 as Fence, StoredPromotionAdministrationV1 as Promotion,
+    AuthoritativeStateCatalogV3, ChangelogLineageV3, ChangelogTransactionSequence, EncodedPageItem,
+    MAX_REPLICATION_PROMOTION_STEPS_V1, PrimaryFenceSourceEvidenceV1,
+    PromotionIncarnationFactReferenceV1, ReplicationPrimaryAdmissionV1 as Admission,
+    ReplicationPromotionFailureV1 as Failure, ReplicationPromotionPhaseV1 as Phase,
+    ReplicationPromotionReceiptV1 as Receipt, ReplicationPromotionRequestV1 as Request,
+    ReplicationPromotionSelectionV1 as Selection, ReplicationPromotionStepV1 as Step,
+    ReplicationSourceHoldIdV1, StoredPrimaryFenceAdministrationV1 as Fence,
+    StoredPromotionAdministrationV1 as Promotion,
 };
 
 const ADMISSION_V2: &str = "riffdb.storage.v1.ReplicationPrimaryAdmissionV2";

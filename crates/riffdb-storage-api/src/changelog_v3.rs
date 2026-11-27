@@ -4,6 +4,21 @@
 //! coordinator remains the only owner of authoritative mutation and ordering.
 
 mod bootstrap;
+
+/// Whether this release reads `catalog`: only catalog V3 (ADR-0399). Tests and
+/// the `test-fixtures` feature also admit the reserved catalog V1 and V2
+/// identities so their frozen vectors still decode (VER-007); every
+/// production consumer refuses them independently.
+pub(crate) fn supported_catalog(catalog: [u8; 32]) -> bool {
+    if catalog == crate::AuthoritativeStateCatalogV3.digest() {
+        return true;
+    }
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if crate::reserved_catalogs::is_reserved(catalog) {
+        return true;
+    }
+    false
+}
 mod cursor;
 mod follower;
 mod follower_budget;

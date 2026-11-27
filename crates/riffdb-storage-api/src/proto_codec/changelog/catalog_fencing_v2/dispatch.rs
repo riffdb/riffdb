@@ -1,67 +1,53 @@
-//! Exact known-version dispatch; malformed known evidence never falls back.
+//! The production record writers and readers: catalog V3 revision 2 only.
+//! Revision-1 records belong to the reserved catalog V2 (ADR-0399, VER-007);
+//! no production path encodes or decodes them, and one met in a store is
+//! refused by the revision-2 decoder's exact record identity, never decoded.
 use super::{
-    Admission, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, CanonicalStoredEnvelopeV1,
-    DurableCodecError, DurableCodecErrorKind, EncodedPageItem, Fence, Promotion,
+    Admission, AuthoritativeStateCatalogV3, CanonicalStoredEnvelopeV1, DurableCodecError,
+    DurableCodecErrorKind, EncodedPageItem, Fence, Promotion,
     decode_primary_fence_administration_v2, decode_promotion_administration_v2,
     decode_replication_primary_admission_v2, encode_primary_fence_administration_v2,
     encode_promotion_administration_v2, encode_replication_primary_admission_v2,
 };
 
-/// Selects the exact catalog-owned fence writer, never a caller-supplied version.
+fn require_catalog_v3(digest: [u8; 32]) -> Result<(), DurableCodecError> {
+    if digest == AuthoritativeStateCatalogV3.digest() {
+        Ok(())
+    } else {
+        Err(DurableCodecError::new(
+            DurableCodecErrorKind::IncompatibleFormat,
+        ))
+    }
+}
+
+/// Writes the catalog V3 fence record, never a caller-supplied version.
 pub fn encode_primary_fence_administration(
     value: &Fence,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    match value.lineage().catalog_digest() {
-        digest if digest == AuthoritativeStateCatalogV2.digest() => {
-            super::super::encode_primary_fence_administration_v1(value)
-        }
-        digest if digest == AuthoritativeStateCatalogV3.digest() => {
-            encode_primary_fence_administration_v2(value)
-        }
-        _ => Err(DurableCodecError::new(
-            DurableCodecErrorKind::IncompatibleFormat,
-        )),
-    }
+    require_catalog_v3(value.lineage().catalog_digest())?;
+    encode_primary_fence_administration_v2(value)
 }
-/// Dispatches only on exact outer record identity; corrupt evidence never falls back.
+/// Reads only the catalog V3 fence record; any other identity is refused.
 pub fn decode_primary_fence_administration(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<Fence>, DurableCodecError> {
-    match super::super::decode_primary_fence_administration_v1(encoded) {
-        Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
-            decode_primary_fence_administration_v2(encoded)
-        }
-        result => result,
-    }
+    decode_primary_fence_administration_v2(encoded)
 }
-/// Selects admission encoding from its exact known lineage.
+/// Writes the catalog V3 admission record.
 pub fn encode_replication_primary_admission(
     value: &Admission,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
-    match value.lineage().catalog_digest() {
-        digest if digest == AuthoritativeStateCatalogV2.digest() => {
-            super::super::encode_replication_primary_admission_v1(value)
-        }
-        digest if digest == AuthoritativeStateCatalogV3.digest() => {
-            encode_replication_primary_admission_v2(value)
-        }
-        _ => Err(DurableCodecError::new(
-            DurableCodecErrorKind::IncompatibleFormat,
-        )),
-    }
+    require_catalog_v3(value.lineage().catalog_digest())?;
+    encode_replication_primary_admission_v2(value)
 }
-/// Reconstructs known admission versions without interpreting absent state as Active.
+/// Reads only the catalog V3 admission record without interpreting absent
+/// state as Active.
 pub fn decode_replication_primary_admission(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<Admission>, DurableCodecError> {
-    match super::super::decode_replication_primary_admission_v1(encoded) {
-        Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
-            decode_replication_primary_admission_v2(encoded)
-        }
-        result => result,
-    }
+    decode_replication_primary_admission_v2(encoded)
 }
-/// Selects promotion encoding from its immutable, checked published lineage.
+/// Writes the catalog V3 promotion record from its checked published lineage.
 pub fn encode_promotion_administration(
     value: &Promotion,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
@@ -69,26 +55,13 @@ pub fn encode_promotion_administration(
         .attempt()
         .selection()
         .ok_or_else(DurableCodecError::corrupt)?;
-    match selection.published_lineage().catalog_digest() {
-        digest if digest == AuthoritativeStateCatalogV2.digest() => {
-            super::super::encode_promotion_administration_v1(value)
-        }
-        digest if digest == AuthoritativeStateCatalogV3.digest() => {
-            encode_promotion_administration_v2(value)
-        }
-        _ => Err(DurableCodecError::new(
-            DurableCodecErrorKind::IncompatibleFormat,
-        )),
-    }
+    require_catalog_v3(selection.published_lineage().catalog_digest())?;
+    encode_promotion_administration_v2(value)
 }
-/// Reconstructs exact promotion versions; schema/checksum/semantic errors refuse.
+/// Reads only the catalog V3 promotion record; schema, checksum and semantic
+/// errors refuse.
 pub fn decode_promotion_administration(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<Promotion>, DurableCodecError> {
-    match super::super::decode_promotion_administration_v1(encoded) {
-        Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
-            decode_promotion_administration_v2(encoded)
-        }
-        result => result,
-    }
+    decode_promotion_administration_v2(encoded)
 }

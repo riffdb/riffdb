@@ -242,10 +242,9 @@ fn a_retirement_binds_exactly_its_control_row_and_its_position() {
 }
 
 #[test]
-fn a_catalog_v2_promotion_is_retired_only_under_its_catalog_v3_lineage() {
-    // ADR-0384 decision 12: the offline conversion retires an earlier-release
-    // promotion at the tail after the cut, under the V3 lineage that differs
-    // from the control row's only in the catalog digest.
+fn a_catalog_v2_promotion_is_never_retired_or_stored() {
+    // ADR-0399 removed ADR-0384's conversion: a promotion committed on the
+    // reserved catalog V2 is neither stored nor retired, under any lineage.
     let control = Administration::new(
         pending(),
         Timestamp::new(1235, 0).unwrap(),
@@ -253,51 +252,36 @@ fn a_catalog_v2_promotion_is_retired_only_under_its_catalog_v3_lineage() {
     )
     .unwrap();
     let v2 = control.attempt().selection().unwrap().published_lineage();
-    let stored = encode_control(&control).unwrap();
-    let retirement = Retirement::for_control(
-        &control,
-        stored.as_bytes(),
-        observed(&control),
-        Evidence::AbsentAccepted,
-    )
-    .unwrap();
     assert_eq!(
-        retirement.lineage().catalog_digest(),
-        AuthoritativeStateCatalogV3.digest()
+        v2.catalog_digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
     );
-    assert_eq!(retirement.lineage().database_id(), v2.database_id());
-    assert_eq!(
-        retirement.lineage().history_incarnation(),
-        v2.history_incarnation()
+    assert!(encode_control(&control).is_err());
+    assert!(Retirement::lineage_for_control(&control).is_err());
+    assert!(
+        Retirement::for_control(&control, &[], observed(&control), Evidence::AbsentAccepted)
+            .is_err()
     );
-    assert_eq!(
-        retirement.lineage().leadership_epoch(),
-        v2.leadership_epoch()
-    );
-    assert!(retirement.retires(&control, stored.as_bytes()));
 
     // No retirement exists on catalog V2 (ADR-0379 decision 1).
+    let native = self::retirement(Evidence::Joined);
     assert!(
         Retirement::from_canonical_parts(
-            retirement.administration_sequence(),
+            native.administration_sequence(),
             v2,
-            retirement.observed(),
-            retirement.control_sequence(),
-            *retirement.control_record_sha256(),
-            retirement.operation_id(),
-            retirement.request_id(),
-            retirement.timestamp(),
-            retirement.receipt_evidence(),
+            native.observed(),
+            native.control_sequence(),
+            *native.control_record_sha256(),
+            native.operation_id(),
+            native.request_id(),
+            native.timestamp(),
+            native.receipt_evidence(),
         )
         .is_err()
     );
     let mut value = wire_record();
     value.catalog_digest = v2.catalog_digest().to_vec();
     assert!(decode(&raw(value.encode_to_vec())).is_err());
-
-    // Another lineage never retires this control row.
-    let native = self::retirement(Evidence::Joined);
-    assert!(!native.retires(&control, stored.as_bytes()));
 }
 
 #[test]

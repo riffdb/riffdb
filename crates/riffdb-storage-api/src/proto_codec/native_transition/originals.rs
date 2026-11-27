@@ -41,6 +41,9 @@ fn registry_context(
 pub(super) fn validate_catalog_originals(
     value: &NativeCatalogTransitionV1,
 ) -> Result<(), DurableCodecError> {
+    #[cfg(not(any(test, feature = "test-fixtures")))]
+    let _ = value;
+    #[cfg(any(test, feature = "test-fixtures"))]
     if let NativeCatalogTransitionOriginV1::V2ToV3 {
         predecessor_history,
         original_registry,

@@ -1,10 +1,14 @@
 //! Closed ADR-0318 origin/cut facts. These structural values neither acquire
 //! offline custody nor prove an Empty/Active predecessor or exact mutation set.
 
+#[cfg(any(test, feature = "test-fixtures"))]
 use crate::{
-    AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, AuthoritativeTransactionBindingV3,
-    ChangelogHistoryStateV3, NativeLegacyControlsCommitmentV1, NativeTransitionEnvelopeBytesV1,
-    ProjectionCheckpointOrdinalAllocatorV1, ReplicationPrimaryAdmissionV1, StorageValueError,
+    AuthoritativeStateCatalogV2, ChangelogHistoryStateV3, NativeLegacyControlsCommitmentV1,
+    NativeTransitionEnvelopeBytesV1, ReplicationPrimaryAdmissionV1,
+};
+use crate::{
+    AuthoritativeStateCatalogV3, AuthoritativeTransactionBindingV3,
+    ProjectionCheckpointOrdinalAllocatorV1, StorageValueError,
 };
 use riffdb_types::{AdministrationSequence, DatabaseId, SchemaHash};
 
@@ -14,6 +18,8 @@ pub enum NativeCatalogTransitionOriginV1 {
     /// Native initialization must separately prove exclusive Empty custody.
     FreshV3,
     /// One ordinary same-incarnation V2 cut, preserving predecessor bytes.
+    /// Catalog V2 is reserved (ADR-0399): only tests decode this frozen origin.
+    #[cfg(any(test, feature = "test-fixtures"))]
     V2ToV3 {
         /// Complete fixed-V2 history immediately before the cut.
         predecessor_history: Box<ChangelogHistoryStateV3>,
@@ -85,6 +91,7 @@ impl NativeCatalogTransitionV1 {
                     return Err(StorageValueError::IdentityMismatch);
                 }
             }
+            #[cfg(any(test, feature = "test-fixtures"))]
             NativeCatalogTransitionOriginV1::V2ToV3 {
                 predecessor_history,
                 ..
@@ -110,6 +117,7 @@ impl NativeCatalogTransitionV1 {
     /// Checks a separately canonical-decoded original ActiveV1 against the stored
     /// predecessor. The codec additionally binds these exact envelope bytes.
     /// This consistency check does not supply an offline owner or write permit.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn validate_original_active(
         &self,
         original: &ReplicationPrimaryAdmissionV1,
@@ -148,8 +156,11 @@ impl riffdb_types::InspectOwnedCapacityV1 for NativeCatalogTransitionOriginV1 {
         &self,
         inspection: &mut riffdb_types::OwnedCapacityInspectionV1,
     ) -> Result<(), riffdb_types::OwnedCapacityInspectionErrorV1> {
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        let _ = inspection;
         match self {
             Self::FreshV3 => Ok(()),
+            #[cfg(any(test, feature = "test-fixtures"))]
             Self::V2ToV3 {
                 predecessor_history,
                 original_registry,

@@ -20,8 +20,8 @@ pub trait ReplicationPrimaryAdmissionReadPort {
 }
 
 use crate::{
-    AuditPrincipalV1, AuthoritativeStateCatalogV2, ChangelogHistoryPointV3, ChangelogLineageV3,
-    ChangelogTransactionSequence, StorageValueError,
+    AuditPrincipalV1, ChangelogHistoryPointV3, ChangelogLineageV3, ChangelogTransactionSequence,
+    StorageValueError,
 };
 use riffdb_types::{
     AdministrationSequence, ApprovalId, CommitSequence, ReplicationFenceOperationId,
@@ -49,7 +49,8 @@ pub struct StoredPrimaryFenceAdministrationV1 {
 impl StoredPrimaryFenceAdministrationV1 {
     /// Constructs catalog-bound V3 evidence through the same semantic owner.
     /// This exact lineage is a value, never source or mutation authority. The
-    /// historical constructor and every V1 decoder retain fixed V2 semantics.
+    /// revision-1 constructor and decoder keep the reserved catalog V2's fixed
+    /// semantics and exist only for its frozen vectors (ADR-0399).
     #[allow(clippy::too_many_arguments)]
     pub fn new_catalog_bound(
         lineage: ChangelogLineageV3,
@@ -70,7 +71,8 @@ impl StoredPrimaryFenceAdministrationV1 {
         {
             return Err(StorageValueError::IdentityMismatch);
         }
-        let mut value = Self::new(
+        Self::checked(
+            lineage,
             administration_sequence,
             timestamp,
             operation_id,
@@ -80,9 +82,7 @@ impl StoredPrimaryFenceAdministrationV1 {
             target,
             generation,
             observed,
-        )?;
-        value.lineage = lineage;
-        Ok(value)
+        )
     }
 
     /// Binds a service-success link to this exact original fence authority.
@@ -106,7 +106,42 @@ impl StoredPrimaryFenceAdministrationV1 {
     /// Checks sequence shape, preserving the exact drained application head.
     /// Retries return the original value, including its original invocation.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn new(
+        administration_sequence: AdministrationSequence,
+        timestamp: Timestamp,
+        operation_id: ReplicationFenceOperationId,
+        request_id: RequestId,
+        principal: AuditPrincipalV1,
+        approval_id: Option<ApprovalId>,
+        target: ReplicationFollowerAuditTargetV1,
+        generation: ChangelogTransactionSequence,
+        observed: ChangelogHistoryPointV3,
+    ) -> Result<Self, StorageValueError> {
+        let lineage = ChangelogLineageV3::new_with_catalog(
+            target.database_id(),
+            target.history_incarnation(),
+            target.leadership_epoch(),
+            crate::AuthoritativeStateCatalogV2.digest(),
+        )
+        .map_err(|_| StorageValueError::IdentityMismatch)?;
+        Self::checked(
+            lineage,
+            administration_sequence,
+            timestamp,
+            operation_id,
+            request_id,
+            principal,
+            approval_id,
+            target,
+            generation,
+            observed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checked(
+        lineage: ChangelogLineageV3,
         administration_sequence: AdministrationSequence,
         timestamp: Timestamp,
         operation_id: ReplicationFenceOperationId,
@@ -131,13 +166,6 @@ impl StoredPrimaryFenceAdministrationV1 {
         {
             return Err(StorageValueError::IdentityMismatch);
         }
-        let lineage = ChangelogLineageV3::new_with_catalog(
-            target.database_id(),
-            target.history_incarnation(),
-            target.leadership_epoch(),
-            AuthoritativeStateCatalogV2.digest(),
-        )
-        .map_err(|_| StorageValueError::IdentityMismatch)?;
         Ok(Self {
             administration_sequence,
             timestamp,
@@ -237,8 +265,9 @@ impl ReplicationPrimaryAdmissionV1 {
 
     /// Reconstructs explicit Active evidence. Only a validated atomic initial
     /// activation or promotion may install it; source opens may never infer it.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn active(lineage: ChangelogLineageV3) -> Result<Self, StorageValueError> {
-        if lineage.catalog_digest() != AuthoritativeStateCatalogV2.digest() {
+        if lineage.catalog_digest() != crate::AuthoritativeStateCatalogV2.digest() {
             return Err(StorageValueError::IdentityMismatch);
         }
         Ok(Self(State::Active(lineage)))

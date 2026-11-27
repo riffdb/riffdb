@@ -3,11 +3,13 @@
 use riffdb_proto::storage::v1 as wire;
 use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId, DualFrontier};
 
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::{AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2};
 use crate::{
-    AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
-    ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-    ChangelogTransactionSequence, EncodedPageItem, LeadershipEpochV1, ReplicationFollowerStateV3,
-    ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+    AuthoritativeStateCatalogV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3,
+    ChangelogLineageV3, ChangelogTransactionSequence, EncodedPageItem, LeadershipEpochV1,
+    ReplicationFollowerStateV3, ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1,
+    ReplicationSourceHoldV1,
 };
 
 use super::{
@@ -15,7 +17,9 @@ use super::{
     encode_message, fixed, require,
 };
 
+#[cfg(any(test, feature = "test-fixtures"))]
 const CATALOG: &str = "riffdb.storage.v1.StoredAuthoritativeStateCatalogV1";
+#[cfg(any(test, feature = "test-fixtures"))]
 const CATALOG_V2: &str = "riffdb.storage.v1.StoredAuthoritativeStateCatalogV2";
 const LEADERSHIP: &str = "riffdb.storage.v1.StoredLeadershipEpochV1";
 const HISTORY: &str = "riffdb.storage.v1.StoredChangelogHistoryStateV3";
@@ -76,9 +80,13 @@ fn source_hold_from_wire(
     ))
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 mod primary_admission;
+#[cfg(any(test, feature = "test-fixtures"))]
 pub use primary_admission::*;
+#[cfg(any(test, feature = "test-fixtures"))]
 mod promotion;
+#[cfg(any(test, feature = "test-fixtures"))]
 pub use promotion::*;
 mod promotion_retirement;
 pub use promotion_retirement::*;
@@ -89,6 +97,7 @@ mod source_hold_v2;
 pub use source_hold_v2::*;
 
 /// Encodes only the storage owner's closed catalog; there is no caller-selected inventory.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn encode_authoritative_state_catalog_v1(
     catalog: AuthoritativeStateCatalogV1,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
@@ -101,6 +110,7 @@ pub fn encode_authoritative_state_catalog_v1(
 }
 
 /// Refuses foreign catalogs without exposing their digest or accepting partial authority.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn decode_authoritative_state_catalog_v1(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<AuthoritativeStateCatalogV1>, DurableCodecError> {
@@ -116,6 +126,7 @@ pub fn decode_authoritative_state_catalog_v1(
 }
 
 /// Encodes the distinct fencing inventory; this cannot activate a source or infer admission state.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn encode_authoritative_state_catalog_v2(
     catalog: AuthoritativeStateCatalogV2,
 ) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
@@ -128,6 +139,7 @@ pub fn encode_authoritative_state_catalog_v2(
 }
 
 /// Refuses foreign catalogs without exposing their digest or accepting partial authority.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub fn decode_authoritative_state_catalog_v2(
     encoded: &[u8],
 ) -> Result<EncodedPageItem<AuthoritativeStateCatalogV2>, DurableCodecError> {
@@ -193,10 +205,7 @@ fn decode_lineage(
     catalog: Vec<u8>,
 ) -> Result<ChangelogLineageV3, DurableCodecError> {
     let digest: [u8; 32] = fixed(catalog)?;
-    if digest != AuthoritativeStateCatalogV1.digest()
-        && digest != AuthoritativeStateCatalogV2.digest()
-        && digest != AuthoritativeStateCatalogV3.digest()
-    {
+    if !crate::changelog_v3::supported_catalog(digest) {
         return Err(DurableCodecError::new(
             DurableCodecErrorKind::IncompatibleFormat,
         ));
@@ -345,4 +354,5 @@ pub fn decode_authoritative_state_catalog_v3(
     )
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 pub(super) use primary_admission::admission_from_wire_v1;

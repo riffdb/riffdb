@@ -7,9 +7,6 @@ use super::{
     AuthoritativeTransactionV3, ChangelogTransactionAllocator, ChangelogTransactionSequence,
     ChangelogV3Error, LeadershipEpochV1,
 };
-use crate::{
-    AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
-};
 
 /// Exact lineage fence and checked catalog binding; neither grants source authority.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -21,7 +18,10 @@ pub struct ChangelogLineageV3 {
 }
 
 impl ChangelogLineageV3 {
-    /// Reconstructs the nonzero fences, without granting activation or leadership.
+    /// Reconstructs the nonzero fences under the reserved catalog V1, the
+    /// identity the frozen vectors were built with (VER-007). Only tests use
+    /// it: production names its catalog through [`Self::new_with_catalog`].
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn new(
         database_id: DatabaseId,
         history_incarnation: u64,
@@ -31,23 +31,20 @@ impl ChangelogLineageV3 {
             database_id,
             history_incarnation,
             leadership_epoch,
-            AuthoritativeStateCatalogV1.digest(),
+            crate::AuthoritativeStateCatalogV1.digest(),
         )
     }
     /// Reconstructs one explicitly selected, supported catalog. Callers must
-    /// obtain this identity from validated durable or authenticated peer evidence;
-    /// selecting V2 never upgrades V1 authority or implies Active admission.
+    /// obtain this identity from validated durable or authenticated peer evidence.
+    /// Only catalog V3 is supported; the reserved catalog V1 and V2 identities
+    /// are refused (ADR-0399) except where tests decode their frozen vectors.
     pub fn new_with_catalog(
         database_id: DatabaseId,
         history_incarnation: u64,
         leadership_epoch: LeadershipEpochV1,
         catalog_digest: [u8; 32],
     ) -> Result<Self, ChangelogV3Error> {
-        if history_incarnation == 0
-            || (catalog_digest != AuthoritativeStateCatalogV1.digest()
-                && catalog_digest != AuthoritativeStateCatalogV2.digest()
-                && catalog_digest != AuthoritativeStateCatalogV3.digest())
-        {
+        if history_incarnation == 0 || !super::supported_catalog(catalog_digest) {
             return Err(ChangelogV3Error::InvalidEncoding);
         }
         Ok(Self {

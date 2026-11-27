@@ -38,30 +38,77 @@ fn fence(
     administration: u64,
     hold: u8,
 ) -> Result<Fence, riffdb_storage_api::StorageValueError> {
-    let source = lineage(2, 3);
-    Fence::new(
-        AdministrationSequence::new(administration).unwrap(),
-        Timestamp::new(1_700_000_000, 123).unwrap(),
-        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1_700_000_000_000, [2; 10])
-            .unwrap(),
-        RequestId::from_unix_milliseconds_and_random(1_700_000_000_000, [3; 10]).unwrap(),
-        AuditPrincipalV1::new(
-            ActorId::new("operator").unwrap(),
-            ActorKind::Human,
-            CapabilityId::from_unix_milliseconds_and_random(1_700_000_000_000, [4; 10]).unwrap(),
-            NonZeroU64::new(1).unwrap(),
-        ),
-        None,
-        ReplicationFollowerAuditTargetV1::new(
-            source.database_id(),
-            source.history_incarnation(),
-            source.leadership_epoch(),
-            ReplicationSourceHoldIdV1::new([hold; 16]).unwrap(),
-        )
-        .unwrap(),
-        Sequence::new(generation).unwrap(),
-        observed,
+    fence_under(lineage(2, 3), observed, generation, administration, hold)
+}
+// The same fence under the only catalog a production binary reads.
+fn fence_v3(
+    observed: Point,
+    generation: u64,
+    administration: u64,
+    hold: u8,
+) -> Result<Fence, riffdb_storage_api::StorageValueError> {
+    let source = Lineage::new_with_catalog(
+        DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap(),
+        2,
+        LeadershipEpochV1::new(3).unwrap(),
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
     )
+    .unwrap();
+    fence_under(source, observed, generation, administration, hold)
+}
+fn fence_under(
+    source: Lineage,
+    observed: Point,
+    generation: u64,
+    administration: u64,
+    hold: u8,
+) -> Result<Fence, riffdb_storage_api::StorageValueError> {
+    let administration = AdministrationSequence::new(administration).unwrap();
+    let timestamp = Timestamp::new(1_700_000_000, 123).unwrap();
+    let operation =
+        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1_700_000_000_000, [2; 10])
+            .unwrap();
+    let request = RequestId::from_unix_milliseconds_and_random(1_700_000_000_000, [3; 10]).unwrap();
+    let principal = AuditPrincipalV1::new(
+        ActorId::new("operator").unwrap(),
+        ActorKind::Human,
+        CapabilityId::from_unix_milliseconds_and_random(1_700_000_000_000, [4; 10]).unwrap(),
+        NonZeroU64::new(1).unwrap(),
+    );
+    let target = ReplicationFollowerAuditTargetV1::new(
+        source.database_id(),
+        source.history_incarnation(),
+        source.leadership_epoch(),
+        ReplicationSourceHoldIdV1::new([hold; 16]).unwrap(),
+    )
+    .unwrap();
+    let generation = Sequence::new(generation).unwrap();
+    if source.catalog_digest() == riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
+        Fence::new_catalog_bound(
+            source,
+            administration,
+            timestamp,
+            operation,
+            request,
+            principal,
+            None,
+            target,
+            generation,
+            observed,
+        )
+    } else {
+        Fence::new(
+            administration,
+            timestamp,
+            operation,
+            request,
+            principal,
+            None,
+            target,
+            generation,
+            observed,
+        )
+    }
 }
 
 #[test]

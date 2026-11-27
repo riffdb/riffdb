@@ -41,7 +41,7 @@ fn source_evidence_rpo_uses_only_checked_application_sequences() {
 }
 
 #[test]
-fn source_evidence_carriage_preserves_frozen_fence_bytes_and_checks_component_consistency() {
+fn source_evidence_carriage_refuses_frozen_fence_bytes_and_checks_component_consistency() {
     fn fixture(name: &str) -> Vec<u8> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/replication/primary-fence-v1.hex");
@@ -55,12 +55,24 @@ fn source_evidence_carriage_preserves_frozen_fence_bytes_and_checks_component_co
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
     }
-    let record = fixture("receipt");
     let applied = point(8, 3, 2);
     let anchor = point(1, 0, 0);
     let tail = point(10, 5, 3);
+    // The frozen revision-1 receipt names reserved catalog V2: it stays a
+    // registered vector, and production refuses it (ADR-0399).
+    let frozen = fixture("receipt");
+    assert!(Evidence::from_fence_record(&frozen, applied, anchor, tail, anchor).is_err());
+    let expected = fence_v3(point(9, 5, 2), 4, 3, 7).unwrap();
+    let record = Evidence::new(
+        expected.clone(),
+        applied,
+        History::new(expected.lineage(), anchor, tail, anchor).unwrap(),
+    )
+    .unwrap()
+    .encode_fence_record()
+    .unwrap();
     let decoded = Evidence::from_fence_record(&record, applied, anchor, tail, anchor).unwrap();
-    assert_eq!(decoded.fence(), &fence(point(9, 5, 2), 4, 3, 7).unwrap());
+    assert_eq!(decoded.fence(), &expected);
     assert_eq!(decoded.applied(), applied);
     assert_eq!(decoded.application_rpo(), 2);
     assert_eq!(decoded.encode_fence_record().unwrap(), record);

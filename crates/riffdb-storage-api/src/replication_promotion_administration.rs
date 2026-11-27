@@ -61,9 +61,9 @@ pub struct StoredPromotionAdministrationV1 {
 }
 
 impl StoredPromotionAdministrationV1 {
-    /// Derives the closed assignment from the checked selection catalog: V2
-    /// keeps start/control/success; V3 additionally reserves inheritance first
-    /// for a promotion that mints an incarnation. A V3 lossless switchover
+    /// Derives the closed assignment from the checked selection catalog: only
+    /// catalog V3 is written (ADR-0399); it reserves inheritance first for a
+    /// promotion that mints an incarnation. A V3 lossless switchover
     /// needs the reference to its incarnation's minting fact, which only the
     /// native owner derives, so it is refused here (ADR-0395 decision 3).
     /// Callers cannot select counters, RPO, incarnation or epoch; the native
@@ -87,9 +87,28 @@ impl StoredPromotionAdministrationV1 {
         if catalog == crate::AuthoritativeStateCatalogV3.digest() {
             return Self::new_catalog_bound(attempt, timestamp, ingress, None);
         }
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        {
+            let _ = catalog;
+            Err(StorageValueError::IdentityMismatch)
+        }
+        #[cfg(any(test, feature = "test-fixtures"))]
+        Self::new_reserved_catalog_v2(attempt, timestamp, ingress, catalog)
+    }
+
+    /// The frozen catalog V2 assignment (start, control, success). Catalog V2
+    /// is reserved (ADR-0399): only tests construct this revision-1 record.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    fn new_reserved_catalog_v2(
+        attempt: ReplicationPromotionReceiptV1,
+        timestamp: Timestamp,
+        ingress: ServiceIngressKindV1,
+        catalog: [u8; 32],
+    ) -> Result<Self, StorageValueError> {
         if catalog != crate::AuthoritativeStateCatalogV2.digest() {
             return Err(StorageValueError::IdentityMismatch);
         }
+        let selection = attempt.selection().ok_or(StorageValueError::InvalidShape)?;
         let applied = selection.applied().frontier();
         let first = match applied.administration() {
             Some(previous) => previous

@@ -2,8 +2,8 @@ use riffdb_types::{DatabaseId, DualFrontier};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2,
-    AuthoritativeStateCatalogV3, MAX_CHANGELOG_FRAME_BYTES, MAX_STAGED_COMMANDS,
+    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV3, MAX_CHANGELOG_FRAME_BYTES,
+    MAX_STAGED_COMMANDS,
 };
 
 use super::receipt_codec::ReceiptReader;
@@ -14,6 +14,7 @@ const FOOTER_MAGIC: &[u8; 8] = b"RDBCLE03";
 // The catalog digest discriminates the counter table. Never grow the original
 // header when the accepted attribution set gains a successor member.
 const ORIGINAL_SOURCE_COUNT: usize = 33;
+#[cfg(any(test, feature = "test-fixtures"))]
 const FENCING_SOURCE_COUNT: usize = 34;
 // ADR-0384 decision 3: catalog V3 admits attribution 36 (PromotionRetirement),
 // so its header is 166 + 4 * 36 bytes. No V3 frame shipped before this width;
@@ -28,15 +29,16 @@ pub(super) const FIXED_FRAME_BYTES: usize = HEADER_BYTES + FOOTER_BYTES;
 pub(super) const MAX_RECEIPT_BYTES: usize = MAX_CHANGELOG_FRAME_BYTES - FIXED_FRAME_BYTES - 4;
 
 fn catalog_source_count(catalog: [u8; 32]) -> Result<usize, ChangelogV3Error> {
-    if catalog == AuthoritativeStateCatalogV1.digest() {
-        Ok(ORIGINAL_SOURCE_COUNT)
-    } else if catalog == AuthoritativeStateCatalogV2.digest() {
-        Ok(FENCING_SOURCE_COUNT)
-    } else if catalog == AuthoritativeStateCatalogV3.digest() {
-        Ok(SOURCE_COUNT)
-    } else {
-        Err(ChangelogV3Error::InvalidEncoding)
+    if catalog == AuthoritativeStateCatalogV3.digest() {
+        return Ok(SOURCE_COUNT);
     }
+    #[cfg(any(test, feature = "test-fixtures"))]
+    if let Some(count) =
+        crate::reserved_catalogs::source_count(catalog, ORIGINAL_SOURCE_COUNT, FENCING_SOURCE_COUNT)
+    {
+        return Ok(count);
+    }
+    Err(ChangelogV3Error::InvalidEncoding)
 }
 
 pub(super) fn validate_receipt_catalog(
@@ -56,18 +58,14 @@ pub(super) fn validate_namespace_catalog(
     namespace: AuthoritativeNamespaceV3,
     catalog: [u8; 32],
 ) -> Result<(), ChangelogV3Error> {
-    let selected = if catalog == AuthoritativeStateCatalogV1.digest() {
-        AuthoritativeStateCatalogV1
-            .by_tag(namespace.tag())
-            .map(Into::into)
-    } else if catalog == AuthoritativeStateCatalogV2.digest() {
-        AuthoritativeStateCatalogV2
-            .by_tag(namespace.tag())
-            .map(Into::into)
-    } else if catalog == AuthoritativeStateCatalogV3.digest() {
+    let selected = if catalog == AuthoritativeStateCatalogV3.digest() {
         AuthoritativeStateCatalogV3.by_tag(namespace.tag())
     } else {
-        return Err(ChangelogV3Error::InvalidEncoding);
+        #[cfg(any(test, feature = "test-fixtures"))]
+        let reserved = crate::reserved_catalogs::namespace(catalog, namespace.tag());
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        let reserved = None;
+        reserved.ok_or(ChangelogV3Error::InvalidEncoding)?
     };
     if selected == Some(namespace) {
         Ok(())
@@ -593,7 +591,8 @@ impl std::fmt::Debug for ChangelogFrameV3 {
 mod projection_source_catalog_tests {
     use super::*;
     use crate::{
-        AuthoritativeMutationV3, AuthoritativeNamespaceV1, AuthoritativeStateCatalogV3,
+        AuthoritativeMutationV3, AuthoritativeNamespaceV1, AuthoritativeStateCatalogV1,
+        AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
         AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
         ChangelogLineageV3, ChangelogTransactionSequence,
     };

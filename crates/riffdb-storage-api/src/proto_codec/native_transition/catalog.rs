@@ -5,22 +5,25 @@ use super::*;
 pub(super) fn catalog_to_wire(
     value: &NativeCatalogTransitionV1,
 ) -> Result<wire::StoredAuthoritativeCatalogTransitionV1, DurableCodecError> {
-    use wire::stored_authoritative_catalog_transition_v1::{Origin, V2ToV3};
+    use wire::stored_authoritative_catalog_transition_v1::Origin;
     validate_catalog_originals(value)?;
     let parts = value.parts();
     let origin = match &parts.origin {
         NativeCatalogTransitionOriginV1::FreshV3 => Origin::FreshV3(wire::UnitV1 {}),
+        #[cfg(any(test, feature = "test-fixtures"))]
         NativeCatalogTransitionOriginV1::V2ToV3 {
             predecessor_history,
             original_registry,
             original_active_admission,
             legacy_controls,
-        } => Origin::V2ToV3(Box::new(V2ToV3 {
-            predecessor_history: Some(history_to_wire(**predecessor_history)),
-            original_registry_envelope: original_registry.as_bytes().to_vec(),
-            original_active_admission_envelope: original_active_admission.as_bytes().to_vec(),
-            legacy_controls_commitment: legacy_controls.as_bytes().to_vec(),
-        })),
+        } => Origin::V2ToV3(Box::new(
+            wire::stored_authoritative_catalog_transition_v1::V2ToV3 {
+                predecessor_history: Some(history_to_wire(**predecessor_history)),
+                original_registry_envelope: original_registry.as_bytes().to_vec(),
+                original_active_admission_envelope: original_active_admission.as_bytes().to_vec(),
+                legacy_controls_commitment: legacy_controls.as_bytes().to_vec(),
+            },
+        )),
     };
     Ok(wire::StoredAuthoritativeCatalogTransitionV1 {
         database_id: parts.database_id.as_bytes().to_vec(),
@@ -39,6 +42,15 @@ fn catalog_from_wire(
     use wire::stored_authoritative_catalog_transition_v1::Origin;
     let origin = match require(value.origin)? {
         Origin::FreshV3(_) => NativeCatalogTransitionOriginV1::FreshV3,
+        // A converted store's origin names the reserved catalog V2
+        // (ADR-0399); no production binary decodes it.
+        #[cfg(not(any(test, feature = "test-fixtures")))]
+        Origin::V2ToV3(_) => {
+            return Err(DurableCodecError::new(
+                DurableCodecErrorKind::IncompatibleFormat,
+            ));
+        }
+        #[cfg(any(test, feature = "test-fixtures"))]
         Origin::V2ToV3(value) => NativeCatalogTransitionOriginV1::V2ToV3 {
             predecessor_history: Box::new(history_from_wire(require(value.predecessor_history)?)?),
             original_registry: original_bytes(value.original_registry_envelope)?,

@@ -138,6 +138,8 @@ pub(super) fn catalog_semantic_history_box_work_bound() -> Result<u64, DurableCo
 pub(super) fn catalog_encode_work_bound(
     value: &NativeCatalogTransitionV1,
 ) -> Result<u64, DurableCodecError> {
+    #[cfg(not(any(test, feature = "test-fixtures")))]
+    let _ = value;
     let mut total = base::<wire::StoredAuthoritativeCatalogTransitionV1>(CATALOG_CAP)?;
     // The separately settled input DTO remains charged by its actual ledger.
     // Wire database, catalog and registry digest, then publication's two Vecs.
@@ -145,6 +147,7 @@ pub(super) fn catalog_encode_work_bound(
         buffer(&mut total, bytes)?;
     }
     publication(&mut total)?;
+    #[cfg(any(test, feature = "test-fixtures"))]
     if let NativeCatalogTransitionOriginV1::V2ToV3 {
         original_registry,
         original_active_admission,

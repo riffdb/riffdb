@@ -1,5 +1,6 @@
 // req: REP-005, STO-012, REC-001
 use super::*;
+use crate::AuthoritativeStateCatalogV2;
 
 #[test]
 fn catalog_v3_admission_and_fence_roundtrip_without_v1_reinterpretation() {
@@ -84,7 +85,10 @@ fn catalog_v3_promotion_roundtrip_preserves_rpo_and_exact_successors() {
 }
 
 #[test]
-fn current_dispatch_preserves_exact_version_one_bytes_and_meaning() {
+// The frozen revision-1 records stay decodable by their registered test
+// codecs (VER-007), but the current dispatch refuses them in both
+// directions: no production reader dispatches a reserved catalog (ADR-0399).
+fn current_dispatch_refuses_frozen_version_one_records() {
     let (request, _, source) = evidence(2, 7, false);
     let current = source.fence();
     let legacy_fence = Fence::new(
@@ -107,17 +111,13 @@ fn current_dispatch_preserves_exact_version_one_bytes_and_meaning() {
     let old_fence =
         super::super::super::encode_primary_fence_administration_v1(&legacy_fence).unwrap();
     assert_eq!(
-        encode_primary_fence_administration(&legacy_fence)
-            .unwrap()
-            .as_bytes(),
-        old_fence.as_bytes()
-    );
-    assert_eq!(
-        decode_primary_fence_administration(old_fence.as_bytes())
+        super::super::super::decode_primary_fence_administration_v1(old_fence.as_bytes())
             .unwrap()
             .value(),
         &legacy_fence
     );
+    assert!(encode_primary_fence_administration(&legacy_fence).is_err());
+    assert!(decode_primary_fence_administration(old_fence.as_bytes()).is_err());
     assert!(encode_primary_fence_administration_v2(&legacy_fence).is_err());
     for admission in [
         Admission::active(legacy).unwrap(),
@@ -125,17 +125,13 @@ fn current_dispatch_preserves_exact_version_one_bytes_and_meaning() {
     ] {
         let old = super::super::super::encode_replication_primary_admission_v1(&admission).unwrap();
         assert_eq!(
-            encode_replication_primary_admission(&admission)
-                .unwrap()
-                .as_bytes(),
-            old.as_bytes()
-        );
-        assert_eq!(
-            decode_replication_primary_admission(old.as_bytes())
+            super::super::super::decode_replication_primary_admission_v1(old.as_bytes())
                 .unwrap()
                 .value(),
             &admission
         );
+        assert!(encode_replication_primary_admission(&admission).is_err());
+        assert!(decode_replication_primary_admission(old.as_bytes()).is_err());
         assert!(encode_replication_primary_admission_v2(&admission).is_err());
     }
     let history = source.source_history();
@@ -174,16 +170,12 @@ fn current_dispatch_preserves_exact_version_one_bytes_and_meaning() {
         Promotion::new(attempt, current.timestamp(), ServiceIngressKindV1::Grpc).unwrap();
     let old = super::super::super::encode_promotion_administration_v1(&promotion).unwrap();
     assert_eq!(
-        encode_promotion_administration(&promotion)
-            .unwrap()
-            .as_bytes(),
-        old.as_bytes()
-    );
-    assert_eq!(
-        decode_promotion_administration(old.as_bytes())
+        super::super::super::decode_promotion_administration_v1(old.as_bytes())
             .unwrap()
             .value(),
         &promotion
     );
+    assert!(encode_promotion_administration(&promotion).is_err());
+    assert!(decode_promotion_administration(old.as_bytes()).is_err());
     assert!(encode_promotion_administration_v2(&promotion).is_err());
 }

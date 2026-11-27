@@ -175,6 +175,15 @@ impl AuthoritativeStateCatalogV3 {
         })
     }
 
+    /// Classifies a table and key into its unchanged base (V1-declared)
+    /// namespace, or `None` for any other domain. The base namespaces are
+    /// catalog V3 namespaces; this reads no reserved catalog.
+    #[must_use]
+    pub fn lookup_base(self, table: &str, key: &[u8]) -> Option<AuthoritativeNamespaceV1> {
+        self.lookup(table, key)
+            .and_then(AuthoritativeNamespaceV3::as_v1)
+    }
+
     /// Canonical bounded inventory; old domain lines come from their sole owner.
     #[must_use]
     pub fn canonical_fixture(self) -> String {

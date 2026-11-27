@@ -47,9 +47,9 @@ impl StoredPromotionRetirementAdministrationV1 {
     }
 
     /// The catalog V3 lineage a retirement of `control` is written under: the
-    /// promotion's own lineage, or, for a promotion committed on catalog V2 and
-    /// carried across ADR-0384's cut, that lineage with the catalog V3 digest,
-    /// since the cut changes nothing else of a lineage (ADR-0384 decision 12).
+    /// promotion's own lineage. Only a catalog V3 promotion is retired: one
+    /// committed on the reserved catalog V2 belongs to a store this release
+    /// refuses (ADR-0399).
     pub fn lineage_for_control(
         control: &StoredPromotionAdministrationV1,
     ) -> Result<ChangelogLineageV3, StorageValueError> {
@@ -58,19 +58,10 @@ impl StoredPromotionRetirementAdministrationV1 {
             .selection()
             .ok_or(StorageValueError::InvalidShape)?
             .published_lineage();
-        let catalog = lineage.catalog_digest();
-        if catalog != crate::AuthoritativeStateCatalogV3.digest()
-            && catalog != crate::AuthoritativeStateCatalogV2.digest()
-        {
+        if lineage.catalog_digest() != crate::AuthoritativeStateCatalogV3.digest() {
             return Err(StorageValueError::IdentityMismatch);
         }
-        ChangelogLineageV3::new_with_catalog(
-            lineage.database_id(),
-            lineage.history_incarnation(),
-            lineage.leadership_epoch(),
-            crate::AuthoritativeStateCatalogV3.digest(),
-        )
-        .map_err(|_| StorageValueError::IdentityMismatch)
+        Ok(lineage)
     }
 
     /// Derives the only retirement of `control` that can follow `observed`.

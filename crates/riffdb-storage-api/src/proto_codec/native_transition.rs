@@ -1,7 +1,9 @@
 //! Canonical ADR-0318 facts with caller-admitted source-owned work. These codecs
 //! preserve original bytes and never supply native custody or closure authority.
 
-use super::changelog::{admission_from_wire_v1, history_from_wire, history_to_wire};
+#[cfg(any(test, feature = "test-fixtures"))]
+use super::changelog::admission_from_wire_v1;
+use super::changelog::{history_from_wire, history_to_wire};
 use super::projection_source::{
     ProjectionSourceRecordDecodeErrorV1, decode_admitted, publication_from_wire,
     publication_to_wire,
@@ -10,13 +12,15 @@ use super::{
     CanonicalStoredEnvelopeV1, DurableCodecError, DurableCodecErrorKind, encode_message,
     encoded_message_charge, fixed, require, storage_result,
 };
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::NativeLegacyControlsCommitmentV1;
 use crate::{
     EncodedPageItem, NativeCatalogOriginEnvelopeDigestV1, NativeCatalogOriginReferenceV1,
     NativeCatalogTransitionOriginV1, NativeCatalogTransitionPartsV1, NativeCatalogTransitionV1,
-    NativeLegacyControlsCommitmentV1, NativeTransitionEnvelopeBytesV1,
-    SourceInheritanceAdministrationPartsV1, SourceInheritanceAdministrationV1,
-    SourceInheritanceCauseV1, SourceInheritancePredecessorScalarsV1,
-    SourceInheritanceSelectionCommitmentV1, SourceInheritanceWitnessV1,
+    NativeTransitionEnvelopeBytesV1, SourceInheritanceAdministrationPartsV1,
+    SourceInheritanceAdministrationV1, SourceInheritanceCauseV1,
+    SourceInheritancePredecessorScalarsV1, SourceInheritanceSelectionCommitmentV1,
+    SourceInheritanceWitnessV1,
 };
 use riffdb_proto::{
     durable::{ReadableRecordMessage, WritableRecordMessage},

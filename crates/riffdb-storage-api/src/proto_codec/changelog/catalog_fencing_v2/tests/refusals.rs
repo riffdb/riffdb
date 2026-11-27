@@ -1,5 +1,6 @@
 // req: REP-005, STO-012, REC-001
 use super::*;
+use crate::AuthoritativeStateCatalogV2;
 
 #[test]
 fn catalog_bound_constructors_refuse_foreign_catalog_and_target() {

@@ -12,8 +12,8 @@ use riffdb_proto::storage::v1 as wire;
 use riffdb_types::inspect_canonical_decode_capacity_v1;
 
 use crate::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV1, CommandDerivedIndexManifestEntryV1,
-    DurableCodecError, DurableCodecErrorKind, StoredCommandCapsuleV2,
+    AuthoritativeNamespaceV1 as N, CommandDerivedIndexManifestEntryV1, DurableCodecError,
+    DurableCodecErrorKind, StoredCommandCapsuleV2,
 };
 
 fn corrupt() -> DurableCodecError {
@@ -211,8 +211,9 @@ fn prefix_work_bound(bytes: &[u8]) -> Result<u64, DurableCodecError> {
     )?;
     let mut max_row_heap = 0u64;
     for _ in 0..count {
-        let namespace = AuthoritativeStateCatalogV1
+        let namespace = crate::AuthoritativeStateCatalogV3
             .by_tag(reader.u16().map_err(|_| corrupt())?)
+            .and_then(crate::AuthoritativeNamespaceV3::as_v1)
             .ok_or_else(corrupt)?;
         let operation = reader.take(1).map_err(|_| corrupt())?[0];
         let expected_present = reader.take(1).map_err(|_| corrupt())?[0];
