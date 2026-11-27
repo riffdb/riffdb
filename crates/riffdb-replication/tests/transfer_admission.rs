@@ -45,6 +45,15 @@ impl ControlDesignee for Head {
     > {
         Box::pin(async { Some(HEAD) })
     }
+
+    fn step(
+        &self,
+        _: riffdb_storage_api::control_store::ControlClusterIdV1,
+        _: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        // The double has no store: its lineage is the designated one.
+        Box::pin(async { true })
+    }
 }
 
 /// Waits for `plane`'s driver to designate in a term after `after`.

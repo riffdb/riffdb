@@ -219,7 +219,8 @@ pub enum ControlDesignationAttempt {
     Idle,
     /// The policy leaves this designation to an operator (decision 9).
     Operator,
-    /// This node designated itself.
+    /// This node designated itself and, for a `Continue`, its store
+    /// reached the designated epoch.
     Designated,
     /// Leadership was transferred to a strictly better reporter.
     Transferred,
@@ -233,6 +234,16 @@ pub trait ControlDesignee: Send + Sync + 'static {
     /// with a prepared cutover its report ranked, and returns its head; a
     /// designee is appended at that head. `None` when it cannot.
     fn drain(&self) -> Pin<Box<dyn Future<Output = Option<ControlFrontierPosition>> + Send + '_>>;
+
+    /// Writes the one epoch step of `designation`, this node's applied
+    /// `Continue` in cluster `cluster_id`, at its anchor (ADR-0403 decision
+    /// 3), and returns whether the store's lineage reached the designated
+    /// epoch, by this step or one it already holds. False gives the term up.
+    fn step(
+        &self,
+        cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
+        designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
 }
 
 /// A running control plane of one database on this node.

@@ -100,7 +100,18 @@ impl Binding {
         }
         let state = self.shared.state();
         if state.designation_log_id.is_some_and(|id| id.term == term) {
-            return Attempt::Idle;
+            // This term's designation is applied. Its own `Continue` steps
+            // the store, once; a restart or retry finds the step it already
+            // wrote (ADR-0403 decisions 3 and 5).
+            return match state.designation {
+                Some(designation)
+                    if designation.node_id == self.me
+                        && designation.kind == ControlDesignationKindV1::Continue =>
+                {
+                    self.step_continued(designee, term, designation).await
+                }
+                _ => Attempt::Idle,
+            };
         }
         let Some(policy) = state.policy else {
             return Attempt::Idle;
@@ -188,13 +199,49 @@ impl Binding {
                 return Attempt::Idle;
             }
             match self.designate_at(term, request).await {
-                Ok(_) => return Attempt::Designated,
+                Ok(_) if kind == ControlDesignationKindV1::Fork => return Attempt::Designated,
+                Ok(_) => {
+                    let Some(designation) = self.shared.state().designation else {
+                        return Attempt::Failed;
+                    };
+                    return self.step_continued(designee, term, designation).await;
+                }
                 Err(ControlPlaneError::Refused(ControlRefusalV1::EpochMismatch)) => {
                     return Attempt::Idle;
                 }
                 Err(ControlPlaneError::NotLeader) => tokio::time::sleep(step).await,
                 Err(_) => return Attempt::Failed,
             }
+        }
+        Attempt::Failed
+    }
+
+    /// Steps the store to this node's applied `Continue` designation of
+    /// `term` (ADR-0403 decision 3). The coordinator refuses the step until
+    /// a heartbeat round has credited the new leader's lease, so it is
+    /// retried within the term, bounded by L; a step still refused then
+    /// fails the term, which is handed on.
+    async fn step_continued(
+        &self,
+        designee: &dyn ControlDesignee,
+        term: u64,
+        designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+    ) -> Attempt {
+        if designation.node_id != self.me {
+            return Attempt::Failed;
+        }
+        let step = self.lease_duration / DESIGNATE_TRIES;
+        for _ in 0..DESIGNATE_TRIES {
+            if self
+                .leader_metrics()
+                .map_or(true, |metrics| metrics.current_term != term)
+            {
+                return Attempt::Idle;
+            }
+            if designee.step(self.cluster_id, designation).await {
+                return Attempt::Designated;
+            }
+            tokio::time::sleep(step).await;
         }
         Attempt::Failed
     }
