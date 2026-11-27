@@ -115,6 +115,39 @@ The operations that stop waiting behind a long holder need none of A1 to A4 or R
 
 A promotion never meets a backup on the same node. A promotion runs only on a follower, and decision 10 refuses every maintenance start on a follower until the promotion has completed. That impossibility is itself proven at the public boundary. Custody orders the two anyway, so the guarantee does not depend on it. The single-database supervisor still awaits the online maintenance task before it completes a demotion. Locks are always taken in the order custody, receipt lock, slot, so the narrowing adds no deadlock.
 
+### Amendment 1: migration status during the promotion cutover (proposed 2026-11-27)
+
+The Context names the slot hold as the reason a status read fails during the
+promotion cutover. On a real daemon the route goes first: on draining, the
+promotion replaces the database's gRPC route with an initializing route that
+has no migration service (`daemon_promotion.rs`, before the follower graph
+shuts down), and that route answers every migration status call with
+`StorageUnavailable` before it reaches the maintenance coordinator. The
+promoted route is installed only after the slot is released. MSC-002 as
+accepted would need status served and authorized from a route with no live
+store, which this record does not decide. A node changing role answers
+"unavailable, retry", as etcd and PostgreSQL answer during a role change.
+
+1. **During a role change.** From the replacement of the follower's route
+   until the promoted route is installed, `GetContractMigrationOperation` and
+   `GetOfflineMaintenanceOperation` on that node return the existing
+   retryable `StorageUnavailable` from routing at once, without taking or
+   waiting for custody, the slot or the receipt lock.
+2. **After it.** Once the promoted route is installed,
+   `GetContractMigrationOperation` for a migration whose receipt the node
+   holds returns `Found` through the reader of decision 1.
+3. **MSC-002 is replaced whole** by: "While a real daemon's promotion is held
+   at a test barrier inside its cutover, after it takes maintenance custody
+   and the slot and before startup reconciliation returns,
+   `GetContractMigrationOperation` on that node MUST return the retryable
+   `StorageUnavailable` without waiting for custody, the slot or the receipt
+   lock; after the promotion installs the promoted route, the same call MUST
+   return `Found` for a migration completed before the promotion." The
+   acceptance commit applies it to `SPEC.md` and to the annex's ADR-0389
+   section, keeping the identifier, owner WP-988 and proof name.
+4. **Unchanged.** Decisions 1 to 12, both obligations and MSC-001 and MSC-003
+   to MSC-009 are unchanged.
+
 ## Options considered
 
 1. **A blocking or timed read on the port pool:** rejected. It parks pool workers for a whole backup, and a timed wait only moves the failure.
