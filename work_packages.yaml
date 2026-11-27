@@ -37085,7 +37085,7 @@ work_packages:
   closure:
     status: complete
     completed_at: '2026-11-23'
-    requirements_satisfied: [REC-001, REC-004, STO-012, PRT-008]
+    requirements_satisfied: [REC-001, REC-004, STO-012]
     evidence: ./scripts/acceptance --wp WP-956; tests/storage_recovery/storage_conversion_host.rs
       (real riffdbd and riffdbd-storage-conversion-fixture processes over a store created
       and seeded by the production daemon and its server.toml, every host bounded by a
@@ -37987,7 +37987,7 @@ work_packages:
   closure:
     status: complete
     completed_at: '2026-11-25'
-    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-006, CVT-007]
+    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
     evidence: ./scripts/acceptance --wp WP-969; ./scripts/check-catalog-v3-leg;
       tests/storage_recovery/conversion_intake.rs (v0.2.5-written stores through its own
       daemon and CLI - prepared and still served with every meta category byte-equal,
@@ -38570,7 +38570,7 @@ work_packages:
   closure:
     status: complete
     completed_at: '2026-11-26'
-    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004, CVT-008, CVT-009, CVT-010, PRT-006, PRT-007, SGC-012]
+    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
     evidence: ./scripts/acceptance --wp WP-976; ./scripts/check-catalog-v3-leg;
       ./scripts/check-adr-obligations; tests/storage_recovery/conversion_classes.rs (stores
       v0.2.5 and the previous main build wrote through their public APIs, plain, pruned by
@@ -40515,3 +40515,73 @@ work_packages:
   - A frozen vector or registered declaration is removed.
   - A refusal test is weakened instead of a path being deleted.
   - A withdrawn requirement identifier is reused.
+  closure:
+    status: complete
+    completed_at: '2026-11-26'
+    requirements_satisfied: [AFC-005, AFC-009, AFC-014, VER-006, VER-008]
+    evidence: ./scripts/check-no-upgrade-path and its --self-test (written first and RED, wired
+      into ci-all); ./scripts/check-release-source-upgrade (cargo riffdb upgrade restores the
+      previous binaries when the new daemon refuses the store); ./scripts/acceptance --wp
+      WP-998; ./scripts/check-requirement-coverage; ./scripts/check-version-topology;
+      ./scripts/check-allowed-paths --wp WP-998; cargo clippy --workspace --all-targets
+      --all-features -D warnings; the riffdb-storage-redb package tests, riffdb-server
+      replication_follower, contract_migration_recovery and online_migration_cutover_matrix,
+      and p1_riffdbd_restart. A V1 index row is refused on every open without mutation
+      (storage_recovery_matrix a_v1_index_row_is_refused_on_every_open_without_mutation) and
+      the real daemon exits before readiness with RDB-FORMAT-0101 on every start
+      (p1_riffdbd_restart real_riffdbd_refuses_a_v1_index_row_before_public_readiness).
+    decision: No path reads an earlier format or advances a marker. The riffdbd
+      --convert-storage host and everything only it reached, riffdb storage upgrade with and
+      without --online, riffdb server upgrade-check, the OnlineCompatibleAdvance,
+      OnlineEpochUpgrade, OfflineInPlace and ExportReimportOnly actions and every release edge,
+      the pinned earlier binaries with their CI job and cache, the main registry list, and the
+      open-time registry and V1 index migration are deleted. Every frozen vector and registered
+      declaration is kept (VER-007).
+    decisions_taken:
+    - Commits 34a5f7c59 (the architecture check, RED), 37827d900 (conversion host, catalog V2
+      and epoch-1 reader, pinned binaries), 174b2a501 (upgrade commands, release edges,
+      release-source-upgrade storage step) and 1a23842e7 (open-time registry and V1 index
+      migration). Test attributes
+      fell from 8961 to 8759; all 121 WP-998 ignores are gone and the 5 WP-978 ignores remain.
+    - ensure_current_storage_format admits only storage format V2 with the current record
+      registry and refuses any other as IncompatibleFormat without writing; a missing export
+      ledger table on a current store is CorruptData. The registry-completion step that fresh
+      initialization uses is kept, so PRE_V3_REGISTRY stays admitted only as a fresh store's
+      initial-transaction registry (startup_registry_is_supported, configured_source_open);
+      changelog_v3_roots accepts only the current registry.
+    - The storage API's StartupIndexMigrationPort, StructuralOpenOutcome and MigrationPort and
+      the catalog's CatalogIndexMigrationDriver family are deleted; finish returns
+      StructurallyOpened and catalog validation returns the validated history directly. A V1
+      index row is refused by both with IncompatibleFormat and the create_new_database remedy,
+      and the daemon maps it, like an earlier catalog or origin, to RDB-FORMAT-0101.
+    - IndexMigrationRowEvidence, IndexMigrationSemanticRow and the V2 index-row validation stay,
+      because served stores hold V2 index rows. ChangelogAttributionV3 IndexMigrationBatch and
+      StorageFormatMigration, the V1 and legacy index-epoch decoders and the
+      format_upgrade_receipt topology domain stay as registered declarations (VER-007).
+    - A V1 saga row, frame or .sagalog now carries the create_new_database remedy
+      (FormatRemedy::ConvertStorage is gone); the daemon keeps logging the .sagalog refusal as
+      the storage-class IncompatibleFormat event docs/upgrade-removal.md quotes.
+    - STO-022 is proven by the refusal tests above in place of the deleted migration tests.
+    - The withdrawn identifiers were removed from SPEC.md, from every package's requirements
+      and from three closed packages' requirements_satisfied lists; their prose history stays.
+    - The reviewed raw-writer inventory and recipe digests were renewed for the deleted
+      migration writers (store.rs, store_export_ledger.rs, layout.rs, native_source_fresh.rs)
+      with no new table recipe; check-workspace-policy no longer lists the conversion fixture
+      binary. No fixture was added or changed.
+    known_limitations:
+    - Five accepted ADR obligations name proofs this package deleted at the brief's direction,
+      so check-adr-obligations fails until a human strikes them in the ADRs (outside this
+      package's paths) - ADR-0039 OBL-0039-3, ADR-0275 OBL-0275-1, ADR-0276 OBL-0276-1,
+      ADR-0277 OBL-0277-1, ADR-0278 OBL-0278-3 and ADR-0376 f68-release-source-upgrade-rollback.
+    - ci-all was not run green here; zero_downtime_evolution, the check-generated Node 26 step,
+      the handbook TypeScript step and check-container-startup fail on this host for missing
+      tools, as before this package.
+    hazards:
+    - The daemon maps any startup StorageError or CatalogError carrying IncompatibleFormat with
+      the create_new_database remedy to the RDB-FORMAT-0101 line, whose text says
+      origin=not_fresh_v3 even when the cause is an earlier row encoding.
+    - The release-source-upgrade script now requires client.toml for its health check.
+    - A V1 index row is found only by full startup validation, after the open has committed its
+      own lifecycle writes, so the refused store file is not byte-identical afterwards although
+      the index row and application data are unchanged; the RDB-FORMAT-0101 text still says no
+      data was changed. Refusing before those writes would reorder startup and needs review.
