@@ -316,7 +316,9 @@ fn a_bound_control_admission_refuses_every_mutation_while_closed() {
                 .completion(),
         )
     };
-    // Closed: refused before storage, nothing written, and retryable.
+    // Closed: refused before storage, nothing written, and retryable. A
+    // denied request's only durable record is such an audit, so a closed node
+    // writes nothing for a denial and answers it as unavailable.
     let refused = append(0xc1).unwrap_err();
     assert!(refused.is_transient_storage_unavailable(), "{refused:?}");
     assert_eq!(probe.calls.load(Ordering::Acquire), 0);
@@ -350,5 +352,69 @@ fn a_bound_control_admission_refuses_every_mutation_while_closed() {
     vote.publish(epoch(5));
     assert!(append(0xc3).unwrap_err().is_transient_storage_unavailable());
     assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    running.shutdown().unwrap();
+}
+
+/// With a control admission bound and open, a fenced primary still refuses
+/// its commands and control work as fenced, and still durably audits each
+/// denial: the bound gate adds the control plane's condition and takes none
+/// of the fence's away.
+// req: CPC-027
+#[test]
+fn a_fenced_primary_with_open_control_admission_still_audits_its_denials() {
+    use crate::{AdmissionAuthorityCell, AuthorityInstant, ControlAdmission, ControlVoteCell};
+    use riffdb_types::LeadershipEpochV1;
+    let epoch = LeadershipEpochV1::new(4).unwrap();
+    let probe = Probe::new();
+    let running = RunningCommandCoordinator::start_audit_only(
+        capacity(3),
+        RecordingRepository::appending(probe.clone()),
+        TestClock::fixed(fixed_timestamp()),
+    )
+    .unwrap();
+    let cell = Arc::new(AdmissionAuthorityCell::closed());
+    let writer = cell.try_claim_writer().unwrap();
+    let vote = Arc::new(ControlVoteCell::new());
+    vote.publish(epoch);
+    writer.open(epoch, AuthorityInstant::UNBOUNDED);
+    assert!(
+        running.bind_control_admission(Arc::new(ControlAdmission::new(
+            Arc::clone(&cell),
+            vote,
+            Arc::new(crate::MonotonicLeaseClock::new()),
+            Some(epoch),
+        )))
+    );
+    let audit = running.administration_audit_executor();
+    let command = running.command_executor();
+    let control = running.control_plane_executor();
+    let append = |byte| {
+        block_on(
+            block_on(audit.reserve_capacity())
+                .unwrap()
+                .submit(input(byte))
+                .unwrap()
+                .completion(),
+        )
+    };
+    append(0xd1).unwrap();
+    assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    let held_command = command.try_reserve_capacity().unwrap();
+    let pause = command.submission_gate.primary.pause().unwrap();
+    block_on(pause.drain()).finish_fenced();
+    assert!(matches!(
+        held_command.begin_submission(),
+        Err(CommandExecutionAdmissionError::PrimaryFenced)
+    ));
+    assert!(matches!(
+        block_on(control.reserve_capacity())
+            .unwrap()
+            .submit_replication_maintenance(),
+        Err(ControlPlaneExecutionAdmissionError::PrimaryFenced)
+    ));
+    // The denial is still audited while the control admission is open.
+    append(0xd2).unwrap();
+    assert_eq!(probe.calls.load(Ordering::Acquire), 2);
+    drop(held_command);
     running.shutdown().unwrap();
 }
