@@ -48,7 +48,7 @@ impl PrimaryFencePlan {
         if !admission_governed(lineage)?
             || admission.lineage() != lineage
             || admission.fence().is_some()
-            || registration.hold().lineage() != lineage
+            || !registration.hold().lineage().continues_into(lineage)
             || target.database_id() != lineage.database_id()
             || target.history_incarnation() != lineage.history_incarnation()
             || target.leadership_epoch() != lineage.leadership_epoch()

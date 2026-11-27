@@ -152,7 +152,6 @@ pub(crate) fn validate_bounded_cold_origin<'engine, 'lease>(
     }
     if lineage.catalog_digest() != AuthoritativeStateCatalogV3.digest()
         || lineage.history_incarnation() != 1
-        || lineage.leadership_epoch() != LeadershipEpochV1::initial()
     {
         // Cut and inheritance need their actual native cold owners; neither a
         // decoded fact nor a familiar database identity substitutes for them.
@@ -402,7 +401,9 @@ fn promotion_cold_origin<'engine>(
         .attempt()
         .selection()
         .ok_or_else(|| value_error(()))?;
-    if selection.published_lineage() != lineage || control.succeeded_sequence() != anchor_control {
+    if !selection.published_lineage().continues_into(lineage)
+        || control.succeeded_sequence() != anchor_control
+    {
         return Err(value_error(()));
     }
     if anchor_point_of(&audit, history.anchor(), budget)? != history.anchor() {

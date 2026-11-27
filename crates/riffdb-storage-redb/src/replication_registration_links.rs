@@ -70,7 +70,9 @@ impl RegistrationLinksValidation {
                 State::Legacy(hold) => (hold, None),
                 State::Registered(policy) => (policy.hold(), Some(policy)),
             };
-            if key.value() != hold.storage_key() || hold.lineage() != history.lineage() {
+            if key.value() != hold.storage_key()
+                || !hold.lineage().continues_into(history.lineage())
+            {
                 return Err(corrupt());
             }
             if let Some(current) = registered
@@ -141,10 +143,22 @@ impl RegistrationLinksValidation {
         {
             return Err(corrupt());
         }
+        // A registration written in the current anchor's chain before an epoch
+        // step continues into the stepped lineage (ADR-0403 decisions 1 and
+        // 7): its hold is current until its follower acknowledges under the
+        // new epoch. A switchover re-anchors the chain, so a record at or below
+        // the anchor's administration head stays older-lineage evidence.
+        let continued = source != history.lineage()
+            && source.continues_into(history.lineage())
+            && history
+                .anchor()
+                .frontier()
+                .administration()
+                .is_none_or(|anchor| record.administration_sequence() > anchor);
         // Restore and promotion retain older-incarnation audit under the same
         // permanent database ID. It grants no current hold. A future incarnation
         // or another epoch of this incarnation is conflicting source evidence.
-        if source != history.lineage() {
+        if source != history.lineage() && !continued {
             if (source.history_incarnation(), source.leadership_epoch())
                 >= (
                     history.lineage().history_incarnation(),
@@ -182,7 +196,7 @@ impl RegistrationLinksValidation {
                     return Err(corrupt());
                 };
                 if current.hold().storage_key() != target
-                    || current.hold().lineage() != history.lineage()
+                    || !current.hold().lineage().continues_into(history.lineage())
                 {
                     return Err(corrupt());
                 }

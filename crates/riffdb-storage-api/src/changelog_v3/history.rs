@@ -75,6 +75,21 @@ impl ChangelogLineageV3 {
     pub const fn catalog_digest(self) -> [u8; 32] {
         self.catalog_digest
     }
+
+    /// Whether `later` is this lineage or this lineage after epoch steps
+    /// (`ADR-0403` decision 1): the same database, incarnation and catalog,
+    /// at an epoch not below this one. Within one incarnation only an epoch
+    /// step or a switchover promotion moves the epoch, and a switchover
+    /// re-anchors history and removes every source hold, so a hold or
+    /// registration of the current anchor's chain continues into the current
+    /// lineage exactly when this holds. This proves no step was retained.
+    #[must_use]
+    pub fn continues_into(self, later: Self) -> bool {
+        self.database_id == later.database_id
+            && self.history_incarnation == later.history_incarnation
+            && self.catalog_digest == later.catalog_digest
+            && self.leadership_epoch <= later.leadership_epoch
+    }
 }
 
 /// A receipt position with its exact checksum and dual frontier, not a bare counter.
@@ -269,6 +284,32 @@ impl ChangelogHistoryStateV3 {
             .and_then(|tail| <[u8; 32]>::try_from(tail).ok())
             .ok_or(ChangelogV3Error::InvalidEncoding)?;
         Ok((self.successor(receipt, history_hash)?, encoded))
+    }
+
+    /// Derives the successor of one epoch-step receipt carrying `step`
+    /// (`ADR-0403` decision 1): the tail advances to the receipt and the
+    /// lineage moves to the step's epoch, in this one transition. The caller
+    /// must have checked that the receipt is the step's canonical receipt.
+    pub fn advance_epoch_step(
+        self,
+        receipt: &AuthoritativeTransactionV3,
+        step: &crate::StoredEpochStepAdministrationV1,
+    ) -> Result<Self, ChangelogV3Error> {
+        if receipt.attribution() != super::ChangelogAttributionV3::EpochStep
+            || step.predecessor() != self.tail
+        {
+            return Err(ChangelogV3Error::PredecessorMismatch);
+        }
+        let lineage = step
+            .successor_lineage(self.lineage)
+            .map_err(|_| ChangelogV3Error::PredecessorMismatch)?;
+        let advanced = self.advance(receipt)?;
+        Self::new(
+            lineage,
+            advanced.anchor,
+            advanced.tail,
+            advanced.minimum_resume,
+        )
     }
 
     fn check_successor(self, receipt: &AuthoritativeTransactionV3) -> Result<(), ChangelogV3Error> {

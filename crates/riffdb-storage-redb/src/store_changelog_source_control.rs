@@ -54,6 +54,8 @@ mod checkpoint_license;
 mod checkpointed_online;
 #[path = "changelog_source_eligible_bytes.rs"]
 mod eligible_bytes;
+#[path = "epoch_step_write.rs"]
+pub(crate) mod epoch_step;
 #[path = "changelog_follower_acknowledgement.rs"]
 mod follower_acknowledgement;
 #[path = "changelog_source_control_journaled.rs"]

@@ -23,7 +23,7 @@ pub(super) fn advance(prior: Policy, hold: Hold, history: History) -> Result<Pol
     }
     if prior.phase() != Phase::Attached
         || prior.hold().id() != hold.id()
-        || prior.hold().lineage() != hold.lineage()
+        || !prior.hold().lineage().continues_into(hold.lineage())
         || !prior.hold().fence().precedes_or_equals(hold.fence())
         || prior.hold().fence().sequence() >= hold.fence().sequence()
     {

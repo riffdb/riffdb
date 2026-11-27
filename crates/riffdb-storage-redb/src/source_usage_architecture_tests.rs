@@ -761,6 +761,8 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // no table recipe changed. Renewed for WP-953 (ADR-0380 decision 7):
         // a direct write may seal its receipt and abort, restoring the
         // journal checkpoint; it opens no table and commits nothing.
+        // no table recipe changed. Renewed for WP-983: store.rs re-exports
+        // the retained epoch-step reader; no table recipe changed.
         "store.rs",
         "a42e2b0f9437b5b924a0a98eb92cefddf8b9238e038b9a31d139475f44dd6575",
     ),

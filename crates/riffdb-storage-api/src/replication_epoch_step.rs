@@ -186,6 +186,84 @@ impl StoredEpochStepAdministrationV1 {
     }
 }
 
+/// What a `Continue` designee asks its store to write (`ADR-0403` decision
+/// 3): one step to `to_epoch` exactly at `anchor`, the designation's anchor.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct EpochStepRequestV1 {
+    /// The designation's epoch.
+    pub to_epoch: LeadershipEpochV1,
+    /// The incarnation the designation's anchor names.
+    pub history_incarnation: u64,
+    /// The designation's anchor: sequence and history hash of the store's
+    /// tail the step must succeed.
+    pub anchor_sequence: crate::ChangelogTransactionSequence,
+    /// The anchor's history hash.
+    pub anchor_hash: [u8; 32],
+    /// [`epoch_step_designation_digest_v1`] of the designation.
+    pub designation_digest: [u8; 32],
+}
+
+impl std::fmt::Debug for EpochStepRequestV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EpochStepRequestV1")
+            .field("to_epoch", &self.to_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a store refused an epoch step, with no byte written (decision 3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EpochStepRefusalV1 {
+    /// The store's tail is not the designation's anchor.
+    TailNotAnchor,
+    /// The store's lineage epoch is at or above the designated epoch and no
+    /// step to it from this anchor is retained.
+    EpochNotBelow,
+    /// The store's incarnation is not the anchor's.
+    IncarnationMismatch,
+    /// The store's admission is fenced.
+    Fenced,
+    /// The store is an attached follower.
+    AttachedFollower,
+    /// The store is not catalog V3.
+    NotCatalogV3,
+}
+
+/// The outcome of one epoch-step request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EpochStepOutcomeV1 {
+    /// The step was written; the store's lineage epoch is now the designated one.
+    Stepped(StoredEpochStepAdministrationV1),
+    /// The store already holds exactly this step (decision 5, restart).
+    AlreadyStepped(StoredEpochStepAdministrationV1),
+    /// Nothing was written.
+    Refused(EpochStepRefusalV1),
+}
+
+impl EpochStepOutcomeV1 {
+    /// The store's lineage epoch after the request, when it reached the
+    /// designated epoch.
+    #[must_use]
+    pub const fn stepped_epoch(&self) -> Option<LeadershipEpochV1> {
+        match self {
+            Self::Stepped(step) | Self::AlreadyStepped(step) => Some(step.to_epoch),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
+/// The internal port a store writes an epoch step through, under the
+/// coordinator's sole-writer barrier (decision 3). No caller supplies a
+/// mutation; the store derives the one receipt from the request.
+pub trait EpochStepPort {
+    /// Writes, finds or refuses the step `request` names.
+    fn step_epoch(
+        &self,
+        request: EpochStepRequestV1,
+    ) -> Result<EpochStepOutcomeV1, crate::StorageError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -122,6 +122,7 @@ pub(crate) mod changelog_lifecycle;
 
 #[path = "store_changelog_source_control.rs"]
 mod changelog_source_control;
+pub(crate) use changelog_source_control::epoch_step::RetainedEpochSteps;
 pub(crate) use changelog_source_control::{AcknowledgementPublication, ReplicationSourceControl};
 pub(crate) use changelog_source_control::{
     ControlWrite, PendingPrefixRefresh, PrefixRefreshPublication,

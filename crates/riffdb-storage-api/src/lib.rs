@@ -148,6 +148,7 @@ pub use reactive_module::*;
 pub use records::*;
 pub use replication_administration::*;
 pub use replication_epoch_step::{
+    EpochStepOutcomeV1, EpochStepPort, EpochStepRefusalV1, EpochStepRequestV1,
     StoredEpochStepAdministrationV1, epoch_step_designation_digest_v1,
 };
 pub use replication_primary_admission::*;

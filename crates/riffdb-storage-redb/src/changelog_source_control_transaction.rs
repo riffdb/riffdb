@@ -546,6 +546,11 @@ impl ControlWrite {
         self.commit_with_test_operation(Some(RedbTestOperation::PrimaryFence))?;
         Ok(())
     }
+    /// Commits one staged epoch step (ADR-0403) and publishes its successor.
+    pub(crate) fn commit_epoch_step(self) -> Result<(), StorageError> {
+        self.commit_with_test_operation(None)?;
+        Ok(())
+    }
     pub(super) fn commit_reclamation(
         self,
     ) -> Result<

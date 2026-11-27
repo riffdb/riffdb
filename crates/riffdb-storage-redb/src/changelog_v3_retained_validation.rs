@@ -488,6 +488,7 @@ impl RetainedHistoryValidation {
         if self.first || self.covered != self.history {
             return Err(corrupt());
         }
+        self.closed.finish(self.history)?;
         let holds = root.open_table(SOURCE_HOLDS).map_err(table_error)?;
         crate::changelog_v3_roots::validate_source_holds(&holds, self.history, &table)?;
         self.phase = Phase::Audit;

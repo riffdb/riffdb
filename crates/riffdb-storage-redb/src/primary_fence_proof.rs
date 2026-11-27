@@ -88,7 +88,7 @@ pub(crate) fn observe(
     let ReplicationSourceHoldStateV1::Registered(registration) = *decoded.value() else {
         return Err(corrupt().into());
     };
-    if registration.hold().lineage() != lineage
+    if !registration.hold().lineage().continues_into(lineage)
         || registration.hold().storage_key() != hold_key
         || registration.generation() != fence.generation()
         || registration.phase() != FollowerRegistrationPhaseV1::Attached

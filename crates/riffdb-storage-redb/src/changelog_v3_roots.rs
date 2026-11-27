@@ -482,6 +482,7 @@ pub(crate) fn validate_retained_rows(
     if first || covered != history {
         return Err(corrupt());
     }
+    closed.finish(history)?;
     validate_source_holds(holds, history, table)
 }
 
@@ -496,6 +497,8 @@ pub(crate) struct ClosedReceiptShapes {
     /// Whether this walk has met a `PrimaryFence` receipt: a retained chain
     /// holds at most one (ADR-0397 decisions 1 and 2).
     fence_seen: bool,
+    /// The epoch steps met so far (ADR-0403 decision 9).
+    steps: crate::store::RetainedEpochSteps,
 }
 
 impl ClosedReceiptShapes {
@@ -509,12 +512,18 @@ impl ClosedReceiptShapes {
     ) -> Result<(), StorageError> {
         use riffdb_storage_api::ChangelogAttributionV3 as A;
         let attribution = summary.attribution();
-        if !matches!(attribution, A::PromotionRetirement | A::PrimaryFence) {
+        if !matches!(
+            attribution,
+            A::PromotionRetirement | A::PrimaryFence | A::EpochStep
+        ) {
             return Ok(());
         }
         let receipt = receipts
             .receipt(summary.binding().sequence, None)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if attribution == A::EpochStep {
+            return self.steps.observe(&receipt, history);
+        }
         if attribution == A::PrimaryFence {
             if std::mem::replace(&mut self.fence_seen, true) {
                 return Err(storage_error(StorageErrorKind::CorruptData));
@@ -527,6 +536,12 @@ impl ClosedReceiptShapes {
             .observe(crate::promotion_cutover::validate_retirement_receipt(
                 &receipt, history,
             )?)
+    }
+
+    /// Ends the walk: the latest retained epoch step, if any, reached the
+    /// store's lineage epoch (ADR-0403 decision 9).
+    pub(crate) fn finish(&self, history: ChangelogHistoryStateV3) -> Result<(), StorageError> {
+        self.steps.finish(history)
     }
 }
 
@@ -580,7 +595,7 @@ pub(crate) fn validate_source_holds(
             State::Legacy(hold) => hold,
             State::Registered(policy) => policy.hold(),
         };
-        if key.value() != hold.storage_key() || hold.lineage() != history.lineage() {
+        if key.value() != hold.storage_key() || !hold.lineage().continues_into(history.lineage()) {
             return Err(corrupt());
         }
         if let State::Registered(policy) = state {
