@@ -6,15 +6,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV1, AuthoritativeStateStepV3,
-    ChangelogHistoryStateV3, PublishedDurableSnapshot, ReplicationAuthorityClassV1 as Class,
+    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3 as N3, AuthoritativeStateCatalogV1,
+    AuthoritativeStateCatalogV3, AuthoritativeStateStepV3, ChangelogHistoryStateV3,
+    PublishedDurableSnapshot, ReplicationAuthorityClassV1 as Class,
 };
 use riffdb_types::DatabaseId;
 
 use super::RedbPublishedSnapshot;
 use crate::{checkpoint_root::CheckpointRoot, layout::META, store::RedbReadAccess};
 
-type Rows = BTreeMap<(N, Vec<u8>), Vec<u8>>;
+type Rows = BTreeMap<(N3, Vec<u8>), Vec<u8>>;
+
+/// Every namespace a Fresh V3 store declares.
+fn catalog() -> impl Iterator<Item = N3> {
+    AuthoritativeStateCatalogV3.namespaces()
+}
 
 fn inventory_fixture() -> (
     crate::test_path::ScopedDirectory,
@@ -58,7 +64,7 @@ fn inventory_fixture() -> (
     transaction.commit().unwrap();
     let pin = store.shared.database.begin_read().unwrap();
     let mut expected = Rows::new();
-    for namespace in N::ALL {
+    for namespace in catalog() {
         if namespace.class() != Class::ReplicatedAuthoritative
             || namespace.is_retired_locator_table()
         {
@@ -66,10 +72,9 @@ fn inventory_fixture() -> (
         }
         if let Some(key) = namespace.metadata_key() {
             let table = pin.open_table(META).unwrap();
-            expected.insert(
-                (namespace, key.as_bytes().to_vec()),
-                table.get(key).unwrap().unwrap().value().to_vec(),
-            );
+            if let Some(value) = table.get(key).unwrap() {
+                expected.insert((namespace, key.as_bytes().to_vec()), value.value().to_vec());
+            }
         } else {
             let definition: TableDefinition<&[u8], &[u8]> = TableDefinition::new(namespace.table());
             for row in pin.open_table(definition).unwrap().iter().unwrap() {
@@ -101,9 +106,8 @@ fn replication_inventory_classifies_every_storage_namespace() {
         .collect();
     assert_eq!(
         tables,
-        N::ALL
-            .into_iter()
-            .filter(|n| !n.is_retired_locator_table())
+        catalog()
+            .filter(|n| !n.is_retired_locator_table() && *n != N3::GenerationSourceBases)
             .map(|n| n.table().to_owned())
             .collect()
     );
@@ -112,19 +116,18 @@ fn replication_inventory_classifies_every_storage_namespace() {
         if table == "meta" {
             for row in pin.open_table(META).unwrap().iter().unwrap() {
                 let (key, _) = row.unwrap();
-                let namespace = AuthoritativeStateCatalogV1
+                let namespace = AuthoritativeStateCatalogV3
                     .lookup(table, key.value().as_bytes())
                     .unwrap();
                 assert!(classified.insert(namespace));
             }
         } else {
-            let matches: Vec<_> = N::ALL.into_iter().filter(|n| n.table() == table).collect();
+            let matches: Vec<_> = catalog().filter(|n| n.table() == table).collect();
             assert_eq!(matches.len(), 1);
             assert!(classified.insert(matches[0]));
         }
     }
-    let authority: BTreeSet<_> = N::ALL
-        .into_iter()
+    let authority: BTreeSet<_> = catalog()
         .filter(|n| n.class() == Class::ReplicatedAuthoritative)
         .collect();
     let physical_authority: BTreeSet<_> = authority
@@ -154,35 +157,15 @@ fn replication_inventory_classifies_every_storage_namespace() {
         );
         match step {
             AuthoritativeStateStepV3::Row(row) => {
-                assert_eq!(
-                    Some(
-                        &row.namespace()
-                            .as_v1()
-                            .expect("frozen predecessor inventory namespace")
-                    ),
-                    namespaces.get(ended.len())
-                );
-                let key = (
-                    row.namespace()
-                        .as_v1()
-                        .expect("frozen predecessor inventory namespace"),
-                    row.key().to_vec(),
-                );
-                assert!(
-                    !ended.contains(
-                        &row.namespace()
-                            .as_v1()
-                            .expect("frozen predecessor inventory namespace")
-                    )
-                );
+                assert_eq!(Some(&row.namespace()), namespaces.get(ended.len()));
+                let key = (row.namespace(), row.key().to_vec());
+                assert!(!ended.contains(&row.namespace()));
                 assert!(last_row.as_ref().is_none_or(|prior| prior < &key));
                 assert!(rows.insert(key.clone(), row.value().to_vec()).is_none());
                 last_row = Some(key);
             }
             AuthoritativeStateStepV3::EndNamespace(namespace) => {
-                let namespace = namespace
-                    .as_v1()
-                    .expect("frozen predecessor inventory namespace");
+                let namespace = namespace;
                 assert_eq!(Some(&namespace), namespaces.get(ended.len()));
                 assert!(ended.insert(namespace));
             }
@@ -290,15 +273,7 @@ fn authoritative_inventory_old_pin_survives_receipted_overwrite_and_delete() {
     let mut observed = Rows::new();
     while let Some(step) = cursor.next_item().unwrap() {
         if let AuthoritativeStateStepV3::Row(row) = step {
-            observed.insert(
-                (
-                    row.namespace()
-                        .as_v1()
-                        .expect("frozen predecessor inventory namespace"),
-                    row.key().to_vec(),
-                ),
-                row.value().to_vec(),
-            );
+            observed.insert((row.namespace(), row.key().to_vec()), row.value().to_vec());
         }
     }
     assert_eq!(observed, expected);
@@ -310,13 +285,7 @@ fn authoritative_inventory_old_pin_survives_receipted_overwrite_and_delete() {
     assert_eq!(receipt.mutations().len(), 2);
     assert!(tail.next_receipt().unwrap().is_none());
     for mutation in receipt.mutations() {
-        let key = (
-            mutation
-                .namespace()
-                .as_v1()
-                .expect("frozen predecessor receipt namespace"),
-            mutation.key().to_vec(),
-        );
+        let key = (mutation.namespace(), mutation.key().to_vec());
         assert!(mutation.matches_prior(observed.get(&key).map(Vec::as_slice)));
         if let Some(value) = mutation.value() {
             observed.insert(key, value.to_vec());
@@ -328,15 +297,7 @@ fn authoritative_inventory_old_pin_survives_receipted_overwrite_and_delete() {
     let mut current_rows = Rows::new();
     while let Some(step) = cursor.next_item().unwrap() {
         if let AuthoritativeStateStepV3::Row(row) = step {
-            current_rows.insert(
-                (
-                    row.namespace()
-                        .as_v1()
-                        .expect("frozen predecessor inventory namespace"),
-                    row.key().to_vec(),
-                ),
-                row.value().to_vec(),
-            );
+            current_rows.insert((row.namespace(), row.key().to_vec()), row.value().to_vec());
         }
     }
     assert_eq!(observed, current_rows);

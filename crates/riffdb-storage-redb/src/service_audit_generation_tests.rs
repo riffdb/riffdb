@@ -229,9 +229,10 @@ fn mixed_follower_audit_generations_crash_atomically_with_their_physical_receipt
                 if committed { 2 } else { 1 }
             );
             let audit = root.open_table(AUDIT).unwrap();
-            assert_eq!(audit.len().unwrap(), if committed { 2 } else { 0 });
+            // The catalog origin's audit row precedes the group's two rows.
+            assert_eq!(audit.len().unwrap(), if committed { 3 } else { 1 });
             let mut actual = Vec::new();
-            for row in audit.iter().unwrap() {
+            for row in audit.iter().unwrap().skip(1) {
                 let (_, bytes) = row.unwrap();
                 let decoded =
                     riffdb_storage_api::decode_service_audit_record(bytes.value()).unwrap();
@@ -264,7 +265,7 @@ fn mixed_follower_audit_generations_crash_atomically_with_their_physical_receipt
                         .administration()
                         .unwrap()
                         .get(),
-                    2
+                    3
                 );
                 assert_eq!(checked.attribution(), riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup);
             }

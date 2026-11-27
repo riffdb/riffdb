@@ -103,22 +103,26 @@ fn physical_catalog_selection_refuses_source_injection_and_missing_authority() {
 
 // req: STO-012, REC-001
 #[test]
-fn inactive_table_probe_never_creates_metadata_or_accepts_source_authority() {
+fn uncataloged_table_probe_refuses_without_creating_metadata_or_source_authority() {
     use redb::{ReadableTable, TableHandle};
     let scope = crate::test_path::ScopedDirectory::new("source-catalog-table-probe");
     let database = redb::Database::create(scope.join("db.redb")).unwrap();
     let transaction = database.begin_write().unwrap();
-    assert!(
+    // A store without a declared catalog V3 is refused (ADR-0399); the probe
+    // never creates META to find that out.
+    assert_eq!(
         crate::changelog_v3_write::table_inventory(&transaction)
-            .unwrap()
-            .is_empty()
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::CorruptData
     );
     assert_eq!(transaction.list_tables().unwrap().count(), 0);
     transaction.open_table(crate::layout::ENTITIES).unwrap();
-    let expected = std::collections::BTreeSet::from(["entities"]);
     assert_eq!(
-        crate::changelog_v3_write::table_inventory(&transaction).unwrap(),
-        expected
+        crate::changelog_v3_write::table_inventory(&transaction)
+            .unwrap_err()
+            .kind(),
+        StorageErrorKind::CorruptData
     );
     let source: redb::TableDefinition<&[u8], &[u8]> =
         redb::TableDefinition::new(N::ProjectionSourceRows.table());
@@ -152,9 +156,19 @@ fn inactive_table_probe_never_creates_metadata_or_accepts_source_authority() {
         crate::changelog_v3_write::table_inventory(&transaction).unwrap(),
         std::collections::BTreeSet::from(["entities", "meta"])
     );
+    // Catalog V3 declares the replay-source tables as primary authority...
     transaction.open_table(source).unwrap();
-    assert!(crate::changelog_v3_write::table_inventory(&transaction).is_err());
+    assert_eq!(
+        crate::changelog_v3_write::table_inventory(&transaction).unwrap(),
+        std::collections::BTreeSet::from(["entities", "meta", N::ProjectionSourceRows.table()])
+    );
     transaction.delete_table(source).unwrap();
+    // ...but the rebuildable generation base lives only in the derived engine.
+    let derived: redb::TableDefinition<&[u8], &[u8]> =
+        redb::TableDefinition::new(N::GenerationSourceBases.table());
+    transaction.open_table(derived).unwrap();
+    assert!(crate::changelog_v3_write::table_inventory(&transaction).is_err());
+    transaction.delete_table(derived).unwrap();
     {
         let mut meta = transaction.open_table(crate::layout::META).unwrap();
         meta.insert(catalog_key, [0xff].as_slice()).unwrap();

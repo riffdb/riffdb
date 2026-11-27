@@ -5439,7 +5439,7 @@ mod tests {
                 .administration()
                 .unwrap()
                 .get(),
-            2
+            3
         );
         assert!(!receipt.mutations().is_empty());
         let exact = receipt.encode().unwrap();
@@ -5552,7 +5552,8 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(root.open_table(AUDIT).unwrap().len().unwrap(), 0);
+            // Only the catalog origin's audit row.
+            assert_eq!(root.open_table(AUDIT).unwrap().len().unwrap(), 1);
             assert!(
                 root.open_table(crate::layout::ENTITIES)
                     .unwrap()
@@ -5605,7 +5606,7 @@ mod tests {
                 .administration()
                 .unwrap()
                 .get(),
-            1
+            2
         );
         assert_eq!(
             direct
@@ -5614,7 +5615,7 @@ mod tests {
                 .administration()
                 .unwrap()
                 .get(),
-            2
+            3
         );
         assert!(cursor.next_receipt().unwrap().is_none());
     }
@@ -5671,7 +5672,8 @@ mod tests {
                 );
                 assert_eq!(
                     root.open_table(AUDIT).unwrap().len().unwrap(),
-                    if committed { 2 } else { 0 }
+                    // The catalog origin holds one audit row.
+                    if committed { 3 } else { 1 }
                 );
                 let receipts = root
                     .open_table(crate::changelog_v3_activation::HISTORY)
@@ -5692,7 +5694,7 @@ mod tests {
                             .administration()
                             .unwrap()
                             .get(),
-                        2
+                        3
                     );
                 }
                 if let Some(prior) = &prior {
@@ -5878,11 +5880,10 @@ mod tests {
                 .is_none()
             );
             let pin = ports.shared.database.begin_read().unwrap();
-            assert!(
-                pin.open_table(crate::layout::AUDIT)
-                    .unwrap()
-                    .is_empty()
-                    .unwrap()
+            // Only the catalog origin's audit row.
+            assert_eq!(
+                pin.open_table(crate::layout::AUDIT).unwrap().len().unwrap(),
+                1
             );
             assert_eq!(
                 pin.open_table(crate::changelog_v3_activation::HISTORY)

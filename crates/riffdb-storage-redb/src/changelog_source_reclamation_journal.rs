@@ -361,11 +361,10 @@ mod tests {
     #[test]
     fn source_cut_materializes_an_actual_maximum_sized_canonical_preimage() {
         use riffdb_storage_api::{
-            AuthoritativeMutationV3, AuthoritativeStateCatalogV1,
+            AuthoritativeMutationV3, AuthoritativeStateCatalogV3,
             AuthoritativeTransactionBindingV3, ChangelogAttributionV3, ChangelogLineageV3,
             LeadershipEpochV1, MAX_CHANGELOG_FRAME_BYTES,
         };
-        use riffdb_types::DualFrontier;
         let (_scope, ports, _) = crate::changelog_v3_control_tests::fixture();
         let original = crate::changelog_v3_roots::read_checkpoint_roots(
             &ports.shared.database.begin_read().unwrap(),
@@ -376,7 +375,7 @@ mod tests {
             original.lineage().database_id(),
             1,
             LeadershipEpochV1::initial(),
-            AuthoritativeStateCatalogV1.digest(),
+            AuthoritativeStateCatalogV3.digest(),
         )
         .unwrap();
         let binding = AuthoritativeTransactionBindingV3 {
@@ -384,26 +383,38 @@ mod tests {
             history_incarnation: 1,
             predecessor: None,
             sequence: riffdb_storage_api::ChangelogTransactionSequence::new(1).unwrap(),
-            predecessor_frontier: DualFrontier::INITIAL,
-            covered_frontier: DualFrontier::INITIAL,
+            predecessor_frontier: original.tail().frontier(),
+            covered_frontier: original.tail().frontier(),
             prior_history_hash: [0; 32],
         };
-        let maximum = MAX_CHANGELOG_FRAME_BYTES - (166 + 4 * 33 + 48 + 4);
-        let receipt = AuthoritativeTransactionV3::new_for_catalog(
-            binding,
-            ChangelogAttributionV3::V3Activation,
-            vec![
-                AuthoritativeMutationV3::put(
-                    N::Entities,
-                    b"a",
-                    None,
-                    &vec![0x71; maximum - 160 - 44 - 1],
-                )
-                .unwrap(),
-            ],
-            lineage.catalog_digest(),
-        )
-        .unwrap();
+        let receipt_of = |value: usize| {
+            AuthoritativeTransactionV3::new_for_catalog(
+                binding,
+                ChangelogAttributionV3::V3Activation,
+                vec![
+                    AuthoritativeMutationV3::put(N::Entities, b"a", None, &vec![0x71; value])
+                        .unwrap(),
+                ],
+                lineage.catalog_digest(),
+            )
+        };
+        // The catalog's receipt ceiling depends on its source count: find
+        // the largest value the catalog V3 receipt admits.
+        let (mut admitted, mut refused) = (0, MAX_CHANGELOG_FRAME_BYTES);
+        while refused - admitted > 1 {
+            let middle = admitted + (refused - admitted) / 2;
+            if receipt_of(middle).is_ok() {
+                admitted = middle;
+            } else {
+                refused = middle;
+            }
+        }
+        assert_eq!(
+            receipt_of(refused).unwrap_err(),
+            riffdb_storage_api::ChangelogV3Error::LimitExceeded
+        );
+        let receipt = receipt_of(admitted).unwrap();
+        let maximum = receipt.encode().unwrap().len();
         let anchor = Point::from_receipt(&receipt).unwrap();
         let canonical = receipt.encode().unwrap();
         drop(receipt);
@@ -445,8 +456,8 @@ mod tests {
             let mut meta = tx.open_table(crate::layout::META).unwrap();
             meta.insert(
                 N::AuthoritativeStateCatalog.metadata_key().unwrap(),
-                riffdb_storage_api::proto_codec::encode_authoritative_state_catalog_v1(
-                    AuthoritativeStateCatalogV1,
+                riffdb_storage_api::proto_codec::encode_authoritative_state_catalog_v3(
+                    AuthoritativeStateCatalogV3,
                 )
                 .unwrap()
                 .as_bytes(),
