@@ -30,18 +30,18 @@ RiffDB durably replaces the record with its next dirty generation, so a crash
 after readiness cannot leave clean evidence behind.
 
 Whatever the lifecycle record holds (clean, dirty, missing, malformed, stale,
-copied, or contradictory), startup does not walk the population. It opens the
-storage engine, checks the durable-format identity, recovers the complete
-journal suffix, validates the bounded fixed metadata, catalog, and query-module
-roots, admits the current
-registry through a retained checkpoint or exact Completed binding, consumes
-the dirty generation, and only then
-publishes readiness. It does not enumerate entity, index, history, event,
-audit, provenance, projection, outbox, or idempotency rows, and repeating it
-creates no command, event, outcome, provenance, audit, projection, outbox, or
-allocator advance. The state that recovery itself owns is capped at a compiled
-64 MiB; exceeding the cap is a typed internal-defect refusal, never a partial
-start.
+copied, or contradictory), it never selects a population walk. When the
+current registry is admitted through a retained validated-prefix checkpoint or
+an exact Completed binding, startup opens the storage engine, checks the
+durable-format identity, recovers the complete journal suffix, validates the
+bounded fixed metadata, catalog, and query-module roots, consumes the dirty
+generation, and only then publishes readiness. This bounded path does not
+enumerate entity, index, history, event, audit, provenance, projection, outbox,
+or idempotency rows, and repeating it creates no command, event, outcome,
+provenance, audit, projection, outbox, or allocator advance. The state that
+recovery itself owns is capped at a compiled 64 MiB; exceeding the cap is a
+typed internal-defect refusal, never a partial start. Without either the
+checkpoint or the binding, startup runs complete validation before readiness.
 
 An I/O failure during journal extent rotation fences writes until the database
 reopens and recovers the acknowledged journal prefix.
