@@ -28,7 +28,7 @@ fn restamp(
 ) -> crate::store::RedbOperationalPorts {
     drop(ports);
     crate::backup::stamp_history_incarnation(
-        &scope.join("db.redb"),
+        scope.join("db.redb"),
         incarnation,
         riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
     )

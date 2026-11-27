@@ -143,7 +143,7 @@ fn captured_immediate_transaction_commits_one_exact_receipt_without_reopening_th
     let (store, history) = fresh(&scope.join("db.redb"));
     let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
-        &database,
+        database,
         RedbCommitProfile::Hardened,
         ChangelogAttributionV3::CatalogAdministration,
     )
@@ -198,7 +198,7 @@ fn captured_immediate_binds_actual_allocator_post_images_and_refuses_lineage_cha
     let (store, history) = fresh(&scope.join("db.redb"));
     let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
-        &database,
+        database,
         RedbCommitProfile::Standard,
         ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
     )
@@ -236,9 +236,9 @@ fn captured_immediate_binds_actual_allocator_post_images_and_refuses_lineage_cha
         after.tail().sequence().get(),
         history.tail().sequence().get() + 1
     );
-    let original_metadata = metadata(&database);
+    let original_metadata = metadata(database);
     let write = CapturedImmediateWrite::begin(
-        &database,
+        database,
         RedbCommitProfile::Hardened,
         ChangelogAttributionV3::CatalogAdministration,
     )
@@ -252,7 +252,7 @@ fn captured_immediate_binds_actual_allocator_post_images_and_refuses_lineage_cha
         )
         .unwrap();
     assert!(write.finish().is_err());
-    assert_eq!(metadata(&database), original_metadata);
+    assert_eq!(metadata(database), original_metadata);
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn captured_immediate_noop_keeps_position_and_missing_table_poisons_finish() {
     let (store, history) = fresh(&scope.join("db.redb"));
     let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
-        &database,
+        database,
         RedbCommitProfile::Standard,
         ChangelogAttributionV3::CatalogAdministration,
     )
@@ -287,16 +287,16 @@ fn captured_immediate_noop_keeps_position_and_missing_table_poisons_finish() {
     let raw = database.begin_write().unwrap();
     raw.delete_table(ENTITIES).unwrap();
     raw.commit().unwrap();
-    let before = metadata(&database);
+    let before = metadata(database);
     let write = CapturedImmediateWrite::begin(
-        &database,
+        database,
         RedbCommitProfile::Standard,
         ChangelogAttributionV3::CatalogAdministration,
     )
     .unwrap();
     assert!(write.open_table(ENTITIES).is_err());
     assert!(write.finish().is_err());
-    assert_eq!(metadata(&database), before);
+    assert_eq!(metadata(database), before);
     assert!(database.begin_read().unwrap().open_table(ENTITIES).is_err());
 }
 
@@ -309,7 +309,7 @@ fn captured_immediate_process_child() {
     let (store, _history) = fresh(Path::new(&path));
     let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
-        &database,
+        database,
         RedbCommitProfile::Hardened,
         ChangelogAttributionV3::CatalogAdministration,
     )
@@ -374,14 +374,14 @@ fn primary_fencing_cannot_enter_generic_direct_mutation_owners() {
     let scope = crate::test_path::ScopedDirectory::new("primary-fence-direct-refusal");
     let (store, _) = fresh(&scope.join("db.redb"));
     let database: &Database = &store.shared.database;
-    let before = metadata(&database);
+    let before = metadata(database);
     for profile in [RedbCommitProfile::Standard, RedbCommitProfile::Hardened] {
         let result =
-            CapturedImmediateWrite::begin(&database, profile, ChangelogAttributionV3::PrimaryFence);
+            CapturedImmediateWrite::begin(database, profile, ChangelogAttributionV3::PrimaryFence);
         assert!(
             matches!(result, Err(error) if error.kind() == StorageErrorKind::InvariantViolation)
         );
-        assert_eq!(metadata(&database), before);
+        assert_eq!(metadata(database), before);
     }
 }
 

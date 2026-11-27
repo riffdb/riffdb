@@ -422,8 +422,7 @@ fn archive_receipt_v3_goldens_preserve_exact_bytes_and_refuse_unknown_encodings(
     .collect::<Vec<_>>();
     fs::write(&path, &frozen).unwrap();
     let refused = RedbMaintenanceStorage::open(root.0.join("db.redb"), root.0.join("backups"))
-        .err()
-        .expect("a reserved-catalog archive receipt must be refused");
+        .expect_err("a reserved-catalog archive receipt must be refused");
     assert_eq!(refused.kind(), StorageErrorKind::IncompatibleFormat);
     assert_eq!(fs::read(&path).unwrap(), frozen);
     fs::write(&path, &selected).unwrap();

@@ -158,7 +158,7 @@ fn journal_recovery_admits_nested_terminal_work_before_any_replay_mutation() {
     publish_recovery_source(&path, &source);
     let before = crate::journal::content_digest(&std::fs::read(&path).unwrap());
     assert_eq!(
-        crate::journal::recover_journal_path(&database, &path, lineage().database_id()),
+        crate::journal::recover_journal_path(database, &path, lineage().database_id()),
         Err(crate::journal::JournalIoError::Capacity)
     );
     assert_eq!(
@@ -208,7 +208,7 @@ fn journal_recovery_preserves_a_materialized_prefix_and_replays_only_its_exact_s
     let path = scope.join("source.journal");
     publish_recovery_sources(&path, &[&first, &second]);
     let old_pin = database.begin_read().unwrap();
-    crate::journal::recover_journal_path(&database, &path, lineage().database_id()).unwrap();
+    crate::journal::recover_journal_path(database, &path, lineage().database_id()).unwrap();
     let pin = database.begin_read().unwrap();
     assert_eq!(
         crate::changelog_v3_journal::verify_materialized_frame(&pin, &first).unwrap(),
@@ -274,7 +274,7 @@ fn journal_recovery_refuses_skipped_or_duplicate_v3_positions_before_replay() {
         publish_recovery_sources(&path, &[&first, &second]);
         let before = std::fs::read(&path).unwrap();
         assert_eq!(
-            crate::journal::recover_journal_path(&database, &path, lineage().database_id()),
+            crate::journal::recover_journal_path(database, &path, lineage().database_id()),
             Err(crate::journal::JournalIoError::Corrupt)
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -305,7 +305,7 @@ fn journal_recovery_materializes_v3_before_reclaim_and_retries_without_another_r
     let path = scope.join("source.journal");
     publish_recovery_source(&path, &source);
     let before = std::fs::read(&path).unwrap();
-    crate::journal::recover_journal_path(&database, &path, lineage().database_id()).unwrap();
+    crate::journal::recover_journal_path(database, &path, lineage().database_id()).unwrap();
     let pin = database.begin_read().unwrap();
     let receipt = crate::changelog_v3_journal::verify_materialized_frame(&pin, &source).unwrap();
     let successor = history.advance(&receipt).unwrap();
@@ -319,7 +319,7 @@ fn journal_recovery_materializes_v3_before_reclaim_and_retries_without_another_r
     assert_eq!(tail.transition_count, 0);
     assert_ne!(std::fs::read(&path).unwrap(), before);
     let reclaimed = std::fs::read(&path).unwrap();
-    crate::journal::recover_journal_path(&database, &path, lineage().database_id()).unwrap();
+    crate::journal::recover_journal_path(database, &path, lineage().database_id()).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), reclaimed);
     assert_eq!(
         crate::changelog_v3_roots::validate_retained_history(&database.begin_read().unwrap())
@@ -341,7 +341,7 @@ fn journal_recovery_verifies_original_v3_overlap_after_a_later_direct_overwrite(
         crate::changelog_v3_journal::materialize_recovered_frame(&transaction, &source).unwrap();
     transaction.commit().unwrap();
     let direct = crate::changelog_v3_write::CapturedImmediateWrite::begin(
-        &database,
+        database,
         RedbCommitProfile::Standard,
         riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
     )
@@ -375,7 +375,7 @@ fn journal_recovery_verifies_original_v3_overlap_after_a_later_direct_overwrite(
     let history =
         crate::changelog_v3_roots::validate_retained_history(&database.begin_read().unwrap())
             .unwrap();
-    crate::journal::recover_journal_path(&database, &path, lineage().database_id()).unwrap();
+    crate::journal::recover_journal_path(database, &path, lineage().database_id()).unwrap();
     let pin = database.begin_read().unwrap();
     assert_eq!(
         crate::changelog_v3_journal::verify_materialized_frame(&pin, &source).unwrap(),
@@ -457,7 +457,7 @@ fn journal_recovery_refuses_v3_gaps_and_partial_evidence_without_reclaiming_sour
         let path = scope.join("source.journal");
         publish_recovery_source(&path, &source);
         let journal_before = std::fs::read(&path).unwrap();
-        let roots_before = metadata(&database);
+        let roots_before = metadata(database);
         let commits_before = database
             .begin_read()
             .unwrap()
@@ -467,12 +467,12 @@ fn journal_recovery_refuses_v3_gaps_and_partial_evidence_without_reclaiming_sour
             .unwrap();
         for _ in 0..2 {
             assert_eq!(
-                crate::journal::recover_journal_path(&database, &path, lineage().database_id()),
+                crate::journal::recover_journal_path(database, &path, lineage().database_id()),
                 Err(crate::journal::JournalIoError::Corrupt),
                 "{fault}"
             );
             assert_eq!(std::fs::read(&path).unwrap(), journal_before, "{fault}");
-            assert_eq!(metadata(&database), roots_before, "{fault}");
+            assert_eq!(metadata(database), roots_before, "{fault}");
             assert_eq!(
                 database
                     .begin_read()
@@ -795,14 +795,14 @@ fn journal_materialization_refuses_cancelled_wrong_before_image_and_partial_root
         .remove(key(N::LeadershipEpoch).unwrap())
         .unwrap();
     transaction.commit().unwrap();
-    let before = metadata(&database);
+    let before = metadata(database);
     let transaction = database.begin_write().unwrap();
     assert!(
         crate::changelog_v3_journal::materialize_recovered_frame(&transaction, &source).is_err()
     );
     // Root refusal must happen before any write, even if a broken caller commits.
     transaction.commit().unwrap();
-    assert_eq!(metadata(&database), before);
+    assert_eq!(metadata(database), before);
 }
 
 #[test]
@@ -868,7 +868,7 @@ fn complete_changelog_history_validation_rejects_rechecksummed_broken_interiors(
         );
         assert!(crate::changelog_v3_roots::validate_retained_history(&fresh).is_err());
         assert_eq!(
-            crate::journal::recover_journal_path(&database, &path, lineage().database_id()),
+            crate::journal::recover_journal_path(database, &path, lineage().database_id()),
             Err(crate::journal::JournalIoError::Corrupt)
         );
         assert_eq!(std::fs::read(&path).unwrap(), journal_before);
@@ -1012,7 +1012,7 @@ fn journal_recovery_validates_referenced_preimages_without_enumerating_untouched
     );
     let path = scope.join("source.journal");
     publish_recovery_source(&path, &source);
-    crate::journal::recover_journal_path(&database, &path, lineage().database_id())
+    crate::journal::recover_journal_path(database, &path, lineage().database_id())
         .expect("the production two-pass recovery must not enumerate unrelated history");
     let pin = database.begin_read().unwrap();
     let recovered = crate::changelog_v3_journal::verify_materialized_frame(&pin, &source).unwrap();
@@ -1028,6 +1028,6 @@ fn journal_recovery_validates_referenced_preimages_without_enumerating_untouched
         "bounded recovery must leave corruption visible to complete validation"
     );
     drop(pin);
-    crate::journal::recover_journal_path(&database, &path, lineage().database_id())
+    crate::journal::recover_journal_path(database, &path, lineage().database_id())
         .expect("the recovered empty extent must be idempotent");
 }

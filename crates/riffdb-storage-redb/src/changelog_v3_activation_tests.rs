@@ -59,7 +59,7 @@ fn write_transaction_root_validation_uses_current_bytes_without_creating_missing
     let root = crate::test_path::ScopedDirectory::new("v3-write-root");
     let (store, history) = fresh(&root.join("database.redb"));
     let database: &Database = &store.shared.database;
-    let complete = metadata(&database);
+    let complete = metadata(database);
     let transaction = database.begin_write().unwrap();
     assert_eq!(
         crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction).unwrap(),
@@ -77,7 +77,7 @@ fn write_transaction_root_validation_uses_current_bytes_without_creating_missing
     }
     assert!(crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction).is_err());
     transaction.abort().unwrap();
-    assert_eq!(metadata(&database), complete);
+    assert_eq!(metadata(database), complete);
     let transaction = database.begin_write().unwrap();
     transaction.delete_table(HISTORY).unwrap();
     transaction.commit().unwrap();
@@ -90,7 +90,7 @@ fn write_transaction_root_validation_uses_current_bytes_without_creating_missing
             .any(|table| table.name() == HISTORY.name())
     );
     transaction.commit().unwrap();
-    assert_eq!(metadata(&database), complete);
+    assert_eq!(metadata(database), complete);
     assert!(
         !database
             .begin_read()
@@ -132,7 +132,7 @@ fn immediate_receipt_publishes_exact_mutations_allocator_and_tail_atomically() {
     .unwrap();
     let pin = database.begin_read().unwrap();
     let prepared =
-        PreparedImmediateReceipt::apply(&database, RedbCommitProfile::Hardened, &receipt).unwrap();
+        PreparedImmediateReceipt::apply(database, RedbCommitProfile::Hardened, &receipt).unwrap();
     assert_eq!(
         crate::changelog_v3_roots::read_checkpoint_roots(&pin).unwrap(),
         Some(history)
@@ -169,7 +169,7 @@ fn immediate_receipt_publishes_exact_mutations_allocator_and_tail_atomically() {
     );
     drop(read);
     assert!(
-        PreparedImmediateReceipt::apply(&database, RedbCommitProfile::Hardened, &receipt).is_err(),
+        PreparedImmediateReceipt::apply(database, RedbCommitProfile::Hardened, &receipt).is_err(),
         "duplicate predecessor refuses, never overwrites"
     );
     drop(store);
@@ -274,7 +274,7 @@ fn checkpoint_receipt_plan_binds_one_pinned_prefix_and_exact_metadata_before_ima
         )
     );
     crate::changelog_v3_write::PreparedImmediateReceipt::apply(
-        &database,
+        database,
         RedbCommitProfile::Hardened,
         &receipt,
     )
@@ -289,7 +289,7 @@ fn checkpoint_receipt_plan_binds_one_pinned_prefix_and_exact_metadata_before_ima
     );
     assert!(
         crate::changelog_v3_write::PreparedImmediateReceipt::apply(
-            &database,
+            database,
             RedbCommitProfile::Hardened,
             &receipt
         )
@@ -333,7 +333,7 @@ fn checkpoint_receipt_plan_binds_one_pinned_prefix_and_exact_metadata_before_ima
         ))
     );
     crate::changelog_v3_write::PreparedImmediateReceipt::apply(
-        &database,
+        database,
         RedbCommitProfile::Hardened,
         &next_receipt,
     )
@@ -371,7 +371,7 @@ fn immediate_receipt_history_retains_original_put_after_later_delete() {
             ],
         );
         let frozen = put.encode().unwrap();
-        PreparedImmediateReceipt::apply(&database, profile, &put)
+        PreparedImmediateReceipt::apply(database, profile, &put)
             .unwrap()
             .commit_for_test()
             .unwrap();
@@ -393,7 +393,7 @@ fn immediate_receipt_history_retains_original_put_after_later_delete() {
                 .unwrap(),
             ],
         );
-        PreparedImmediateReceipt::apply(&database, profile, &delete)
+        PreparedImmediateReceipt::apply(database, profile, &delete)
             .unwrap()
             .commit_for_test()
             .unwrap();
@@ -499,12 +499,12 @@ fn immediate_receipt_refuses_wrong_preconditions_missing_tables_and_false_fronti
             }
             _ => unreachable!(),
         }
-        let before = metadata(&database);
+        let before = metadata(database);
         assert!(
-            PreparedImmediateReceipt::apply(&database, RedbCommitProfile::Hardened, &receipt)
+            PreparedImmediateReceipt::apply(database, RedbCommitProfile::Hardened, &receipt)
                 .is_err()
         );
-        assert_eq!(metadata(&database), before);
+        assert_eq!(metadata(database), before);
         let read = database.begin_read().unwrap();
         assert_eq!(read.open_table(HISTORY).unwrap().len().unwrap(), 1);
         if arm == 1 {
@@ -870,12 +870,12 @@ fn retained_v3_roots_refuse_missing_malformed_or_cross_bound_state_read_only() {
             _ => (),
         }
         transaction.commit().unwrap();
-        let before = metadata(&database);
+        let before = metadata(database);
         assert!(
             crate::changelog_v3_roots::read_checkpoint_roots(&database.begin_read().unwrap())
                 .is_err(),
             "accepted arm {arm}"
         );
-        assert_eq!(metadata(&database), before);
+        assert_eq!(metadata(database), before);
     }
 }

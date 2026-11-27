@@ -165,7 +165,6 @@ fn replication_inventory_classifies_every_storage_namespace() {
                 last_row = Some(key);
             }
             AuthoritativeStateStepV3::EndNamespace(namespace) => {
-                let namespace = namespace;
                 assert_eq!(Some(&namespace), namespaces.get(ended.len()));
                 assert!(ended.insert(namespace));
             }

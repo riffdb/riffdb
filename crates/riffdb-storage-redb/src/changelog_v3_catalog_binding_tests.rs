@@ -40,7 +40,7 @@ fn root_validation_rejects_checksum_valid_history_with_different_catalog_without
         )
         .unwrap();
     write.commit().unwrap();
-    let before = metadata(&database);
+    let before = metadata(database);
     let check = |database: &Database| {
         let read = database.begin_read().unwrap();
         assert_eq!(
@@ -57,7 +57,7 @@ fn root_validation_rejects_checksum_valid_history_with_different_catalog_without
         write.abort().unwrap();
         assert_eq!(metadata(database), before);
     };
-    check(&database);
+    check(database);
     drop(store);
     check(&Database::open(&path).unwrap());
 }
@@ -97,7 +97,7 @@ fn v3_roots_refuse_revision_one_or_malformed_admission_evidence() {
             .insert(admission_key, bytes.as_slice())
             .unwrap();
         write.commit().unwrap();
-        let before = metadata(&database);
+        let before = metadata(database);
         let check = |database: &Database| {
             let read = database.begin_read().unwrap();
             assert_eq!(
@@ -116,7 +116,7 @@ fn v3_roots_refuse_revision_one_or_malformed_admission_evidence() {
             write.abort().unwrap();
             assert_eq!(metadata(database), before);
         };
-        check(&database);
+        check(database);
         drop(store);
         check(&Database::open(&path).unwrap());
     }
