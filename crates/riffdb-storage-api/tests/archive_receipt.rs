@@ -5,8 +5,12 @@ use riffdb_types::*;
 
 fn selected(last: u64) -> ArchiveRestoreSelectionV3 {
     let text = match last {
-        3 => include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-3.hex"),
-        5 => include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-5.hex"),
+        3 => include_str!(
+            "../../../fixtures/replication/archive-manifest-v1-unencrypted-3-catalog-v3.hex"
+        ),
+        5 => include_str!(
+            "../../../fixtures/replication/archive-manifest-v1-unencrypted-5-catalog-v3.hex"
+        ),
         _ => panic!("fixture terminal"),
     };
     let bytes = text

@@ -2,7 +2,7 @@
 use super::codec::{decode_promotion_receipt, encode_promotion_receipt};
 use riffdb_storage_api::ReplicationPromotionFailureV1 as Failure;
 use riffdb_storage_api::{
-    AuditPrincipalV1, AuthoritativeStateCatalogV2, ChangelogHistoryPointV3 as Point,
+    AuditPrincipalV1, AuthoritativeStateCatalogV3, ChangelogHistoryPointV3 as Point,
     ChangelogHistoryStateV3 as History, ChangelogLineageV3 as Lineage,
     ChangelogTransactionSequence as Sequence, PrimaryFenceSourceEvidenceV1 as Evidence,
     ReplicationFollowerStateV3 as Follower, ReplicationPromotionRequestV1 as Request,
@@ -45,7 +45,7 @@ fn fixture(
         DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap(),
         incarnation,
         LeadershipEpochV1::new(epoch).unwrap(),
-        AuthoritativeStateCatalogV2.digest(),
+        AuthoritativeStateCatalogV3.digest(),
     )
     .unwrap();
     let target = ReplicationFollowerAuditTargetV1::new(
@@ -58,7 +58,8 @@ fn fixture(
     let fence_id =
         ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10]).unwrap();
     let generation = Sequence::new(4).unwrap();
-    let fence = Fence::new(
+    let fence = Fence::new_catalog_bound(
+        lineage,
         AdministrationSequence::new(6).unwrap(),
         Timestamp::new(1234, 0).unwrap(),
         fence_id,
@@ -271,7 +272,7 @@ fn promotion_receipt_v1_exact_compatibility_fixtures() {
     for (name, receipt) in [
         ("attempted", attempted()),
         ("denied", denied),
-        ("succeeded", all_progress().pop().unwrap()),
+        ("succeeded-catalog-v3", all_progress().pop().unwrap()),
     ] {
         let encoded = encode_promotion_receipt(&receipt).unwrap();
         let hex = encoded
@@ -286,6 +287,26 @@ fn promotion_receipt_v1_exact_compatibility_fixtures() {
         assert_eq!(hex, fs::read_to_string(&path).unwrap());
         assert_eq!(decode_promotion_receipt(&encoded).unwrap(), receipt);
     }
+}
+
+/// The frozen succeeded receipt an earlier build wrote selects a catalog V2
+/// fence (a revision-1 record). It stays registered (VER-007) and its ledger
+/// file is refused as corrupt, never decoded (ADR-0399).
+// req: VER-007, CVT-012
+#[test]
+fn frozen_catalog_v2_promotion_receipt_is_refused() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/replication");
+    let hex = fs::read_to_string(root.join("promotion-receipt-v1-succeeded.hex")).unwrap();
+    let bytes = hex
+        .trim()
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        decode_promotion_receipt(&bytes).unwrap_err().kind(),
+        riffdb_storage_api::StorageErrorKind::CorruptData
+    );
 }
 
 fn ledger_path(backup: &Path) -> PathBuf {

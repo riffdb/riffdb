@@ -122,16 +122,20 @@ fn archive_manifest_frozen_vectors_preserve_both_encryption_declarations() {
     let pairs = [
         (
             ArchiveEncryptionPostureV1::Unencrypted,
-            include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-3.hex"),
-            include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-5.hex"),
+            include_str!(
+                "../../../fixtures/replication/archive-manifest-v1-unencrypted-3-catalog-v3.hex"
+            ),
+            include_str!(
+                "../../../fixtures/replication/archive-manifest-v1-unencrypted-5-catalog-v3.hex"
+            ),
         ),
         (
             ArchiveEncryptionPostureV1::OperatorManaged,
             include_str!(
-                "../../../fixtures/replication/archive-manifest-v1-operator-managed-3.hex"
+                "../../../fixtures/replication/archive-manifest-v1-operator-managed-3-catalog-v3.hex"
             ),
             include_str!(
-                "../../../fixtures/replication/archive-manifest-v1-operator-managed-5.hex"
+                "../../../fixtures/replication/archive-manifest-v1-operator-managed-5-catalog-v3.hex"
             ),
         ),
     ];
@@ -183,7 +187,7 @@ fn archive_manifest_refuses_checksumming_over_impossible_ranges_and_lengths() {
     }
 }
 
-// req: AFC-013, CVT-012
+// req: AFC-013, CVT-012, VER-007
 #[test]
 fn archive_manifest_naming_a_reserved_catalog_is_an_unsupported_format() {
     use sha2::{Digest as _, Sha256};
@@ -214,6 +218,25 @@ fn archive_manifest_naming_a_reserved_catalog_is_an_unsupported_format() {
     ] {
         assert_eq!(
             ArchiveManifestV1::decode(&with_catalog(reserved)),
+            Err(ArchiveConsumerErrorV1::UnsupportedFormat)
+        );
+    }
+    // The frozen vectors an earlier build's fixture wrote bind catalog V1;
+    // they stay registered (VER-007) and are refused the same way.
+    for frozen in [
+        include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-3.hex"),
+        include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-5.hex"),
+        include_str!("../../../fixtures/replication/archive-manifest-v1-operator-managed-3.hex"),
+        include_str!("../../../fixtures/replication/archive-manifest-v1-operator-managed-5.hex"),
+    ] {
+        let bytes: Vec<u8> = frozen
+            .trim()
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        assert_eq!(
+            ArchiveManifestV1::decode(&bytes),
             Err(ArchiveConsumerErrorV1::UnsupportedFormat)
         );
     }

@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .join(format!("{id}.receipt-v3"));
     fixture(root, "accepted", &fs::read(&path)?, check)?;
     let hex = fs::read_to_string(
-        root.join("fixtures/replication/archive-manifest-v1-unencrypted-3.hex"),
+        root.join("fixtures/replication/archive-manifest-v1-unencrypted-3-catalog-v3.hex"),
     )?;
     let bytes = hex
         .trim()
@@ -70,7 +70,16 @@ fn fixture(
     bytes: &[u8],
     check: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let name = format!("fixtures/compatibility/offline-maintenance-archive-{phase}-receipt-v3.hex");
+    // Catalog V3 bytes of a phase whose earlier vector stays frozen (VER-007)
+    // carry the `-catalog-v3` suffix.
+    let suffix = if phase == "selected" {
+        "-catalog-v3"
+    } else {
+        ""
+    };
+    let name = format!(
+        "fixtures/compatibility/offline-maintenance-archive-{phase}-receipt-v3{suffix}.hex"
+    );
     let text = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n";
     if check {
         if fs::read(root.join(&name))? != text.as_bytes() {

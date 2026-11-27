@@ -50,7 +50,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             before = archive.append(bytes.clone())?;
             let sink = archive.into_sink();
             let manifest = sink.previous.ok_or("missing manifest")?;
-            let path = directory.join(format!("archive-manifest-v1-{name}-{application}.hex"));
+            let path = directory.join(format!(
+                "archive-manifest-v1-{name}-{application}-catalog-v3.hex"
+            ));
             let mut encoded = String::new();
             for byte in manifest.encode() {
                 write!(encoded, "{byte:02x}")?;

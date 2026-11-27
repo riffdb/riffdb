@@ -70,9 +70,13 @@ fn accepted(seed: u8) -> OfflineMaintenanceReceiptV3 {
 }
 fn selection(last: u64) -> ArchiveRestoreSelectionV3 {
     let text = if last == 3 {
-        include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-3.hex")
+        include_str!(
+            "../../../fixtures/replication/archive-manifest-v1-unencrypted-3-catalog-v3.hex"
+        )
     } else {
-        include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-5.hex")
+        include_str!(
+            "../../../fixtures/replication/archive-manifest-v1-unencrypted-5-catalog-v3.hex"
+        )
     };
     let bytes = text
         .trim()
@@ -376,7 +380,7 @@ fn archive_receipt_v3_goldens_preserve_exact_bytes_and_refuse_unknown_encodings(
     assert_eq!(
         hex(&selected),
         include_str!(
-            "../../../fixtures/compatibility/offline-maintenance-archive-selected-receipt-v3.hex"
+            "../../../fixtures/compatibility/offline-maintenance-archive-selected-receipt-v3-catalog-v3.hex"
         )
         .trim()
     );
@@ -405,6 +409,23 @@ fn archive_receipt_v3_goldens_preserve_exact_bytes_and_refuse_unknown_encodings(
         );
         assert_eq!(fs::read(&path).unwrap(), body);
     }
+    // The frozen selected receipt an earlier build wrote (VER-007) binds a
+    // reserved-catalog manifest: another release's format, refused without
+    // touching the file, never decoded (ADR-0399).
+    let frozen = include_str!(
+        "../../../fixtures/compatibility/offline-maintenance-archive-selected-receipt-v3.hex"
+    )
+    .trim()
+    .as_bytes()
+    .chunks_exact(2)
+    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+    .collect::<Vec<_>>();
+    fs::write(&path, &frozen).unwrap();
+    let refused = RedbMaintenanceStorage::open(root.0.join("db.redb"), root.0.join("backups"))
+        .err()
+        .expect("a reserved-catalog archive receipt must be refused");
+    assert_eq!(refused.kind(), StorageErrorKind::IncompatibleFormat);
+    assert_eq!(fs::read(&path).unwrap(), frozen);
     fs::write(&path, &selected).unwrap();
     let (mut store, _) = root.open();
     assert_eq!(

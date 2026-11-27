@@ -6,7 +6,9 @@ use riffdb_types::{
 };
 
 fn manifest() -> ArchiveManifestV1 {
-    let hex = include_str!("../../../fixtures/replication/archive-manifest-v1-unencrypted-3.hex");
+    let hex = include_str!(
+        "../../../fixtures/replication/archive-manifest-v1-unencrypted-3-catalog-v3.hex"
+    );
     let bytes = hex
         .trim()
         .as_bytes()

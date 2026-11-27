@@ -736,6 +736,10 @@
         "fixtures/replication/archive-manifest-v1-unencrypted-5.hex",
         "fixtures/replication/archive-manifest-v1-operator-managed-3.hex",
         "fixtures/replication/archive-manifest-v1-operator-managed-5.hex",
+        "fixtures/replication/archive-manifest-v1-unencrypted-3-catalog-v3.hex",
+        "fixtures/replication/archive-manifest-v1-unencrypted-5-catalog-v3.hex",
+        "fixtures/replication/archive-manifest-v1-operator-managed-3-catalog-v3.hex",
+        "fixtures/replication/archive-manifest-v1-operator-managed-5-catalog-v3.hex",
         "crates/riffdb-storage-api/tests/archive_manifest.rs"
       ],
       "checks": [
@@ -1652,6 +1656,7 @@
         "fixtures/compatibility/offline-maintenance-retire-receipt-v2.hex",
         "fixtures/compatibility/offline-maintenance-archive-accepted-receipt-v3.hex",
         "fixtures/compatibility/offline-maintenance-archive-selected-receipt-v3.hex",
+        "fixtures/compatibility/offline-maintenance-archive-selected-receipt-v3-catalog-v3.hex",
         "fixtures/compatibility/offline-maintenance-scrub-receipt-v4.hex"
       ],
       "checks": [
@@ -2179,6 +2184,7 @@
         "fixtures/replication/promotion-receipt-v1-attempted.hex",
         "fixtures/replication/promotion-receipt-v1-denied.hex",
         "fixtures/replication/promotion-receipt-v1-succeeded.hex",
+        "fixtures/replication/promotion-receipt-v1-succeeded-catalog-v3.hex",
         "crates/riffdb-storage-redb/src/maintenance/promotion_receipt_tests.rs"
       ],
       "checks": [
