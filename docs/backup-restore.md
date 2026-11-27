@@ -112,16 +112,23 @@ what the server has made durable. After a node restart, a status can therefore
 report an earlier phase than one seen before the restart. The operation resumes
 from its durable receipt, and its status moves forward again from there.
 
-Once `backup operation` reports a terminal phase, the next start is admitted
-without a retry. Repeating the same operation ID (the same `backup create`,
-`backup restore`, `backup retire`, storage scrub, `ApplyContractMigration` or
-`CheckContractMigration`) is answered from the published receipt, as
-`TERMINAL` or `ALREADY_ACCEPTED`, without waiting for the task that wrote it.
-A new start, including a contract migration start, sent while that task is
-still finishing its last receipt write waits for it, for at most 2 seconds,
-and is then admitted; past that limit it returns the retryable
-`StorageUnavailable`. A start never waits for a task whose receipt is not yet
-terminal.
+`backup operation` can report a terminal phase while the task that wrote it
+still holds the database for its last directory sync and release.
+
+- Repeating the same operation ID (the same `backup create`, `backup restore`,
+  archive restore, `backup retire`, storage scrub, `ApplyContractMigration` or
+  `CheckContractMigration`) is answered from the published receipt, as
+  `TERMINAL` or `ALREADY_ACCEPTED`, without waiting for that task. Reusing an
+  operation ID for a different kind of operation is refused as
+  `IdempotencyKeyReuse`.
+- A new start, including a contract migration start, that meets such a
+  finished task waits up to 2 seconds for its release. When one start is
+  waiting, it is then admitted.
+- When several starts are waiting, one is admitted and each of the others
+  receives the retryable `StorageUnavailable`. So does a start whose wait runs
+  past 2 seconds, and a start that finds the server's few waiting places all
+  taken. Retry it. A later release replaces this refusal with a busy response.
+- A start never waits for a task whose receipt is not yet terminal.
 
 ## Remote container disaster drill
 

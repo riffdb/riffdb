@@ -483,16 +483,25 @@ fn restore_backup(operation: &[u8], name: &str) -> v1::RestoreOfflineBackupReque
     }
 }
 
+/// The server's `terminal_release_wait_ms`.
+const TERMINAL_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(2_000);
+
 /// Drives a start sent while the previous task still holds the slot after
 /// renaming its terminal receipt: the start must wait for that task's
 /// release instead of failing. The task is released only once the daemon
 /// reports the start waiting, so a start that refuses instead completes
 /// first and fails here.
+///
+/// `None` means the start returned `StorageUnavailable` at least
+/// `terminal_release_wait_ms` after the daemon wrote its waiting marker: the
+/// released task outlasted the server's wait on a loaded machine, which the
+/// server reports exactly so. The caller then sends the start once more. A
+/// refusal sooner than that is never tolerated.
 async fn admitted_after_release<T>(
     hold_dir: &Path,
     release: &str,
     start: impl std::future::Future<Output = Result<T, riffdb_client_rust::ClientError>>,
-) -> T {
+) -> Option<T> {
     let mut start = std::pin::pin!(start);
     tokio::select! {
         result = &mut start => panic!(
@@ -501,17 +510,50 @@ async fn admitted_after_release<T>(
         ),
         () = wait_for_barrier_file(hold_dir, START_AWAITING) => {}
     }
-    fs::remove_file(hold_dir.join(START_AWAITING)).expect("consume the waiting marker");
+    let marker = hold_dir.join(START_AWAITING);
+    // The marker is written before the server's wait begins, so its time
+    // bounds the start of that wait from below.
+    let waiting_since = fs::metadata(&marker)
+        .and_then(|metadata| metadata.modified())
+        .expect("the waiting marker's time");
+    fs::remove_file(&marker).expect("consume the waiting marker");
     release_barrier_file(hold_dir, release);
-    start
-        .await
-        .expect("a start after a terminal status is admitted without a retry")
+    match start.await {
+        Ok(admitted) => Some(admitted),
+        Err(error)
+            if error.public_error().map(|public| public.kind())
+                == Some(PublicErrorKind::StorageUnavailable)
+                && waiting_since
+                    .elapsed()
+                    .is_ok_and(|waited| waited >= TERMINAL_RELEASE_WAIT) =>
+        {
+            None
+        }
+        Err(error) => panic!(
+            "a start after a terminal status was refused within the server's wait: {:?}",
+            error.public_error().map(|public| public.kind())
+        ),
+    }
+}
+
+/// Asserts a start reusing another operation kind's ID is refused with the
+/// stable mismatch, not the retryable refusal.
+fn assert_identity_reuse<T: std::fmt::Debug>(
+    result: Result<T, riffdb_client_rust::ClientError>,
+    what: &str,
+) {
+    let error = result.expect_err(what);
+    assert_eq!(
+        error.public_error().map(|public| public.kind()),
+        Some(PublicErrorKind::IdempotencyKeyReuse),
+        "{what}"
+    );
 }
 
 // After an online backup, scrub and restore each reports a terminal phase,
 // an immediate start of a new operation, maintenance or contract migration,
 // is admitted and a repeat of a finished operation is answered from its
-// receipt, each on its first attempt.
+// receipt. A start reusing an ID for another kind is the stable mismatch.
 // The backup and the scrub are held just after renaming their terminal
 // receipt, so the status, the repeat and the new start all land while the
 // finished task still holds the maintenance slot (ADR-0389 Amendment 2).
@@ -563,12 +605,19 @@ async fn a_start_after_a_terminal_status_is_admitted() {
     );
     assert_eq!(migration_repeat.operation.as_ref(), Some(&migrated));
     let mut scrub_client = held.fixture.client("primary").await;
-    let scrub_started = admitted_after_release(
+    let scrub_started = match admitted_after_release(
         &hold_dir,
         "release.OnlineBackupTerminalReceipt",
         scrub_client.start_offline_storage_scrub(start_scrub(&scrub), &admin),
     )
-    .await;
+    .await
+    {
+        Some(started) => started,
+        None => scrub_client
+            .start_offline_storage_scrub(start_scrub(&scrub), &admin)
+            .await
+            .expect("the scrub is admitted once the backup has released"),
+    };
     assert_eq!(scrub_started.disposition, Disposition::Accepted as i32);
 
     wait_for_barrier_file(&hold_dir, "reached.OnlineScrubTerminalReceipt").await;
@@ -590,16 +639,44 @@ async fn a_start_after_a_terminal_status_is_admitted() {
         MigrationDisposition::Terminal as i32
     );
     assert_eq!(migration_repeat.operation.as_ref(), Some(&migrated));
+    // Reusing the finished scrub's operation ID for another kind is the
+    // stable mismatch, answered from the receipt without waiting.
+    assert_identity_reuse(
+        held.client
+            .create_offline_backup(create_backup(&scrub, "reused-identity"), &admin)
+            .await,
+        "a backup reusing the scrub's operation ID",
+    );
+    assert_identity_reuse(
+        held.client
+            .retire_offline_backup(
+                v1::RetireOfflineBackupRequest {
+                    request_id: next_request_id(),
+                    operation_id: scrub.clone(),
+                    backup_name: backup_name.into(),
+                },
+                &admin,
+            )
+            .await,
+        "a retire reusing the scrub's operation ID",
+    );
     // A new contract migration start waits for the finished scrub's release.
     // It names the parent already migrated, so it resolves as applied.
     let mut migration_client = held.fixture.client("primary").await;
-    let migration_started = admitted_after_release(
+    let migration_started = match admitted_after_release(
         &hold_dir,
         "release.OnlineScrubTerminalReceipt",
         migration_client
             .apply_contract_migration(online_apply(&artifacts, operation_id(0x53)), &held.app),
     )
-    .await;
+    .await
+    {
+        Some(started) => started,
+        None => migration_client
+            .apply_contract_migration(online_apply(&artifacts, operation_id(0x53)), &held.app)
+            .await
+            .expect("the migration start is admitted once the scrub has released"),
+    };
     assert_eq!(
         migration_started.disposition,
         MigrationDisposition::AlreadyApplied as i32

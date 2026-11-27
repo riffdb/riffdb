@@ -48,6 +48,33 @@ fn admit_candidate(
     credential: riffdb_auth::RetainedOpaqueCredential,
 ) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
     let id = request.operation_id();
+    // ADR-0389 Amendment 2: a repeat is answered from its published receipt
+    // before the slot is consulted, once the receipt directory sync has made
+    // the published receipt durable.
+    {
+        use riffdb_storage_redb::OfflineMaintenanceReceiptReadV1 as Found;
+        match terminal_release::published_for_repeat(controller, id) {
+            // Decision 7: reusing an identity for another kind is the stable mismatch.
+            Some(Found::Maintenance(_) | Found::Retire(_) | Found::Scrub(_)) => {
+                return Err(OfflineMaintenanceStartPortError::InputMismatch);
+            }
+            Some(Found::Archive(receipt)) => {
+                check_repeat(&request, &candidate, &receipt)?;
+                if receipt.current_phase().is_terminal() {
+                    drop(credential);
+                    return start_result(OfflineMaintenanceStartDisposition::Terminal, &receipt);
+                }
+                if controller.lifecycle.is_active_operation(id) {
+                    drop(credential);
+                    return start_result(
+                        OfflineMaintenanceStartDisposition::AlreadyAccepted,
+                        &receipt,
+                    );
+                }
+            }
+            None => {}
+        }
+    }
     let mut storage_slot = lock_start_storage(controller, id)?;
     let mut storage = storage_slot
         .ordinary_mut()
@@ -93,23 +120,7 @@ fn admit_candidate(
             }
         }
     };
-    if receipt.operation_id() != id
-        || receipt.backup_name() != request.backup_name()
-        || receipt.archive_name() != request.archive_name()
-        || receipt.stop() != request.stop()
-        || receipt.input_hash() != request.input_hash()
-        || receipt.replacement_confirmation() != request.confirmation()
-    {
-        return Err(OfflineMaintenanceStartPortError::InputMismatch);
-    }
-    // The current global policy proof is rechecked on every call. After success
-    // the restored database may differ from the former target's database id.
-    let current = candidate.source_database_id();
-    if receipt.source_database_id() != current
-        && !(receipt.current_phase().is_terminal() && receipt.staged_database_id() == current)
-    {
-        return Err(OfflineMaintenanceStartPortError::Integrity);
-    }
+    check_repeat(&request, &candidate, &receipt)?;
     if receipt.current_phase().is_terminal() {
         drop(credential);
         return start_result(OfflineMaintenanceStartDisposition::Terminal, &receipt);
@@ -170,6 +181,33 @@ fn admit_candidate(
     drop(storage_slot);
     let _ = start_ready.send(());
     result
+}
+
+/// Whether an existing V3 receipt answers this exact archive restore: the
+/// same operation and input, and the database the current proof names.
+fn check_repeat(
+    request: &RestoreArchivedBackupRequest,
+    candidate: &OfflineMaintenanceReceiptV3,
+    receipt: &OfflineMaintenanceReceiptV3,
+) -> Result<(), OfflineMaintenanceStartPortError> {
+    if receipt.operation_id() != request.operation_id()
+        || receipt.backup_name() != request.backup_name()
+        || receipt.archive_name() != request.archive_name()
+        || receipt.stop() != request.stop()
+        || receipt.input_hash() != request.input_hash()
+        || receipt.replacement_confirmation() != request.confirmation()
+    {
+        return Err(OfflineMaintenanceStartPortError::InputMismatch);
+    }
+    // The current global policy proof is rechecked on every call. After success
+    // the restored database may differ from the former target's database id.
+    let current = candidate.source_database_id();
+    if receipt.source_database_id() != current
+        && !(receipt.current_phase().is_terminal() && receipt.staged_database_id() == current)
+    {
+        return Err(OfflineMaintenanceStartPortError::Integrity);
+    }
+    Ok(())
 }
 
 pub(crate) fn start_result(

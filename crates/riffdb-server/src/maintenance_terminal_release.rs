@@ -11,11 +11,15 @@
 //!   receipt is already terminal waits for that task's release, on a blocking
 //!   task and never on a port-pool worker, for at most
 //!   [`TERMINAL_RELEASE_WAIT`]. A start against a holder whose receipt is not
-//!   terminal never waits.
+//!   terminal never waits. At most [`MAX_TERMINAL_RELEASE_WAITERS`] starts
+//!   wait at once; a start that finds them all taken is refused at once with
+//!   the same retryable refusal as a wait past its limit.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::{Condvar, Mutex, PoisonError, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLockWriteGuard};
 use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use riffdb_service::{
     AuthorizedContractMigrationStart, AuthorizedOfflineMaintenanceStart, BoxPortCapacityPermit,
@@ -36,11 +40,34 @@ use crate::storage::SharedRedbOperationalPorts;
 /// task to release the slot (ADR-0389 Amendment 2, fixed at 2,000).
 pub(crate) const TERMINAL_RELEASE_WAIT: Duration = Duration::from_millis(2_000);
 
-/// The online maintenance task currently holding the slot write, if any.
-#[derive(Debug, Default)]
+/// The most starts that wait for a finished task's release at once. Each
+/// waits on its own blocking-pool thread, so the bound keeps a burst of starts
+/// from filling that pool, which would let waits outlast
+/// [`TERMINAL_RELEASE_WAIT`].
+pub(crate) const MAX_TERMINAL_RELEASE_WAITERS: usize = 8;
+
+/// The online maintenance task currently holding the slot write, if any, and
+/// the bounded set of starts waiting for its release.
+#[derive(Debug)]
 pub(crate) struct OnlineTaskHolder {
     holder: Mutex<Option<OfflineMaintenanceOperationId>>,
     released: Condvar,
+    waiters: Arc<Semaphore>,
+    /// Signalled each time a start takes a waiter permit.
+    #[cfg(test)]
+    waiter_claimed: tokio::sync::Notify,
+}
+
+impl Default for OnlineTaskHolder {
+    fn default() -> Self {
+        Self {
+            holder: Mutex::default(),
+            released: Condvar::new(),
+            waiters: Arc::new(Semaphore::new(MAX_TERMINAL_RELEASE_WAITERS)),
+            #[cfg(test)]
+            waiter_claimed: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 impl OnlineTaskHolder {
@@ -48,11 +75,41 @@ impl OnlineTaskHolder {
         *self.holder.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set(&self, operation: Option<OfflineMaintenanceOperationId>) {
-        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = operation;
-        if operation.is_none() {
+    fn record(&self, operation: OfflineMaintenanceOperationId) {
+        *self.holder.lock().unwrap_or_else(PoisonError::into_inner) = Some(operation);
+    }
+
+    /// Clears the record only while it still names `operation`: a task that
+    /// took the slot after it was released keeps its own record.
+    fn clear(&self, operation: OfflineMaintenanceOperationId) {
+        let mut holder = self.holder.lock().unwrap_or_else(PoisonError::into_inner);
+        if *holder == Some(operation) {
+            *holder = None;
+            drop(holder);
             self.released.notify_all();
         }
+    }
+
+    /// One of the bounded waiter permits, held for the whole wait; `None`
+    /// when every permit is taken.
+    fn claim_waiter(&self) -> Option<OwnedSemaphorePermit> {
+        let permit = Arc::clone(&self.waiters).try_acquire_owned().ok()?;
+        #[cfg(test)]
+        self.waiter_claimed.notify_one();
+        Some(permit)
+    }
+
+    /// Returns once every waiter permit is taken.
+    #[cfg(test)]
+    pub(super) async fn waiters_full(&self) {
+        while self.waiters.available_permits() > 0 {
+            self.waiter_claimed.notified().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_waiters(&self) -> usize {
+        self.waiters.available_permits()
     }
 
     /// Waits until `operation` no longer holds the slot, for at most `limit`.
@@ -79,12 +136,12 @@ pub(crate) struct OnlineTaskSlotGuard<'a> {
     _release: HolderRelease<'a>,
 }
 
-/// Clears the recorded holder, and wakes waiting starts, when dropped.
-struct HolderRelease<'a>(&'a OnlineTaskHolder);
+/// Clears this task's holder record, and wakes waiting starts, when dropped.
+struct HolderRelease<'a>(&'a OnlineTaskHolder, OfflineMaintenanceOperationId);
 
 impl Drop for HolderRelease<'_> {
     fn drop(&mut self) {
-        self.0.set(None);
+        self.0.clear(self.1);
     }
 }
 
@@ -94,10 +151,10 @@ impl<'a> OnlineTaskSlotGuard<'a> {
         holder: &'a OnlineTaskHolder,
         operation: OfflineMaintenanceOperationId,
     ) -> Self {
-        holder.set(Some(operation));
+        holder.record(operation);
         Self {
             slot,
-            _release: HolderRelease(holder),
+            _release: HolderRelease(holder, operation),
         }
     }
 }
@@ -128,17 +185,43 @@ fn is_terminal(found: &OfflineMaintenanceReceiptReadV1) -> bool {
     }
 }
 
-/// Whether a repeat of `operation` is answered from this published receipt
-/// alone: a terminal receipt, or the operation this process is driving. An
-/// archive restore's repeat stays on the slot path, whose owner re-replaces an
-/// existing V3 receipt to settle an earlier uncertain replacement.
-fn answers_repeat(
-    controller: &MaintenanceController,
-    operation: OfflineMaintenanceOperationId,
+/// Whether a published receipt belongs to the same kind of operation as
+/// `start`. A receipt of another kind answers the start with the stable
+/// mismatch (decision 7).
+fn same_kind(
+    start: &AuthorizedOfflineMaintenanceStart,
     found: &OfflineMaintenanceReceiptReadV1,
 ) -> bool {
-    !matches!(found, OfflineMaintenanceReceiptReadV1::Archive(_))
-        && (is_terminal(found) || controller.lifecycle.is_active_operation(operation))
+    use AuthorizedOfflineMaintenanceStart as Start;
+    use OfflineMaintenanceReceiptReadV1 as Found;
+    use riffdb_types::OfflineMaintenanceOperationKind as Kind;
+    match (start, found) {
+        (Start::CreateBackup { .. }, Found::Maintenance(receipt)) => {
+            receipt.operation_kind() == Kind::CreateBackup
+        }
+        (Start::RestoreBackup { .. }, Found::Maintenance(receipt)) => {
+            receipt.operation_kind() == Kind::RestoreBackup
+        }
+        (Start::RetireBackup { .. }, Found::Retire(_))
+        | (Start::StorageScrub { .. }, Found::Scrub(_))
+        | (Start::RestoreArchivedBackup { .. }, Found::Archive(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether a repeat of `start` is answered from this published receipt alone:
+/// a receipt of another kind (the stable mismatch), a terminal receipt, or the
+/// operation this process is driving.
+fn answers_repeat(
+    controller: &MaintenanceController,
+    start: &AuthorizedOfflineMaintenanceStart,
+    found: &OfflineMaintenanceReceiptReadV1,
+) -> bool {
+    !same_kind(start, found)
+        || is_terminal(found)
+        || controller
+            .lifecycle
+            .is_active_operation(start_operation_id(start))
 }
 
 impl SharedMaintenanceStorage {
@@ -196,8 +279,8 @@ fn migration_operation_id(
 
 /// One attempt at a start on a port-pool worker.
 pub(crate) struct StartAttempt<Start> {
-    start: Start,
-    may_wait: bool,
+    pub(super) start: Start,
+    pub(super) may_wait: bool,
 }
 
 /// What one attempt did: answered the start, or found the slot held by a
@@ -237,16 +320,15 @@ pub(super) fn attempt_start(
 ) -> Result<OfflineStartAttemptOutcome, OfflineMaintenanceStartPortError> {
     let StartAttempt { start, may_wait } = attempt;
     if may_wait && let Some(holder) = controller.storage.finished_online_task() {
-        let operation = start_operation_id(&start);
         // A repeat its published receipt answers never waits. Any other
         // start, including a repeat that only the slot path can resolve,
         // waits for the finished task's release.
         let answered_from_receipt = controller
             .storage
             .receipts()
-            .read_offline_maintenance_receipt(operation)
+            .read_offline_maintenance_receipt(start_operation_id(&start))
             .is_ok_and(|found| {
-                found.is_some_and(|found| answers_repeat(controller, operation, &found))
+                found.is_some_and(|found| answers_repeat(controller, &start, &found))
             });
         if !answered_from_receipt {
             return Ok(StartAttemptOutcome::AwaitRelease { holder, start });
@@ -300,8 +382,9 @@ pub(super) type MigrationStartExecutor = StartAttemptExecutor<
 >;
 
 /// The start permit: its first attempt runs on the reserved port-pool permit;
-/// a wait for a finished holder runs on a blocking task; the one retry runs
-/// on a fresh port-pool permit and never waits again.
+/// a wait for a finished holder runs on a blocking task while it holds one of
+/// the bounded waiter permits; the one retry runs on a fresh port-pool permit
+/// and never waits again.
 pub(super) struct TerminalReleaseStartPermit<Start, Answer, Failure> {
     pub(super) first:
         BoxPortCapacityPermit<StartAttempt<Start>, StartAttemptOutcome<Start, Answer>, Failure>,
@@ -350,8 +433,15 @@ where
                 Ok(Err(failure)) => Err(failure),
                 Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(answer),
                 Ok(Ok(StartAttemptOutcome::AwaitRelease { holder, start })) => {
+                    let Some(waiter) = storage.online_task.claim_waiter() else {
+                        // Every waiter permit is taken: refused at once, as a
+                        // wait past its limit is.
+                        completion.complete(Err(Failure::unavailable()));
+                        return;
+                    };
                     let waiting = storage.clone();
                     let released = tokio::task::spawn_blocking(move || {
+                        let _waiter = waiter;
                         #[cfg(feature = "test-fixtures")]
                         crate::maintenance_status_probe::observe(
                             crate::maintenance_status_probe::MaintenanceStatusTestPoint::StartAwaitingTerminalRelease,
@@ -404,5 +494,32 @@ where
         Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(answer),
         Ok(Ok(StartAttemptOutcome::AwaitRelease { .. })) | Err(_) => Err(Failure::unavailable()),
         Ok(Err(failure)) => Err(failure),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn operation(seed: u8) -> OfflineMaintenanceOperationId {
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1, [seed; 10])
+            .expect("operation ID")
+    }
+
+    // Task A releases the slot write, task B takes it and records itself,
+    // and only then does A's holder record drop. A's release must not erase
+    // B's record, or a start meeting B would never wait for it.
+    #[test]
+    fn a_finished_holder_never_clears_the_next_holders_record() {
+        let holder = OnlineTaskHolder::default();
+        let (a, b) = (operation(1), operation(2));
+        holder.record(a);
+        let release_a = HolderRelease(&holder, a);
+        holder.record(b);
+        let release_b = HolderRelease(&holder, b);
+        drop(release_a);
+        assert_eq!(holder.current(), Some(b), "A's release erased B's record");
+        drop(release_b);
+        assert_eq!(holder.current(), None);
     }
 }

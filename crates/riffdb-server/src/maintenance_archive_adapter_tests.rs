@@ -335,6 +335,11 @@ fn archive_admission_terminal_retry_requires_parent_sync_before_acknowledgement(
         Arc::new(MaintenanceLifecycle::ready()),
         sender,
     );
+    // A repeat is answered from the published receipt only after the receipt
+    // directory sync succeeds. When that sync fails, nothing is acknowledged
+    // from the receipt: the slot path re-replaces it, and a failure after
+    // that parent sync is still OutcomeUnknown.
+    riffdb_storage_redb::MaintenanceReceiptReader::on_next_receipt_sync_for_test(|| false);
     assert!(matches!(
         admit_candidate(
             &controller,
@@ -351,10 +356,26 @@ fn archive_admission_terminal_retry_requires_parent_sync_before_acknowledgement(
             .any(|event| event.failpoint() == RedbMaintenanceFailpoint::AfterReceiptParentSync)
     );
     assert!(receiver.try_recv().is_err());
+    let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = Arc::clone(&synced);
+    riffdb_storage_redb::MaintenanceReceiptReader::on_next_receipt_sync_for_test(move || {
+        observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    });
+    let replacements = failpoint.events().len();
     let terminal = admit_candidate(&controller, request, candidate, credential()).unwrap();
     assert_eq!(
         terminal.disposition(),
         OfflineMaintenanceStartDisposition::Terminal
+    );
+    assert!(
+        synced.load(std::sync::atomic::Ordering::SeqCst),
+        "the repeat was acknowledged before the receipt directory sync"
+    );
+    assert_eq!(
+        failpoint.events().len(),
+        replacements,
+        "the repeat was answered from the published receipt, not re-replaced"
     );
     assert!(receiver.try_recv().is_err());
 }

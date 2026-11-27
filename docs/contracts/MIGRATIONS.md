@@ -186,12 +186,17 @@ changes the receipt, and while another operator call is queued behind them.
 Repeating `ApplyContractMigration` or `CheckContractMigration` with an
 operation ID whose receipt is published is answered from that receipt and its
 artifacts, as `TERMINAL` or `ALREADY_ACCEPTED`, without waiting for a
-maintenance task. A new migration start sent just after an online backup,
-storage scrub or restore preparation reports a terminal phase, while that
-task is still finishing its
-last receipt write, waits for it for at most 2 seconds and is then admitted;
-past that limit it returns the retryable `StorageUnavailable`. A start never
-waits for a maintenance task whose receipt is not yet terminal.
+maintenance task.
+
+An online backup, storage scrub or restore preparation can report a terminal
+phase while it still holds the database for its last directory sync and
+release. A new migration start that meets such a finished task waits up to 2
+seconds for its release. When several starts are waiting, one is admitted and
+each of the others receives the retryable `StorageUnavailable`. So does a start
+whose wait runs past 2 seconds, and a start that finds the server's few waiting
+places all taken. Retry it. A later release replaces this refusal with a busy
+response. A start never waits for a maintenance task whose receipt is not yet
+terminal.
 
 During a promotion, the node is not serving the promoted routes until its
 cutover and startup reconciliation finish. A status call on that node in that

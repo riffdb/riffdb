@@ -2264,12 +2264,17 @@ fn admit_start(
     let mut prepared = prepare_start(request)?;
     let operation_id = prepared.receipt.operation_id();
     // ADR-0389 Amendment 2: a repeat is answered from its published receipt
-    // before the slot is consulted.
-    if let Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Maintenance(existing)) =
-        terminal_release::published_for_repeat(controller, operation_id)
-        && let Some(answer) = answer_repeat(controller, &prepared.receipt, &existing)
-    {
-        return answer;
+    // before the slot is consulted. A receipt of another kind is the stable
+    // mismatch (decision 7); a V1 receipt of the other kind is refused by
+    // check_repeat_matches.
+    match terminal_release::published_for_repeat(controller, operation_id) {
+        Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Maintenance(existing)) => {
+            if let Some(answer) = answer_repeat(controller, &prepared.receipt, &existing) {
+                return answer;
+            }
+        }
+        Some(_) => return Err(OfflineMaintenanceStartPortError::InputMismatch),
+        None => {}
     }
     let mut storage_slot = lock_start_storage(controller, operation_id)?;
     let mut storage = storage_slot
@@ -2333,7 +2338,12 @@ fn admit_retire_start(
     // ADR-0389 Amendment 2: a repeat is answered from its published receipt
     // before the slot is consulted.
     match terminal_release::published_for_repeat(controller, operation_id) {
-        Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Maintenance(_)) => {
+        // Decision 7: reusing an identity for another kind is the stable mismatch.
+        Some(
+            riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Maintenance(_)
+            | riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Scrub(_)
+            | riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Archive(_),
+        ) => {
             return Err(OfflineMaintenanceStartPortError::InputMismatch);
         }
         Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Retire(existing)) => {
@@ -3510,6 +3520,91 @@ mod tests {
         assert!(released, "the release wakes the waiting start");
         assert!(slot_free, "the slot is free when the waiting start wakes");
         assert_eq!(controller.storage.finished_online_task(), None);
+    }
+
+    // At most MAX_TERMINAL_RELEASE_WAITERS starts wait for a finished task's
+    // release at once, each holding its waiter permit for the whole wait. A
+    // start that finds every permit taken is refused at once with the
+    // retryable refusal: it never takes a blocking thread, so the waiting
+    // starts are still waiting, not timed out, when the task releases.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_starts_are_bounded_and_a_start_past_the_bound_is_refused_at_once() {
+        use riffdb_service::PortCapacityPermit;
+        use terminal_release::{
+            MAX_TERMINAL_RELEASE_WAITERS, StartAttempt, StartAttemptOutcome,
+            TerminalReleaseStartPermit,
+        };
+
+        let lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (_directory, controller, _receiver) = controller(lifecycle);
+        let operation = operation_id(41);
+        let storage = controller.storage.clone();
+        let held = storage
+            .write_for_online_task(operation)
+            .expect("online task slot");
+        let driver = BlockingPortDriver::with_limits(
+            crate::runtime_support::RuntimeRoutingState::new(),
+            2,
+            64,
+        )
+        .expect("test driver");
+        // Every first attempt meets the finished holder; the retry after the
+        // release answers with the start's own value.
+        let executor = driver.executor(move |attempt: StartAttempt<usize>| {
+            Ok::<_, OfflineMaintenanceStartPortError>(if attempt.may_wait {
+                StartAttemptOutcome::AwaitRelease {
+                    holder: operation,
+                    start: attempt.start,
+                }
+            } else {
+                StartAttemptOutcome::Answered(attempt.start)
+            })
+        });
+        let control = RequestControl::new(std::time::Instant::now() + Duration::from_secs(60)).0;
+        let submit = |value: usize| {
+            let first = executor.reserve(&control).expect("start permit");
+            Box::new(TerminalReleaseStartPermit {
+                first,
+                executor: executor.clone(),
+                storage: storage.clone(),
+            })
+            .submit(value)
+            .expect("start submitted")
+        };
+
+        let waiting: Vec<_> = (0..MAX_TERMINAL_RELEASE_WAITERS).map(submit).collect();
+        tokio::time::timeout(
+            terminal_release::TERMINAL_RELEASE_WAIT,
+            storage.online_task.waiters_full(),
+        )
+        .await
+        .expect("the bounded starts are all waiting");
+        for extra in 0..4 {
+            assert!(
+                matches!(
+                    submit(MAX_TERMINAL_RELEASE_WAITERS + extra).await,
+                    Ok(Err(OfflineMaintenanceStartPortError::Unavailable))
+                ),
+                "a start past the bound is refused"
+            );
+            assert_eq!(storage.online_task.free_waiters(), 0);
+        }
+        drop(held);
+        for (value, receipt) in waiting.into_iter().enumerate() {
+            assert!(
+                matches!(receipt.await, Ok(Ok(answered)) if answered == value),
+                "a waiting start is admitted after the release"
+            );
+        }
+        assert_eq!(
+            storage.online_task.free_waiters(),
+            MAX_TERMINAL_RELEASE_WAITERS,
+            "every waiter permit is returned"
+        );
+        tokio::task::spawn_blocking(move || driver.shutdown_and_drain())
+            .await
+            .expect("drain task")
+            .expect("clean shutdown");
     }
 
     // A status read of an operation ID that a start publishes while the read

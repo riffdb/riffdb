@@ -122,6 +122,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static RECEIPT_SYNC_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce() -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the hook installed for the next receipt directory sync on this thread,
+/// once; `false` means that sync fails as an I/O failure would.
+fn run_receipt_sync_hook() -> bool {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(hook) = RECEIPT_SYNC_HOOK.with(|cell| cell.borrow_mut().take()) {
+        return hook();
+    }
+    true
+}
+
 /// Runs the hook installed for the next offline receipt read on this thread,
 /// once, after the V1 receipt was found absent.
 fn run_offline_receipt_step_hook() {
@@ -145,6 +161,15 @@ impl MaintenanceReceiptReader {
     #[doc(hidden)]
     pub fn on_next_offline_receipt_step_for_test(hook: impl FnOnce() + 'static) {
         OFFLINE_RECEIPT_STEP_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Runs `hook` once, at the next [`Self::sync_published_receipts`] on this
+    /// thread, before the directory sync; `false` makes that sync fail as an
+    /// I/O failure would. Test evidence for answers that wait on the sync.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn on_next_receipt_sync_for_test(hook: impl FnOnce() -> bool + 'static) {
+        RECEIPT_SYNC_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
     }
 
     pub(super) fn retain(
@@ -198,7 +223,12 @@ impl MaintenanceReceiptReader {
     /// published receipt calls it before it answers (ADR-0389 Amendment 2);
     /// status reads never do. It changes no directory entry and takes no lock.
     pub fn sync_published_receipts(&self) -> Result<(), StorageError> {
-        self.checked(|reader| reader.directories.receipts.sync())
+        self.checked(|reader| {
+            if !run_receipt_sync_hook() {
+                return Err(StorageError::new(StorageErrorKind::Unavailable, None));
+            }
+            reader.directories.receipts.sync()
+        })
     }
 
     /// Syncs the directory of one published contract migration and the
