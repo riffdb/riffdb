@@ -1174,8 +1174,6 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
                     || name == "changelog_source_control_transaction.rs"
                     || name == "source_usage_history_apply.rs"
                     || name == "startup.rs"
-                    // Owned dormant activation is checked explicitly below.
-                    || name == "startup_v3_activation.rs"
                     || name == "fixtures.rs"
                     || name == "benchmark_support.rs"
                     // Checkpoint write uses SharedRedb::commit_durable (same epoch
@@ -1374,21 +1372,10 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert!(recovery.contains("letshared=Arc::clone(&self.0.shared)"));
     assert!(recovery.contains("self.session.finish_bootstrap_catalog_preflight(end)?"));
     assert!(recovery.contains("RedbFollowerStore(RedbStore{shared:self.applier.shared"));
-    let activation = without_whitespace(&production_source(
-        source_dir.join("startup_v3_activation.rs"),
-    ));
-    assert_eq!(
-        activation.matches("shared.database.begin_write()").count(),
-        1
-    );
-    assert_eq!(
-        activation
-            .matches("shared.commit_durable(transaction)")
-            .count(),
-        1
-    );
-    assert_eq!(activation.matches("transaction.commit()").count(), 0);
-    assert!(activation.contains("changelog_v3_activation::stage_validated_at("));
+    // WP-978 (ADR-0399): the dormant V3 activation writer is deleted with
+    // every catalog V1/V2 running path; no source may stage an activation.
+    assert!(!source_dir.join("startup_v3_activation.rs").exists());
+    assert!(!rust_sources().contains("stage_validated_at("));
     let checkpoint = without_whitespace(&production_source(
         source_dir.join("store_journal_checkpoint.rs"),
     ));
@@ -2320,7 +2307,19 @@ fn v3_restore_reset_uses_original_hardened_transaction_and_catalogued_local_stat
     assert!(reset.contains("delete_table(SOURCE_HOLDS)"));
     assert_eq!(reset.matches("delete_table(").count(), 2);
     assert!(reset.contains("ReplicationTransferV1::SourceOnly"));
-    assert!(reset.contains("ChangelogAttributionV3::RestoreAnchor"));
+    // WP-978 (ADR-0399): only the catalog V3 reset remains; its RestoreAnchor
+    // receipt is the native inheritance recipe's, and any other catalog is
+    // refused before a receipt is formed.
+    assert!(reset.contains("recipe::restore_anchor_receipt(&fact,"));
+    assert!(!reset.contains("ChangelogAttributionV3::RestoreAnchor"));
+    let inheritance =
+        production_source(crate_root().join("src/native_source_fresh/inheritance.rs"));
+    assert_eq!(
+        inheritance
+            .matches("ChangelogAttributionV3::RestoreAnchor")
+            .count(),
+        1
+    );
 }
 
 #[test]

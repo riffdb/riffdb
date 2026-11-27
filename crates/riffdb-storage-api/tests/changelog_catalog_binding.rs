@@ -194,42 +194,34 @@ fn archive_manifest_preserves_catalog_without_relabeling_frame_or_backup_evidenc
     use riffdb_storage_api::{ArchiveConsumerV1, ArchiveManifestV1};
     use sha2::{Digest, Sha256};
     let (_, before) = archive_fixture::fixture();
-    for catalog in [
+    // WP-978 (ADR-0399): catalog V3 is the only archived catalog; the
+    // reserved V1 and V2 identities are only ever a foreign substitution.
+    let source = lineage(riffdb_storage_api::AuthoritativeStateCatalogV3.digest());
+    let bytes = archive_fixture::frame(source, before, 1);
+    let mut archive = ArchiveConsumerV1::new(Capture::default(), source, before);
+    archive.append(bytes.clone()).unwrap();
+    let manifest = archive.into_sink().0.unwrap();
+    assert_eq!(
+        ArchiveManifestV1::decode(&manifest.encode()).unwrap(),
+        manifest
+    );
+    assert_eq!(manifest.lineage(), source);
+    manifest.verify_frame(&bytes).unwrap();
+    for other in [
         AuthoritativeStateCatalogV1.digest(),
         AuthoritativeStateCatalogV2.digest(),
     ] {
-        let source = lineage(catalog);
-        let bytes = archive_fixture::frame(source, before, 1);
-        let mut archive = ArchiveConsumerV1::new(Capture::default(), source, before);
-        archive.append(bytes.clone()).unwrap();
-        let manifest = archive.into_sink().0.unwrap();
-        assert_eq!(
-            ArchiveManifestV1::decode(&manifest.encode()).unwrap(),
-            manifest
-        );
-        assert_eq!(manifest.lineage(), source);
-        manifest.verify_frame(&bytes).unwrap();
-        let other = if catalog == AuthoritativeStateCatalogV1.digest() {
-            AuthoritativeStateCatalogV2.digest()
-        } else {
-            AuthoritativeStateCatalogV1.digest()
-        };
-        // Substitute the supported catalog and recompute the outer checksum:
-        // decoding the descriptor is not proof of its binding to source bytes.
+        // Substitute a reserved catalog and recompute the outer checksum: the
+        // descriptor is refused as an unsupported format before any binding
+        // to source bytes could be considered.
         let mut substituted = manifest.encode();
         substituted[42..74].copy_from_slice(&other);
         let end = substituted.len() - 32;
         let checksum: [u8; 32] = Sha256::digest(&substituted[..end]).into();
         substituted[end..].copy_from_slice(&checksum);
-        let foreign_manifest = ArchiveManifestV1::decode(&substituted).unwrap();
         assert_eq!(
-            foreign_manifest.verify_frame(&bytes),
-            Err(riffdb_storage_api::ArchiveConsumerErrorV1::ForeignLineage)
-        );
-        assert!(
-            foreign_manifest
-                .verify_predecessor(Some(&manifest))
-                .is_err()
+            ArchiveManifestV1::decode(&substituted),
+            Err(riffdb_storage_api::ArchiveConsumerErrorV1::UnsupportedFormat)
         );
         substituted[42..74].fill(0);
         let checksum: [u8; 32] = Sha256::digest(&substituted[..end]).into();
@@ -237,7 +229,7 @@ fn archive_manifest_preserves_catalog_without_relabeling_frame_or_backup_evidenc
         assert!(ArchiveManifestV1::decode(&substituted).is_err());
         let mut foreign = ArchiveConsumerV1::new(Capture::default(), lineage(other), before);
         assert_eq!(
-            foreign.append(bytes),
+            foreign.append(bytes.clone()),
             Err(riffdb_storage_api::ArchiveConsumerErrorV1::ForeignLineage)
         );
         assert_eq!(foreign.position(), before);
