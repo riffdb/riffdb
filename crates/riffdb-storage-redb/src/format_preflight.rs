@@ -137,22 +137,25 @@ pub(crate) fn preflight_durable_format_path_with_media(
     let marker_path = durable_format_marker_path(database_path);
     let fence_path = durable_format_fence_marker_path(database_path);
     let database = metadata_state(media, database_path)?;
-    let marker = match metadata_state(media, &marker_path)? {
-        FileState::Absent => None,
-        FileState::Empty => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
+    let marker_state = metadata_state(media, &marker_path)?;
+    let fence_state = metadata_state(media, &fence_path)?;
+    let marker = match marker_state {
+        FileState::Absent | FileState::Empty => None,
         FileState::Present => Some(read_marker(media, &marker_path)?),
     };
-    let fence = match metadata_state(media, &fence_path)? {
-        FileState::Absent => None,
-        FileState::Empty => return Err(RedbDurableFormatPreflightError::AmbiguousInventory),
+    let fence = match fence_state {
+        FileState::Absent | FileState::Empty => None,
         FileState::Present => Some(read_legacy_v1_marker(media, &fence_path)?),
     };
     let current_marker = marker.is_none_or(|marker| marker == current_durable_format_marker());
     let current_fence = fence.is_none_or(|fence| fence == current_durable_format_fence_marker());
     if !(current_marker && current_fence) {
-        // Any marker of another release or build refuses, whatever else is
-        // present.
+        // Any decoded marker of another release or build refuses, whatever
+        // else is present, an empty partner marker included.
         return Err(unsupported(marker, fence));
+    }
+    if marker_state == FileState::Empty || fence_state == FileState::Empty {
+        return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
     }
     match (database, marker.is_some(), fence.is_some()) {
         // Creation writes the fence first, then the v2 marker, then the
@@ -742,6 +745,52 @@ mod tests {
                 .expect_err("newer fence")
                 .next_command(),
             SafeFormatCommand::UseNewerRelease
+        );
+        // Beside an empty v2 marker, the decoded newer fence still decides.
+        fs::write(&marker_path, b"").unwrap();
+        assert_eq!(
+            preflight_durable_format_path(&database)
+                .expect_err("newer fence, empty marker")
+                .next_command(),
+            SafeFormatCommand::UseNewerRelease
+        );
+        fs::write(&fence_path, fence_bytes()).unwrap();
+
+        // A decoded foreign v2 marker beside an empty fence is refused as
+        // that release's, not as an ambiguous inventory, so nothing may
+        // reconcile it first.
+        fs::write(&fence_path, b"").unwrap();
+        for (case, retained, expected) in [
+            (
+                "newer-beside-empty-fence",
+                marker(epoch + 1, 1, reader),
+                SafeFormatCommand::UseNewerRelease,
+            ),
+            (
+                "earlier-beside-empty-fence",
+                marker(epoch, writer - 1, reader),
+                SafeFormatCommand::CreateNewDatabase,
+            ),
+        ] {
+            fs::write(&marker_path, encode_durable_format_marker(retained)).unwrap();
+            let error = preflight_durable_format_path(&database).expect_err(case);
+            assert!(
+                matches!(error, RedbDurableFormatPreflightError::Unsupported(_)),
+                "{case}: {error:?}"
+            );
+            assert_eq!(
+                error.current_identity(),
+                Some(retained.identity()),
+                "{case}"
+            );
+            assert_eq!(error.next_command(), expected, "{case}");
+            assert!(fs::read(&fence_path).unwrap().is_empty(), "{case}");
+        }
+        // This release's own v2 marker beside an empty fence stays ambiguous.
+        fs::write(&marker_path, marker_bytes()).unwrap();
+        assert_eq!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
         );
         fs::write(&fence_path, fence_bytes()).unwrap();
 
