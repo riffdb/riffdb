@@ -386,11 +386,13 @@ fn validate_index_row<S: ReadOnlyCatalogHistoryEvidenceV1>(
     evidence: &IndexMigrationRowEvidence,
 ) -> Result<(), CatalogError> {
     let bundle = match evidence.row() {
-        // A legacy V1 index row is another release's format. Before 1.0 it is
-        // refused, never rewritten (`ADR-0399`).
+        // A legacy V1 index row is an encoding this release does not read.
+        // Before 1.0 it is refused with that cause, never rewritten
+        // (`ADR-0399`).
         IndexMigrationSemanticRow::V1(_) => {
             return Err(CatalogError::from(StorageError::incompatible_format(
                 riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                riffdb_storage_api::FormatRefusalCause::EarlierIndexRowEncoding,
             )));
         }
         IndexMigrationSemanticRow::V2(source) => {

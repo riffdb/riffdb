@@ -88,12 +88,43 @@ impl FormatRemedy {
     }
 }
 
+/// Why an [`StorageErrorKind::IncompatibleFormat`] refusal was raised
+/// (`ADR-0399` decision 3). The remedy is the same for every cause; the cause
+/// lets an operator-facing refusal name what was actually found.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FormatRefusalCause {
+    /// Format markers, a backup or an archive of another release or build.
+    EarlierRelease,
+    /// The store's markers are this release's but its catalog is not V3 or its
+    /// origin is not `FreshV3`.
+    UnsupportedOrigin,
+    /// A secondary-index row in an encoding this release does not read.
+    EarlierIndexRowEncoding,
+    /// A saga row, saga journal frame or `.sagalog` in an encoding this
+    /// release does not read.
+    EarlierSagaEncoding,
+}
+
+impl FormatRefusalCause {
+    /// Stable symbolic name, for structured logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::EarlierRelease => "earlier_release",
+            Self::UnsupportedOrigin => "unsupported_origin",
+            Self::EarlierIndexRowEncoding => "earlier_row_encoding",
+            Self::EarlierSagaEncoding => "earlier_saga_encoding",
+        }
+    }
+}
+
 /// A safe failure crossing the semantic storage boundary.
 #[derive(Clone, Eq, PartialEq)]
 pub struct StorageError {
     kind: StorageErrorKind,
     incident_id: Option<IncidentId>,
     remedy: Option<FormatRemedy>,
+    cause: Option<FormatRefusalCause>,
 }
 
 impl StorageError {
@@ -104,17 +135,19 @@ impl StorageError {
             kind,
             incident_id,
             remedy: None,
+            cause: None,
         }
     }
 
     /// An [`StorageErrorKind::IncompatibleFormat`] refusal naming the closed
-    /// remedy that makes the store readable again.
+    /// remedy and the cause that was found.
     #[must_use]
-    pub const fn incompatible_format(remedy: FormatRemedy) -> Self {
+    pub const fn incompatible_format(remedy: FormatRemedy, cause: FormatRefusalCause) -> Self {
         Self {
             kind: StorageErrorKind::IncompatibleFormat,
             incident_id: None,
             remedy: Some(remedy),
+            cause: Some(cause),
         }
     }
 
@@ -128,6 +161,12 @@ impl StorageError {
     #[must_use]
     pub const fn remedy(&self) -> Option<FormatRemedy> {
         self.remedy
+    }
+
+    /// Why an incompatible-format refusal was raised, if it names a cause.
+    #[must_use]
+    pub const fn format_cause(&self) -> Option<FormatRefusalCause> {
+        self.cause
     }
 
     /// Returns the optional opaque incident identity.
@@ -144,6 +183,7 @@ impl fmt::Debug for StorageError {
             .field("kind", &self.kind)
             .field("incident_id", &self.incident_id)
             .field("remedy", &self.remedy)
+            .field("cause", &self.cause)
             .finish()
     }
 }

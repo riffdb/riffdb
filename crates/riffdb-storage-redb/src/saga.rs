@@ -212,7 +212,10 @@ pub(crate) fn saga_row_format_from_meta(
 /// 11), with this release's only remedy for an earlier format (`ADR-0399`).
 fn saga_decode_error(error: SagaInstanceErrorV1) -> StorageError {
     if error == SagaInstanceErrorV1::LegacyFormatUnsupported {
-        StorageError::incompatible_format(riffdb_storage_api::FormatRemedy::CreateNewDatabase)
+        StorageError::incompatible_format(
+            riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+            riffdb_storage_api::FormatRefusalCause::EarlierSagaEncoding,
+        )
     } else {
         storage_error(StorageErrorKind::CorruptData)
     }

@@ -812,8 +812,10 @@ fn validate_root_evidence(
     let database = *decode_database_identity_v1(&root_read(reader, META_DATABASE_ID)?)
         .map_err(codec_error)?
         .value();
+    // No release writes another registry under this release's markers, which
+    // the format preflight already matched: a mismatch is corruption.
     if !admission.accepts_known(registry) {
-        return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+        return Err(storage_error(StorageErrorKind::CorruptData));
     }
     let mut present = 0;
     let mut required = 0;

@@ -1,14 +1,15 @@
 //! `ADR-0381` decision 11 at the store boundary: on a catalog V3 store an
 //! old-format saga row, an old-format journal saga frame, and any `.sagalog`
 //! are each the typed `IncompatibleFormat` carrying the closed remedy
-//! `FormatRemedy::CreateNewDatabase` (`ADR-0399` decision 3); never "not a
-//! saga" and never silently skipped.
+//! `FormatRemedy::CreateNewDatabase` (`ADR-0399` decision 3) and the cause
+//! `FormatRefusalCause::EarlierSagaEncoding`; never "not a saga", never the
+//! origin refusal, and never silently skipped.
 // req: SGC-011
 
 use super::*;
 use riffdb_storage_api::{
-    FormatRemedy, SagaAdmissionStorageOutcomeV1, SagaCoordinationRepository, StorageError,
-    StorageErrorKind,
+    FormatRefusalCause, FormatRemedy, SagaAdmissionStorageOutcomeV1, SagaCoordinationRepository,
+    StorageError, StorageErrorKind,
 };
 
 const FRAME_PATH: &str = "RIFFDB_SAGA_OLD_FORMAT_FRAME_PATH";
@@ -21,25 +22,32 @@ fn saga() -> riffdb_types::StoredSagaInstanceV2 {
 }
 
 /// The refusal every old saga format on a catalog V3 store must give.
-const UNSUPPORTED_FORMAT: Option<(StorageErrorKind, Option<FormatRemedy>)> = Some((
+type Refusal = (
+    StorageErrorKind,
+    Option<FormatRemedy>,
+    Option<FormatRefusalCause>,
+);
+const UNSUPPORTED_FORMAT: Option<Refusal> = Some((
     StorageErrorKind::IncompatibleFormat,
     Some(FormatRemedy::CreateNewDatabase),
+    Some(FormatRefusalCause::EarlierSagaEncoding),
 ));
 
 /// Opens `path` through the production startup path (structural evidence,
 /// catalog validation, activation) and reads `saga_id`, returning the first
 /// refusal's kind and remedy.
-fn open_refusal(
-    path: &Path,
-    saga_id: riffdb_types::SagaId,
-) -> Option<(StorageErrorKind, Option<FormatRemedy>)> {
-    open_error(path, Some(saga_id)).map(|error| (error.kind(), error.remedy()))
+fn open_refusal(path: &Path, saga_id: riffdb_types::SagaId) -> Option<Refusal> {
+    open_error(path, Some(saga_id)).map(|error| refusal(&error))
+}
+
+fn refusal(error: &StorageError) -> Refusal {
+    (error.kind(), error.remedy(), error.format_cause())
 }
 
 /// The refusal of the startup structural scan alone: open, structural
 /// evidence, catalog validation and activation, with no saga read.
-fn startup_refusal(path: &Path) -> Option<(StorageErrorKind, Option<FormatRemedy>)> {
-    open_error(path, None).map(|error| (error.kind(), error.remedy()))
+fn startup_refusal(path: &Path) -> Option<Refusal> {
+    open_error(path, None).map(|error| refusal(&error))
 }
 
 fn open_error(path: &Path, saga_id: Option<riffdb_types::SagaId>) -> Option<StorageError> {

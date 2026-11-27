@@ -675,6 +675,7 @@ impl RedbMaintenanceStorage {
         if preflight != crate::RedbDurableFormatPreflight::OpenCurrent {
             return Err(StorageError::incompatible_format(
                 riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                riffdb_storage_api::FormatRefusalCause::EarlierRelease,
             ));
         }
         let (file, marker) = self.open_admissible_promotion_files()?;

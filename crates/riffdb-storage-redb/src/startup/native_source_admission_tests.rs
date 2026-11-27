@@ -301,6 +301,98 @@ fn captured_physical_pages_finish_off_gate_without_writer_turns_or_new_captures(
     assert_eq!(lane.physical_observations_for_test(), 1);
 }
 
+/// `ADR-0275` on a Fresh V3 store ("V2" names storage format V2, the current
+/// one): an actual online prune deletes the validated-prefix checkpoint, and
+/// the completed record-registry binding alone still admits the bounded
+/// startup, with no population walk, no history row decoded and no transient
+/// index rebuild.
+// req: REC-005, REC-006, REC-007, STO-030, STO-032, END-008
+#[test]
+fn pruned_v2_startup_uses_registry_completion_without_population_walk() {
+    let directory = fresh_fixture();
+    let mut ports = open_existing(&directory.join(""));
+    {
+        let read = ports.shared.database.begin_read().unwrap();
+        assert!(
+            read.open_table(META)
+                .unwrap()
+                .get(META_VALIDATED_PREFIX_CHECKPOINT)
+                .unwrap()
+                .is_some(),
+            "the fresh store's complete validation leaves a prefix checkpoint"
+        );
+    }
+    complete_first_event(&mut ports);
+    assert!(matches!(
+        ports
+            .online_retention_step(NonZeroU64::MIN, NonZeroU64::MIN)
+            .unwrap(),
+        crate::OnlineRetentionStep::Advanced {
+            through: 1,
+            sequences: 1
+        }
+    ));
+    drop(ports);
+    // Reopen reconciles the acknowledged journaled prune before inspecting
+    // physical metadata; no prefix refresh or further validation has run.
+    let store = RedbStore::open(directory.join("db.redb")).unwrap();
+    {
+        let read = store.shared.database.begin_read().unwrap();
+        let meta = read.open_table(META).unwrap();
+        assert!(
+            meta.get(META_VALIDATED_PREFIX_CHECKPOINT)
+                .unwrap()
+                .is_none(),
+            "the online prune must delete the validated-prefix checkpoint"
+        );
+        let registry = *riffdb_storage_api::decode_record_registry(
+            meta.get(META_RECORD_REGISTRY).unwrap().unwrap().value(),
+        )
+        .unwrap()
+        .value();
+        assert!(
+            matches!(
+                registry.validation(),
+                riffdb_storage_api::RecordRegistryValidation::Completed { .. }
+            ),
+            "the prune must preserve the completed registry binding"
+        );
+        let history = crate::changelog_v3_roots::read_checkpoint_roots(&read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            history.lineage().catalog_digest(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+        );
+    }
+    let mut session = store.begin_structural_evidence(inputs()).unwrap();
+    assert!(!session.clean_close_fast_path());
+    assert!(
+        session.bounded_dirty_startup_path(),
+        "online prune must preserve completed registry eligibility after deleting the prefix checkpoint"
+    );
+    let structural = finish_structural(&mut session);
+    let (_, historical) = session
+        .validate_startup_catalog_history()
+        .unwrap()
+        .into_parts();
+    assert_eq!(session.command_history_rows_decoded(), 0);
+    assert_eq!(
+        session.scan.walked_suffix_counts[3..],
+        [0; STRUCTURAL_TABLE_COUNT - 3]
+    );
+    assert_eq!(
+        session.scan.walked_prefix_counts[3..],
+        [0; STRUCTURAL_TABLE_COUNT - 3]
+    );
+    let opened = session
+        .finish(structural, historical)
+        .expect("pruned current-format store must remain operational");
+    let (_, _, _, dormant) = opened.into_parts();
+    let ports = dormant.into_operational_after_catalog_validation().unwrap();
+    assert_eq!(ports.transient_index_rebuilds(), 0);
+}
+
 // req: STO-030, STO-031, STO-032, REC-001, LOG-001
 #[test]
 fn source_drain_crash_child() {

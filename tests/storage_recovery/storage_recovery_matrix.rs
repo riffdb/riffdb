@@ -3501,6 +3501,60 @@ fn hardened_profile_rejects_deferred_command_epochs() {
 }
 
 // req: STO-022
+/// Under this release's marker pair no release writes another record
+/// registry, so a store whose registry digest is not current is corrupt, never
+/// another release's format (that typed refusal belongs to the marker
+/// preflight, `AFC-003`). The refusal changes no registry byte.
+// req: AFC-003
+#[test]
+fn a_mismatched_record_registry_under_current_markers_is_corrupt_data() {
+    let path = TestDatabasePath::new("registry-mismatch-corrupt");
+    prepare_committed_command_database(&path.0);
+    let key = riffdb_storage_api::AuthoritativeNamespaceV1::RecordRegistry
+        .metadata_key()
+        .expect("registry key");
+    let foreign = riffdb_storage_api::encode_record_registry_v3(
+        riffdb_storage_api::StoredRecordRegistry::pending(riffdb_types::SchemaHash::from_bytes(
+            [0x5c; 32],
+        )),
+    )
+    .expect("encode foreign registry");
+    {
+        let database = Database::open(&path.0).expect("open stopped store");
+        let write = database.begin_write().expect("begin write");
+        write
+            .open_table(META)
+            .expect("meta")
+            .insert(key, foreign.as_bytes())
+            .expect("plant foreign registry");
+        write.commit().expect("commit foreign registry");
+    }
+    for attempt in 0..2 {
+        let error = RedbStore::open(&path.0).expect_err("a foreign registry must be refused");
+        assert_eq!(
+            (error.kind(), error.remedy(), error.format_cause()),
+            (
+                riffdb_storage_api::StorageErrorKind::CorruptData,
+                None,
+                None
+            ),
+            "attempt {attempt}: a foreign registry under current markers is corruption"
+        );
+        let database = Database::open(&path.0).expect("reopen stopped store");
+        let read = database.begin_read().expect("begin read");
+        assert_eq!(
+            read.open_table(META)
+                .expect("meta")
+                .get(key)
+                .expect("read registry")
+                .expect("registry present")
+                .value(),
+            foreign.as_bytes(),
+            "attempt {attempt}: the refusal must not rewrite the registry"
+        );
+    }
+}
+
 /// ADR-0399: before 1.0 no index row is migrated at open. A store holding a
 /// legacy V1 index row is refused with the typed incompatible-format error on
 /// every open, and the refusal changes no byte, so retrying is idempotent.
@@ -3529,7 +3583,12 @@ fn a_v1_index_row_is_refused_on_every_open_without_mutation() {
         assert_eq!(
             error.storage_kind(),
             Some(riffdb_storage_api::StorageErrorKind::IncompatibleFormat),
-            "attempt {attempt}: a V1 index row is another release's format"
+            "attempt {attempt}: a V1 index row is an encoding this release does not read"
+        );
+        assert_eq!(
+            error.format_cause(),
+            Some(riffdb_storage_api::FormatRefusalCause::EarlierIndexRowEncoding),
+            "attempt {attempt}: the refusal names the index-row encoding, not the origin"
         );
         assert_eq!(
             read_raw_index_entries(&path.0),

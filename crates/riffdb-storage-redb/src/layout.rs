@@ -188,10 +188,13 @@ pub(crate) const META_ADMINISTRATION_SEQUENCE: &str = "next_administration_seque
 pub(crate) const META_CAPABILITY_BOOTSTRAP: &str = "capability_bootstrap/v1";
 pub(crate) const META_RECORD_REGISTRY: &str = "record_registry/v2";
 pub(crate) const META_HISTORY_INCARNATION: &str = "history_incarnation/v1";
-/// One-shot marker: legacy INDEX_EPOCHS prefix-keyed rows have been repaired
-/// (or proven absent) under the current registry digest. Optional; not required
-/// on open. Written after a successful `migrate_partition_index_generations`
-/// while the digest is current so reopen can skip the full secondary-index scan.
+/// Registered authoritative record (`IndexEpochRowsRepaired`, tag 108 of the
+/// authoritative catalog, so part of the current record-registry digest):
+/// fresh initialization writes `[1]`, meaning no legacy INDEX_EPOCHS
+/// prefix-keyed row exists. Before 1.0 no open repairs or migrates index rows
+/// (`ADR-0399`), so nothing reads it to skip work; startup, clean-close
+/// binding and configured-source open only validate its value. It is kept
+/// because removing a registered record changes the durable registry.
 pub(crate) const META_INDEX_EPOCH_ROWS_REPAIRED: &str = "index_epoch_rows_repaired/v1";
 /// Optional proof-carrying validated-prefix startup checkpoint (ADR-0085 A1).
 pub(crate) const META_VALIDATED_PREFIX_CHECKPOINT: &str = "validated_prefix_checkpoint/v1";

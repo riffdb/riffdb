@@ -416,6 +416,7 @@ pub use fixtures::{
     replace_audit_row_with_stray_fence_fixture, resolve_history_row_fixture,
     sealed_journal_extents_fixture, source_history_reclamation_fixture,
     strip_validated_prefix_checkpoint_fixture, unseal_journal_extent_fixture,
+    withdraw_completed_validation_fixture,
 };
 pub use format_preflight::{
     RedbDurableFormatPreflight, RedbDurableFormatPreflightError, durable_format_fence_marker_path,

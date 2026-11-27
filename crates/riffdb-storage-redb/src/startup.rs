@@ -1622,6 +1622,7 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
             // it is refused, never migrated (`ADR-0399`).
             Err(StorageError::incompatible_format(
                 riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                riffdb_storage_api::FormatRefusalCause::EarlierIndexRowEncoding,
             ))
         } else {
             if self.scan.v3_activation_required {
@@ -2334,6 +2335,7 @@ fn inspect_application_installation_campaign_row(
             Err(riffdb_types::SagaInstanceErrorV1::LegacyFormatUnsupported) => {
                 return Err(StorageError::incompatible_format(
                     riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                    riffdb_storage_api::FormatRefusalCause::EarlierSagaEncoding,
                 ));
             }
             Err(_) => return Err(corrupt()),

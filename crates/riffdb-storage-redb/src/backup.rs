@@ -5483,7 +5483,10 @@ fn corrupt() -> StorageError {
 /// Another release's backup or archive: the typed unsupported-format refusal
 /// whose only remedy is a new database (`ADR-0399` decision 3).
 fn incompatible() -> StorageError {
-    StorageError::incompatible_format(riffdb_storage_api::FormatRemedy::CreateNewDatabase)
+    StorageError::incompatible_format(
+        riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+        riffdb_storage_api::FormatRefusalCause::EarlierRelease,
+    )
 }
 
 fn limit_exceeded() -> StorageError {

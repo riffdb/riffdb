@@ -43,6 +43,7 @@ pub(super) fn open_with_repair_policy_and_extent_profile(
     ) {
         return Err(StorageError::incompatible_format(
             riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+            riffdb_storage_api::FormatRefusalCause::EarlierRelease,
         ));
     }
     RedbStore::open_after_format_preflight_with_source_domain_and_extent_profile(
@@ -157,8 +158,11 @@ where
             META_RECORD_REGISTRY => {
                 let observed = decode_record_registry_digest(value.value())
                     .map_err(crate::error::codec_error)?;
+                // The marker pair matched this release and no release writes
+                // another registry under it: a mismatch is corruption (`AFC-003`
+                // leaves another release's typed refusal to the marker preflight).
                 if !admission.accepts(observed.value()) {
-                    return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+                    return Err(storage_error(StorageErrorKind::CorruptData));
                 }
             }
             META_HISTORY_INCARNATION => {

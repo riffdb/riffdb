@@ -2532,6 +2532,7 @@ pub(crate) fn format_preflight_storage_error(
         RedbDurableFormatPreflightError::Unsupported(_) => {
             return StorageError::incompatible_format(
                 riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                riffdb_storage_api::FormatRefusalCause::EarlierRelease,
             );
         }
         RedbDurableFormatPreflightError::Unavailable
@@ -2981,20 +2982,24 @@ impl RedbStore {
             .get(META_FORMAT_VERSION)
             .map_err(precommit_storage_error)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        // The marker pair already matched this release, and no release writes
+        // another storage format or record registry under these markers: a
+        // mismatch here is corruption, not another release's format (whose
+        // typed refusal the marker preflight owns, `AFC-003`).
         let format = *decode_storage_format_version_v1(encoded_format.value())
             .map_err(crate::error::codec_error)?
             .value();
         if format != StorageFormatVersion::V2 {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+            return Err(storage_error(StorageErrorKind::CorruptData));
         }
         let registry = metadata
             .get(META_RECORD_REGISTRY)
             .map_err(precommit_storage_error)?
-            .ok_or_else(|| storage_error(StorageErrorKind::IncompatibleFormat))?;
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
         let observed =
             decode_record_registry_digest(registry.value()).map_err(crate::error::codec_error)?;
         if observed.value() != &riffdb_storage_api::proto_codec::current_record_registry_digest() {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+            return Err(storage_error(StorageErrorKind::CorruptData));
         }
         // A current store holds the export ledger table; its absence is
         // corruption, never an installation.

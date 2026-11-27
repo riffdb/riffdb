@@ -318,27 +318,47 @@ pub fn downgrade_all_index_rows_to_v1_fixture(path: &Path) -> Result<usize, Stor
         }
     }
     // This test-only stopped-database rewrite happens after the source process
-    // closed. It must invalidate that process's clean evidence, independent
-    // registry completion and validated-prefix checkpoint (a real database
-    // never holds V1 rows under completed current-registry validation), so startup takes the complete
-    // migration-discovery path rather than the ADR-0182 bounded dirty path.
-    {
-        let mut meta = transaction.open_table(META).map_err(table_error)?;
-        meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
-            .map_err(precommit_storage_error)?;
-        meta.remove(META_VALIDATED_PREFIX_CHECKPOINT)
-            .map_err(precommit_storage_error)?;
-        let pending = riffdb_storage_api::encode_record_registry_v3(
-            riffdb_storage_api::StoredRecordRegistry::pending(
-                riffdb_storage_api::current_record_registry_digest(),
-            ),
-        )
-        .map_err(codec_error)?;
-        meta.insert(crate::layout::META_RECORD_REGISTRY, pending.as_bytes())
-            .map_err(precommit_storage_error)?;
-    }
+    // closed. A real database never holds V1 rows under completed
+    // current-registry validation, so the rewrite also withdraws that evidence.
+    withdraw_completed_validation(&transaction)?;
     transaction.commit().map_err(commit_error)?;
     Ok(replacements.len())
+}
+
+/// Withdraws a stopped database's clean-close evidence, independent registry
+/// completion and validated-prefix checkpoint, so its next startup takes the
+/// complete validation path rather than the `ADR-0182` bounded dirty path.
+/// The registry returns to `Pending`, the state a fresh store holds before its
+/// first complete validation.
+fn withdraw_completed_validation(transaction: &redb::WriteTransaction) -> Result<(), StorageError> {
+    let mut meta = transaction.open_table(META).map_err(table_error)?;
+    meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
+        .map_err(precommit_storage_error)?;
+    meta.remove(META_VALIDATED_PREFIX_CHECKPOINT)
+        .map_err(precommit_storage_error)?;
+    let pending = riffdb_storage_api::encode_record_registry_v3(
+        riffdb_storage_api::StoredRecordRegistry::pending(
+            riffdb_storage_api::current_record_registry_digest(),
+        ),
+    )
+    .map_err(codec_error)?;
+    meta.insert(crate::layout::META_RECORD_REGISTRY, pending.as_bytes())
+        .map_err(precommit_storage_error)?;
+    Ok(())
+}
+
+/// Makes a stopped database's next startup validate completely, as one whose
+/// first complete validation never finished. Rows planted by a fixture (an
+/// earlier saga encoding, for one) are then read by the startup structural
+/// scan before readiness.
+///
+/// Absent from default builds; call only after the owning process stopped.
+pub fn withdraw_completed_validation_fixture(path: &Path) -> Result<(), StorageError> {
+    let database = Database::create(path).map_err(database_error)?;
+    let transaction = database.begin_write().map_err(transaction_error)?;
+    withdraw_completed_validation(&transaction)?;
+    transaction.commit().map_err(commit_error)?;
+    Ok(())
 }
 
 /// The fixed key and bytes of the malformed population row planted by

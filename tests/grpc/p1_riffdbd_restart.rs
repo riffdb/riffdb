@@ -550,8 +550,9 @@ async fn real_riffdbd_refuses_a_v1_index_row_before_public_readiness() -> TestRe
             .find(|line| line.contains("RDB-LOG-0004"))
             .unwrap_or_else(|| panic!("no failure event: {lines:?}"));
         assert!(
-            failure.contains("RDB-FORMAT-0101: unsupported_format")
-                && failure.contains("reason=earlier_row_encoding")
+            failure.contains(
+                "RDB-FORMAT-0101: unsupported_format: the store holds a secondary-index row encoding this release does not read; reason=earlier_row_encoding binary=alpha-"
+            )
                 && failure.contains("action=create_new_database")
                 && failure.contains("the logical content and format markers are unchanged"),
             "the V1 index refusal is not the typed unsupported-format refusal: {failure}"
@@ -560,8 +561,186 @@ async fn real_riffdbd_refuses_a_v1_index_row_before_public_readiness() -> TestRe
         // its own lifecycle pages first, so the text claims neither
         // (`ADR-0399` decision 3).
         assert!(
-            !failure.contains("origin=not_fresh_v3") && !failure.contains("no data was changed"),
+            !failure.contains("origin=not_fresh_v3")
+                && !failure.contains("written by another release")
+                && !failure.contains("no row and no marker was changed"),
             "the V1 index refusal misstates its cause or what changed: {failure}"
+        );
+        assert!(
+            !failure.contains(temporary.path().to_string_lossy().as_ref()),
+            "the refusal names the data directory: {failure}"
+        );
+    }
+    Ok(())
+}
+
+const V1_SAGA_FRAME_PATH: &str = "RIFFDB_P1_V1_SAGA_FRAME_PATH";
+
+/// One saga in this store's identity, admitted with no ledger so its V1 and
+/// V2 encodings carry the same facts.
+fn v1_fixture_saga(database_id: riffdb_types::DatabaseId) -> riffdb_types::StoredSagaInstanceV2 {
+    use riffdb_types::{
+        ActorId, ActorKind, Audience, CapabilityId, ContractBundleHash, ContractLineage,
+        ContractVersion, Environment, IdempotencyKey, PlanHash, SagaFencingToken, SagaId,
+        SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision, StoredSagaInstanceV2,
+        TenantScope, format_saga_delegated_actor_id,
+    };
+    fn uuid_bytes(fill: u8) -> [u8; 16] {
+        let mut bytes = [fill; 16];
+        bytes[6] = 0x70 | (fill & 0x0f);
+        bytes[8] = 0x80 | (fill & 0x3f);
+        bytes
+    }
+    let lineage = ContractLineage::new("OrderDesk").expect("lineage");
+    let now = Timestamp::new(1_700_000_000, 0).expect("timestamp");
+    let authority = SagaRetainedAuthorityV1::new(
+        CapabilityId::from_bytes(uuid_bytes(0x21)).expect("capability id"),
+        std::num::NonZeroU64::MIN,
+        ActorId::new("customer").expect("actor"),
+        ActorKind::Human,
+        Audience::new("riffdb:OrderDesk").expect("audience"),
+        TenantScope::Global,
+        now,
+    );
+    StoredSagaInstanceV2::new(
+        SagaId::from_bytes(uuid_bytes(0x22)).expect("saga id"),
+        database_id,
+        Environment::new(ENVIRONMENT).expect("environment"),
+        TenantScope::Global,
+        lineage.clone(),
+        ContractVersion::new(1).expect("version"),
+        ContractBundleHash::from_bytes([0x11; 32]),
+        PlanHash::from_bytes([0x22; 32]),
+        "PlaceOrder",
+        "CheckoutService",
+        format_saga_delegated_actor_id(&lineage, "PlaceOrder", "CheckoutService")
+            .expect("delegated actor"),
+        10,
+        IdempotencyKey::new("order-1").expect("idempotency key"),
+        authority,
+        SagaRevision::first(),
+        SagaFencingToken::first(),
+        SagaLifecycleStatusV1::RunningForward,
+        0,
+        false,
+        0,
+        now,
+        None,
+        vec![1, 2, 3],
+        None,
+        Vec::new(),
+        None,
+        None,
+        now,
+        now,
+    )
+    .expect("saga instance")
+    .with_row_format(riffdb_types::SagaRowFormatV1::V2)
+    .expect("saga row format")
+}
+
+/// Crash child for the test below: over a stopped daemon database, admits one
+/// saga through a writer forced to the V1 saga encoding and aborts right after
+/// the journal commit, so the V1 frame exists only in the journal.
+#[test]
+fn v1_saga_frame_crash_child() {
+    let Some(path) = std::env::var_os(V1_SAGA_FRAME_PATH) else {
+        return;
+    };
+    let store = RedbStore::open_with_test_controller(
+        Path::new(&path),
+        riffdb_storage_redb::RedbTestController::abort_after_commit(
+            riffdb_storage_redb::RedbTestOperation::ApplicationInstallationCampaign,
+        ),
+    )
+    .expect("open stopped daemon database with the armed failpoint");
+    let (ports, database_id) = open_operational_offline_store(store);
+    assert!(ports.write_legacy_saga_rows_for_test());
+    let _ = riffdb_storage_api::SagaCoordinationRepository::admit_or_get_saga(
+        &ports,
+        &v1_fixture_saga(database_id),
+    );
+    panic!("the armed crash after the journal commit did not run");
+}
+
+/// A saga row in the V1 encoding on a Fresh V3 store (`ADR-0381` decision
+/// 11), read by a startup that validates completely (here the store's first
+/// complete validation never finished), is the typed `RDB-FORMAT-0101`
+/// refusal naming the saga encoding, never the origin refusal: the store's
+/// markers, catalog and origin are this release's. riffdbd never reaches
+/// readiness, and every later start refuses the same way.
+// req: SGC-011
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_riffdbd_refuses_a_v1_saga_row_as_an_earlier_saga_encoding() -> TestResult<()> {
+    let temporary = TemporaryDirectory::new()?;
+    let database_path = temporary.path().join("riffdb.redb");
+    let capability_keys_path = temporary.path().join("capability.keys");
+    let idempotency_keys_path = temporary.path().join("idempotency.keys");
+    write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+    write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+
+    let mut first_process = ServerProcess::spawn(
+        &database_path,
+        &capability_keys_path,
+        &idempotency_keys_path,
+    )?;
+    let _ = first_process.wait_for_ready_address()?;
+    first_process.shutdown_cleanly()?;
+
+    let child = Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg("v1_saga_frame_crash_child")
+        .env(V1_SAGA_FRAME_PATH, &database_path)
+        .stdin(Stdio::null())
+        .output()?;
+    assert!(
+        !child.status.success(),
+        "the armed V1 saga child must abort"
+    );
+    {
+        use std::os::unix::process::ExitStatusExt;
+        const SIGABRT: i32 = 6;
+        assert_eq!(
+            child.status.signal(),
+            Some(SIGABRT),
+            "the V1 saga child must die at its failpoint: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+    riffdb_storage_redb::withdraw_completed_validation_fixture(&database_path)?;
+
+    for attempt in ["first", "second"] {
+        let mut refused_process = ServerProcess::spawn(
+            &database_path,
+            &capability_keys_path,
+            &idempotency_keys_path,
+        )?;
+        let status = refused_process.wait_for_exit(PROCESS_START_TIMEOUT)?;
+        assert!(
+            !status.success(),
+            "riffdbd served a store holding a V1 saga row on the {attempt} start"
+        );
+        assert!(
+            refused_process.wait_for_ready_address().is_err(),
+            "riffdbd reported readiness before refusing on the {attempt} start"
+        );
+        let lines = refused_process.stderr_lines();
+        let failure = lines
+            .iter()
+            .find(|line| line.contains("RDB-LOG-0004"))
+            .unwrap_or_else(|| panic!("no failure event: {lines:?}"));
+        assert!(
+            failure.contains(
+                "RDB-FORMAT-0101: unsupported_format: the store holds a saga row encoding this release does not read; reason=earlier_saga_encoding binary=alpha-"
+            ) && failure.contains("action=create_new_database")
+                && failure.contains("the logical content and format markers are unchanged"),
+            "the V1 saga refusal is not the typed saga-encoding refusal: {failure}"
+        );
+        assert!(
+            !failure.contains("origin=not_fresh_v3")
+                && !failure.contains("written by another release")
+                && !failure.contains("no row and no marker was changed"),
+            "the V1 saga refusal misstates its cause: {failure}"
         );
         assert!(
             !failure.contains(temporary.path().to_string_lossy().as_ref()),
@@ -3307,7 +3486,17 @@ fn daemon_startup_inputs() -> StartupValidationInputs {
 /// Full startup pass over a stopped daemon database, activating the real
 /// operational ports (the same open the daemon performs).
 fn open_operational_offline(database_path: &Path) -> RedbOperationalPorts {
-    let store = RedbStore::open(database_path).expect("open stopped daemon database");
+    open_operational_offline_store(
+        RedbStore::open(database_path).expect("open stopped daemon database"),
+    )
+    .0
+}
+
+/// [`open_operational_offline`] over an already opened store, also returning
+/// the store's database identity.
+fn open_operational_offline_store(
+    store: RedbStore,
+) -> (RedbOperationalPorts, riffdb_types::DatabaseId) {
     let mut session = store
         .begin_structural_evidence(daemon_startup_inputs())
         .expect("begin structural evidence over the stopped daemon database");
@@ -3346,7 +3535,7 @@ fn open_operational_offline(database_path: &Path) -> RedbOperationalPorts {
     ports
         .wait_for_exact_locator_fixture_completion()
         .expect("complete the stopped database's captured native fixture source");
-    ports
+    (ports, database_id)
 }
 
 /// Offline preparation over the stopped daemon database: drains every pending

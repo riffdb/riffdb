@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 
 use riffdb_contract_ir::IrValidationError;
-use riffdb_storage_api::{StorageError, StorageErrorKind};
+use riffdb_storage_api::{FormatRefusalCause, StorageError, StorageErrorKind};
 
 /// Stable catalog failure classification.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -66,6 +66,7 @@ impl CatalogErrorKind {
 pub struct CatalogError {
     kind: CatalogErrorKind,
     storage_kind: Option<StorageErrorKind>,
+    format_cause: Option<FormatRefusalCause>,
 }
 
 impl CatalogError {
@@ -75,6 +76,7 @@ impl CatalogError {
         Self {
             kind,
             storage_kind: None,
+            format_cause: None,
         }
     }
 
@@ -88,6 +90,12 @@ impl CatalogError {
     #[must_use]
     pub const fn storage_kind(&self) -> Option<StorageErrorKind> {
         self.storage_kind
+    }
+
+    /// Why a lower incompatible-format refusal was raised, when it names one.
+    #[must_use]
+    pub const fn format_cause(&self) -> Option<FormatRefusalCause> {
+        self.format_cause
     }
 
     pub(crate) const fn from_ir(error: &IrValidationError) -> Self {
@@ -106,6 +114,7 @@ impl From<StorageError> for CatalogError {
         Self {
             kind: CatalogErrorKind::Storage,
             storage_kind: Some(error.kind()),
+            format_cause: error.format_cause(),
         }
     }
 }
@@ -116,6 +125,7 @@ impl fmt::Debug for CatalogError {
             .debug_struct("CatalogError")
             .field("kind", &self.kind)
             .field("storage_kind", &self.storage_kind)
+            .field("format_cause", &self.format_cause)
             .finish()
     }
 }

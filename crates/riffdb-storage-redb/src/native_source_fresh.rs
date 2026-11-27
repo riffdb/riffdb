@@ -63,7 +63,12 @@ pub(crate) fn require_fresh_v3_origin(
     transaction: &redb::ReadTransaction,
 ) -> Result<(), StorageError> {
     use redb::{ReadableTable as _, TableError};
-    let refused = || StorageError::incompatible_format(FormatRemedy::CreateNewDatabase);
+    let refused = || {
+        StorageError::incompatible_format(
+            FormatRemedy::CreateNewDatabase,
+            riffdb_storage_api::FormatRefusalCause::UnsupportedOrigin,
+        )
+    };
     let meta = match transaction.open_table(META) {
         Ok(meta) => meta,
         Err(TableError::TableDoesNotExist(_)) => return Ok(()),

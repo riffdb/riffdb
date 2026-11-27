@@ -196,14 +196,50 @@ pub(crate) enum StartupFormatFailure {
     /// another release's markers were found: the typed unsupported format.
     Preflight(RedbDurableFormatPreflightError),
     /// The release marker pair is present but the store's catalog is not V3
-    /// or its origin is not `FreshV3`; the store was written by another build.
+    /// or its origin is not `FreshV3` (`require_fresh_v3_origin`); the store
+    /// was written by another build. The repairing open that precedes the
+    /// check may repair engine allocator state but changes no row or marker.
     UnsupportedOrigin,
-    /// The store's markers, catalog and origin are this release's, but full
-    /// validation found a row in an earlier encoding (a V1 secondary-index
-    /// row). The open had already committed its own lifecycle writes, so only
-    /// the logical content and the format markers are unchanged (`ADR-0399`
-    /// decision 3).
-    EarlierRowEncoding,
+    /// The store's markers, catalog and origin are this release's, but
+    /// validation found a secondary-index row in an encoding this release does
+    /// not read (a V1 row). The open had already committed its own lifecycle
+    /// writes, so only the logical content and the format markers are
+    /// unchanged (`ADR-0399` decision 3).
+    EarlierIndexRowEncoding,
+    /// As [`Self::EarlierIndexRowEncoding`], for a saga row or saga journal
+    /// frame in an encoding this release does not read (a V1 saga, `ADR-0381`
+    /// decision 11). A `.sagalog` keeps its storage-class refusal line.
+    EarlierSagaEncoding,
+}
+
+impl StartupFormatFailure {
+    /// The typed refusal for an open-time storage error, when it names one.
+    /// Only the origin check maps to [`Self::UnsupportedOrigin`]; every other
+    /// cause keeps the storage-class refusal or its own reason.
+    fn from_storage(error: &StorageError) -> Option<Self> {
+        use riffdb_storage_api::FormatRefusalCause;
+        match error.format_cause()? {
+            FormatRefusalCause::UnsupportedOrigin => Some(Self::UnsupportedOrigin),
+            FormatRefusalCause::EarlierIndexRowEncoding => Some(Self::EarlierIndexRowEncoding),
+            FormatRefusalCause::EarlierSagaEncoding => Some(Self::EarlierSagaEncoding),
+            FormatRefusalCause::EarlierRelease => None,
+        }
+    }
+
+    fn write_row_encoding(
+        formatter: &mut fmt::Formatter<'_>,
+        what: &str,
+        reason: &str,
+    ) -> fmt::Result {
+        let binary = riffdb_storage_api::current_durable_format_manifest().identity();
+        write!(
+            formatter,
+            "unsupported_format: the store holds a {what} encoding this release does not read; reason={reason} binary=alpha-{}.{}; action=create_new_database; next: {}; the logical content and format markers are unchanged",
+            binary.epoch().get(),
+            binary.writer().get(),
+            riffdb_storage_api::SafeFormatCommand::CreateNewDatabase.render(),
+        )
+    }
 }
 
 impl fmt::Display for StartupFormatFailure {
@@ -217,7 +253,7 @@ impl fmt::Display for StartupFormatFailure {
                 let binary = riffdb_storage_api::current_durable_format_manifest().identity();
                 write!(
                     formatter,
-                    "unsupported_format: this release does not open data written by another release; retained=alpha-{}.{} origin=not_fresh_v3 binary=alpha-{}.{}; action=create_new_database; next: {}; no data was changed",
+                    "unsupported_format: this release does not open data written by another release; retained=alpha-{}.{} origin=not_fresh_v3 binary=alpha-{}.{}; action=create_new_database; next: {}; the open may repair engine allocator state; no row and no marker was changed",
                     binary.epoch().get(),
                     binary.writer().get(),
                     binary.epoch().get(),
@@ -225,15 +261,11 @@ impl fmt::Display for StartupFormatFailure {
                     riffdb_storage_api::SafeFormatCommand::CreateNewDatabase.render(),
                 )
             }
-            Self::EarlierRowEncoding => {
-                let binary = riffdb_storage_api::current_durable_format_manifest().identity();
-                write!(
-                    formatter,
-                    "unsupported_format: this release does not open data written by another release; reason=earlier_row_encoding binary=alpha-{}.{}; action=create_new_database; next: {}; the logical content and format markers are unchanged",
-                    binary.epoch().get(),
-                    binary.writer().get(),
-                    riffdb_storage_api::SafeFormatCommand::CreateNewDatabase.render(),
-                )
+            Self::EarlierIndexRowEncoding => {
+                Self::write_row_encoding(formatter, "secondary-index row", "earlier_row_encoding")
+            }
+            Self::EarlierSagaEncoding => {
+                Self::write_row_encoding(formatter, "saga row", "earlier_saga_encoding")
             }
         }
     }
@@ -276,23 +308,24 @@ impl Error for RedbStartupError {}
 
 impl From<StorageError> for RedbStartupError {
     fn from(error: StorageError) -> Self {
-        // The marker pair matched, so a store refused for its catalog or
-        // origin is another build's store: the same typed format refusal.
-        if error.remedy() == Some(riffdb_storage_api::FormatRemedy::CreateNewDatabase) {
-            return Self::Format(StartupFormatFailure::UnsupportedOrigin);
+        // The refusal names what was found: only the origin check is the
+        // origin refusal, and an earlier row encoding names its row kind.
+        match StartupFormatFailure::from_storage(&error) {
+            Some(failure) => Self::Format(failure),
+            None => Self::Storage(error),
         }
-        Self::Storage(error)
     }
 }
 
 impl From<CatalogError> for RedbStartupError {
     fn from(error: CatalogError) -> Self {
-        // Catalog validation refuses a row in an earlier encoding (a V1
-        // secondary-index row) as storage `IncompatibleFormat`. Before 1.0 that
-        // is the typed unsupported-format refusal naming its real cause
-        // (`ADR-0399` decisions 1 and 3), never a generic validation failure.
-        if error.storage_kind() == Some(riffdb_storage_api::StorageErrorKind::IncompatibleFormat) {
-            return Self::Format(StartupFormatFailure::EarlierRowEncoding);
+        // Catalog validation refuses a V1 secondary-index row with that cause.
+        // Before 1.0 that is the typed unsupported-format refusal naming it
+        // (`ADR-0399` decisions 1 and 3); no other catalog failure is.
+        if error.format_cause()
+            == Some(riffdb_storage_api::FormatRefusalCause::EarlierIndexRowEncoding)
+        {
+            return Self::Format(StartupFormatFailure::EarlierIndexRowEncoding);
         }
         Self::Catalog(error)
     }
@@ -554,15 +587,7 @@ fn run_redb_evidence_session(
     let storage_outcome = timed(StartupStage::EvidenceFinish, || {
         session.finish(structural_end, historical_end)
     })
-    .map_err(|error| {
-        // The structural pass refuses a V1 index row the same way catalog
-        // validation does; it is an earlier row encoding, not an origin.
-        if error.remedy() == Some(riffdb_storage_api::FormatRemedy::CreateNewDatabase) {
-            RedbStartupError::Format(StartupFormatFailure::EarlierRowEncoding)
-        } else {
-            RedbStartupError::from(error)
-        }
-    })?;
+    .map_err(RedbStartupError::from)?;
     let catalog_history = catalog_outcome;
     let opened = storage_outcome;
     if !catalog_history.matches(initialized_database_id, opened.open_session_id()) {
@@ -1066,6 +1091,106 @@ mod tests {
         assert!(rendered.contains("action=create_new_database"));
         assert!(!rendered.contains("upgrade"), "{rendered}");
         assert!(rendered.ends_with("no data was changed"));
+    }
+
+    /// Each refusal names what was found: only the origin check is the origin
+    /// refusal; an earlier index or saga encoding names its row kind; another
+    /// release's markers or backup keep the storage-class line; and a catalog
+    /// failure is the index-row refusal only when it carries that cause.
+    // req: SGC-011, STO-022
+    #[test]
+    fn startup_format_refusals_name_their_own_cause() {
+        use riffdb_storage_api::{FormatRefusalCause, FormatRemedy, StorageErrorKind};
+        let refused = |cause| {
+            RedbStartupError::from(StorageError::incompatible_format(
+                FormatRemedy::CreateNewDatabase,
+                cause,
+            ))
+        };
+        let origin = refused(FormatRefusalCause::UnsupportedOrigin);
+        assert_eq!(
+            origin,
+            RedbStartupError::Format(StartupFormatFailure::UnsupportedOrigin)
+        );
+        let origin = origin.to_string();
+        assert!(origin.contains("origin=not_fresh_v3"), "{origin}");
+        assert!(
+            origin.ends_with(
+                "the open may repair engine allocator state; no row and no marker was changed"
+            ),
+            "{origin}"
+        );
+
+        let saga = refused(FormatRefusalCause::EarlierSagaEncoding);
+        assert_eq!(
+            saga,
+            RedbStartupError::Format(StartupFormatFailure::EarlierSagaEncoding)
+        );
+        let index = refused(FormatRefusalCause::EarlierIndexRowEncoding);
+        assert_eq!(
+            index,
+            RedbStartupError::Format(StartupFormatFailure::EarlierIndexRowEncoding)
+        );
+        for (rendered, what, reason) in [
+            (saga.to_string(), "saga row", "earlier_saga_encoding"),
+            (
+                index.to_string(),
+                "secondary-index row",
+                "earlier_row_encoding",
+            ),
+        ] {
+            assert!(
+                rendered.starts_with(&format!(
+                    "unsupported_format: the store holds a {what} encoding this release does not read; reason={reason} binary=alpha-"
+                )),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("action=create_new_database"),
+                "{rendered}"
+            );
+            assert!(
+                rendered.ends_with("the logical content and format markers are unchanged"),
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains("origin=") && !rendered.contains("another release"),
+                "{rendered}"
+            );
+        }
+
+        let earlier = StorageError::incompatible_format(
+            FormatRemedy::CreateNewDatabase,
+            FormatRefusalCause::EarlierRelease,
+        );
+        assert_eq!(
+            RedbStartupError::from(earlier.clone()),
+            RedbStartupError::Storage(earlier)
+        );
+
+        // Only the index-row cause turns a catalog failure into a format
+        // refusal; any other catalog IncompatibleFormat stays a catalog failure.
+        let index_row = CatalogError::from(StorageError::incompatible_format(
+            FormatRemedy::CreateNewDatabase,
+            FormatRefusalCause::EarlierIndexRowEncoding,
+        ));
+        assert_eq!(
+            RedbStartupError::from(index_row),
+            RedbStartupError::Format(StartupFormatFailure::EarlierIndexRowEncoding)
+        );
+        for other in [
+            StorageError::new(StorageErrorKind::IncompatibleFormat, None),
+            StorageError::incompatible_format(
+                FormatRemedy::CreateNewDatabase,
+                FormatRefusalCause::EarlierSagaEncoding,
+            ),
+        ] {
+            let catalog = CatalogError::from(other);
+            assert_eq!(
+                RedbStartupError::from(catalog.clone()),
+                RedbStartupError::Catalog(catalog)
+            );
+        }
     }
 
     struct FakeDormantPorts;

@@ -744,7 +744,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // gone with the `V2ToV3` conversion it carried, so no helper in this
         // file installs source tables outside fresh initialization.
         "native_source_fresh.rs",
-        "83adc16c134b1454d920968efe729b2bf4fa9f3aa89835da9d4b2028c58c5092",
+        "9079c8107952ffc68378ed182dfaa8cc433f77aea5918af93440a8ca9d4b25a3",
     ),
     (
         "source_usage_fresh.rs",
@@ -762,7 +762,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // (ADR-0399): every open-time registry migration writer is deleted and
         // `ensure_current_storage_format` now only reads and refuses.
         "store.rs",
-        "e89bc0a0237feffcf9b8cb0503de09e81cf2931346b5c6e7ed316b877a8f5e5a",
+        "cb089074765ab09c05b037924bb37013416449ecf4cf9e89c43b29e283108373",
     ),
     (
         "store/initialization.rs",
