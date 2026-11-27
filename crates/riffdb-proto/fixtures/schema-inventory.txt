@@ -3253,7 +3253,13 @@ messages
     1 created optional .riffdb.v1.NormalCapabilityCreated oneof=result
     2 already_created_token_unavailable optional .riffdb.v1.CapabilityIdentity oneof=result
     3 capability_id_conflict optional .riffdb.v1.Unit oneof=result
-  riffdb.v1.OfflineMaintenanceOperation fields=7
+  riffdb.v1.OfflineMaintenanceFormatRefusal fields=5
+    1 retained_epoch optional uint32
+    2 retained_writer optional uint32
+    3 binary_epoch optional uint32
+    4 binary_writer optional uint32
+    5 action optional .riffdb.v1.OfflineMaintenanceFormatAction
+  riffdb.v1.OfflineMaintenanceOperation fields=8
     1 operation_id optional bytes
     2 kind optional .riffdb.v1.OfflineMaintenanceOperationKind
     3 backup_name optional string
@@ -3261,6 +3267,7 @@ messages
     5 phase optional .riffdb.v1.OfflineMaintenancePhase
     6 failure optional .riffdb.v1.OfflineMaintenanceFailureClass
     7 archive_restore optional .riffdb.v1.ArchiveRestoreObservation
+    8 format_refusal optional .riffdb.v1.OfflineMaintenanceFormatRefusal
   riffdb.v1.OperationSchemaArtifact fields=4
     1 schema_id optional string
     2 dialect optional string
@@ -4539,7 +4546,7 @@ enums
     6 LIVE_QUERY_TERMINAL_REASON_DEFINITION_CHANGED
   riffdb.v1.NullValue values=1
     0 NULL_VALUE
-  riffdb.v1.OfflineMaintenanceFailureClass values=9
+  riffdb.v1.OfflineMaintenanceFailureClass values=10
     0 OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSPECIFIED
     1 OFFLINE_MAINTENANCE_FAILURE_CLASS_QUIESCENCE_FAILED
     2 OFFLINE_MAINTENANCE_FAILURE_CLASS_ARTIFACT_UNAVAILABLE
@@ -4549,6 +4556,11 @@ enums
     6 OFFLINE_MAINTENANCE_FAILURE_CLASS_VALIDATION_FAILED
     7 OFFLINE_MAINTENANCE_FAILURE_CLASS_RECEIPT_UNAVAILABLE
     8 OFFLINE_MAINTENANCE_FAILURE_CLASS_INTERNAL_FAILURE
+    9 OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT
+  riffdb.v1.OfflineMaintenanceFormatAction values=3
+    0 OFFLINE_MAINTENANCE_FORMAT_ACTION_UNSPECIFIED
+    1 OFFLINE_MAINTENANCE_FORMAT_ACTION_CREATE_NEW_DATABASE
+    2 OFFLINE_MAINTENANCE_FORMAT_ACTION_USE_NEWER_RELEASE
   riffdb.v1.OfflineMaintenanceOperationKind values=5
     0 OFFLINE_MAINTENANCE_OPERATION_KIND_UNSPECIFIED
     1 OFFLINE_MAINTENANCE_OPERATION_KIND_CREATE_BACKUP
