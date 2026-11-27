@@ -38697,7 +38697,12 @@ work_packages:
     every catalog V1 and V2 running path, the revision-1 writers, the V2 creation recipe,
     and the server's V2 restore and archive replay. Nothing keeps a catalog V2 reader;
     the conversion host is gone (WP-998). Catalog V1 and V2 declarations, revision-1
-    records and frozen vectors stay registered as reserved identities (VER-007).
+    records and frozen vectors stay registered as reserved identities (VER-007). Delete the
+    catalog-V1-gated clean-close fast startup (the ADR-0156 path behind clean_roots_available)
+    and fix the bounded_roots_unavailable decline reason that misnames an intact CLEAN record
+    on catalog V3; re-check this package's REC-004 claim against that removal; and port the
+    remaining live startup tests that still build their starting store through legacy
+    fixtures to Fresh V3 stores.
   requirements: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
   required_adrs: [ADR-0399, ADR-0384, ADR-0324, ADR-0325, ADR-0326, ADR-0353]
   allowed_paths:
@@ -38715,6 +38720,8 @@ work_packages:
   deliverables:
   - Deletion of the listed paths, with WP-970's refusal tests unchanged and every frozen vector still decoding.
   - An architecture check that no catalog V1 or V2 reader is reachable from any binary.
+  - Deletion of the clean-close fast startup machinery (clean_roots_available and the catalog-V1-only certificate path) with the tests WP-970 ignores as "ADR-0399 catalog-V1-only clean-close fast path removed by WP-978", and a decline reason that names the real cause; REC-004 re-checked.
+  - The remaining live startup tests that build through legacy fixtures ported to Fresh V3 stores with their assertions kept.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-978
   - ./scripts/check-adr-obligations
@@ -40435,7 +40442,10 @@ work_packages:
     registered declaration and frozen vector (VER-007). Delete CVT-006 to CVT-011,
     PRT-006, PRT-007, PRT-008, SGC-012 and END-022 from SPEC.md and from every package's
     requirements (WP-956, WP-969, WP-975, WP-976, WP-977) in the commit that deletes
-    their last tags, never reusing an identifier, and update Appendix E.
+    their last tags, never reusing an identifier, and update Appendix E. Delete open-time
+    registry migration, namely the migration chains of ensure_current_storage_format,
+    conversion_admission::admits_meta, CatalogIndexMigrationDriver and the V1 index
+    migration, with the tests WP-970 ignores for them.
   requirements: [AFC-005, AFC-009, AFC-014, VER-006, VER-008]
   required_adrs: [ADR-0399, ADR-0384, ADR-0353, ADR-0379, ADR-0381]
   allowed_paths:
@@ -40460,6 +40470,7 @@ work_packages:
   - Deletion of tests/storage_recovery/conversion_classes.rs, conversion_cut.rs, conversion_host_cli.rs, conversion_intake.rs, previous_binaries.rs, storage_conversion_host.rs, tests/replication_follower/conversion_refusals.rs, and the conversion parts of the remaining storage-recovery tests.
   - Deletion of fixtures/compatibility/previous-binaries-v1.json, fixtures/compatibility/main-record-registries-v1.txt, scripts/build-previous-binaries, scripts/generate-main-record-registries and the previous-binaries CI job and cache; a release-pair table with no edge; the version topology marking catalog V2 and epoch-1 decoders retired.
   - An architecture check that no convert-storage argument, storage upgrade command, release edge or catalog V2 reader remains.
+  - Deletion of open-time registry migration (the migration chains of ensure_current_storage_format, conversion_admission::admits_meta, CatalogIndexMigrationDriver and the V1 index migration) and the tests WP-970 ignores for them (store/tests.rs and startup_v3_migration_tests.rs, as listed in WP-970's closure).
   - The withdrawn requirement identifiers deleted from SPEC.md and the package lists, with requirement coverage clean.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-998
