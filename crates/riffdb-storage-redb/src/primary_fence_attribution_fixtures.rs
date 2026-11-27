@@ -211,15 +211,13 @@ fn commit_rebound_fence(
         principal()?,
         ChangelogTransactionSequence::new(4).ok_or_else(invalid)?,
     );
-    let record = if earlier.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
-        StoredPrimaryFenceAdministrationV1::new_catalog_bound(
-            earlier, parts.0, parts.1, parts.2, parts.3, parts.4, None, target, parts.5, observed,
-        )
-    } else {
-        StoredPrimaryFenceAdministrationV1::new(
-            parts.0, parts.1, parts.2, parts.3, parts.4, None, target, parts.5, observed,
-        )
+    // Every store is catalog V3 (ADR-0399).
+    if earlier.catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+        return Err(invalid());
     }
+    let record = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        earlier, parts.0, parts.1, parts.2, parts.3, parts.4, None, target, parts.5, observed,
+    )
     .map_err(|_| invalid())?;
     let canonical = crate::primary_fence_write::canonical_receipt(&record)?;
     let mut mutations = canonical.mutations().to_vec();

@@ -293,32 +293,23 @@ fn promotion_attempt(
         request_id(0x54)?,
         principal()?,
     );
-    let fence = if lineage.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
-        StoredPrimaryFenceAdministrationV1::new_catalog_bound(
-            lineage,
-            parts.0,
-            parts.1,
-            parts.2,
-            parts.3,
-            parts.4,
-            None,
-            target,
-            history.anchor().sequence(),
-            observed,
-        )
-    } else {
-        StoredPrimaryFenceAdministrationV1::new(
-            parts.0,
-            parts.1,
-            parts.2,
-            parts.3,
-            parts.4,
-            None,
-            target,
-            history.anchor().sequence(),
-            observed,
-        )
+    // Every store is catalog V3 (ADR-0399); a revision-1 fence is a frozen
+    // vector only, never planted.
+    if lineage.catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+        return Err(invalid());
     }
+    let fence = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        lineage,
+        parts.0,
+        parts.1,
+        parts.2,
+        parts.3,
+        parts.4,
+        None,
+        target,
+        history.anchor().sequence(),
+        observed,
+    )
     .map_err(|_| invalid())?;
     let fenced = ChangelogHistoryPointV3::new(
         observed.sequence().checked_next().ok_or_else(invalid)?,
@@ -526,15 +517,12 @@ pub fn plant_primary_fence_lineage_fixture(
         history.anchor().sequence(),
     );
     // Observed at the chain's tail, so its canonical receipt extends the chain.
-    let record = if chain.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
-        StoredPrimaryFenceAdministrationV1::new_catalog_bound(
-            fenced, parts.0, parts.1, parts.2, parts.3, parts.4, None, target, parts.5, tail,
-        )
-    } else {
-        StoredPrimaryFenceAdministrationV1::new(
-            parts.0, parts.1, parts.2, parts.3, parts.4, None, target, parts.5, tail,
-        )
+    if chain.catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+        return Err(invalid());
     }
+    let record = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        fenced, parts.0, parts.1, parts.2, parts.3, parts.4, None, target, parts.5, tail,
+    )
     .map_err(|_| invalid())?;
     let canonical = crate::primary_fence_write::canonical_receipt(&record)?;
     let receipt = if canonical.binding().history_incarnation == chain.history_incarnation() {
