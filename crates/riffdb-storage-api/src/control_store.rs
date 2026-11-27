@@ -13,6 +13,7 @@
 //! designation in one term (decision 4, CPC-002).
 
 mod codec;
+mod reports_digest;
 mod state_machine;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +31,7 @@ pub use codec::{
     encode_control_log_id, encode_control_snapshot, encode_control_state_machine,
     encode_control_vote,
 };
+pub use reports_digest::{ControlReportDigestInputV1, control_reports_digest_v1};
 pub use state_machine::{ControlApplyOutcomeV1, ControlRefusalV1};
 
 /// Members (voters and learners) one membership may name.

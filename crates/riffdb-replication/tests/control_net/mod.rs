@@ -410,8 +410,18 @@ impl Node {
 /// membership (ADR-0393 decision 5), and walks the joint and final phases
 /// until every node is a voter.
 pub(crate) async fn form_group(net: &Net, nodes: &mut [Node], config: ControlPlaneConfig) {
+    form_group_with(net, nodes, config, init()).await;
+}
+
+/// As `form_group`, seeding the cluster with `init`.
+pub(crate) async fn form_group_with(
+    net: &Net,
+    nodes: &mut [Node],
+    config: ControlPlaneConfig,
+    init: ControlClusterInitV1,
+) {
     let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
-    ControlPlane::seed_cluster(nodes[0].store().as_ref(), init(), member(ids[0])).unwrap();
+    ControlPlane::seed_cluster(nodes[0].store().as_ref(), init, member(ids[0])).unwrap();
     nodes[0].start(net, config).await;
     let leader = nodes[0].plane.clone().unwrap();
     eventually("the seeded node leads", || leader.is_leader()).await;

@@ -21,8 +21,9 @@ pub mod rpc;
 pub mod wire;
 
 pub use control_plane::{
-    ControlDesignationRequest, ControlMembershipView, ControlPlane, ControlPlaneCells,
-    ControlPlaneConfig, ControlPlaneError, MAX_CLOCK_RATE_ERROR_PPM, MIN_CLOCK_RATE_ERROR_PPM,
+    ControlDesignationRequest, ControlDesignee, ControlMembershipView, ControlPlane,
+    ControlPlaneCells, ControlPlaneConfig, ControlPlaneError, MAX_CLOCK_RATE_ERROR_PPM,
+    MIN_CLOCK_RATE_ERROR_PPM,
 };
 pub use designation::{
     ControlLatestDesignation, ControlRanking, ControlRankingRefusal, ControlReportLineage,

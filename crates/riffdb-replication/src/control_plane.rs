@@ -1,7 +1,9 @@
 //! The control-plane facade: RiffDB types only (ADR-0387 decision 2).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use riffdb_commit::{AdmissionAuthorityCell, ControlLeaseClock, ControlVoteCell};
@@ -15,8 +17,9 @@ use riffdb_types::LeadershipEpochV1;
 
 use crate::raft::Binding;
 use crate::rpc::{
-    ControlFrontierReport, ControlFrontierSource, ControlPeerIdentity, ControlPeerTransport,
-    ControlRpcRefusal, ControlRpcReply, ControlRpcRequest, ControlTransportError, NoControlPeers,
+    ControlFrontierPosition, ControlFrontierReport, ControlFrontierSource, ControlPeerIdentity,
+    ControlPeerTransport, ControlRpcRefusal, ControlRpcReply, ControlRpcRequest,
+    ControlTransportError, NoControlPeers,
 };
 
 /// Lowest accepted `max_clock_rate_error_ppm` (decision 7).
@@ -204,9 +207,32 @@ pub struct ControlDesignationRequest {
     pub accepted_loss: bool,
 }
 
+/// The data plane a designation drives (decision 6a and 6c).
+pub trait ControlDesignee: Send + Sync + 'static {
+    /// Applies every frame this node durably received before its vote,
+    /// with a prepared cutover its report ranked, and returns its head; a
+    /// designee is appended at that head. `None` when it cannot.
+    fn drain(&self) -> Pin<Box<dyn Future<Output = Option<ControlFrontierPosition>> + Send + '_>>;
+}
+
 /// A running control plane of one database on this node.
 pub struct ControlPlane {
-    binding: Binding,
+    binding: Arc<Binding>,
+    driver: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for ControlPlane {
+    fn drop(&mut self) {
+        self.binding.close_for_good();
+        if let Some(driver) = self
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            driver.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for ControlPlane {
@@ -263,15 +289,18 @@ impl ControlPlane {
         transport: Arc<dyn ControlPeerTransport>,
     ) -> Result<Self, ControlPlaneError> {
         Ok(Self {
-            binding: Binding::start(
-                store,
-                &config,
-                cells.authority,
-                cells.vote,
-                cells.clock,
-                transport,
-            )
-            .await?,
+            binding: Arc::new(
+                Binding::start(
+                    store,
+                    &config,
+                    cells.authority,
+                    cells.vote,
+                    cells.clock,
+                    transport,
+                )
+                .await?,
+            ),
+            driver: Mutex::new(None),
         })
     }
 
@@ -312,6 +341,17 @@ impl ControlPlane {
         self.binding.attach_frontier(source);
     }
 
+    /// Starts automatic designation over `designee` (decisions 6 and 9): in
+    /// each term this node leads without a designation, it ranks sealed
+    /// frontier reports and transfers to a better reporter, or drains and
+    /// designates itself. A second call replaces nothing.
+    pub fn start_designation(&self, designee: Arc<dyn ControlDesignee>) {
+        let mut driver = self.driver.lock().unwrap_or_else(PoisonError::into_inner);
+        if driver.is_none() {
+            *driver = Some(self.binding.spawn_driver(designee));
+        }
+    }
+
     /// Appends `proposed` as the next membership, on the leader only. A new
     /// voter must already be a member (learner first); the caller walks the
     /// learner, joint and final phases of decision 8.
@@ -341,7 +381,7 @@ impl ControlPlane {
 
     /// This node's id.
     #[must_use]
-    pub const fn node_id(&self) -> ControlNodeIdV1 {
+    pub fn node_id(&self) -> ControlNodeIdV1 {
         self.binding.node_id()
     }
 
@@ -372,6 +412,21 @@ impl ControlPlane {
 
     /// Stops the control plane; the authority cell is left closed.
     pub async fn shutdown(self) {
-        self.binding.shutdown().await;
+        self.binding.close_for_good();
+        let driver = self
+            .driver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(driver) = driver {
+            driver.abort();
+            let _ = driver.await;
+        }
+        let binding = Arc::clone(&self.binding);
+        drop(self);
+        // The driver held the binding only while it acted, and it has ended.
+        if let Ok(binding) = Arc::try_unwrap(binding) {
+            binding.shutdown().await;
+        }
     }
 }

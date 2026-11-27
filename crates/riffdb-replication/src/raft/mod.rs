@@ -3,6 +3,7 @@
 //! (ADR-0387 decision 2; `scripts/check-consensus-confinement`).
 
 mod authority;
+mod driver;
 mod inbound;
 mod log_store;
 mod network;
@@ -59,6 +60,7 @@ pub(crate) struct Binding {
     frontier: FrontierSlot,
     inbound: Arc<Semaphore>,
     lease_duration: Duration,
+    election_timeout_min: Duration,
     /// Whether the store held any control state at start: a log entry or
     /// an applied membership. Only a store without either is empty.
     recorded: bool,
@@ -257,6 +259,7 @@ impl Binding {
             frontier: Arc::new(RwLock::new(None)),
             inbound: inbound::inbound_capacity(),
             lease_duration: config.lease_duration,
+            election_timeout_min: config.election_timeout_min,
             recorded,
             writer,
             authority: Some(authority),
@@ -513,6 +516,25 @@ impl Binding {
                 )),
         );
         Ok(reports)
+    }
+
+    /// Starts the designation driver over `designee`; it ends when the
+    /// binding is dropped or stops.
+    pub(crate) fn spawn_driver(
+        self: &Arc<Self>,
+        designee: Arc<dyn crate::control_plane::ControlDesignee>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(driver::run(
+            Arc::downgrade(self),
+            designee,
+            self.me,
+            self.election_timeout_min,
+        ))
+    }
+
+    /// Closes admission for good, as `shutdown` and drop do.
+    pub(crate) fn close_for_good(&self) {
+        self.revoke();
     }
 
     /// Closes admission, then stops the library.
