@@ -40,6 +40,12 @@ pub(super) fn prepare_role(
     inputs: StartupValidationInputs,
     profile: RedbCommitProfile,
 ) -> Result<PreparedReplicationRole, DaemonError> {
+    // The read-only format gate runs first on the configured store, before
+    // the maintenance owner creates its backup-root layout or lock, so a
+    // refused start changes nothing in the data directory or backup root
+    // (AFC-015). It runs again under the owner below.
+    crate::startup::refuse_foreign_format_before_role_recovery(path)
+        .map_err(DaemonError::Startup)?;
     let mut owner = RedbMaintenanceStorage::acquire_for_startup_recovery(path, backup_root)
         .map_err(|source| {
             DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::BackupRootDirectory)

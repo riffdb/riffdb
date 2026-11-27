@@ -558,6 +558,8 @@ async fn real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newe
         }
         assert_unchanged(&before, &snapshot(fixture.root()));
     }
+    // The refusal creates nothing in an absent or empty backup root either.
+    assert_refused_with_empty_backup_root(&fixture, "primary", None, "action=use_newer_release");
 
     // An earlier writer of the same epoch keeps its create_new_database remedy.
     fs::write(&marker_path, encode_durable_format_marker(earlier_writer)).unwrap();
@@ -717,8 +719,48 @@ async fn real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newe
             }
             assert_unchanged(&before, &follower_scope());
         }
+        if !primary_up {
+            fs::write(&follower_marker, encode_durable_format_marker(newer_epoch)).unwrap();
+            assert_refused_with_empty_backup_root(
+                &fixture,
+                "follower",
+                Some("follower"),
+                "action=use_newer_release",
+            );
+        }
     }
     fs::write(&follower_marker, &follower_release).unwrap();
+}
+
+/// Starts `name` with its backup root moved aside, first absent and then an
+/// existing empty directory, and asserts the refused start changes nothing
+/// under the fixture root: the backup root stays absent, or stays empty.
+fn assert_refused_with_empty_backup_root(
+    fixture: &Fixture,
+    name: &str,
+    mode: Option<&str>,
+    needle: &str,
+) {
+    let backups = fixture.root().join(format!("{name}-backups"));
+    let aside = fixture.root().join(format!("{name}-backups-aside"));
+    fs::rename(&backups, &aside).unwrap();
+    for existing in [false, true] {
+        if existing {
+            fs::create_dir(&backups).unwrap();
+        }
+        let before = snapshot(fixture.root());
+        let stderr = refused_stderr_in_mode(fixture, name, mode);
+        assert!(
+            stderr.contains("RDB-FORMAT-0101") && stderr.contains(needle),
+            "{name} backup root existing={existing}: {stderr}"
+        );
+        assert_unchanged(&before, &snapshot(fixture.root()));
+        assert_eq!(backups.exists(), existing, "{name} existing={existing}");
+        if existing {
+            fs::remove_dir(&backups).unwrap();
+        }
+    }
+    fs::rename(&aside, &backups).unwrap();
 }
 
 // A primary store configured to follow a source is refused before it can
