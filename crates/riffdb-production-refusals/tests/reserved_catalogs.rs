@@ -90,8 +90,7 @@ fn a_stored_history_root_naming_a_reserved_catalog_is_corrupt_data() {
         [0xA5; 32],
     ] {
         let error = decode_changelog_history_state_v3(&stored_history(catalog))
-            .err()
-            .expect("a stored non-V3 lineage is refused");
+            .expect_err("a stored non-V3 lineage is refused");
         assert_eq!(error.kind(), DurableCodecErrorKind::CorruptData);
     }
 }
