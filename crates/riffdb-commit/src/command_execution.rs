@@ -1041,6 +1041,12 @@ impl CommandExecutionError {
         Self::without_detail(CommandExecutionErrorKind::CoordinatorFenced)
     }
 
+    /// Refused before any storage access: the control plane's admission is
+    /// closed (ADR-0387 decision 5). Nothing was written.
+    pub(super) const fn control_admission_closed() -> Self {
+        Self::without_detail(CommandExecutionErrorKind::StorageUnavailable)
+    }
+
     pub(super) fn from_read_only(error: ReadOnlyExecutionCoreError) -> Self {
         let kind = match error.kind() {
             ReadOnlyExecutionCoreErrorKind::Cancelled => CommandExecutionErrorKind::Cancelled,

@@ -273,3 +273,82 @@ fn primary_fence_shutdown_during_sender_drain_refuses_enqueue_and_releases_pause
     drop(primary.begin().expect("no durable fence was enqueued"));
     running.shutdown().unwrap();
 }
+
+/// ADR-0387 decision 5: once the control plane's admission is bound, the
+/// writer admits every mutation only while it admits, whoever submits it.
+/// An audit, which the primary fence keeps, is refused before storage while
+/// admission is closed and appended once it opens; the ADR-0403 epoch step
+/// reaches its own check while admission is closed.
+// req: CPC-027
+#[test]
+fn a_bound_control_admission_refuses_every_mutation_while_closed() {
+    use crate::{AdmissionAuthorityCell, AuthorityInstant, ControlAdmission, ControlVoteCell};
+    use riffdb_types::LeadershipEpochV1;
+    let epoch = |value| LeadershipEpochV1::new(value).unwrap();
+    let probe = Probe::new();
+    let running = RunningCommandCoordinator::start_audit_only(
+        capacity(3),
+        RecordingRepository::appending(probe.clone()),
+        TestClock::fixed(fixed_timestamp()),
+    )
+    .unwrap();
+    let cell = Arc::new(AdmissionAuthorityCell::closed());
+    let writer = cell.try_claim_writer().unwrap();
+    let vote = Arc::new(ControlVoteCell::new());
+    let admission = Arc::new(ControlAdmission::new(
+        Arc::clone(&cell),
+        Arc::clone(&vote),
+        Arc::new(crate::MonotonicLeaseClock::new()),
+        Some(epoch(4)),
+    ));
+    assert!(running.bind_control_admission(Arc::clone(&admission)));
+    assert!(
+        !running.bind_control_admission(Arc::clone(&admission)),
+        "bound once"
+    );
+    let audit = running.administration_audit_executor();
+    let append = |byte| {
+        block_on(
+            block_on(audit.reserve_capacity())
+                .unwrap()
+                .submit(input(byte))
+                .unwrap()
+                .completion(),
+        )
+    };
+    // Closed: refused before storage, nothing written, and retryable.
+    let refused = append(0xc1).unwrap_err();
+    assert!(refused.is_transient_storage_unavailable(), "{refused:?}");
+    assert_eq!(probe.calls.load(Ordering::Acquire), 0);
+    // The step is checked by its own rule while admission is closed.
+    let step = riffdb_storage_api::EpochStepRequestV1 {
+        to_epoch: epoch(5),
+        history_incarnation: 1,
+        anchor_sequence: riffdb_storage_api::ChangelogTransactionSequence::new(1).unwrap(),
+        anchor_hash: [0; 32],
+        designation_digest: [0; 32],
+    };
+    let stepped = block_on(
+        block_on(running.control_plane_executor().reserve_capacity())
+            .unwrap()
+            .submit_epoch_step(step, Arc::clone(&admission))
+            .unwrap()
+            .completion(),
+    );
+    assert_eq!(
+        stepped,
+        Ok(riffdb_storage_api::EpochStepOutcomeV1::Refused(
+            riffdb_storage_api::EpochStepRefusalV1::NotDesignated
+        ))
+    );
+    // Open at the store's epoch: admitted.
+    vote.publish(epoch(4));
+    writer.open(epoch(4), AuthorityInstant::UNBOUNDED);
+    append(0xc2).unwrap();
+    assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    // The vote moves on: closed again.
+    vote.publish(epoch(5));
+    assert!(append(0xc3).unwrap_err().is_transient_storage_unavailable());
+    assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    running.shutdown().unwrap();
+}

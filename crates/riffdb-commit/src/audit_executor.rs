@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::num::NonZeroU16;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
 use std::{error::Error, fmt, panic, thread};
@@ -1888,6 +1888,9 @@ pub struct RunningCommandCoordinator {
     actor_thread: Option<thread::JoinHandle<()>>,
     actor_thread_id: thread::ThreadId,
     writer_panicked: Arc<AtomicU8>,
+    /// The control plane's admission, once bound: every mutation is admitted
+    /// by it at the writer (ADR-0387 decision 5).
+    control: Arc<OnceLock<Arc<crate::ControlAdmission>>>,
     /// One-shot hooks run on the intake actor after a unit is dispatched.
     /// Used only by SelfJoin coverage tests (safe test path onto the actor thread).
     #[cfg(test)]
@@ -2242,6 +2245,8 @@ impl RunningCommandCoordinator {
         let writer_notifications = Arc::clone(&notifications);
         let writer_telemetry = Arc::clone(&telemetry);
         let writer_queue_delay = Arc::clone(&queue_delay_estimate_micros);
+        let control = Arc::new(OnceLock::new());
+        let writer_control = Arc::clone(&control);
         // Work channel is a std mpsc so the writer can block_recv without a
         // Tokio runtime context; capacity is enforced by the intake actor only
         // sending when the writer is idle (at most one in-flight unit).
@@ -2260,6 +2265,7 @@ impl RunningCommandCoordinator {
                     .expect("writer runtime");
                 let writer = CommandWriter {
                     operations: writer_operations,
+                    control: writer_control,
                     notifications: writer_notifications,
                     telemetry: writer_telemetry,
                     lifecycle: writer_lifecycle,
@@ -2333,9 +2339,20 @@ impl RunningCommandCoordinator {
             actor_thread: Some(actor_thread),
             actor_thread_id,
             writer_panicked,
+            control,
             #[cfg(test)]
             post_dispatch_hook_tx: Some(post_dispatch_hook_tx),
         })
+    }
+
+    /// Binds the control plane's admission (ADR-0387 decision 5): from then
+    /// on the writer admits every mutation, of every caller, only while it
+    /// admits, and refuses the rest before any storage access with nothing
+    /// written. Reads are not gated; the one epoch step of ADR-0403 is
+    /// admitted by its own check while admission is closed. Bind it before
+    /// handing out any executor. Only the first binding takes effect.
+    pub fn bind_control_admission(&self, admission: Arc<crate::ControlAdmission>) -> bool {
+        self.control.set(admission).is_ok()
     }
 
     /// Queues a closure to run on the intake actor after the next unit dispatch.
@@ -3687,6 +3704,7 @@ impl CommandCoordinatorActor {
 
 struct CommandWriter {
     operations: Box<dyn CoordinatorActorOperations>,
+    control: Arc<OnceLock<Arc<crate::ControlAdmission>>>,
     notifications: Arc<dyn ApplicationCommitNotificationSink>,
     telemetry: Arc<dyn CommitTelemetry>,
     lifecycle: ActorLifecyclePublisher,
@@ -3892,6 +3910,27 @@ fn drain_all_completions(
 }
 
 impl CommandWriter {
+    /// Whether the bound control admission, if any, admits `unit` now
+    /// (ADR-0387 decision 5). Checked at the writer, between units, so it
+    /// covers every caller once.
+    fn admits(&self, unit: &WorkUnit) -> bool {
+        let Some(control) = self.control.get() else {
+            return true;
+        };
+        let mutation = match unit {
+            WorkUnit::CommandGroup(_) | WorkUnit::AuditGroup(_) => true,
+            WorkUnit::Single(message) => !matches!(
+                message,
+                CoordinatorMessage::ReadOnlyCommand { .. }
+                    | CoordinatorMessage::IdempotencyInspection { .. }
+                    | CoordinatorMessage::EpochStep { .. }
+                    | CoordinatorMessage::Shutdown
+            ),
+            WorkUnit::Shutdown => false,
+        };
+        !mutation || control.admit().is_ok()
+    }
+
     fn run(
         mut self,
         work_rx: std::sync::mpsc::Receiver<WorkUnit>,
@@ -4043,6 +4082,8 @@ impl CommandWriter {
                 CoordinatorLifecycleState::Fenced | CoordinatorLifecycleState::Stopped
             ) {
                 reject_work_unit(unit, &self.lifecycle);
+            } else if !self.admits(&unit) {
+                reject_work_unit_not_admitted(unit);
             } else {
                 let _panic_guard = ActorMessagePanicGuard::new(self.lifecycle.clone());
                 match unit {
@@ -4979,6 +5020,90 @@ fn reject_work_unit(unit: WorkUnit, lifecycle: &ActorLifecyclePublisher) {
             }
         }
         WorkUnit::Single(message) => reject_message_stopped_or_fenced(message, lifecycle),
+        WorkUnit::Shutdown => {}
+    }
+}
+
+/// Refuses a mutation the control plane's admission did not admit, before any
+/// storage access: nothing was written and the caller may retry.
+fn reject_work_unit_not_admitted(unit: WorkUnit) {
+    let unavailable = || {
+        riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            None,
+        )
+    };
+    match unit {
+        WorkUnit::CommandGroup(group) => {
+            for (_, _, _, _, completion) in group {
+                let _ = completion.send(Err(CommandExecutionError::control_admission_closed()));
+            }
+        }
+        WorkUnit::AuditGroup(group) => {
+            for (_, completion) in group {
+                let _ = completion.send(Err(AdministrationAuditExecutionError::Storage(
+                    unavailable(),
+                )));
+            }
+        }
+        WorkUnit::Single(message) => match message {
+            CoordinatorMessage::AdministrationAudit { completion, .. } => {
+                let _ = completion.send(Err(AdministrationAuditExecutionError::Storage(
+                    unavailable(),
+                )));
+            }
+            CoordinatorMessage::Command { completion, .. } => {
+                let _ = completion.send(Err(CommandExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::CatalogDeployment { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::QueryModuleDeployment { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::ReactiveModulePublication { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::CapabilityCreate { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::PrimaryFence { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::ReplicationAdministration { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::FollowerAcknowledgement { completion, .. } => {
+                let _ = completion.send(Err(unavailable().into()));
+            }
+            CoordinatorMessage::ReplicationMaintenance { completion } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::CapabilityRevoke { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::CapabilityBootstrap { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            CoordinatorMessage::CapabilityBootstrapTerminal { completion, .. } => {
+                let _ =
+                    completion.send(Err(ControlPlaneExecutionError::control_admission_closed()));
+            }
+            // Reads, the epoch step and shutdown are never refused here.
+            CoordinatorMessage::ReadOnlyCommand { .. }
+            | CoordinatorMessage::IdempotencyInspection { .. }
+            | CoordinatorMessage::EpochStep { .. }
+            | CoordinatorMessage::Shutdown => {}
+        },
         WorkUnit::Shutdown => {}
     }
 }

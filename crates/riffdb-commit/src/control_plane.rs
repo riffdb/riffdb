@@ -843,6 +843,12 @@ impl ControlPlaneExecutionError {
         Self::without_detail(ControlPlaneExecutionErrorKind::CoordinatorFenced)
     }
 
+    /// Refused before any storage access: the control plane's admission is
+    /// closed (ADR-0387 decision 5). Nothing was written.
+    pub(crate) const fn control_admission_closed() -> Self {
+        Self::without_detail(ControlPlaneExecutionErrorKind::StorageUnavailable)
+    }
+
     const fn without_detail(kind: ControlPlaneExecutionErrorKind) -> Self {
         Self {
             kind,
