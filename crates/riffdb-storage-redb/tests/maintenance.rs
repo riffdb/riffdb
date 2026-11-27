@@ -671,7 +671,7 @@ fn migration_external_failpoints_recover_exact_receipt_stage_and_target_state() 
         }
         drop(storage);
         let (reopened, _) =
-            RedbMaintenanceStorage::open(&target, &root.join("backups")).expect("reopen");
+            RedbMaintenanceStorage::open(&target, root.join("backups")).expect("reopen");
         assert_eq!(
             stage_fence.exists(),
             !published,
@@ -2138,6 +2138,104 @@ fn resume_after_between_receipt_and_stamp_converges_to_receipt_value() {
     assert!(
         evidence.configured_target_matches(),
         "resumed stamp+publish must keep target byte-identical to staged seal"
+    );
+}
+
+/// CVT-013: a staged restore over an existing store installs this release's
+/// fence before it removes the replaced v2 marker, so a cut before the
+/// restored database is published leaves an interrupted restore of this
+/// release (fence, no v2 marker) rather than an unmarked store.
+// req: CVT-013
+#[test]
+fn staged_restore_cut_after_target_marker_removal_keeps_this_releases_fence() {
+    let root = TestRoot::new("staged-restore-fence-cut");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize(&database);
+    let (mut storage, _) = RedbMaintenanceStorage::open_with_test_controller(
+        &database,
+        &backup_root,
+        RedbMaintenanceTestController::return_at(
+            RedbMaintenanceFailpoint::AfterTargetMarkerRemoval,
+        ),
+    )
+    .expect("open maintenance");
+    let mut create = receipt(0x47, OfflineMaintenanceOperationKind::CreateBackup);
+    create
+        .record_source_database_id(database_id())
+        .expect("source identity");
+    advance_offline(&mut create);
+    storage
+        .create_or_read_receipt(&create)
+        .expect("create backup receipt");
+    let (_, manifest_identity) = storage
+        .create_named_backup(
+            create.operation_id(),
+            create.backup_name(),
+            &build_metadata(),
+        )
+        .expect("create named backup");
+    create
+        .record_manifest_identity(manifest_identity.clone())
+        .expect("manifest identity");
+    for phase in [
+        OfflineMaintenanceReceiptPhaseV1::ArtifactPublished,
+        OfflineMaintenanceReceiptPhaseV1::Validating,
+        OfflineMaintenanceReceiptPhaseV1::Succeeded,
+    ] {
+        create
+            .advance(OfflineMaintenanceReceiptTransitionV1::phase(phase))
+            .expect("advance create");
+    }
+    storage
+        .replace_receipt(&create)
+        .expect("persist create completion");
+
+    let mut restore = receipt(0x48, OfflineMaintenanceOperationKind::RestoreBackup);
+    advance_offline(&mut restore);
+    storage
+        .create_or_read_receipt(&restore)
+        .expect("create restore receipt");
+    let mut staged = storage
+        .stage_restore(
+            restore.operation_id(),
+            restore.backup_name(),
+            validation_inputs(),
+        )
+        .expect("materialize stage");
+    let staged_database_id = complete_owned_staged_validation(&mut staged);
+    let sealed = staged
+        .seal_after_validation(staged_database_id)
+        .expect("seal validated stage");
+    restore
+        .record_staged_database_id(staged_database_id)
+        .expect("staged database");
+    restore
+        .record_manifest_identity(manifest_identity)
+        .expect("restore manifest");
+    storage
+        .replace_receipt(&restore)
+        .expect("persist staged evidence");
+
+    let fence = riffdb_storage_redb::durable_format_fence_marker_path(&database);
+    let fence_before = fs::read(&fence).expect("the existing store's fence");
+    assert_eq!(
+        storage
+            .publish_sealed_restore(
+                sealed,
+                OfflineRestoreOverwritePolicyV1::ExplicitlyAllowDestructive,
+            )
+            .expect_err("the cut after marker removal")
+            .kind(),
+        StorageErrorKind::CommitStatusUnknown
+    );
+    assert!(
+        !riffdb_storage_redb::durable_format_marker_path(&database).exists(),
+        "the cut falls after the replaced v2 marker is removed"
+    );
+    assert_eq!(
+        fs::read(&fence).expect("this release's fence survives the cut"),
+        fence_before
     );
 }
 

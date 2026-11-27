@@ -3093,17 +3093,20 @@ impl RedbOfflineRestore {
         if let Some(controller) = &self.test_controller {
             controller.before_commit(RedbTestOperation::Restore)?;
         }
-        // The replaced target's markers go first, the v2 marker before its
-        // fence, so a cut leaves no marker pair over a mixed store.
-        for marker in [
-            &target_format_marker,
-            &crate::format_preflight::durable_format_fence_marker_path(&target_artifact),
-        ] {
-            match fs::remove_file(marker) {
-                Ok(()) => sync_directory(&self.target_directory)?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(io_unavailable(error)),
-            }
+        // CVT-013: this release's fence is installed while the replaced
+        // target's v2 marker still stands, and only then is that marker
+        // removed, so every cut leaves either the old pair or this release's
+        // fence beside the target: an interrupted restore, never an unmarked
+        // store. The restored v2 marker is published last.
+        let target_guard = crate::maintenance::PinnedDirectory::open(&self.target_directory)?;
+        target_guard.install_current_fence(&target_artifact)?;
+        match fs::remove_file(&target_format_marker) {
+            Ok(()) => sync_directory(&self.target_directory)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_unavailable(error)),
+        }
+        if let Some(controller) = &self.test_controller {
+            controller.after_marker_removal(RedbTestOperation::Restore)?;
         }
         if let Some(custody) = &custody {
             staged_artifact.rename_under_custody(&target_artifact, custody)?;

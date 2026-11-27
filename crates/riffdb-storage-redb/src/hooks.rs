@@ -91,6 +91,9 @@ pub enum RedbTestOperation {
 pub enum RedbTestPhase {
     BeforeEngineCommit,
     AfterEngineCommit,
+    /// After a restore removes the replaced target's v2 marker, before it
+    /// publishes the restored database. Never recorded as an event.
+    AfterTargetMarkerRemoval,
 }
 
 /// One diagnostic event containing no engine text or application data.
@@ -355,6 +358,17 @@ impl RedbTestController {
         Self::new(
             operation,
             RedbTestPhase::AfterEngineCommit,
+            FailpointAction::ReturnUnknownAfterCommit,
+        )
+    }
+
+    /// Returns an uncertain result once a restore has removed the replaced
+    /// target's v2 marker, before it publishes the restored database.
+    #[must_use]
+    pub fn return_unknown_after_target_marker_removal(operation: RedbTestOperation) -> Self {
+        Self::new(
+            operation,
+            RedbTestPhase::AfterTargetMarkerRemoval,
             FailpointAction::ReturnUnknownAfterCommit,
         )
     }
@@ -636,6 +650,20 @@ impl RedbTestController {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn after_marker_removal(
+        &self,
+        operation: RedbTestOperation,
+    ) -> Result<(), StorageError> {
+        match self.take_action(operation, RedbTestPhase::AfterTargetMarkerRemoval) {
+            None => Ok(()),
+            Some(FailpointAction::AbortProcess) => abort_without_core_dump(),
+            Some(_) => Err(StorageError::new(
+                StorageErrorKind::CommitStatusUnknown,
+                None,
+            )),
+        }
     }
 
     fn observe(&self, operation: RedbTestOperation, phase: RedbTestPhase) {

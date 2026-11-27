@@ -592,6 +592,36 @@ impl PinnedDirectory {
         if self.check_current_fence(database)? {
             return Ok(());
         }
+        self.write_current_fence(database)
+    }
+
+    /// Installs this release's fence beside `database` before a destructive
+    /// publication replaces the store there (CVT-013): an equal fence is
+    /// kept, and any other fence is atomically replaced while the old v2
+    /// marker still stands, so every later cut leaves this release's fence
+    /// beside the store. Only a publication that replaces the store beside
+    /// the fence may call this; every other path uses
+    /// [`Self::ensure_current_fence`], which refuses a foreign fence.
+    pub(crate) fn install_current_fence(&self, database: &Path) -> Result<(), StorageError> {
+        match self.check_current_fence(database) {
+            Ok(true) => Ok(()),
+            Ok(false) => self.write_current_fence(database),
+            Err(error) if error.kind() == StorageErrorKind::Unavailable => {
+                // An empty fence is refused as unavailable; an unreadable one
+                // is not overwritten blind.
+                if self.regular_file_length(&fence_names(database)?.0)? == Some(0) {
+                    self.write_current_fence(database)
+                } else {
+                    Err(error)
+                }
+            }
+            Err(_) => self.write_current_fence(database),
+        }
+    }
+
+    /// Stages, syncs and renames this release's fence over the fence child
+    /// beside `database`, then syncs this directory.
+    fn write_current_fence(&self, database: &Path) -> Result<(), StorageError> {
         let (fence, staging) = fence_names(database)?;
         self.remove_file_if_present(&staging)?;
         let result = (|| {

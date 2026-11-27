@@ -607,3 +607,44 @@ fn a_backup_carries_this_releases_fence_and_restore_refuses_any_other() {
         OfflineRestoreResultV1::Restored { .. }
     ));
 }
+
+/// CVT-013: an offline restore over an existing store installs this release's
+/// fence before it removes the replaced v2 marker, so a cut before the
+/// restored database is published leaves an interrupted restore of this
+/// release (fence, no v2 marker), never an unmarked store.
+// req: CVT-013
+#[test]
+fn offline_restore_cut_after_target_marker_removal_keeps_this_releases_fence() {
+    let origin = TestDatabasePath::new("cvt013-restore-fence-cut");
+    committed_pruned_origin(&origin.0);
+    let root = origin.0.parent().expect("scope").to_path_buf();
+    let restored = backup_and_restore(&origin.0, &root, "fence-cut");
+    let target = restored.parent().expect("target directory").to_path_buf();
+    let backup = root.join("fence-cut.backup");
+    let fence = riffdb_storage_redb::durable_format_fence_marker_path(&restored);
+    assert!(fence.is_file(), "the replaced store carries its fence");
+    let error = riffdb_storage_redb::RedbOfflineRestore::bind_with_test_controller(
+        &backup,
+        &target,
+        riffdb_storage_redb::RedbTestController::return_unknown_after_target_marker_removal(
+            riffdb_storage_redb::RedbTestOperation::Restore,
+        ),
+    )
+    .restore_offline_backup(OfflineRestoreOverwritePolicyV1::ExplicitlyAllowDestructive)
+    .expect_err("the cut after marker removal");
+    assert_eq!(
+        error.kind(),
+        riffdb_storage_api::StorageErrorKind::CommitStatusUnknown
+    );
+    assert!(
+        !riffdb_storage_redb::durable_format_marker_path(&restored).exists(),
+        "the cut falls after the replaced v2 marker is removed"
+    );
+    assert_eq!(
+        std::fs::read(&fence).expect("this release's fence is in place"),
+        riffdb_storage_api::encode_durable_format_marker_v1(
+            riffdb_storage_api::current_durable_format_fence_marker()
+        )
+        .to_vec()
+    );
+}

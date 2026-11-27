@@ -48,6 +48,9 @@ pub enum RedbMaintenanceFailpoint {
     BetweenReceiptWriteAndStagedStamp,
     /// Before the configured database file is atomically replaced.
     BeforeTargetPublication,
+    /// After a restore removes the replaced target's v2 marker, before it
+    /// publishes the restored database.
+    AfterTargetMarkerRemoval,
     /// After configured database replacement but before parent synchronization.
     AfterTargetPublication,
     /// After the configured database file and parent directory are synchronized.

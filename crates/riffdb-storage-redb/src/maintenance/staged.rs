@@ -987,15 +987,16 @@ impl RedbSealedStagedRestore {
         // A crash before the final marker rename leaves no new marker and forces
         // startup to refuse rather than trusting a partially published restore
         // or pairing a stale derived sidecar with the new marker.
+        // CVT-013: this release's fence is installed while the old v2 marker
+        // still stands, so every later cut leaves this release's fence beside
+        // the target: an interrupted restore, never an unmarked store.
+        self.configured_parent_guard
+            .install_current_fence(&self.configured_database_file)?;
         self.configured_parent_guard
             .remove_file_if_present(target_format_marker_name)?;
-        let configured_fence = crate::format_preflight::durable_format_fence_marker_path(
-            &self.configured_database_file,
-        );
-        self.configured_parent_guard
-            .remove_file_if_present(configured_fence.file_name().ok_or_else(invariant)?)?;
         crate::store::discard_replaced_derived_sidecar(&self.configured_database_file)?;
         self.configured_parent_guard.sync()?;
+        self.hit(RedbMaintenanceFailpoint::AfterTargetMarkerRemoval, true)?;
         temporary.publish(target_name)?;
         journal_temporary.publish(target_journal_name)?;
         // CVT-013: this release's fence precedes the v2 marker, published last.
