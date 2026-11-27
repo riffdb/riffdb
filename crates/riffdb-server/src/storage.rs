@@ -108,7 +108,7 @@ pub(crate) struct SharedRedbOperationalPorts {
     capabilities: Arc<CurrentCapabilityView>,
     query_modules: Arc<CurrentQueryModuleView>,
     retired_consumer_handovers: Arc<RwLock<BTreeSet<(riffdb_types::PartitionKeyHash, u64)>>>,
-    bounded_clean_startup: bool,
+    bounded_startup: bool,
     health: Option<Arc<dyn ServiceHealthHooks>>,
 }
 
@@ -203,18 +203,18 @@ impl SharedRedbOperationalPorts {
         ports: RedbOperationalPorts,
         health: Option<Arc<dyn ServiceHealthHooks>>,
     ) -> Result<Self, StorageError> {
-        let bounded_clean_startup = ports.bounded_startup();
+        let bounded_startup = ports.bounded_startup();
         // The ADR-0182 bounded dirty path excludes the population walk.
-        crate::startup_census::record_bounded_population_walk(bounded_clean_startup);
+        crate::startup_census::record_bounded_population_walk(bounded_startup);
         let shared = ports.shared_ports();
         let outbox = ports.outbox_ports();
         let consumer = ports.event_consumer_ports();
-        let catalog = if bounded_clean_startup {
+        let catalog = if bounded_startup {
             CurrentCatalogView::rebuild_from_clean_startup(&shared)?
         } else {
             CurrentCatalogView::rebuild(&shared)?
         };
-        let capabilities = if bounded_clean_startup {
+        let capabilities = if bounded_startup {
             CurrentCapabilityView::cold()
         } else {
             CurrentCapabilityView::rebuild(&shared)?
@@ -232,7 +232,7 @@ impl SharedRedbOperationalPorts {
             capabilities: Arc::new(capabilities),
             query_modules: Arc::new(query_modules),
             retired_consumer_handovers: Arc::new(RwLock::new(BTreeSet::new())),
-            bounded_clean_startup,
+            bounded_startup,
             health,
         })
     }
@@ -263,8 +263,8 @@ impl SharedRedbOperationalPorts {
         })
     }
 
-    pub(crate) const fn bounded_clean_startup(&self) -> bool {
-        self.bounded_clean_startup
+    pub(crate) const fn bounded_startup(&self) -> bool {
+        self.bounded_startup
     }
 
     /// The online retention lane's step-only handle (ADR-0182 section 6). It
@@ -456,7 +456,7 @@ impl Clone for SharedRedbOperationalPorts {
             capabilities: Arc::clone(&self.capabilities),
             query_modules: Arc::clone(&self.query_modules),
             retired_consumer_handovers: Arc::clone(&self.retired_consumer_handovers),
-            bounded_clean_startup: self.bounded_clean_startup,
+            bounded_startup: self.bounded_startup,
             health: self.health.clone(),
         }
     }

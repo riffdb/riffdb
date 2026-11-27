@@ -507,7 +507,7 @@ impl ProductionGraphBuilder {
             },
         )
         .map_err(|_| ProductionGraphBuildError::CurrentView)?;
-        let bounded_clean_startup = storage.bounded_clean_startup();
+        let bounded_startup = storage.bounded_startup();
         // Outbox normalization is skipped on the readiness path only when
         // bounded startup PROVED there is no in-flight `Delivering` entry to
         // normalize (ADR-0156 Amendment 3). With nothing in `Delivering` the
@@ -549,7 +549,7 @@ impl ProductionGraphBuilder {
         // different operation each time. Held until the tail is bounded rather
         // than fixed one failure at a time.
         let outbox_normalization_proven_unnecessary =
-            bounded_clean_startup && storage.outbox_delivering_proven_absent();
+            bounded_startup && storage.outbox_delivering_proven_absent();
         let outbox_recovery_started = std::time::Instant::now();
         let outbox_recovery =
             if outbox_destination.is_some() || outbox_normalization_proven_unnecessary {
@@ -576,7 +576,7 @@ impl ProductionGraphBuilder {
         {
             let _ = storage.pending_outbox_delivery_count();
         }
-        let outbox_health = NoDestinationOutboxHealth::new(if bounded_clean_startup {
+        let outbox_health = NoDestinationOutboxHealth::new(if bounded_startup {
             OutboxRecoveryReadiness::Degraded
         } else {
             outbox_recovery
@@ -584,9 +584,9 @@ impl ProductionGraphBuilder {
         if outbox_destination.is_some() {
             outbox_health.mark_destination_configured();
         }
-        if !bounded_clean_startup && outbox_destination.is_none() {
+        if !bounded_startup && outbox_destination.is_none() {
             outbox_health.refresh(&storage);
-        } else if bounded_clean_startup
+        } else if bounded_startup
             && outbox_destination.is_none()
             && let Ok(count) = storage.pending_outbox_delivery_count()
         {

@@ -1150,7 +1150,8 @@ extent_profile = "compact"
             "a provisioned database must have online maintenance enabled when it is routed"
         );
 
-        // Verify that deprovisioned `beta` released its redb lock and wrote CleanCloseState::Clean.
+        // Verify that deprovisioned `beta` released its redb lock and reopens
+        // through bounded startup.
         let prepared = GenerationInputs::load(&current_config).expect("load generation inputs");
         let reopened_beta = open_redb_startup_with_extent_profile(
             &beta_path,
@@ -1163,7 +1164,7 @@ extent_profile = "compact"
         let (_id, _retained, _history, _lifecycle, _capacity, ports) = reopened_beta.into_parts();
         assert!(
             ports.bounded_startup(),
-            "deprovisioned database must record CleanCloseState::Clean"
+            "a deprovisioned database must reopen through bounded startup"
         );
         let _ = ports.complete_graceful_close();
         drop(ports);

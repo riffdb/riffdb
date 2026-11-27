@@ -1207,12 +1207,13 @@ impl RedbStore {
                 },
             });
         }
-        // The CLEAN branch above checks bounded terminal roots only. A full
-        // session instead validates every retained receipt from THIS pin before
-        // any prefix checkpoint or DIRTY write can follow successful evidence.
-        // The background scrub runs this as its own explicit step
-        // (RedbBackgroundScrubSession::validate_retained_history), so a
-        // retained-history failure, which puts a V2 source's authority in
+        // The bounded startup branch above checks bounded terminal roots only.
+        // A full session instead validates every retained receipt from THIS
+        // pin before any prefix checkpoint or DIRTY write can follow
+        // successful evidence, so a row that fails it refuses the open before
+        // any walker runs. The background scrub runs this as its own explicit
+        // step (RedbBackgroundScrubSession::validate_retained_history), so a
+        // retained-history failure, which puts the source's authority in
         // doubt, is distinguishable from its other findings (ADR-0260).
         if v3_active
             && private.is_none()

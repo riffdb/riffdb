@@ -881,7 +881,8 @@ idle_hibernate_seconds = 10
         assert!(hibernatable.is_hibernated());
         assert!(multi_graph.graph.is_none());
 
-        // Prove that the exclusive redb file lock has been released and CleanCloseState::Clean was committed.
+        // Prove that hibernation released the exclusive redb file lock and
+        // that the database reopens through bounded startup.
         let reopened = open_redb_startup_with_extent_profile(
             database.database_path(),
             prepared.startup_inputs.clone(),
@@ -893,7 +894,7 @@ idle_hibernate_seconds = 10
         let (_id, _retained, _history, _lifecycle, _capacity, ports) = reopened.into_parts();
         assert!(
             ports.bounded_startup(),
-            "hibernation must commit a clean close state so wake uses bounded startup"
+            "a hibernated database must reopen through bounded startup"
         );
         let close_receipt = ports.complete_graceful_close();
         assert_eq!(

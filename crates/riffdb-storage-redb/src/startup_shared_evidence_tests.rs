@@ -557,10 +557,13 @@ fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
         let parallel = inspect(EvidenceOpenPurpose::OfflineIntegrityScrub);
         let startup = inspect(EvidenceOpenPurpose::Startup);
         for (purpose, actual) in [("offline", &parallel), ("startup", &startup)] {
-            // On a catalog V3 store the complete retained-root validation
-            // that opens an offline scrub or startup decodes every retained
-            // audit row, so an undecodable row refuses the open, fail-closed;
-            // the bounded background scrub reports it as a finding.
+            // An offline scrub or startup opens with the complete retained
+            // history validation (changelog_v3_roots::validate_retained_history),
+            // which reads every retained audit row. An undecodable audit row
+            // therefore refuses the open, fail-closed, before the parallel
+            // walker runs, even beneath an intact receipt; only the
+            // background scrub, which defers that validation, reports it as a
+            // finding, so no parallel findings exist to compare.
             let actual = match actual {
                 Err(kind) => {
                     assert_eq!(corruption, 1, "{purpose} refused corruption {corruption}");
