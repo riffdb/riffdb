@@ -148,6 +148,36 @@ store, which this record does not decide. A node changing role answers
 4. **Unchanged.** Decisions 1 to 12, both obligations and MSC-001 and MSC-003
    to MSC-009 are unchanged.
 
+### Amendment 2: a start after a terminal status (proposed 2026-11-27)
+
+Decision 4 lets a status read report a terminal receipt as soon as it is
+renamed into place. The task that wrote it still holds the slot, and custody,
+for its last steps: the directory sync and the lifecycle's `finish_ready`. A
+start sent in that window, as a client does after polling to `Succeeded`,
+fails with `StorageUnavailable` (WP-988's review found three daemon tests that
+do exactly this). A status that says the task finished must mean the next
+start is admitted.
+
+1. **A repeat is answered from its receipt.** Decision 8's first bullet (a
+   repeat of an existing operation ID answered from its receipt before custody
+   or the slot is consulted) applies from WP-988, not only WP-989.
+2. **A start waits only for a finished holder.** A start that finds custody or
+   the slot held by a task whose own receipt is already terminal on disk waits
+   for that holder's release instead of failing. The wait runs on a blocking
+   task, never on a port-pool worker, and is bounded by
+   `terminal_release_wait_ms` (fixed at 2,000); past it the start returns the
+   busy response of decision 9, or `StorageUnavailable` before WP-989.
+3. **Holders release promptly.** After renaming its terminal receipt a task
+   does no work but the directory sync, the lifecycle transition and the
+   release, so the wait is bounded by one receipt write. WP-988 proves this for
+   online backup, scrub and restore preparation.
+4. **Unchanged.** A start against a holder whose receipt is not terminal never
+   waits (decision 8). Status reads take no lock and never wait.
+5. **Proof.** `a_start_after_a_terminal_status_is_admitted` (WP-988): after
+   each online backup, scrub and restore reports a terminal phase, an
+   immediate start of a new operation is admitted and a repeat of the same
+   operation is answered from its receipt, with no retry.
+
 ## Options considered
 
 1. **A blocking or timed read on the port pool:** rejected. It parks pool workers for a whole backup, and a timed wait only moves the failure.
