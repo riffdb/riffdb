@@ -2964,11 +2964,37 @@ fn publish_first_receipt(
     bytes: &[u8],
 ) -> Result<(), StorageError> {
     let mut file = TemporaryReceiptFile::create(temporary)?;
+    run_first_receipt_publication_hook();
     file.write_all(bytes)?;
     file.sync_all()?;
     fs::rename(temporary, destination).map_err(io_unavailable)?;
     file.published = true;
     Ok(())
+}
+
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static FIRST_RECEIPT_PUBLICATION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn run_first_receipt_publication_hook() {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(hook) = FIRST_RECEIPT_PUBLICATION_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
+impl RedbMaintenanceStorage {
+    /// Runs `hook` once, inside the next first-receipt publication of a
+    /// contract migration on this thread, after the receipt file is created
+    /// and before it is published. Test evidence for a reader racing the
+    /// first publish.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn on_next_first_receipt_publication_for_test(hook: impl FnOnce() + 'static) {
+        FIRST_RECEIPT_PUBLICATION_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    }
 }
 
 impl Drop for TemporaryReceiptFile {

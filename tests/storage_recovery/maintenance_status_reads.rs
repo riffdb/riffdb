@@ -119,16 +119,29 @@ fn online_rank(operation: &v1::ContractMigrationOperation) -> u8 {
     }
 }
 
-/// Polls `operation` from two concurrent clients until it is terminal. Every
-/// read must return a whole published receipt, and none may report an earlier
-/// phase than a read that completed before it started.
-async fn poll_never_backward(
+/// What every completed status read has reported so far: whether the
+/// operation was found, the highest phase rank, and the highest backfill
+/// progress (checked and changed rows).
+#[derive(Default)]
+struct CompletedReads {
+    found: std::sync::atomic::AtomicBool,
+    rank: std::sync::atomic::AtomicU8,
+    checked_rows: AtomicU64,
+    changed_rows: AtomicU64,
+}
+
+/// Starts polling `operation` from two concurrent clients, before it is
+/// applied, until it is terminal. Every read must return nothing (only
+/// before any completed read found it) or a whole published receipt, and
+/// none may report an earlier phase or less backfill progress than a read
+/// that completed before it started.
+async fn start_never_backward_pollers(
     fixture: &ClusterFixture,
     role: &str,
     meta: &CallMetadata,
     operation: ContractMigrationOperationId,
-) -> v1::ContractMigrationOperation {
-    let completed = Arc::new(std::sync::atomic::AtomicU8::new(0));
+) -> Vec<tokio::task::JoinHandle<(v1::ContractMigrationOperation, u32)>> {
+    let completed = Arc::new(CompletedReads::default());
     let mut pollers = Vec::new();
     for _ in 0..2 {
         let mut client = fixture.client(role).await;
@@ -138,31 +151,68 @@ async fn poll_never_backward(
             let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
             let mut reads = 0_u32;
             loop {
-                let floor = completed.load(Ordering::Acquire);
-                let observed = migration_status(&mut client, &meta, Some(operation))
-                    .await
-                    .expect("a status read answers while the migration runs")
-                    .expect("the accepted migration is published");
-                reads += 1;
-                assert_eq!(observed.operation_id, operation.as_bytes().to_vec());
-                let rank = online_rank(&observed);
-                assert!(
-                    rank >= floor,
-                    "a status read reported online phase {} (rank {rank}) after a completed read reported rank {floor}",
-                    observed.online_phase
-                );
-                completed.fetch_max(rank, Ordering::AcqRel);
-                if rank == 3 {
-                    return (observed, reads);
-                }
+                let found_before = completed.found.load(Ordering::Acquire);
+                let rank_floor = completed.rank.load(Ordering::Acquire);
+                let checked_floor = completed.checked_rows.load(Ordering::Acquire);
+                let changed_floor = completed.changed_rows.load(Ordering::Acquire);
+                // An exact operation ID with no published receipt has no
+                // lineage to authorize against, so its absence is answered as
+                // AuthorizationDenied, like any operation the caller cannot see.
+                let observed = match migration_status(&mut client, &meta, Some(operation)).await
+                {
+                    Err(Some(PublicErrorKind::AuthorizationDenied)) => None,
+                    other => other.expect("a status read answers while the migration runs"),
+                };
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the online migration never finished"
                 );
+                let Some(observed) = observed else {
+                    assert!(
+                        !found_before,
+                        "a status read lost a migration an earlier read had found"
+                    );
+                    tokio::task::yield_now().await;
+                    continue;
+                };
+                reads += 1;
+                assert_eq!(observed.operation_id, operation.as_bytes().to_vec());
+                let rank = online_rank(&observed);
+                assert!(
+                    rank >= rank_floor,
+                    "a status read reported online phase {} (rank {rank}) after a completed read reported rank {rank_floor}",
+                    observed.online_phase
+                );
+                assert!(
+                    observed.checked_rows >= checked_floor
+                        && observed.changed_rows >= changed_floor,
+                    "a status read reported less backfill progress ({} checked, {} changed) than a completed read ({checked_floor}, {changed_floor})",
+                    observed.checked_rows,
+                    observed.changed_rows
+                );
+                completed.found.store(true, Ordering::Release);
+                completed.rank.fetch_max(rank, Ordering::AcqRel);
+                completed
+                    .checked_rows
+                    .fetch_max(observed.checked_rows, Ordering::AcqRel);
+                completed
+                    .changed_rows
+                    .fetch_max(observed.changed_rows, Ordering::AcqRel);
+                if rank == 3 {
+                    return (observed, reads);
+                }
                 tokio::task::yield_now().await;
             }
         }));
     }
+    pollers
+}
+
+/// Waits for the pollers of [`start_never_backward_pollers`] and returns the
+/// terminal observation.
+async fn finish_never_backward_pollers(
+    pollers: Vec<tokio::task::JoinHandle<(v1::ContractMigrationOperation, u32)>>,
+) -> v1::ContractMigrationOperation {
     let mut last = None;
     for poller in pollers {
         let (observed, reads) = poller.await.expect("poller");
@@ -419,6 +469,8 @@ async fn migration_status_reads_never_go_backward_across_phase_transitions() {
         exec_save_row(&mut client, &app, Some(1), id, id as i64).await;
     }
     let migration = operation_id(0x4e);
+    // Polling starts before Apply, so it also races the first publication.
+    let pollers = start_never_backward_pollers(&fixture, "primary", &app, migration).await;
     let accepted = client
         .apply_contract_migration(online_apply(&artifacts, migration), &app)
         .await
@@ -427,7 +479,11 @@ async fn migration_status_reads_never_go_backward_across_phase_transitions() {
         accepted.disposition,
         v1::ContractMigrationStartDisposition::Accepted as i32
     );
-    poll_never_backward(&fixture, "primary", &app, migration).await;
+    let terminal = finish_never_backward_pollers(pollers).await;
+    assert!(
+        terminal.checked_rows >= 300,
+        "the backfill checked every row"
+    );
     drop(client);
     fixture.stop(&mut primary);
 }

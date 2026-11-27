@@ -390,6 +390,59 @@ fn migration_artifacts_and_receipt_are_immutable_restart_evidence() {
     );
 }
 
+// The first receipt of an offline migration is published by rename: a
+// reader racing its publication, by exact ID or through the latest
+// selector, sees either nothing or the whole receipt, never a partial one.
+// req: MSC-004
+#[test]
+fn a_reader_racing_the_first_offline_migration_receipt_sees_nothing_or_all_of_it() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let root = TestRoot::new("first-receipt-race");
+    let database = root.join("database.redb");
+    let candidate = b"canonical-candidate";
+    let migration = b"canonical-migration";
+    let operation = migration_operation_id(0x46);
+    let accepted = accepted_migration_receipt(0x46, candidate, migration);
+    let (storage, _) =
+        RedbMaintenanceStorage::open(&database, root.join("backups")).expect("maintenance");
+    let reader = storage.receipt_reader();
+    let racing = reader.clone();
+    let seen = Rc::new(RefCell::new(None));
+    let record = Rc::clone(&seen);
+    RedbMaintenanceStorage::on_next_first_receipt_publication_for_test(move || {
+        *record.borrow_mut() = Some((
+            racing.read_contract_migration_receipt(operation),
+            racing.latest_contract_migration_operation_id(),
+        ));
+    });
+    storage
+        .accept_contract_migration(&accepted, candidate, migration)
+        .expect("durable acceptance");
+    let (exact, latest) = seen
+        .borrow_mut()
+        .take()
+        .expect("the hook ran mid-publication");
+    let exact = exact.expect("an exact read never sees a partial receipt");
+    let latest = latest.expect("the latest selector never sees a partial receipt");
+    assert!(
+        exact.is_none()
+            || exact
+                == Some(riffdb_storage_redb::MaintenanceMigrationReceiptV1::Offline(
+                    accepted.clone()
+                ))
+    );
+    assert!(latest.is_none() || latest == Some(operation));
+    assert_eq!(
+        reader
+            .read_contract_migration_receipt(operation)
+            .expect("published"),
+        Some(riffdb_storage_redb::MaintenanceMigrationReceiptV1::Offline(
+            accepted
+        ))
+    );
+}
+
 #[test]
 fn migration_preflight_reserves_disk_and_restart_recovers_exact_stage() {
     let root = TestRoot::new("migration-stage-restart");
