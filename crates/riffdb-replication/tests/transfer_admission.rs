@@ -7,6 +7,7 @@
 
 mod control_net;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,12 @@ use riffdb_storage_api::control_store::{
 };
 use tokio::sync::Notify;
 
-/// Every node reports, and drains to, the same durable head.
-struct Head;
+/// Every node reports, and drains to, the same durable head, until its
+/// data plane is silenced and reports nothing.
+#[derive(Default)]
+struct Head {
+    silent: AtomicBool,
+}
 
 const HEAD: ControlFrontierPosition = ControlFrontierPosition {
     leadership_epoch: BASE,
@@ -33,7 +38,7 @@ const HEAD: ControlFrontierPosition = ControlFrontierPosition {
 
 impl ControlFrontierSource for Head {
     fn frontier(&self) -> Option<ControlFrontierPosition> {
-        Some(HEAD)
+        (!self.silent.load(Ordering::Acquire)).then_some(HEAD)
     }
 }
 
@@ -97,9 +102,12 @@ async fn a_lagging_transfer_target_admits_within_the_bound_and_the_old_leader_st
     )
     .await;
     let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
-    for node in &nodes {
-        node.plane().attach_frontier_source(Arc::new(Head));
-        node.plane().start_designation(Arc::new(Head));
+    let heads = (0..3)
+        .map(|_| Arc::new(Head::default()))
+        .collect::<Vec<_>>();
+    for (node, head) in nodes.iter().zip(&heads) {
+        node.plane().attach_frontier_source(head.clone());
+        node.plane().start_designation(head.clone());
     }
     let first = designated_after(nodes[0].plane(), 0).await;
     eventually("the leader's admission opens", || nodes[0].check().is_ok()).await;
@@ -132,6 +140,10 @@ async fn a_lagging_transfer_target_admits_within_the_bound_and_the_old_leader_st
         }));
     }
 
+    // The old primary's data plane stops reporting, so the target is chosen
+    // over it; with its report sealed the tie would send leadership back to
+    // it as the latest designee (ADR-0402).
+    heads[0].silent.store(true, Ordering::Release);
     let opened_before = nodes[0].authority.opens();
     let transferred = Instant::now();
     nodes[0].plane().transfer_leadership(ids[2]).await.unwrap();

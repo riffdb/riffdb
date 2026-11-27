@@ -135,7 +135,10 @@ impl Binding {
         let Ok(ranking) = rank_reports(term, &configurations, &reports, &chain) else {
             return Attempt::Failed;
         };
-        let Some(chosen) = ranking.designee(self.me) else {
+        // A tied latest designee is chosen and, when it is not this node,
+        // reached by the one transfer ADR-0402 permits; it then chooses
+        // itself, so the transfer chain still ends.
+        let Some(chosen) = ranking.designee(self.me, latest) else {
             return Attempt::Failed;
         };
         let Some(head) = ranking.used.get(&chosen).map(|report| report.position) else {

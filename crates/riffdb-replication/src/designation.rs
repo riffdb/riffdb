@@ -66,11 +66,19 @@ pub struct ControlRanking {
 }
 
 impl ControlRanking {
-    /// The node to designate: `me` when it is among the top, else the
-    /// lowest top node id, so every leader of one report set chooses alike.
+    /// The node to designate: the `latest` designee when it is among the
+    /// top, so a tie continues its incarnation (ADR-0402 decision 1); else
+    /// `me` when it is among the top; else the lowest top node id, so every
+    /// leader of one report set chooses alike.
     #[must_use]
-    pub fn designee(&self, me: ControlNodeIdV1) -> Option<ControlNodeIdV1> {
-        if self.top.contains(&me) {
+    pub fn designee(
+        &self,
+        me: ControlNodeIdV1,
+        latest: Option<ControlNodeIdV1>,
+    ) -> Option<ControlNodeIdV1> {
+        if let Some(latest) = latest.filter(|latest| self.top.contains(latest)) {
+            Some(latest)
+        } else if self.top.contains(&me) {
             Some(me)
         } else {
             self.top.first().copied()

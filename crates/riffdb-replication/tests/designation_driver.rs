@@ -580,3 +580,90 @@ async fn a_designation_is_appended_only_in_the_term_its_reports_were_sealed_for(
         node.stop(&net).await;
     }
 }
+
+fn local() -> ControlReplicationPolicyV1 {
+    ControlReplicationPolicyV1 {
+        mode: ControlAcknowledgementModeV1::Local,
+        acknowledgement_count: 0,
+        auto_failover: false,
+    }
+}
+
+/// ADR-0402: leadership leaves the primary while every head is equal. The
+/// new leader ties with the latest designee, transfers to it once, and the
+/// primary continues its own incarnation in the new term: no `Operator`
+/// outcome and no `Fork`, under `policy`.
+async fn a_leadership_blip_with_equal_heads_keeps_the_primary(policy: ControlReplicationPolicyV1) {
+    let net = Net::default();
+    let (mut nodes, _data, epoch) = three_designated(&net, policy).await;
+    let term = nodes[0].plane().applied().designation_log_id.unwrap().term;
+    nodes[0]
+        .plane()
+        .transfer_leadership(nodes[1].id())
+        .await
+        .unwrap();
+    let (_, attempt) = first_outcome(&[nodes[1].plane(), nodes[2].plane()], term).await;
+    assert_eq!(
+        attempt,
+        riffdb_replication::ControlDesignationAttempt::Transferred,
+        "the tied leader hands leadership to the latest designee"
+    );
+    eventually("the primary continues in a new term", || {
+        nodes[0]
+            .plane()
+            .applied()
+            .designation
+            .is_some_and(|designation| {
+                designation.epoch.get() > epoch && designation.node_id == nodes[0].id()
+            })
+            && nodes[0].check().is_ok()
+    })
+    .await;
+    let continued = nodes[0].plane().applied().designation.unwrap();
+    assert_eq!(continued.kind, ControlDesignationKindV1::Continue);
+    let chain = nodes[0].plane().applied().designation_chain;
+    assert!(
+        chain.iter().all(|link| link.node_id == nodes[0].id()),
+        "no other node was designated: {chain:?}"
+    );
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}
+
+// req: CPC-004, CPC-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leadership_blip_under_local_acknowledgement_keeps_the_primary_by_continue() {
+    a_leadership_blip_with_equal_heads_keeps_the_primary(local()).await;
+}
+
+// req: CPC-004, CPC-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leadership_blip_under_quorum_failover_keeps_the_incarnation() {
+    a_leadership_blip_with_equal_heads_keeps_the_primary(quorum_auto()).await;
+}
+
+/// ADR-0402 decision 3: with the latest designee dead, survivors that tie
+/// with its last report still leave the designation to an operator under
+/// local acknowledgement.
+// req: CPC-004, CPC-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_latest_designee_still_leaves_a_local_fork_to_an_operator() {
+    let net = Net::default();
+    let (mut nodes, _data, epoch) = three_designated(&net, local()).await;
+    let term = nodes[0].plane().applied().designation_log_id.unwrap().term;
+    nodes[0].stop(&net).await;
+    let (_, attempt) = first_outcome(&[nodes[1].plane(), nodes[2].plane()], term).await;
+    assert_eq!(
+        attempt,
+        riffdb_replication::ControlDesignationAttempt::Operator
+    );
+    for node in &nodes[1..] {
+        let latest = node.plane().applied().designation.unwrap();
+        assert_eq!(latest.node_id, nodes[0].id());
+        assert_eq!(latest.epoch.get(), epoch);
+    }
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}

@@ -251,8 +251,27 @@ fn a_leader_tied_for_the_top_designates_itself() {
         &latest(),
     )
     .unwrap();
-    assert_eq!(ranking.designee(id(2)), Some(id(2)));
-    assert_eq!(ranking.designee(id(3)), Some(id(1)));
+    assert_eq!(ranking.designee(id(2), None), Some(id(2)));
+    assert_eq!(ranking.designee(id(3), None), Some(id(1)));
+    // A latest designee outside the top is not preferred.
+    assert_eq!(ranking.designee(id(2), Some(id(3))), Some(id(2)));
+}
+
+/// ADR-0402 decision 1: a latest designee tied at the top is chosen by
+/// every leader, itself included.
+// req: CPC-006
+#[test]
+fn a_tied_latest_designee_is_chosen_over_the_leader() {
+    let ranking = rank_reports(
+        TERM,
+        &voters(&[1, 2, 3]),
+        &reports(&[(1, at(10, 5, 1)), (2, at(10, 5, 1)), (3, at(10, 5, 1))]),
+        &latest(),
+    )
+    .unwrap();
+    for me in [1, 2, 3] {
+        assert_eq!(ranking.designee(id(me), Some(id(3))), Some(id(3)));
+    }
 }
 
 /// Review D3: a primary designated at epoch 8 on (6, 50) writes (8, 1) alone
