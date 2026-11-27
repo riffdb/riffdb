@@ -241,14 +241,40 @@ async fn public_backup_restore_preserves_identity_and_rewinds_authoritative_hist
         ));
     }
     for request_id in create_retry_ids {
-        let response = bounded_rpc(
-            "terminal CreateOfflineBackup retry",
-            client.create_offline_backup(
-                create_backup_request(request_id, create_operation.operation_id(), &backup_name),
-                &authenticated,
-            ),
-        )
-        .await?;
+        // The status read reports the published Succeeded receipt while the
+        // backup task may still hold the maintenance slot for its last steps
+        // (ADR-0389 decision 2). Until ADR-0389 decision 8 (WP-989) answers a
+        // repeated start from its receipt before custody, such a start can
+        // see the retryable StorageUnavailable in that window; retry only that.
+        let response = timeout(RPC_TIMEOUT, async {
+            loop {
+                match client
+                    .create_offline_backup(
+                        create_backup_request(
+                            request_id.clone(),
+                            create_operation.operation_id(),
+                            &backup_name,
+                        ),
+                        &authenticated,
+                    )
+                    .await
+                {
+                    Err(ClientError::Public(error))
+                        if error.kind() == PublicErrorKind::StorageUnavailable =>
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .map_err(|_| test_failure("terminal CreateOfflineBackup retry exceeded its deadline"))?
+        .map_err(|error| {
+            test_failure(format!(
+                "terminal CreateOfflineBackup retry failed: {error}"
+            ))
+        })?;
         let operation = require_started_operation(
             response.disposition,
             response.operation.as_ref(),
@@ -977,8 +1003,12 @@ async fn poll_terminal_operation(
                     "terminal maintenance receipt was not available after readiness",
                 ));
             };
+            // Status reads report the receipt last published (ADR-0389), so an
+            // online backup is also observed between its artifact publication
+            // and its validation.
             if operation.phase == v1::OfflineMaintenancePhase::Draining as i32
                 || operation.phase == v1::OfflineMaintenancePhase::Offline as i32
+                || operation.phase == v1::OfflineMaintenancePhase::ArtifactPublished as i32
                 || operation.phase == v1::OfflineMaintenancePhase::Validating as i32
             {
                 tokio::task::yield_now().await;
@@ -987,9 +1017,11 @@ async fn poll_terminal_operation(
             if operation.phase != v1::OfflineMaintenancePhase::Succeeded as i32
                 || operation.failure != v1::OfflineMaintenanceFailureClass::Unspecified as i32
             {
-                return Err(test_failure(
-                    "maintenance readiness was published before a successful terminal receipt",
-                ));
+                return Err(test_failure(format!(
+                    "maintenance readiness was published before a successful terminal receipt \
+                     (phase {}, failure {})",
+                    operation.phase, operation.failure
+                )));
             }
             return Ok(operation);
         }
