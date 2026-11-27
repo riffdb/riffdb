@@ -1334,3 +1334,61 @@ async fn operational_health_counts_degraded_registrations_over_the_configured_vo
     stop(&mut follower);
     stop(&mut seed);
 }
+
+/// A deployment without a control plane has no control store, Raft task or
+/// lease check (ADR-0387 decision 13): the daemon able to host one, started
+/// without one configured, creates no `<database>.control.redb`, never starts
+/// a control plane, and admits and releases every write without a lease,
+/// although no lease is ever credited.
+// req: CPC-014
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_without_a_control_plane_has_no_control_store_raft_task_or_lease_check() {
+    let fixture = Fixture::new();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (_, admin, _) = seed_primary(&fixture.database("primary"));
+    let spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-control-plane-fixture"))
+        .unwrap()
+        .clear_environment()
+        .arg("--config")
+        .unwrap()
+        .arg(fixture.config("primary"))
+        .unwrap()
+        .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+        .unwrap();
+    let mut primary = ChildProcessController::spawn(&spec).unwrap();
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    expect_line(&primary, "riffdbd-ready-v1\t", deadline);
+    let mut client = fixture.client("primary").await;
+    // Every write is admitted and released: no lease check runs.
+    workload::deploy(&mut client, &admin).await;
+    let head = workload::run(&fixture, &mut client, &admin).await;
+    assert!(head > 0, "the workload committed nothing");
+    // No control store beside the database.
+    let control = riffdb_storage_redb::control_store_path(&fixture.database("primary"));
+    assert!(
+        !control.exists(),
+        "a control store exists without a control plane: {}",
+        control.display()
+    );
+    let entries = std::fs::read_dir(fixture.data_directory("primary"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".control.redb"))
+        .collect::<Vec<_>>();
+    assert!(entries.is_empty(), "control stores: {entries:?}");
+    drop(client);
+    stop(&mut primary);
+    // No control-plane task ran: the fixture daemon prints a line when a
+    // configured plane starts or fails, and every line it printed until it
+    // exited has been read without one.
+    loop {
+        match primary.wait_for_readiness(OBSERVED, GROUP_TIMEOUT) {
+            Ok(line) => panic!("a control plane ran: {line}"),
+            Err(ChildProcessError::UnexpectedReadiness) => {}
+            Err(ChildProcessError::ReadinessDisconnected) => break,
+            Err(error) => panic!("reading the exited daemon's output: {error:?}"),
+        }
+    }
+    assert!(!control.exists());
+}
