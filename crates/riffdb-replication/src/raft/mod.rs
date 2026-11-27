@@ -247,8 +247,14 @@ impl Binding {
             me,
             writer.clone(),
             clock,
-            authority::lease_window(config.lease_duration, config.max_clock_rate_error_ppm),
-            config.heartbeat_interval,
+            authority::LeaseTiming {
+                window: authority::lease_window(
+                    config.lease_duration,
+                    config.max_clock_rate_error_ppm,
+                ),
+                lease: config.lease_duration,
+                refresh: config.heartbeat_interval,
+            },
         ));
         Ok(Self {
             raft,

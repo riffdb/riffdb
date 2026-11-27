@@ -10,11 +10,21 @@
 //! leadership transfer or a vote request (decision 5, annex 4.7); the task
 //! reads the latch under the writer lock, so it never reopens a latched term.
 //!
+//! The library stamps heartbeat rounds on tokio's monotonic clock; the cell's
+//! deadlines are read on the lease clock, which counts suspension (annex
+//! 4.3). The task samples the offset between the two at least every L/8,
+//! reading the lease clock first, and converts the send time t_s by the
+//! newest sample taken at or before it. The offset never decreases, so the
+//! converted t_s is never later than the true one, and a suspension at any
+//! time after the sample counts against the deadline. With no sample at or
+//! before t_s the cell closes.
+//!
 //! The task writes through the cell's only [`AuthorityWriter`], held in a
 //! slot the binding empties when it stops or is dropped. Taking the writer
 //! closes the cell, and the task never writes again once the slot is empty,
 //! however its abort races with it.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -36,12 +46,83 @@ pub(crate) fn lease_window(lease: Duration, rho_ppm: u32) -> u64 {
     u64::try_from(scaled.saturating_sub(lease / 100)).unwrap_or(u64::MAX - 1)
 }
 
+/// Offset samples between the monotonic clock and the lease clock.
+pub(crate) struct OffsetSamples {
+    origin: TokioInstant,
+    /// (monotonic nanoseconds since `origin`, lease clock minus monotonic),
+    /// oldest first; the offsets never decrease.
+    samples: VecDeque<(u64, i128)>,
+    /// Samples older than this, measured back from the newest, are dropped
+    /// once a newer one covers the span.
+    keep: u64,
+    /// Samples closer together than this replace nothing.
+    spacing: u64,
+}
+
+/// At most this many samples are kept.
+const MAX_OFFSET_SAMPLES: usize = 64;
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl OffsetSamples {
+    /// Samples covering `2L`, at least `L/32` apart.
+    pub(crate) fn new(lease: Duration) -> Self {
+        Self {
+            origin: TokioInstant::now(),
+            samples: VecDeque::new(),
+            keep: nanos(lease).saturating_mul(2),
+            spacing: nanos(lease / 32),
+        }
+    }
+
+    fn monotonic(&self, instant: TokioInstant) -> Option<u64> {
+        (instant >= self.origin).then(|| nanos(instant - self.origin))
+    }
+
+    /// Records the offset of `lease` read just before `monotonic`.
+    pub(crate) fn record(&mut self, lease: AuthorityInstant, monotonic: TokioInstant) {
+        let Some(at) = self.monotonic(monotonic) else {
+            return;
+        };
+        let offset = i128::from(lease.as_nanos()) - i128::from(at);
+        if let Some(&(last_at, last_offset)) = self.samples.back() {
+            // A stale or close sample adds nothing; the offset never moves
+            // back, so a smaller one is a read-order artifact and is kept out.
+            if at < last_at.saturating_add(self.spacing) || offset < last_offset {
+                return;
+            }
+        }
+        self.samples.push_back((at, offset));
+        while self.samples.len() > MAX_OFFSET_SAMPLES
+            || self
+                .samples
+                .get(1)
+                .is_some_and(|&(second, _)| at.saturating_sub(second) >= self.keep)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    /// `sent` on the lease clock, by the newest sample taken at or before it.
+    pub(crate) fn convert(&self, sent: TokioInstant) -> Option<u64> {
+        let at = self.monotonic(sent)?;
+        let (_, offset) = self
+            .samples
+            .iter()
+            .rev()
+            .find(|(sample, _)| *sample <= at)?;
+        u64::try_from(i128::from(at) + offset).ok()
+    }
+}
+
 /// The term, epoch and deadline this node may admit at, if any.
 pub(crate) fn authority(
     me: ControlNodeIdV1,
     metrics: &RaftMetrics<ControlConfig>,
     state: &ControlStateMachineV1,
-    now: AuthorityInstant,
+    samples: &OffsetSamples,
     window: u64,
 ) -> Option<(u64, LeadershipEpochV1, AuthorityInstant)> {
     metrics.running_state.as_ref().ok()?;
@@ -64,16 +145,18 @@ pub(crate) fn authority(
         return Some((term, epoch, AuthorityInstant::UNBOUNDED));
     }
     let acked = metrics.last_quorum_acked.as_ref()?;
-    let sent = **acked;
-    let current = TokioInstant::now();
-    let age = if current > sent {
-        current - sent
-    } else {
-        Duration::ZERO
-    };
-    let age = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
-    let deadline = now.as_nanos().checked_sub(age)?.checked_add(window)?;
+    let deadline = samples.convert(**acked)?.checked_add(window)?;
     Some((term, epoch, AuthorityInstant::from_nanos(deadline)))
+}
+
+/// The lease timing the task works to.
+pub(crate) struct LeaseTiming {
+    /// The lease window after t_s, in nanoseconds.
+    pub(crate) window: u64,
+    /// L.
+    pub(crate) lease: Duration,
+    /// How often the cell is re-evaluated without a metrics change.
+    pub(crate) refresh: Duration,
 }
 
 /// The authority cell's writer, until the binding takes it.
@@ -91,14 +174,25 @@ pub(crate) async fn run(
     me: ControlNodeIdV1,
     slot: WriterSlot,
     clock: Arc<dyn ControlLeaseClock>,
-    window: u64,
-    refresh: Duration,
+    timing: LeaseTiming,
 ) {
+    let LeaseTiming {
+        window,
+        lease,
+        refresh,
+    } = timing;
+    // Samples are taken at least every L/8.
+    let refresh = refresh.min(lease / 8);
     let mut metrics = raft.metrics();
+    let mut samples = OffsetSamples::new(lease);
     loop {
+        // The lease clock is read first, so a suspension between the two
+        // reads only shrinks the sample (annex 4.3).
+        let reading = clock.now();
+        samples.record(reading, TokioInstant::now());
         let decided = {
             let current = metrics.borrow_watched();
-            authority(me, &current, &shared.state(), clock.now(), window)
+            authority(me, &current, &shared.state(), &samples, window)
         };
         {
             let writer = slot.lock().unwrap_or_else(PoisonError::into_inner);

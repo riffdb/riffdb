@@ -294,7 +294,31 @@ pub(crate) struct Node {
     pub(crate) plane: Option<Arc<ControlPlane>>,
     pub(crate) authority: Arc<AdmissionAuthorityCell>,
     pub(crate) vote: Arc<ControlVoteCell>,
-    pub(crate) clock: Arc<MonotonicLeaseClock>,
+    pub(crate) clock: Arc<TestClock>,
+}
+
+/// The process-monotonic lease clock, plus a suspension the test injects:
+/// time that passes on a clock counting suspension but not on tokio's.
+#[derive(Debug, Default)]
+pub(crate) struct TestClock {
+    monotonic: MonotonicLeaseClock,
+    suspended: AtomicU64,
+}
+
+impl TestClock {
+    /// Adds `duration` of suspension, at once.
+    pub(crate) fn suspend(&self, duration: Duration) {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap();
+        self.suspended.fetch_add(nanos, Ordering::SeqCst);
+    }
+}
+
+impl riffdb_commit::ControlLeaseClock for TestClock {
+    fn now(&self) -> riffdb_commit::AuthorityInstant {
+        riffdb_commit::AuthorityInstant::from_nanos(
+            self.monotonic.now().as_nanos() + self.suspended.load(Ordering::SeqCst),
+        )
+    }
 }
 
 impl Node {
@@ -316,7 +340,7 @@ impl Node {
             plane: None,
             authority: Arc::new(AdmissionAuthorityCell::closed()),
             vote: Arc::new(ControlVoteCell::new()),
-            clock: Arc::new(MonotonicLeaseClock::new()),
+            clock: Arc::new(TestClock::default()),
         }
     }
 
