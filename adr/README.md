@@ -434,6 +434,7 @@ record with no front matter.
 | [0399](0399-pre-1-0-releases-refuse-older-stores-instead-of-upgrading-them.md) | Pre-1.0 Releases Refuse Older Stores Instead of Upgrading Them | Accepted | guarantee |
 | [0400](0400-withdraw-the-upgrade-obligations-adr-0399-left-standing.md) | Withdraw The Upgrade Obligations ADR-0399 Left Standing | Accepted | guarantee |
 | [0401](0401-a-store-written-by-a-newer-release-names-the-newer-release.md) | A Store Written By A Newer Release Names The Newer Release | Accepted | guarantee |
+| [0402](0402-a-tied-latest-designee-continues-instead-of-being-forked.md) | A Tied Latest Designee Continues Instead Of Being Forked | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
