@@ -2732,11 +2732,10 @@ fn map_receipt_create_error(
     }
 }
 
-fn map_observation_error(
-    controller: &MaintenanceController,
-    operation_id: OfflineMaintenanceOperationId,
-    error: StorageError,
-) -> OfflineMaintenanceObservationPortError {
+/// Maps a status read failure. A status read only reports: it never fails
+/// the lifecycle closed, and a receipt that stays inconsistent after its one
+/// re-read is reported as an integrity failure (ADR-0389 decision 5).
+fn map_observation_error(error: StorageError) -> OfflineMaintenanceObservationPortError {
     match error.kind() {
         StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown => {
             OfflineMaintenanceObservationPortError::Unavailable
@@ -2747,10 +2746,7 @@ fn map_observation_error(
         | StorageErrorKind::InvariantViolation
         | StorageErrorKind::SequenceExhausted
         | StorageErrorKind::HistoryPruned
-        | StorageErrorKind::RequestConflict => {
-            controller.lifecycle.fail_closed(operation_id);
-            OfflineMaintenanceObservationPortError::Integrity
-        }
+        | StorageErrorKind::RequestConflict => OfflineMaintenanceObservationPortError::Integrity,
     }
 }
 
@@ -3234,6 +3230,49 @@ mod tests {
             .reconcile_online_migration_after_reopen(&shared_ports, &build)
             .expect_err("reconcile must take the online receipt lock");
         assert_eq!(error.kind(), StorageErrorKind::Unavailable);
+    }
+
+    // A status read of an operation ID that a start publishes while the read
+    // runs reports either nothing or the published receipt. It never treats
+    // the receipt that appeared between its steps as corruption, and it
+    // never fails the lifecycle closed: admission stays open.
+    // req: MSC-004
+    #[test]
+    fn a_status_read_racing_the_first_create_reports_absent_or_the_published_receipt() {
+        let lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (_directory, controller, _receiver) = controller(Arc::clone(&lifecycle));
+        let receipt = prepared_create(23).receipt;
+        let operation = receipt.operation_id();
+        let creator = controller.storage.clone();
+        riffdb_storage_redb::MaintenanceReceiptReader::on_next_offline_receipt_step_for_test(
+            move || {
+                let mut slot = creator.write().expect("slot");
+                let mut owner = slot.ordinary_mut().expect("installed owner");
+                assert_eq!(
+                    owner
+                        .create_or_read_receipt(&receipt)
+                        .expect("publish the receipt mid-read"),
+                    OfflineMaintenanceReceiptCreateResultV1::Created
+                );
+            },
+        );
+        let observed = status::offline_maintenance_status(&controller, operation)
+            .expect("a receipt published mid-read is not corruption");
+        if let Some(observed) = observed {
+            assert_eq!(observed.operation_id(), operation);
+            assert_eq!(
+                observed.phase(),
+                OfflineMaintenanceObservationPhase::Accepted
+            );
+        }
+        assert!(
+            lifecycle.ordinary_admission_available(),
+            "a status read must never fail the lifecycle closed"
+        );
+        let after = status::offline_maintenance_status(&controller, operation)
+            .expect("a later read")
+            .expect("the published receipt");
+        assert_eq!(after.phase(), OfflineMaintenanceObservationPhase::Accepted);
     }
 
     // With the slot write lock held by one writer and a second writer queued

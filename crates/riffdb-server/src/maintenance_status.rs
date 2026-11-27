@@ -230,24 +230,18 @@ pub(super) fn offline_maintenance_status(
     if !controller.lifecycle.ordinary_admission_available() {
         return Err(OfflineMaintenanceObservationPortError::Unavailable);
     }
-    let receipts = controller.storage.receipts();
-    let failed = |error| super::map_observation_error(controller, operation_id, error);
-    if let Some(receipt) = receipts
-        .read_offline_receipt(operation_id)
-        .map_err(failed)?
+    use riffdb_storage_redb::OfflineMaintenanceReceiptReadV1 as Found;
+    // A lock-free read never fails the lifecycle closed (ADR-0389 decision 5).
+    match controller
+        .storage
+        .receipts()
+        .read_offline_maintenance_receipt(operation_id)
+        .map_err(super::map_observation_error)?
     {
-        return super::receipt_observation(&receipt).map(Some);
+        None => Ok(None),
+        Some(Found::Maintenance(receipt)) => super::receipt_observation(&receipt).map(Some),
+        Some(Found::Retire(receipt)) => super::retire_receipt_observation(&receipt).map(Some),
+        Some(Found::Scrub(receipt)) => super::scrub::observation(&receipt).map(Some),
+        Some(Found::Archive(receipt)) => super::archive::observation(&receipt).map(Some),
     }
-    if let Some(receipt) = receipts.read_retire_receipt(operation_id).map_err(failed)? {
-        return super::retire_receipt_observation(&receipt).map(Some);
-    }
-    if let Some(receipt) = receipts.read_scrub_receipt(operation_id).map_err(failed)? {
-        return super::scrub::observation(&receipt).map(Some);
-    }
-    receipts
-        .read_archive_receipt(operation_id)
-        .map_err(failed)?
-        .as_ref()
-        .map(super::archive::observation)
-        .transpose()
 }

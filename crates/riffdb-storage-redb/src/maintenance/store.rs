@@ -90,6 +90,7 @@ use online_migration_store::ONLINE_MIGRATIONS_DIRECTORY_NAME;
 mod receipt_reader;
 pub use receipt_reader::{
     MaintenanceMigrationReadV1, MaintenanceMigrationReceiptV1, MaintenanceReceiptReader,
+    OfflineMaintenanceReceiptReadV1,
 };
 
 const MAINTENANCE_DIRECTORY_NAME: &str = ".maintenance";

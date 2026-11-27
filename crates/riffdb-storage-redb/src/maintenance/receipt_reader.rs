@@ -58,6 +58,19 @@ impl MaintenanceMigrationReceiptV1 {
     }
 }
 
+/// The one published receipt of an offline maintenance operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OfflineMaintenanceReceiptReadV1 {
+    /// A backup create or restore receipt.
+    Maintenance(OfflineMaintenanceReceiptV1),
+    /// A retire-only receipt.
+    Retire(OfflineMaintenanceReceiptV2),
+    /// A scrub-only receipt.
+    Scrub(OfflineMaintenanceReceiptV4),
+    /// An archive receipt.
+    Archive(OfflineMaintenanceReceiptV3),
+}
+
 /// A published migration receipt and the migration bundle it names, both
 /// checked against the receipt's recorded length and SHA-256.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +116,21 @@ struct ReaderDirectories {
     online_migrations: OnceLock<PinnedDirectory>,
 }
 
+#[cfg(feature = "test-fixtures")]
+thread_local! {
+    static OFFLINE_RECEIPT_STEP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the hook installed for the next offline receipt read on this thread,
+/// once, after the V1 receipt was found absent.
+fn run_offline_receipt_step_hook() {
+    #[cfg(feature = "test-fixtures")]
+    if let Some(hook) = OFFLINE_RECEIPT_STEP_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
+}
+
 impl std::fmt::Debug for MaintenanceReceiptReader {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("MaintenanceReceiptReader([READ_ONLY_RECEIPTS])")
@@ -110,6 +138,15 @@ impl std::fmt::Debug for MaintenanceReceiptReader {
 }
 
 impl MaintenanceReceiptReader {
+    /// Runs `hook` once, inside the next offline maintenance receipt read on
+    /// this thread, after it found no V1 receipt and before it looks for the
+    /// other receipt kinds. Test evidence for a receipt created mid-read.
+    #[cfg(feature = "test-fixtures")]
+    #[doc(hidden)]
+    pub fn on_next_offline_receipt_step_for_test(hook: impl FnOnce() + 'static) {
+        OFFLINE_RECEIPT_STEP_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    }
+
     pub(super) fn retain(
         backup_root: &PinnedDirectory,
         maintenance: &PinnedDirectory,
@@ -133,67 +170,59 @@ impl MaintenanceReceiptReader {
         })
     }
 
-    /// Reads the published V1 receipt of one offline maintenance operation.
-    pub fn read_offline_receipt(
+    /// Reads the one published receipt of an offline maintenance operation:
+    /// its V1 receipt, else its retire-only V2, scrub-only V4 or archive V3
+    /// receipt, in that order, as the owner reads them.
+    ///
+    /// A V1 or V2 receipt that appears after an earlier step of this read saw
+    /// it absent was published by a start racing the read, not corruption:
+    /// the read starts over once and reports what is then published. A
+    /// second pass that is still inconsistent is refused as corrupt
+    /// (ADR-0389 decision 5).
+    pub fn read_offline_maintenance_receipt(
         &self,
         operation_id: OfflineMaintenanceOperationId,
-    ) -> Result<Option<OfflineMaintenanceReceiptV1>, StorageError> {
+    ) -> Result<Option<OfflineMaintenanceReceiptReadV1>, StorageError> {
         self.checked(|reader| {
-            reader
-                .read_receipt_bytes(&receipt_file_name(operation_id))?
-                .map(|bytes| decode_receipt(&bytes))
-                .transpose()
-        })
-    }
-
-    /// Reads the published retire-only V2 receipt of one operation. A V1
-    /// receipt under the same identity is refused as corrupt, as the owner
-    /// refuses it.
-    pub fn read_retire_receipt(
-        &self,
-        operation_id: OfflineMaintenanceOperationId,
-    ) -> Result<Option<OfflineMaintenanceReceiptV2>, StorageError> {
-        self.checked(|reader| {
-            if reader.receipt_exists(&receipt_file_name(operation_id))? {
-                return Err(corrupt());
+            for _ in 0..2 {
+                if let Some(found) = reader.offline_receipt_pass(operation_id)? {
+                    return Ok(found);
+                }
             }
-            reader
-                .read_receipt_bytes(&retire_receipt_file_name(operation_id))?
-                .map(|bytes| decode_retire_receipt(&bytes))
-                .transpose()
+            Err(corrupt())
         })
     }
 
-    /// Reads the published scrub-only V4 receipt of one operation.
-    pub fn read_scrub_receipt(
+    /// One pass of [`Self::read_offline_maintenance_receipt`]; `None` means a
+    /// receipt seen absent by an earlier step exists now.
+    fn offline_receipt_pass(
         &self,
         operation_id: OfflineMaintenanceOperationId,
-    ) -> Result<Option<OfflineMaintenanceReceiptV4>, StorageError> {
-        self.checked(|reader| {
-            reader
-                .read_receipt_bytes(&scrub_receipt_file_name(operation_id))?
-                .map(|bytes| decode_scrub_receipt(&bytes))
-                .transpose()
-        })
-    }
-
-    /// Reads the published archive V3 receipt of one operation. A V1 or V2
-    /// receipt under the same identity is refused as corrupt.
-    pub fn read_archive_receipt(
-        &self,
-        operation_id: OfflineMaintenanceOperationId,
-    ) -> Result<Option<OfflineMaintenanceReceiptV3>, StorageError> {
-        self.checked(|reader| {
-            if reader.receipt_exists(&receipt_file_name(operation_id))?
-                || reader.receipt_exists(&retire_receipt_file_name(operation_id))?
-            {
-                return Err(corrupt());
+    ) -> Result<Option<Option<OfflineMaintenanceReceiptReadV1>>, StorageError> {
+        use OfflineMaintenanceReceiptReadV1 as Found;
+        let v1 = receipt_file_name(operation_id);
+        let v2 = retire_receipt_file_name(operation_id);
+        if let Some(bytes) = self.read_receipt_bytes(&v1)? {
+            return Ok(Some(Some(Found::Maintenance(decode_receipt(&bytes)?))));
+        }
+        run_offline_receipt_step_hook();
+        if let Some(bytes) = self.read_receipt_bytes(&v2)? {
+            if self.receipt_exists(&v1)? {
+                return Ok(None);
             }
-            reader
-                .read_receipt_bytes(&archive_receipt_file_name(operation_id))?
-                .map(|bytes| decode_archive_receipt(&bytes))
-                .transpose()
-        })
+            return Ok(Some(Some(Found::Retire(decode_retire_receipt(&bytes)?))));
+        }
+        if let Some(bytes) = self.read_receipt_bytes(&scrub_receipt_file_name(operation_id))? {
+            return Ok(Some(Some(Found::Scrub(decode_scrub_receipt(&bytes)?))));
+        }
+        let archive = self.read_receipt_bytes(&archive_receipt_file_name(operation_id))?;
+        if self.receipt_exists(&v1)? || self.receipt_exists(&v2)? {
+            return Ok(None);
+        }
+        archive
+            .map(|bytes| decode_archive_receipt(&bytes).map(Found::Archive))
+            .transpose()
+            .map(Some)
     }
 
     /// Reads the published receipt of one contract migration, offline first,
