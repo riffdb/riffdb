@@ -38,7 +38,10 @@ use riffdb_api_grpc::{
     ControlPlaneRpcHandler, ControlPlaneWireClient, ControlPlaneWireError, VerifiedPeerCertificate,
 };
 use riffdb_auth::AuthenticatedPrincipal;
-use riffdb_commit::{AdmissionAuthorityCell, ControlVoteCell, MonotonicLeaseClock};
+use riffdb_commit::{
+    AdmissionAuthorityCell, BoottimeLeaseClock, ControlVoteCell, LeaseClockUnavailable,
+    SuspendingClockSource,
+};
 use riffdb_policy::ReplicationDecision;
 use riffdb_replication::rpc::{
     ControlFrontierPosition, ControlFrontierSource, ControlPeerIdentity, ControlPeerTransport,
@@ -139,6 +142,45 @@ pub(crate) fn cluster_listener()
 /// service graph starts the plane over it.
 static STORE: Mutex<Option<Arc<dyn ControlStorePort>>> = Mutex::new(None);
 
+/// The lease clock built at startup, before the store is opened.
+static LEASE_CLOCK: Mutex<Option<Arc<BoottimeLeaseClock>>> = Mutex::new(None);
+
+/// Why a configured control plane refuses to start.
+#[derive(Debug)]
+pub(crate) enum ControlPlaneStartError {
+    /// No suspension-counting clock (`CLOCK_BOOTTIME`) on this platform. The
+    /// lease is never credited on a clock that stops while suspended
+    /// (ADR-0387 decision 7, annex 4.3).
+    LeaseClock(LeaseClockUnavailable),
+    /// The control store could not be opened or seeded.
+    Store(riffdb_storage_api::StorageError),
+}
+
+impl std::fmt::Display for ControlPlaneStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LeaseClock(error) => error.fmt(f),
+            Self::Store(error) => f.write_str(error.kind().safe_message()),
+        }
+    }
+}
+
+impl std::error::Error for ControlPlaneStartError {}
+
+impl From<riffdb_storage_api::StorageError> for ControlPlaneStartError {
+    fn from(error: riffdb_storage_api::StorageError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The production lease clock over `source`, refusing a platform without a
+/// suspension-counting clock.
+fn lease_clock(
+    source: SuspendingClockSource,
+) -> Result<BoottimeLeaseClock, ControlPlaneStartError> {
+    BoottimeLeaseClock::new(source).map_err(ControlPlaneStartError::LeaseClock)
+}
+
 /// Configures this process's control plane; only the first call takes effect.
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn install(settings: ControlPlaneSettings) -> bool {
@@ -154,16 +196,19 @@ static OPENED: OnceLock<()> = OnceLock::new();
 /// plane governs exactly one database, so a second database is refused.
 pub(crate) fn open_store(
     owner: &riffdb_storage_redb::RedbMaintenanceStorage,
-) -> Result<(), riffdb_storage_api::StorageError> {
+) -> Result<(), ControlPlaneStartError> {
     use riffdb_storage_api::{StorageError, StorageErrorKind};
     let Some(settings) = SETTINGS.get() else {
         return Ok(());
     };
+    // Off Linux there is no CLOCK_BOOTTIME: the configured control plane
+    // refuses to start, and never falls back to CLOCK_MONOTONIC.
+    let clock = lease_clock(Arc::new(|| {
+        riffdb_storage_redb::boottime::read_boottime_nanos().ok()
+    }))?;
+    *LEASE_CLOCK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(clock));
     if OPENED.set(()).is_err() {
-        return Err(StorageError::new(
-            StorageErrorKind::InvariantViolation,
-            None,
-        ));
+        return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
     }
     let store = match owner.open_control_store() {
         Ok(store) => store,
@@ -176,7 +221,7 @@ pub(crate) fn open_store(
             }
             store
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(error.into()),
     };
     // The join step: checked against this node's configuration, replacing
     // any stored one, and a no-op once a membership recording the node is
@@ -246,10 +291,14 @@ async fn start(
     if !tls.own_leaf_valid(&settings.own.tls_identity, &others) {
         return None;
     }
+    let clock = LEASE_CLOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
     let cells = ControlPlaneCells {
         authority: Arc::new(AdmissionAuthorityCell::closed()),
         vote: Arc::new(ControlVoteCell::new()),
-        clock: Arc::new(MonotonicLeaseClock::new()),
+        clock,
     };
     let plane = Arc::new(
         ControlPlane::start_with_peers(store, settings.config, cells, Arc::new(transport))
@@ -765,5 +814,24 @@ mod tests {
         ] {
             assert!(super::https_endpoint(endpoint).is_none(), "{endpoint}");
         }
+    }
+
+    /// CPC-008: a platform without a suspension-counting clock refuses to
+    /// start the control plane with a typed error; on Linux the production
+    /// clock reads CLOCK_BOOTTIME.
+    // req: CPC-008
+    #[test]
+    fn a_control_plane_without_a_boot_time_clock_refuses_to_start() {
+        use std::sync::Arc;
+        assert!(matches!(
+            super::lease_clock(Arc::new(|| None)),
+            Err(super::ControlPlaneStartError::LeaseClock(
+                riffdb_commit::LeaseClockUnavailable
+            ))
+        ));
+        let system = super::lease_clock(Arc::new(|| {
+            riffdb_storage_redb::boottime::read_boottime_nanos().ok()
+        }));
+        assert_eq!(cfg!(target_os = "linux"), system.is_ok());
     }
 }

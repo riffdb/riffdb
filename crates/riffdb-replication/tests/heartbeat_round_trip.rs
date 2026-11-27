@@ -7,9 +7,14 @@
 
 mod control_net;
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use control_net::{Net, Node, config, designation, eventually, form_group};
+use riffdb_commit::ControlLeaseClock as _;
+use riffdb_replication::rpc::ControlRpc;
+use tokio::sync::Notify;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_round_trip_below_the_heartbeat_interval_keeps_the_lease() {
@@ -23,17 +28,52 @@ async fn a_round_trip_below_the_heartbeat_interval_keeps_the_lease() {
     })
     .await;
 
-    // Round trip: half the heartbeat interval.
+    // Round trip: half the heartbeat interval. The leader's cell is read as
+    // each of its heartbeats arrives, for four lease periods of heartbeats:
+    // every reading admits.
     net.set_delay(config.heartbeat_interval / 4);
-    let watch_until = Instant::now() + config.lease_duration * 4;
-    while Instant::now() < watch_until {
-        assert_eq!(
-            nodes[0].check(),
-            Ok(designated),
-            "a healthy group under the configured delay keeps its lease"
+    let leader = nodes[0].id();
+    let watched = u64::try_from(
+        (config.lease_duration * 4).as_millis() / config.heartbeat_interval.as_millis(),
+    )
+    .unwrap()
+        * 2;
+    let arrivals = Arc::new(AtomicU64::new(0));
+    let refusals = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(Notify::new());
+    {
+        let (arrivals, refusals, done) = (arrivals.clone(), refusals.clone(), done.clone());
+        let (authority, vote, clock) = (
+            nodes[0].authority.clone(),
+            nodes[0].vote.clone(),
+            nodes[0].clock.clone(),
         );
-        tokio::task::yield_now().await;
+        net.on_arrive(Arc::new(move |request| {
+            if request.header.sender != leader
+                || !matches!(&request.body, ControlRpc::Append(append) if append.entries.is_empty())
+            {
+                return;
+            }
+            let check = authority.check(&vote, clock.now());
+            if check != Ok(designated) {
+                refusals
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(check);
+            }
+            if arrivals.fetch_add(1, Ordering::SeqCst) + 1 == watched {
+                done.notify_one();
+            }
+        }));
     }
+    tokio::time::timeout(Duration::from_secs(30), done.notified())
+        .await
+        .expect("the leader kept heartbeating");
+    assert_eq!(
+        *refusals.lock().unwrap_or_else(PoisonError::into_inner),
+        Vec::new(),
+        "a healthy group under the configured delay keeps its lease"
+    );
 
     // Round trip: more than the heartbeat interval. No heartbeat reply
     // arrives within the library's bound, so no round credits the lease.
@@ -42,7 +82,7 @@ async fn a_round_trip_below_the_heartbeat_interval_keeps_the_lease() {
         nodes[0].check().is_err()
     })
     .await;
-    net.set_delay(std::time::Duration::ZERO);
+    net.set_delay(Duration::ZERO);
     for node in &mut nodes {
         node.stop(&net).await;
     }

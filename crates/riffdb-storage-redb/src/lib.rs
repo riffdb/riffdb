@@ -35,6 +35,7 @@ pub use backup::RedbPrivateRestoreAuthorization;
 #[cfg(feature = "benchmark-support")]
 #[doc(hidden)]
 pub mod benchmark_support;
+pub mod boottime;
 mod catalog_dispatch;
 mod changelog;
 mod changelog_source_reclamation_journal;

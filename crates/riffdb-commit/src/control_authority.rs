@@ -23,8 +23,8 @@ use riffdb_types::LeadershipEpochV1;
 /// A reading of the lease clock, in nanoseconds since an arbitrary origin.
 ///
 /// Deadlines and readings must come from the same clock. ADR-0387 decision 7
-/// moves this clock to one that counts suspension; until the binding is wired
-/// (WP-983) the process-monotonic clock below supplies it.
+/// puts it on one that counts suspension: in production the
+/// [`BoottimeLeaseClock`] over `CLOCK_BOOTTIME`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AuthorityInstant(u64);
 
@@ -84,6 +84,59 @@ impl Default for MonotonicLeaseClock {
 impl ControlLeaseClock for MonotonicLeaseClock {
     fn now(&self) -> AuthorityInstant {
         self.reading(Instant::now())
+    }
+}
+
+/// A source of nanoseconds on a clock that counts suspension: the platform's
+/// `CLOCK_BOOTTIME` in production. `None` when it cannot be read.
+pub type SuspendingClockSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// The suspension-counting clock cannot be read; a control plane refuses to
+/// start rather than fall back to a clock that stops while suspended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeaseClockUnavailable;
+
+impl std::fmt::Display for LeaseClockUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the lease clock needs a suspension-counting clock, which is unavailable")
+    }
+}
+
+impl std::error::Error for LeaseClockUnavailable {}
+
+/// The production lease clock (ADR-0387 decision 7, annex 4.3): readings of a
+/// clock that keeps counting while the system is suspended, from an origin
+/// taken when it is built. A suspension therefore counts against every lease
+/// deadline, while the process-monotonic clock OpenRaft runs on does not see
+/// it. A reading that fails afterwards answers a reading past every bounded
+/// deadline, so admission fails closed.
+pub struct BoottimeLeaseClock {
+    origin: u64,
+    source: SuspendingClockSource,
+}
+
+impl std::fmt::Debug for BoottimeLeaseClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoottimeLeaseClock")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoottimeLeaseClock {
+    /// A clock over `source`, whose origin is its reading now.
+    pub fn new(source: SuspendingClockSource) -> Result<Self, LeaseClockUnavailable> {
+        let origin = source().ok_or(LeaseClockUnavailable)?;
+        Ok(Self { origin, source })
+    }
+}
+
+impl ControlLeaseClock for BoottimeLeaseClock {
+    fn now(&self) -> AuthorityInstant {
+        match (self.source)() {
+            Some(nanos) => AuthorityInstant(nanos.saturating_sub(self.origin).min(u64::MAX - 1)),
+            None => AuthorityInstant(u64::MAX - 1),
+        }
     }
 }
 
@@ -289,6 +342,49 @@ mod tests {
 
     fn epoch(value: u64) -> LeadershipEpochV1 {
         LeadershipEpochV1::new(value).unwrap()
+    }
+
+    /// A suspension, seen as a jump of the suspension-counting source with
+    /// no jump of the process-monotonic clock, ends a lease credited before
+    /// it (CPC-008); an unreadable source refuses construction and fails
+    /// later readings closed.
+    #[test]
+    fn the_boottime_clock_counts_a_suspension_against_the_lease() {
+        let raw = Arc::new(AtomicU64::new(5_000));
+        let source: SuspendingClockSource = {
+            let raw = Arc::clone(&raw);
+            Arc::new(move || {
+                let value = raw.load(Ordering::SeqCst);
+                (value != u64::MAX).then_some(value)
+            })
+        };
+        let clock = BoottimeLeaseClock::new(source).unwrap();
+        let monotonic = MonotonicLeaseClock::new();
+        let cell = Arc::new(AdmissionAuthorityCell::closed());
+        let vote = ControlVoteCell::new();
+        vote.publish(epoch(3));
+        let writer = cell.try_claim_writer().unwrap();
+        writer.open(
+            epoch(3),
+            AuthorityInstant::from_nanos(clock.now().as_nanos() + 1_000),
+        );
+        assert_eq!(cell.check(&vote, clock.now()), Ok(epoch(3)));
+        let before = monotonic.now();
+        raw.fetch_add(10_000, Ordering::SeqCst);
+        // The monotonic clock barely moved; the lease clock moved past it.
+        assert!(monotonic.now().as_nanos() - before.as_nanos() < 1_000_000_000);
+        assert_eq!(clock.now().as_nanos(), 10_000);
+        assert_eq!(
+            cell.check(&vote, clock.now()),
+            Err(AdmissionRefusal::LeaseExpired)
+        );
+        // A failed reading answers past every bounded deadline.
+        raw.store(u64::MAX, Ordering::SeqCst);
+        assert_eq!(clock.now().as_nanos(), u64::MAX - 1);
+        assert_eq!(
+            BoottimeLeaseClock::new(Arc::new(|| None)).map(|_| ()),
+            Err(LeaseClockUnavailable)
+        );
     }
 
     #[test]

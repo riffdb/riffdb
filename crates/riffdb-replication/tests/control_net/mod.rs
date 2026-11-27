@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use riffdb_commit::{
-    AdmissionAuthorityCell, AdmissionRefusal, ControlVoteCell, MonotonicLeaseClock,
+    AdmissionAuthorityCell, AdmissionRefusal, BoottimeLeaseClock, ControlVoteCell,
 };
 use riffdb_replication::rpc::{
     ControlPeerTransport, ControlRpc, ControlRpcFuture, ControlRpcMethod, ControlRpcReply,
@@ -28,6 +28,7 @@ use riffdb_storage_api::control_store::{
     ControlReplicationPolicyV1, ControlStorePort,
 };
 use riffdb_storage_redb::RedbMaintenanceStorage;
+use riffdb_storage_redb::boottime::read_boottime_nanos;
 use riffdb_types::{DatabaseId, LeadershipEpochV1};
 
 pub(crate) const BASE: u64 = 41;
@@ -354,12 +355,31 @@ pub(crate) struct Node {
     pub(crate) clock: Arc<TestClock>,
 }
 
-/// The process-monotonic lease clock, plus a suspension the test injects:
-/// time that passes on a clock counting suspension but not on tokio's.
-#[derive(Debug, Default)]
+/// The production lease clock, `BoottimeLeaseClock` over the real
+/// `CLOCK_BOOTTIME`, plus a suspension the test injects into its source: a
+/// jump of the boot-time clock with no jump of the monotonic clock tokio and
+/// OpenRaft run on, as a real suspension is.
+#[derive(Debug)]
 pub(crate) struct TestClock {
-    monotonic: MonotonicLeaseClock,
-    suspended: AtomicU64,
+    production: BoottimeLeaseClock,
+    suspended: Arc<AtomicU64>,
+}
+
+impl Default for TestClock {
+    fn default() -> Self {
+        let suspended = Arc::new(AtomicU64::new(0));
+        let jump = Arc::clone(&suspended);
+        let production = BoottimeLeaseClock::new(Arc::new(move || {
+            read_boottime_nanos()
+                .ok()
+                .map(|nanos| nanos + jump.load(Ordering::SeqCst))
+        }))
+        .expect("CLOCK_BOOTTIME reads on Linux");
+        Self {
+            production,
+            suspended,
+        }
+    }
 }
 
 impl TestClock {
@@ -372,9 +392,7 @@ impl TestClock {
 
 impl riffdb_commit::ControlLeaseClock for TestClock {
     fn now(&self) -> riffdb_commit::AuthorityInstant {
-        riffdb_commit::AuthorityInstant::from_nanos(
-            self.monotonic.now().as_nanos() + self.suspended.load(Ordering::SeqCst),
-        )
+        self.production.now()
     }
 }
 
