@@ -96,8 +96,11 @@ member is `failed` with an incident ID, and `authoritative_storage` is
 degraded. Service continues, and any request that touches the damaged row fails
 closed. Retain the incident ID, avoid the affected data where possible, and
 restore from a verified backup when directed. A restart does not clear the
-defect: the next background scrub starts at `pending` and finds it again. See
-[Startup Integrity](STARTUP-INTEGRITY.md#background-and-offline-scrubs).
+defect: the next background scrub starts at `pending` and finds it again. A
+failure in retained history instead withdraws authoritative readiness: every
+database this release opens is catalog V3, whose primary admission makes its
+source authority depend on that history, so the server reports `not_ready`
+rather than `degraded`. See [Startup Integrity](STARTUP-INTEGRITY.md#background-and-offline-scrubs).
 
 ## CLI reports `configuration_invalid: client configuration is invalid`
 

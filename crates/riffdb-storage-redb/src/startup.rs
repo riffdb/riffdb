@@ -1038,7 +1038,7 @@ impl RedbStore {
             snapshot.retained_metadata.history_incarnation(),
         )?;
         // ADR-0182 Decision 1: a startup is journal-suffix replay (already reconciled at engine
-        // open) plus the SAME bounded-root validation the clean path performs,
+        // open) plus bounded-root validation,
         // then dirty-generation consumption and readiness. No population-sized
         // table is enumerated before readiness and the complete exact-end
         // evidence stream is not constructed on this path; the background

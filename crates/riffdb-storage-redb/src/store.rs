@@ -1089,12 +1089,15 @@ impl SharedRedb {
         Ok(reason)
     }
 
-    /// ADR-0182 bounded startup, which every start now takes: no clean-close
-    /// record is reused (ADR-0399), so startup re-validates the bounded roots
-    /// themselves — the fixed meta roots, the singleton active catalog, and
-    /// every active query-module pointer and body — after the journal suffix
-    /// was recovered at engine open. Population rows are validated locally on
-    /// first access; the background scrub owns the complete exact-end walk.
+    /// ADR-0182 bounded startup. No clean-close record is reused (ADR-0399);
+    /// a primary start takes this path only when the current record registry
+    /// holds a Completed binding for this lineage or a validated-prefix
+    /// checkpoint loads, and otherwise runs complete validation. It
+    /// re-validates the bounded roots themselves — the fixed meta roots, the
+    /// singleton active catalog, and every active query-module pointer and
+    /// body — after the journal suffix was recovered at engine open.
+    /// Population rows are validated locally on first access; the background
+    /// scrub owns the complete exact-end walk.
     pub(crate) fn validate_bounded_dirty_roots(
         &self,
         transaction: &ReadTransaction,
