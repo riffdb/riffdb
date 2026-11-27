@@ -252,6 +252,10 @@ jobs:
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
       - name: Check workspace structure
         run: ./scripts/check-workspace-policy
+      - name: Check shipped binaries build without test fixtures
+        run: |
+          ./scripts/check-shipped-binary-features
+          ./scripts/check-shipped-binary-features --self-test
       - name: Check requirement coverage
         run: ./scripts/check-requirement-coverage
       - name: Check ADR obligations

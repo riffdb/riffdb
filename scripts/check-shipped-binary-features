@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+# req: AFC-013, AFC-014
+"""Prove that no shipped binary is built with a `test-fixtures` feature.
+
+`test-fixtures` compiles the frozen catalog V1/V2 decoders, crash hooks and
+other test-only machinery (ADR-0399). Cargo unifies features across every
+package a build selects, so a release build that selects a test kit (or the
+whole workspace) would carry them into riffdbd. This check:
+
+  1. reads every release, source-install, source-upgrade, container and
+     distribution build path below, joins its shell continuation lines and
+     requires each `cargo build` / `cargo install` to name its packages
+     explicitly (`-p` with `--bin`, or `--path`), never `--workspace`,
+     `--all-features` or a `test-fixtures` feature;
+  2. resolves each build's package selection with `cargo tree`, the way the
+     build resolves it, and fails if any `test-fixtures` feature is enabled;
+  3. resolves the workspace's default members the same way, so a bare
+     `cargo build --release --bins` at the root cannot unify a test kit's
+     features into a shipped binary either.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Every path that builds a binary that is shipped, installed or put in an image.
+SHIPPED_BUILD_PATHS = (
+    ".github/workflows/release.yml",
+    ".github/workflows/driver-distribution.yml",
+    "scripts/release-poc",
+    "scripts/release-source-install",
+    "scripts/release-source-upgrade",
+    "scripts/agent-application-alpha-package",
+    "scripts/remote-compose-acceptance",
+)
+SHIPPED_BINARIES = frozenset({"riffdbd", "riffdb", "riffdb-driverd", "riffdb-mcp", "riffdb-builder-mcp"})
+CARGO_BUILD = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(build|install)\b")
+INSTALL_HELPER = re.compile(r"^\s*install_one_crate\s+(\S+)\s+(\S+)\s*$")
+TEST_FIXTURES = 'feature "test-fixtures"'
+
+Resolver = Callable[[list[str]], str]
+
+
+def logical_lines(text: str) -> list[tuple[int, str]]:
+    """Shell or YAML `run:` lines with backslash continuations joined."""
+    joined: list[tuple[int, str]] = []
+    buffer = ""
+    start = 0
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.rstrip()
+        if not buffer:
+            start = number
+        if stripped.endswith("\\"):
+            buffer += stripped[:-1] + " "
+            continue
+        joined.append((start, buffer + stripped))
+        buffer = ""
+    if buffer:
+        joined.append((start, buffer))
+    return joined
+
+
+def selection(command: str) -> tuple[list[str], list[str]]:
+    """The `cargo tree` selection arguments of one cargo build command, and
+    the refusals its shape earns."""
+    try:
+        words = shlex.split(command[CARGO_BUILD.search(command).start() :], comments=True)
+    except ValueError:
+        words = command.split()
+    # A subshell's closing `)` may sit against the last argument.
+    expanded: list[str] = []
+    for word in words:
+        if word.endswith(")") and word != ")" and "(" not in word:
+            expanded += [word[:-1], ")"]
+        else:
+            expanded.append(word)
+    words = expanded
+    errors: list[str] = []
+    packages: list[str] = []
+    binaries: list[str] = []
+    features: list[str] = []
+    paths: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        following = words[index + 1] if index + 1 < len(words) else ""
+        if word in {"&&", "||", ";", "|", ")"}:
+            break
+        if word in {"--workspace", "--all"}:
+            errors.append("selects the whole workspace")
+        elif word == "--all-features":
+            errors.append("enables every feature")
+        elif word in {"-p", "--package"}:
+            packages.append(following)
+            index += 1
+        elif word.startswith("--package="):
+            packages.append(word.split("=", 1)[1])
+        elif word == "--bin":
+            binaries.append(following)
+            index += 1
+        elif word == "--bins":
+            errors.append("builds every binary instead of naming one")
+        elif word in {"--features", "-F"}:
+            features.append(following)
+            index += 1
+        elif word == "--path":
+            paths.append(following)
+            index += 1
+        index += 1
+    if any("test-fixtures" in feature for feature in features):
+        errors.append("enables a test-fixtures feature")
+    if not packages and not paths:
+        errors.append("names no package, so Cargo selects workspace members")
+    if not binaries and "install" not in command:
+        errors.append("names no binary")
+    for binary in binaries:
+        if binary not in SHIPPED_BINARIES:
+            errors.append(f"builds {binary}, which is not a shipped binary")
+    arguments: list[str] = []
+    for package in packages:
+        arguments += ["-p", package]
+    for feature in features:
+        arguments += ["--features", feature]
+    return arguments, errors
+
+
+def install_selection(path: str) -> list[str]:
+    crate = path.replace("$repo_root/", "").replace('"', "").rstrip("/")
+    return ["-p", Path(crate).name]
+
+
+def builds(root: Path) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    found: list[tuple[str, list[str]]] = []
+    errors: list[str] = []
+    for name in SHIPPED_BUILD_PATHS:
+        path = root / name
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            errors.append(f"{name}: shipped build path is missing")
+            continue
+        for number, line in logical_lines(text):
+            helper = INSTALL_HELPER.match(line)
+            if helper:
+                found.append((f"{name}:{number}", install_selection(helper.group(1))))
+                continue
+            if not CARGO_BUILD.search(line) or line.lstrip().startswith("#"):
+                continue
+            arguments, refusals = selection(line)
+            if "--path" in line and "install_one_crate" in text:
+                # The install helper's own body: its callers name the crates.
+                continue
+            for refusal in refusals:
+                errors.append(f"{name}:{number}: shipped build {refusal}: {line.strip()}")
+            if arguments:
+                found.append((f"{name}:{number}", arguments))
+    return found, errors
+
+
+def cargo_tree(root: Path) -> Resolver:
+    def resolve(arguments: list[str]) -> str:
+        completed = subprocess.run(
+            ["cargo", "tree", "--locked", "--quiet", "-e", "features,normal,build", *arguments],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode != 0:
+            raise SystemExit(f"cargo tree {' '.join(arguments)} failed:\n{completed.stderr}")
+        return completed.stdout
+
+    return resolve
+
+
+def check(root: Path, resolve: Resolver) -> list[str]:
+    found, errors = builds(root)
+    if not found:
+        errors.append("no shipped build was found")
+    seen: dict[tuple[str, ...], list[str]] = {}
+    for where, arguments in found:
+        seen.setdefault(tuple(arguments), []).append(where)
+    # A bare root build selects the default members: the structural guard.
+    seen.setdefault((), []).append("workspace default members")
+    for arguments, places in sorted(seen.items()):
+        tree = resolve(list(arguments))
+        for line in tree.splitlines():
+            if TEST_FIXTURES in line:
+                errors.append(
+                    f"{', '.join(places)}: {' '.join(arguments) or '(default members)'} "
+                    f"enables {line.strip()}"
+                )
+                break
+    return errors
+
+
+def self_test() -> None:
+    clean_tree = 'riffdb-server v0.2.5\n└── riffdb-storage-redb feature "default"\n'
+    leaked_tree = clean_tree + '    └── riffdb-storage-redb feature "test-fixtures"\n'
+    good = {
+        "scripts/release-poc": (
+            "cargo build --locked --release \\\n    -p riffdb-server --bin riffdbd \\\n"
+            "    -p riffdb-cli --bin riffdb\n"
+        ),
+        "scripts/release-source-install": (
+            'install_one_crate() {\n    cargo install --locked --path "$repo_root/$1" --bin "$2"\n}\n'
+            "install_one_crate crates/riffdb-server riffdbd\n"
+        ),
+    }
+
+    def tree(directory: Path, extra: dict[str, str]) -> None:
+        files = {name: "echo no build here\n" for name in SHIPPED_BUILD_PATHS}
+        files.update(good)
+        files.update(extra)
+        for name, body in files.items():
+            target = directory / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+
+    def resolver(leak: tuple[str, ...] | None) -> Resolver:
+        return lambda arguments: leaked_tree if leak is not None and tuple(arguments) == leak else clean_tree
+
+    with tempfile.TemporaryDirectory() as scratch:
+        base = Path(scratch)
+        tree(base, {})
+        errors = check(base, resolver(None))
+        if errors:
+            raise SystemExit(f"self-test: clean shipped builds were refused: {errors}")
+        # Resolution: an explicit selection whose graph enables test-fixtures.
+        leak = ("-p", "riffdb-server", "-p", "riffdb-cli")
+        if not any("enables" in error for error in check(base, resolver(leak))):
+            raise SystemExit("self-test: a selection resolving test-fixtures was not refused")
+        # Structural guard: default members that unify a test kit.
+        if not any("default members" in error for error in check(base, resolver(()))):
+            raise SystemExit("self-test: default members resolving test-fixtures were not refused")
+    for body, expected in (
+        ("(cd -- \"$repo_root\" && cargo build --release --bins)\n", "names no package"),
+        ("cargo build --release --workspace --bins\n", "selects the whole workspace"),
+        ("cargo build --release -p riffdb-server --bin riffdbd --all-features\n", "enables every feature"),
+        ("cargo build --release -p riffdb-server --bin riffdbd --features test-fixtures\n", "test-fixtures"),
+        ("cargo +1.99.1 build --release -p riffdb-testkit --bin tool\n", "not a shipped binary"),
+        ("(cd -- \"$repo_root\" && cargo build --release -p riffdb-testkit --bin tool)\n", "builds tool,"),
+    ):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            tree(base, {"scripts/release-source-upgrade": body})
+            errors = check(base, resolver(None))
+            if not any(expected in error and "release-source-upgrade" in error for error in errors):
+                raise SystemExit(f"self-test: {body.strip()!r} was not refused: {errors}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--self-test", action="store_true", help="prove each refusal on planted builds")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        print("check-shipped-binary-features (self-test): every planted leak is refused.")
+        return 0
+    errors = check(ROOT, cargo_tree(ROOT))
+    if errors:
+        for error in errors:
+            print(f"check-shipped-binary-features: {error}", file=sys.stderr)
+        return 1
+    print("check-shipped-binary-features: every shipped build names its binaries and enables no test-fixtures feature.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

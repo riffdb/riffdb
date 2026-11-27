@@ -106,6 +106,14 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
     run: [./scripts/check-columnar-batch-architecture, ./scripts/check-columnar-batch-architecture --self-test]
   - when: [Cargo.toml, Cargo.lock, crates/*/Cargo.toml, deny.toml, xtask/**]
     run: [./scripts/check-workspace-policy, cargo deny check, cargo machete]
+  # Cargo unifies features across a build's selected packages: a manifest or
+  # release build change can compile test-fixtures into a shipped binary.
+  - when: [Cargo.toml, Cargo.lock, crates/*/Cargo.toml, .github/workflows/release.yml,
+      .github/workflows/driver-distribution.yml, scripts/release-poc,
+      scripts/release-source-install, scripts/release-source-upgrade,
+      scripts/agent-application-alpha-package, scripts/remote-compose-acceptance,
+      scripts/check-shipped-binary-features]
+    run: [./scripts/check-shipped-binary-features, ./scripts/check-shipped-binary-features --self-test]
   - when: [adr/**, SPEC.md, work_packages.yaml, governance/**]
     run: [./scripts/check-requirement-coverage, ./scripts/check-adr-obligations,
       ./scripts/adr-new --self-test, ./scripts/adr-index --check,

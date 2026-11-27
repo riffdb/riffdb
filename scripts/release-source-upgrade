@@ -90,7 +90,12 @@ if [[ -n "$binary_source" ]]; then
     [[ -d "$binary_source" ]] || fail "--from-binaries directory does not exist: $binary_source"
     candidate_dir="$(cd -- "$binary_source" && pwd -P)"
 else
-    (cd -- "$repo_root" && cargo build --release --bins)
+    # Name each shipped binary: a workspace-wide build would unify the test
+    # kits' `test-fixtures` feature into them (check-shipped-binary-features).
+    (cd -- "$repo_root" && cargo build --locked --release \
+        -p riffdb-server --bin riffdbd \
+        -p riffdb-cli --bin riffdb \
+        -p riffdb-mcp-stdio --bin riffdb-mcp)
     candidate_dir="$repo_root/target/release"
 fi
 

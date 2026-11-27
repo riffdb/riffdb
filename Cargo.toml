@@ -51,6 +51,58 @@ members = [
     "crates/riffdb-types",
     "examples/ticketdesk",
 ]
+# A bare root `cargo build`/`cargo run` selects these. The two test kits enable
+# `test-fixtures` (frozen catalog V1/V2 decoders and crash hooks) in their
+# normal dependencies, and Cargo unifies features across the selected
+# packages, so selecting them would compile that machinery into riffdbd.
+# `--workspace` still includes them; scripts/check-shipped-binary-features
+# proves no release build path resolves `test-fixtures`.
+default-members = [
+    "crates/riffdb-api-grpc",
+    "crates/riffdb-api-mcp",
+    "crates/riffdb-application",
+    "crates/riffdb-auth",
+    "crates/riffdb-bench-root",
+    "crates/riffdb-catalog",
+    "crates/riffdb-columnar",
+    "crates/riffdb-cli",
+    "crates/riffdb-client-rust",
+    "crates/riffdb-client-python-native",
+    "crates/riffdb-commit",
+    "crates/riffdb-conflict",
+    "crates/riffdb-config",
+    "crates/riffdb-contract-compiler",
+    "crates/riffdb-contract-ir",
+    "crates/riffdb-contract-syntax",
+    "crates/riffdb-diagnostics",
+    "crates/riffdb-driver-host",
+    "crates/riffdb-errors",
+    "crates/riffdb-idempotency",
+    "crates/riffdb-invariant",
+    "crates/riffdb-mcp-stdio",
+    "crates/riffdb-observability",
+    "crates/riffdb-operation-registry",
+    "crates/riffdb-outbox",
+    "crates/riffdb-policy",
+    "crates/riffdb-projection",
+    "crates/riffdb-proto",
+    "crates/riffdb-query-ir",
+    "crates/riffdb-query-compiler",
+    "crates/riffdb-query-executor",
+    "crates/riffdb-query-module",
+    "crates/riffdb-reactive-syntax",
+    "crates/riffdb-replication",
+    "crates/riffdb-runtime",
+    "crates/riffdb-scheduler",
+    "crates/riffdb-riffql-syntax",
+    "crates/riffdb-server",
+    "crates/riffdb-service",
+    "crates/riffdb-sim",
+    "crates/riffdb-storage-api",
+    "crates/riffdb-storage-redb",
+    "crates/riffdb-types",
+    "examples/ticketdesk",
+]
 
 [workspace.package]
 version = "0.2.5"

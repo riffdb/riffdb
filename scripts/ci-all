@@ -54,6 +54,10 @@ cargo machete
 # catalog V2 reader remains.
 ./scripts/check-no-upgrade-path
 ./scripts/check-no-upgrade-path --self-test
+# WP-978: no release, install, upgrade, container or distribution build path
+# compiles `test-fixtures` (frozen catalog decoders) into a shipped binary.
+./scripts/check-shipped-binary-features
+./scripts/check-shipped-binary-features --self-test
 # AFC-014: `cargo riffdb upgrade` only replaces binaries and restores them on a
 # refusal.
 ./scripts/check-release-source-upgrade
