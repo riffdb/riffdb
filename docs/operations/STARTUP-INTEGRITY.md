@@ -294,8 +294,7 @@ fixed rows-per-step rate. Authenticated health reports it as the
 and shutdown cancels a running scrub. A failure records one incident ID in the
 member and sets the `authoritative_storage` component to degraded, so aggregate
 health reports `degraded` while service continues and the damaged rows keep
-failing closed when accessed. On a V2 database a retained-history failure, such
-as a stray fence row, instead withdraws authoritative readiness. Health carries
+failing closed when accessed. Health carries
 no diagnostic text, row, key, count, path, or hash. The scrub has no rate,
 schedule, scope, or suppression setting. It is one pass over the whole
 database that keeps one core busy until it completes, so throughput just after

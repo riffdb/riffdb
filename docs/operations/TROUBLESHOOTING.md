@@ -60,7 +60,10 @@ earlier databases, and it changed nothing. The refusal names the retained and bi
 appears as the `refusal` attribute of the `RDB-LOG-0004` start failure record.
 Restore and archive extension refuse an earlier backup or archive the same way,
 before changing the target. A follower refuses a replication frame that names
-an earlier storage catalog the same way, before applying any of it.
+an earlier release's storage catalog before applying any of it: the follower
+stream fails with `unsupported replication format` and the follower's store is
+unchanged. That refusal does not name the identities; the source runs another
+release, so replicate only between servers of the same release.
 
 Keep the earlier binary to keep or export the old data. To run this release,
 stop the service, move the data directory and the backup root aside, start
@@ -93,10 +96,8 @@ member is `failed` with an incident ID, and `authoritative_storage` is
 degraded. Service continues, and any request that touches the damaged row fails
 closed. Retain the incident ID, avoid the affected data where possible, and
 restore from a verified backup when directed. A restart does not clear the
-defect: the next background scrub starts at `pending` and finds it again. On a
-V2 database a failure in retained history withdraws authoritative readiness
-instead; the server then reports `not_ready`. See [Startup
-Integrity](STARTUP-INTEGRITY.md#background-and-offline-scrubs).
+defect: the next background scrub starts at `pending` and finds it again. See
+[Startup Integrity](STARTUP-INTEGRITY.md#background-and-offline-scrubs).
 
 ## CLI reports `configuration_invalid: client configuration is invalid`
 

@@ -218,7 +218,7 @@ to the record's bytes:
 | Complete stopped lifecycle-unit copy | Preserved with its matching journal and format marker | Consumed by the next startup like any other record |
 | Bare database-file copy | May be copied | Consumed by the next startup like any other record |
 | Another release's registry or incompatible internal format | Not read | Refused fail-closed before readiness; nothing is changed |
-| History-incarnation rotation | Removed by the rotation | Dirty startup writes a fresh dirty generation |
+| History-incarnation rotation | Preserved until ordinary lifecycle replacement | Invalidated; dirty startup |
 | Retention hold change or prune | Preserved until ordinary lifecycle replacement | Consumed by the next startup like any other record |
 | Offline storage scrub (`riffdb storage scrub`) | Engine repair or journal recovery may physically change bytes | Complete validation fails closed as applicable, creates no eligibility, and makes no new semantic application-authority mutation; the reopen is an ordinary startup |
 
