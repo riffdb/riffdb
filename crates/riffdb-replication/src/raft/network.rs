@@ -130,6 +130,11 @@ impl PeerClient {
         let body = if pre_vote {
             ControlRpc::PreVote(request)
         } else {
+            // A vote request may win a term above every term this node led:
+            // admission closes for all of them before it is sent (decision
+            // 5, annex 4.7). A pre-vote changes no term and needs no close.
+            self.shared
+                .close_admission_through(vote_to_record(&rpc.vote).term.saturating_sub(1));
             ControlRpc::Vote(request)
         };
         let reply = match self
@@ -243,6 +248,10 @@ impl RaftNetworkV2<ControlConfig> for PeerClient {
         req: TransferLeaderRequest<ControlConfig>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<ControlConfig>, RPCError<ControlConfig>> {
+        // The leader closes write and read admission at its term before it
+        // sends a transfer (decision 5, annex 4.7).
+        self.shared
+            .close_admission_through(vote_to_record(req.from_leader()).term);
         let request = ControlTransferRequest {
             from_leader: vote_to_record(req.from_leader()),
             to: *req.to_node_id(),

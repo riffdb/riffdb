@@ -213,7 +213,13 @@ impl Binding {
         let writer: WriterSlot = Arc::new(Mutex::new(Some(writer)));
         let worker = StoreWorker::spawn(store).map_err(|_| ControlPlaneError::Stopped)?;
         let shared = Arc::new(Shared::new(
-            worker, vote_cell, state, vote_term, me, initial,
+            worker,
+            vote_cell,
+            state,
+            vote_term,
+            me,
+            initial,
+            writer.clone(),
         ));
         let raft = Raft::new(
             me,
@@ -434,6 +440,10 @@ impl Binding {
         {
             return Err(ControlPlaneError::InvalidMembership);
         }
+        // Write and read admission close before the library can send the
+        // transfer (decision 5, annex 4.7); the network closes it again for
+        // any transfer the library sends on its own.
+        self.shared.close_admission_through(metrics.current_term);
         self.raft
             .trigger()
             .transfer_leader(to)

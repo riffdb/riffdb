@@ -6,6 +6,10 @@
 //! quorum acknowledged; a self-quorum leader holds an unbounded lease. Any
 //! other state, a fatal library error, or the binding stopping closes it.
 //!
+//! The binding latches the cell closed for the current term before it sends a
+//! leadership transfer or a vote request (decision 5, annex 4.7); the task
+//! reads the latch under the writer lock, so it never reopens a latched term.
+//!
 //! The task writes through the cell's only [`AuthorityWriter`], held in a
 //! slot the binding empties when it stops or is dropped. Taking the writer
 //! closes the cell, and the task never writes again once the slot is empty,
@@ -32,14 +36,14 @@ pub(crate) fn lease_window(lease: Duration, rho_ppm: u32) -> u64 {
     u64::try_from(scaled.saturating_sub(lease / 100)).unwrap_or(u64::MAX - 1)
 }
 
-/// The epoch and deadline this node may admit at, if any.
+/// The term, epoch and deadline this node may admit at, if any.
 pub(crate) fn authority(
     me: ControlNodeIdV1,
     metrics: &RaftMetrics<ControlConfig>,
     state: &ControlStateMachineV1,
     now: AuthorityInstant,
     window: u64,
-) -> Option<(LeadershipEpochV1, AuthorityInstant)> {
+) -> Option<(u64, LeadershipEpochV1, AuthorityInstant)> {
     metrics.running_state.as_ref().ok()?;
     if metrics.state != ServerState::Leader || metrics.current_leader != Some(me) {
         return None;
@@ -57,7 +61,7 @@ pub(crate) fn authority(
         .voter_ids()
         .collect::<Vec<_>>();
     if voters == [me] {
-        return Some((epoch, AuthorityInstant::UNBOUNDED));
+        return Some((term, epoch, AuthorityInstant::UNBOUNDED));
     }
     let acked = metrics.last_quorum_acked.as_ref()?;
     let sent = **acked;
@@ -69,7 +73,7 @@ pub(crate) fn authority(
     };
     let age = u64::try_from(age.as_nanos()).unwrap_or(u64::MAX);
     let deadline = now.as_nanos().checked_sub(age)?.checked_add(window)?;
-    Some((epoch, AuthorityInstant::from_nanos(deadline)))
+    Some((term, epoch, AuthorityInstant::from_nanos(deadline)))
 }
 
 /// The authority cell's writer, until the binding takes it.
@@ -102,8 +106,10 @@ pub(crate) async fn run(
                 return;
             };
             match decided {
-                Some((epoch, deadline)) => writer.open(epoch, deadline),
-                None => writer.close(),
+                Some((term, epoch, deadline)) if shared.admits_term(term) => {
+                    writer.open(epoch, deadline);
+                }
+                _ => writer.close(),
             }
         }
         // A timeout only re-evaluates the lease; a closed watch means the

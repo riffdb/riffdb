@@ -9,6 +9,7 @@ use riffdb_storage_api::control_store::{
 };
 use riffdb_types::LeadershipEpochV1;
 
+use super::authority::WriterSlot;
 use super::worker::StoreWorker;
 
 const UNKNOWN_BASE: u64 = u64::MAX;
@@ -23,6 +24,12 @@ pub(crate) struct Shared {
     /// The stored initial membership of a joining node, until it first
     /// applies a membership that records it (ADR-0393 decision 5).
     initial: RwLock<Option<ControlMembershipV1>>,
+    /// Admission stays closed at every term up to this one: the binding
+    /// latches it before it sends a leadership transfer or a vote request
+    /// (decision 5, annex 4.7).
+    closed_through: AtomicU64,
+    /// The authority cell's writer, until the binding takes it.
+    writer: WriterSlot,
 }
 
 /// The membership inbound control RPCs bind against.
@@ -55,6 +62,7 @@ impl Shared {
         vote_term: u64,
         me: ControlNodeIdV1,
         initial: Option<ControlMembershipV1>,
+        writer: WriterSlot,
     ) -> Self {
         // The store deletes the record when it applies a membership that
         // records this node; it is never read after that.
@@ -70,6 +78,8 @@ impl Shared {
             state: RwLock::new(state),
             me,
             initial: RwLock::new(initial),
+            closed_through: AtomicU64::new(0),
+            writer,
         };
         shared.publish_vote();
         shared
@@ -95,6 +105,28 @@ impl Shared {
     pub(crate) fn vote_saved(&self, term: u64) {
         self.vote_term.fetch_max(term, Ordering::SeqCst);
         self.publish_vote();
+    }
+
+    /// Closes write and read admission, synchronously, for every term up to
+    /// `term` (decision 5, annex 4.7). The latch is set before the cell is
+    /// closed, and the authority task opens the cell only under the writer
+    /// lock after reading the latch, so no opening can follow this call at a
+    /// latched term.
+    pub(crate) fn close_admission_through(&self, term: u64) {
+        self.closed_through.fetch_max(term, Ordering::SeqCst);
+        if let Some(writer) = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            writer.close();
+        }
+    }
+
+    /// Whether admission may open at `term`.
+    pub(crate) fn admits_term(&self, term: u64) -> bool {
+        term > self.closed_through.load(Ordering::SeqCst)
     }
 
     /// The term of the newest vote made durable on this node.

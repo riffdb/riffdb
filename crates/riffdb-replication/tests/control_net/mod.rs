@@ -159,7 +159,12 @@ struct Inner {
     /// Directed links that drop every request.
     blocked: Mutex<BTreeSet<(ControlNodeIdV1, ControlNodeIdV1)>>,
     deliveries: Mutex<Vec<Delivery>>,
+    /// Called as each request enters the network, before it is carried.
+    on_send: Mutex<Option<SendHook>>,
 }
+
+/// Observes each request as the sender hands it to the network.
+pub(crate) type SendHook = Arc<dyn Fn(&ControlRpcRequest) + Send + Sync>;
 
 /// The network all nodes of one test share.
 #[derive(Clone, Default)]
@@ -184,6 +189,10 @@ impl ControlPeerTransport for Port {
         timeout: Duration,
     ) -> ControlRpcFuture {
         let inner = Arc::clone(&self.inner);
+        let hook = lock(&inner.on_send).clone();
+        if let Some(hook) = hook {
+            hook(&request);
+        }
         // The callee's leaf names its own identity; the caller accepts it
         // only as the recorded member's and no other recorded member's.
         let served_by = Identity::of(request.header.target).0;
@@ -256,6 +265,11 @@ impl Net {
         let mut blocked = lock(&self.inner.blocked);
         blocked.insert((a, b));
         blocked.insert((b, a));
+    }
+
+    /// Calls `hook` with every request as its sender hands it over.
+    pub(crate) fn on_send(&self, hook: SendHook) {
+        *lock(&self.inner.on_send) = Some(hook);
     }
 
     pub(crate) fn heal(&self) {
