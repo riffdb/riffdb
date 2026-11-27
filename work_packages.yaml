@@ -39601,7 +39601,19 @@ work_packages:
       ApplyContractMigration during each hold and sends a new ApplyContractMigration while the
       scrub holds; that was RED on the previous code, the repeated migration failing with
       StorageUnavailable, and is GREEN with the repeats answering TERMINAL and the new start
-      waiting for the release and resolving as ALREADY_APPLIED. only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot proves
+      waiting for the release and resolving as ALREADY_APPLIED. Review fixes, each RED first.
+      The same test sends a backup and a retire reusing the finished scrub's operation ID while
+      the scrub holds the slot; it was RED with StorageUnavailable and is GREEN with the stable
+      IdempotencyKeyReuse. Its waiting starts tolerate a wait the server ends past
+      terminal_release_wait_ms on a loaded machine, measured from the waiting marker's time,
+      by sending the start once more; a refusal sooner than that still fails.
+      waiting_starts_are_bounded_and_a_start_past_the_bound_is_refused_at_once was RED with
+      the bound disabled, the extra start waiting until every earlier waiter had timed out.
+      a_finished_holder_never_clears_the_next_holders_record was RED, A's release erasing B's
+      record. archive_admission_terminal_retry_requires_parent_sync_before_acknowledgement now
+      proves that a repeat is acknowledged from the receipt only after the receipt directory
+      sync, and that a failed sync leaves the start to the slot path, whose failure after the
+      parent sync is OutcomeUnknown. only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot proves
       in-crate that a holder whose receipt is not terminal is never waited for, that the wait
       is bounded, and that the slot is free when the waiter wakes. The RED daemon tests
       store_instance::restored_store_refuses_the_role_state_of_its_source and the two
@@ -39632,13 +39644,16 @@ work_packages:
       now answered from its published receipt and a new start waits, off the port pool, for a
       finished task's release. Amendment 2 choices. Online backup, scrub and restore
       preparation take the slot through write_for_online_task, which records the holding
-      operation and clears it only after the slot guard drops; a start waits only when that
-      holder's published receipt is terminal, on tokio spawn_blocking against a condvar, for at
-      most terminal_release_wait_ms (2,000), and then retries once on a fresh port-pool permit
-      that never waits again. Create, restore, retire and scrub repeats are answered from the
-      reader after a sync of the receipt directory, so the answer reports a durable receipt.
-      An archive restore's repeat stays on the slot path, whose owner re-replaces an existing V3
-      receipt; it waits like a new start when it meets a finished holder.
+      operation and, after the slot guard drops, clears the record only while it still names
+      that operation; a start waits only when that holder's published receipt is terminal, on
+      tokio spawn_blocking against a condvar, for at most terminal_release_wait_ms (2,000), and
+      then retries once on a fresh port-pool permit that never waits again. At most
+      MAX_TERMINAL_RELEASE_WAITERS (8) starts wait at once, each holding a semaphore permit for
+      its whole wait; a start that finds none free is refused at once with StorageUnavailable,
+      so a burst of starts cannot fill the blocking pool. Create, restore, archive restore,
+      retire and scrub repeats are answered from the reader after a sync of the receipt
+      directory, so the answer reports a durable receipt, with the slot path's checks; a
+      published receipt of another kind is the stable InputMismatch (decision 7).
       ApplyContractMigration and CheckContractMigration starts follow the same rules through the
       same permit. A repeat whose receipt is published is answered from the reader's receipt and
       artifacts after a sync of the operation directory and the migration directory, with the
@@ -39650,8 +39665,8 @@ work_packages:
       until finish_ready, which runs after the slot is released, so its post-publication
       cleanup needs no reordering; its preparation's FailedClosed rename is followed only by
       the lifecycle transition and release.
-    hazards: A start whose wait outlasts terminal_release_wait_ms returns StorageUnavailable
-      until WP-989's busy response. Two new starts woken by the same release race for the slot,
+    hazards: A start whose wait outlasts terminal_release_wait_ms, or that finds every waiter
+      permit taken, returns StorageUnavailable until WP-989's busy response. Two new starts woken by the same release race for the slot,
       and the loser returns StorageUnavailable until WP-989's busy response, because its holder
       is running, not finished.
 - id: WP-989
