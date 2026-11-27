@@ -181,6 +181,25 @@ fn lease_clock(
     BoottimeLeaseClock::new(source).map_err(ControlPlaneStartError::LeaseClock)
 }
 
+/// `CLOCK_BOOTTIME`, the only source the host builds its lease clock over.
+fn boottime_source() -> SuspendingClockSource {
+    Arc::new(|| riffdb_storage_redb::boottime::read_boottime_nanos().ok())
+}
+
+/// Fresh cells over the lease clock `open_store` built, or `None` when it
+/// built none: the plane never starts on any other clock.
+fn plane_cells() -> Option<ControlPlaneCells> {
+    let clock = LEASE_CLOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()?;
+    Some(ControlPlaneCells {
+        authority: Arc::new(AdmissionAuthorityCell::closed()),
+        vote: Arc::new(ControlVoteCell::new()),
+        clock,
+    })
+}
+
 /// Configures this process's control plane; only the first call takes effect.
 #[cfg(feature = "test-fixtures")]
 pub(crate) fn install(settings: ControlPlaneSettings) -> bool {
@@ -203,9 +222,7 @@ pub(crate) fn open_store(
     };
     // Off Linux there is no CLOCK_BOOTTIME: the configured control plane
     // refuses to start, and never falls back to CLOCK_MONOTONIC.
-    let clock = lease_clock(Arc::new(|| {
-        riffdb_storage_redb::boottime::read_boottime_nanos().ok()
-    }))?;
+    let clock = lease_clock(boottime_source())?;
     *LEASE_CLOCK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(clock));
     if OPENED.set(()).is_err() {
         return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
@@ -291,15 +308,7 @@ async fn start(
     if !tls.own_leaf_valid(&settings.own.tls_identity, &others) {
         return None;
     }
-    let clock = LEASE_CLOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()?;
-    let cells = ControlPlaneCells {
-        authority: Arc::new(AdmissionAuthorityCell::closed()),
-        vote: Arc::new(ControlVoteCell::new()),
-        clock,
-    };
+    let cells = plane_cells()?;
     let plane = Arc::new(
         ControlPlane::start_with_peers(store, settings.config, cells, Arc::new(transport))
             .await
@@ -829,9 +838,41 @@ mod tests {
                 riffdb_commit::LeaseClockUnavailable
             ))
         ));
-        let system = super::lease_clock(Arc::new(|| {
-            riffdb_storage_redb::boottime::read_boottime_nanos().ok()
-        }));
+        let system = super::lease_clock(super::boottime_source());
         assert_eq!(cfg!(target_os = "linux"), system.is_ok());
+    }
+
+    /// `start` builds its cells only over the lease clock `open_store` built
+    /// on the boot-time source: with none it starts no plane, and never
+    /// substitutes a monotonic clock.
+    // req: CPC-008
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_plane_starts_only_on_the_boot_time_lease_clock() {
+        use std::sync::{Arc, PoisonError};
+        let slot = || {
+            super::LEASE_CLOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        let saved = slot().take();
+        assert!(super::plane_cells().is_none());
+
+        // The source is CLOCK_BOOTTIME itself: each reading lies between
+        // boot-time readings taken around it.
+        let source = super::boottime_source();
+        let before = riffdb_storage_redb::boottime::read_boottime_nanos().unwrap();
+        let reading = source().unwrap();
+        let after = riffdb_storage_redb::boottime::read_boottime_nanos().unwrap();
+        assert!(before <= reading && reading <= after);
+
+        let clock = Arc::new(super::lease_clock(source).unwrap());
+        *slot() = Some(Arc::clone(&clock));
+        let cells = super::plane_cells().unwrap();
+        assert_eq!(
+            Arc::as_ptr(&cells.clock).cast::<()>(),
+            Arc::as_ptr(&clock).cast::<()>()
+        );
+        *slot() = saved;
     }
 }
