@@ -9,6 +9,9 @@ use riffdb_storage_api::{StorageError, StorageErrorKind};
 
 use crate::error::storage_error;
 
+#[cfg(test)]
+#[path = "path_guard/fence_tests.rs"]
+mod fence_tests;
 #[path = "path_guard/source_verification.rs"]
 mod source_verification;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -543,6 +546,74 @@ impl PinnedDirectory {
             .map_err(io_unavailable)
     }
 
+    /// Checks the fence child beside `database` without writing (CVT-013): an
+    /// absent fence or this release's fence admits a publication into this
+    /// directory; an empty, malformed or foreign fence refuses unchanged.
+    /// Returns whether the fence is present.
+    pub(crate) fn check_current_fence(&self, database: &Path) -> Result<bool, StorageError> {
+        let (fence, _) = fence_names(database)?;
+        let Some(length) = self.regular_file_length(&fence)? else {
+            return Ok(false);
+        };
+        let refusal = crate::store::format_preflight_storage_error;
+        if length == 0 {
+            return Err(refusal(
+                crate::RedbDurableFormatPreflightError::AmbiguousInventory,
+            ));
+        }
+        if length != riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES as u64 {
+            return Err(refusal(crate::RedbDurableFormatPreflightError::Marker(
+                riffdb_storage_api::DurableFormatMarkerError::Malformed,
+            )));
+        }
+        let mut file = self.open_file(&fence)?.into_std();
+        let mut encoded = [0; riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES];
+        file.read_exact(&mut encoded).map_err(io_unavailable)?;
+        let observed = riffdb_storage_api::decode_durable_format_marker_v1(&encoded)
+            .map_err(|error| refusal(crate::RedbDurableFormatPreflightError::Marker(error)))?;
+        if observed != riffdb_storage_api::current_durable_format_fence_marker() {
+            return Err(refusal(
+                crate::RedbDurableFormatPreflightError::Unsupported(
+                    riffdb_storage_api::DurableFormatPreflightError::unsupported_format(
+                        observed.identity(),
+                    ),
+                ),
+            ));
+        }
+        Ok(true)
+    }
+
+    /// Ensures the fence child beside `database` is this release's through
+    /// this retained capability, so the fence joins the same pinned directory
+    /// as the rest of the publication (CVT-013). An absent fence is staged,
+    /// synced, renamed into place and the directory synced; an equal one is
+    /// kept; any other refuses unchanged.
+    pub(crate) fn ensure_current_fence(&self, database: &Path) -> Result<(), StorageError> {
+        if self.check_current_fence(database)? {
+            return Ok(());
+        }
+        let (fence, staging) = fence_names(database)?;
+        self.remove_file_if_present(&staging)?;
+        let result = (|| {
+            let mut file = self.create_new_file(&staging)?.into_std();
+            std::io::Write::write_all(
+                &mut file,
+                &riffdb_storage_api::encode_durable_format_marker_v1(
+                    riffdb_storage_api::current_durable_format_fence_marker(),
+                ),
+            )
+            .map_err(io_unavailable)?;
+            file.sync_all().map_err(io_unavailable)?;
+            drop(file);
+            self.rename(&staging, &fence)?;
+            self.sync()
+        })();
+        if result.is_err() {
+            let _ = self.remove_file_if_present(&staging);
+        }
+        result
+    }
+
     /// Synchronizes this exact retained directory, independent of its ambient
     /// pathname.
     pub(crate) fn sync(&self) -> Result<(), StorageError> {
@@ -635,6 +706,18 @@ fn read_checked_marker(
     file.seek(SeekFrom::Start(0)).map_err(io_unavailable)?;
     file.read_exact(&mut actual).map_err(io_unavailable)?;
     riffdb_storage_api::decode_durable_format_marker(&actual).map_err(|_| corrupt())
+}
+
+/// The fence child name beside `database`, and the name its write is staged
+/// under, both direct children of the database's parent directory.
+fn fence_names(database: &Path) -> Result<(std::ffi::OsString, std::ffi::OsString), StorageError> {
+    let fence = crate::format_preflight::durable_format_fence_marker_path(database)
+        .file_name()
+        .ok_or_else(corrupt)?
+        .to_os_string();
+    let mut staging = fence.clone();
+    staging.push(".staging");
+    Ok((fence, staging))
 }
 
 fn checked_child_name(name: &OsStr) -> Result<&Path, StorageError> {

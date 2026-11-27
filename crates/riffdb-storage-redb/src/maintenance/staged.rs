@@ -999,8 +999,8 @@ impl RedbSealedStagedRestore {
         temporary.publish(target_name)?;
         journal_temporary.publish(target_journal_name)?;
         // CVT-013: this release's fence precedes the v2 marker, published last.
-        crate::format_preflight::ensure_current_fence(&self.configured_database_file)
-            .map_err(crate::store::format_preflight_storage_error)?;
+        self.configured_parent_guard
+            .ensure_current_fence(&self.configured_database_file)?;
         format_marker_temporary.publish(target_format_marker_name)?;
         self.stage_cleanup.disarm();
         self.hit(RedbMaintenanceFailpoint::AfterTargetPublication, true)?;

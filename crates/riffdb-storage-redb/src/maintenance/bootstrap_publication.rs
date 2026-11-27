@@ -128,7 +128,7 @@ impl RedbValidatedBootstrapCandidate {
         // CVT-013: the published store carries this release's fence marker,
         // written before its v2 marker exists (`ADR-0399` decision 5). An
         // existing target already carries it; any other fence refuses.
-        crate::format_preflight::ensure_current_fence(path).map_err(invalid)?;
+        parent.ensure_current_fence(path).map_err(invalid)?;
         ensure_link(
             &self.owner.directory,
             OsStr::new(FILE),
