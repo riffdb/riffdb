@@ -232,3 +232,40 @@ fn a_receiver_behind_a_step_reopens_at_the_stepped_epoch_and_receives_the_step()
         ChangelogAttributionV3::EpochStep
     );
 }
+
+/// A fenced store refuses an epoch step with nothing written, and still
+/// validates. A retained fence therefore always shares its history's
+/// lineage, which is why fence validation keeps strict lineage equality
+/// (primary_fence_state.rs) while held registrations and bootstraps accept a
+/// lineage that continues into the stepped one.
+#[test]
+fn a_fenced_store_refuses_an_epoch_step_and_keeps_its_fence() {
+    let scope = tempfile::TempDir::new().expect("scratch directory");
+    let path = scope.path().join("store.redb");
+    riffdb_storage_redb::fenced_former_primary_fixture(&path).expect("fenced fixture");
+    let ports = open_operational(RedbStore::open(&path).expect("open fenced store"));
+    let before = history(&ports);
+    let to = before
+        .lineage()
+        .leadership_epoch()
+        .checked_next()
+        .unwrap()
+        .get();
+    assert_eq!(
+        ports.step_epoch(request(before, to, 1)).unwrap(),
+        Outcome::Refused(Refusal::Fenced)
+    );
+    assert_eq!(history(&ports), before);
+    drop(ports);
+    // Full validation accepts the fenced store at its unstepped lineage
+    // (startup may append its own lifecycle receipt).
+    let reopened = open_operational(RedbStore::open(&path).expect("reopen fenced store"));
+    assert!(history(&reopened).lineage() == before.lineage());
+    assert!(
+        reopened
+            .read_replication_primary_admission()
+            .unwrap()
+            .fence()
+            .is_some()
+    );
+}

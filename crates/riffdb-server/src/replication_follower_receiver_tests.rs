@@ -823,5 +823,59 @@ async fn dropping_follower_worker_requests_stop_and_preserves_drain_custody() {
     drop(drained);
 }
 
+/// ADR-0403 decision 6: once an applied step raises the published lineage,
+/// the receiver's vote fence reads the stepped epoch, so a vote for it admits
+/// the member again. A lineage of another incarnation or a lower epoch never
+/// moves it.
+// req: CPC-006, CPC-027
+#[tokio::test]
+async fn a_receiver_follows_an_applied_step_but_never_another_lineage() {
+    let (fixture, build) = fixture().await;
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    let lineage = receiver.lineage;
+    let epoch = lineage.leadership_epoch();
+    let stepped = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        epoch.checked_next().unwrap(),
+        lineage.catalog_digest(),
+    )
+    .unwrap();
+    let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+    vote.publish(stepped.leadership_epoch());
+    receiver.set_control_vote(Some(Arc::clone(&vote)));
+    assert!(
+        !receiver.vote_admits_lineage(),
+        "the vote is above the lineage"
+    );
+
+    let other_incarnation = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        lineage.database_id(),
+        lineage.history_incarnation() + 1,
+        stepped.leadership_epoch().checked_next().unwrap(),
+        lineage.catalog_digest(),
+    )
+    .unwrap();
+    receiver.follow_applied_lineage(other_incarnation);
+    assert!(
+        receiver.lineage == lineage,
+        "another incarnation is not followed"
+    );
+
+    receiver.follow_applied_lineage(stepped);
+    assert!(receiver.lineage == stepped);
+    assert!(
+        receiver.vote_admits_lineage(),
+        "the stepped epoch meets the vote"
+    );
+
+    receiver.follow_applied_lineage(lineage);
+    assert!(receiver.lineage == stepped, "the lineage never moves down");
+    receiver.close().await.unwrap();
+}
+
 #[path = "replication_follower_drain_tests.rs"]
 mod drain;
