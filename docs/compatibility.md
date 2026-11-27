@@ -199,11 +199,11 @@ Rows in an encoding this release does not read are refused, never rewritten:
 - A `.sagalog` file beside the store refuses startup with `RDB-LOG-0004`
   class `IncompatibleFormat` and remedy `create_new_database`.
 
-In each case the store's logical content and format markers are unchanged. A
-matching clean lifecycle record is eligible only under this release's registry
-digest. Downgrade remains unsupported.
+In each case the store's logical content and format markers are unchanged.
+Downgrade remains unsupported.
 
-Clean-close compatibility is exact rather than best effort:
+A matching clean lifecycle record is eligible only under this release's
+registry digest. Clean-close compatibility is exact rather than best effort:
 
 | Offline operation | Certificate bytes | Next startup decision |
 |---|---|---|

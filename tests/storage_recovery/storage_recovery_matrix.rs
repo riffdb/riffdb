@@ -3500,7 +3500,6 @@ fn hardened_profile_rejects_deferred_command_epochs() {
     );
 }
 
-// req: STO-022
 /// Under this release's marker pair no release writes another record
 /// registry, so a store whose registry digest is not current is corrupt, never
 /// another release's format (that typed refusal belongs to the marker
@@ -3558,6 +3557,7 @@ fn a_mismatched_record_registry_under_current_markers_is_corrupt_data() {
 /// ADR-0399: before 1.0 no index row is migrated at open. A store holding a
 /// legacy V1 index row is refused with the typed incompatible-format error on
 /// every open, and the refusal changes no byte, so retrying is idempotent.
+// req: STO-022
 #[test]
 fn a_v1_index_row_is_refused_on_every_open_without_mutation() {
     let path = TestDatabasePath::new("v1-index-refusal");
