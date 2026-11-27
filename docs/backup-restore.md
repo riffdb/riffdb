@@ -112,6 +112,15 @@ what the server has made durable. After a node restart, a status can therefore
 report an earlier phase than one seen before the restart. The operation resumes
 from its durable receipt, and its status moves forward again from there.
 
+Once `backup operation` reports a terminal phase, the next start is admitted
+without a retry. Repeating the same operation ID (the same `backup create`,
+`backup restore`, `backup retire` or storage scrub) is answered from the
+published receipt, as `TERMINAL` or `ALREADY_ACCEPTED`, without waiting for
+the task that wrote it. A new start sent while that task is still finishing
+its last receipt write waits for it, for at most 2 seconds, and is then
+admitted; past that limit it returns the retryable `StorageUnavailable`. A
+start never waits for a task whose receipt is not yet terminal.
+
 ## Remote container disaster drill
 
 The release Compose topology can exercise total database-volume loss through

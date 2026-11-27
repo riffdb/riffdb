@@ -87,6 +87,7 @@ pub(crate) struct SharedMaintenanceStorage {
     slot: Arc<RwLock<SourceOfflineStorageSlotV1>>,
     online_receipt_lock: Arc<Mutex<()>>,
     receipts: MaintenanceReceiptReader,
+    online_task: Arc<terminal_release::OnlineTaskHolder>,
 }
 
 impl SharedMaintenanceStorage {
@@ -132,6 +133,22 @@ impl SharedMaintenanceStorage {
         self.slot.try_write()
     }
 
+    /// Takes the slot write for one online backup, scrub or restore
+    /// preparation, recorded as held by `operation` until the guard drops, so
+    /// a start that finds the task's receipt terminal waits for its release
+    /// (ADR-0389 Amendment 2).
+    pub(crate) fn write_for_online_task(
+        &self,
+        operation: OfflineMaintenanceOperationId,
+    ) -> Result<terminal_release::OnlineTaskSlotGuard<'_>, ()> {
+        let slot = self.slot.write().map_err(|_| ())?;
+        Ok(terminal_release::OnlineTaskSlotGuard::new(
+            slot,
+            &self.online_task,
+            operation,
+        ))
+    }
+
     /// Serializes read-compare-write-rename updates to online migration
     /// receipts (`F-143`) without blocking concurrent read-only observers.
     /// Always acquire BEFORE `read()` / `try_read()`.
@@ -152,6 +169,8 @@ impl SharedMaintenanceStorage {
 
 #[path = "maintenance_status.rs"]
 mod status;
+#[path = "maintenance_terminal_release.rs"]
+mod terminal_release;
 pub(crate) use status::InstallationMigrationReceiptReader;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,6 +275,7 @@ pub(crate) fn shared_maintenance_storage(
         slot: Arc::new(RwLock::new(SourceOfflineStorageSlotV1::new(storage))),
         online_receipt_lock: Arc::new(Mutex::new(())),
         receipts,
+        online_task: Arc::new(terminal_release::OnlineTaskHolder::default()),
     }
 }
 
@@ -723,11 +743,8 @@ impl fmt::Debug for MaintenanceController {
 }
 
 struct ServerOfflineMaintenanceCoordinator {
-    start: BlockingPortExecutor<
-        AuthorizedOfflineMaintenanceStart,
-        OfflineMaintenanceStartResult,
-        OfflineMaintenanceStartPortError,
-    >,
+    start: terminal_release::StartAttemptExecutor,
+    storage: SharedMaintenanceStorage,
     observation: BlockingPortExecutor<
         AuthorizedOfflineMaintenanceObservation,
         Option<OfflineMaintenanceOperationObservation>,
@@ -909,10 +926,16 @@ impl fmt::Debug for ServerRecoveryOfflineMaintenanceCoordinator {
 impl ServerOfflineMaintenanceCoordinator {
     fn new(controller: MaintenanceController, driver: &BlockingPortDriver) -> Self {
         let observation_controller = controller.clone();
-        let start = driver.executor(move |request| admit_start(&controller, request));
+        let storage = controller.storage.clone();
+        let start =
+            driver.executor(move |attempt| terminal_release::attempt_start(&controller, attempt));
         let observation = driver
             .executor(move |request| status::observe_receipt(&observation_controller, request));
-        Self { start, observation }
+        Self {
+            start,
+            storage,
+            observation,
+        }
     }
 }
 
@@ -921,7 +944,14 @@ impl OfflineMaintenanceCoordinatorPort for ServerOfflineMaintenanceCoordinator {
         &self,
         control: &RequestControl,
     ) -> PortFuture<'_, OfflineMaintenanceStartPermit, PortAdmissionError> {
-        let reservation = self.start.reserve(control);
+        let reservation = self.start.reserve(control).map(|first| {
+            terminal_release::TerminalReleaseStartPermit {
+                first,
+                executor: self.start.clone(),
+                storage: self.storage.clone(),
+            }
+            .boxed()
+        });
         Box::pin(async move { reservation })
     }
 
@@ -2120,6 +2150,14 @@ fn admit_start(
     };
     let mut prepared = prepare_start(request)?;
     let operation_id = prepared.receipt.operation_id();
+    // ADR-0389 Amendment 2: a repeat is answered from its published receipt
+    // before the slot is consulted.
+    if let Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Maintenance(existing)) =
+        terminal_release::published_for_repeat(controller, operation_id)
+        && let Some(answer) = answer_repeat(controller, &prepared.receipt, &existing)
+    {
+        return answer;
+    }
     let mut storage_slot = lock_start_storage(controller, operation_id)?;
     let mut storage = storage_slot
         .ordinary_mut()
@@ -2179,6 +2217,33 @@ fn admit_retire_start(
     );
     ensure_exact_proof(&authorization, &policy_request)?;
     let operation_id = request.operation_id();
+    // ADR-0389 Amendment 2: a repeat is answered from its published receipt
+    // before the slot is consulted.
+    match terminal_release::published_for_repeat(controller, operation_id) {
+        Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Maintenance(_)) => {
+            return Err(OfflineMaintenanceStartPortError::InputMismatch);
+        }
+        Some(riffdb_storage_redb::OfflineMaintenanceReceiptReadV1::Retire(existing)) => {
+            if existing.backup_name() != request.backup_name()
+                || existing.input_hash() != request.input_hash()
+            {
+                return Err(OfflineMaintenanceStartPortError::InputMismatch);
+            }
+            if existing.current_phase().is_terminal() {
+                return retire_start_result(
+                    OfflineMaintenanceStartDisposition::Terminal,
+                    &existing,
+                );
+            }
+            if controller.lifecycle.is_active_operation(operation_id) {
+                return retire_start_result(
+                    OfflineMaintenanceStartDisposition::AlreadyAccepted,
+                    &existing,
+                );
+            }
+        }
+        _ => {}
+    }
     let mut storage_slot = lock_start_storage(controller, operation_id)?;
     let mut storage = storage_slot
         .ordinary_mut()
@@ -2499,6 +2564,40 @@ fn resolve_existing(
     let PreparedStart {
         receipt, trigger, ..
     } = prepared;
+    check_repeat_matches(&receipt, &existing)?;
+    if existing.current_phase().is_terminal() {
+        drop(trigger);
+        return start_result(OfflineMaintenanceStartDisposition::Terminal, &existing);
+    }
+
+    match controller
+        .lifecycle
+        .claim_nonterminal_receipt(existing.operation_id())
+        .map_err(|_| OfflineMaintenanceStartPortError::Integrity)?
+    {
+        MaintenanceReceiptClaim::AlreadyActive => {
+            drop(trigger);
+            start_result(
+                OfflineMaintenanceStartDisposition::AlreadyAccepted,
+                &existing,
+            )
+        }
+        MaintenanceReceiptClaim::Reacquired => enqueue_claimed(
+            controller,
+            storage,
+            existing,
+            trigger,
+            OfflineMaintenanceStartDisposition::AlreadyAccepted,
+        ),
+    }
+}
+
+/// Whether an existing V1 receipt answers this exact start: the same operation,
+/// kind, backup, input and source database.
+fn check_repeat_matches(
+    receipt: &OfflineMaintenanceReceiptV1,
+    existing: &OfflineMaintenanceReceiptV1,
+) -> Result<(), OfflineMaintenanceStartPortError> {
     if existing.operation_id() != receipt.operation_id() {
         return Err(OfflineMaintenanceStartPortError::Integrity);
     }
@@ -2530,31 +2629,36 @@ fn resolve_existing(
         (OfflineMaintenanceOperationKind::RestoreBackup, None, Some(_)) => {}
         _ => return Err(OfflineMaintenanceStartPortError::Integrity),
     }
-    if existing.current_phase().is_terminal() {
-        drop(trigger);
-        return start_result(OfflineMaintenanceStartDisposition::Terminal, &existing);
-    }
+    Ok(())
+}
 
-    match controller
+/// Answers a repeated create or restore from its published receipt, without
+/// the slot (ADR-0389 Amendment 2): a terminal receipt as `TERMINAL`, the
+/// operation this process is driving as `ALREADY_ACCEPTED`. `None` leaves a
+/// nonterminal receipt that must be reclaimed to the slot path.
+fn answer_repeat(
+    controller: &MaintenanceController,
+    receipt: &OfflineMaintenanceReceiptV1,
+    existing: &OfflineMaintenanceReceiptV1,
+) -> Option<Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError>> {
+    if let Err(failure) = check_repeat_matches(receipt, existing) {
+        return Some(Err(failure));
+    }
+    if existing.current_phase().is_terminal() {
+        return Some(start_result(
+            OfflineMaintenanceStartDisposition::Terminal,
+            existing,
+        ));
+    }
+    controller
         .lifecycle
-        .claim_nonterminal_receipt(existing.operation_id())
-        .map_err(|_| OfflineMaintenanceStartPortError::Integrity)?
-    {
-        MaintenanceReceiptClaim::AlreadyActive => {
-            drop(trigger);
+        .is_active_operation(existing.operation_id())
+        .then(|| {
             start_result(
                 OfflineMaintenanceStartDisposition::AlreadyAccepted,
-                &existing,
+                existing,
             )
-        }
-        MaintenanceReceiptClaim::Reacquired => enqueue_claimed(
-            controller,
-            storage,
-            existing,
-            trigger,
-            OfflineMaintenanceStartDisposition::AlreadyAccepted,
-        ),
-    }
+        })
 }
 
 pub(crate) fn start_result(
@@ -3230,6 +3334,69 @@ mod tests {
             .reconcile_online_migration_after_reopen(&shared_ports, &build)
             .expect_err("reconcile must take the online receipt lock");
         assert_eq!(error.kind(), StorageErrorKind::Unavailable);
+    }
+
+    // A start waits only for an online task whose own receipt is already
+    // terminal, and only until that task releases the slot; the slot is free
+    // when the waiter wakes. While the receipt is not terminal, no start waits
+    // (ADR-0389 Amendment 2).
+    #[test]
+    fn only_a_finished_online_task_is_waited_for_and_its_release_frees_the_slot() {
+        let lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (_directory, controller, _receiver) = controller(lifecycle);
+        let mut receipt = prepared_create(31).receipt;
+        let operation = receipt.operation_id();
+        let storage = controller.storage.clone();
+        let mut held = storage
+            .write_for_online_task(operation)
+            .expect("online task slot");
+        {
+            let mut owner = held.ordinary_mut().expect("installed owner");
+            assert_eq!(
+                owner
+                    .create_or_read_receipt(&receipt)
+                    .expect("persist accepted receipt"),
+                OfflineMaintenanceReceiptCreateResultV1::Created
+            );
+        }
+        assert_eq!(
+            controller.storage.finished_online_task(),
+            None,
+            "a holder whose receipt is not terminal is never waited for"
+        );
+        receipt
+            .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            ))
+            .expect("fail the receipt");
+        held.ordinary_mut()
+            .expect("installed owner")
+            .replace_receipt(&receipt)
+            .expect("publish the terminal receipt");
+        assert_eq!(controller.storage.finished_online_task(), Some(operation));
+        assert!(
+            !controller
+                .storage
+                .online_task
+                .await_release(operation, Duration::from_millis(1)),
+            "the wait is bounded while the task still holds the slot"
+        );
+
+        let waiting = controller.storage.clone();
+        let (started, started_signal) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started.send(()).expect("signal waiting");
+            let released = waiting
+                .online_task
+                .await_release(operation, terminal_release::TERMINAL_RELEASE_WAIT);
+            (released, waiting.try_write().is_ok())
+        });
+        started_signal.recv().expect("waiter started");
+        drop(held);
+        let (released, slot_free) = waiter.join().expect("waiter");
+        assert!(released, "the release wakes the waiting start");
+        assert!(slot_free, "the slot is free when the waiting start wakes");
+        assert_eq!(controller.storage.finished_online_task(), None);
     }
 
     // A status read of an operation ID that a start publishes while the read

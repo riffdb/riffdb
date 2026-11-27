@@ -188,6 +188,10 @@ pub(crate) fn run_online(
             &mut receipt,
             OfflineMaintenanceReceiptPhaseV1::Succeeded,
         )?;
+        #[cfg(feature = "test-fixtures")]
+        crate::maintenance_status_probe::observe(
+            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineScrubTerminalReceipt,
+        );
         lifecycle
             .finish_ready(operation_id)
             .map_err(|_| DriverFault::Lifecycle)?;

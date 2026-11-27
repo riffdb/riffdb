@@ -22,6 +22,32 @@ pub(super) fn admit(
         &authorization,
         &OfflineMaintenanceAuthorizationRequest::storage_scrub(id),
     )?;
+    // ADR-0389 Amendment 2: a repeat is answered from its published receipt
+    // before the slot is consulted.
+    {
+        use riffdb_storage_redb::OfflineMaintenanceReceiptReadV1 as Found;
+        match terminal_release::published_for_repeat(controller, id) {
+            // Decision 7: reusing an identity for another kind is the stable mismatch.
+            Some(Found::Maintenance(_) | Found::Retire(_) | Found::Archive(_)) => {
+                return Err(OfflineMaintenanceStartPortError::InputMismatch);
+            }
+            Some(Found::Scrub(receipt)) => {
+                if receipt.operation_id() != id || receipt.input_hash() != request.input_hash() {
+                    return Err(OfflineMaintenanceStartPortError::InputMismatch);
+                }
+                if receipt.current_phase().is_terminal() {
+                    return start_result(OfflineMaintenanceStartDisposition::Terminal, &receipt);
+                }
+                if controller.lifecycle.is_active_operation(id) {
+                    return start_result(
+                        OfflineMaintenanceStartDisposition::AlreadyAccepted,
+                        &receipt,
+                    );
+                }
+            }
+            None => {}
+        }
+    }
     let mut storage_slot = lock_start_storage(controller, id)?;
     let mut storage = storage_slot
         .ordinary_mut()

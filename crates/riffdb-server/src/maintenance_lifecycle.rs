@@ -109,6 +109,19 @@ impl MaintenanceLifecycle {
         state.stage == MaintenanceLifecycleStage::Ready || state.online_admission_open
     }
 
+    /// Whether `operation_id` is the operation this process is driving now:
+    /// the read-only form of [`Self::claim_nonterminal_receipt`]'s
+    /// `AlreadyActive`, for answering a repeat without claiming anything.
+    pub(crate) fn is_active_operation(&self, operation_id: OfflineMaintenanceOperationId) -> bool {
+        let state = self.lock();
+        matches!(
+            state.stage,
+            MaintenanceLifecycleStage::Draining
+                | MaintenanceLifecycleStage::Offline
+                | MaintenanceLifecycleStage::Validating
+        ) && state.operation_id == Some(operation_id)
+    }
+
     pub(crate) fn maintenance_start_available(&self) -> bool {
         self.stage() == MaintenanceLifecycleStage::Ready
     }

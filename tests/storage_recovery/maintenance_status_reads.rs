@@ -244,6 +244,13 @@ struct HeldBackup {
 
 impl HeldBackup {
     async fn start(label: &str, seed: u8) -> Self {
+        Self::start_with(label, seed, false).await
+    }
+
+    /// As [`Self::start`]; with `terminal_holds`, the daemon also holds an
+    /// online backup and an online scrub just after renaming its terminal
+    /// receipt, once each, until released.
+    async fn start_with(label: &str, seed: u8, terminal_holds: bool) -> Self {
         let fixture = ClusterFixture::new(label);
         let hold_dir = fixture.root.path().join("status-holds");
         let cutover_dir = fixture.root.path().join("cutover-barriers");
@@ -253,10 +260,11 @@ impl HeldBackup {
         fixture.stop(&mut boot);
         let (_lineage, admin) = fixture.seed_primary_bootstrap();
         let hold = hold_dir.to_str().expect("hold dir path").to_owned();
-        let primary = fixture.start_cutover_fixture(
-            &cutover_dir,
-            &[("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR", hold.as_str())],
-        );
+        let mut env = vec![("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR", hold.as_str())];
+        if terminal_holds {
+            env.push(("RIFFDB_MAINTENANCE_TERMINAL_HOLDS", "1"));
+        }
+        let primary = fixture.start_cutover_fixture(&cutover_dir, &env);
         let mut client = fixture.client("primary").await;
         deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
         let (parent, candidate, artifacts) = gate_a_artifacts();
@@ -411,6 +419,176 @@ async fn offline_maintenance_observation_reports_the_published_receipt_not_a_cac
         );
     }
     held.release_and_finish().await;
+}
+
+const START_AWAITING: &str = "reached.StartAwaitingTerminalRelease";
+
+/// Polls `operation` until it reports `Succeeded`. With `route_change`, the
+/// refusals of a node replacing its route (an online restore's cutover:
+/// `StorageUnavailable` or a details-free transport refusal) are passed over;
+/// otherwise, and for any other refusal, a refused read fails the test.
+async fn wait_for_succeeded(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    operation: &[u8],
+    route_change: bool,
+) -> v1::OfflineMaintenanceOperation {
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the operation never reported Succeeded"
+        );
+        match maintenance_status(client, meta, operation).await {
+            Ok(Some(observed)) => {
+                assert_ne!(
+                    observed.phase,
+                    v1::OfflineMaintenancePhase::FailedClosed as i32,
+                    "the operation failed closed"
+                );
+                if observed.phase == v1::OfflineMaintenancePhase::Succeeded as i32 {
+                    return observed;
+                }
+            }
+            Ok(None) => panic!("a started operation has a published receipt"),
+            Err(Some(PublicErrorKind::StorageUnavailable) | None) if route_change => {}
+            Err(other) => panic!("status read refused with {other:?}"),
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+fn create_backup(operation: &[u8], name: &str) -> v1::CreateOfflineBackupRequest {
+    v1::CreateOfflineBackupRequest {
+        request_id: next_request_id(),
+        operation_id: operation.to_vec(),
+        backup_name: name.into(),
+    }
+}
+
+fn start_scrub(operation: &[u8]) -> v1::StartOfflineStorageScrubRequest {
+    v1::StartOfflineStorageScrubRequest {
+        request_id: next_request_id(),
+        operation_id: operation.to_vec(),
+    }
+}
+
+fn restore_backup(operation: &[u8], name: &str) -> v1::RestoreOfflineBackupRequest {
+    v1::RestoreOfflineBackupRequest {
+        request_id: next_request_id(),
+        operation_id: operation.to_vec(),
+        backup_name: name.into(),
+        replacement_confirmation:
+            v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget as i32,
+    }
+}
+
+/// Drives a start sent while the previous task still holds the slot after
+/// renaming its terminal receipt: the start must wait for that task's
+/// release instead of failing. The task is released only once the daemon
+/// reports the start waiting, so a start that refuses instead completes
+/// first and fails here.
+async fn admitted_after_release<T>(
+    hold_dir: &Path,
+    release: &str,
+    start: impl std::future::Future<Output = Result<T, riffdb_client_rust::ClientError>>,
+) -> T {
+    let mut start = std::pin::pin!(start);
+    tokio::select! {
+        result = &mut start => panic!(
+            "a start sent after a terminal status returned before the finished task released: {:?}",
+            result.err().map(|error| error.public_error().map(|public| public.kind()))
+        ),
+        () = wait_for_barrier_file(hold_dir, START_AWAITING) => {}
+    }
+    fs::remove_file(hold_dir.join(START_AWAITING)).expect("consume the waiting marker");
+    release_barrier_file(hold_dir, release);
+    start
+        .await
+        .expect("a start after a terminal status is admitted without a retry")
+}
+
+// After an online backup, scrub and restore each reports a terminal phase,
+// an immediate start of a new operation is admitted and a repeat of the
+// finished operation is answered from its receipt, each on its first attempt.
+// The backup and the scrub are held just after renaming their terminal
+// receipt, so the status, the repeat and the new start all land while the
+// finished task still holds the maintenance slot (ADR-0389 Amendment 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_after_a_terminal_status_is_admitted() {
+    use v1::OfflineMaintenanceStartDisposition as Disposition;
+    let mut held = HeldBackup::start_with("start-after-terminal", 0x51, true).await;
+    let hold_dir = held.hold_dir.clone();
+    // Only the terminal receipts are held in this test.
+    release_barrier_file(&hold_dir, BACKUP_RELEASE);
+    let admin = held.admin.clone();
+    let backup = next_request_id();
+    let scrub = next_request_id();
+    let restore = next_request_id();
+    let second_backup = next_request_id();
+    let backup_name = "terminal-release-backup";
+
+    let started = held
+        .client
+        .create_offline_backup(create_backup(&backup, backup_name), &admin)
+        .await
+        .expect("online backup accepted");
+    assert_eq!(started.disposition, Disposition::Accepted as i32);
+    wait_for_barrier_file(&hold_dir, "reached.OnlineBackupTerminalReceipt").await;
+    let finished = wait_for_succeeded(&mut held.client, &admin, &backup, false).await;
+    let repeat = held
+        .client
+        .create_offline_backup(create_backup(&backup, backup_name), &admin)
+        .await
+        .expect("a repeated backup is answered from its receipt while the task holds the slot");
+    assert_eq!(repeat.disposition, Disposition::Terminal as i32);
+    assert_eq!(repeat.operation.as_ref(), Some(&finished));
+    let mut scrub_client = held.fixture.client("primary").await;
+    let scrub_started = admitted_after_release(
+        &hold_dir,
+        "release.OnlineBackupTerminalReceipt",
+        scrub_client.start_offline_storage_scrub(start_scrub(&scrub), &admin),
+    )
+    .await;
+    assert_eq!(scrub_started.disposition, Disposition::Accepted as i32);
+
+    wait_for_barrier_file(&hold_dir, "reached.OnlineScrubTerminalReceipt").await;
+    let finished = wait_for_succeeded(&mut held.client, &admin, &scrub, false).await;
+    let repeat = held
+        .client
+        .start_offline_storage_scrub(start_scrub(&scrub), &admin)
+        .await
+        .expect("a repeated scrub is answered from its receipt while the task holds the slot");
+    assert_eq!(repeat.disposition, Disposition::Terminal as i32);
+    assert_eq!(repeat.operation.as_ref(), Some(&finished));
+    let mut restore_client = held.fixture.client("primary").await;
+    let restore_started = admitted_after_release(
+        &hold_dir,
+        "release.OnlineScrubTerminalReceipt",
+        restore_client.restore_offline_backup(restore_backup(&restore, backup_name), &admin),
+    )
+    .await;
+    assert_eq!(restore_started.disposition, Disposition::Accepted as i32);
+
+    let finished = wait_for_succeeded(&mut restore_client, &admin, &restore, true).await;
+    let repeat = restore_client
+        .restore_offline_backup(restore_backup(&restore, backup_name), &admin)
+        .await
+        .expect("a repeated restore is answered from its receipt");
+    assert_eq!(repeat.disposition, Disposition::Terminal as i32);
+    assert_eq!(repeat.operation.as_ref(), Some(&finished));
+    let next = restore_client
+        .create_offline_backup(
+            create_backup(&second_backup, "after-restore-backup"),
+            &admin,
+        )
+        .await
+        .expect("a start after a restore reports Succeeded is admitted");
+    assert_eq!(next.disposition, Disposition::Accepted as i32);
+    wait_for_succeeded(&mut restore_client, &admin, &second_backup, false).await;
+    drop(scrub_client);
+    drop(restore_client);
+    held.stop();
 }
 
 // A latest-migration status poll is a read. It must never remove the

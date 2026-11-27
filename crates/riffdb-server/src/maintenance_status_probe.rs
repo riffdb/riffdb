@@ -13,6 +13,16 @@ pub enum MaintenanceStatusTestPoint {
     /// A promotion holds the slot inside its cutover, after the cutover is
     /// applied and before the promoted startup reconciles.
     PromotionCutover,
+    /// An online backup holds the slot after renaming its terminal receipt
+    /// into place, before its lifecycle transition and release.
+    OnlineBackupTerminalReceipt,
+    /// An online scrub holds the slot after renaming its terminal receipt
+    /// into place, before its lifecycle transition and release.
+    OnlineScrubTerminalReceipt,
+    /// A start found the slot held by a task whose receipt is terminal and
+    /// begins waiting for its release (ADR-0389 Amendment 2). Observed on the
+    /// waiting blocking task; an observer must not block it.
+    StartAwaitingTerminalRelease,
 }
 
 type Probe = dyn Fn(MaintenanceStatusTestPoint) + Send + Sync;

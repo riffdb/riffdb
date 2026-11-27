@@ -1268,6 +1268,10 @@ pub(crate) fn run_online_create_backup(
                 OfflineMaintenanceReceiptPhaseV1::Succeeded,
             )?;
         }
+        #[cfg(feature = "test-fixtures")]
+        crate::maintenance_status_probe::observe(
+            crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineBackupTerminalReceipt,
+        );
         lifecycle
             .finish_ready(operation_id)
             .map_err(|_| DriverFault::Lifecycle)?;

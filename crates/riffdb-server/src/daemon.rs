@@ -2729,7 +2729,7 @@ async fn run_multi_database_server(
                                             let op_id = request.operation_id();
                                             let res = tokio::task::spawn_blocking(move || {
                                                 let mut slot = storage
-                                                    .write()
+                                                    .write_for_online_task(op_id)
                                                     .map_err(|_| DaemonError::MaintenanceDriver)?;
                                                 let mut maint = slot
                                                     .ordinary_mut()
@@ -2751,7 +2751,7 @@ async fn run_multi_database_server(
                                                 let prepared =
                                                     GenerationInputs::load(&config_clone)?;
                                                 let mut slot = storage
-                                                    .write()
+                                                    .write_for_online_task(op_id)
                                                     .map_err(|_| DaemonError::MaintenanceDriver)?;
                                                 let mut maint = slot
                                                     .ordinary_mut()
@@ -3373,7 +3373,7 @@ async fn replace_multi_database_generation(
         let maintenance_lifecycle = Arc::clone(&generation.maintenance_lifecycle);
         tokio::task::spawn_blocking(move || {
             let mut storage_slot = storage
-                .write()
+                .write_for_online_task(operation_id)
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
             let mut storage = storage_slot
                 .ordinary_mut()
@@ -3409,7 +3409,7 @@ async fn replace_multi_database_generation(
         let maintenance_lifecycle = Arc::clone(&generation.maintenance_lifecycle);
         let scrub_clean = tokio::task::spawn_blocking(move || {
             let mut storage_slot = storage
-                .write()
+                .write_for_online_task(operation_id)
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
             let mut storage = storage_slot
                 .ordinary_mut()
@@ -3478,7 +3478,7 @@ async fn replace_multi_database_generation(
         let stage_outcome = tokio::task::spawn_blocking(move || {
             let recovery = MaintenanceRecoveryController::disabled();
             let mut storage_slot = storage
-                .write()
+                .write_for_online_task(operation_id)
                 .map_err(|_| DaemonError::MaintenanceDriver)?;
             let mut storage = storage_slot
                 .ordinary_mut()
@@ -5119,7 +5119,7 @@ async fn supervise_ready_process(
                         let lifecycle = Arc::clone(maintenance_lifecycle);
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let mut storage_slot =
-                                storage.write().map_err(|_| DaemonError::MaintenanceDriver)?;
+                                storage.write_for_online_task(operation_id).map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
                                 .ordinary_mut()
                                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -5151,7 +5151,7 @@ async fn supervise_ready_process(
                         let lifecycle = Arc::clone(maintenance_lifecycle);
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let mut storage_slot =
-                                storage.write().map_err(|_| DaemonError::MaintenanceDriver)?;
+                                storage.write_for_online_task(operation_id).map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
                                 .ordinary_mut()
                                 .map_err(|_| DaemonError::MaintenanceDriver)?;
@@ -5198,7 +5198,7 @@ async fn supervise_ready_process(
                         online_maintenance_task = Some(tokio::task::spawn_blocking(move || {
                             let recovery = MaintenanceRecoveryController::disabled();
                             let mut storage_slot =
-                                storage.write().map_err(|_| DaemonError::MaintenanceDriver)?;
+                                storage.write_for_online_task(operation_id).map_err(|_| DaemonError::MaintenanceDriver)?;
                             let mut storage = storage_slot
                                 .ordinary_mut()
                                 .map_err(|_| DaemonError::MaintenanceDriver)?;

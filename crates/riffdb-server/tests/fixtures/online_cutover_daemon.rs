@@ -133,11 +133,17 @@ fn main() -> std::process::ExitCode {
         }));
     }
 
-    // Holds an online backup inside its artifact build, or a promotion inside
-    // its cutover, the first time each is reached, until released (ADR-0389).
+    // Holds an online backup inside its artifact build, a promotion inside its
+    // cutover, or an online backup or scrub just after its terminal receipt,
+    // the first time each is reached, until released (ADR-0389).
     if let Some(dir) = std::env::var_os("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR").map(PathBuf::from) {
         let backup_held = AtomicBool::new(false);
         let promotion_held = AtomicBool::new(false);
+        // The terminal-receipt holds are armed only on request, so a test
+        // that holds nothing after the terminal rename lets the task finish.
+        let terminal_holds = std::env::var_os("RIFFDB_MAINTENANCE_TERMINAL_HOLDS").is_some();
+        let backup_terminal_held = AtomicBool::new(!terminal_holds);
+        let scrub_terminal_held = AtomicBool::new(!terminal_holds);
         assert!(install_maintenance_status_probe(move |point| {
             let (held, name) = match point {
                 MaintenanceStatusTestPoint::OnlineBackupArtifactBuild => {
@@ -145,6 +151,17 @@ fn main() -> std::process::ExitCode {
                 }
                 MaintenanceStatusTestPoint::PromotionCutover => {
                     (&promotion_held, "PromotionCutover")
+                }
+                MaintenanceStatusTestPoint::OnlineBackupTerminalReceipt => {
+                    (&backup_terminal_held, "OnlineBackupTerminalReceipt")
+                }
+                MaintenanceStatusTestPoint::OnlineScrubTerminalReceipt => {
+                    (&scrub_terminal_held, "OnlineScrubTerminalReceipt")
+                }
+                // Reported every time, never held: the start is waiting.
+                MaintenanceStatusTestPoint::StartAwaitingTerminalRelease => {
+                    write_marker(&dir, "reached.StartAwaitingTerminalRelease");
+                    return;
                 }
             };
             if !held.swap(true, Ordering::AcqRel) {

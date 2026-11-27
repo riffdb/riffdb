@@ -174,6 +174,23 @@ impl BlockingPortDriverInner {
         })
     }
 
+    fn try_reserve_continuation(self: &Arc<Self>) -> Result<Reservation, PortAdmissionError> {
+        if !self.routing.is_routing_allowed() {
+            return Err(PortAdmissionError::Stopped);
+        }
+        self.ensure_accepting()?;
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_owned()
+            .map_err(|_| PortAdmissionError::Unavailable)?;
+        if !self.is_accepting() {
+            drop(permit);
+            return Err(PortAdmissionError::Stopped);
+        }
+        Ok(Reservation {
+            permit: Some(permit),
+        })
+    }
+
     async fn reserve_async(
         self: &Arc<Self>,
         control: &RequestControl,
@@ -608,6 +625,23 @@ where
         control: &RequestControl,
     ) -> Result<BoxPortCapacityPermit<Request, Response, Failure>, PortAdmissionError> {
         let reservation = self.inner.try_reserve(control)?;
+        Ok(Box::new(BlockingPortPermit {
+            inner: Arc::clone(&self.inner),
+            inline_fast_path: self.inline_fast_path.as_ref().map(Arc::clone),
+            operation: Arc::clone(&self.operation),
+            reservation,
+        }))
+    }
+
+    /// Reserves one permit, without waiting, for the continuation of a request
+    /// whose first step already ran under a permit from [`Self::reserve`].
+    /// It applies the routing and accepting gates; the request's own
+    /// cancellation and deadline were checked at its first reservation, and
+    /// the caller checks that its receipt is still awaited.
+    pub(crate) fn reserve_continuation(
+        &self,
+    ) -> Result<BoxPortCapacityPermit<Request, Response, Failure>, PortAdmissionError> {
+        let reservation = self.inner.try_reserve_continuation()?;
         Ok(Box::new(BlockingPortPermit {
             inner: Arc::clone(&self.inner),
             inline_fast_path: self.inline_fast_path.as_ref().map(Arc::clone),

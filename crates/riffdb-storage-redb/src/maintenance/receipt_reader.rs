@@ -193,6 +193,14 @@ impl MaintenanceReceiptReader {
         })
     }
 
+    /// Syncs the offline receipt directory, so every receipt a read has seen
+    /// renamed into place is durable. A start answering a repeat from a
+    /// published receipt calls it before it answers (ADR-0389 Amendment 2);
+    /// status reads never do. It changes no directory entry and takes no lock.
+    pub fn sync_published_receipts(&self) -> Result<(), StorageError> {
+        self.checked(|reader| reader.directories.receipts.sync())
+    }
+
     /// One pass of [`Self::read_offline_maintenance_receipt`]; `None` means a
     /// receipt seen absent by an earlier step exists now.
     fn offline_receipt_pass(
