@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# req: AFC-005, AFC-014
+"""Enforce ADR-0399 decisions 6 to 8: no release before 1.0 upgrades a store.
+
+The repository must hold none of the machinery ADR-0399 removes:
+
+  1. no `riffdbd --convert-storage` argument, host or remedy naming it;
+  2. no `riffdb storage upgrade` (with or without `--online`) and no
+     `riffdb server upgrade-check` command, adapter or fixture;
+  3. no `OnlineCompatibleAdvance`, `OnlineEpochUpgrade` or `OfflineInPlace`
+     action, an empty `RELEASE_EDGES` table and a release-pair fixture with no
+     edge;
+  4. no catalog V2 reader of the conversion (predecessor validation, intake,
+     marker raise, cut, saga row conversion, open-time registry migration)
+     and no pinned earlier binary or main-record allow-list.
+
+Source trees, scripts, CI configuration, fixtures and the public CLI
+reference are scanned. Decision records, SPEC, the package ledger, design
+history under docs/architecture and release notes may name the removed
+machinery as history and are not scanned.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SELF = "scripts/check-no-upgrade-path"
+
+SCANNED_PREFIXES = (
+    "crates/",
+    "tests/",
+    "scripts/",
+    "xtask/",
+    ".github/",
+    ".config/",
+    "proto/",
+    "fixtures/",
+)
+SCANNED_FILES = (
+    "Cargo.toml",
+    "docs/reference/CLI.md",
+    "docs/upgrade-removal.md",
+    "docs/compatibility.md",
+    "release/README.md",
+)
+TEXT_SUFFIXES = {
+    "",
+    ".rs",
+    ".in",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".txt",
+    ".md",
+    ".py",
+    ".rb",
+    ".sh",
+    ".proto",
+}
+
+# (rule, pattern) pairs. Each pattern names removed machinery only.
+FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("convert-storage argument", re.compile(r"convert[-_]storage|ConvertStorage")),
+    ("storage upgrade command", re.compile(r"upgrade[-_]check|UpgradeCheck")),
+    ("storage upgrade command", re.compile(r"storage upgrade|StorageUpgrade|StorageCommand::Upgrade")),
+    ("storage upgrade command", re.compile(r"\bonline_format_upgrade\b|OnlineStorageUpgrade")),
+    ("storage upgrade command", re.compile(r"RedbDurableFormatUpgrade|\bformat_upgrade(_space)?\b")),
+    ("release edge", re.compile(r"OnlineCompatibleAdvance|OnlineEpochUpgrade|OfflineInPlace")),
+    (
+        "catalog V2 reader",
+        re.compile(
+            r"\boffline_predecessor\b|\bvalidate_for_conversion\b|\bconversion_admission\b"
+            r"|\bsaga_conversion\b|\bconversion_cut\b|\bconversion_intake\b|\bconversion_marker\b"
+            r"|CatalogIndexMigrationDriver|convert_saga_row_v1_to_v2"
+        ),
+    ),
+    ("pinned earlier binary", re.compile(r"previous[-_]binaries|main[-_]record[-_]registries")),
+)
+
+
+def tracked_files(root: Path) -> list[str]:
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            check=True,
+            capture_output=True,
+        ).stdout
+        return sorted({name for name in listed.decode("utf-8", "surrogateescape").split("\0") if name})
+    except (OSError, subprocess.CalledProcessError):
+        return sorted(
+            str(path.relative_to(root))
+            for path in root.rglob("*")
+            if path.is_file() and "target" not in path.relative_to(root).parts
+        )
+
+
+def scanned(name: str) -> bool:
+    if name == SELF:
+        return False
+    if Path(name).suffix not in TEXT_SUFFIXES:
+        return False
+    return name in SCANNED_FILES or name.startswith(SCANNED_PREFIXES)
+
+
+def check(root: Path) -> list[str]:
+    errors: list[str] = []
+    for name in tracked_files(root):
+        if not scanned(name):
+            continue
+        path = root / name
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            for rule, pattern in FORBIDDEN:
+                match = pattern.search(line)
+                if match:
+                    errors.append(f"{name}:{number}: {rule} remains: {match.group(0)!r}")
+
+    pairs = root / "fixtures/compatibility/release-pairs-v1.json"
+    try:
+        document = json.loads(pairs.read_text(encoding="utf-8"))
+        if document.get("edges") != []:
+            errors.append(f"{pairs.relative_to(root)}: the release-pair table declares an edge")
+    except (OSError, ValueError, AttributeError):
+        errors.append(f"{pairs.relative_to(root)}: missing or unreadable release-pair table")
+
+    durable = root / "crates/riffdb-storage-api/src/durable_format.rs"
+    try:
+        source = durable.read_text(encoding="utf-8")
+        if not re.search(r"const RELEASE_EDGES: &\[DurableFormatReleaseEdge\] = &\[\];", source):
+            errors.append(f"{durable.relative_to(root)}: RELEASE_EDGES is not the empty table")
+    except OSError:
+        errors.append(f"{durable.relative_to(root)}: missing durable-format source")
+    return errors
+
+
+def self_test() -> None:
+    clean_durable = "const RELEASE_EDGES: &[DurableFormatReleaseEdge] = &[];\n"
+    clean_pairs = json.dumps({"edges": []})
+    planted = {
+        "convert-storage argument": ("crates/a/src/lib.rs", 'let flag = "--convert-storage";\n'),
+        "storage upgrade command": ("docs/reference/CLI.md", "riffdb server upgrade-check\n"),
+        "release edge": ("crates/b/src/lib.rs", "DurableFormatAction::OnlineCompatibleAdvance\n"),
+        "catalog V2 reader": ("tests/x.rs", "use offline_predecessor::validate_for_conversion;\n"),
+        "pinned earlier binary": (".github/workflows/ci.yml", "run: ./scripts/build-previous-binaries\n"),
+    }
+
+    def tree(directory: Path, extra: dict[str, str]) -> None:
+        files = {
+            "crates/riffdb-storage-api/src/durable_format.rs": clean_durable,
+            "fixtures/compatibility/release-pairs-v1.json": clean_pairs,
+            "docs/architecture/history.md": "riffdbd --convert-storage was removed\n",
+            "crates/c/src/lib.rs": "fn readable_format_upgrade_receipt_versions() {}\n",
+        }
+        files.update(extra)
+        for name, body in files.items():
+            target = directory / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as scratch:
+        base = Path(scratch) / "clean"
+        tree(base, {})
+        errors = check(base)
+        if errors:
+            raise SystemExit(f"self-test: a clean tree was refused: {errors}")
+
+    for rule, (name, body) in planted.items():
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch) / "planted"
+            tree(base, {name: body})
+            errors = check(base)
+            if not any(f"{rule} remains" in error for error in errors):
+                raise SystemExit(f"self-test: planted {rule} in {name} was not refused: {errors}")
+
+    with tempfile.TemporaryDirectory() as scratch:
+        base = Path(scratch) / "edge"
+        tree(base, {"fixtures/compatibility/release-pairs-v1.json": json.dumps({"edges": [{"source": "0.2.5"}]})})
+        if not any("declares an edge" in error for error in check(base)):
+            raise SystemExit("self-test: a release-pair edge was not refused")
+
+    with tempfile.TemporaryDirectory() as scratch:
+        base = Path(scratch) / "table"
+        tree(
+            base,
+            {
+                "crates/riffdb-storage-api/src/durable_format.rs": (
+                    "const RELEASE_EDGES: &[DurableFormatReleaseEdge] = &[EDGE];\n"
+                )
+            },
+        )
+        if not any("RELEASE_EDGES" in error for error in check(base)):
+            raise SystemExit("self-test: a non-empty RELEASE_EDGES was not refused")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--self-test", action="store_true", help="prove each rule refuses a planted violation")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        print("check-no-upgrade-path (self-test): every rule refuses its planted violation.")
+        return 0
+    errors = check(ROOT)
+    if errors:
+        for error in errors[:200]:
+            print(f"check-no-upgrade-path: {error}", file=sys.stderr)
+        if len(errors) > 200:
+            print(f"check-no-upgrade-path: ... and {len(errors) - 200} more", file=sys.stderr)
+        return 1
+    print("check-no-upgrade-path: no conversion, upgrade command, release edge or catalog V2 reader remains.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

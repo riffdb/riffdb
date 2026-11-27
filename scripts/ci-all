@@ -56,6 +56,10 @@ cargo machete
 ./scripts/check-dead-code-allowances --self-test
 ./scripts/check-consensus-confinement
 ./scripts/check-consensus-confinement --self-test
+# ADR-0399 decisions 6 to 8: no conversion, upgrade command, release edge or
+# catalog V2 reader remains.
+./scripts/check-no-upgrade-path
+./scripts/check-no-upgrade-path --self-test
 ./scripts/check-sdk-runtimes
 ./scripts/check-sdk-runtimes --self-test
 ./scripts/downstream-adapter-check --self-test
