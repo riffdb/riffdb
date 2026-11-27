@@ -22,8 +22,11 @@ fn primary_fence_audit_dispatch_preserves_canonical_bytes_and_sequence() {
     );
 }
 
+/// A surviving admission root over a pre-V3 registry, which this release
+/// never opens (ADR-0399), never reads as a store without recovery roots:
+/// every reader refuses or demands strict recovery, and nothing is repaired.
 #[test]
-fn v2_partial_admission_routes_to_strict_recovery_without_repairing_roots() {
+fn partial_admission_over_a_pre_v3_registry_refuses_without_repairing_roots() {
     let f = Fixture::new(5);
     for value in [
         encode_replication_primary_admission(&f.admission)
@@ -53,15 +56,21 @@ fn v2_partial_admission_routes_to_strict_recovery_without_repairing_roots() {
         let before = snapshot(&database);
         let read = database.begin_read().unwrap();
         assert!(
-            crate::changelog_v3_journal::has_recovery_roots(&read).unwrap(),
-            "surviving admission must never select legacy recovery"
+            !matches!(
+                crate::changelog_v3_journal::has_recovery_roots(&read),
+                Ok(false)
+            ),
+            "surviving admission must never read as absent roots"
         );
         assert!(
             crate::changelog_v3_journal::plan_recovery(&read, &[], DualFrontier::INITIAL).is_err()
         );
         drop(read);
         let write = database.begin_write().unwrap();
-        assert!(crate::changelog_v3_journal::has_write_recovery_roots(&write).unwrap());
+        assert!(!matches!(
+            crate::changelog_v3_journal::has_write_recovery_roots(&write),
+            Ok(false)
+        ));
         assert!(crate::changelog_v3_roots::read_checkpoint_roots_for_write(&write).is_err());
         write.abort().unwrap();
         assert_eq!(snapshot(&database), before);

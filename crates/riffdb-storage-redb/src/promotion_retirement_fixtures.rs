@@ -3,8 +3,10 @@
 //! catalog V3 store with no journal sidecar.
 //!
 //! The store must already be at a later incarnation than its first. The
-//! planted promotion is a catalog V3 promotion of this store's database in an
-//! earlier incarnation, so it is historical. Its rows enter at the tail through complete
+//! planted promotion is a catalog V3 lossless switchover of this store's
+//! database in an earlier incarnation, so it is historical. A switchover
+//! keeps its incarnation and so reserves no inheritance fact (ADR-0395
+//! decision 2). Its rows enter at the tail through complete
 //! receipts of the store's current lineage, so the retained history stays
 //! exact. Every planted retirement is a refusal case: no store built without a
 //! catalog V3 promotion (WP-968) can hold a valid retirement, since a fresh or
@@ -17,12 +19,12 @@ use riffdb_storage_api::{
     AdministrationSequenceAllocator, AuditPrincipalV1, AuthoritativeMutationV3 as Mutation,
     AuthoritativeNamespaceV1 as N, AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3,
     ChangelogAttributionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-    ChangelogTransactionSequence, PrimaryFenceSourceEvidenceV1, PromotionReceiptEvidenceV1,
-    ReplicationFollowerStateV3, ReplicationPromotionPhaseV1, ReplicationPromotionReceiptV1,
-    ReplicationPromotionRequestV1, ReplicationPromotionSelectionV1, ReplicationPromotionStepV1,
-    StorageError, StorageErrorKind, StoredPrimaryFenceAdministrationV1,
-    StoredPromotionAdministrationV1, StoredPromotionRetirementAdministrationV1,
-    StoredServiceAuditRequestIndexV1, proto_codec::*,
+    ChangelogTransactionSequence, PrimaryFenceSourceEvidenceV1,
+    PromotionIncarnationFactReferenceV1, PromotionReceiptEvidenceV1, ReplicationFollowerStateV3,
+    ReplicationPromotionPhaseV1, ReplicationPromotionReceiptV1, ReplicationPromotionRequestV1,
+    ReplicationPromotionSelectionV1, ReplicationPromotionStepV1, StorageError, StorageErrorKind,
+    StoredPrimaryFenceAdministrationV1, StoredPromotionAdministrationV1,
+    StoredPromotionRetirementAdministrationV1, StoredServiceAuditRequestIndexV1, proto_codec::*,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, CapabilityId, DualFrontier, LeadershipEpochV1,
@@ -96,14 +98,14 @@ pub fn plant_promotion_retirement_fixture(
     {
         return Err(invalid());
     }
-    // A promotion publishes at the next incarnation, one epoch up:
-    // from two incarnations back it is historical, from one back it is of a
-    // future epoch of the store's incarnation.
+    // A lossless switchover publishes at its source's incarnation, one epoch
+    // up: from two incarnations back it is historical; from the store's own
+    // incarnation it is of a future epoch of that incarnation.
     let future = plant == PromotionRetirementPlantFixture::FutureEpoch;
     let (control, encoded_control, history) = plant_control(
         &database,
         history,
-        synthetic_control(history, if future { 1 } else { 2 })?,
+        synthetic_control(history, if future { 0 } else { 2 })?,
         !future,
     )?;
     let exact = StoredPromotionRetirementAdministrationV1::for_control(
@@ -297,9 +299,12 @@ fn plant_control(
     Ok((control, encoded_control, history))
 }
 
-/// A catalog V3 promotion of this database from `back` incarnations before
-/// the store's, published in the next incarnation one epoch above the store's
-/// lineage, whose audits follow the store's administration head.
+/// A catalog V3 lossless switchover of this database from `back`
+/// incarnations before the store's, published in that incarnation one epoch
+/// above the store's lineage, whose audits follow the store's administration
+/// head. Its fact reference names that earlier incarnation's minting fact,
+/// which this store does not retain; no retained validation dereferences a
+/// historical control's reference.
 fn synthetic_control(
     history: ChangelogHistoryStateV3,
     back: u64,
@@ -355,7 +360,7 @@ fn synthetic_control(
     );
     let fence = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
         source,
-        AdministrationSequence::new(head_admin + 2).ok_or_else(invalid)?,
+        AdministrationSequence::new(head_admin).ok_or_else(invalid)?,
         Timestamp::new(1234, 0).map_err(|_| invalid())?,
         fence_id,
         RequestId::from_bytes(uuid(0x54)).map_err(|_| invalid())?,
@@ -363,22 +368,24 @@ fn synthetic_control(
         None,
         target,
         generation,
-        point(9, head_admin + 1)?,
+        point(9, head_admin - 1)?,
     )
     .map_err(|_| invalid())?;
     let anchor = point(1, 0)?;
     let evidence = PrimaryFenceSourceEvidenceV1::new(
         fence,
-        point(8, head_admin)?,
-        ChangelogHistoryStateV3::new(source, anchor, point(10, head_admin + 2)?, anchor)
+        // A switchover applies through the fence: zero RPO.
+        point(10, head_admin)?,
+        ChangelogHistoryStateV3::new(source, anchor, point(10, head_admin)?, anchor)
             .map_err(|_| invalid())?,
     )
     .map_err(|_| invalid())?;
-    let request = ReplicationPromotionRequestV1::new(
+    let request = ReplicationPromotionRequestV1::new_with_mode(
         ReplicationPromotionOperationId::from_bytes(uuid(0x55)).map_err(|_| invalid())?,
         fence_id,
         target,
         generation,
+        true,
     );
     let follower = ReplicationFollowerStateV3::attached(
         crate::store::fixture_store_instance_id(
@@ -416,10 +423,14 @@ fn synthetic_control(
             ReplicationPromotionPhaseV1::CutoverPending,
         ))
         .map_err(|_| invalid())?;
-    StoredPromotionAdministrationV1::new(
+    StoredPromotionAdministrationV1::new_catalog_bound(
         attempt,
         Timestamp::new(1235, 0).map_err(|_| invalid())?,
         ServiceIngressKindV1::Grpc,
+        Some(PromotionIncarnationFactReferenceV1::new(
+            AdministrationSequence::first(),
+            [0x57; 32],
+        )),
     )
     .map_err(|_| invalid())
 }

@@ -1,9 +1,9 @@
-//! The retired ledger join's receipt matrix, the receipt-loss acknowledgement
-//! frame and the conversion's receipt evidence (ADR-0379 decisions 8, 11 and
-//! 13). These read only the external ledger and the acknowledgement beside
-//! it, so the retired promotion is a synthetic control row planted in a
-//! genuine store of either test leg and handed to `join_retired` as
-//! discovered, with its `Succeeded` receipt written to the ledger directly.
+//! The retired ledger join's receipt matrix and the receipt-loss
+//! acknowledgement frame (ADR-0379 decisions 8 and 11). These read only the
+//! external ledger and the acknowledgement beside it, so the retired
+//! promotion is a synthetic control row planted in a genuine store of either
+//! test leg and handed to `join_retired` as discovered, with its `Succeeded`
+//! receipt written to the ledger directly.
 // req: REP-005, REC-001
 use super::*;
 use riffdb_storage_api::proto_codec::encode_promotion_administration;

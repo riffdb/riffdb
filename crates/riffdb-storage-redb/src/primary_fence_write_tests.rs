@@ -442,6 +442,25 @@ impl Fixture {
                 .insert(key, value.as_bytes())
                 .unwrap();
         }
+        // Catalog V3 roots carry the projection source allocator a fresh
+        // store initializes for its incarnation.
+        write
+            .open_table(META)
+            .unwrap()
+            .insert(
+                riffdb_storage_api::AuthoritativeNamespaceV3::ProjectionSourceAllocator
+                    .metadata_key()
+                    .unwrap(),
+                riffdb_storage_api::encode_projection_checkpoint_ordinal_allocator_v1(
+                    &riffdb_storage_api::ProjectionCheckpointOrdinalAllocatorV1::initial(
+                        self.history.lineage().history_incarnation(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
         // The source's own detached follower state, which a fence leaves as
         // it is (ADR-0398 decision 3).
         let follower = encode_replication_follower_state_v3(

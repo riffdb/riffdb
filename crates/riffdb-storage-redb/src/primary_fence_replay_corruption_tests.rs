@@ -98,7 +98,8 @@ fn fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evi
                     .unwrap();
             }
             7 => {
-                let substituted = StoredPrimaryFenceAdministrationV1::new(
+                let substituted = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+                    f.history.lineage(),
                     plan.record.administration_sequence(),
                     Timestamp::new(1_700_000_001, 0).unwrap(),
                     f.request.operation_id(),
@@ -122,7 +123,8 @@ fn fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evi
                     .unwrap();
             }
             8 => {
-                let other = StoredPrimaryFenceAdministrationV1::new(
+                let other = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+                    f.history.lineage(),
                     Admin::new(4).unwrap(),
                     f.timestamp,
                     f.request.operation_id(),
