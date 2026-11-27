@@ -118,6 +118,33 @@ protocol. Extending that authority requires exact human acceptance of this recor
     This record changes no ordering boundary, atomic outcome semantics or
     acknowledged-write durability and makes no new throughput or real-time promise.
 
+### Amendment 1: acknowledgement on the release path is not paced (proposed 2026-11-27)
+
+Decision 10 charges acknowledgement preparation and writer work to source
+maintenance pacing, a 5% duty cycle. Recording a follower's acknowledgement is
+on the critical path of every quorum release, so a healthy, caught-up follower's
+acknowledgement waits up to 19 times the previous acknowledgement's writer turn
+(over 1 s under load) before it is recorded, and quorum writes return
+`OutcomeUnknown` past their deadline. Raft, etcd and PostgreSQL synchronous
+replication never throttle acknowledgements.
+
+1. **Foreground acknowledgement.** Preparing and submitting a follower's
+   acknowledgement, and the writer turn that records it, are not charged to or
+   delayed by source maintenance pacing. They remain bounded: at most one
+   acknowledgement preparation and one writer turn in flight per follower, and
+   acknowledgements that arrive meanwhile coalesce into the next turn to the
+   highest position received.
+2. **Background work stays paced.** Initial proof validation, catch-up
+   validation of a follower that is not current, reclamation and every other
+   source maintenance remain under decision 10's pacing.
+3. **Unchanged.** Decisions 3 and 4 (proof through checked publications, the
+   certificate and pin limits), the 32-frame report cadence, request
+   deadlines, decision 11, and every durable format.
+4. **Proof.** A quorum write's release is not delayed by pacing:
+   `a_caught_up_followers_acknowledgement_is_recorded_without_a_pacing_rest`,
+   with the pacing rest held open by a fixture, shows the acknowledgement
+   recorded and the write released before the rest ends.
+
 ## Options considered
 
 1. **Raise deadlines, reduce the fixture, pace reports less often or serialize
