@@ -762,7 +762,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // (ADR-0399): every open-time registry migration writer is deleted and
         // `ensure_current_storage_format` now only reads and refuses.
         "store.rs",
-        "cb089074765ab09c05b037924bb37013416449ecf4cf9e89c43b29e283108373",
+        "77e182f4cb21fae501299afa559f7ec52b9539f1d7d286c55868cb1c4fb3f72e",
     ),
     (
         "store/initialization.rs",
