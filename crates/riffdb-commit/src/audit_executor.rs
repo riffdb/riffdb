@@ -972,6 +972,27 @@ impl ControlPlaneExecutionCapacityPermit {
         Ok(FollowerAcknowledgementReceipt { receiver })
     }
 
+    /// Submits the one epoch step of this node's applied `Continue`
+    /// designation (ADR-0403 decision 3). Under the writer lock, the actor
+    /// rechecks that `admission` still authorizes the designated epoch before
+    /// the storage write; otherwise it refuses with nothing written.
+    #[doc(hidden)]
+    pub fn submit_epoch_step(
+        self,
+        request: riffdb_storage_api::EpochStepRequestV1,
+        admission: Arc<crate::ControlAdmission>,
+    ) -> Result<EpochStepReceipt, ControlPlaneExecutionAdmissionError> {
+        let (permit, submission) = self.into_submission()?;
+        let (completion, receiver) = oneshot::channel();
+        let _sender = permit.send(CoordinatorMessage::EpochStep {
+            request,
+            admission,
+            completion,
+        });
+        drop(submission);
+        Ok(EpochStepReceipt { receiver })
+    }
+
     /// Submits one bounded continuation of persisted registration policy.
     pub fn submit_replication_maintenance(
         self,
@@ -1141,6 +1162,27 @@ impl FollowerAcknowledgementReceipt {
                 None,
             )
             .into())
+        })
+    }
+}
+
+/// Completion of one epoch step. Dropping the waiter does not cancel the
+/// accepted step; a lost reply is an unknown outcome the next attempt finds.
+#[doc(hidden)]
+pub struct EpochStepReceipt {
+    receiver: oneshot::Receiver<
+        Result<riffdb_storage_api::EpochStepOutcomeV1, riffdb_storage_api::StorageError>,
+    >,
+}
+impl EpochStepReceipt {
+    pub async fn completion(
+        self,
+    ) -> Result<riffdb_storage_api::EpochStepOutcomeV1, riffdb_storage_api::StorageError> {
+        self.receiver.await.unwrap_or_else(|_| {
+            Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::CommitStatusUnknown,
+                None,
+            ))
         })
     }
 }
@@ -1882,6 +1924,7 @@ impl RunningCommandCoordinator {
             + CapabilityAdministrationTransactionPort
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
+            + riffdb_storage_api::EpochStepPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -1938,6 +1981,7 @@ impl RunningCommandCoordinator {
             + CapabilityAdministrationTransactionPort
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
+            + riffdb_storage_api::EpochStepPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2001,6 +2045,7 @@ impl RunningCommandCoordinator {
             + CapabilityAdministrationTransactionPort
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
+            + riffdb_storage_api::EpochStepPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2053,6 +2098,7 @@ impl RunningCommandCoordinator {
             + CapabilityAdministrationTransactionPort
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
+            + riffdb_storage_api::EpochStepPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2107,6 +2153,7 @@ impl RunningCommandCoordinator {
             + CapabilityAdministrationTransactionPort
             + ReplicationAdministrationTransactionPort
             + PrimaryFenceTransactionPort
+            + riffdb_storage_api::EpochStepPort
             + ReplicationRegistrationMaintenancePort
             + ReplicationPrimaryAdmissionReadPort
             + CapabilityBootstrapAdministrationRepository
@@ -2578,6 +2625,13 @@ enum CoordinatorMessage {
         request: riffdb_storage_api::ReplicationFollowerAcknowledgementV3,
         completion: oneshot::Sender<Result<bool, riffdb_storage_api::ChangelogCursorErrorV3>>,
     },
+    EpochStep {
+        request: riffdb_storage_api::EpochStepRequestV1,
+        admission: Arc<crate::ControlAdmission>,
+        completion: oneshot::Sender<
+            Result<riffdb_storage_api::EpochStepOutcomeV1, riffdb_storage_api::StorageError>,
+        >,
+    },
     ReplicationMaintenance {
         completion: oneshot::Sender<
             Result<ReplicationRegistrationMaintenanceResultV1, ControlPlaneExecutionError>,
@@ -2656,6 +2710,16 @@ trait CoordinatorActorOperations: Send {
         &mut self,
         preparation: AuthorizedPrimaryFencePreparation,
     ) -> Result<PrimaryFenceExecutionResult, ControlPlaneExecutionError>;
+
+    fn step_epoch(
+        &mut self,
+        _request: riffdb_storage_api::EpochStepRequestV1,
+    ) -> Result<riffdb_storage_api::EpochStepOutcomeV1, riffdb_storage_api::StorageError> {
+        Err(riffdb_storage_api::StorageError::new(
+            riffdb_storage_api::StorageErrorKind::Unavailable,
+            None,
+        ))
+    }
 
     fn maintain_replication(
         &mut self,
@@ -2789,6 +2853,7 @@ where
         + CapabilityAdministrationTransactionPort
         + ReplicationAdministrationTransactionPort
         + PrimaryFenceTransactionPort
+        + riffdb_storage_api::EpochStepPort
         + ReplicationRegistrationMaintenancePort
         + CapabilityBootstrapAdministrationRepository
         + Send,
@@ -2799,6 +2864,13 @@ where
     ) -> Result<bool, riffdb_storage_api::ChangelogCursorErrorV3> {
         self.repository
             .advance_prepared_follower_acknowledgement_v3(request)
+    }
+
+    fn step_epoch(
+        &mut self,
+        request: riffdb_storage_api::EpochStepRequestV1,
+    ) -> Result<riffdb_storage_api::EpochStepOutcomeV1, riffdb_storage_api::StorageError> {
+        riffdb_storage_api::EpochStepPort::step_epoch(&self.repository, request)
     }
 
     fn append_audit(
@@ -4221,6 +4293,23 @@ impl CommandWriter {
                 let result = self.operations.acknowledge_follower(request);
                 let _receiver_may_be_dropped = completion.send(result);
             }
+            CoordinatorMessage::EpochStep {
+                request,
+                admission,
+                completion,
+            } => {
+                // Leadership, the applied designation and the vote are
+                // rechecked at the designated epoch under the writer lock
+                // (ADR-0403 decision 3).
+                let result = if admission.step_authorized(request.to_epoch) {
+                    self.operations.step_epoch(request)
+                } else {
+                    Ok(riffdb_storage_api::EpochStepOutcomeV1::Refused(
+                        riffdb_storage_api::EpochStepRefusalV1::NotDesignated,
+                    ))
+                };
+                let _receiver_may_be_dropped = completion.send(result);
+            }
             CoordinatorMessage::ReplicationMaintenance { completion } => {
                 let result = self.operations.maintain_replication();
                 let _receiver_may_be_dropped = completion.send(result);
@@ -4944,6 +5033,12 @@ fn reject_message_fenced(message: CoordinatorMessage) {
             )
             .into()));
         }
+        CoordinatorMessage::EpochStep { completion, .. } => {
+            let _ = completion.send(Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )));
+        }
         CoordinatorMessage::ReplicationMaintenance { completion } => {
             let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_fenced()));
         }
@@ -4999,6 +5094,12 @@ fn reject_message_stopped(message: CoordinatorMessage) {
             )
             .into()));
         }
+        CoordinatorMessage::EpochStep { completion, .. } => {
+            let _ = completion.send(Err(riffdb_storage_api::StorageError::new(
+                riffdb_storage_api::StorageErrorKind::Unavailable,
+                None,
+            )));
+        }
         CoordinatorMessage::ReplicationMaintenance { completion } => {
             let _ = completion.send(Err(ControlPlaneExecutionError::coordinator_stopped()));
         }
@@ -5037,6 +5138,7 @@ fn command_grouping_class(message: &CoordinatorMessage) -> CommandGroupingClass 
         | CoordinatorMessage::PrimaryFence { .. }
         | CoordinatorMessage::ReplicationAdministration { .. }
         | CoordinatorMessage::FollowerAcknowledgement { .. }
+        | CoordinatorMessage::EpochStep { .. }
         | CoordinatorMessage::ReplicationMaintenance { .. }
         | CoordinatorMessage::CapabilityRevoke { .. }
         | CoordinatorMessage::CapabilityBootstrap { .. }

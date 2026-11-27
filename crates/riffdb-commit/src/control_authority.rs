@@ -437,6 +437,16 @@ impl ControlAdmission {
         LeadershipEpochV1::new(self.data_epoch.load(Ordering::SeqCst))
     }
 
+    /// Whether this node may write the epoch step to `to` now: the authority
+    /// cell is open at `to` (it leads that term with its own designation
+    /// applied, under an unexpired lease) and its vote maps no higher
+    /// (ADR-0403 decision 3). The store's data epoch is not consulted: the
+    /// step is what moves it.
+    #[must_use]
+    pub fn step_authorized(&self, to: LeadershipEpochV1) -> bool {
+        self.authority.check(&self.vote, self.clock.now()) == Ok(to)
+    }
+
     fn check(&self) -> Result<LeadershipEpochV1, AdmissionRefusal> {
         let epoch = self.authority.check(&self.vote, self.clock.now())?;
         if self.data_epoch.load(Ordering::SeqCst) != epoch.get() {
@@ -543,6 +553,36 @@ mod tests {
         );
         writer.close();
         assert_eq!(cell.check(&vote, now), Err(AdmissionRefusal::Closed));
+    }
+
+    /// ADR-0403 decision 3: the step to E is authorized exactly while the
+    /// cell is open at E and the vote maps no higher, whatever epoch the
+    /// store writes at; the store's writes stay refused until the step moves
+    /// its data epoch to E.
+    // req: CPC-027
+    #[test]
+    fn the_epoch_step_is_authorized_only_at_the_open_cell_epoch() {
+        let cell = Arc::new(AdmissionAuthorityCell::closed());
+        let writer = cell.try_claim_writer().unwrap();
+        let vote = Arc::new(ControlVoteCell::new());
+        let admission = ControlAdmission::new(
+            Arc::clone(&cell),
+            Arc::clone(&vote),
+            Arc::new(MonotonicLeaseClock::new()),
+            Some(epoch(2)),
+        );
+        assert!(!admission.step_authorized(epoch(5)), "closed");
+        vote.publish(epoch(5));
+        writer.open(epoch(5), AuthorityInstant::UNBOUNDED);
+        assert!(admission.step_authorized(epoch(5)));
+        assert!(!admission.step_authorized(epoch(4)));
+        assert!(!admission.step_authorized(epoch(6)));
+        // The store still writes at 2: nothing else is admitted before the step.
+        assert!(admission.admit().is_err());
+        admission.set_data_epoch(epoch(5));
+        assert!(admission.admit().is_ok());
+        vote.publish(epoch(6));
+        assert!(!admission.step_authorized(epoch(5)), "the vote moved on");
     }
 
     #[test]

@@ -228,6 +228,10 @@ pub enum EpochStepRefusalV1 {
     AttachedFollower,
     /// The store is not catalog V3.
     NotCatalogV3,
+    /// At the coordinator, under the writer lock, the node no longer leads
+    /// the designated epoch with its own designation applied, or its vote
+    /// maps above it (`ADR-0403` decision 3). Nothing was written.
+    NotDesignated,
 }
 
 /// The outcome of one epoch-step request.

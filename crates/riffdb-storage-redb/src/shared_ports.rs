@@ -1372,6 +1372,15 @@ impl riffdb_storage_api::ReplicationRegistrationMaintenancePort for RedbSharedPo
     }
 }
 
+impl riffdb_storage_api::EpochStepPort for RedbSharedPorts {
+    fn step_epoch(
+        &self,
+        request: riffdb_storage_api::EpochStepRequestV1,
+    ) -> Result<riffdb_storage_api::EpochStepOutcomeV1, StorageError> {
+        riffdb_storage_api::EpochStepPort::step_epoch(&self.operational(), request)
+    }
+}
+
 impl riffdb_storage_api::PrimaryFenceTransactionPort for RedbSharedPorts {
     type Candidate =
         <RedbOperationalPorts as riffdb_storage_api::PrimaryFenceTransactionPort>::Candidate;

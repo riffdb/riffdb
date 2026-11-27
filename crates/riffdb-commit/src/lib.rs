@@ -55,10 +55,10 @@ pub use audit_executor::{
     CommandIdempotencyInspector, ControlPlaneExecutionAdmissionError,
     ControlPlaneExecutionCapacityPermit, ControlPlaneExecutor, CoordinatorFenceHandle,
     CoordinatorLifecycleState, CoordinatorShutdownError, CoordinatorStartError,
-    CoordinatorWorkloadCapacity, FollowerAcknowledgementReceipt, PrimaryFenceReceipt,
-    QueryModuleDeploymentReceipt, ReactiveModulePublicationReceipt, ReadOnlyExecutionReceipt,
-    ReplicationAdministrationReceipt, ReplicationRegistrationMaintenanceReceipt,
-    RunningCommandCoordinator,
+    CoordinatorWorkloadCapacity, EpochStepReceipt, FollowerAcknowledgementReceipt,
+    PrimaryFenceReceipt, QueryModuleDeploymentReceipt, ReactiveModulePublicationReceipt,
+    ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
+    ReplicationRegistrationMaintenanceReceipt, RunningCommandCoordinator,
 };
 pub use clock::{
     AdministrationClock, AdministrationClockError, AdmissionClock, AdmissionClockError,
