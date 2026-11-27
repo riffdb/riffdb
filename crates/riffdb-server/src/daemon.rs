@@ -725,13 +725,28 @@ fn run_from_process(
 ) -> Result<(), DaemonError> {
     crate::startup_census::mark_process_start();
     let mut config = ServerConfig::from_process_args().map_err(DaemonError::Config)?;
-    // Before anything is written, logs included: own every data directory,
-    // then read each role state once under that lock, refuse one written for
-    // another store, and apply the rest.
+    // Before anything is written, logs included: own every data directory.
+    // Under that lock the storage-format decision comes first (AFC-015): a
+    // store another release wrote is refused before role-state binding reads
+    // its engine and before demotion reconciliation writes the directory.
+    // Only then read each role state once, refuse one written for another
+    // store, and apply the rest.
     let current_directory = std::env::current_dir()
         .map_err(|_| DaemonError::Config(crate::config::ServerConfigError::InvalidPath))?;
-    crate::data_directory::own_and_bind_at_startup(&mut config, &current_directory)
+    let claims = crate::data_directory::own_at_startup(&config, &current_directory)
         .map_err(DaemonError::Config)?;
+    let format_refusal =
+        match crate::data_directory::refuse_foreign_formats_at_startup(&config, &current_directory)
+        {
+            Ok(()) => {
+                crate::data_directory::bind_at_startup(&mut config, &current_directory, claims)
+                    .map_err(DaemonError::Config)?;
+                None
+            }
+            Err(refusal) => Some(refusal),
+        };
+    // A format refusal is reported as every later one is: with logging
+    // installed, so its RDB-LOG-0004 event carries the remedy (ADR-0401).
     *logging = Some(
         crate::operational_logging::RunningLogging::install(
             config.logging(),
@@ -740,6 +755,9 @@ fn run_from_process(
         )
         .map_err(DaemonError::Logging)?,
     );
+    if let Some(refusal) = format_refusal {
+        return Err(DaemonError::Startup(refusal));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(RUNTIME_WORKER_THREADS)
         .enable_all()

@@ -732,6 +732,212 @@ async fn real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newe
     fs::write(&follower_marker, &follower_release).unwrap();
 }
 
+/// Asserts `stderr` is the newer-release refusal of ADR-0401 decision 2, line
+/// and failure event, naming `retained` and no other refusal or path.
+fn assert_newer_release_refusal(
+    fixture: &Fixture,
+    stderr: &str,
+    retained: DurableFormatMarker,
+    case: &str,
+) {
+    let binary = decode_durable_format_marker(&frozen("release-format-markers-v1.hex")[1].2)
+        .unwrap()
+        .identity();
+    let retained_text = format!(
+        "retained=alpha-{}.{}",
+        retained.identity().epoch().get(),
+        retained.identity().writer().get()
+    );
+    let binary_text = format!(
+        "binary=alpha-{}.{}",
+        binary.epoch().get(),
+        binary.writer().get()
+    );
+    for needle in [
+        "RDB-FORMAT-0101",
+        "unsupported_format",
+        "action=use_newer_release",
+        "fix=run_the_newer_release_that_wrote_this_database",
+        NEWER_RELEASE_DIAGNOSTIC,
+        retained_text.as_str(),
+        binary_text.as_str(),
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "{case}: the refusal must carry {needle:?}: {stderr}"
+        );
+    }
+    let event = stderr
+        .lines()
+        .find(|line| line.contains("RDB-LOG-0004"))
+        .unwrap_or_else(|| panic!("{case}: no failure event: {stderr}"));
+    assert!(
+        event.contains(r#""remedy":"use_newer_release""#),
+        "{case}: {event}"
+    );
+    let root = fixture.root().display().to_string();
+    for forbidden in [
+        "create_new_database",
+        "create a new database",
+        "RDB-CONFIG-0001",
+        "role_state_of_another_store",
+        "not written for that store",
+        "maintenance_storage",
+        "kind=",
+        root.as_str(),
+    ] {
+        assert!(
+            !stderr.contains(forbidden),
+            "{case}: the newer-release refusal names {forbidden:?}: {stderr}"
+        );
+    }
+}
+
+/// A marker the binary's epoch plus one wrote, otherwise the release's.
+fn newer_epoch_marker(database: &Path) -> DurableFormatMarker {
+    use riffdb_storage_api::{AlphaFormatEpoch, DurableFormatWriter};
+    let current =
+        decode_durable_format_marker(&fs::read(sibling(database, ".riffdb-format-v2")).unwrap())
+            .unwrap();
+    DurableFormatMarker::new(
+        AlphaFormatEpoch::new(current.identity().epoch().get() + 1).unwrap(),
+        current.physical_layout_version(),
+        current.min_reader_version(),
+        DurableFormatWriter::new(1),
+    )
+}
+
+/// AFC-015 before role-state binding: the storage-format decision comes
+/// first. A follower whose role state is bound to its store, whose marker a
+/// newer release wrote, and whose engine that release changed so this
+/// release's identity probe cannot read it, is refused as a newer store with
+/// `use_newer_release`, not as a role state of another store. Every file in
+/// the fixture root is unchanged.
+// req: AFC-015, AFC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_follower_whose_newer_engine_the_identity_probe_cannot_read_is_refused_as_newer() {
+    use super::refused_cutover::Role;
+    use super::store_instance::write_role_state;
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let fixture = Fixture::new();
+    let (lineage, replication) = stopped_populated_primary(&fixture).await;
+    let mut primary = fixture.start("primary", None);
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start("follower", Some("follower"));
+    stop(&mut follower);
+    stop(&mut primary);
+
+    // The role state this follower's daemon persists, bound to its store.
+    let store = fixture.database("follower");
+    let identity = riffdb_storage_redb::probe_store_identity(&store)
+        .unwrap()
+        .and_then(|probed| probed.store_instance)
+        .expect("a bootstrapped follower records its instance identity")
+        .to_string();
+    write_role_state(
+        &fixture
+            .data_directory("follower")
+            .join("replication-role-state-v1.json"),
+        &identity,
+        &Role::AttachedFollower {
+            endpoint: fixture.endpoint("primary"),
+            server_name: "127.0.0.1".to_owned(),
+            trust_root: fixture.root().join("ca.crt").display().to_string(),
+            credential_file: fixture
+                .root()
+                .join("replication.token")
+                .display()
+                .to_string(),
+            database: "default".to_owned(),
+            database_id: lineage.database_id().to_string(),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: lineage.leadership_epoch().get(),
+            hold_id: "01010101010101010101010101010101".to_owned(),
+            demoted_from: None,
+        },
+    );
+
+    // A newer release's marker, and an engine header this release cannot
+    // read: its identity probe fails while the marker decodes as newer.
+    let newer = newer_epoch_marker(&store);
+    fs::write(
+        sibling(&store, ".riffdb-format-v2"),
+        encode_durable_format_marker(newer),
+    )
+    .unwrap();
+    {
+        let mut engine = fs::OpenOptions::new().write(true).open(&store).unwrap();
+        engine.seek(SeekFrom::Start(0)).unwrap();
+        engine.write_all(&[0xa5; 16]).unwrap();
+        engine.sync_all().unwrap();
+    }
+    assert!(
+        riffdb_storage_redb::probe_store_identity(&store).is_err(),
+        "the premise: this release's identity probe cannot read the newer engine"
+    );
+
+    let before = snapshot(fixture.root());
+    let stderr = refused_stderr_in_mode(&fixture, "follower", Some("follower"));
+    assert_newer_release_refusal(&fixture, &stderr, newer, "bound follower");
+    assert_unchanged(&before, &snapshot(fixture.root()));
+}
+
+/// AFC-015 before demotion reconciliation: a data directory holding an
+/// attachment intent from an interrupted demotion over a store a newer
+/// release wrote is refused with `use_newer_release` before reconciliation
+/// removes the intent, publishes the role file or acquires the store's
+/// owner. The intent, the role file and every other file in the fixture root
+/// are byte-identical, whether the demotion stopped before converting the
+/// store or after publishing its target role.
+// req: AFC-015, AFC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_demotion_over_a_newer_store_is_refused_before_reconciliation() {
+    use super::refused_cutover::{ForgedDemotion, forge_interrupted_demotion};
+    let fixture = Fixture::new();
+    let (lineage, replication) = stopped_populated_primary(&fixture).await;
+    let store = fixture.database("primary");
+    let newer = newer_epoch_marker(&store);
+    fs::write(
+        sibling(&store, ".riffdb-format-v2"),
+        encode_durable_format_marker(newer),
+    )
+    .unwrap();
+    let directory = fixture.data_directory("primary");
+    let intent = directory.join("replication-attachment-intent-v1.json");
+    let role = directory.join("replication-role-state-v1.json");
+    for role_published in [true, false] {
+        let case = format!("role_published={role_published}");
+        forge_interrupted_demotion(
+            &fixture,
+            lineage,
+            &replication,
+            &ForgedDemotion {
+                fence_operation_id: "018f0000-0000-7000-8000-0000000000f1".to_owned(),
+                registration_generation: 1,
+                expected_handoff_sequence: 1,
+                receipt_hex: "00".to_owned(),
+                role_published,
+            },
+        );
+        let (intent_bytes, role_bytes) = (fs::read(&intent).unwrap(), fs::read(&role).unwrap());
+        let before = snapshot(fixture.root());
+        let stderr = refused_stderr(&fixture, "primary");
+        assert_newer_release_refusal(&fixture, &stderr, newer, &case);
+        assert!(
+            fs::read(&intent).ok() == Some(intent_bytes),
+            "{case}: the attachment intent was removed or rewritten: {stderr}"
+        );
+        assert!(
+            fs::read(&role).ok() == Some(role_bytes),
+            "{case}: the role file was removed or rewritten: {stderr}"
+        );
+        assert_unchanged(&before, &snapshot(fixture.root()));
+        for forged in [&intent, &role, &fixture.root().join("successor.token")] {
+            fs::remove_file(forged).unwrap();
+        }
+    }
+}
+
 /// Starts `name` with its backup root moved aside, first absent and then an
 /// existing empty directory, and asserts the refused start changes nothing
 /// under the fixture root: the backup root stays absent, or stays empty.

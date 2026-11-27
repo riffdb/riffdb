@@ -64,6 +64,7 @@ async fn refused_demotion_at_startup_leaves_the_primary_store_byte_identical() {
             expected_handoff_sequence: 1,
             // Valid hex, not an encoded promotion receipt.
             receipt_hex: "00".to_owned(),
+            role_published: false,
         },
     );
     let before = snapshot(fixture.root());
@@ -98,6 +99,7 @@ async fn demotion_refused_by_store_state_at_startup_leaves_the_primary_store_byt
             registration_generation: fenced.request.generation().get(),
             expected_handoff_sequence: anchor.handoff.sequence().get() + 1_000,
             receipt_hex: hex(&anchor.receipt),
+            role_published: false,
         },
     );
     let before = snapshot(fixture.root());
@@ -524,16 +526,21 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// What an interrupted demotion recorded before the daemon stopped.
-struct ForgedDemotion {
-    fence_operation_id: String,
-    registration_generation: u64,
-    expected_handoff_sequence: u64,
-    receipt_hex: String,
+pub(super) struct ForgedDemotion {
+    pub(super) fence_operation_id: String,
+    pub(super) registration_generation: u64,
+    pub(super) expected_handoff_sequence: u64,
+    pub(super) receipt_hex: String,
+    /// The daemon stopped after publishing the target role file and before
+    /// removing the intent, rather than before converting the store.
+    pub(super) role_published: bool,
 }
 
 /// Writes the role file and attachment intent a demotion leaves when the
-/// daemon stops between persisting its intent and converting the store.
-fn forge_interrupted_demotion(
+/// daemon stops between persisting its intent and converting the store, or,
+/// when `role_published`, between publishing its target role and removing
+/// the intent.
+pub(super) fn forge_interrupted_demotion(
     fixture: &Fixture,
     lineage: ChangelogLineageV3,
     replication: &str,
@@ -546,7 +553,7 @@ fn forge_interrupted_demotion(
     let epoch = lineage.leadership_epoch().get();
     let hold_id = "01010101010101010101010101010101".to_owned();
     let point_hash = "11".repeat(32);
-    let target_role = Role::AttachedFollower {
+    let target_role = || Role::AttachedFollower {
         endpoint: fixture.endpoint("follower"),
         server_name: "127.0.0.1".to_owned(),
         trust_root: root.join("ca.crt").display().to_string(),
@@ -577,21 +584,26 @@ fn forge_interrupted_demotion(
         .and_then(|store| store.store_instance)
         .unwrap()
         .to_string();
+    let role = if forged.role_published {
+        target_role()
+    } else {
+        Role::DemotedStandby {
+            database_id: database_id.clone(),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: epoch,
+            fence_operation_id: forged.fence_operation_id.clone(),
+            target_hold_id: hold_id.clone(),
+            registration_generation: forged.registration_generation,
+            handoff_sequence: forged.expected_handoff_sequence,
+            handoff_history_hash: point_hash.clone(),
+        }
+    };
     super::store_instance::write_role_state(
         &fixture
             .data_directory("primary")
             .join("replication-role-state-v1.json"),
         &store_instance,
-        &Role::DemotedStandby {
-            database_id,
-            history_incarnation: lineage.history_incarnation(),
-            leadership_epoch: epoch,
-            fence_operation_id: forged.fence_operation_id.clone(),
-            target_hold_id: hold_id,
-            registration_generation: forged.registration_generation,
-            handoff_sequence: forged.expected_handoff_sequence,
-            handoff_history_hash: point_hash.clone(),
-        },
+        &role,
     );
     write_envelope(
         &fixture
@@ -600,7 +612,7 @@ fn forge_interrupted_demotion(
         "riffdb.replication.attachment-intent/v1",
         "intent",
         &Intent {
-            target_role,
+            target_role: target_role(),
             expected_handoff_sequence: forged.expected_handoff_sequence,
             expected_handoff_history_hash: point_hash.clone(),
             expected_handoff_application_sequence: None,

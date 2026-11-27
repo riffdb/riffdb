@@ -11,7 +11,11 @@
 //!    it while it serves a database there. The kernel releases it when the
 //!    process exits, so a crash leaves nothing to clean up. A second daemon
 //!    whose database file is in a held directory is refused.
-//! 2. **Binding.** Under that lock each role state is read exactly once and
+//! 2. **Format, at startup.** Under that lock, and before anything reads a
+//!    store's engine, every configured store whose markers another release
+//!    wrote, or whose markers do not decode, is refused with
+//!    `RDB-FORMAT-0101` (AFC-015). Only markers are read.
+//! 3. **Binding.** Under that lock each role state is read exactly once and
 //!    applied only if it names the store beside it: the same database and the
 //!    same store instance (`ADR-0398` decision 5). Every role variant records
 //!    its `database_id` and the role state records the instance identity of
@@ -110,17 +114,46 @@ pub(crate) fn release(alias: &DatabaseAlias) {
 }
 
 /// At startup, before anything is written: owns every database's data
-/// directory for as long as the process serves it, then reads, binds, and
-/// applies every role state once. A refusal changes nothing on disk.
-pub(crate) fn own_and_bind_at_startup(
-    config: &mut ServerConfig,
+/// directory for as long as the process serves it. The claims are released
+/// when dropped unless [`bind_at_startup`] keeps them.
+pub(crate) fn own_at_startup(
+    config: &ServerConfig,
     current_directory: &Path,
-) -> Result<(), ServerConfigError> {
+) -> Result<DirectoryClaims, ServerConfigError> {
     let mut claims = DirectoryClaims::default();
     for database in config.databases() {
         let database_path = resolved_database_path(database, current_directory);
         claim(database.alias(), &database_path, &mut claims)?;
     }
+    Ok(claims)
+}
+
+/// AFC-015: the storage-format decision comes first. Under the directory
+/// locks, and before role-state binding probes a store's engine or demotion
+/// reconciliation writes the data directory, every configured store whose
+/// markers decode as another release's, or do not decode, is refused with
+/// the ordinary `RDB-FORMAT-0101` refusal. It reads markers only and writes
+/// nothing. An ambiguous or unavailable inventory may be this release's own
+/// interrupted publication and passes to reconciliation as before.
+pub(crate) fn refuse_foreign_formats_at_startup(
+    config: &ServerConfig,
+    current_directory: &Path,
+) -> Result<(), crate::startup::RedbStartupError> {
+    for database in config.databases() {
+        let database_path = resolved_database_path(database, current_directory);
+        crate::startup::refuse_foreign_format_before_role_recovery(&database_path)?;
+    }
+    Ok(())
+}
+
+/// At startup, after [`own_at_startup`] and the format decision: reads,
+/// binds, and applies every role state once, then keeps `claims`. A refusal
+/// changes nothing on disk.
+pub(crate) fn bind_at_startup(
+    config: &mut ServerConfig,
+    current_directory: &Path,
+    claims: DirectoryClaims,
+) -> Result<(), ServerConfigError> {
     let roles = read_role_states(config, current_directory, |_| true)?;
     apply_persisted_role_overrides(config, &roles)?;
     claims.keep();
