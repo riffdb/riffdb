@@ -39559,6 +39559,42 @@ work_packages:
   - A status read acquires the maintenance slot, the online receipt lock, or any lock a maintenance writer holds.
   - A status read can report an unpublished receipt or a phase earlier than one it already reported on the same node.
   - Any writer's hold of the maintenance slot or the exclusion between maintenance custody holders changes.
+  closure:
+    status: complete
+    completed_at: '2026-11-27'
+    requirements_satisfied: [MIG-018, MSC-001, MSC-002, MSC-003, MSC-004, MSC-005]
+    evidence: Real daemons in online_migration_cutover_matrix (maintenance_status_reads.rs)
+      prove maintenance_status_reads_answer_during_an_online_backup (MSC-001) and
+      offline_maintenance_observation_reports_the_published_receipt_not_a_cache (MSC-005),
+      both RED on the previous code, which reported the cached Draining phase instead of the
+      published Offline one. a_latest_migration_status_poll_never_removes_an_unpublished_receipt
+      was RED with the exact defect, a status poll deleting .online-receipt-v1.tmp.
+      migration_status_reads_answer_during_the_promotion_cutover (MSC-002, as replaced by
+      Amendment 1) and migration_status_reads_never_go_backward_across_phase_transitions (MSC-004)
+      held on the previous code as well. MSC-003 is proven in-crate by
+      maintenance_status_reads_answer_while_the_slot_is_held_and_awaited and by the architecture
+      test maintenance_status_reads_take_no_slot_custody_or_receipt_lock. The reader is proven
+      at storage level by receipt_reader_returns_a_whole_receipt_while_it_is_replaced and
+      receipt_reader_skips_unpublished_files_and_refuses_damaged_ones. Checks run are
+      ./scripts/acceptance --wp WP-988 (passing apart from the known tsc and handbook TypeScript
+      environment steps and the writer_fail_fast flake, which passes alone);
+      ./scripts/check-allowed-paths --wp WP-988; ./scripts/check-adr-obligations;
+      ./scripts/check-requirement-coverage; cargo clippy -D warnings and cargo fmt --check.
+    decision: The first receipt of an offline or online contract migration is published by
+      temporary file, fsync and rename, as every later replacement already was (D-003
+      implementation choice for decision 4). The reader checks path custody only and does not
+      apply require_no_unreconciled_promotion, which stays on the owner's acting paths. It
+      opens each file once with openat and O_NOFOLLOW on the retained directory handle and
+      takes the length and kind from the open handle. It pins online_migrations lazily,
+      because ordinary opens do not create it, never removes a temporary, and skips an
+      operation directory whose first receipt is unpublished. A missing artifact triggers one
+      re-read of the receipt (decision 5), never lifecycle fail_closed. The exit gate's "both
+      return the published phase" is read under Amendment 1, so during the promotion cutover the
+      call returns the retryable StorageUnavailable at once.
+    hazards: A status read can now report Succeeded, or the formerly hidden ArtifactPublished,
+      while an online backup task still holds the slot for its last steps. A repeated start in
+      that window gets the retryable StorageUnavailable until WP-989 answers a repeat from its
+      receipt before custody. offline_maintenance_recovery retries only that error.
 - id: WP-989
   name: Narrow maintenance custody and refuse conflicting controls and starts as MaintenanceBusy
   tier: guarantee
