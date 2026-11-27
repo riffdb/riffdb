@@ -40744,3 +40744,51 @@ work_packages:
     interface_safety: No surface gains a force, downgrade or convert option; the refusal stays fail-closed and changes nothing.
     scale: One comparison of two decoded identities per open.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-11-27'
+    requirements_satisfied: [AFC-009, AFC-013, AFC-015]
+    evidence: The boundary test
+      real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newer_release
+      (tests/replication_follower/refused_start.rs) starts a real riffdbd over a newer-epoch
+      and a newer-writer marker and restores a newer-epoch and a newer-writer backup offline;
+      it was RED on the unpatched daemon (retained=alpha-3.1 ... action=create_new_database)
+      and is GREEN. The preflight unit matrix
+      newer_than_the_binary_is_classified_only_over_decoded_identities covers equal, earlier,
+      newer-epoch and newer-writer identities and corrupt, unknown-version, empty and partial
+      inventories; a_newer_store_is_refused_before_open_naming_the_newer_release pins the
+      plain line. ./scripts/acceptance --wp WP-999 passed allowed paths, fmt, clippy, version
+      topology, file-size, panic-allowance and helm checks; nextest ran 6528 tests with three
+      failures, all outside this change - zero_downtime_evolution (no tsc), writer_fail_fast
+      (passed alone) and the store.rs recipe digest, re-pinned in 7b6338eb1. The handbook
+      check stops only at its TypeScript recipe step and check-container-startup needs a
+      release build, both known environment failures. ./scripts/check-adr-obligations,
+      ./scripts/check-requirement-coverage and ./scripts/check-adr-form pass.
+    decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
+      a greater active writer, is refused at every format refusal site with RDB-FORMAT-0101
+      unsupported_format and action use_newer_release, naming both identities, changing
+      nothing and never advising a new database. Earlier identities and corrupt, ambiguous
+      or undecodable markers keep their refusals.
+    decisions_taken:
+    - Commits 9e659f993 (classification, remedies, refusal rendering, tests), 04d27676f
+      (handbook) and 7b6338eb1 (store.rs recipe digest re-pin).
+    - DurableFormatIdentity::is_newer_than is the single comparison; the remedy is derived
+      only inside DurableFormatPreflightError from an identity the preflight decoded, so no
+      caller can name use_newer_release for an undecoded marker.
+    - FormatRefusalCause gains NewerRelease, paired only with FormatRemedy::UseNewerRelease,
+      so a newer refusal never carries the EarlierRelease cause. The cause is neither
+      durable nor logged.
+    - The RDB-LOG-0004 event adds remedy, fix and diagnostic only for a newer preflight
+      refusal; earlier preflight refusals keep their event unchanged (ADR-0401 decision 3).
+      The plain RDB-FORMAT-0101 line carries the diagnostic, action and fix token.
+    - Restore classifies the decoded backup marker (format.riffdb) before the target is
+      touched; backup creation classifies the decoded source marker. An archive destination
+      binds a catalog digest and carries no marker identity, so its refusal keeps
+      create_new_database; a newer backup offered to archive replay or extension is refused
+      by the same backup check. The promotion-retirement preflight checks, which never named
+      a remedy, are unchanged.
+    - No fixture file was added or changed; the newer markers are constructed in the tests.
+    hazards:
+    - A newer release's backup whose manifest range does not contain its own marker is
+      refused as create_new_database, as before; only a self-consistent newer backup names
+      the newer release.
