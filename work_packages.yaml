@@ -38219,9 +38219,35 @@ work_packages:
       online_migration_cutover_matrix 4, retained_extents 1, storage_conversion_host 10 and
       storage_recovery_matrix 1. The conversion host, upgrade tools, pinned binaries and
       allow-lists are kept for WP-998.'
-    - 'Five tests of the ADR-0156 clean-close fast startup carry #[ignore = "ADR-0399: catalog V1
-      running path removed by WP-978"]: clean_roots_available admits only catalog V1 sources
-      (ADR-0260 decision 5, inherited by V3), so no store this release opens takes that path.'
+    - 'Four tests of the ADR-0156 clean-close fast startup carry #[ignore = "ADR-0399:
+      catalog-V1-only clean-close fast path removed by WP-978"]: clean_roots_available admits only
+      catalog V1 sources (ADR-0260 decision 5, inherited by V3), so no store this release opens
+      takes that path. declined_bounded_startup_names_and_counts_its_precondition is ported to a
+      Fresh V3 store with its per-reason counts. startup_v3_tests
+      fresh_v3_activation_waits_for_catalog_join_and_cancelled_handoff_is_read_only, whose subject
+      is pre-V3 activation, carries #[ignore = "ADR-0399: catalog V1 running path removed by
+      WP-978"].'
+    - Every backup carries this release's fence beside its v2 marker (CVT-013); backup
+      validation requires it byte-equal to this release's fence, and restore, archive binding and
+      owned-history acquisition check it before touching the target. Restore installs the
+      target's fence before removing its v2 marker, so every cut leaves the old pair or this
+      release's fence beside the store.
+    - This release's partial marker pair (the fence beside a store without the v2 marker, or the
+      v2 marker without the fence) is AmbiguousInventory under AFC-003 with the remedy to rerun
+      the interrupted restore or initialization or have an operator review the markers;
+      unsupported_format stays for every earlier release's markers and for an unmarked store.
+    - Publication fences are written through each publication's pinned directory guard; native
+      transfer refuses a foreign target fence before its Prepared intent; the next open removes
+      an orphaned migration stage fence left between the v2 rename and the fence removal.
+    - The version topology records catalog V3 as the only readable and writable catalog, Fresh
+      sources initialising V3 with a FreshV3 origin, and catalog V1, V2 and epoch-1 decoders
+      retired (ADR-0399 decision 5).
+    - Restore-anchor tests pin the exact receipted (namespace, key) set and an independently
+      computed frontier and require every other row byte-equal; the restore stamp detaches a
+      follower image of the store's own identity, and refuses attached state planted beside
+      source history as CorruptData before writing.
+    - Review approved every fixture, the CATALOG_V3_ROTATION re-scout and the version topology
+      for the writer domain.
     - Every other test that built its starting store through a legacy fixture is ported to a Fresh
       V3 store with its assertions kept, through shared helpers (initialize_fresh_v3_fixture,
       attach_fresh_v3_follower_fixture, fresh_deployed_store, WP-997's fresh_command_fixture, the
@@ -38237,9 +38263,11 @@ work_packages:
     known_limitations:
     - The clean-close fast startup is unreachable on catalog V3; startup after a graceful close
       takes the bounded dirty path.
+    - A restore run through the daemon cannot be rerun while the daemon refuses its interrupted
+      target; the offline restore reruns it.
     hazards:
-    - Backups do not carry the fence; restore writes the target's fence. A backup is still
-      checked by its own v2 marker.
+    - Native transfer checks the target fence before its intent; a fence changed between that
+      check and the write still reaches CommitStatusUnknown.
     - The clean-close certificate declines an intact CLEAN record on catalog V3 with the reason
       bounded_roots_unavailable, which misnames the cause. WP-978 deletes the certificate
       machinery and should take that reason with it.
