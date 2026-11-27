@@ -53,83 +53,28 @@ pub(super) async fn run(
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?
         .storage();
-    let (mut attempt, authorization, ingress, completion) = match trigger {
-        PromotionTrigger::Explicit { .. } => {
-            let audited = trigger
-                .audit(
-                    &mut storage
-                        .write()
-                        .map_err(|_| DaemonError::MaintenanceDriver)?
-                        .ordinary_mut()
-                        .map_err(|_| DaemonError::MaintenanceDriver)?,
-                    expected,
-                    database.environment(),
-                )
-                .map_err(DaemonError::MaintenanceStorage)?;
-            let Some(AuditedPromotion {
-                attempt,
-                authorization,
-                ingress,
-                completion,
-            }) = audited
-            else {
-                return Ok(false);
-            };
-            (attempt, Some(*authorization), ingress, Some(completion))
-        }
-        PromotionTrigger::AutoFailover => {
-            if !database.replication().auto_failover
-                || database.replication().voters.is_empty()
-                || generation.follower.is_none()
-            {
-                return Ok(false);
-            }
-            let prepared =
-                GenerationInputs::load(config).map_err(|_| DaemonError::MaintenanceDriver)?;
-            let Some(before_history) = generation.lifecycle.follower_history() else {
-                return Ok(false);
-            };
-            let request_ids = prepared.identifiers.request_ids();
-            let operation_id = request_ids
-                .next_promotion_operation_id()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let fence_operation_id = request_ids
-                .next_fence_operation_id()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let request_id = request_ids
-                .next_request_id()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let capability_id = request_ids
-                .next_capability_id()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let now = prepared
-                .clocks
-                .authorization()
-                .now()
-                .map_err(|_| DaemonError::MaintenanceDriver)?;
-            let request = riffdb_service::PromoteFollowerRequest::new(
-                operation_id,
-                fence_operation_id,
-                expected,
-                before_history.tail().sequence(),
-            );
-            let principal = riffdb_storage_api::AuditPrincipalV1::new(
-                riffdb_types::ActorId::new("riffdbd-auto-failover")
+    let (mut attempt, authorization, ingress, completion) = {
+        let audited = trigger
+            .audit(
+                &mut storage
+                    .write()
+                    .map_err(|_| DaemonError::MaintenanceDriver)?
+                    .ordinary_mut()
                     .map_err(|_| DaemonError::MaintenanceDriver)?,
-                riffdb_types::ActorKind::Service,
-                capability_id,
-                std::num::NonZeroU64::MIN,
-            );
-            let attempt = Receipt::attempted(request, request_id, principal, None, now);
-            storage
-                .write()
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-                .ordinary_mut()
-                .map_err(|_| DaemonError::MaintenanceDriver)?
-                .persist_promotion_receipt(&attempt)
-                .map_err(DaemonError::MaintenanceStorage)?;
-            (attempt, None, ServiceIngressKindV1::Grpc, None)
-        }
+                expected,
+                database.environment(),
+            )
+            .map_err(DaemonError::MaintenanceStorage)?;
+        let Some(AuditedPromotion {
+            attempt,
+            authorization,
+            ingress,
+            completion,
+        }) = audited
+        else {
+            return Ok(false);
+        };
+        (attempt, *authorization, ingress, completion)
     };
     // A panic cannot escape the per-database supervisor or produce success.
     // The retained phase determines whether the failure is closed or uncertain.
@@ -151,9 +96,7 @@ pub(super) async fn run(
     .unwrap_or(Err(Failure::StorageUnavailable));
     match outcome {
         Ok(result) => {
-            if let Some(completion) = completion {
-                completion.complete(Ok(result));
-            }
+            completion.complete(Ok(result));
             Ok(true)
         }
         Err(failure) => {
@@ -204,16 +147,14 @@ pub(super) async fn run(
                 }
                 Ok(uncertain)
             })();
-            if let Some(completion) = completion {
-                let reply = match &persisted {
-                    Ok(true) | Err(_) => FollowerPromotionPortError::OutcomeUnknown,
-                    Ok(false) if failure == Failure::AuthorizationDenied => {
-                        FollowerPromotionPortError::AuthorizationDenied
-                    }
-                    Ok(false) => FollowerPromotionPortError::Unavailable,
-                };
-                completion.complete(Err(reply));
-            }
+            let reply = match &persisted {
+                Ok(true) | Err(_) => FollowerPromotionPortError::OutcomeUnknown,
+                Ok(false) if failure == Failure::AuthorizationDenied => {
+                    FollowerPromotionPortError::AuthorizationDenied
+                }
+                Ok(false) => FollowerPromotionPortError::Unavailable,
+            };
+            completion.complete(Err(reply));
             persisted?;
             if generation.follower.is_some() {
                 Ok(false)
@@ -234,7 +175,7 @@ async fn execute(
     hosted_mcp: &Option<HostedMcp>,
     hosted_http: &Option<HostedHttp>,
     attempt: &mut Receipt,
-    authorization: Option<AuthorizedReplicationPromotionPreparation>,
+    authorization: AuthorizedReplicationPromotionPreparation,
     ingress: ServiceIngressKindV1,
     recovery: &MaintenanceRecoveryController,
 ) -> Result<PromoteFollowerResult, Failure> {
@@ -279,33 +220,44 @@ async fn execute(
             })
             .map_err(|_| Failure::StorageUnavailable)
     };
-    let voter_exclusion = generation
-        .follower
-        .as_ref()
-        .and_then(follower::RunningFollowerGeneration::voter_exclusion);
-    let (direct_peer, initial) = if authorization.is_none() {
-        let evidence = collect_quorum_fence_evidence(
-            database,
-            source,
-            &owner,
-            &prepared.identifiers,
-            attempt,
-            before_history,
-            voter_exclusion.as_deref(),
+    let (direct_peer, initial) = async {
+        // A separate configured connection leaves the receiver's single active
+        // stream untouched while first-time fence proof is obtained.
+        let peer = tokio::time::timeout(Duration::from_secs(30), follower::connect(source.clone()))
+            .await
+            .map_err(|_| Failure::FenceUnavailable)?
+            .map_err(|_| Failure::FenceUnavailable)?;
+        let mut initial = tokio::time::timeout(
+            Duration::from_secs(30),
+            peer.authenticated_primary_fence(proof_request()?, before),
         )
-        .await?;
-        (None, evidence)
-    } else {
-        let direct_primary = async {
-            // A separate configured connection leaves the receiver's single active
-            // stream untouched while first-time fence proof is obtained.
-            let peer =
-                tokio::time::timeout(Duration::from_secs(30), follower::connect(source.clone()))
-                    .await
-                    .map_err(|_| Failure::FenceUnavailable)?
-                    .map_err(|_| Failure::FenceUnavailable)?;
-            let mut initial = tokio::time::timeout(
-                Duration::from_secs(30),
+        .await
+        .map_err(|_| Failure::FenceUnavailable)?
+        .map_err(|error| match error {
+            riffdb_service::ReplicationFailure::Unavailable => Failure::FenceUnavailable,
+            _ => Failure::FenceInvalid,
+        })?
+        .into_evidence();
+        if request.lossless_switchover() && !lossless_fence_applied(&initial) {
+            let observed_seq = initial.fence().observed().sequence();
+            let fence_admin_seq = initial.fence().administration_sequence();
+            let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < catchup_deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let current_tail = generation
+                    .lifecycle
+                    .follower_history()
+                    .ok_or(Failure::DrainFailed)?
+                    .tail();
+                before = current_tail;
+                if current_tail.sequence() > observed_seq
+                    && current_tail.frontier().administration() >= Some(fence_admin_seq)
+                {
+                    break;
+                }
+            }
+            initial = tokio::time::timeout(
+                Duration::from_secs(5),
                 peer.authenticated_primary_fence(proof_request()?, before),
             )
             .await
@@ -315,60 +267,10 @@ async fn execute(
                 _ => Failure::FenceInvalid,
             })?
             .into_evidence();
-            if request.lossless_switchover() && !lossless_fence_applied(&initial) {
-                let observed_seq = initial.fence().observed().sequence();
-                let fence_admin_seq = initial.fence().administration_sequence();
-                let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-                while tokio::time::Instant::now() < catchup_deadline {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    let current_tail = generation
-                        .lifecycle
-                        .follower_history()
-                        .ok_or(Failure::DrainFailed)?
-                        .tail();
-                    before = current_tail;
-                    if current_tail.sequence() > observed_seq
-                        && current_tail.frontier().administration() >= Some(fence_admin_seq)
-                    {
-                        break;
-                    }
-                }
-                initial = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    peer.authenticated_primary_fence(proof_request()?, before),
-                )
-                .await
-                .map_err(|_| Failure::FenceUnavailable)?
-                .map_err(|error| match error {
-                    riffdb_service::ReplicationFailure::Unavailable => Failure::FenceUnavailable,
-                    _ => Failure::FenceInvalid,
-                })?
-                .into_evidence();
-            }
-            Ok::<_, Failure>((peer, initial))
         }
-        .await;
-        match direct_primary {
-            Ok((peer, initial)) => (Some(peer), initial),
-            Err(Failure::FenceUnavailable)
-                if database.replication().auto_failover
-                    && !database.replication().voters.is_empty() =>
-            {
-                let evidence = collect_quorum_fence_evidence(
-                    database,
-                    source,
-                    &owner,
-                    &prepared.identifiers,
-                    attempt,
-                    before_history,
-                    voter_exclusion.as_deref(),
-                )
-                .await?;
-                (None, evidence)
-            }
-            Err(error) => return Err(error),
-        }
-    };
+        Ok::<_, Failure>((peer, initial))
+    }
+    .await?;
     if frozen
         .as_ref()
         .is_some_and(|s| s.evidence().fence() != initial.fence())
@@ -415,55 +317,32 @@ async fn execute(
     phase(&owner, attempt, Phase::Offline)?;
     let path = database.database_path().to_path_buf();
     let inputs = prepared.startup_inputs.clone();
-    let capability = authorization
-        .as_ref()
-        .map(|auth| auth.principal().capability_id());
-    let (after_history, state, current) = tokio::task::spawn_blocking(move || {
+    let capability = authorization.principal().capability_id();
+    let (state, current) = tokio::task::spawn_blocking(move || {
         let checked = crate::startup::open_redb_follower_startup(&path, inputs)
             .map_err(|_| Failure::ValidationFailed)?;
-        let (history, state, snapshot) = checked
+        let (_, state, snapshot) = checked
             .applier
             .capture_read_progress_snapshot()
             .map_err(|_| Failure::StorageUnavailable)?;
-        let current = match capability {
-            Some(capability) => snapshot
-                .read_capability(capability)
-                .map_err(|_| Failure::StorageUnavailable)?,
-            None => None,
-        };
+        let current = snapshot
+            .read_capability(capability)
+            .map_err(|_| Failure::StorageUnavailable)?;
         drop(snapshot);
         checked.applier.close().map_err(|_| Failure::DrainFailed)?;
-        Ok::<_, Failure>((history, state, current))
+        Ok::<_, Failure>((state, current))
     })
     .await
     .map_err(|_| Failure::StorageUnavailable)??;
     let (_, applied, _) = state.attached_state().ok_or(Failure::FenceInvalid)?;
-    let final_proof = match direct_peer {
-        Some(peer) => tokio::time::timeout(
-            Duration::from_secs(30),
-            peer.authenticated_primary_fence(proof_request()?, applied),
-        )
-        .await
-        .map_err(|_| Failure::FenceUnavailable)?
-        .map_err(|_| Failure::FenceInvalid)?
-        .into_evidence(),
-        None => {
-            if applied == before {
-                initial.clone()
-            } else {
-                collect_quorum_fence_evidence(
-                    database,
-                    source,
-                    &owner,
-                    &prepared.identifiers,
-                    attempt,
-                    after_history,
-                    voter_exclusion.as_deref(),
-                )
-                .await?
-            }
-        }
-    };
+    let final_proof = tokio::time::timeout(
+        Duration::from_secs(30),
+        direct_peer.authenticated_primary_fence(proof_request()?, applied),
+    )
+    .await
+    .map_err(|_| Failure::FenceUnavailable)?
+    .map_err(|_| Failure::FenceInvalid)?
+    .into_evidence();
     if final_proof.fence() != initial.fence() {
         return Err(Failure::FenceInvalid);
     }
@@ -485,7 +364,7 @@ async fn execute(
         .authorization()
         .now()
         .map_err(|_| Failure::StorageUnavailable)?;
-    let timestamp = if let Some(authorization) = authorization {
+    let timestamp = {
         let current = current.ok_or(Failure::AuthorizationDenied)?;
         let facts = TransactionCurrentCapabilityFacts::new(
             current.capability_id(),
@@ -509,8 +388,6 @@ async fn execute(
             .map_err(|_| Failure::AuthorizationDenied)?
             .into_parts();
         timestamp
-    } else {
-        now
     };
     attempt
         .record_selection(selection)
@@ -731,189 +608,4 @@ pub(crate) fn parse_voter_entry(
         None => None,
     };
     Some((hold_id, Some(endpoint), server_name))
-}
-
-pub(crate) async fn collect_quorum_fence_evidence(
-    database: &DatabaseConfig,
-    source: &crate::config::FollowerSourceConfig,
-    owner: &crate::maintenance_adapter::SharedMaintenanceStorage,
-    identifiers: &ProductionIdentifierSources,
-    attempt: &Receipt,
-    follower_history: riffdb_storage_api::ChangelogHistoryStateV3,
-    voter_exclusion: Option<&crate::replication_source::VoterExclusionFence>,
-) -> Result<riffdb_storage_api::PrimaryFenceSourceEvidenceV1, Failure> {
-    let applied = follower_history.tail();
-    let request = attempt.request();
-    let configured_voters = &database.replication().voters;
-    if !database.replication().auto_failover
-        || configured_voters.is_empty()
-        || configured_voters.len() > riffdb_types::MAX_REPLICATION_VOTERS_V1
-    {
-        return Err(Failure::FenceInvalid);
-    }
-    let mut voter_ids = Vec::with_capacity(configured_voters.len());
-    let mut remote_peers = Vec::new();
-    for entry in configured_voters {
-        let (hold_id, endpoint, server_name) =
-            parse_voter_entry(entry).ok_or(Failure::FenceInvalid)?;
-        if voter_ids.contains(&hold_id) {
-            return Err(Failure::FenceInvalid);
-        }
-        voter_ids.push(hold_id);
-        if hold_id != source.hold
-            && let Some(endpoint) = endpoint
-        {
-            remote_peers.push((hold_id, endpoint, server_name));
-        }
-    }
-    if !voter_ids.contains(&source.hold) {
-        return Err(Failure::FenceInvalid);
-    }
-    let proposed_epoch = source
-        .lineage
-        .leadership_epoch()
-        .checked_next()
-        .ok_or(Failure::CounterExhausted)?;
-    let seq = std::num::NonZeroU64::new(applied.sequence().get()).ok_or(Failure::FenceInvalid)?;
-    let candidate_pos = riffdb_types::ReplicationEpochVotePositionV1::new(
-        seq,
-        applied.history_hash(),
-        applied.frontier(),
-    );
-    let self_vote = {
-        let mut slot = owner.write().map_err(|_| Failure::StorageUnavailable)?;
-        let storage = slot
-            .ordinary_mut()
-            .map_err(|_| Failure::StorageUnavailable)?;
-        let existing = storage
-            .ordinary_ref()
-            .read_promised_leadership_epoch()
-            .map_err(|_| Failure::StorageUnavailable)?;
-        let can_self_promise = existing.is_none_or(|(promised, candidate)| {
-            proposed_epoch > promised || (proposed_epoch == promised && candidate == source.hold)
-        });
-        if !can_self_promise {
-            return Err(Failure::FenceInvalid);
-        }
-        // F-05: Fail closed if no voter exclusion fence is configured.
-        let Some(fence) = voter_exclusion else {
-            return Err(Failure::FenceInvalid);
-        };
-        let admission =
-            fence.try_admit_vote(proposed_epoch.get(), std::time::Instant::now(), || {
-                storage
-                    .ordinary_ref()
-                    .persist_promised_leadership_epoch(proposed_epoch, source.hold)
-                    .map_err(|_| Failure::StorageUnavailable)
-            })?;
-        match admission {
-            crate::replication_source::VoteAdmission::Granted => {}
-            crate::replication_source::VoteAdmission::Excluded => {
-                return Err(Failure::FenceUnavailable);
-            }
-            crate::replication_source::VoteAdmission::Rejected => {
-                return Err(Failure::FenceInvalid);
-            }
-        }
-        riffdb_types::ReplicationEpochVoteV1::new(
-            source.hold,
-            source.lineage.database_id(),
-            source.lineage.history_incarnation(),
-            proposed_epoch,
-            source.hold,
-            candidate_pos,
-            candidate_pos,
-            true,
-        )
-        .ok_or(Failure::FenceInvalid)?
-    };
-    let mut collected_votes = vec![self_vote];
-    let mut saw_lagging_or_higher_epoch_rejection = false;
-    // F-08: Fan out remote epoch-vote RPCs concurrently with bounded per-peer
-    // timeout and match `daemon_demotion`'s TLS fallback identity (`endpoint.identity()`).
-    let mut vote_tasks = tokio::task::JoinSet::new();
-    for (peer_hold, endpoint, server_name) in remote_peers {
-        let req_id = identifiers
-            .request_ids()
-            .next_request_id()
-            .map_err(|_| Failure::StorageUnavailable)?;
-        let vote_request = riffdb_types::ReplicationEpochVoteRequestV1::new(
-            req_id,
-            request.target(),
-            proposed_epoch,
-            candidate_pos,
-        )
-        .ok_or(Failure::FenceInvalid)?;
-        let identity = server_name.unwrap_or_else(|| endpoint.identity().clone());
-        let Ok(tls) = riffdb_config::TlsClientConfig::new(
-            endpoint,
-            source.tls.trust_root().clone(),
-            identity,
-            Duration::from_secs(5),
-            Duration::from_secs(30),
-            std::num::NonZeroU32::MIN,
-            std::num::NonZeroU32::MIN,
-        ) else {
-            continue;
-        };
-        let peer_config = crate::config::FollowerSourceConfig {
-            tls,
-            credential: source.credential.clone(),
-            database: source.database.clone(),
-            lineage: source.lineage,
-            hold: peer_hold,
-        };
-        vote_tasks.spawn(async move {
-            let Ok(Ok(peer)) =
-                tokio::time::timeout(Duration::from_secs(5), follower::connect(peer_config)).await
-            else {
-                return None;
-            };
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                peer.request_epoch_vote(vote_request),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-        });
-    }
-    while let Some(joined) = vote_tasks.join_next().await {
-        let Ok(Some(vote)) = joined else {
-            continue;
-        };
-        if vote.granted() {
-            collected_votes.push(vote);
-        } else if !candidate_pos.is_at_least_as_up_to_date_as(vote.voter_applied())
-            || vote.promised_epoch() > proposed_epoch
-        {
-            saw_lagging_or_higher_epoch_rejection = true;
-        }
-    }
-    let certificate = riffdb_types::QuorumFenceCertificateV1::new(
-        source.lineage.database_id(),
-        source.lineage.history_incarnation(),
-        source.lineage.leadership_epoch(),
-        proposed_epoch,
-        source.hold,
-        candidate_pos,
-        &voter_ids,
-        collected_votes,
-    )
-    .map_err(|_| {
-        if saw_lagging_or_higher_epoch_rejection {
-            Failure::FenceInvalid
-        } else {
-            Failure::FenceUnavailable
-        }
-    })?;
-    riffdb_storage_api::PrimaryFenceSourceEvidenceV1::from_quorum_fence_certificate(
-        &certificate,
-        request,
-        attempt.request_id(),
-        attempt.principal().clone(),
-        attempt.timestamp(),
-        follower_history,
-    )
-    .map_err(|_| Failure::FenceInvalid)
 }

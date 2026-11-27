@@ -203,6 +203,13 @@ fn plane_cells() -> Option<ControlPlaneCells> {
     CELLS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The vote cell of the configured control plane, which fences this node's
+/// received frames and acknowledgements (ADR-0387 decision 6a); `None`
+/// without one.
+pub(crate) fn vote_cell() -> Option<Arc<ControlVoteCell>> {
+    plane_cells().map(|cells| cells.vote)
+}
+
 /// Admission and release of this process's authoritative work bound to the
 /// configured control plane, for a store whose writes carry `data_epoch`
 /// (ADR-0387 decision 5). `None` without a configured control plane: a
@@ -328,12 +335,13 @@ async fn start(
         return None;
     }
     let cells = plane_cells()?;
+    let vote = Arc::clone(&cells.vote);
     let plane = Arc::new(
         ControlPlane::start_with_peers(store, settings.config, cells, Arc::new(transport))
             .await
             .ok()?,
     );
-    plane.attach_frontier_source(Arc::new(HistoryFrontier(history)));
+    plane.attach_frontier_source(Arc::new(HistoryFrontier { history, vote }));
     lifecycle
         .install_control_plane(Arc::new(ControlPlaneEndpoint {
             plane: Arc::clone(&plane),
@@ -345,13 +353,18 @@ async fn start(
     Some(plane)
 }
 
-/// The durable history's head as a frontier position. The prepared-cutover
-/// rank of annex 4.2 is reported once WP-983 reads it under the report lock.
-struct HistoryFrontier(HistoryReader);
+/// The durable history's head as a frontier position, read under the report
+/// lock that orders it against every acknowledgement this node sends
+/// (ADR-0387 annex 4.1). No store holds a prepared-cutover marker yet
+/// (ADR-0380's marker is WP-953's), so no report carries the annex 4.2 rank.
+struct HistoryFrontier {
+    history: HistoryReader,
+    vote: Arc<ControlVoteCell>,
+}
 
 impl ControlFrontierSource for HistoryFrontier {
     fn frontier(&self) -> Option<ControlFrontierPosition> {
-        let history = (self.0)()?;
+        let history = self.vote.under_report_lock(|_| (self.history)())?;
         let lineage = history.lineage();
         let tail = history.tail();
         Some(ControlFrontierPosition {

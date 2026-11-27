@@ -16,14 +16,8 @@ use riffdb_types::DualFrontier;
 pub(super) struct RunningFollowerGeneration {
     worker: RunningFollowerReceiver,
     service: crate::process_graph::RunningFollowerService,
-    voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
 }
 impl RunningFollowerGeneration {
-    pub(super) fn voter_exclusion(
-        &self,
-    ) -> Option<Arc<crate::replication_source::VoterExclusionFence>> {
-        self.voter_exclusion.clone()
-    }
     pub(super) fn is_available(&self) -> bool {
         self.service.is_available()
     }
@@ -188,58 +182,7 @@ async fn start_inner(
             return Err(error);
         }
     };
-    let mut initial_promised = source.lineage.leadership_epoch().get();
-    if let Some((promised, _)) = maintenance_storage
-        .read()
-        .map_err(|_| DaemonError::MaintenanceDriver)?
-        .ordinary_ref()
-        .map_err(|_| DaemonError::MaintenanceDriver)?
-        .read_promised_leadership_epoch()
-        .map_err(DaemonError::MaintenanceStorage)?
-    {
-        receiver.record_promised_leadership_epoch(promised);
-        initial_promised = initial_promised.max(promised.get());
-    }
-    // F-05: Always enforce voter exclusion windows whenever this node participates
-    // in a configured voter set, even when `auto_failover = false`, so a passive
-    // voter that renewed the primary's lease cannot grant an overlapping higher-epoch vote.
-    let voter_exclusion = if !database.replication().voters.is_empty() {
-        let fence = crate::replication_source::VoterExclusionFence::new(
-            database.replication().lease_duration,
-            source.lineage.leadership_epoch().get(),
-            initial_promised,
-            std::time::Instant::now(),
-            true,
-        );
-        receiver.set_voter_exclusion(Some(Arc::clone(&fence)));
-        Some(fence)
-    } else {
-        None
-    };
-    if !database.replication().voters.is_empty() {
-        receiver.set_lease_duration(Some(database.replication().lease_duration));
-    }
-    if database.replication().auto_failover && !database.replication().voters.is_empty() {
-        let mut voter_ids = Vec::with_capacity(database.replication().voters.len());
-        for entry in &database.replication().voters {
-            if let Some((hold_id, _, _)) = crate::daemon::promotion::parse_voter_entry(entry) {
-                voter_ids.push(hold_id);
-            }
-        }
-        receiver.set_auto_failover(crate::replication_source::AutoFailoverCoordinator::new(
-            voter_ids,
-            source.hold,
-            database.replication().lease_duration,
-            database.replication().election_timeout,
-            std::time::Instant::now(),
-        ));
-    }
-    let epoch_vote = crate::process_graph::FollowerEpochVoteConfig {
-        voter_hold_id: source.hold,
-        maintenance_storage,
-        promised_epoch: receiver.promised_epoch_handle(),
-        voter_exclusion: voter_exclusion.clone(),
-    };
+    receiver.set_control_vote(crate::control_plane_host::vote_cell());
     let prepared = receiver.prepare_service().await;
     let (evidence, reads, notifier) = match prepared {
         Ok(value) => value,
@@ -257,10 +200,6 @@ async fn start_inner(
         build,
     );
     let routing = lifecycle.runtime_routing();
-    let worker_promotion = database
-        .replication()
-        .auto_failover
-        .then(|| Arc::clone(&promotion));
     let demotion_replay = crate::replication_role_state::load_verified_role_state(
         database.database_path(),
         database.alias(),
@@ -268,7 +207,7 @@ async fn start_inner(
     .ok()
     .flatten()
     .and_then(|role| crate::replication_role_state::resolve_demotion_replay_evidence(&role));
-    let service = crate::process_graph::RunningFollowerService::start_with_epoch_vote(
+    let service = crate::process_graph::RunningFollowerService::start_with_demotion_replay(
         evidence,
         reads,
         notifier,
@@ -284,7 +223,6 @@ async fn start_inner(
         clocks,
         lifecycle,
         Some(promotion),
-        Some(epoch_vote),
         demotion_replay,
     );
     let service = match service {
@@ -297,17 +235,8 @@ async fn start_inner(
             return Err(DaemonError::GraphBuild(error));
         }
     };
-    match RunningFollowerReceiver::start_with_routing_and_promotion(
-        receiver,
-        peer,
-        routing,
-        worker_promotion,
-    ) {
-        Ok(worker) => Ok(Some(RunningFollowerGeneration {
-            worker,
-            service,
-            voter_exclusion,
-        })),
+    match RunningFollowerReceiver::start_with_routing(receiver, peer, routing) {
+        Ok(worker) => Ok(Some(RunningFollowerGeneration { worker, service })),
         Err(error) => {
             service
                 .shutdown()

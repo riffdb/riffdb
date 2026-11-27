@@ -75,9 +75,7 @@ use crate::{DATABASE_METADATA_KEY, EMERGENCY_INTERNAL_MESSAGE};
 const GRPC_TIMEOUT_METADATA_KEY: &str = "grpc-timeout";
 #[path = "replication.rs"]
 mod replication;
-pub use replication::{
-    ReplicationEpochVoteHandler, ReplicationResponseStream, ReplicationVoteServiceServer,
-};
+pub use replication::ReplicationResponseStream;
 #[path = "control_plane.rs"]
 mod control_plane;
 pub use control_plane::{
@@ -110,11 +108,6 @@ pub trait GrpcLifecycleRoute: Send + Sync {
 
     /// Admits the administrative replication service only in the ready stage.
     fn admit_replication(&self) -> Option<Arc<dyn riffdb_service::ReplicationApplication>> {
-        None
-    }
-
-    /// Admits the administrative voter epoch-vote handler on active follower routes (`ADR-0337`).
-    fn admit_replication_epoch_vote(&self) -> Option<Arc<dyn ReplicationEpochVoteHandler>> {
         None
     }
 
@@ -844,16 +837,6 @@ impl GrpcApplication {
         (operation == ServiceOperationV1::ExecuteQuery)
             .then(|| lifecycle.read_stage_telemetry())
             .flatten()
-    }
-
-    fn normal_context(
-        &self,
-        metadata: &MetadataMap,
-        request_id: RequestId,
-        security: &CheckedGrpcSecurityContext,
-    ) -> Result<(RequestContext, CancellationGuard), Status> {
-        self.normal_context_timed(metadata, request_id, security, None)
-            .map(|(context, cancellation, _authn)| (context, cancellation))
     }
 
     /// Assembles the request context and reports how long authentication took.
@@ -2266,8 +2249,7 @@ impl GrpcApplication {
                     &security.bootstrap_keys,
                 )?;
             }
-            "/riffdb.v1.ReplicationService/StreamChangelog"
-            | "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote" => {
+            "/riffdb.v1.ReplicationService/StreamChangelog" => {
                 if !self.replication_confidential {
                     return Err(Status::permission_denied(
                         "replication requires a confidential connection",
@@ -2276,12 +2258,7 @@ impl GrpcApplication {
                 // Admit, then authenticate, before the strict decoder reads the
                 // body. Admission is a pure check; the handler admits again.
                 let lifecycle = self.select_lifecycle(&metadata)?;
-                let admitted = if path == "/riffdb.v1.ReplicationService/StreamChangelog" {
-                    lifecycle.admit_replication().is_some()
-                } else {
-                    lifecycle.admit_replication_epoch_vote().is_some()
-                };
-                if !admitted {
+                if lifecycle.admit_replication().is_none() {
                     return Err(service_not_ready());
                 }
                 let security = lifecycle.security_context().ok_or_else(service_not_ready)?;

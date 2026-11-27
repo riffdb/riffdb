@@ -563,9 +563,10 @@ async fn replication_structural_rejection_is_the_fixed_error(daemon: &Daemon) ->
 }
 
 // ADR-0391 decision 4: readiness admission runs before authentication and the
-// body. On this standalone primary the epoch vote (a follower RPC), follower
-// promotion, and bootstrap are not admitted, so even an authenticated caller
-// with a corrupt body receives StorageUnavailable, not the validation error.
+// body. On this standalone primary follower promotion and bootstrap are not
+// admitted, so even an authenticated caller with a corrupt body receives
+// StorageUnavailable, not the validation error. The hand-built election's epoch
+// vote is no longer served at all (ADR-0387 decision 14).
 // req: SVE-002
 async fn admission_precedes_structural_validation(daemon: &Daemon) -> TestResult<()> {
     let vote = daemon
@@ -576,10 +577,13 @@ async fn admission_precedes_structural_validation(daemon: &Daemon) -> TestResult
         )
         .await
         .err()
-        .ok_or("an unadmitted epoch vote was accepted")?;
+        .ok_or("the removed epoch vote was served")?;
     let mut failures = Vec::new();
-    if let Err(error) = assert_storage_unavailable("authenticated corrupt epoch vote", &vote) {
-        failures.push(error.to_string());
+    if vote.code() != Code::Unimplemented {
+        failures.push(format!(
+            "removed epoch vote: expected UNIMPLEMENTED, got {:?}",
+            vote.code()
+        ));
     }
     let promote = daemon
         .unary(

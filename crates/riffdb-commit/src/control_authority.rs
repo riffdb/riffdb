@@ -14,8 +14,8 @@
 //! the vote cell, read after the write is durable, proves the node has not
 //! voted past its epoch.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use riffdb_types::LeadershipEpochV1;
@@ -149,10 +149,13 @@ impl ControlLeaseClock for BoottimeLeaseClock {
     }
 }
 
-/// The epoch the node's persisted vote maps to.
+/// The epoch the node's persisted vote maps to, and the report lock under
+/// which a member acknowledges a durable frame and a frontier report reads
+/// the vote and the durable received frontier (ADR-0387 annex 4.1).
 #[derive(Debug, Default)]
 pub struct ControlVoteCell {
     epoch: AtomicU64,
+    report: Mutex<()>,
 }
 
 impl ControlVoteCell {
@@ -161,7 +164,25 @@ impl ControlVoteCell {
     pub const fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
+            report: Mutex::new(()),
         }
+    }
+
+    /// Runs `read` under the report lock with the epoch the persisted vote
+    /// maps to, if any. An acknowledgement decided inside `read` and a
+    /// frontier report read inside it are ordered: an acknowledged position
+    /// is at or below every later report of the node. `read` must be short
+    /// and must not block on I/O beyond reading published state.
+    pub fn under_report_lock<T>(&self, read: impl FnOnce(Option<LeadershipEpochV1>) -> T) -> T {
+        let _report = self.report.lock().unwrap_or_else(PoisonError::into_inner);
+        read(LeadershipEpochV1::new(self.load()))
+    }
+
+    /// Whether this node may apply or acknowledge a frame of `epoch`
+    /// received now: its persisted vote maps to no higher epoch (decision 6a).
+    #[must_use]
+    pub fn admits_frame_epoch(&self, epoch: LeadershipEpochV1) -> bool {
+        self.load() <= epoch.get()
     }
 
     /// Publishes the epoch a durable vote maps to. A vote never moves back,

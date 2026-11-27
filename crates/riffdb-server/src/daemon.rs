@@ -6161,8 +6161,7 @@ fn application_router(
         .add_service(application.commit_server())
         .add_service(application.event_server())
         .add_service(application.admin_server())
-        .add_service(application.replication_server())
-        .add_service(application.replication_vote_server());
+        .add_service(application.replication_server());
     let routes = routes
         .into_axum_router()
         .layer(axum::middleware::from_fn(crate::telemetry_ingress::grpc));

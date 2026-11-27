@@ -22,42 +22,29 @@ impl RunningFollowerReceiver {
         receiver: FollowerReceiver,
         peer: Arc<dyn ReplicationSourcePort>,
     ) -> Result<Self, Failure> {
-        Self::start_inner(receiver, peer, None, None)
+        Self::start_inner(receiver, peer, None)
     }
 
     /// Joins receiver completion to the daemon's existing per-generation fence.
-    #[cfg(test)]
     pub(crate) fn start_with_routing(
         receiver: FollowerReceiver,
         peer: Arc<dyn ReplicationSourcePort>,
         routing: crate::runtime_support::RuntimeRoutingState,
     ) -> Result<Self, Failure> {
-        Self::start_inner(receiver, peer, Some(routing), None)
-    }
-
-    /// Joins receiver completion to the daemon's existing per-generation fence
-    /// and forwards automatic failover election triggers to the promotion owner.
-    pub(crate) fn start_with_routing_and_promotion(
-        receiver: FollowerReceiver,
-        peer: Arc<dyn ReplicationSourcePort>,
-        routing: crate::runtime_support::RuntimeRoutingState,
-        promotion: Option<Arc<crate::promotion_admission::PromotionController>>,
-    ) -> Result<Self, Failure> {
-        Self::start_inner(receiver, peer, Some(routing), promotion)
+        Self::start_inner(receiver, peer, Some(routing))
     }
 
     fn start_inner(
         receiver: FollowerReceiver,
         peer: Arc<dyn ReplicationSourcePort>,
         routing: Option<crate::runtime_support::RuntimeRoutingState>,
-        promotion: Option<Arc<crate::promotion_admission::PromotionController>>,
     ) -> Result<Self, Failure> {
         let capacity = Arc::clone(receiver.owner.as_ref().ok_or_else(busy)?.permit.semaphore());
         let (stop, stopped) = oneshot::channel();
         let guard = ReceiverRoutingGuard(routing);
         let task = tokio::spawn(async move {
             let _guard = guard;
-            run(receiver, peer, stopped, capacity, promotion).await
+            run(receiver, peer, stopped, capacity).await
         });
         Ok(Self {
             stop: Some(stop),
@@ -122,12 +109,9 @@ async fn run(
     peer: Arc<dyn ReplicationSourcePort>,
     stopped: oneshot::Receiver<()>,
     capacity: Arc<Semaphore>,
-    promotion: Option<Arc<crate::promotion_admission::PromotionController>>,
 ) -> Result<(), Failure> {
     let mut stopped = StopSignal::observed(stopped);
-    let initial_retry = receiver
-        .auto_failover_poll_interval()
-        .map_or(INITIAL_RETRY, |interval| interval.min(INITIAL_RETRY));
+    let initial_retry = INITIAL_RETRY;
     let mut retry = initial_retry;
     let outcome = loop {
         if stopped.requested() {
@@ -147,36 +131,11 @@ async fn run(
                 // A healthy source can close at its idle/lifetime limit. Reset
                 // failure backoff so prior silence does not delay new commits.
                 retry = initial_retry;
-                if let Some(ref controller) = promotion {
-                    if receiver.should_start_auto_failover_election(Instant::now()) {
-                        let _ = controller.submit_auto_failover();
-                    }
-                } else if receiver
-                    .poll_auto_failover_election(Instant::now())
-                    .is_some()
-                {
-                    break Err(Failure::Source(
-                        riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-                    ));
-                }
                 if receiver.has_pending_cutover() || receiver.take_immediate_ack_flush() {
                     continue;
                 }
             }
-            Err(error) if transient(error) && receiver.owner.is_some() => {
-                if let Some(ref controller) = promotion {
-                    if receiver.should_start_auto_failover_election(Instant::now()) {
-                        let _ = controller.submit_auto_failover();
-                    }
-                } else if receiver
-                    .poll_auto_failover_election(Instant::now())
-                    .is_some()
-                {
-                    break Err(Failure::Source(
-                        riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-                    ));
-                }
-            }
+            Err(error) if transient(error) && receiver.owner.is_some() => {}
             Err(error) => break Err(error),
         }
         // EOF is also paced: an idle or repeatedly closing source cannot cause
@@ -187,12 +146,7 @@ async fn run(
             () = tokio::time::sleep(retry) => {},
         }
         if result.is_err() {
-            let max_retry = receiver
-                .auto_failover_poll_interval()
-                .map_or(MAX_RETRY, |interval| {
-                    interval.max(Duration::from_millis(25))
-                });
-            retry = retry.saturating_mul(2).min(max_retry);
+            retry = retry.saturating_mul(2).min(MAX_RETRY);
         }
     };
     let close = if receiver.owner.is_some() {

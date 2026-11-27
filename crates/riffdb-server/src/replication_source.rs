@@ -1,10 +1,7 @@
 //! Bounded production replication over immutable publication pins and held artifacts.
 #[path = "replication_source_bootstrap.rs"]
 mod bootstrap;
-#[path = "replication_lease.rs"]
-pub(crate) mod lease;
 use crate::replication_bootstrap::BootstrapSourceJobs;
-pub(crate) use lease::{AutoFailoverCoordinator, VoteAdmission, VoterExclusionFence};
 
 use crate::replication_publication::ReplicationPublishedSnapshots;
 use riffdb_service::{

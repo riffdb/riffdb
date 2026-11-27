@@ -7,9 +7,7 @@
 
 #[path = "follower_service.rs"]
 mod follower;
-pub(crate) use follower::{
-    FollowerDemotionReplayEvidence, FollowerEpochVoteConfig, RunningFollowerService,
-};
+pub(crate) use follower::{FollowerDemotionReplayEvidence, RunningFollowerService};
 
 use std::error::Error;
 use std::fmt;

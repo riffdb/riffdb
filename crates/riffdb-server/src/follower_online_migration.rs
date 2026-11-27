@@ -223,28 +223,11 @@ fn is_transient_or_resource_finding(code: &'static str) -> bool {
 #[derive(Default)]
 pub(crate) struct FollowerOnlineMigrationTracker {
     active: Option<ActiveFollowerMigrationStage>,
-    /// Upper bound of one backfill slice run while applying a frame, so a
-    /// leased follower returns to renew its acknowledgement in time.
-    slice_time_cap: Option<Duration>,
 }
 
 impl FollowerOnlineMigrationTracker {
     /// Returns `true` when a prepared follower online migration stage still has
     /// remaining backfill batches to execute incrementally between frames (F-48).
-    /// Bounds every backfill slice run while applying a frame by the leased
-    /// renewal schedule (`replication_source::lease`), so the follower looks
-    /// at its renewal deadline often enough to keep the primary's lease.
-    pub(crate) fn set_lease_duration(&mut self, lease: Option<Duration>) {
-        self.slice_time_cap = lease.map(crate::replication_source::lease::backfill_slice_budget);
-    }
-
-    fn slice_time_budget(&self) -> Duration {
-        self.slice_time_cap
-            .map_or(FOLLOWER_BACKFILL_STEP_TIME_BUDGET, |cap| {
-                cap.min(FOLLOWER_BACKFILL_STEP_TIME_BUDGET)
-            })
-    }
-
     #[must_use]
     pub(crate) fn has_pending_backfill(&self) -> bool {
         self.active
@@ -311,7 +294,7 @@ impl FollowerOnlineMigrationTracker {
         startup_inputs: &StartupValidationInputs,
         cancellation: &Arc<AtomicBool>,
     ) -> Result<FollowerMigrationApplyOutcome, StorageError> {
-        let slice_time_budget = self.slice_time_budget();
+        let slice_time_budget = FOLLOWER_BACKFILL_STEP_TIME_BUDGET;
         let mut prepare_in_frame: Option<(usize, OnlineMigrationPrepareV1)> = None;
         let mut abort_in_frame: Option<(usize, riffdb_types::ContractMigrationOperationId)> = None;
         let mut cutover_in_frame: Option<(usize, riffdb_storage_api::ContractMigrationCutoverV1)> =

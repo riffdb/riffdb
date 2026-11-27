@@ -205,6 +205,60 @@ async fn continuous_receiver_attaches_after_local_ack_and_reconnects_without_idl
     assert_eq!(reopened.applier.durable_position().unwrap(), applied);
 }
 
+/// CPC-006 and decision 6a: once its persisted vote maps above the stream's
+/// epoch, a member applies no newly received frame and sends no
+/// acknowledgement of that epoch. Frames durable before the vote stay; the
+/// refusal is the typed stale-epoch outcome, and no request reaches the source.
+// req: CPC-006, REP-003
+#[tokio::test]
+async fn a_member_refuses_frames_and_acknowledgements_of_an_epoch_below_its_vote() {
+    let (fixture, build) = fixture().await;
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    let epoch = fixture
+        .manifest
+        .fence()
+        .history()
+        .lineage()
+        .leadership_epoch();
+    let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+    // A vote at the stream's own epoch admits it: attach, then apply.
+    vote.publish(epoch);
+    receiver.set_control_vote(Some(Arc::clone(&vote)));
+    let applied = receiver.advance(&fixture.peer).await.unwrap().unwrap();
+    let sent = fixture.peer.requests.lock().unwrap().len();
+    assert!(matches!(
+        fixture.peer.requests.lock().unwrap()[0].phase,
+        ReplicationPhase::Attach { .. }
+    ));
+
+    // The member votes for a higher term: nothing more is applied or
+    // acknowledged, whether or not a stream is still open.
+    vote.publish(epoch.checked_next().unwrap());
+    for _ in 0..3 {
+        assert_eq!(
+            receiver.advance(&fixture.peer).await,
+            Err(Failure::Source(
+                riffdb_service::ReplicationStreamErrorV3::StaleEpoch
+            ))
+        );
+    }
+    assert_eq!(
+        fixture.peer.requests.lock().unwrap().len(),
+        sent,
+        "no acknowledgement of the old epoch is sent after the vote"
+    );
+    receiver.close().await.unwrap();
+    let reopened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
+    assert_eq!(
+        reopened.applier.durable_position().unwrap(),
+        applied,
+        "frames durable before the vote stay; none after it is applied"
+    );
+}
+
 struct WithheldPeer<'a> {
     peer: &'a FinitePeer,
     entered: Arc<tokio::sync::Notify>,
@@ -764,209 +818,6 @@ async fn dropping_follower_worker_requests_stop_and_preserves_drain_custody() {
         peer.peer.history()
     );
     drop(drained);
-}
-
-#[tokio::test]
-async fn follower_worker_auto_failover_refreshes_on_primary_activity_and_fences_epoch_on_timeout() {
-    let (fixture, build) = fixture().await;
-    let mut receiver = build
-        .publish_and_follow(fixture.path.clone())
-        .await
-        .unwrap();
-    let hold_id = fixture.manifest.fence().hold_id();
-    let other_voter = ReplicationSourceHoldIdV1::new([0x72; 16]).unwrap();
-    let coord = crate::replication_source::AutoFailoverCoordinator::new(
-        vec![hold_id, other_voter],
-        hold_id,
-        Duration::from_secs(10),
-        Duration::from_secs(20),
-        std::time::Instant::now() - Duration::from_secs(25),
-    )
-    .unwrap();
-    receiver.set_auto_failover(Some(coord));
-    // Receiving a live stream and frame from the primary records primary activity,
-    // resetting the election timeout so poll_auto_failover_election returns None.
-    let applied = receiver.advance(&fixture.peer).await.unwrap().unwrap();
-    assert!(applied.sequence() > fixture.manifest.fence().history().tail().sequence());
-    assert_eq!(receiver.poll_auto_failover_election(Instant::now()), None);
-    let promised_handle = receiver.promised_epoch_handle();
-    let initial_epoch = fixture
-        .manifest
-        .fence()
-        .history()
-        .lineage()
-        .leadership_epoch();
-    assert_eq!(promised_handle.load(Ordering::SeqCst), initial_epoch.get());
-
-    // Now configure an already-expired coordinator and run the supervised follower worker
-    // against a transiently unavailable primary; the worker must trigger election and
-    // fence its promised leadership epoch to initial_epoch + 1.
-    let expired_coord = crate::replication_source::AutoFailoverCoordinator::new(
-        vec![hold_id, other_voter],
-        hold_id,
-        Duration::from_secs(10),
-        Duration::from_secs(20),
-        std::time::Instant::now() - Duration::from_secs(25),
-    )
-    .unwrap();
-    receiver.set_auto_failover(Some(expired_coord));
-    let peer = Arc::new(WorkerPeer {
-        peer: fixture.peer,
-        calls: 0.into(),
-        waiting: tokio::sync::Notify::new(),
-        terminal: false,
-    });
-    let mut worker = super::worker::RunningFollowerReceiver::start(receiver, peer).unwrap();
-    assert_eq!(
-        worker.finished().await,
-        Err(Failure::Source(
-            riffdb_service::ReplicationStreamErrorV3::StaleEpoch
-        ))
-    );
-    assert_eq!(
-        promised_handle.load(Ordering::SeqCst),
-        initial_epoch.checked_next().unwrap().get()
-    );
-    assert_eq!(fixture.jobs.capacity.available_permits(), 1);
-}
-
-#[tokio::test]
-async fn f48_auto_failover_election_is_suppressed_while_local_cutover_backfill_is_pending() {
-    let (fixture, build) = fixture().await;
-    let mut receiver = build
-        .publish_and_follow(fixture.path.clone())
-        .await
-        .unwrap();
-    let hold_id = fixture.manifest.fence().hold_id();
-    let other_voter = ReplicationSourceHoldIdV1::new([0x73; 16]).unwrap();
-    // Manual clock: one base instant, and every `now` is that instant plus an
-    // offset. Nothing is read from the clock again and nothing is subtracted
-    // from it, so the test cannot drift or underflow on a freshly booted host.
-    let t0 = std::time::Instant::now();
-    let at = |offset: Duration| -> Instant { (t0 + offset).into() };
-    let election_timeout = Duration::from_secs(20);
-    let coord = crate::replication_source::AutoFailoverCoordinator::new(
-        vec![hold_id, other_voter],
-        hold_id,
-        Duration::from_secs(10),
-        election_timeout,
-        t0,
-    )
-    .unwrap();
-    // This follower is voter rank 0, so its effective timeout has no offset.
-    assert_eq!(coord.effective_election_timeout(), election_timeout);
-    receiver.set_auto_failover(Some(coord));
-    let tick = Duration::from_nanos(1);
-
-    // A multi-slice local cutover backfill is in progress. No renewal has been
-    // answered, so the normal election timeout applies from the last frame.
-    receiver.pending_cutover = Some((vec![0x01], None));
-    let promised = receiver.promised_epoch_handle();
-    let before = promised.load(Ordering::SeqCst);
-    for offset in [election_timeout / 2, election_timeout - tick] {
-        assert!(
-            !receiver.should_start_auto_failover_election(at(offset)),
-            "no election before the timeout during pending_cutover backfill at {offset:?}"
-        );
-        assert_eq!(receiver.poll_auto_failover_election(at(offset)), None);
-    }
-    // Nothing is promised while the election is not due.
-    assert_eq!(promised.load(Ordering::SeqCst), before);
-
-    // A renewal the primary answered moves the baseline, and only that.
-    let renewed = election_timeout - tick;
-    receiver
-        .auto_failover
-        .as_mut()
-        .unwrap()
-        .record_answered_renewal(t0 + renewed);
-    assert_eq!(promised.load(Ordering::SeqCst), before);
-    for offset in [election_timeout, renewed + election_timeout - tick] {
-        assert!(
-            !receiver.should_start_auto_failover_election(at(offset)),
-            "an answered renewal must defer the election at {offset:?}"
-        );
-    }
-    assert!(receiver.pending_cutover.is_some());
-
-    // Renewals then stop being answered: the election is due one timeout after
-    // the last answered one, and is submitted once per election timeout, not
-    // once per backfill slice.
-    let bound = renewed + election_timeout;
-    assert!(
-        receiver.should_start_auto_failover_election(at(bound)),
-        "a follower whose renewals go unanswered must elect during backfill"
-    );
-    for offset in [bound + tick, bound + election_timeout - tick] {
-        assert!(
-            !receiver.should_start_auto_failover_election(at(offset)),
-            "a second submission within one election timeout at {offset:?}"
-        );
-        assert_eq!(receiver.poll_auto_failover_election(at(offset)), None);
-    }
-    assert_eq!(promised.load(Ordering::SeqCst), before);
-    assert!(
-        receiver
-            .poll_auto_failover_election(at(bound + election_timeout))
-            .is_some()
-    );
-    assert!(!receiver.should_start_auto_failover_election(at(bound + election_timeout + tick)));
-
-    // Once pending_cutover clears (and without fresh primary activity), the
-    // normal, unpaced election eligibility resumes.
-    receiver.pending_cutover = None;
-    assert!(receiver.should_start_auto_failover_election(at(bound)));
-    assert!(receiver.should_start_auto_failover_election(at(bound + tick)));
-}
-
-#[tokio::test]
-async fn follower_worker_with_promotion_controller_submits_auto_failover_without_fencing_routing() {
-    let (fixture, build) = fixture().await;
-    let mut receiver = build
-        .publish_and_follow(fixture.path.clone())
-        .await
-        .unwrap();
-    let hold_id = fixture.manifest.fence().hold_id();
-    let other_voter = ReplicationSourceHoldIdV1::new([0x72; 16]).unwrap();
-    let expired_coord = crate::replication_source::AutoFailoverCoordinator::new(
-        vec![hold_id, other_voter],
-        hold_id,
-        Duration::from_millis(50),
-        Duration::from_millis(120),
-        std::time::Instant::now() - Duration::from_secs(1),
-    )
-    .unwrap();
-    receiver.set_auto_failover(Some(expired_coord));
-    let peer = Arc::new(WorkerPeer {
-        peer: fixture.peer,
-        calls: 0.into(),
-        waiting: tokio::sync::Notify::new(),
-        terminal: false,
-    });
-    let follower_routing = crate::runtime_support::RuntimeRoutingState::new();
-    let (controller, mut triggers) = crate::promotion_admission::PromotionController::channel();
-    let worker = super::worker::RunningFollowerReceiver::start_with_routing_and_promotion(
-        receiver,
-        peer,
-        follower_routing.clone(),
-        Some(Arc::clone(&controller)),
-    )
-    .unwrap();
-
-    let trigger = tokio::time::timeout(Duration::from_secs(2), triggers.recv())
-        .await
-        .expect("auto-failover trigger timed out")
-        .expect("promotion channel closed");
-    assert!(matches!(
-        trigger,
-        crate::promotion_admission::PromotionTrigger::AutoFailover
-    ));
-    assert!(
-        follower_routing.is_routing_allowed(),
-        "follower worker must not self-fence routing before daemon promotion drains and cuts over"
-    );
-    worker.shutdown().await.unwrap();
-    assert_eq!(fixture.jobs.capacity.available_permits(), 1);
 }
 
 #[path = "replication_follower_drain_tests.rs"]

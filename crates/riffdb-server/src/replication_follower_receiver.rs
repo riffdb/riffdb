@@ -132,10 +132,10 @@ pub struct FollowerReceiver {
     stream: Option<TailStream>,
     lineage: ChangelogLineageV3,
     hold_id: HoldId,
-    promised_epoch: Arc<std::sync::atomic::AtomicU64>,
-    voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
-    auto_failover: Option<crate::replication_source::AutoFailoverCoordinator>,
-    lease_duration: Option<Duration>,
+    /// The control-plane vote cell, when a control plane is configured: a
+    /// frame of an epoch below the persisted vote is neither applied nor
+    /// acknowledged once received (ADR-0387 decision 6a).
+    vote: Option<Arc<riffdb_commit::ControlVoteCell>>,
     attachment: Option<Manifest>,
     report_pending: bool,
     immediate_ack_flush: bool,
@@ -144,8 +144,6 @@ pub struct FollowerReceiver {
     startup: Option<crate::startup::FollowerStartupEvidence>,
     source_head: Option<riffdb_service::ReplicationSourceHead>,
     pending_cutover: Option<(Vec<u8>, Option<riffdb_service::ReplicationSourceHead>)>,
-    /// Earliest next acknowledgement renewal while a cutover is pending.
-    renewal_due: Option<Instant>,
     #[cfg(test)]
     received_barrier: Option<(
         tokio::sync::oneshot::Sender<Vec<u8>>,
@@ -154,8 +152,6 @@ pub struct FollowerReceiver {
 }
 struct TailStream {
     source: Box<dyn ReplicationItemSource>,
-    /// Taken before the open was sent: no later than its acknowledgement.
-    opened_at: Instant,
     deadline: Instant,
     claim_pending: bool,
     frames: u8,
@@ -210,7 +206,6 @@ impl FollowerReceiver {
             deadline,
         } = owner;
         let (applier, startup) = value.into_parts();
-        let promised_epoch = applier.promised_epoch_handle();
         let owner = Custody {
             value: applier,
             repository,
@@ -227,16 +222,12 @@ impl FollowerReceiver {
             startup: Some(startup),
             source_head: None,
             pending_cutover: None,
-            renewal_due: None,
             #[cfg(test)]
             received_barrier: None,
             stream: None,
             lineage,
             hold_id,
-            promised_epoch,
-            voter_exclusion: None,
-            auto_failover: None,
-            lease_duration: None,
+            vote: None,
             attachment,
             report_pending: true,
             immediate_ack_flush: false,
@@ -249,114 +240,21 @@ impl FollowerReceiver {
         std::mem::take(&mut self.immediate_ack_flush)
     }
 
-    /// Returns a shared handle to the follower's monotonic promised leadership
-    /// epoch fence (`ADR-0337` Decision 2).
-    #[must_use]
-    pub fn promised_epoch_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
-        Arc::clone(&self.promised_epoch)
+    /// Fences this receiver by the control plane's vote cell.
+    pub(crate) fn set_control_vote(&mut self, vote: Option<Arc<riffdb_commit::ControlVoteCell>>) {
+        self.vote = vote;
     }
 
-    /// Monotonically advances the follower's promised leadership epoch fence
-    /// (`ADR-0337` Decision 2), rejecting any subsequent frame from a lower epoch.
-    pub fn record_promised_leadership_epoch(
-        &self,
-        epoch: riffdb_types::LeadershipEpochV1,
-    ) -> riffdb_types::LeadershipEpochV1 {
-        let prev = self
-            .promised_epoch
-            .fetch_max(epoch.get(), std::sync::atomic::Ordering::SeqCst);
-        riffdb_types::LeadershipEpochV1::new(prev.max(epoch.get())).unwrap_or(epoch)
-    }
-
-    pub(crate) fn set_voter_exclusion(
-        &mut self,
-        voter_exclusion: Option<Arc<crate::replication_source::VoterExclusionFence>>,
-    ) {
-        self.voter_exclusion = voter_exclusion;
-    }
-
-    pub(crate) fn set_auto_failover(
-        &mut self,
-        auto_failover: Option<crate::replication_source::AutoFailoverCoordinator>,
-    ) {
-        if let Some(ref coord) = auto_failover {
-            self.lease_duration = Some(coord.lease_duration());
-        }
-        self.stream = None;
-        self.auto_failover = auto_failover;
-        self.bound_backfill_slices();
-    }
-
-    fn bound_backfill_slices(&mut self) {
-        let lease = self.renewal_lease();
-        if let Some(tracker) = self.online_migration.as_mut() {
-            tracker.set_lease_duration(lease);
-        }
-    }
-
-    pub(crate) fn set_lease_duration(&mut self, lease_duration: Option<Duration>) {
-        self.lease_duration = lease_duration;
-        self.bound_backfill_slices();
+    /// Whether a frame of this receiver's epoch may be applied or
+    /// acknowledged now: no persisted vote maps above it.
+    fn vote_admits_lineage(&self) -> bool {
+        self.vote
+            .as_ref()
+            .is_none_or(|vote| vote.admits_frame_epoch(self.lineage.leadership_epoch()))
     }
 
     pub(crate) fn has_pending_cutover(&self) -> bool {
         self.pending_cutover.is_some()
-    }
-
-    /// While a cutover frame waits on local backfill no frames are read. The
-    /// election baseline is then the last frame received or the last
-    /// acknowledgement renewal the primary answered, and the normal election
-    /// timeout applies from it (`F-48`). While the cutover is pending a `true`
-    /// answer is given at most once per election timeout, so the per-slice
-    /// backfill loop cannot flood the election.
-    pub(crate) fn should_start_auto_failover_election(&mut self, now: Instant) -> bool {
-        let pending_cutover = self.pending_cutover.is_some();
-        // A renewal this voter sent may still be counted by the primary for
-        // one lease period (plus the skew margin) after it was sent, and the
-        // vote would be refused until then. The election is submitted as soon
-        // as that exclusion has lapsed instead of being spent on a refusal and
-        // paced a whole election timeout later.
-        if pending_cutover
-            && let (Some(exclusion), Some(next)) = (
-                self.voter_exclusion.as_ref(),
-                self.lineage.leadership_epoch().checked_next(),
-            )
-            && exclusion.blocks_vote(next.get(), now.into())
-        {
-            return false;
-        }
-        self.auto_failover.as_mut().is_some_and(|coord| {
-            if pending_cutover {
-                coord.should_start_election_during_cutover_backfill(now.into())
-            } else {
-                coord.should_start_election(now.into())
-            }
-        })
-    }
-
-    pub(crate) fn auto_failover_poll_interval(&self) -> Option<Duration> {
-        let d = self
-            .auto_failover
-            .as_ref()
-            .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
-            .or(self.lease_duration)?;
-        Some((d / 6).max(Duration::from_millis(10)))
-    }
-
-    /// Evaluates whether the configured `AutoFailoverCoordinator` election timeout
-    /// has elapsed without primary activity at `now`. When true, monotonically
-    /// advances the follower's promised leadership epoch to `lineage.leadership_epoch() + 1`
-    /// (`ADR-0337` Decision 2 & Decision 3) and returns the candidate epoch.
-    pub(crate) fn poll_auto_failover_election(
-        &mut self,
-        now: Instant,
-    ) -> Option<riffdb_types::LeadershipEpochV1> {
-        if !self.should_start_auto_failover_election(now) {
-            return None;
-        }
-        let next_epoch = self.lineage.leadership_epoch().checked_next()?;
-        let promised = self.record_promised_leadership_epoch(next_epoch);
-        Some(promised)
     }
 
     /// Transfers the matching startup proof once, with a live read publication.
@@ -416,11 +314,7 @@ impl FollowerReceiver {
         stop: &mut worker::StopSignal,
     ) -> Result<Option<Point>, Failure> {
         let mut publication_attempt = self.reads.attempt();
-        if self.lineage.leadership_epoch().get()
-            < self
-                .promised_epoch
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !self.vote_admits_lineage() {
             return Err(Failure::Source(
                 riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
             ));
@@ -508,65 +402,8 @@ impl FollowerReceiver {
             self.online_migration = Some(online_migration);
             if let Some(pending) = still_pending {
                 self.pending_cutover = Some(pending);
-                let Some(lease) = self.renewal_lease() else {
-                    // No lease to keep: the unread stream is simply retained.
-                    self.stream = stream.filter(|stream| Instant::now() < stream.deadline);
-                    self.owner = Some(owner);
-                    publication_attempt.complete();
-                    return Ok(None);
-                };
-                // Once the election is due the primary is presumed gone: no
-                // further renewal is sent, so the voter exclusion of the last
-                // one lapses and this voter can vote, for itself or another.
-                let sent = Instant::now();
-                let renew = self.renewal_due.is_none_or(|due| sent >= due)
-                    && self
-                        .auto_failover
-                        .as_ref()
-                        .is_none_or(|coord| !coord.should_start_election(sent.into()));
-                if renew {
-                    // The backfill reads no frames, but a leased primary
-                    // still needs this voter's acknowledgement renewed. A
-                    // fresh stream opened from the durable position renews
-                    // exactly that: the position held before the cutover,
-                    // never the cutover itself. The request is bound to this
-                    // follower's lineage and epoch, so only the primary of
-                    // the current epoch serves it; its first item (the frame
-                    // this follower already holds, or a clean end) is that
-                    // primary's authenticated answer and moves the election
-                    // baseline. The item is discarded and the stream dropped:
-                    // nothing is applied, and no lease, vote or promised
-                    // epoch is touched (`F-48`). The backfill goes on either
-                    // way. The schedule is measured from the send instant and
-                    // derived in `replication_source::lease`.
-                    use crate::replication_source::lease;
-                    self.renewal_due = Some(sent + lease::backfill_renewal_interval(lease));
-                    let (returned, opened) = self
-                        .open_stream(
-                            owner,
-                            peer,
-                            stop,
-                            Some(lease::backfill_renewal_open_timeout(lease)),
-                        )
-                        .await?;
-                    owner = returned;
-                    let mut answered = false;
-                    if let Opened::Stream(mut renewal) = opened {
-                        let read_deadline =
-                            Instant::now() + lease::backfill_renewal_answer_timeout(lease);
-                        answered = matches!(
-                            stop.network(async {
-                                tokio::time::timeout_at(read_deadline, renewal.source.next_item())
-                                    .await
-                            })
-                            .await,
-                            Some(Ok(Ok(Some(ReplicationItem::Frame(_)) | None)))
-                        );
-                    }
-                    if answered && let Some(coord) = self.auto_failover.as_mut() {
-                        coord.record_answered_renewal(Instant::now().into());
-                    }
-                }
+                // The unread stream is simply retained.
+                self.stream = stream.filter(|stream| Instant::now() < stream.deadline);
                 self.owner = Some(owner);
                 publication_attempt.complete();
                 return Ok(None);
@@ -591,9 +428,6 @@ impl FollowerReceiver {
             } else {
                 self.report_pending |= meaningful;
             }
-            if let Some(coord) = self.auto_failover.as_mut() {
-                coord.record_primary_activity(Instant::now().into());
-            }
             self.reads.publish(view, &changed).map_err(storage)?;
             self.source_head = pending_head;
             self.owner = Some(owner);
@@ -603,7 +437,7 @@ impl FollowerReceiver {
         let mut stream = match stream {
             Some(stream) => stream,
             None => {
-                let (returned, opened) = self.open_stream(owner, peer, stop, None).await?;
+                let (returned, opened) = self.open_stream(owner, peer, stop).await?;
                 owner = returned;
                 match opened {
                     Opened::Stream(stream) => stream,
@@ -630,17 +464,7 @@ impl FollowerReceiver {
         let has_pending_backfill = self.online_migration.as_ref().is_some_and(
             crate::follower_online_migration::FollowerOnlineMigrationTracker::has_pending_backfill,
         );
-        let base_deadline = match self
-            .auto_failover
-            .as_ref()
-            .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
-            .or(self.lease_duration)
-        {
-            Some(lease) => stream
-                .deadline
-                .min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50))),
-            None => stream.deadline,
-        };
+        let base_deadline = stream.deadline;
         let item_deadline = if has_pending_backfill {
             base_deadline.min(Instant::now() + Duration::from_millis(200))
         } else {
@@ -658,21 +482,13 @@ impl FollowerReceiver {
         let Some(result) = result else {
             // If an online migration stage still has pending backfill batches,
             // advance one bounded slice here while retaining the live stream
-            // (until `base_deadline`) so frame arrivals, acknowledgements, and
-            // lease renewals keep flowing without stream teardown churn (F-48).
+            // (until `base_deadline`) so frame arrivals and acknowledgements
+            // keep flowing without stream teardown churn (F-48).
             if has_pending_backfill {
                 let remaining_until_base = base_deadline
                     .saturating_duration_since(Instant::now())
                     .min(Duration::from_secs(2));
-                let lease_cap = self
-                    .auto_failover
-                    .as_ref()
-                    .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
-                    .or(self.lease_duration)
-                    .map_or(Duration::from_secs(2), |lease| lease / 3);
-                let step_budget = remaining_until_base
-                    .min(lease_cap)
-                    .max(Duration::from_millis(25));
+                let step_budget = remaining_until_base.max(Duration::from_millis(25));
                 owner.deadline = Instant::now() + LIFETIME;
                 let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
                 let returned = run_step(owner, move |applier, cancellation| match online_migration
@@ -726,20 +542,10 @@ impl FollowerReceiver {
             if item.is_some() {
                 return Err(storage(corrupt()));
             }
-            if self.lineage.leadership_epoch().get()
-                < self
-                    .promised_epoch
-                    .load(std::sync::atomic::Ordering::Acquire)
-            {
+            if !self.vote_admits_lineage() {
                 return Err(Failure::Source(
                     riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
                 ));
-            }
-            // F-193: a verified clean EOF (Ok(None)) arrives only after the
-            // authenticated primary accepted the handshake and closed the idle
-            // stream cleanly (unlike HTTP/2 headers-only open or refusals).
-            if let Some(coord) = self.auto_failover.as_mut() {
-                coord.record_primary_activity(Instant::now().into());
             }
             if stream.claim_pending {
                 owner = retire_scratch(owner).await.map_err(storage)?;
@@ -759,14 +565,7 @@ impl FollowerReceiver {
             return Err(storage(corrupt()));
         }
         refuse_reserved_catalog(&bytes).map_err(storage)?;
-        if let Some(coord) = self.auto_failover.as_mut() {
-            coord.record_primary_activity(Instant::now().into());
-        }
-        if self.lineage.leadership_epoch().get()
-            < self
-                .promised_epoch
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !self.vote_admits_lineage() {
             return Err(Failure::Source(
                 riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
             ));
@@ -868,26 +667,13 @@ impl FollowerReceiver {
             returned.separate();
         self.projection = Some(projection);
         self.online_migration = Some(online_migration);
-        if let Some(coord) = self.auto_failover.as_mut() {
-            coord.record_primary_activity(Instant::now().into());
-        }
         if let Some((pending_bytes, prefix_view)) = pending_cutover {
             if let Some(view) = prefix_view {
                 self.reads.publish(view, &[]).map_err(storage)?;
             }
             self.pending_cutover = Some((pending_bytes, source_head));
-            match self.renewal_lease() {
-                // The acknowledgement this stream's open carried is the last
-                // one the primary has; renewals are scheduled from it and the
-                // stream, which is not read again, is dropped.
-                Some(lease) => {
-                    self.renewal_due = Some(
-                        stream.opened_at
-                            + crate::replication_source::lease::backfill_renewal_interval(lease),
-                    );
-                }
-                None if Instant::now() < stream.deadline => self.stream = Some(stream),
-                None => {}
+            if Instant::now() < stream.deadline {
+                self.stream = Some(stream);
             }
             self.owner = Some(owner);
             publication_attempt.complete();
@@ -924,9 +710,7 @@ impl FollowerReceiver {
         owner: Custody<RedbFollowerApplier>,
         peer: &dyn ReplicationSourcePort,
         stop: &mut worker::StopSignal,
-        open_timeout: Option<Duration>,
     ) -> Result<(Custody<RedbFollowerApplier>, Opened), Failure> {
-        let opened_at = Instant::now();
         let lineage = self.lineage;
         let attachment = self.attachment;
         let returned = run_step(owner, move |mut applier, flag| {
@@ -947,30 +731,13 @@ impl FollowerReceiver {
         .await
         .map_err(storage)?;
         let (owner, position) = returned.separate();
-        // Once the election is due the primary is presumed gone, and this
-        // voter stops renewing its acknowledgement: every renewal records a
-        // vote exclusion before it is sent, sent or not, so a voter retrying a
-        // dead primary would refuse every vote, its own included, forever.
-        // It still listens on an unacknowledged tail stream, so a primary
-        // that is only slow is heard again; its first answer moves the
-        // election baseline and renewals resume.
-        let election_due = self
-            .auto_failover
-            .as_ref()
-            .is_some_and(|coord| coord.should_start_election(opened_at.into()));
         let phase = match self.attachment {
             Some(manifest) => ReplicationPhase::Attach {
                 manifest: manifest.encode().map_err(|_| storage(corrupt()))?,
             },
-            None if election_due => ReplicationPhase::Tail,
-            None if self.report_pending
-                || self.auto_failover.is_some()
-                || self.lease_duration.is_some() =>
-            {
-                ReplicationPhase::Follower {
-                    hold_id: *self.hold_id.as_bytes(),
-                }
-            }
+            None if self.report_pending => ReplicationPhase::Follower {
+                hold_id: *self.hold_id.as_bytes(),
+            },
             None => ReplicationPhase::Tail,
         };
         // Only an acknowledging open reports the durable position.
@@ -988,14 +755,15 @@ impl FollowerReceiver {
             maximum_frame_bytes: MAX_CHANGELOG_FRAME_BYTES as u64,
             maximum_transitions: MAX_STAGED_COMMANDS as u64,
         };
-        if matches!(
-            request.phase,
-            ReplicationPhase::Follower { .. } | ReplicationPhase::Attach { .. }
-        ) && let Some(exclusion) = &self.voter_exclusion
-            && !exclusion.record_acknowledgement_exclusion(
-                lineage.leadership_epoch().get(),
-                std::time::Instant::now(),
-            )
+        // An acknowledging open reports the durable position as this
+        // member's acknowledgement. It is sent only if, under the report lock
+        // that orders it against every frontier report, no persisted vote
+        // maps above the frame's epoch (ADR-0387 annex 4.1, CPC-006).
+        if reports_position
+            && let Some(vote) = &self.vote
+            && !vote.under_report_lock(|voted| {
+                voted.is_none_or(|voted| voted <= lineage.leadership_epoch())
+            })
         {
             return Ok((
                 owner,
@@ -1005,22 +773,13 @@ impl FollowerReceiver {
             ));
         }
         let deadline = owner.deadline;
-        let open_deadline = match open_timeout.map(|timeout| opened_at + timeout) {
-            Some(capped) => deadline.min(capped),
-            None => match self.renewal_lease() {
-                Some(lease) => {
-                    deadline.min(Instant::now() + ((lease * 2) / 3).max(Duration::from_millis(50)))
-                }
-                None => deadline.min(Instant::now() + Duration::from_secs(30)),
-            },
-        };
+        let open_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
         let opened = match stop
             .network(async { tokio::time::timeout_at(open_deadline, peer.open(request)).await })
             .await
         {
             Some(Ok(Ok(source))) => Opened::Stream(TailStream {
                 source,
-                opened_at,
                 deadline: open_deadline,
                 claim_pending: self.report_pending && reports_position,
                 frames: 0,
@@ -1029,14 +788,6 @@ impl FollowerReceiver {
             None | Some(Err(_)) => Opened::Idle,
         };
         Ok((owner, opened))
-    }
-
-    /// The lease period this follower renews its acknowledgement within.
-    fn renewal_lease(&self) -> Option<Duration> {
-        self.auto_failover
-            .as_ref()
-            .map(crate::replication_source::AutoFailoverCoordinator::lease_duration)
-            .or(self.lease_duration)
     }
 
     /// Drains the owned applier outside the async runtime, without writing the

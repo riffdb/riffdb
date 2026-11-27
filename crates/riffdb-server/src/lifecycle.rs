@@ -30,7 +30,6 @@ pub(crate) struct ProductionLifecycleRoute {
     follower: OnceLock<crate::replication_bootstrap::FollowerReadSnapshots>,
     activated: OnceLock<Arc<dyn ApplicationService>>,
     replication: OnceLock<Arc<dyn riffdb_service::ReplicationApplication>>,
-    replication_epoch_vote: OnceLock<Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>>,
     control_plane: OnceLock<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>>,
     promotion: OnceLock<Arc<dyn riffdb_service::FollowerPromotionApplication>>,
     demotion: OnceLock<Arc<dyn riffdb_service::PrimaryDemotionApplication>>,
@@ -77,7 +76,6 @@ impl ProductionLifecycleRoute {
             follower: OnceLock::new(),
             activated: OnceLock::new(),
             replication: OnceLock::new(),
-            replication_epoch_vote: OnceLock::new(),
             control_plane: OnceLock::new(),
             promotion: OnceLock::new(),
             demotion: OnceLock::new(),
@@ -173,16 +171,6 @@ impl ProductionLifecycleRoute {
     ) -> Result<(), LifecycleInstallError> {
         self.replication
             .set(service)
-            .map_err(|_| LifecycleInstallError::AlreadyInstalled)
-    }
-
-    /// Installs the voter epoch-vote handler on active follower routes (`ADR-0337` Decision 2).
-    pub(crate) fn install_replication_epoch_vote(
-        &self,
-        handler: Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>,
-    ) -> Result<(), LifecycleInstallError> {
-        self.replication_epoch_vote
-            .set(handler)
             .map_err(|_| LifecycleInstallError::AlreadyInstalled)
     }
 
@@ -450,20 +438,6 @@ impl GrpcLifecycleRoute for ProductionLifecycleRoute {
             .allows_offline_maintenance(self.runtime.is_routing_allowed())
             .then(|| self.replication.get().cloned())
             .flatten()
-    }
-
-    fn admit_replication_epoch_vote(
-        &self,
-    ) -> Option<Arc<dyn riffdb_api_grpc::ReplicationEpochVoteHandler>> {
-        let state = self.lock_state();
-        (self.maintenance.ordinary_admission_available()
-            && self.allows_operation(
-                state.model,
-                ServiceOperationV1::PromoteFollower,
-                self.runtime.is_routing_allowed(),
-            ))
-        .then(|| self.replication_epoch_vote.get().cloned())
-        .flatten()
     }
 
     fn admit_control_plane(&self) -> Option<Arc<dyn riffdb_api_grpc::ControlPlaneRpcHandler>> {
