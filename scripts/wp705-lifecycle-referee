@@ -129,8 +129,11 @@ def report_lifecycle(path: Path, checkpoint: str) -> tuple[dict[str, Any], int]:
         refuse(f"{path.name} has the wrong scale checkpoint")
     clean = object_value(lifecycle.get("clean_restart"), "clean restart")
     startup = object_value(clean.get("startup"), "clean startup")
-    if startup.get("mode") != "clean_certificate":
-        refuse(f"{path.name} did not select clean-certificate startup")
+    # Every restart takes the bounded dirty path and reports the closed mode
+    # complete_validation; no startup reuses a clean certificate (ADR-0260,
+    # ADR-0399). Bounded cost is the population_table_walk=none check below.
+    if startup.get("mode") != "complete_validation":
+        refuse(f"{path.name} did not report the bounded complete_validation startup")
     if startup.get("stage_names") != STARTUP_STAGES:
         refuse(f"{path.name} changed the closed startup-stage registry")
     stages = startup.get("stages_us")
@@ -139,7 +142,7 @@ def report_lifecycle(path: Path, checkpoint: str) -> tuple[dict[str, Any], int]:
     for index, value in enumerate(stages):
         integer(value, f"startup stage {STARTUP_STAGES[index]}")
     if startup.get("population_table_walk") != "none":
-        refuse(f"{path.name} observed a clean-path population walk")
+        refuse(f"{path.name} observed a restart population walk")
     if startup.get("transient_index_rebuilds") != 0:
         refuse(f"{path.name} rebuilt a transient population index")
     integer(startup.get("columnar_cold_sources"), "clean startup columnar cold sources")
@@ -200,7 +203,7 @@ def _synthetic_report(checkpoint: str, envelope_bytes: int) -> dict[str, Any]:
         "scale_checkpoint": checkpoint,
         "clean_restart": {
             "startup": {
-                "mode": "clean_certificate",
+                "mode": "complete_validation",
                 "stage_names": list(STARTUP_STAGES),
                 "stages_us": [100] * len(STARTUP_STAGES),
                 "population_table_walk": "none",
@@ -273,6 +276,26 @@ def run_self_test() -> int:
             raise AssertionError("expected non-zero startup columnar_activations to fail closed")
         except SystemExit as exc:
             assert exc.code == 1
+
+        # No release startup reuses a clean certificate (ADR-0399); the
+        # bounded dirty path reports complete_validation with no population
+        # walk (PERF-019 as amended by ADR-0260). A claimed clean-certificate
+        # startup or an observed walk fails closed.
+        for field, value in (
+            ("mode", "clean_certificate"),
+            ("population_table_walk", "observed"),
+        ):
+            bad_mode = copy.deepcopy(prod_report)
+            bad_mode["riffdb_process_evidence"][0]["production_lifecycle_evidence"][
+                "clean_restart"
+            ]["startup"][field] = value
+            bad_mode_path = tmp / f"bad_{field}.json"
+            bad_mode_path.write_text(json.dumps(bad_mode), encoding="utf-8")
+            try:
+                report_lifecycle(bad_mode_path, "production")
+                raise AssertionError(f"expected startup {field}={value} to fail closed")
+            except SystemExit as exc:
+                assert exc.code == 1
 
         bad_close_pass = copy.deepcopy(prod_report)
         bad_close_pass["riffdb_process_evidence"][0]["production_lifecycle_evidence"][
