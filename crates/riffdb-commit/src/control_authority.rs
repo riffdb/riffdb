@@ -342,6 +342,106 @@ impl Drop for AuthorityWriter {
     }
 }
 
+/// The epoch one admitted request was admitted at; its release must find the
+/// same epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub struct AdmittedEpoch(LeadershipEpochV1);
+
+impl AdmittedEpoch {
+    /// The epoch.
+    #[must_use]
+    pub const fn epoch(self) -> LeadershipEpochV1 {
+        self.0
+    }
+}
+
+/// Admission and release of authoritative work bound to the control plane
+/// (ADR-0387 decision 5, annex 4.1).
+///
+/// A request is admitted only while the authority cell is open at an epoch
+/// the vote cell still maps to, its lease is unexpired, and the node's store
+/// already writes at that epoch (a new designation opens a new admission
+/// generation only once the data plane has moved to it). A durable result or
+/// a read is released only when the same check, made after the write is
+/// durable or the read's snapshot is taken, still finds the epoch the request
+/// was admitted at. Each check is atomic loads and one clock reading: no
+/// await, I/O or lock.
+pub struct ControlAdmission {
+    authority: Arc<AdmissionAuthorityCell>,
+    vote: Arc<ControlVoteCell>,
+    clock: Arc<dyn ControlLeaseClock>,
+    /// The leadership epoch the store's writes carry; zero while none.
+    data_epoch: AtomicU64,
+}
+
+impl std::fmt::Debug for ControlAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlAdmission")
+            .field("authority", &self.authority)
+            .field("vote", &self.vote)
+            .field("data_epoch", &self.data_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ControlAdmission {
+    /// Binds admission to `authority` and `vote`, read on `clock`, for a
+    /// store whose writes carry `data_epoch`; `None` when it cannot be read,
+    /// which admits nothing until [`Self::set_data_epoch`].
+    #[must_use]
+    pub fn new(
+        authority: Arc<AdmissionAuthorityCell>,
+        vote: Arc<ControlVoteCell>,
+        clock: Arc<dyn ControlLeaseClock>,
+        data_epoch: Option<LeadershipEpochV1>,
+    ) -> Self {
+        Self {
+            authority,
+            vote,
+            clock,
+            data_epoch: AtomicU64::new(data_epoch.map_or(0, LeadershipEpochV1::get)),
+        }
+    }
+
+    /// Records that the store now writes at `epoch`: after a promotion or a
+    /// continued designation moved it there, never earlier.
+    pub fn set_data_epoch(&self, epoch: LeadershipEpochV1) {
+        self.data_epoch.fetch_max(epoch.get(), Ordering::SeqCst);
+    }
+
+    /// The epoch the store's writes carry.
+    #[must_use]
+    pub fn data_epoch(&self) -> Option<LeadershipEpochV1> {
+        LeadershipEpochV1::new(self.data_epoch.load(Ordering::SeqCst))
+    }
+
+    fn check(&self) -> Result<LeadershipEpochV1, AdmissionRefusal> {
+        let epoch = self.authority.check(&self.vote, self.clock.now())?;
+        if self.data_epoch.load(Ordering::SeqCst) != epoch.get() {
+            return Err(AdmissionRefusal::Closed);
+        }
+        Ok(epoch)
+    }
+
+    /// Admits one request.
+    pub fn admit(&self) -> Result<AdmittedEpoch, AdmissionRefusal> {
+        self.check().map(AdmittedEpoch)
+    }
+
+    /// Whether a request admitted at `admitted` may be released now: called
+    /// after its write is durable or its snapshot taken. A refusal means the
+    /// outcome is unknown to the caller.
+    pub fn release(&self, admitted: AdmittedEpoch) -> Result<(), AdmissionRefusal> {
+        let epoch = self.check()?;
+        if epoch == admitted.0 {
+            Ok(())
+        } else {
+            Err(AdmissionRefusal::Closed)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;

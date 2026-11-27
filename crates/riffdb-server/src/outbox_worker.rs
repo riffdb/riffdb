@@ -534,7 +534,7 @@ impl RunningLocalOutbox {
         binding: DatabaseId,
         incarnation: NonZeroU64,
         health: NoDestinationOutboxHealth,
-        primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
+        control: Option<Arc<riffdb_commit::ControlAdmission>>,
     ) -> Self {
         let config = match config {
             ConfiguredOutbox::DurableLocal { directory, quota } if !directory.is_absolute() => {
@@ -580,7 +580,7 @@ impl RunningLocalOutbox {
                     &guard.0,
                     &worker_stop,
                     &worker_initial_pass,
-                    primary_lease,
+                    control,
                 )
             }) {
             Ok(handle) => Some(handle),
@@ -743,7 +743,7 @@ fn run(
     health: &NoDestinationOutboxHealth,
     stop: &Stop,
     initial_pass: &InitialPassSignal,
-    primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
+    control: Option<Arc<riffdb_commit::ControlAdmission>>,
 ) -> Option<(PathBuf, DurableLocalArchive)> {
     let (directory, quota) = match config {
         ConfiguredOutbox::DurableLocal { directory, quota } => (directory, quota),
@@ -755,7 +755,7 @@ fn run(
                 health,
                 stop,
                 initial_pass,
-                primary_lease,
+                control,
             );
             return None;
         }
@@ -837,8 +837,9 @@ fn run(
         if stopping(stop) {
             return Some((directory, connector.into_archive()));
         }
-        if let Some(lease) = primary_lease.as_deref()
-            && !lease.check_or_fence(std::time::Instant::now())
+        if control
+            .as_deref()
+            .is_some_and(|control| control.admit().is_err())
         {
             health.destination_ready(false);
             initial_pass.notify();
@@ -886,8 +887,9 @@ fn run(
             if stopping(stop) {
                 return Some((directory, dispatcher.into_parts().1.into_archive()));
             }
-            if let Some(lease) = primary_lease.as_deref()
-                && !lease.check_or_fence(std::time::Instant::now())
+            if control
+                .as_deref()
+                .is_some_and(|control| control.admit().is_err())
             {
                 health.destination_ready(false);
                 initial_pass.notify();
@@ -1003,7 +1005,7 @@ fn run_webhook(
     health: &NoDestinationOutboxHealth,
     stop: &Stop,
     initial_pass: &InitialPassSignal,
-    primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
+    control: Option<Arc<riffdb_commit::ControlAdmission>>,
 ) {
     let mut diagnostics = NativeStageDiagnostics::new(storage.shared_read_ports());
     let policy = webhook_delivery_policy(&config);
@@ -1012,8 +1014,9 @@ fn run_webhook(
         if stopping(stop) {
             return;
         }
-        if let Some(lease) = primary_lease.as_deref()
-            && !lease.check_or_fence(std::time::Instant::now())
+        if control
+            .as_deref()
+            .is_some_and(|control| control.admit().is_err())
         {
             health.destination_ready(false);
             initial_pass.notify();
@@ -1061,8 +1064,9 @@ fn run_webhook(
             if stopping(stop) {
                 return;
             }
-            if let Some(lease) = primary_lease.as_deref()
-                && !lease.check_or_fence(std::time::Instant::now())
+            if control
+                .as_deref()
+                .is_some_and(|control| control.admit().is_err())
             {
                 health.destination_ready(false);
                 initial_pass.notify();

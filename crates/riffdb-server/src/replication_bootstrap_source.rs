@@ -26,7 +26,6 @@ pub struct BootstrapSourceJobs {
     capacity: Arc<Semaphore>,
     coordinator: Option<riffdb_commit::ControlPlaneExecutor>,
     ack_notifier: watch::Sender<u64>,
-    lease_tracker: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
 }
 
 #[derive(Clone)]
@@ -45,7 +44,6 @@ impl BootstrapSourceJobs {
             capacity: Arc::new(Semaphore::new(MAX_JOBS)),
             coordinator: None,
             ack_notifier,
-            lease_tracker: None,
         }
     }
 
@@ -58,7 +56,6 @@ impl BootstrapSourceJobs {
             capacity: Arc::new(Semaphore::new(MAX_JOBS)),
             coordinator: None,
             ack_notifier,
-            lease_tracker: None,
         }
     }
 
@@ -69,20 +66,9 @@ impl BootstrapSourceJobs {
         self.ack_notifier.subscribe()
     }
 
-    fn notify_acknowledgement(&self, hold_id: HoldId) {
-        if let Some(tracker) = &self.lease_tracker {
-            let _ = tracker.record_voter_acknowledgement(hold_id, std::time::Instant::now());
-        }
+    fn notify_acknowledgement(&self) {
         self.ack_notifier
             .send_modify(|generation| *generation = generation.wrapping_add(1));
-    }
-
-    pub(crate) fn with_lease_tracker(
-        mut self,
-        lease_tracker: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
-    ) -> Self {
-        self.lease_tracker = lease_tracker;
-        self
     }
 
     pub(crate) fn is_follower_already_acknowledged(
@@ -138,7 +124,6 @@ impl BootstrapSourceJobs {
         manifest: Manifest,
         acknowledged: ChangelogHistoryPointV3,
     ) -> Result<(), Refusal> {
-        let hold_id = manifest.fence().hold_id();
         let permit = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| unavailable())?;
@@ -157,7 +142,7 @@ impl BootstrapSourceJobs {
             },
         )
         .await?;
-        self.notify_acknowledgement(hold_id);
+        self.notify_acknowledgement();
         Ok(())
     }
 
@@ -177,7 +162,7 @@ impl BootstrapSourceJobs {
             .is_follower_already_acknowledged(id, lineage, acknowledged)
             .unwrap_or(false)
         {
-            self.notify_acknowledgement(id);
+            self.notify_acknowledgement();
             return Ok(());
         }
         if let Some(coordinator) = &self.coordinator {
@@ -193,7 +178,7 @@ impl BootstrapSourceJobs {
                 )
                 .await;
             if result.is_ok() {
-                self.notify_acknowledgement(id);
+                self.notify_acknowledgement();
             }
             return result;
         }
@@ -216,7 +201,7 @@ impl BootstrapSourceJobs {
             },
         )
         .await?;
-        self.notify_acknowledgement(id);
+        self.notify_acknowledgement();
         Ok(())
     }
 

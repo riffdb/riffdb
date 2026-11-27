@@ -764,25 +764,17 @@ impl ProductionGraphBuilder {
         };
         let configured_voter_ids = (!replication_quorum.voter_ids.is_empty())
             .then(|| replication_quorum.voter_ids.clone());
-        let primary_lease = if replication_quorum.auto_failover {
-            configured_voter_ids.as_ref().and_then(|voter_ids| {
-                crate::replication_source::PrimaryQuorumLeaseTracker::new_with_coordinator_fence(
-                    voter_ids.clone(),
-                    replication_quorum.lease_duration,
-                    replication_quorum.election_timeout,
-                    runtime.clone(),
-                    Some(coordinator.fence_handle()),
-                    std::time::Instant::now(),
-                )
-            })
-        } else {
-            None
-        };
-        let replication_source = replication_source.map(|source| {
-            source
-                .with_coordinator(coordinator.control_plane_executor())
-                .with_lease_tracker(primary_lease.clone())
-        });
+        // Admission and release bound to the control plane, when one is
+        // configured, at the epoch the store writes at (ADR-0387 decision 5).
+        let control_admission = crate::control_plane_host::admission(
+            storage
+                .shared_read_ports()
+                .observe_replication_source_progress_v3()
+                .ok()
+                .map(|progress| progress.history().lineage().leadership_epoch()),
+        );
+        let replication_source = replication_source
+            .map(|source| source.with_coordinator(coordinator.control_plane_executor()));
         let empty_projection_registry = ProjectionSchemaRegistry::new(Vec::new())
             .expect("the empty checked projection registry is valid");
         let projection_notifier = ProjectionNotifier::from_registry(&empty_projection_registry);
@@ -1114,7 +1106,7 @@ impl ProductionGraphBuilder {
                 follower_ack_receiver,
             )
             .with_quorum_voters(configured_voter_ids)
-            .with_primary_lease(primary_lease.clone())
+            .with_control_admission(control_admission.clone())
             .with_migration(service.clone())
             .with_reimport(service.clone()),
         );
@@ -1243,7 +1235,7 @@ impl ProductionGraphBuilder {
             saga_clock,
             saga_worker_id,
             saga_notify,
-            primary_lease.clone(),
+            control_admission.clone(),
         ) {
             Ok(worker) => worker,
             Err(source) => {
@@ -1389,7 +1381,7 @@ impl ProductionGraphBuilder {
                 std::num::NonZeroU64::new(retained_metadata.history_incarnation())
                     .expect("validated nonzero history incarnation"),
                 outbox_health,
-                primary_lease.clone(),
+                control_admission.clone(),
             )
         });
         let telemetry_exporter = crate::telemetry_exporter::RunningTelemetryExporter::start(
@@ -1400,12 +1392,8 @@ impl ProductionGraphBuilder {
             telemetry_flight_interval,
             telemetry_push,
         );
-        let lease_monitor = primary_lease
-            .as_ref()
-            .map(crate::replication_source::PrimaryQuorumLeaseTracker::spawn_monitor);
         Ok(RunningProductionGraph {
             raw_service,
-            lease_monitor,
             registration_worker,
             saga_worker,
             archive_workers,
@@ -1493,7 +1481,6 @@ impl fmt::Debug for ProductionGraphBuilder {
 #[must_use = "the production graph must be explicitly shut down and joined"]
 pub(crate) struct RunningProductionGraph {
     raw_service: Option<Arc<riffdb_service::RiffDbService>>,
-    lease_monitor: Option<tokio::task::JoinHandle<()>>,
     registration_worker: crate::replication_registration_worker::RunningRegistrationMaintenance,
     saga_worker: crate::saga_worker::RunningSagaWorker,
     archive_workers: crate::archive_worker::RunningArchiveWorkers,
@@ -1543,9 +1530,6 @@ impl Drop for RunningProductionGraph {
         }
         self.lifecycle.stop();
         self.notify_replication_unavailable();
-        if let Some(monitor) = self.lease_monitor.take() {
-            monitor.abort();
-        }
         if let Some(worker) = &mut self.outbox_worker {
             worker.shutdown();
         }
@@ -1782,9 +1766,6 @@ impl RunningProductionGraph {
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.lifecycle.stop();
         self.notify_replication_unavailable();
-        if let Some(monitor) = self.lease_monitor.take() {
-            monitor.abort();
-        }
         if let Some(worker) = &mut self.outbox_worker {
             worker.shutdown();
         }
@@ -1927,9 +1908,6 @@ impl RunningProductionGraph {
         }
         self.lifecycle.stop();
         self.notify_replication_unavailable();
-        if let Some(monitor) = self.lease_monitor.take() {
-            monitor.abort();
-        }
         if let Some(worker) = &mut self.outbox_worker {
             worker.shutdown_for_maintenance();
         }
@@ -2032,9 +2010,6 @@ impl RunningProductionGraph {
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
         self.lifecycle.stop();
         self.notify_replication_unavailable();
-        if let Some(monitor) = self.lease_monitor.take() {
-            monitor.abort();
-        }
         if let Some(worker) = &mut self.outbox_worker {
             worker.shutdown_for_maintenance();
         }

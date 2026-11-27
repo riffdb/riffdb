@@ -142,8 +142,10 @@ pub(crate) fn cluster_listener()
 /// service graph starts the plane over it.
 static STORE: Mutex<Option<Arc<dyn ControlStorePort>>> = Mutex::new(None);
 
-/// The lease clock built at startup, before the store is opened.
-static LEASE_CLOCK: Mutex<Option<Arc<BoottimeLeaseClock>>> = Mutex::new(None);
+/// The cells built at startup over the boot-time lease clock, before the
+/// store is opened: the plane writes them and every admission reads them,
+/// across graph rebuilds, for the life of the process.
+static CELLS: Mutex<Option<ControlPlaneCells>> = Mutex::new(None);
 
 /// Why a configured control plane refuses to start.
 #[derive(Debug)]
@@ -186,18 +188,35 @@ fn boottime_source() -> SuspendingClockSource {
     Arc::new(|| riffdb_storage_redb::boottime::read_boottime_nanos().ok())
 }
 
-/// Fresh cells over the lease clock `open_store` built, or `None` when it
-/// built none: the plane never starts on any other clock.
-fn plane_cells() -> Option<ControlPlaneCells> {
-    let clock = LEASE_CLOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()?;
-    Some(ControlPlaneCells {
+/// Fresh cells over `clock`.
+fn cells_over(clock: Arc<BoottimeLeaseClock>) -> ControlPlaneCells {
+    ControlPlaneCells {
         authority: Arc::new(AdmissionAuthorityCell::closed()),
         vote: Arc::new(ControlVoteCell::new()),
         clock,
-    })
+    }
+}
+
+/// The cells `open_store` built over the boot-time lease clock, or `None`
+/// when it built none: the plane never starts on any other clock.
+fn plane_cells() -> Option<ControlPlaneCells> {
+    CELLS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+/// Admission and release of this process's authoritative work bound to the
+/// configured control plane, for a store whose writes carry `data_epoch`
+/// (ADR-0387 decision 5). `None` without a configured control plane: a
+/// deployment without one performs no lease check (decision 13).
+pub(crate) fn admission(
+    data_epoch: Option<riffdb_types::LeadershipEpochV1>,
+) -> Option<Arc<riffdb_commit::ControlAdmission>> {
+    let cells = plane_cells()?;
+    Some(Arc::new(riffdb_commit::ControlAdmission::new(
+        cells.authority,
+        cells.vote,
+        cells.clock,
+        data_epoch,
+    )))
 }
 
 /// Configures this process's control plane; only the first call takes effect.
@@ -223,7 +242,7 @@ pub(crate) fn open_store(
     // Off Linux there is no CLOCK_BOOTTIME: the configured control plane
     // refuses to start, and never falls back to CLOCK_MONOTONIC.
     let clock = lease_clock(boottime_source())?;
-    *LEASE_CLOCK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(clock));
+    *CELLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(cells_over(Arc::new(clock)));
     if OPENED.set(()).is_err() {
         return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
     }
@@ -850,13 +869,10 @@ mod tests {
     #[test]
     fn the_plane_starts_only_on_the_boot_time_lease_clock() {
         use std::sync::{Arc, PoisonError};
-        let slot = || {
-            super::LEASE_CLOCK
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-        };
+        let slot = || super::CELLS.lock().unwrap_or_else(PoisonError::into_inner);
         let saved = slot().take();
         assert!(super::plane_cells().is_none());
+        assert!(super::admission(None).is_none(), "no plane, no lease check");
 
         // The source is CLOCK_BOOTTIME itself: each reading lies between
         // boot-time readings taken around it.
@@ -867,7 +883,7 @@ mod tests {
         assert!(before <= reading && reading <= after);
 
         let clock = Arc::new(super::lease_clock(source).unwrap());
-        *slot() = Some(Arc::clone(&clock));
+        *slot() = Some(super::cells_over(Arc::clone(&clock)));
         let cells = super::plane_cells().unwrap();
         assert_eq!(
             Arc::as_ptr(&cells.clock).cast::<()>(),

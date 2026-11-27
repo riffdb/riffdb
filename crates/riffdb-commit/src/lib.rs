@@ -73,9 +73,9 @@ pub use command_preparation::{
     queued_preparation_units,
 };
 pub use control_authority::{
-    AdmissionAuthorityCell, AdmissionRefusal, AuthorityInstant, AuthorityWriter,
-    BoottimeLeaseClock, ControlLeaseClock, ControlVoteCell, LeaseClockUnavailable,
-    MonotonicLeaseClock, SuspendingClockSource,
+    AdmissionAuthorityCell, AdmissionRefusal, AdmittedEpoch, AuthorityInstant, AuthorityWriter,
+    BoottimeLeaseClock, ControlAdmission, ControlLeaseClock, ControlVoteCell,
+    LeaseClockUnavailable, MonotonicLeaseClock, SuspendingClockSource,
 };
 pub use control_plane::primary_fence::{
     PrimaryFenceExecutionResult, PrimaryFenceOutcome, PrimaryFenceRefusal,

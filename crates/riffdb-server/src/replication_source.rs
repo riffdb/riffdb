@@ -4,9 +4,7 @@ mod bootstrap;
 #[path = "replication_lease.rs"]
 pub(crate) mod lease;
 use crate::replication_bootstrap::BootstrapSourceJobs;
-pub(crate) use lease::{
-    AutoFailoverCoordinator, PrimaryQuorumLeaseTracker, VoteAdmission, VoterExclusionFence,
-};
+pub(crate) use lease::{AutoFailoverCoordinator, VoteAdmission, VoterExclusionFence};
 
 use crate::replication_publication::ReplicationPublishedSnapshots;
 use riffdb_service::{
@@ -112,7 +110,6 @@ pub(crate) struct PublishedReplicationSource {
     publications: ReplicationPublishedSnapshots,
     capacity: Arc<Semaphore>,
     bootstrap: BootstrapSourceJobs,
-    lease_tracker: Option<Arc<PrimaryQuorumLeaseTracker>>,
 }
 
 impl PublishedReplicationSource {
@@ -124,15 +121,6 @@ impl PublishedReplicationSource {
         self
     }
 
-    pub(crate) fn with_lease_tracker(
-        mut self,
-        lease_tracker: Option<Arc<PrimaryQuorumLeaseTracker>>,
-    ) -> Self {
-        self.bootstrap = self.bootstrap.with_lease_tracker(lease_tracker.clone());
-        self.lease_tracker = lease_tracker;
-        self
-    }
-
     pub(crate) fn new(
         publications: ReplicationPublishedSnapshots,
         bootstrap: BootstrapSourceJobs,
@@ -141,7 +129,6 @@ impl PublishedReplicationSource {
             publications,
             bootstrap,
             capacity: Arc::new(Semaphore::new(MAX_STREAMS)),
-            lease_tracker: None,
         }
     }
 
@@ -270,13 +257,6 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     _permit: permit,
                 }) as Box<dyn ReplicationItemSource>);
             }
-            if self
-                .lease_tracker
-                .as_ref()
-                .is_some_and(|tracker| tracker.is_permanently_fenced())
-            {
-                return Err(ReplicationFailure::Unavailable);
-            }
             let cursor = bounded_read(Arc::clone(&permit), move || {
                 ChangelogFrameCursorV3::open(pin.as_ref(), handshake)
             })
@@ -304,11 +284,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     .await
                     .map_err(bootstrap::storage_failure)?;
             }
-            let idle_limit = self.lease_tracker.as_ref().map_or(IDLE_LIMIT, |tracker| {
-                (tracker.lease_duration() / 3)
-                    .max(Duration::from_millis(20))
-                    .min(IDLE_LIMIT)
-            });
+            let idle_limit = IDLE_LIMIT;
             let tail_ack_flush = matches!(
                 request.phase,
                 riffdb_service::ReplicationPhase::Follower { .. }
@@ -322,7 +298,6 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 idle_limit,
                 tail_ack_flush,
                 emitted_meaningful_frames: false,
-                lease_tracker: self.lease_tracker.clone(),
                 permit,
             }) as Box<dyn ReplicationItemSource>)
         })
@@ -363,7 +338,6 @@ struct PublishedFrames {
     idle_limit: Duration,
     tail_ack_flush: bool,
     emitted_meaningful_frames: bool,
-    lease_tracker: Option<Arc<PrimaryQuorumLeaseTracker>>,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
@@ -371,13 +345,6 @@ impl ReplicationItemSource for PublishedFrames {
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             loop {
-                if self
-                    .lease_tracker
-                    .as_ref()
-                    .is_some_and(|tracker| tracker.is_permanently_fenced())
-                {
-                    return Err(ReplicationFailure::Unavailable);
-                }
                 if tokio::time::Instant::now() >= self.expires {
                     return Ok(None);
                 }
@@ -453,16 +420,7 @@ impl ReplicationItemSource for PublishedFrames {
                 let pin = match tokio::time::timeout_at(deadline, self.publications.changed()).await
                 {
                     Ok(result) => result.map_err(ReplicationFailure::Source)?,
-                    Err(_) => {
-                        if self
-                            .lease_tracker
-                            .as_ref()
-                            .is_some_and(|tracker| tracker.is_permanently_fenced())
-                        {
-                            return Err(ReplicationFailure::Unavailable);
-                        }
-                        return Ok(None);
-                    }
+                    Err(_) => return Ok(None),
                 };
                 let mut cursor = self.cursor.take().ok_or(ReplicationFailure::Unavailable)?;
                 self.cursor = Some(

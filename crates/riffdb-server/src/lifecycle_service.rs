@@ -90,18 +90,6 @@ impl fmt::Debug for LifecycleApplicationService {
     }
 }
 
-/// Outcome of the `retire_follower` admission gate (`D-09`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RetireFollowerGate {
-    /// The primary lease is not valid, or the evidence could not be read.
-    Refused,
-    /// Commit, then wait for the configured acknowledgement quorum.
-    AwaitQuorum,
-    /// Commit under a valid lease without waiting: the target is positively
-    /// dead and the voters not known to be dead cannot reach the quorum.
-    SkipQuorumWaitTargetDead,
-}
-
 /// Whether a migration observation reports a terminal outcome. The operation
 /// phase and the online phase are separate receipts that need not advance
 /// together, so a terminal value of either is an outcome.
@@ -121,6 +109,9 @@ fn releases_migration_outcome(
         Some(Online::Complete | Online::FailedClosed | Online::Aborted)
     )
 }
+
+/// One request's control-plane admission: `None` without a control plane.
+type Admission = Option<riffdb_commit::AdmittedEpoch>;
 
 fn unavailable<T>() -> ServiceFuture<'static, T> {
     Box::pin(async { Err(PublicError::storage_unavailable().into()) })
@@ -1098,7 +1089,9 @@ pub(crate) struct ProductionApplicationService {
     commit_acknowledgement: crate::config::CommitAcknowledgementMode,
     follower_ack_receiver: Option<tokio::sync::watch::Receiver<u64>>,
     quorum_voters: Option<Vec<riffdb_storage_api::ReplicationSourceHoldIdV1>>,
-    primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
+    /// Admission and release bound to the control plane (ADR-0387
+    /// decision 5); `None` without one.
+    control: Option<Arc<riffdb_commit::ControlAdmission>>,
     migration: Option<Arc<dyn ContractMigrationApplication>>,
     reimport: Option<Arc<dyn ApplicationReimportApplication>>,
 }
@@ -1120,7 +1113,7 @@ impl ProductionApplicationService {
             commit_acknowledgement: crate::config::CommitAcknowledgementMode::Local,
             follower_ack_receiver: None,
             quorum_voters: None,
-            primary_lease: None,
+            control: None,
             migration: None,
             reimport: None,
         }
@@ -1160,119 +1153,79 @@ impl ProductionApplicationService {
         self
     }
 
-    pub(crate) fn with_primary_lease(
+    pub(crate) fn with_control_admission(
         mut self,
-        primary_lease: Option<Arc<crate::replication_source::PrimaryQuorumLeaseTracker>>,
+        control: Option<Arc<riffdb_commit::ControlAdmission>>,
     ) -> Self {
-        if self.quorum_voters.is_none()
-            && let Some(ref lease) = primary_lease
-        {
-            self.quorum_voters = Some(lease.voters().to_vec());
-        }
-        self.primary_lease = primary_lease;
+        self.control = control;
         self
     }
 
-    /// Decides how `retire_follower` is admitted at monotonic instant `now`.
-    ///
-    /// The primary lease is enforced in every case. The quorum wait is skipped
-    /// only on positive evidence that waiting cannot succeed: the lease tracker
-    /// has heard nothing from the target voter for
-    /// `DEAD_VOTER_LEASE_MULTIPLE` lease periods, and fewer than
-    /// `required_followers` other registered voters remain that are not
-    /// presumed dead by the same measure. A follower that merely trails the
-    /// tail, a non-voter target, and a primary without a lease tracker (which
-    /// has no acknowledgement recency signal) always wait.
-    fn retire_follower_gate(
-        &self,
-        target: riffdb_storage_api::ReplicationSourceHoldIdV1,
-        now: std::time::Instant,
-    ) -> RetireFollowerGate {
-        if self
-            .primary_lease
-            .as_ref()
-            .is_some_and(|lease| !lease.check_or_fence(now))
-        {
-            return RetireFollowerGate::Refused;
-        }
-        let crate::config::CommitAcknowledgementMode::Quorum {
-            required_followers, ..
-        } = self.commit_acknowledgement
-        else {
-            return RetireFollowerGate::AwaitQuorum;
-        };
-        let Some(lease) = self.primary_lease.as_ref() else {
-            return RetireFollowerGate::AwaitQuorum;
-        };
-        let Some(presumed_dead) = lease.voters_presumed_dead(now) else {
-            return RetireFollowerGate::AwaitQuorum;
-        };
-        if !presumed_dead.contains(&target) {
-            return RetireFollowerGate::AwaitQuorum;
-        }
-        let possibly_live_others: Vec<_> = lease
-            .voters()
-            .iter()
-            .copied()
-            .filter(|voter| *voter != target && !presumed_dead.contains(voter))
-            .collect();
-        // Fail closed if replication source holds cannot be read.
-        let Ok(assessment) = self
-            .storage
-            .shared_read_ports()
-            .observe_follower_retire_assessment_for_voters_v3(Some(&possibly_live_others), target)
-        else {
-            return RetireFollowerGate::Refused;
-        };
-        if assessment.other_registered_followers >= required_followers.get() {
-            RetireFollowerGate::AwaitQuorum
-        } else {
-            RetireFollowerGate::SkipQuorumWaitTargetDead
+    /// Admits one request: `Some` with its admission when it may start,
+    /// `None` when the control plane refuses it. Without a control plane every
+    /// request is admitted.
+    fn control_admit(&self) -> Option<Admission> {
+        match &self.control {
+            None => Some(None),
+            Some(control) => control.admit().ok().map(Some),
         }
     }
 
-    /// Admits one follower retirement at monotonic instant `now` and runs
-    /// `commit` under the gate's decision (`D-09`): refused before committing,
-    /// committed then held for the acknowledgement quorum, or committed
-    /// without that wait for a positively dead target.
-    fn gated_retire<'a, T: Send + 'a>(
-        &'a self,
-        target: riffdb_storage_api::ReplicationSourceHoldIdV1,
-        now: std::time::Instant,
-        commit: impl FnOnce() -> ServiceFuture<'a, T> + Send + 'a,
-    ) -> ServiceFuture<'a, T> {
-        if self
-            .primary_lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_permanently_fenced())
-        {
-            return unavailable();
+    /// Whether a request admitted under `admission` may be released now,
+    /// after its write is durable or its read's snapshot is taken.
+    fn control_released(&self, admission: Admission) -> bool {
+        match (&self.control, admission) {
+            (None, _) => true,
+            (Some(control), Some(admitted)) => control.release(admitted).is_ok(),
+            (Some(_), None) => false,
         }
-        let await_quorum = match self.retire_follower_gate(target, now) {
-            RetireFollowerGate::Refused => return unavailable(),
-            RetireFollowerGate::AwaitQuorum => true,
-            RetireFollowerGate::SkipQuorumWaitTargetDead => false,
-        };
+    }
+
+    /// A read admitted under `admission`, answered only if the release check
+    /// still holds once its snapshot is taken; otherwise it is unavailable.
+    fn released_read<'a, T: Send + 'a>(
+        &'a self,
+        admission: Admission,
+        read: ServiceFuture<'a, T>,
+    ) -> ServiceFuture<'a, T> {
+        if self.control.is_none() {
+            return read;
+        }
         Box::pin(async move {
-            let result = commit().await?;
-            if await_quorum {
-                self.wait_for_current_changelog_quorum().await?;
+            let result = read.await?;
+            if !self.control_released(admission) {
+                return Err(PublicError::storage_unavailable().into());
             }
             Ok(result)
         })
     }
 
-    fn ensure_primary_lease_valid(&self) -> bool {
-        self.primary_lease
-            .as_ref()
-            .is_none_or(|lease| lease.check_or_fence(std::time::Instant::now()))
+    /// Admits one follower retirement and runs `commit`: refused before
+    /// committing, then held for the acknowledgement quorum (`D-09`).
+    fn gated_retire<'a, T: Send + 'a>(
+        &'a self,
+        commit: impl FnOnce() -> ServiceFuture<'a, T> + Send + 'a,
+    ) -> ServiceFuture<'a, T> {
+        let Some(admission) = self.control_admit() else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let result = commit().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
+            Ok(result)
+        })
     }
 
+    /// Releases a durable command outcome admitted under `admission`: only
+    /// while the control plane still admits at its epoch, read after the
+    /// write is durable, and, under quorum acknowledgement, once the quorum
+    /// holds it. Otherwise the outcome is unknown (CPC-005).
     async fn wait_for_commit_quorum(
         &self,
+        admission: Admission,
         commit_sequence: riffdb_types::CommitSequence,
     ) -> Result<(), PublicError> {
-        if !self.ensure_primary_lease_valid() {
+        if !self.control_released(admission) {
             return Err(PublicError::outcome_unknown());
         }
         let crate::config::CommitAcknowledgementMode::Quorum {
@@ -1288,13 +1241,9 @@ impl ProductionApplicationService {
         let mut rx = ack_receiver.clone();
         let shared = self.storage.shared_read_ports();
         let quorum_voters = self.quorum_voters.clone();
-        let primary_lease = self.primary_lease.clone();
         tokio::time::timeout(timeout, async move {
             loop {
-                if primary_lease
-                    .as_ref()
-                    .is_some_and(|lease| !lease.check_or_fence(std::time::Instant::now()))
-                {
+                if !self.control_released(admission) {
                     return Err(PublicError::outcome_unknown());
                 }
                 let _ = rx.borrow_and_update();
@@ -1318,8 +1267,11 @@ impl ProductionApplicationService {
     /// Waits for quorum acknowledgement of the store's current durable changelog
     /// tail sequence (covering administration, saga, deployment, migration,
     /// reimport, and consumer mutations under `CommitAcknowledgementMode::Quorum`, M-5).
-    async fn wait_for_current_changelog_quorum(&self) -> Result<(), PublicError> {
-        if !self.ensure_primary_lease_valid() {
+    async fn wait_for_current_changelog_quorum(
+        &self,
+        admission: Admission,
+    ) -> Result<(), PublicError> {
+        if !self.control_released(admission) {
             return Err(PublicError::outcome_unknown());
         }
         let crate::config::CommitAcknowledgementMode::Quorum {
@@ -1349,13 +1301,9 @@ impl ProductionApplicationService {
             return Ok(());
         }
         let mut rx = ack_receiver.clone();
-        let primary_lease = self.primary_lease.clone();
         tokio::time::timeout(timeout, async move {
             loop {
-                if primary_lease
-                    .as_ref()
-                    .is_some_and(|lease| !lease.check_or_fence(std::time::Instant::now()))
-                {
+                if !self.control_released(admission) {
                     return Err(PublicError::outcome_unknown());
                 }
                 let _ = rx.borrow_and_update();
@@ -1543,20 +1491,11 @@ macro_rules! delegate_direct_operation {
                     &self,
                     $($arg_name: $arg_type),*
                 ) -> ServiceFuture<'_, $result_type> {
-                    if !self.ensure_primary_lease_valid() {
+                    let Some(admission) = self.control_admit() else {
                         return unavailable();
-                    }
+                    };
                     let future = self.service.$method($($arg_name),*);
-                    if self.primary_lease.is_none() {
-                        return future;
-                    }
-                    Box::pin(async move {
-                        let result = future.await?;
-                        if !self.ensure_primary_lease_valid() {
-                            return Err(PublicError::storage_unavailable().into());
-                        }
-                        Ok(result)
-                    })
+                    self.released_read(admission, future)
                 }
             )*
         }
@@ -1569,10 +1508,10 @@ impl ContractApplication for ProductionApplicationService {
         context: RequestContext,
         request: ValidateContractRequest,
     ) -> ServiceFuture<'_, ContractValidationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.validate_contract(context, request)
+        };
+        self.released_read(admission, self.service.validate_contract(context, request))
     }
 
     fn explain_command(
@@ -1580,10 +1519,10 @@ impl ContractApplication for ProductionApplicationService {
         context: RequestContext,
         request: ExplainCommandRequest,
     ) -> ServiceFuture<'_, ExplainCommandResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.explain_command(context, request)
+        };
+        self.released_read(admission, self.service.explain_command(context, request))
     }
 
     fn deploy_contract(
@@ -1591,12 +1530,12 @@ impl ContractApplication for ProductionApplicationService {
         context: RequestContext,
         request: DeployContractRequest,
     ) -> ServiceFuture<'_, DeployContractResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self.service.deploy_contract(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1606,10 +1545,13 @@ impl ContractApplication for ProductionApplicationService {
         context: RequestContext,
         request: GetActiveContractRequest,
     ) -> ServiceFuture<'_, GetActiveContractResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.get_active_contract(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.get_active_contract(context, request),
+        )
     }
 
     fn get_contract_version(
@@ -1617,10 +1559,13 @@ impl ContractApplication for ProductionApplicationService {
         context: RequestContext,
         request: GetContractVersionRequest,
     ) -> ServiceFuture<'_, GetContractVersionResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.get_contract_version(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.get_contract_version(context, request),
+        )
     }
 }
 
@@ -1630,15 +1575,15 @@ impl ApplicationInstallationApplication for ProductionApplicationService {
         context: RequestContext,
         request: StartApplicationInstallationRequest,
     ) -> ServiceFuture<'_, ApplicationInstallationOperationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .start_application_installation(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1648,10 +1593,13 @@ impl ApplicationInstallationApplication for ProductionApplicationService {
         context: RequestContext,
         request: GetApplicationInstallationRequest,
     ) -> ServiceFuture<'_, GetApplicationInstallationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.get_application_installation(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.get_application_installation(context, request),
+        )
     }
 }
 
@@ -1661,21 +1609,21 @@ impl CommandApplication for ProductionApplicationService {
         context: RequestContext,
         request: ExecuteCommandRequest,
     ) -> ServiceFuture<'_, ExecuteCommandResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let request = self.normalize_historical_replay_request(&context, request);
         Box::pin(async move {
             let result = self.service.execute_command(context, request).await?;
             match result {
                 ExecuteCommandResult::Journaled(ref journaled) => {
-                    self.wait_for_commit_quorum(journaled.commit_sequence())
+                    self.wait_for_commit_quorum(admission, journaled.commit_sequence())
                         .await?;
                 }
                 ExecuteCommandResult::ReadOnlyExecuted(_) => {
                     // Inline sagas return `ReadOnlyExecuted` after mutating
                     // authoritative saga state and child steps (M-5).
-                    self.wait_for_current_changelog_quorum().await?;
+                    self.wait_for_current_changelog_quorum(admission).await?;
                 }
             }
             Ok(result)
@@ -1687,16 +1635,16 @@ impl CommandApplication for ProductionApplicationService {
         context: RequestContext,
         request: ResolveCommandOutcomeRequest,
     ) -> ServiceFuture<'_, ResolveCommandOutcomeResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .resolve_command_outcome(context, request)
                 .await?;
             if let ResolveCommandOutcomeResult::Found(ref recovered) = result {
-                self.wait_for_commit_quorum(recovered.commit_sequence())
+                self.wait_for_commit_quorum(admission, recovered.commit_sequence())
                     .await?;
             }
             Ok(result)
@@ -1708,9 +1656,9 @@ impl CommandApplication for ProductionApplicationService {
         context: RequestContext,
         request: ExecuteCommandRequest,
     ) -> ServiceFuture<'_, ResolveCommandOutcomeResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         // The submission is prepared exactly as execution prepares it, so the
         // input compared with the stored record is the input that would run.
         let request = self.normalize_historical_replay_request(&context, request);
@@ -1720,7 +1668,7 @@ impl CommandApplication for ProductionApplicationService {
                 .recover_command_outcome(context, request)
                 .await?;
             if let ResolveCommandOutcomeResult::Found(ref recovered) = result {
-                self.wait_for_commit_quorum(recovered.commit_sequence())
+                self.wait_for_commit_quorum(admission, recovered.commit_sequence())
                     .await?;
             }
             Ok(result)
@@ -1797,12 +1745,12 @@ impl EventConsumerServiceApplication for ProductionApplicationService {
         context: RequestContext,
         request: ConsumeEventStreamRequest,
     ) -> ServiceFuture<'_, ConsumeEventStreamResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self.service.consume_event_stream(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1812,15 +1760,15 @@ impl EventConsumerServiceApplication for ProductionApplicationService {
         context: RequestContext,
         request: EventConsumerLeaseSelection,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .acknowledge_event_stream(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1830,15 +1778,15 @@ impl EventConsumerServiceApplication for ProductionApplicationService {
         context: RequestContext,
         request: NegativeAcknowledgeEventStreamRequest,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .negative_acknowledge_event_stream(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1848,15 +1796,15 @@ impl EventConsumerServiceApplication for ProductionApplicationService {
         context: RequestContext,
         request: SeekEventStreamConsumerRequest,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .seek_event_stream_consumer(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1866,15 +1814,15 @@ impl EventConsumerServiceApplication for ProductionApplicationService {
         context: RequestContext,
         request: EventConsumerSelection,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .retire_event_stream_consumer(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1884,11 +1832,14 @@ impl EventConsumerServiceApplication for ProductionApplicationService {
         context: RequestContext,
         request: EventConsumerSelection,
     ) -> ServiceFuture<'_, Option<EventConsumerPublicStatus>> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service
-            .get_event_stream_consumer_status(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service
+                .get_event_stream_consumer_status(context, request),
+        )
     }
 }
 
@@ -1898,15 +1849,15 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         context: RequestContext,
         request: ConsumeContextualSubscriptionRequest,
     ) -> ServiceFuture<'_, ConsumeContextualSubscriptionResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .consume_contextual_subscription(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1916,15 +1867,15 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         context: RequestContext,
         lease: EventConsumerLeaseSelection,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .acknowledge_contextual_subscription(context, lease)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1935,15 +1886,15 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         lease: EventConsumerLeaseSelection,
         retry_delay: Duration,
     ) -> ServiceFuture<'_, EventConsumerMutationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .negative_acknowledge_contextual_subscription(context, lease, retry_delay)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -1962,9 +1913,9 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         context: RequestContext,
         request: ExecuteContextualReactionRequest,
     ) -> ServiceFuture<'_, ExecuteCommandResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
@@ -1972,11 +1923,11 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
                 .await?;
             match result {
                 ExecuteCommandResult::Journaled(ref journaled) => {
-                    self.wait_for_commit_quorum(journaled.commit_sequence())
+                    self.wait_for_commit_quorum(admission, journaled.commit_sequence())
                         .await?;
                 }
                 ExecuteCommandResult::ReadOnlyExecuted(_) => {
-                    self.wait_for_current_changelog_quorum().await?;
+                    self.wait_for_current_changelog_quorum(admission).await?;
                 }
             }
             Ok(result)
@@ -1990,15 +1941,15 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::AcknowledgePromotionReceiptLossRequest,
     ) -> ServiceFuture<'_, riffdb_service::AcknowledgePromotionReceiptLossResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .acknowledge_promotion_receipt_loss(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2008,12 +1959,12 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::AbandonSagaRequest,
     ) -> ServiceFuture<'_, riffdb_service::GetSagaResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self.service.abandon_saga(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2047,13 +1998,9 @@ impl AdministrationApplication for ProductionApplicationService {
         &self,
         invocation: CreateCapabilityInvocation,
     ) -> ServiceFuture<'_, CreateCapabilityResult> {
-        if self
-            .primary_lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_permanently_fenced())
-        {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let is_initial_replication_bootstrap = matches!(
             &invocation,
             CreateCapabilityInvocation::Normal { request, .. }
@@ -2088,27 +2035,26 @@ impl AdministrationApplication for ProductionApplicationService {
                     let registered_followers = progress.follower_count();
                     let live_followers =
                         registered_followers.saturating_sub(progress.degraded_followers());
-                    match self.primary_lease.as_ref() {
-                        Some(lease) if lease.is_awaiting_initial_lease() => (false, true),
-                        Some(_) => (true, live_followers >= required_followers.get()),
-                        None if is_initial_replication_bootstrap && registered_followers == 0 => {
-                            (false, true)
-                        }
-                        None => (true, live_followers >= required_followers.get()),
+                    if is_initial_replication_bootstrap && registered_followers == 0 {
+                        (false, true)
+                    } else {
+                        (true, live_followers >= required_followers.get())
                     }
                 }
             },
         };
-        // Pre-check both lease validity and quorum reachability before committing
-        // locally so a one-time secret token is never committed and dropped when
-        // quorum acknowledgement cannot succeed.
-        if await_quorum && (!quorum_reachable || !self.ensure_primary_lease_valid()) {
+        // Pre-check quorum reachability before committing locally so a
+        // one-time secret token is never committed and dropped when quorum
+        // acknowledgement cannot succeed.
+        if await_quorum && !quorum_reachable {
             return unavailable();
         }
         Box::pin(async move {
             let result = self.service.create_capability(invocation).await?;
             if await_quorum {
-                self.wait_for_current_changelog_quorum().await?;
+                self.wait_for_current_changelog_quorum(admission).await?;
+            } else if !self.control_released(admission) {
+                return Err(PublicError::outcome_unknown().into());
             }
             Ok(result)
         })
@@ -2119,25 +2065,13 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::RegisterFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RegisterFollowerResult> {
-        // Initial follower enrollment remains open while awaiting the first voter lease.
-        if self
-            .primary_lease
-            .as_ref()
-            .is_some_and(|lease| lease.is_permanently_fenced())
-        {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        let await_quorum = self
-            .primary_lease
-            .as_ref()
-            .is_some_and(|lease| !lease.is_awaiting_initial_lease());
-        if await_quorum && !self.ensure_primary_lease_valid() {
-            return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self.service.register_follower(context, request).await?;
-            if await_quorum {
-                self.wait_for_current_changelog_quorum().await?;
+            if !self.control_released(admission) {
+                return Err(PublicError::outcome_unknown().into());
             }
             Ok(result)
         })
@@ -2148,10 +2082,7 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::RetireFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
-        let target = request.target().hold_id();
-        self.gated_retire(target, std::time::Instant::now(), move || {
-            self.service.retire_follower(context, request)
-        })
+        self.gated_retire(move || self.service.retire_follower(context, request))
     }
 
     fn revoke_capability(
@@ -2159,12 +2090,12 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: RevokeCapabilityRequest,
     ) -> ServiceFuture<'_, RevokeCapabilityResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self.service.revoke_capability(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2174,22 +2105,13 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: ListPendingOutboxDeliveriesRequest,
     ) -> ServiceFuture<'_, ListPendingOutboxDeliveriesResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let future = self
             .service
             .list_pending_outbox_deliveries(context, request);
-        if self.primary_lease.is_none() {
-            return future;
-        }
-        Box::pin(async move {
-            let result = future.await?;
-            if !self.ensure_primary_lease_valid() {
-                return Err(PublicError::storage_unavailable().into());
-            }
-            Ok(result)
-        })
+        self.released_read(admission, future)
     }
 }
 
@@ -2242,10 +2164,13 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: SymbolicContractSelector,
     ) -> ServiceFuture<'_, DescribeSymbolicContractResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.describe_symbolic_contract(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.describe_symbolic_contract(context, request),
+        )
     }
 
     fn get_application_catalog(
@@ -2253,10 +2178,13 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: ApplicationCatalogRequest,
     ) -> ServiceFuture<'_, ApplicationCatalogResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.get_application_catalog(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.get_application_catalog(context, request),
+        )
     }
 
     fn check_symbolic_query(
@@ -2264,10 +2192,13 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: CompileSymbolicQueryRequest,
     ) -> ServiceFuture<'_, CheckSymbolicQueryResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.check_symbolic_query(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.check_symbolic_query(context, request),
+        )
     }
 
     fn explain_symbolic_query(
@@ -2275,10 +2206,13 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: CompileSymbolicQueryRequest,
     ) -> ServiceFuture<'_, ExplainSymbolicQueryResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.explain_symbolic_query(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.explain_symbolic_query(context, request),
+        )
     }
 
     fn execute_symbolic_query(
@@ -2286,10 +2220,13 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: ExecuteSymbolicQueryRequest,
     ) -> ServiceFuture<'_, ExecuteSymbolicQueryResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.execute_symbolic_query(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.execute_symbolic_query(context, request),
+        )
     }
 
     fn deploy_query_module(
@@ -2297,12 +2234,12 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: DeployQueryModuleRequest,
     ) -> ServiceFuture<'_, DeployQueryModuleResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self.service.deploy_query_module(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2312,15 +2249,15 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: DeployReactiveModuleRequest,
     ) -> ServiceFuture<'_, DeployReactiveModuleResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         Box::pin(async move {
             let result = self
                 .service
                 .deploy_reactive_module(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2330,10 +2267,10 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: GetQueryModuleRequest,
     ) -> ServiceFuture<'_, Option<QueryModuleInspection>> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.get_query_module(context, request)
+        };
+        self.released_read(admission, self.service.get_query_module(context, request))
     }
 
     fn explain_named_symbolic_query(
@@ -2341,10 +2278,13 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: NamedSymbolicQueryRequest,
     ) -> ServiceFuture<'_, ExplainSymbolicQueryResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.explain_named_symbolic_query(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.explain_named_symbolic_query(context, request),
+        )
     }
 
     fn execute_named_symbolic_query(
@@ -2352,10 +2292,13 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         context: RequestContext,
         request: NamedSymbolicQueryRequest,
     ) -> ServiceFuture<'_, ExecuteSymbolicQueryResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
-        self.service.execute_named_symbolic_query(context, request)
+        };
+        self.released_read(
+            admission,
+            self.service.execute_named_symbolic_query(context, request),
+        )
     }
 }
 
@@ -2365,13 +2308,16 @@ impl ContractMigrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: CheckContractMigrationRequest,
     ) -> ServiceFuture<'_, ContractMigrationStartResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(ref migration) = self.migration else {
             return unavailable();
         };
-        migration.check_contract_migration(context, request)
+        self.released_read(
+            admission,
+            migration.check_contract_migration(context, request),
+        )
     }
 
     fn apply_contract_migration(
@@ -2379,15 +2325,15 @@ impl ContractMigrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: ApplyContractMigrationRequest,
     ) -> ServiceFuture<'_, ContractMigrationStartResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(migration) = self.migration.clone() else {
             return unavailable();
         };
         Box::pin(async move {
             let result = migration.apply_contract_migration(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2397,9 +2343,9 @@ impl ContractMigrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: GetContractMigrationOperationRequest,
     ) -> ServiceFuture<'_, GetContractMigrationOperationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(migration) = self.migration.clone() else {
             return unavailable();
         };
@@ -2422,7 +2368,7 @@ impl ContractMigrationApplication for ProductionApplicationService {
                         .map(|progress| progress.online_phase),
                 )
             {
-                self.wait_for_current_changelog_quorum().await?;
+                self.wait_for_current_changelog_quorum(admission).await?;
             }
             Ok(result)
         })
@@ -2433,15 +2379,15 @@ impl ContractMigrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: PauseContractMigrationRequest,
     ) -> ServiceFuture<'_, ControlContractMigrationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(migration) = self.migration.clone() else {
             return unavailable();
         };
         Box::pin(async move {
             let result = migration.pause_contract_migration(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2451,9 +2397,9 @@ impl ContractMigrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: ResumeContractMigrationRequest,
     ) -> ServiceFuture<'_, ControlContractMigrationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(migration) = self.migration.clone() else {
             return unavailable();
         };
@@ -2461,7 +2407,7 @@ impl ContractMigrationApplication for ProductionApplicationService {
             let result = migration
                 .resume_contract_migration(context, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2471,15 +2417,15 @@ impl ContractMigrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: AbortContractMigrationRequest,
     ) -> ServiceFuture<'_, ControlContractMigrationResult> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(migration) = self.migration.clone() else {
             return unavailable();
         };
         Box::pin(async move {
             let result = migration.abort_contract_migration(context, request).await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2492,9 +2438,9 @@ impl ApplicationReimportApplication for ProductionApplicationService {
         request_id: riffdb_types::RequestId,
         request: StartApplicationReimportRequestV1,
     ) -> ServiceFuture<'_, ApplicationReimportOperationResultV1> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(reimport) = self.reimport.clone() else {
             return unavailable();
         };
@@ -2502,7 +2448,7 @@ impl ApplicationReimportApplication for ProductionApplicationService {
             let result = reimport
                 .start_application_reimport(context, request_id, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2513,9 +2459,9 @@ impl ApplicationReimportApplication for ProductionApplicationService {
         request_id: riffdb_types::RequestId,
         request: ApplyApplicationReimportPageRequestV1,
     ) -> ServiceFuture<'_, ApplicationReimportOperationResultV1> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(reimport) = self.reimport.clone() else {
             return unavailable();
         };
@@ -2523,7 +2469,7 @@ impl ApplicationReimportApplication for ProductionApplicationService {
             let result = reimport
                 .apply_application_reimport_page(context, request_id, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -2534,13 +2480,16 @@ impl ApplicationReimportApplication for ProductionApplicationService {
         request_id: riffdb_types::RequestId,
         request: ApplicationReimportOperationRequestV1,
     ) -> ServiceFuture<'_, GetApplicationReimportResultV1> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(ref reimport) = self.reimport else {
             return unavailable();
         };
-        reimport.get_application_reimport(context, request_id, request)
+        self.released_read(
+            admission,
+            reimport.get_application_reimport(context, request_id, request),
+        )
     }
 
     fn cancel_application_reimport(
@@ -2549,9 +2498,9 @@ impl ApplicationReimportApplication for ProductionApplicationService {
         request_id: riffdb_types::RequestId,
         request: ApplicationReimportOperationRequestV1,
     ) -> ServiceFuture<'_, GetApplicationReimportResultV1> {
-        if !self.ensure_primary_lease_valid() {
+        let Some(admission) = self.control_admit() else {
             return unavailable();
-        }
+        };
         let Some(reimport) = self.reimport.clone() else {
             return unavailable();
         };
@@ -2559,7 +2508,7 @@ impl ApplicationReimportApplication for ProductionApplicationService {
             let result = reimport
                 .cancel_application_reimport(context, request_id, request)
                 .await?;
-            self.wait_for_current_changelog_quorum().await?;
+            self.wait_for_current_changelog_quorum(admission).await?;
             Ok(result)
         })
     }
@@ -3003,14 +2952,6 @@ mod tests {
     struct RecordingRoute {
         deployments: Mutex<Vec<GrpcDeploymentCompletion>>,
         gate: Option<Arc<crate::cutover_hold_gate::CutoverHoldGate>>,
-        retire_admissions: std::sync::atomic::AtomicUsize,
-    }
-
-    impl RecordingRoute {
-        fn retire_admissions(&self) -> usize {
-            self.retire_admissions
-                .load(std::sync::atomic::Ordering::Acquire)
-        }
     }
 
     impl GrpcLifecycleRoute for RecordingRoute {
@@ -3022,12 +2963,8 @@ mod tests {
 
         fn admit_authenticated(
             &self,
-            operation: ServiceOperationV1,
+            _operation: ServiceOperationV1,
         ) -> Option<Arc<dyn riffdb_service::ApplicationService>> {
-            if operation == ServiceOperationV1::RetireFollower {
-                self.retire_admissions
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            }
             None
         }
 
@@ -3416,7 +3353,7 @@ mod tests {
         );
 
         let err = timeout_service
-            .wait_for_commit_quorum(commit_1)
+            .wait_for_commit_quorum(None, commit_1)
             .await
             .expect_err("1 of 2 follower acks must time out with OUTCOME_UNKNOWN");
         assert_eq!(err.kind(), PublicErrorKind::OutcomeUnknown);
@@ -3454,7 +3391,7 @@ mod tests {
         });
 
         ready_service
-            .wait_for_commit_quorum(commit_1)
+            .wait_for_commit_quorum(None, commit_1)
             .await
             .expect("quorum commit succeeds once both followers acknowledge commit 1");
         ack_task.await.expect("follower B ack task");
@@ -3540,7 +3477,7 @@ mod tests {
         .with_quorum_voters(Some(vec![voter_id]));
 
         let err = service
-            .wait_for_commit_quorum(commit_1)
+            .wait_for_commit_quorum(None, commit_1)
             .await
             .expect_err("non-voter ack must not satisfy voter quorum requirement");
         assert_eq!(err.kind(), PublicErrorKind::OutcomeUnknown);
@@ -3558,7 +3495,7 @@ mod tests {
         );
         let _ = ack_tx.send(2);
         service
-            .wait_for_commit_quorum(commit_1)
+            .wait_for_commit_quorum(None, commit_1)
             .await
             .expect("voter ack satisfies quorum");
     }
@@ -3594,7 +3531,6 @@ mod tests {
         let route = Arc::new(RecordingRoute {
             deployments: Mutex::new(Vec::new()),
             gate: Some(Arc::clone(&gate)),
-            ..RecordingRoute::default()
         });
         let proxy = LifecycleApplicationService::new(route);
 
@@ -3687,227 +3623,6 @@ mod tests {
         gate.release_hold();
     }
 
-    /// A primary with two configured follower voters over real storage, a
-    /// real lease tracker and the lifecycle proxy as the recorded inner service.
-    struct RetireGateFixture {
-        real: crate::real_storage_support::RealStorage,
-        route: Arc<RecordingRoute>,
-        lease: Arc<crate::replication_source::PrimaryQuorumLeaseTracker>,
-        service: ProductionApplicationService,
-        voter_a: riffdb_storage_api::ReplicationSourceHoldIdV1,
-        voter_b: riffdb_storage_api::ReplicationSourceHoldIdV1,
-        /// Monotonic instant the tracker began observing, far enough before
-        /// `now` that silence since then is evidence of death.
-        observing_since: std::time::Instant,
-        now: std::time::Instant,
-        /// Keeps the acknowledgement channel open so a quorum wait times out
-        /// instead of observing a closed channel.
-        _ack_tx: tokio::sync::watch::Sender<u64>,
-    }
-
-    const RETIRE_GATE_LEASE: Duration = Duration::from_secs(20);
-
-    impl RetireGateFixture {
-        /// Registers both voters at the tail, then commits once so that both
-        /// trail the tail the way healthy followers do under write load.
-        fn open(label: &str, required_followers: u32) -> Self {
-            use riffdb_storage_api::{
-                ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
-            };
-
-            let real = crate::real_storage_support::RealStorage::open(label);
-            let shared = real.storage.shared_read_ports();
-            let history = shared
-                .observe_replication_source_progress_v3()
-                .expect("observe initial source progress")
-                .history();
-            let voter_a = ReplicationSourceHoldIdV1::new([0xA1; 16]).expect("voter a");
-            let voter_b = ReplicationSourceHoldIdV1::new([0xB2; 16]).expect("voter b");
-            for voter in [voter_a, voter_b] {
-                assert!(
-                    shared
-                        .register_replication_source_hold_v3(ReplicationSourceHoldV1::new(
-                            voter,
-                            ReplicationSourceHoldKindV1::FollowerAcknowledgement,
-                            history.lineage(),
-                            history.tail(),
-                        ))
-                        .expect("register voter hold")
-                );
-            }
-            shared
-                .record_application_commit_sequence_for_test(
-                    riffdb_types::CommitSequence::new(1).expect("commit sequence 1"),
-                )
-                .expect("advance the tail past both voter holds");
-            let progress = shared
-                .observe_replication_source_progress_for_voters_v3(Some(&[voter_a, voter_b]))
-                .expect("observe voter progress");
-            assert!(
-                !progress.has_quorum_acknowledged_changelog_sequence(
-                    progress.history().tail().sequence(),
-                    std::num::NonZeroU32::MIN,
-                ),
-                "both voters must trail the tail"
-            );
-
-            // A manual clock that only moves forward from the present, so it
-            // cannot underflow on a freshly booted host: the tracker starts
-            // observing now and the test's `now` lies ten lease periods ahead.
-            let observing_since = std::time::Instant::now();
-            let now = observing_since + RETIRE_GATE_LEASE * 10;
-            let lease = crate::replication_source::PrimaryQuorumLeaseTracker::new(
-                vec![voter_a, voter_b],
-                RETIRE_GATE_LEASE,
-                RETIRE_GATE_LEASE * 2,
-                crate::runtime_support::RuntimeRoutingState::new(),
-                observing_since,
-            )
-            .expect("lease tracker");
-            let route = Arc::new(RecordingRoute::default());
-            let (ack_tx, ack_rx) = tokio::sync::watch::channel(0_u64);
-            let service = ProductionApplicationService::new(
-                Arc::new(LifecycleApplicationService::new(route.clone())),
-                real.storage.clone(),
-                Arc::new(DeterministicDigestProvider),
-                real.database_id,
-                Environment::new("production").expect("environment"),
-            )
-            .with_commit_quorum(
-                crate::config::CommitAcknowledgementMode::Quorum {
-                    required_followers: std::num::NonZeroU32::new(required_followers)
-                        .expect("required followers"),
-                    timeout: Duration::from_millis(100),
-                },
-                Some(ack_rx),
-            )
-            .with_primary_lease(Some(lease.clone()));
-            Self {
-                real,
-                route,
-                lease,
-                service,
-                voter_a,
-                voter_b,
-                observing_since,
-                now,
-                _ack_tx: ack_tx,
-            }
-        }
-
-        /// Drives the `retire_follower` path at the fixture's manual `now` and
-        /// reports whether the gate let the request through to the inner
-        /// service.
-        async fn retire_reaches_inner_service(
-            &self,
-            target: riffdb_storage_api::ReplicationSourceHoldIdV1,
-        ) -> bool {
-            use riffdb_service::RequestControl;
-            use riffdb_storage_api::{
-                CapabilityGrantV1, CapabilityPermissionKindV1, CapabilityPermissionV1,
-                CapabilityPermissionsV1, PartitionScopeV1,
-            };
-            use riffdb_testkit::authorization::{
-                AuthorizationFixture, AuthorizationFixtureConfig, AuthorizationFixtureTimes,
-            };
-            use riffdb_types::{ActorId, ActorKind, Audience, RequestId, Timestamp};
-
-            let grant = CapabilityGrantV1::new(
-                TenantScope::Global,
-                PartitionScopeV1::All,
-                CapabilityPermissionsV1::new(vec![
-                    CapabilityPermissionV1::unparameterized(CapabilityPermissionKindV1::ReadHealth)
-                        .expect("perm"),
-                ])
-                .expect("perms"),
-                Vec::new(),
-                std::num::NonZeroU16::MIN,
-                Vec::new(),
-            )
-            .expect("grant");
-            let auth = AuthorizationFixture::new(AuthorizationFixtureConfig::new(
-                self.real.database_id,
-                Environment::new("production").expect("env"),
-                ActorId::new("retire-gate-operator").expect("actor id"),
-                ActorKind::Service,
-                Audience::new("riffdb-retire-gate-test").expect("audience"),
-                AuthorizationFixtureTimes::new(
-                    Timestamp::new(10, 0).expect("t1"),
-                    Timestamp::new(20, 0).expect("t2"),
-                    Timestamp::new(14, 0).expect("t3"),
-                ),
-                grant,
-            ))
-            .expect("auth fixture");
-            let context = RequestContext::from_authenticated_mcp_http(
-                RequestId::from_unix_milliseconds_and_random(10, [7; 10]).expect("req id"),
-                auth.authenticated_principal().clone(),
-                RequestControl::new(std::time::Instant::now() + Duration::from_secs(30)).0,
-                None,
-            );
-            let request = riffdb_service::RetireFollowerRequest::new(
-                riffdb_types::ReplicationFollowerAuditTargetV1::new(
-                    self.real.database_id,
-                    1,
-                    riffdb_types::LeadershipEpochV1::initial(),
-                    target,
-                )
-                .expect("retire target"),
-                riffdb_storage_api::ChangelogTransactionSequence::new(1).expect("generation"),
-            );
-            let before = self.route.retire_admissions();
-            let failure = self
-                .service
-                .gated_retire(target, self.now, || {
-                    self.service.service.retire_follower(context, request)
-                })
-                .await
-                .expect_err("the recording route never completes a retirement");
-            assert_eq!(
-                failure.public_error().expect("public error").kind(),
-                riffdb_errors::PublicErrorKind::StorageUnavailable
-            );
-            self.route.retire_admissions() > before
-        }
-    }
-
-    impl RetireGateFixture {
-        /// Runs a retirement whose commit succeeds, counting commits, so the
-        /// post-commit branch selected by the gate actually executes.
-        async fn retire_with_successful_commit(
-            &self,
-            target: riffdb_storage_api::ReplicationSourceHoldIdV1,
-            commits: &std::sync::atomic::AtomicUsize,
-        ) -> Result<(), riffdb_errors::PublicErrorKind> {
-            self.service
-                .gated_retire(target, self.now, || {
-                    commits.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    Box::pin(async { Ok(()) })
-                })
-                .await
-                .map_err(|failure| failure.public_error().expect("public error").kind())
-        }
-
-        fn acknowledge_tail(&self, voter: riffdb_storage_api::ReplicationSourceHoldIdV1) {
-            use riffdb_storage_api::{ReplicationSourceHoldKindV1, ReplicationSourceHoldV1};
-            let shared = self.real.storage.shared_read_ports();
-            let history = shared
-                .observe_replication_source_progress_v3()
-                .expect("observe progress")
-                .history();
-            assert!(
-                shared
-                    .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
-                        voter,
-                        ReplicationSourceHoldKindV1::FollowerAcknowledgement,
-                        history.lineage(),
-                        history.tail(),
-                    ))
-                    .expect("advance voter hold to the tail")
-            );
-        }
-    }
-
     // req: REP-003, MIG-023
     #[test]
     fn a_terminal_value_of_either_migration_receipt_is_an_outcome() {
@@ -3944,268 +3659,168 @@ mod tests {
         assert!(!releases_migration_outcome(Phase::Accepted, None));
     }
 
-    // req: REP-003, REP-005
+    /// A primary over real storage whose admission is bound to control-plane
+    /// cells this test writes, with the lifecycle proxy as the inner service.
+    struct ControlAdmissionFixture {
+        real: crate::real_storage_support::RealStorage,
+        service: ProductionApplicationService,
+        writer: riffdb_commit::AuthorityWriter,
+        vote: Arc<riffdb_commit::ControlVoteCell>,
+        control: Arc<riffdb_commit::ControlAdmission>,
+    }
+
+    fn control_epoch(value: u64) -> riffdb_types::LeadershipEpochV1 {
+        riffdb_types::LeadershipEpochV1::new(value).expect("nonzero epoch")
+    }
+
+    impl ControlAdmissionFixture {
+        /// The node leads at epoch 1, its vote maps there and its store writes
+        /// there. The lease never ends: a primary whose clock runs slow beyond
+        /// the bound still believes itself leased.
+        fn open(label: &str) -> Self {
+            let real = crate::real_storage_support::RealStorage::open(label);
+            let authority = Arc::new(riffdb_commit::AdmissionAuthorityCell::closed());
+            let writer = authority.try_claim_writer().expect("the only writer");
+            let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+            vote.publish(control_epoch(1));
+            writer.open(control_epoch(1), riffdb_commit::AuthorityInstant::UNBOUNDED);
+            let control = Arc::new(riffdb_commit::ControlAdmission::new(
+                authority,
+                Arc::clone(&vote),
+                Arc::new(riffdb_commit::MonotonicLeaseClock::new()),
+                Some(control_epoch(1)),
+            ));
+            let service = ProductionApplicationService::new(
+                Arc::new(LifecycleApplicationService::new(Arc::new(
+                    RecordingRoute::default(),
+                ))),
+                real.storage.clone(),
+                Arc::new(DeterministicDigestProvider),
+                real.database_id,
+                Environment::new("production").expect("environment"),
+            )
+            .with_control_admission(Some(Arc::clone(&control)));
+            Self {
+                real,
+                service,
+                writer,
+                vote,
+                control,
+            }
+        }
+
+        /// One administrative write through the gate whose commit, durable
+        /// once it returns, runs `after_durable` before the release check.
+        async fn write(
+            &self,
+            commits: &std::sync::atomic::AtomicUsize,
+            after_durable: impl FnOnce() + Send,
+        ) -> Result<(), riffdb_errors::PublicErrorKind> {
+            self.service
+                .gated_retire(|| {
+                    commits.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    after_durable();
+                    Box::pin(async { Ok(()) })
+                })
+                .await
+                .map_err(|failure| failure.public_error().expect("public error").kind())
+        }
+    }
+
+    /// CPC-005: a primary that stepped down to a higher vote, with its
+    /// authority cell still open and its lease still unexpired (its clock
+    /// runs slow beyond the bound, so it never sees the lease end), releases
+    /// nothing durable once the vote reaches its vote cell: the write that
+    /// was durable when the vote moved answers `OutcomeUnknown`, and every
+    /// later request is refused before it commits. Deterministic: the vote
+    /// moves at a fixed point between durability and release.
+    // req: CPC-005
     #[tokio::test]
-    async fn d09_gate_decision_selects_the_post_commit_quorum_wait() {
+    async fn a_primary_stepped_down_to_a_higher_vote_releases_nothing_durable() {
         use riffdb_errors::PublicErrorKind;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // AwaitQuorum: the commit runs, then the retirement is held for a
-        // quorum that the trailing voters have not given.
-        let waiting = RetireGateFixture::open("d09-wiring-await", 2);
-        for voter in [waiting.voter_a, waiting.voter_b] {
-            assert!(
-                waiting
-                    .lease
-                    .record_voter_acknowledgement(voter, waiting.now)
-            );
-        }
+        let fixture = ControlAdmissionFixture::open("control-admission-vote-moves");
         let commits = AtomicUsize::new(0);
-        assert_eq!(
-            waiting
-                .retire_with_successful_commit(waiting.voter_a, &commits)
-                .await,
-            Err(PublicErrorKind::OutcomeUnknown),
-            "a healthy target's retirement must wait for the quorum after committing"
-        );
+        assert_eq!(fixture.write(&commits, || {}).await, Ok(()));
         assert_eq!(commits.load(Ordering::Acquire), 1);
-        // Once both voters acknowledge the tail the same path completes.
-        waiting.acknowledge_tail(waiting.voter_a);
-        waiting.acknowledge_tail(waiting.voter_b);
-        assert_eq!(
-            waiting
-                .retire_with_successful_commit(waiting.voter_a, &commits)
-                .await,
-            Ok(())
-        );
-        assert_eq!(commits.load(Ordering::Acquire), 2);
 
-        // SkipQuorumWaitTargetDead: the commit runs and completes although
-        // the quorum is unacknowledged and unreachable.
-        let dead = RetireGateFixture::open("d09-wiring-skip", 2);
-        assert!(
-            dead.lease
-                .record_voter_acknowledgement(dead.voter_b, dead.now)
-        );
-        let commits = AtomicUsize::new(0);
+        // The write is durable, then the node votes for a higher term before
+        // its release: the authority cell, which follows the library's
+        // metrics asynchronously, still names epoch 1 with an open lease.
+        let vote = Arc::clone(&fixture.vote);
         assert_eq!(
-            dead.retire_with_successful_commit(dead.voter_a, &commits)
-                .await,
-            Ok(()),
-            "a dead target's retirement must not wait for an unreachable quorum"
-        );
-        assert_eq!(commits.load(Ordering::Acquire), 1);
-        // The live peer on the same cluster still waits.
-        assert_eq!(
-            dead.retire_with_successful_commit(dead.voter_b, &commits)
+            fixture
+                .write(&commits, move || vote.publish(control_epoch(2)))
                 .await,
             Err(PublicErrorKind::OutcomeUnknown)
         );
         assert_eq!(commits.load(Ordering::Acquire), 2);
-
-        // Refused: nothing is committed.
-        let unleased = RetireGateFixture::open("d09-wiring-refused", 1);
-        let commits = AtomicUsize::new(0);
         assert_eq!(
-            unleased
-                .retire_with_successful_commit(unleased.voter_a, &commits)
-                .await,
+            fixture.control.data_epoch(),
+            Some(control_epoch(1)),
+            "the store still writes at the epoch the cell names"
+        );
+
+        // Nothing more is admitted, so nothing more commits.
+        for _ in 0..3 {
+            assert_eq!(
+                fixture.write(&commits, || {}).await,
+                Err(PublicErrorKind::StorageUnavailable)
+            );
+        }
+        assert_eq!(commits.load(Ordering::Acquire), 2);
+        drop(fixture.real);
+    }
+
+    /// CPC-005: admission needs the cell open at the epoch the store writes
+    /// at; a closed cell, an expired lease, or a designation the data plane
+    /// has not moved to yet admits nothing, and a cell that closes between
+    /// durability and release answers `OutcomeUnknown`.
+    // req: CPC-005
+    #[tokio::test]
+    async fn admission_and_release_follow_the_cell_the_lease_and_the_data_epoch() {
+        use riffdb_errors::PublicErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fixture = ControlAdmissionFixture::open("control-admission-cell");
+        let commits = AtomicUsize::new(0);
+
+        // Designated at epoch 2 (vote and cell), the store still at epoch 1.
+        fixture.vote.publish(control_epoch(2));
+        fixture
+            .writer
+            .open(control_epoch(2), riffdb_commit::AuthorityInstant::UNBOUNDED);
+        assert_eq!(
+            fixture.write(&commits, || {}).await,
             Err(PublicErrorKind::StorageUnavailable)
         );
         assert_eq!(commits.load(Ordering::Acquire), 0);
-    }
+        // Once the data plane has moved, the new generation admits.
+        fixture.control.set_data_epoch(control_epoch(2));
+        assert_eq!(fixture.write(&commits, || {}).await, Ok(()));
+        assert_eq!(commits.load(Ordering::Acquire), 1);
 
-    // req: REP-003, REP-005
-    #[tokio::test]
-    async fn d09_retire_is_refused_without_a_valid_lease_in_every_case() {
-        // No voter has acknowledged: the lease was never established.
-        let never_leased = RetireGateFixture::open("d09-retire-no-lease", 1);
-        for target in [never_leased.voter_a, never_leased.voter_b] {
-            assert!(
-                !never_leased.retire_reaches_inner_service(target).await,
-                "retiring a trailing follower without a lease must be refused"
-            );
-        }
-
-        // Same, when the quorum also needs both followers.
-        let never_leased_two = RetireGateFixture::open("d09-retire-no-lease-k2", 2);
-        assert!(
-            !never_leased_two
-                .retire_reaches_inner_service(never_leased_two.voter_a)
-                .await
-        );
-
-        // A deposed primary: both voters acknowledged long ago, then silence.
-        // Both are positively dead, which must not open an unleased path.
-        let deposed = RetireGateFixture::open("d09-retire-expired-lease", 1);
-        for voter in [deposed.voter_a, deposed.voter_b] {
-            assert!(
-                deposed
-                    .lease
-                    .record_voter_acknowledgement(voter, deposed.observing_since)
-            );
-        }
-        assert!(deposed.lease.check_or_fence(deposed.observing_since));
-        assert_eq!(
-            deposed
-                .service
-                .retire_follower_gate(deposed.voter_a, deposed.now),
-            RetireFollowerGate::Refused
-        );
-        assert!(
-            !deposed.retire_reaches_inner_service(deposed.voter_a).await,
-            "a primary whose lease expired must not retire a follower"
-        );
-        assert!(deposed.lease.is_permanently_fenced());
-
-        // An unregistered target gets no exemption either.
-        let unregistered = riffdb_storage_api::ReplicationSourceHoldIdV1::new([0xEE; 16])
-            .expect("unregistered hold");
-        assert!(
-            !never_leased
-                .retire_reaches_inner_service(unregistered)
-                .await
-        );
-    }
-
-    // req: REP-003, REP-005
-    #[tokio::test]
-    async fn d09_two_healthy_followers_trailing_under_write_load_enforce_lease_and_quorum() {
-        for required_followers in [1, 2] {
-            let fixture =
-                RetireGateFixture::open("d09-retire-healthy-trailing", required_followers);
-            // Both voters acknowledge (they are alive) but neither is at the tail.
-            for voter in [fixture.voter_a, fixture.voter_b] {
-                assert!(
-                    fixture
-                        .lease
-                        .record_voter_acknowledgement(voter, fixture.now)
-                );
-            }
-            for target in [fixture.voter_a, fixture.voter_b] {
-                assert_eq!(
-                    fixture.service.retire_follower_gate(target, fixture.now),
-                    RetireFollowerGate::AwaitQuorum,
-                    "trailing the tail is not evidence of death"
-                );
-                assert!(fixture.retire_reaches_inner_service(target).await);
-            }
-            // The wait the gate selected is real: no voter has acknowledged the
-            // tail, so it ends in OUTCOME_UNKNOWN instead of a silent success.
-            let error = fixture
-                .service
-                .wait_for_current_changelog_quorum()
-                .await
-                .expect_err("trailing voters have not acknowledged the tail");
-            assert_eq!(error.kind(), riffdb_errors::PublicErrorKind::OutcomeUnknown);
-        }
-    }
-
-    // req: REP-003, REP-005
-    #[tokio::test]
-    async fn d09_dead_target_in_three_node_cluster_retires_without_quorum_deadlock() {
-        // required_followers = 2: with voter A dead the quorum is unreachable,
-        // so waiting for it could never succeed.
-        let fixture = RetireGateFixture::open("d09-retire-dead-target", 2);
-        // B is alive; A has been silent since the tracker began observing.
-        assert!(
-            fixture
-                .lease
-                .record_voter_acknowledgement(fixture.voter_b, fixture.now)
+        // The lease ended: a deadline at the clock's origin is always past.
+        fixture.writer.open(
+            control_epoch(2),
+            riffdb_commit::AuthorityInstant::from_nanos(0),
         );
         assert_eq!(
-            fixture
-                .service
-                .retire_follower_gate(fixture.voter_a, fixture.now),
-            RetireFollowerGate::SkipQuorumWaitTargetDead
+            fixture.write(&commits, || {}).await,
+            Err(PublicErrorKind::StorageUnavailable)
         );
-        assert!(
-            fixture.retire_reaches_inner_service(fixture.voter_a).await,
-            "the dead follower's retirement must be admitted under the valid lease"
-        );
-        let error = fixture
-            .service
-            .wait_for_current_changelog_quorum()
-            .await
-            .expect_err("the skipped wait is the one that could not have succeeded");
-        assert_eq!(error.kind(), riffdb_errors::PublicErrorKind::OutcomeUnknown);
+        assert_eq!(commits.load(Ordering::Acquire), 1);
 
-        // Retiring the live follower B is never exempt, dead peer or not.
+        // Open again, then closed between durability and release.
+        fixture
+            .writer
+            .open(control_epoch(2), riffdb_commit::AuthorityInstant::UNBOUNDED);
+        let writer = &fixture.writer;
         assert_eq!(
-            fixture
-                .service
-                .retire_follower_gate(fixture.voter_b, fixture.now),
-            RetireFollowerGate::AwaitQuorum
+            fixture.write(&commits, || writer.close()).await,
+            Err(PublicErrorKind::OutcomeUnknown)
         );
-
-        // required_followers = 1: live B can still satisfy the quorum without
-        // A, so the dead target's retirement waits for it like any other write.
-        let reachable = RetireGateFixture::open("d09-retire-dead-target-k1", 1);
-        assert!(
-            reachable
-                .lease
-                .record_voter_acknowledgement(reachable.voter_b, reachable.now)
-        );
-        assert_eq!(
-            reachable
-                .service
-                .retire_follower_gate(reachable.voter_a, reachable.now),
-            RetireFollowerGate::AwaitQuorum
-        );
-
-        // Silence shorter than the dead-voter window is not evidence of death.
-        let recent = RetireGateFixture::open("d09-retire-recently-silent", 2);
-        let just_inside = recent.now
-            - RETIRE_GATE_LEASE * crate::replication_source::lease::DEAD_VOTER_LEASE_MULTIPLE
-            + Duration::from_millis(1);
-        assert!(
-            recent
-                .lease
-                .record_voter_acknowledgement(recent.voter_a, just_inside)
-        );
-        assert!(
-            recent
-                .lease
-                .record_voter_acknowledgement(recent.voter_b, recent.now)
-        );
-        assert_eq!(
-            recent
-                .service
-                .retire_follower_gate(recent.voter_a, recent.now),
-            RetireFollowerGate::AwaitQuorum
-        );
-    }
-
-    // req: REP-003, REP-005
-    #[test]
-    fn d09_retire_assessment_counts_registered_peers_of_the_supplied_voters() {
-        let fixture = RetireGateFixture::open("d09-retire-assessment", 1);
-        let shared = fixture.real.storage.shared_read_ports();
-        let (a, b) = (fixture.voter_a, fixture.voter_b);
-
-        let all = shared
-            .observe_follower_retire_assessment_for_voters_v3(None, a)
-            .expect("observe assessment");
-        assert!(all.target_registered);
-        assert_eq!(all.other_registered_followers, 1);
-
-        // The target is never its own peer, and a peer outside the supplied
-        // voter set is not counted.
-        let only_target = shared
-            .observe_follower_retire_assessment_for_voters_v3(Some(&[a]), a)
-            .expect("observe filtered assessment");
-        assert_eq!(only_target.other_registered_followers, 0);
-        let with_peer = shared
-            .observe_follower_retire_assessment_for_voters_v3(Some(&[b]), a)
-            .expect("observe peer assessment");
-        assert_eq!(with_peer.other_registered_followers, 1);
-
-        let unknown =
-            riffdb_storage_api::ReplicationSourceHoldIdV1::new([0xEE; 16]).expect("unknown hold");
-        let absent = shared
-            .observe_follower_retire_assessment_for_voters_v3(None, unknown)
-            .expect("observe absent target");
-        assert!(!absent.target_registered);
-        assert_eq!(absent.other_registered_followers, 2);
+        assert_eq!(commits.load(Ordering::Acquire), 2);
     }
 }
