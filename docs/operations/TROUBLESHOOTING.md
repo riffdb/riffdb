@@ -59,7 +59,8 @@ earlier databases, and it changed nothing. The refusal names the retained and bi
 `create_new_database`. With operational logging on, the same refusal text
 appears as the `refusal` attribute of the `RDB-LOG-0004` start failure record.
 Restore and archive extension refuse an earlier backup or archive the same way,
-before changing the target.
+before changing the target. A follower refuses a replication frame that names
+an earlier storage catalog the same way, before applying any of it.
 
 Keep the earlier binary to keep or export the old data. To run this release,
 stop the service, move the data directory and the backup root aside, start

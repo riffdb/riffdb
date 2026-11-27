@@ -315,12 +315,12 @@ original result and audits the invocation without contacting the former source.
 
 ### Promotion retirement and a lost promotion receipt
 
-This release's stores use storage catalog V2, and a promoted catalog V2 primary
-behaves as described above: every start joins its promotion's external receipt
-in the maintenance ledger (`maintenance/replication_promotion/`) and validates
-the promoted source again. On a catalog V3 store, a completed promotion's
-lineage instead holds one promotion retirement record, written after the
-receipt reached `Succeeded` and the complete source validation passed. A
+This release's stores use storage catalog V3. A store, peer stream or archive
+that names catalog V1 or V2 belongs to an earlier release and is refused; it
+is never converted. On a catalog V3 store, a completed promotion's lineage
+holds one promotion retirement record, written after the receipt in the
+maintenance ledger (`maintenance/replication_promotion/`) reached `Succeeded`
+and the complete source validation passed. A
 primary whose promotion is retired starts through the ordinary source open
 with no promotion validation walk, also when the receipt file has been lost.
 
