@@ -92,6 +92,15 @@ atomically publishes the named backup directory. When resuming an interrupted
 create at startup before readiness, the server completes the operation through
 the offline recovery driver before publishing readiness.
 
+`backup operation` (`GetOfflineMaintenanceOperation`) reads the operation's
+published receipt directly and waits for no lock the backup holds. It answers
+for the whole backup, including the artifact build, whose time grows with the
+database size, and it reports the phase last published, such as `Offline` while
+the artifact is built. Contract migration status
+(`GetContractMigrationOperation`) answers during the backup in the same way. A
+`StorageUnavailable` from either call means a real storage failure, not a busy
+database.
+
 ## Remote container disaster drill
 
 The release Compose topology can exercise total database-volume loss through

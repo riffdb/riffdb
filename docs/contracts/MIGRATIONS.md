@@ -160,6 +160,30 @@ client's `--database` or client configuration. Other configured databases keep
 serving, while one process-wide migration exclusion prevents a second check or
 apply from starting concurrently.
 
+## Status reads during long maintenance
+
+`GetContractMigrationOperation` (`riffdb migration status`) reads the
+migration's published receipt and artifacts directly. It waits for no lock a
+maintenance task holds, so it answers while an online backup, a storage scrub
+or a restore preparation runs on the same database, while a migration worker
+changes the receipt, and while another operator call is queued behind them.
+
+- Every receipt is published by writing a temporary file, syncing it and
+  renaming it into place. A status read returns the receipt last published when
+  it opened the file, never a partly written one, and never an earlier phase
+  than a read that finished before it began.
+- `StorageUnavailable` from a status read means a real storage failure, not a
+  busy database. A receipt or artifact that fails its checks is reported as an
+  integrity failure.
+- A status read never removes or repairs anything. Unpublished temporary files
+  are cleaned up only by the receipt's owner.
+
+During a promotion, the node is not serving the promoted routes until its
+cutover and startup reconciliation finish. A status call on that node in that
+window returns the retryable `StorageUnavailable` at once; retry it. After the
+promotion completes, the same call reports migrations the node completed before
+it was promoted.
+
 The durable V1 compatibility vectors live under
 `fixtures/migrations/durable/v1`. Protobuf schema hashes and record bounds live
 under `fixtures/proto`. Run `./scripts/generate-migration-durable-fixtures
