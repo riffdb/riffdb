@@ -90,7 +90,9 @@ impl BootstrapReceiverJobs {
                 return Err(corrupt());
             }
             let bootstrap = retained.or(bootstrap);
-            if history.lineage() != lineage {
+            // The configured lineage, or that lineage after epoch steps this
+            // follower applied (ADR-0403 decisions 6 and 7).
+            if !lineage.continues_into(history.lineage()) {
                 return Err(corrupt());
             }
             let attachment = match bootstrap {
@@ -105,14 +107,14 @@ impl BootstrapReceiverJobs {
                 }
                 _ => None,
             };
-            Ok((checked, attachment))
+            Ok((checked, (attachment, history.lineage())))
         })
         .await?;
-        let (owner, attachment) = owner.separate();
+        let (owner, (attachment, applied_lineage)) = owner.separate();
         Ok(FollowerReceiver::new(
             owner,
             receiver_inputs,
-            lineage,
+            applied_lineage,
             hold_id,
             attachment,
         ))
@@ -261,6 +263,17 @@ impl FollowerReceiver {
             .is_none_or(|vote| vote.admits_frame_epoch(self.lineage.leadership_epoch()))
     }
 
+    /// Whether a received frame headed by `epoch` may be applied: no
+    /// persisted vote maps above it (ADR-0403 decision 6).
+    fn vote_admits_epoch(&self, epoch: u64) -> bool {
+        let Some(epoch) = riffdb_storage_api::LeadershipEpochV1::new(epoch) else {
+            return false;
+        };
+        self.vote
+            .as_ref()
+            .is_none_or(|vote| vote.admits_frame_epoch(epoch))
+    }
+
     pub(crate) fn has_pending_cutover(&self) -> bool {
         self.pending_cutover.is_some()
     }
@@ -322,7 +335,11 @@ impl FollowerReceiver {
         stop: &mut worker::StopSignal,
     ) -> Result<Option<Point>, Failure> {
         let mut publication_attempt = self.reads.attempt();
-        if !self.vote_admits_lineage() {
+        // A pending attachment acknowledges at its open, so it waits for the
+        // vote. A plain follower still connects without acknowledging: frames
+        // of an epoch at or above the vote (a continued primary's, past its
+        // epoch step) are applied; others are refused on receipt.
+        if self.attachment.is_some() && !self.vote_admits_lineage() {
             self.stream = None;
             publication_attempt.complete();
             return Err(vote_fenced());
@@ -573,9 +590,13 @@ impl FollowerReceiver {
             return Err(storage(corrupt()));
         }
         refuse_reserved_catalog(&bytes).map_err(storage)?;
-        if !self.vote_admits_lineage() {
-            // Received after the vote: never applied. The stream is dropped
-            // and the durable writer kept, so reports still read the frontier.
+        // ADR-0403 decision 6: the header carries the sender's epoch; a frame
+        // below the persisted vote is never applied. The stream is dropped and
+        // the durable writer kept, so reports still read the frontier. The
+        // full decode in the apply step binds this same header epoch, and
+        // refuses bytes with no readable header.
+        let frame_epoch = ChangelogFrameV3::peek_leadership_epoch(&bytes);
+        if frame_epoch.is_some_and(|epoch| !self.vote_admits_epoch(epoch)) {
             self.owner = Some(owner);
             publication_attempt.complete();
             return Err(vote_fenced());
@@ -596,6 +617,9 @@ impl FollowerReceiver {
         let returned = run_step(owner, move |applier, cancellation| {
             refuse_reserved_catalog(&bytes)?;
             let frame = ChangelogFrameV3::decode(&bytes).map_err(|_| corrupt())?;
+            if Some(frame.binding().leadership_epoch()) != frame_epoch {
+                return Err(corrupt());
+            }
             let covered = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
                 .map_err(|_| corrupt())?;
             if covered.sequence() <= applier.durable_position()?.sequence() {
@@ -721,11 +745,13 @@ impl FollowerReceiver {
         peer: &dyn ReplicationSourcePort,
         stop: &mut worker::StopSignal,
     ) -> Result<(Custody<RedbFollowerApplier>, Opened), Failure> {
-        let lineage = self.lineage;
+        let configured = self.lineage;
         let attachment = self.attachment;
         let returned = run_step(owner, move |mut applier, flag| {
             let history = applier.durable_history()?;
-            if history.lineage() != lineage
+            // The receiver's lineage, or it after epoch steps applied since
+            // (ADR-0403 decision 6). Requests carry the applied lineage.
+            if !configured.continues_into(history.lineage())
                 || attachment
                     .is_some_and(|manifest| history.tail() != manifest.fence().history().tail())
             {
@@ -736,11 +762,12 @@ impl FollowerReceiver {
             if applier.acknowledge_durable_position()? != position {
                 return Err(corrupt());
             }
-            Ok((applier, position))
+            Ok((applier, (position, history.lineage())))
         })
         .await
         .map_err(storage)?;
-        let (owner, position) = returned.separate();
+        let (owner, (position, lineage)) = returned.separate();
+        self.lineage = lineage;
         let phase = match self.attachment {
             Some(manifest) => ReplicationPhase::Attach {
                 manifest: manifest.encode().map_err(|_| storage(corrupt()))?,
@@ -751,8 +778,8 @@ impl FollowerReceiver {
             None => ReplicationPhase::Tail,
         };
         // Only an acknowledging open reports the durable position.
-        let reports_position = !matches!(phase, ReplicationPhase::Tail);
-        let request = ReplicationRequest {
+        let mut reports_position = !matches!(phase, ReplicationPhase::Tail);
+        let mut request = ReplicationRequest {
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
             leadership_epoch: lineage.leadership_epoch().get(),
@@ -775,12 +802,20 @@ impl FollowerReceiver {
                 voted.is_none_or(|voted| voted <= lineage.leadership_epoch())
             })
         {
-            return Ok((
-                owner,
-                Opened::Refused(Failure::Source(
-                    riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-                )),
-            ));
+            // A follower behind a continued primary's epoch step tails
+            // without acknowledging until it applies the step (ADR-0403
+            // decision 6). A pending attachment acknowledges at its open.
+            if matches!(request.phase, ReplicationPhase::Follower { .. }) {
+                request.phase = ReplicationPhase::Tail;
+                reports_position = false;
+            } else {
+                return Ok((
+                    owner,
+                    Opened::Refused(Failure::Source(
+                        riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
+                    )),
+                ));
+            }
         }
         let deadline = owner.deadline;
         let open_deadline = deadline.min(Instant::now() + Duration::from_secs(30));

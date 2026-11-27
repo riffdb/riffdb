@@ -101,7 +101,10 @@ impl ReplicationSourceControl {
             return Ok(false);
         }
         let proof = walk.proof()?;
-        if proof.history().lineage() != hold.lineage() {
+        // A follower lagging behind an epoch step acknowledges under the
+        // lineage it has applied (ADR-0403 decision 6); its registration
+        // check below binds the hold to the current anchor's chain.
+        if !hold.lineage().continues_into(proof.history().lineage()) {
             return Err(
                 if proof.history().lineage().database_id() == hold.lineage().database_id()
                     && proof.history().lineage().history_incarnation()

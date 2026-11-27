@@ -82,7 +82,7 @@ pub(crate) fn observe_for_voters(
             riffdb_storage_api::ReplicationSourceHoldStateV1::Legacy(hold) => hold,
             riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) => policy.hold(),
         };
-        if key.value() != hold.storage_key() || hold.lineage() != history.lineage() {
+        if key.value() != hold.storage_key() || !hold.lineage().continues_into(history.lineage()) {
             return Err(corrupt().into());
         }
         // Health and quorum rankings are counted over one population: follower
@@ -206,7 +206,7 @@ pub(crate) fn observe_follower_retire_assessment_for_voters(
             riffdb_storage_api::ReplicationSourceHoldStateV1::Legacy(hold) => hold,
             riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) => policy.hold(),
         };
-        if key.value() != hold.storage_key() || hold.lineage() != history.lineage() {
+        if key.value() != hold.storage_key() || !hold.lineage().continues_into(history.lineage()) {
             return Err(corrupt().into());
         }
         if let riffdb_storage_api::ReplicationSourceHoldStateV1::Registered(policy) = state

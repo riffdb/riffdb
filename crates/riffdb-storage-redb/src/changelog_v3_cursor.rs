@@ -971,6 +971,21 @@ pub(crate) fn history_admitted_v1(
     }
 }
 
+/// Whether a receiver at `lineage`'s epoch may read this history from
+/// `after` (ADR-0403 decision 6): the same epoch, or a lower one when its
+/// position is at or after the current anchor, so every epoch change it has
+/// not applied is an epoch step it will apply from the stream. A promotion
+/// re-anchors, so a receiver of an earlier anchor stays `StaleEpoch`.
+fn receiver_epoch_admitted(
+    lineage: ChangelogLineageV3,
+    history: ChangelogHistoryStateV3,
+    after: ChangelogHistoryPointV3,
+) -> bool {
+    lineage.leadership_epoch() == history.lineage().leadership_epoch()
+        || (lineage.leadership_epoch() < history.lineage().leadership_epoch()
+            && history.anchor().sequence() <= after.sequence())
+}
+
 /// Opens a changelog cursor strictly requiring an exact cryptographic history
 /// point in this store's retained `[minimum_resume..=tail]` window. Never falls
 /// back to switchover-anchor heuristic matching (M-1).
@@ -1031,7 +1046,7 @@ pub(crate) fn open(
     {
         return Err(ChangelogCursorErrorV3::ForeignLineage);
     }
-    if lineage.leadership_epoch() != history.lineage().leadership_epoch() {
+    if !receiver_epoch_admitted(lineage, history, after) {
         return Err(ChangelogCursorErrorV3::StaleEpoch);
     }
     if after.sequence() < history.minimum_resume().sequence() {
@@ -1098,7 +1113,7 @@ pub(crate) fn open_admitted_v1(
     {
         return Err(ChangelogCursorErrorV3::ForeignLineage);
     }
-    if lineage.leadership_epoch() != history.lineage().leadership_epoch() {
+    if !receiver_epoch_admitted(lineage, history, after) {
         return Err(ChangelogCursorErrorV3::StaleEpoch);
     }
     if after.sequence() < history.minimum_resume().sequence() {

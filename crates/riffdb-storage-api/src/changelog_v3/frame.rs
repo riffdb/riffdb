@@ -518,6 +518,18 @@ impl ChangelogFrameV3 {
         Self::declared_catalog(bytes).is_some_and(crate::is_reserved_catalog_identity)
     }
 
+    /// The header epoch of encoded V3 frame bytes, read without verifying the
+    /// frame. A receiver gates a received frame on it before the full decode,
+    /// which must then bind the same epoch (ADR-0403 decision 6).
+    #[must_use]
+    pub fn peek_leadership_epoch(bytes: &[u8]) -> Option<u64> {
+        if bytes.get(..8)? != MAGIC || bytes.get(8..10)? != 3_u16.to_be_bytes() {
+            return None;
+        }
+        let epoch: [u8; 8] = bytes.get(34..42)?.try_into().ok()?;
+        Some(u64::from_be_bytes(epoch))
+    }
+
     /// Validates checksums, exact ends, counts, identities and every receipt edge
     /// before yielding a frame. Allocation is bounded by actual input bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ChangelogV3Error> {

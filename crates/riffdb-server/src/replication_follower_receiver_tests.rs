@@ -208,8 +208,10 @@ async fn continuous_receiver_attaches_after_local_ack_and_reconnects_without_idl
 /// CPC-006 and decision 6a: once its persisted vote maps above the stream's
 /// epoch, a member applies no newly received frame and sends no
 /// acknowledgement of that epoch. Frames durable before the vote stay; the
-/// refusal is the typed stale-epoch outcome, and no request reaches the source.
-// req: CPC-006, REP-003
+/// refusal is the typed stale-epoch outcome. ADR-0403 decision 6: the member
+/// still tails, without acknowledging, so a continued primary's frames at or
+/// above the vote reach it; every request after the vote is a plain tail.
+// req: CPC-006, CPC-027, REP-003
 #[tokio::test]
 async fn a_member_refuses_frames_and_acknowledgements_of_an_epoch_below_its_vote() {
     let (fixture, build) = fixture().await;
@@ -245,9 +247,10 @@ async fn a_member_refuses_frames_and_acknowledgements_of_an_epoch_below_its_vote
             ))
         );
     }
-    assert_eq!(
-        fixture.peer.requests.lock().unwrap().len(),
-        sent,
+    assert!(
+        fixture.peer.requests.lock().unwrap()[sent..]
+            .iter()
+            .all(|request| matches!(request.phase, ReplicationPhase::Tail)),
         "no acknowledgement of the old epoch is sent after the vote"
     );
     receiver.close().await.unwrap();

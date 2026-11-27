@@ -171,10 +171,12 @@ impl ChangelogFrameCursorV3 {
         handshake: ReplicationHandshakeV3,
     ) -> Result<Self, ReplicationStreamErrorV3> {
         let cursor = snapshot.changelog_receipts_v3(handshake.lineage, handshake.after)?;
-        validate_pin(cursor.as_ref(), handshake.lineage, handshake.after)?;
+        validate_pin(cursor.as_ref(), handshake.lineage, handshake.after, true)?;
         let effective_after = cursor.switchover_handoff_point().unwrap_or(handshake.after);
+        // ADR-0403 decision 6: frames carry the source's lineage epoch, which
+        // may be above the receiver's when it lags behind an epoch step.
         Ok(Self {
-            lineage: handshake.lineage,
+            lineage: cursor.history().lineage(),
             position: effective_after,
             prior_frame_hash: effective_after.history_hash(),
             cursor,
@@ -195,7 +197,9 @@ impl ChangelogFrameCursorV3 {
         }
         let result = (|| {
             let cursor = snapshot.changelog_receipts_v3(self.lineage, self.position)?;
-            validate_pin(cursor.as_ref(), self.lineage, self.position)?;
+            // A stream pinned at one epoch ends at a later step; the
+            // receiver reopens at the stepped epoch (ADR-0403 decision 6).
+            validate_pin(cursor.as_ref(), self.lineage, self.position, false)?;
             self.cursor = cursor;
             // The new cursor starts after the emitted position, so any old
             // lookahead must be read again through this pin's exact fence.
@@ -344,6 +348,7 @@ fn validate_pin(
     cursor: &dyn ChangelogReceiptCursorV3,
     lineage: ChangelogLineageV3,
     after: ChangelogHistoryPointV3,
+    opening: bool,
 ) -> Result<(), ReplicationStreamErrorV3> {
     let history = cursor.history();
     if history.lineage().database_id() != lineage.database_id()
@@ -351,7 +356,15 @@ fn validate_pin(
     {
         return Err(ReplicationStreamErrorV3::ForeignLineage);
     }
-    if history.lineage().leadership_epoch() != lineage.leadership_epoch() {
+    // A receiver below the source's epoch opens only when its position is at
+    // or after the source's anchor: every epoch change since then is an epoch
+    // step it applies from the stream. A promotion re-anchors, so a receiver
+    // of an earlier anchor stays refused (ADR-0403 decisions 6 and 7).
+    let stepped_since = opening
+        && lineage.leadership_epoch() < history.lineage().leadership_epoch()
+        && cursor.switchover_handoff_point().is_none()
+        && history.anchor().sequence() <= after.sequence();
+    if history.lineage().leadership_epoch() != lineage.leadership_epoch() && !stepped_since {
         return Err(ReplicationStreamErrorV3::StaleEpoch);
     }
     if history.lineage().catalog_digest() != lineage.catalog_digest() {

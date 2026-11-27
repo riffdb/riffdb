@@ -2,6 +2,8 @@
 // req: REP-002, REP-003, REC-001
 #[path = "store_follower_tests/command_prefix.rs"]
 mod command_prefix;
+#[path = "store_follower_tests/epoch_step.rs"]
+mod epoch_step;
 #[path = "store_follower_tests/indexes.rs"]
 mod indexes;
 #[path = "store_follower_tests/migration_cutover.rs"]
@@ -422,17 +424,13 @@ fn follower_refuses_substituted_frames_lineage_epoch_and_sequence_without_mutati
                 bytes[0] ^= 1;
                 bytes
             }
-            1 | 2 => ChangelogFrameV3::new(
+            2 => ChangelogFrameV3::new(
                 ChangelogFrameBindingV3::new(
                     binding.database_id(),
                     1,
-                    if arm == 1 { 2 } else { 1 },
+                    1,
                     binding.catalog_digest(),
-                    if arm == 2 {
-                        [0x88; 32]
-                    } else {
-                        binding.prior_frame_hash()
-                    },
+                    [0x88; 32],
                 )
                 .unwrap(),
                 checked.receipts().to_vec(),

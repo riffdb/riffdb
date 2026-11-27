@@ -305,7 +305,7 @@ impl Barrier {
             }
             State::Registered(_) => return Err(Refusal::InvalidPosition),
         };
-        if prior.id() != hold.id() || prior.lineage() != hold.lineage() {
+        if prior.id() != hold.id() || !prior.lineage().continues_into(hold.lineage()) {
             return Err(Refusal::InvalidPosition);
         }
         if prior == hold && !is_delta_switchover_attach {

@@ -167,3 +167,68 @@ fn a_continued_designation_steps_its_epoch_once_at_its_anchor() {
     let ports = open_operational(RedbStore::open(&path).expect("reopen again"));
     assert_eq!(history(&ports).lineage().leadership_epoch().get(), to + 3);
 }
+
+/// ADR-0403 decision 6: a receiver still at the old epoch, positioned at or
+/// after the anchor, opens a stream on the stepped source; the frames carry
+/// the source's epoch and include the step. A stream pinned before the step
+/// ends at it rather than carry it under the old epoch.
+#[test]
+fn a_receiver_behind_a_step_reopens_at_the_stepped_epoch_and_receives_the_step() {
+    use riffdb_storage_api::{
+        ChangelogAttributionV3, ChangelogFrameCursorV3, ChangelogFrameV3, ReplicationHandshakeV3,
+        ReplicationStreamErrorV3,
+    };
+    let scope = tempfile::TempDir::new().expect("scratch directory");
+    let path = scope.path().join("store.redb");
+    let mut store = RedbStore::open(&path).expect("open new store");
+    store
+        .initialize_database(
+            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x52; 10]).unwrap(),
+        )
+        .expect("initialize");
+    let ports = open_operational(store);
+    let before = history(&ports);
+    let handshake = |lineage, after| {
+        ReplicationHandshakeV3::new(
+            lineage,
+            after,
+            ChangelogFrameV3::IDENTITY,
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+            riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES as u64,
+            riffdb_storage_api::MAX_STAGED_COMMANDS as u64,
+        )
+        .unwrap()
+    };
+    // A stream opened before the step.
+    let mut pinned = ChangelogFrameCursorV3::open(
+        ports.published_changelog_snapshot_v3().unwrap().as_ref(),
+        handshake(before.lineage(), before.tail()),
+    )
+    .unwrap();
+    let to = before.lineage().leadership_epoch().get() + 2;
+    assert!(matches!(
+        ports.step_epoch(request(before, to, 7)).unwrap(),
+        Outcome::Stepped(_)
+    ));
+    // The pinned stream ends at the step: its next pin is refused.
+    assert_eq!(
+        pinned
+            .advance_snapshot(ports.published_changelog_snapshot_v3().unwrap().as_ref())
+            .unwrap_err(),
+        ReplicationStreamErrorV3::StaleEpoch
+    );
+    // Reopened by the receiver at its old lineage and position: the frame is
+    // headed by the stepped epoch and carries the step.
+    let mut reopened = ChangelogFrameCursorV3::open(
+        ports.published_changelog_snapshot_v3().unwrap().as_ref(),
+        handshake(before.lineage(), before.tail()),
+    )
+    .unwrap();
+    let frame = reopened.next_coalesced_frame().unwrap().expect("one frame");
+    let decoded = ChangelogFrameV3::decode(frame.as_bytes()).unwrap();
+    assert_eq!(decoded.binding().leadership_epoch(), to);
+    assert_eq!(
+        decoded.receipts()[0].attribution(),
+        ChangelogAttributionV3::EpochStep
+    );
+}

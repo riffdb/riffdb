@@ -167,7 +167,7 @@ impl RedbOperationalPorts {
         if !(active
             && hold.id() == id
             && hold.kind() == Kind::FollowerAcknowledgement
-            && hold.lineage() == lineage)
+            && hold.lineage().continues_into(lineage))
         {
             return Ok(false);
         }

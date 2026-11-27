@@ -148,6 +148,10 @@ fn catalog_v3_frame_carries_attribution_37_under_the_widened_header() {
     let frame = ChangelogFrameV3::decode(&bytes).unwrap();
     assert_eq!(frame.encode().unwrap(), bytes);
     assert_eq!(frame.binding().leadership_epoch(), 2);
+    // The receiver gates on the header epoch before the full decode.
+    assert_eq!(ChangelogFrameV3::peek_leadership_epoch(&bytes), Some(2));
+    assert_eq!(ChangelogFrameV3::peek_leadership_epoch(&bytes[..41]), None);
+    assert_eq!(ChangelogFrameV3::peek_leadership_epoch(&bytes[1..]), None);
     let [receipt] = frame.receipts() else {
         panic!("one epoch-step receipt");
     };

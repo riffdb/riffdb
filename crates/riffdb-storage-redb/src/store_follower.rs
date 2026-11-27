@@ -11,12 +11,13 @@ use super::*;
 use crate::changelog_v3_activation::{HISTORY, SOURCE_HOLDS};
 use crate::changelog_v3_write::{apply_mutation, check_predecessor, table_inventory, value_error};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, ChangelogFrameV3, ChangelogHistoryPointV3,
-    ChangelogHistoryStateV3, ReplicationFollowerStateV3, StartupValidationInputs,
-    StructuralEvidenceOpen,
+    AuthoritativeNamespaceV1 as N, ChangelogAttributionV3, ChangelogFrameV3,
+    ChangelogHistoryPointV3, ChangelogHistoryStateV3, ReplicationFollowerStateV3,
+    StartupValidationInputs, StructuralEvidenceOpen,
     proto_codec::{
         decode_replication_follower_state_v3, encode_changelog_history_state_v3,
-        encode_changelog_transaction_allocator_v3, encode_replication_follower_state_v3,
+        encode_changelog_transaction_allocator_v3, encode_leadership_epoch_v1,
+        encode_replication_follower_state_v3,
     },
 };
 
@@ -517,7 +518,10 @@ impl RedbFollowerApplier {
                 .is_some()
             || frame.binding().database_id() != lineage.database_id()
             || frame.binding().history_incarnation() != lineage.history_incarnation()
-            || frame.binding().leadership_epoch() != lineage.leadership_epoch().get()
+            // ADR-0403 decision 6: the header carries the sender's lineage
+            // epoch, which may exceed the epoch of the receipts it carries; a
+            // frame below this store's lineage epoch is refused.
+            || frame.binding().leadership_epoch() < lineage.leadership_epoch().get()
             || frame.binding().catalog_digest() != lineage.catalog_digest()
         {
             return Err(corrupt());
@@ -558,7 +562,21 @@ impl RedbFollowerApplier {
                         receipt.mutations(),
                     ),
                 );
-                successor = successor.advance(receipt).map_err(value_error)?;
+                successor = if receipt.attribution() == ChangelogAttributionV3::EpochStep {
+                    // The lineage changes only by applying a step that leaves
+                    // the lineage epoch, to an epoch not above the frame's
+                    // (ADR-0403 decision 6).
+                    let step =
+                        super::changelog_source_control::epoch_step::step_of_receipt(receipt)?;
+                    if step.to_epoch().get() > frame.binding().leadership_epoch() {
+                        return Err(corrupt());
+                    }
+                    successor
+                        .advance_epoch_step(receipt, &step)
+                        .map_err(value_error)?
+                } else {
+                    successor.advance(receipt).map_err(value_error)?
+                };
                 crate::command_prefix::validate_received_prefixes(&write, &tables, receipt)?;
                 crate::application_export_ledger::validate_received(&write, &tables, receipt)?;
                 for mutation in receipt.mutations() {
@@ -597,7 +615,7 @@ impl RedbFollowerApplier {
                 &write,
                 successor,
                 state
-                    .reattached(lineage, covered, acknowledged)
+                    .reattached(successor.lineage(), covered, acknowledged)
                     .map_err(value_error)?,
             )?;
             if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&write)?
@@ -827,6 +845,12 @@ fn stage_roots(
         (
             N::ReplicationFollowerState,
             encode_replication_follower_state_v3(follower),
+        ),
+        // An applied epoch step moves the lineage epoch in this same
+        // transaction (ADR-0403 decision 1); otherwise this rewrites it.
+        (
+            N::LeadershipEpoch,
+            encode_leadership_epoch_v1(history.lineage().leadership_epoch()),
         ),
     ] {
         meta.insert(
