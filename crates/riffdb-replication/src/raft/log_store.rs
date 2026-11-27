@@ -21,16 +21,14 @@ use std::sync::Arc;
 
 use openraft::storage::{IOFlushed, RaftLogStorage};
 use openraft::{LogState, RaftLogReader};
-use riffdb_storage_api::control_store::{
-    MAX_CONTROL_BATCH_ENTRIES_V1, MAX_CONTROL_RETAINED_ENTRIES_V1,
-};
+use riffdb_storage_api::control_store::MAX_CONTROL_RETAINED_ENTRIES_V1;
 
 use super::shared::Shared;
 use super::types::{
-    ControlConfig, Entry, LogId, Vote, entry_from_record, entry_to_record, io_error,
-    log_id_from_record, log_id_to_record, vote_from_record, vote_to_record,
+    ControlConfig, Entry, LogId, Vote, entry_from_record, entry_to_record, log_id_from_record,
+    log_id_to_record, vote_from_record, vote_to_record,
 };
-use super::worker::JobFailed;
+use super::worker::{AppendReport, JobFailed};
 
 /// An append's flush report that cannot be lost (review N1). OpenRaft's
 /// callback has no `Drop`, so a job dropped unrun, by a store panic or after
@@ -38,8 +36,8 @@ use super::worker::JobFailed;
 /// admission still open; this guard reports the failure instead.
 struct Flush(Option<IOFlushed<ControlConfig>>);
 
-impl Flush {
-    fn report(mut self, result: io::Result<()>) {
+impl AppendReport for Flush {
+    fn report(mut self: Box<Self>, result: io::Result<()>) {
         if let Some(callback) = self.0.take() {
             callback.io_completed(result);
         }
@@ -170,22 +168,11 @@ impl RaftLogStorage<ControlConfig> for LogStore {
             .into_iter()
             .map(|entry| entry_to_record(&entry))
             .collect::<io::Result<Vec<_>>>()?;
-        let flush = Flush(Some(callback));
+        // The store thread group-commits it with the appends queued behind
+        // it and reports through `Flush` once that one write is durable.
         self.shared
             .worker
-            .submit(Box::new(move |store| {
-                let result = records
-                    .chunks(MAX_CONTROL_BATCH_ENTRIES_V1)
-                    .try_for_each(|batch| store.append(batch))
-                    .map_err(io_error);
-                let outcome = if result.is_ok() {
-                    Ok(())
-                } else {
-                    Err(JobFailed)
-                };
-                flush.report(result);
-                outcome
-            }))
+            .submit_append(records, Box::new(Flush(Some(callback))))
             .await
     }
 

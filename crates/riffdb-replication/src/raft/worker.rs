@@ -12,13 +12,23 @@
 //! later `submit` and `call` errors. A job submitted without waiting, whose
 //! own error nobody awaits, therefore still fails the next store call closed,
 //! and the library treats that error as fatal.
+//!
+//! Appends are group-committed (WP-982 review F1): when the thread takes an
+//! append, it also takes every append queued directly behind it, up to one
+//! store batch, and makes them durable in one write, reporting each in queue
+//! order. It stops at the first job that is not an append, so a vote queued
+//! behind appends is served right after their one write and never ahead of
+//! any of them: a vote waits for at most the append in progress and one
+//! grouped write, however many appends were queued before it.
 
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use riffdb_storage_api::StorageError;
-use riffdb_storage_api::control_store::ControlStorePort;
+use riffdb_storage_api::control_store::{
+    ControlLogEntryV1, ControlStorePort, MAX_CONTROL_BATCH_ENTRIES_V1,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use super::types::io_error;
@@ -30,7 +40,26 @@ pub(crate) const STORE_QUEUE_DEPTH: usize = 64;
 /// the worker failed.
 pub(crate) struct JobFailed;
 
-pub(crate) type StoreJob = Box<dyn FnOnce(&dyn ControlStorePort) -> Result<(), JobFailed> + Send>;
+/// A store call that runs alone.
+pub(crate) type StoreCall = Box<dyn FnOnce(&dyn ControlStorePort) -> Result<(), JobFailed> + Send>;
+
+/// The report of one append once its group is durable, or has failed. It
+/// must report a failure itself if it is dropped unreported.
+pub(crate) trait AppendReport: Send {
+    fn report(self: Box<Self>, result: io::Result<()>);
+}
+
+/// One queued store job.
+pub(crate) enum StoreJob {
+    /// Consecutive log entries, group-committed with the appends queued
+    /// directly behind them.
+    Append {
+        records: Vec<ControlLogEntryV1>,
+        report: Box<dyn AppendReport>,
+    },
+    /// Any other call, run alone in queue order.
+    Call(StoreCall),
+}
 
 pub(crate) struct StoreWorker {
     jobs: mpsc::Sender<StoreJob>,
@@ -65,19 +94,50 @@ impl StoreWorker {
             .name("riffdb-control-store".to_owned())
             .spawn(move || {
                 let exit = exit;
-                while let Some(job) = queue.blocking_recv() {
+                let mut next = None;
+                while let Some(job) = next.take().or_else(|| queue.blocking_recv()) {
                     // A job queued before an earlier one failed is dropped
                     // unrun; dropping it reports its own failure.
                     if exit.0.load(Ordering::SeqCst) {
                         drop(job);
                         continue;
                     }
-                    if job(store.as_ref()).is_err() {
+                    let ok = match job {
+                        StoreJob::Call(call) => call(store.as_ref()).is_ok(),
+                        StoreJob::Append { records, report } => {
+                            let (ok, after) =
+                                append_group(store.as_ref(), &mut queue, records, report);
+                            next = after;
+                            ok
+                        }
+                    };
+                    if !ok {
                         exit.0.store(true, Ordering::SeqCst);
                     }
                 }
             })?;
         Ok(Self { jobs, failed })
+    }
+
+    /// Queues an append without waiting for it; `report` hears its outcome
+    /// once the group it joins is durable. Errors once an earlier job has
+    /// failed.
+    pub(crate) async fn submit_append(
+        &self,
+        records: Vec<ControlLogEntryV1>,
+        report: Box<dyn AppendReport>,
+    ) -> io::Result<()> {
+        self.ensure_running()?;
+        self.jobs
+            .send(StoreJob::Append { records, report })
+            .await
+            .map_err(|_| stopped())
+    }
+
+    /// Jobs queued and not yet taken by the store thread.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        STORE_QUEUE_DEPTH - self.jobs.capacity()
     }
 
     fn ensure_running(&self) -> io::Result<()> {
@@ -90,9 +150,12 @@ impl StoreWorker {
 
     /// Queues `job` without waiting for it to run. Errors once an earlier
     /// job has failed.
-    pub(crate) async fn submit(&self, job: StoreJob) -> io::Result<()> {
+    pub(crate) async fn submit(&self, call: StoreCall) -> io::Result<()> {
         self.ensure_running()?;
-        self.jobs.send(job).await.map_err(|_| stopped())
+        self.jobs
+            .send(StoreJob::Call(call))
+            .await
+            .map_err(|_| stopped())
     }
 
     /// Queues `operation` and waits for its result. Errors once an earlier
@@ -116,4 +179,48 @@ impl StoreWorker {
         .await?;
         answer.await.map_err(|_| stopped())?.map_err(io_error)
     }
+}
+
+/// Makes `first` and every append queued directly behind it durable in one
+/// store write of at most one batch, then reports each in queue order.
+/// Returns whether the write succeeded and the first job it did not take.
+fn append_group(
+    store: &dyn ControlStorePort,
+    queue: &mut mpsc::Receiver<StoreJob>,
+    first: Vec<ControlLogEntryV1>,
+    report: Box<dyn AppendReport>,
+) -> (bool, Option<StoreJob>) {
+    let mut records = first;
+    let mut reports = vec![report];
+    let mut after = None;
+    // The group never exceeds one batch, so the drain is bounded too.
+    while records.len() < MAX_CONTROL_BATCH_ENTRIES_V1 {
+        match queue.try_recv() {
+            Ok(StoreJob::Append {
+                records: more,
+                report,
+            }) if records.len() + more.len() <= MAX_CONTROL_BATCH_ENTRIES_V1 => {
+                records.extend(more);
+                reports.push(report);
+            }
+            Ok(other) => {
+                after = Some(other);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    // A lone append larger than a batch is written batch by batch.
+    let result = records
+        .chunks(MAX_CONTROL_BATCH_ENTRIES_V1)
+        .try_for_each(|batch| store.append(batch))
+        .map_err(io_error);
+    let ok = result.is_ok();
+    for report in reports {
+        report.report(match &result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+        });
+    }
+    (ok, after)
 }

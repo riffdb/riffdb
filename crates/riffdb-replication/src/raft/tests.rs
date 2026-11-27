@@ -273,3 +273,115 @@ async fn a_failed_unawaited_store_job_fails_every_later_call() {
     drop(worker);
     drop(owner);
 }
+
+/// An append's report, sent to the test; dropped unreported, it reports a
+/// failure, as the binding's own report does.
+struct ReportTo(Option<tokio::sync::oneshot::Sender<bool>>);
+
+impl super::worker::AppendReport for ReportTo {
+    fn report(mut self: Box<Self>, result: std::io::Result<()>) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(result.is_ok());
+        }
+    }
+}
+
+impl Drop for ReportTo {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0.take() {
+            let _ = sender.send(false);
+        }
+    }
+}
+
+fn blank(index: u64) -> ControlLogEntryV1 {
+    ControlLogEntryV1 {
+        log_id: ControlLogIdV1 { term: 1, index },
+        payload: riffdb_storage_api::control_store::ControlEntryPayloadV1::Blank,
+    }
+}
+
+/// A vote queued behind a lagging append and four more appends waits for
+/// the lagging one and one grouped write of the four, never for four writes,
+/// and is never served ahead of any of them (WP-982 review F1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vote_behind_queued_appends_waits_for_one_grouped_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = PathBuf::from(dir.path()).canonicalize().unwrap();
+    let (owner, _) =
+        RedbMaintenanceStorage::open(root.join("database.redb"), root.join("backups")).unwrap();
+    let inner = owner
+        .create_control_store(
+            riffdb_storage_api::control_store::ControlNodeEntropyV1::from_bytes([11; 8]),
+            ControlClusterIdV1::new([0x73; 16]).unwrap(),
+        )
+        .unwrap();
+    let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let store = Arc::new(SlowAppends {
+        inner,
+        slow: AtomicBool::new(true),
+        entered,
+        release: Mutex::new(held),
+        finished: AtomicUsize::new(0),
+    });
+    let worker = Arc::new(super::worker::StoreWorker::spawn(store.clone()).unwrap());
+    let mut reports = Vec::new();
+    let mut append = |index: u64| {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        reports.push(receiver);
+        (
+            vec![blank(index)],
+            Box::new(ReportTo(Some(sender))) as Box<dyn super::worker::AppendReport>,
+        )
+    };
+    let (records, report) = append(0);
+    worker.submit_append(records, report).await.unwrap();
+    entries.recv().await.unwrap();
+    // The lagging append is in progress; four appends and then a vote queue
+    // behind it, in that order.
+    for index in 1..=4 {
+        let (records, report) = append(index);
+        worker.submit_append(records, report).await.unwrap();
+    }
+    let vote = {
+        let worker = worker.clone();
+        tokio::spawn(async move {
+            worker
+                .call(|store| {
+                    store.save_vote(&ControlVoteV1 {
+                        term: 2,
+                        node_id: store.identity().node_id,
+                        committed: false,
+                    })
+                })
+                .await
+        })
+    };
+    // Four appends and the vote are queued behind the held append.
+    while worker.queued() < 5 {
+        tokio::task::yield_now().await;
+    }
+    release.send(()).unwrap();
+    entries.recv().await.unwrap();
+    release.send(()).unwrap();
+    let voted = tokio::time::timeout(HOLD_LIMIT / 2, vote)
+        .await
+        .expect("the vote is served after the lagging append and one grouped write");
+    assert!(voted.unwrap().is_ok());
+    assert_eq!(
+        store.finished.load(Ordering::SeqCst),
+        2,
+        "the four queued appends were written once, before the vote"
+    );
+    assert!(entries.try_recv().is_err(), "no third append write ran");
+    for report in reports {
+        assert!(report.await.unwrap(), "every append was reported durable");
+    }
+    assert_eq!(
+        store.inner.log_state().unwrap().last.map(|id| id.index),
+        Some(4)
+    );
+    drop(worker);
+    drop(owner);
+}

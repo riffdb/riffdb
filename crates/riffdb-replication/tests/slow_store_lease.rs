@@ -138,7 +138,28 @@ fn longest(record: &Mutex<Vec<Duration>>) -> Option<Duration> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lagging_follower_store_keeps_the_leader_lease_through_purge_and_vote() {
     let config = probe_config();
-    let lag = config.heartbeat_interval * 3;
+    probe(config, config.heartbeat_interval * 3).await;
+}
+
+/// The probe rerun at the heartbeat bound of decision 7, L/4 (WP-982 review
+/// F1). The follower's vote write queues behind the store thread's lagging
+/// append and every append queued with it; those are group-committed in one
+/// write, so the vote waits for at most two append latencies, below the
+/// election timeout. OpenRaft keeps one append in flight per follower, so
+/// the library queues at most one append behind the lagging one here; the
+/// binding's unit test `a_vote_behind_queued_appends_waits_for_one_grouped_write`
+/// queues four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lagging_follower_votes_within_an_election_timeout_at_a_quarter_lease_heartbeat() {
+    let config = ControlPlaneConfig {
+        heartbeat_interval: probe_config().lease_duration / 4,
+        ..probe_config()
+    };
+    // Two append latencies stay below the election timeout minimum.
+    probe(config, config.election_timeout_min * 3 / 8).await;
+}
+
+async fn probe(config: ControlPlaneConfig, lag: Duration) {
     let net = Net::default();
     let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
     let mut slow = None;
