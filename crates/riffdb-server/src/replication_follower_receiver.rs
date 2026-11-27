@@ -510,7 +510,10 @@ impl FollowerReceiver {
         // A durable append this stream's open has not reported is owed an
         // acknowledgement. Frames that arrive within the quiet window share
         // one; a window with none flushes it by an acknowledging reopen.
-        let acknowledgement_owed = self.report_pending && !stream.claim_pending;
+        // A member whose vote is above its applied epoch cannot acknowledge
+        // until it applies the step; its reopen would only tail again.
+        let acknowledgement_owed =
+            self.report_pending && !stream.claim_pending && self.vote_admits_lineage();
         let item_deadline = if has_pending_backfill {
             base_deadline.min(Instant::now() + Duration::from_millis(200))
         } else if acknowledgement_owed {

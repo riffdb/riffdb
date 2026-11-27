@@ -516,3 +516,41 @@ async fn continuous_receiver_acknowledges_an_applied_batch_once_its_stream_falls
     }
     receiver.close().await.unwrap();
 }
+
+/// A member whose vote moved above its applied epoch owes no acknowledgement
+/// it could send: its reopen would only tail. It keeps the quiet stream, on
+/// which the step it waits for arrives, instead of reopening every window.
+// req: CPC-006
+#[tokio::test]
+async fn continuous_receiver_behind_its_vote_keeps_a_quiet_stream() {
+    let (fixture, build) = fixture().await;
+    let peer = receipts(fixture.manifest, 2);
+    let quiet = QuietPeer {
+        peer: &peer,
+        quiet: AtomicBool::new(false),
+    };
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+    receiver.set_control_vote(Some(Arc::clone(&vote)));
+    receiver.advance(&quiet).await.unwrap().unwrap();
+    receiver.advance(&quiet).await.unwrap().unwrap();
+    vote.publish(peer.lineage.leadership_epoch().checked_next().unwrap());
+    tokio::time::pause();
+    let mut quiet_wait = Box::pin(receiver.advance(&quiet));
+    // The first poll reaches the item wait and arms its deadline; a second,
+    // after a second has passed, would see an acknowledgement window end.
+    for _ in 0..2 {
+        tokio::select! {
+            biased;
+            result = &mut quiet_wait => panic!("a member behind its vote reopened: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    drop(quiet_wait);
+    tokio::time::resume();
+    assert_eq!(peer.requests.lock().unwrap().len(), 1);
+}
