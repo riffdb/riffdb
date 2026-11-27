@@ -604,6 +604,7 @@ fn migration_external_failpoints_recover_exact_receipt_stage_and_target_state() 
 
     for (failpoint, published) in [
         (RedbMaintenanceFailpoint::BeforeTargetPublication, false),
+        (RedbMaintenanceFailpoint::AfterStageMarkerPublication, true),
         (RedbMaintenanceFailpoint::AfterTargetPublication, true),
         (RedbMaintenanceFailpoint::AfterTargetParentSync, true),
     ] {
@@ -661,6 +662,22 @@ fn migration_external_failpoints_recover_exact_receipt_stage_and_target_state() 
             if published { staged } else { before }
         );
         assert_eq!(stage.exists(), !published);
+        // CVT-013: a cut between the stage's marker publication and its fence
+        // removal leaves that fence beside the published store; the next
+        // maintenance open removes it.
+        let stage_fence = riffdb_storage_redb::durable_format_fence_marker_path(&stage);
+        if failpoint == RedbMaintenanceFailpoint::AfterStageMarkerPublication {
+            assert!(stage_fence.is_file(), "the cut leaves the stage fence");
+        }
+        drop(storage);
+        let (reopened, _) =
+            RedbMaintenanceStorage::open(&target, &root.join("backups")).expect("reopen");
+        assert_eq!(
+            stage_fence.exists(),
+            !published,
+            "{failpoint:?}: no orphaned stage fence survives the next open"
+        );
+        drop(reopened);
     }
 }
 

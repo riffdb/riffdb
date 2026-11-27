@@ -54,7 +54,8 @@ use riffdb_storage_api::{
 };
 use riffdb_storage_redb::{
     OnlineRetentionHold, OnlineRetentionStep, RedbCommitProfile, RedbContractMigrationStage,
-    RedbMaintenanceStorage, RedbOnlineMigrationController, RedbOperationalPorts, RedbStore,
+    RedbMaintenanceFailpoint, RedbMaintenanceStorage, RedbMaintenanceTestController,
+    RedbOnlineMigrationController, RedbOperationalPorts, RedbStore,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdmittedActorContext, AggregateTypeId, ApprovalId, CanonicalInputHash,
@@ -1962,6 +1963,128 @@ fn interrupted_post_rename_online_cutover_finishes_sidecars_and_cleans_predecess
         f.plan.candidate_bundle_hash(),
         "v2 catalog is active after post-rename crash recovery"
     );
+}
+
+/// CVT-013: a cut after the stage's v2 marker replaces the target's and
+/// before the stage's own fence is removed leaves that fence beside the
+/// published store. The next maintenance open removes it, and the migration
+/// still completes.
+// req: CVT-013
+#[test]
+fn a_cutover_cut_after_marker_publication_leaves_no_stage_fence_after_reopen() {
+    let root = TestRoot::new("stage-fence-cut");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+
+    let op_id = operation_id(0x45);
+    let f = fixtures();
+    let stage_path = {
+        let ports = open_operational_standard(&database, primary_database_id());
+        for row_id in 1..=5_u64 {
+            commit_v1_row(
+                &ports,
+                primary_database_id(),
+                RowWriteSpec {
+                    commit_ordinal: row_id,
+                    row_id,
+                    value: i64::try_from(row_id * 10).expect("i64"),
+                    prior: None,
+                },
+            );
+        }
+        let shared = ports.shared_ports();
+        let (maintenance, _) = RedbMaintenanceStorage::open_with_test_controller(
+            &database,
+            &backup_root,
+            RedbMaintenanceTestController::return_at(
+                RedbMaintenanceFailpoint::AfterStageMarkerPublication,
+            ),
+        )
+        .expect("open maintenance");
+        let init = build_online_receipt(primary_database_id(), op_id);
+        let _ = RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &shared,
+            &init,
+            &f.candidate_bytes,
+            &f.migration_bytes,
+            &build_metadata(),
+        )
+        .expect("snapshot");
+        let mut stage = RedbOnlineMigrationController::open_stage(
+            &maintenance,
+            op_id,
+            RedbCommitProfile::Standard,
+        )
+        .expect("open stage");
+        let (done, digest) = loop {
+            let (done, digest) =
+                drive_one_backfill_step(&f.plan, &mut stage).expect("drive backfill");
+            if done {
+                break (done, digest);
+            }
+        };
+        assert!(done);
+        for phase in [
+            OnlineMigrationPhaseV1::CatchingUp,
+            OnlineMigrationPhaseV1::CuttingOver,
+        ] {
+            let _ = RedbOnlineMigrationController::transition_phase(&maintenance, op_id, phase)
+                .expect("advance phase");
+        }
+        let candidate_stored = f.plan.candidate().to_stored().expect("candidate stored");
+        let cutover = MigrationCutover::new(
+            f.plan.parent_bundle_hash(),
+            candidate_stored,
+            f.plan.migration_bundle_hash(),
+            vec![],
+            f.plan.parent_lineage_hashes().to_vec(),
+            digest,
+        )
+        .with_serving_floor_preservation(f.plan.preserves_serving_floor(), f_migration_bytes());
+        stage.finalize_migration(cutover).expect("finalize stage");
+        let stage_ports = stage.into_ports();
+        let _ = stage_ports.complete_graceful_close();
+        drop(stage_ports);
+        let stage_path = maintenance
+            .online_contract_migration_stage_path(op_id)
+            .expect("stage path");
+        let _ = ports.complete_graceful_close();
+        drop(ports);
+        assert_eq!(
+            maintenance
+                .publish_online_contract_migration_stage(op_id)
+                .expect_err("the cut after marker publication")
+                .kind(),
+            StorageErrorKind::CommitStatusUnknown
+        );
+        stage_path
+    };
+    let stage_fence = riffdb_storage_redb::durable_format_fence_marker_path(&stage_path);
+    assert!(!stage_path.exists(), "the stage is published");
+    assert!(
+        !riffdb_storage_redb::durable_format_marker_path(&stage_path).exists(),
+        "the stage marker is published"
+    );
+    assert!(stage_fence.is_file(), "the cut leaves the stage fence");
+
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("reopen maintenance");
+    assert!(
+        !stage_fence.exists(),
+        "the next maintenance open removes the orphaned stage fence"
+    );
+    let ports = open_operational_standard(&database, primary_database_id());
+    let shared = ports.shared_ports();
+    let completed = RedbOnlineMigrationController::reconcile_after_reopen(
+        &maintenance,
+        &shared,
+        &build_metadata(),
+    )
+    .expect("reconcile after the cut")
+    .expect("completed receipt");
+    assert_eq!(completed.current_phase(), OnlineMigrationPhaseV1::Complete);
 }
 
 /// Opens a stopped store through the complete structural walk, requiring no

@@ -651,6 +651,7 @@ impl RedbMaintenanceStorage {
                 .map_err(crate::store::format_preflight_storage_error)?;
             fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
         }
+        self.hit(RedbMaintenanceFailpoint::AfterStageMarkerPublication, true)?;
         remove_regular_file_if_present(
             &crate::format_preflight::durable_format_fence_marker_path(stage),
         )?;

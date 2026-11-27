@@ -475,6 +475,17 @@ impl RedbMaintenanceStorage {
         // Validate migration evidence without releasing reservations before
         // the whole maintenance owner (including native publication) is checked.
         let migration_receipts = self.validate_migration_inventory_mode(false)?;
+        let online_receipts = self.online_contract_migration_receipts()?;
+        self.remove_orphaned_migration_stage_fences(
+            migration_receipts
+                .iter()
+                .map(ContractMigrationReceiptV1::operation_id)
+                .chain(
+                    online_receipts
+                        .iter()
+                        .map(riffdb_storage_api::OnlineContractMigrationReceiptV1::operation_id),
+                ),
+        )?;
         let reconciliation = self
             .reconcile()?
             .with_migration_receipts(migration_receipts)?;
@@ -1059,6 +1070,7 @@ impl RedbMaintenanceStorage {
         crate::format_preflight::ensure_current_fence(&self.database_file)
             .map_err(crate::store::format_preflight_storage_error)?;
         fs::rename(&stage_format_marker, &target_format_marker).map_err(io_unavailable)?;
+        self.hit(RedbMaintenanceFailpoint::AfterStageMarkerPublication, true)?;
         remove_regular_file_if_present(
             &crate::format_preflight::durable_format_fence_marker_path(&stage),
         )?;
@@ -2313,6 +2325,37 @@ impl RedbMaintenanceStorage {
         Ok(self
             .database_file
             .with_file_name(format!(".{target}.migration-{operation_id}.stage")))
+    }
+
+    /// Removes the fence of each recorded contract migration stage that no
+    /// longer exists (CVT-013). Publication renames the stage and its v2
+    /// marker over the target before it removes the stage's own fence, so a
+    /// cut between the two leaves that fence beside the published store.
+    /// Materialization writes a fresh fence whenever it creates a stage, so
+    /// a fence without its stage is never needed.
+    fn remove_orphaned_migration_stage_fences(
+        &self,
+        operations: impl Iterator<Item = ContractMigrationOperationId>,
+    ) -> Result<(), StorageError> {
+        let mut removed = false;
+        for operation in operations {
+            let stage = self.contract_migration_stage_path(operation)?;
+            if self
+                .database_parent_guard
+                .regular_file_length(stage.file_name().ok_or_else(invariant)?)?
+                .is_some()
+            {
+                continue;
+            }
+            let fence = crate::format_preflight::durable_format_fence_marker_path(&stage);
+            removed |= self
+                .database_parent_guard
+                .remove_file_if_present(fence.file_name().ok_or_else(invariant)?)?;
+        }
+        if removed {
+            self.database_parent_guard.sync()?;
+        }
+        Ok(())
     }
 
     fn contract_migration_rollback_path(

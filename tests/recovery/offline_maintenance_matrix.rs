@@ -674,6 +674,7 @@ const fn failpoint_name(failpoint: RedbMaintenanceFailpoint) -> &'static str {
         RedbMaintenanceFailpoint::BeforeTargetPublication => "before-target-publication",
         RedbMaintenanceFailpoint::AfterTargetPublication => "after-target-publication",
         RedbMaintenanceFailpoint::AfterTargetParentSync => "after-target-parent-sync",
+        RedbMaintenanceFailpoint::AfterStageMarkerPublication => "after-stage-marker-publication",
         RedbMaintenanceFailpoint::BeforeRetirementPublication => "before-retirement-publication",
         RedbMaintenanceFailpoint::AfterRetirementPublication => "after-retirement-publication",
         RedbMaintenanceFailpoint::AfterRetirementNamedParentSync => {
@@ -765,6 +766,7 @@ fn parse_failpoint(value: &str) -> Option<RedbMaintenanceFailpoint> {
         "before-target-publication" => RedbMaintenanceFailpoint::BeforeTargetPublication,
         "after-target-publication" => RedbMaintenanceFailpoint::AfterTargetPublication,
         "after-target-parent-sync" => RedbMaintenanceFailpoint::AfterTargetParentSync,
+        "after-stage-marker-publication" => RedbMaintenanceFailpoint::AfterStageMarkerPublication,
         "before-retirement-publication" => RedbMaintenanceFailpoint::BeforeRetirementPublication,
         "after-retirement-publication" => RedbMaintenanceFailpoint::AfterRetirementPublication,
         "after-retirement-named-parent-sync" => {

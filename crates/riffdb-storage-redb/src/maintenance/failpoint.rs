@@ -52,6 +52,9 @@ pub enum RedbMaintenanceFailpoint {
     AfterTargetPublication,
     /// After the configured database file and parent directory are synchronized.
     AfterTargetParentSync,
+    /// After a contract migration stage's v2 marker replaces the target's,
+    /// before the stage's own fence is removed.
+    AfterStageMarkerPublication,
     /// After the owned rename and before directory synchronization.
     NativeTransferPrimaryRename,
     /// After synchronizing the source directory of the owned move.
