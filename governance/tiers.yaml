@@ -108,11 +108,8 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
     run: [./scripts/check-workspace-policy, cargo deny check, cargo machete]
   # Cargo unifies features across a build's selected packages: a manifest or
   # release build change can compile test-fixtures into a shipped binary.
-  - when: [Cargo.toml, Cargo.lock, crates/*/Cargo.toml, .github/workflows/release.yml,
-      .github/workflows/driver-distribution.yml, scripts/release-poc,
-      scripts/release-source-install, scripts/release-source-upgrade,
-      scripts/agent-application-alpha-package, scripts/remote-compose-acceptance,
-      scripts/check-shipped-binary-features]
+  # Any workflow or script may add a cargo build the check must classify.
+  - when: [Cargo.toml, Cargo.lock, crates/*/Cargo.toml, .github/workflows/**, scripts/**]
     run: [./scripts/check-shipped-binary-features, ./scripts/check-shipped-binary-features --self-test]
   # Storage tests build with test-fixtures; only this run sees the shipped refusals.
   - when: [crates/riffdb-storage-api/**, crates/riffdb-production-refusals/**,

@@ -7,14 +7,20 @@ other test-only machinery (ADR-0399). Cargo unifies features across every
 package a build selects, so a release build that selects a test kit (or the
 whole workspace) would carry them into riffdbd. This check:
 
-  1. reads every release, source-install, source-upgrade, container and
-     distribution build path below, joins its shell continuation lines and
-     requires each `cargo build` / `cargo install` to name its packages
-     explicitly (`-p` with `--bin`, or `--path`), never `--workspace`,
-     `--all-features` or a `test-fixtures` feature;
-  2. resolves each build's package selection with `cargo tree`, the way the
-     build resolves it, and fails if any `test-fixtures` feature is enabled;
-  3. resolves the workspace's default members the same way, so a bare
+  1. discovers every `cargo build`, `cargo install` and `cargo rustc`
+     invocation in `.github/workflows/*.yml` and `scripts/**`, in shell or
+     argument-list form, and requires its file to be classified below as a
+     shipped build or, with a reason, not one. An unclassified invocation, or
+     a classification no invocation uses, fails: a new release path cannot go
+     unscanned. A third-party tool install (`cargo install --version <tool>`
+     without `--path`) is not a shipped build by construction;
+  2. requires each shipped invocation (continuation lines joined) to name its
+     packages explicitly (`-p` with `--bin`, or `--path`), never
+     `--workspace`, `--all-features` or a `test-fixtures` feature;
+  3. resolves each shipped build's package selection with `cargo tree`, the
+     way the build resolves it, and fails if any `test-fixtures` feature is
+     enabled;
+  4. resolves the workspace's default members the same way, so a bare
      `cargo build --release --bins` at the root cannot unify a test kit's
      features into a shipped binary either.
 """
@@ -32,18 +38,64 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Every path that builds a binary that is shipped, installed or put in an image.
-SHIPPED_BUILD_PATHS = (
-    ".github/workflows/release.yml",
-    ".github/workflows/driver-distribution.yml",
-    "scripts/release-poc",
-    "scripts/release-source-install",
-    "scripts/release-source-upgrade",
-    "scripts/agent-application-alpha-package",
-    "scripts/remote-compose-acceptance",
-)
+# Files whose cargo builds produce a binary that is released, installed,
+# published to a registry, put in an image or packaged for distribution.
+SHIPPED = {
+    ".github/workflows/release.yml": "release bundles, macOS bundle and container image",
+    ".github/workflows/driver-distribution.yml": "signed driver distributions",
+    ".github/workflows/driver-development-registry.yml": "binaries behind the development registries",
+    "scripts/release-poc": "reproducible release binaries",
+    "scripts/release-source-install": "cargo riffdb install",
+    "scripts/release-source-upgrade": "cargo riffdb upgrade",
+    "scripts/agent-application-alpha-package": "the alpha evaluation package",
+    "scripts/remote-compose-acceptance": "the candidate container image",
+    "scripts/check-container-startup": "the release binaries the image check copies",
+    "scripts/driver-distribution-acceptance": "binaries packed into driver distributions",
+    "scripts/driver-development-registry-acceptance": "binaries behind the development registries",
+    "scripts/driver-package-conformance-acceptance": "binaries packed into driver packages",
+}
+# Files whose cargo builds stay on the build machine, each with its reason.
+NOT_SHIPPED = {
+    ".github/workflows/ci.yml": "test daemons for CI jobs",
+    ".github/workflows/budget-comparison.yml": "benchmark comparison binaries",
+    "scripts/adapter-bulk-command-acceptance": "acceptance harness build",
+    "scripts/adapter-cascade-acceptance": "acceptance harness build",
+    "scripts/adapter-conformance": "acceptance harness build",
+    "scripts/adapter-disaster-recovery-acceptance": "acceptance harness build",
+    "scripts/adapter-operational-query-acceptance": "acceptance harness build",
+    "scripts/adapter-row-policy-acceptance": "acceptance harness build",
+    "scripts/agent-application-go-acceptance": "acceptance harness build",
+    "scripts/agent-application-python-acceptance": "acceptance harness build",
+    "scripts/agent-application-python-multidatabase-acceptance": "acceptance harness build",
+    "scripts/agent-application-typescript-acceptance": "acceptance harness build",
+    "scripts/agent-domain-evidence": "evidence harness build",
+    "scripts/budget-safety-demo": "local demo",
+    "scripts/check-archive-cli": "check harness build",
+    "scripts/check-handbook-recipes": "check harness build",
+    "scripts/check-shipped-binary-features": "this checker's own planted examples",
+    "scripts/check-ticketdesk-lifecycle-preparation": "check harness build",
+    "scripts/demo": "local demo",
+    "scripts/downstream-adapter-check": "check harness build",
+    "scripts/driver-conformance": "conformance harness build",
+    "scripts/driver-package-conformance": "builds a consumer project against packaged drivers",
+    "scripts/endurance-environment": "benchmark host build",
+    "scripts/generate-cli-reference": "generator build",
+    "scripts/generate-ticketdesk-lifecycle-successor": "generator build",
+    "scripts/handbook": "handbook build",
+    "scripts/lib/ticketdesk_lifecycle_campaign_interference.py": "names cargo as a process, builds nothing",
+    "scripts/rehearse-multi-db-candidate": "rehearsal harness build",
+    "scripts/rehearse-rolling-upgrade": "rehearsal harness build",
+    "scripts/riffdb-dev": "local development environment",
+    "scripts/riffdb-new-acceptance": "acceptance harness build",
+    "scripts/wp705-lifecycle-referee": "receipt identity strings, builds nothing",
+    "scripts/wp722-authoring-acceptance": "acceptance harness build",
+    "scripts/wp722-authoring-kit": "authoring kit harness build",
+}
 SHIPPED_BINARIES = frozenset({"riffdbd", "riffdb", "riffdb-driverd", "riffdb-mcp", "riffdb-builder-mcp"})
-CARGO_BUILD = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(build|install)\b")
+CARGO_BUILD = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(build|install|rustc)\b")
+# The same invocation as an argument list: ["cargo", "+1.99.1", "build", ...].
+CARGO_BUILD_LIST = re.compile(r"""["']cargo["']\s*,\s*(?:["']\+[^"']*["']\s*,\s*)?["'](build|install|rustc)["']""")
+TOOL_INSTALL = re.compile(r"\bcargo\s+(?:\+\S+\s+)?install\b(?=.*--version)(?!.*--path)")
 INSTALL_HELPER = re.compile(r"^\s*install_one_crate\s+(\S+)\s+(\S+)\s*$")
 TEST_FIXTURES = 'feature "test-fixtures"'
 
@@ -75,7 +127,9 @@ def selection(command: str) -> tuple[list[str], list[str]]:
     try:
         words = shlex.split(command[CARGO_BUILD.search(command).start() :], comments=True)
     except ValueError:
-        words = command.split()
+        # An instruction quoted inside `echo "..."` leaves an unbalanced quote.
+        tail = command[CARGO_BUILD.search(command).start() :]
+        words = tail.replace('"', " ").replace("'", " ").split()
     # A subshell's closing `)` may sit against the last argument.
     expanded: list[str] = []
     for word in words:
@@ -138,22 +192,57 @@ def install_selection(path: str) -> list[str]:
     return ["-p", Path(crate).name]
 
 
-def builds(root: Path) -> tuple[list[tuple[str, list[str]]], list[str]]:
-    found: list[tuple[str, list[str]]] = []
-    errors: list[str] = []
-    for name in SHIPPED_BUILD_PATHS:
-        path = root / name
+def candidate_files(root: Path) -> list[str]:
+    names = [f".github/workflows/{path.name}" for path in sorted((root / ".github/workflows").glob("*.yml"))]
+    scripts = root / "scripts"
+    if scripts.is_dir():
+        names += sorted(
+            str(path.relative_to(root)) for path in scripts.rglob("*") if path.is_file() and "__pycache__" not in path.parts
+        )
+    return names
+
+
+def discover(root: Path) -> tuple[dict[str, list[int]], list[str]]:
+    """Every file with a cargo build, install or rustc invocation that is not
+    a third-party tool install, with the invocations' line numbers."""
+    found: dict[str, list[int]] = {}
+    for name in candidate_files(root):
         try:
-            text = path.read_text(encoding="utf-8")
-        except OSError:
-            errors.append(f"{name}: shipped build path is missing")
+            text = (root / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
             continue
+        for number, line in logical_lines(text):
+            if CARGO_BUILD_LIST.search(line) or (CARGO_BUILD.search(line) and not TOOL_INSTALL.search(line)):
+                found.setdefault(name, []).append(number)
+    errors: list[str] = []
+    for name, numbers in found.items():
+        if name not in SHIPPED and name not in NOT_SHIPPED:
+            errors.append(
+                f"{name}:{numbers[0]}: cargo build is not classified; add the file to SHIPPED, "
+                "or to NOT_SHIPPED with the reason its binaries never leave the build machine"
+            )
+    for name in sorted(set(SHIPPED) | set(NOT_SHIPPED)):
+        if name not in found:
+            errors.append(f"{name}: classified, but has no cargo build invocation; remove the entry")
+    return found, errors
+
+
+def builds(root: Path) -> tuple[list[tuple[str, list[str]]], list[str]]:
+    discovered, errors = discover(root)
+    found: list[tuple[str, list[str]]] = []
+    for name in sorted(discovered):
+        if name not in SHIPPED:
+            continue
+        text = (root / name).read_text(encoding="utf-8")
         for number, line in logical_lines(text):
             helper = INSTALL_HELPER.match(line)
             if helper:
                 found.append((f"{name}:{number}", install_selection(helper.group(1))))
                 continue
-            if not CARGO_BUILD.search(line) or line.lstrip().startswith("#"):
+            if CARGO_BUILD_LIST.search(line):
+                errors.append(f"{name}:{number}: a shipped build must be a shell command the check can resolve")
+                continue
+            if not CARGO_BUILD.search(line) or TOOL_INSTALL.search(line) or line.lstrip().startswith("#"):
                 continue
             arguments, refusals = selection(line)
             if "--path" in line and "install_one_crate" in text:
@@ -218,7 +307,10 @@ def self_test() -> None:
     }
 
     def tree(directory: Path, extra: dict[str, str]) -> None:
-        files = {name: "echo no build here\n" for name in SHIPPED_BUILD_PATHS}
+        # Every classified file holds one clean, explicit build.
+        files = {
+            name: "cargo build --locked -p riffdb-cli --bin riffdb\n" for name in (*SHIPPED, *NOT_SHIPPED)
+        }
         files.update(good)
         files.update(extra)
         for name, body in files.items():
@@ -242,6 +334,23 @@ def self_test() -> None:
         # Structural guard: default members that unify a test kit.
         if not any("default members" in error for error in check(base, resolver(()))):
             raise SystemExit("self-test: default members resolving test-fixtures were not refused")
+        # Discovery: a new workflow with a build, in either form, must be classified.
+        for name, body in (
+            (".github/workflows/new-release.yml", "      run: cargo build --release -p riffdb-server --bin riffdbd\n"),
+            ("scripts/new-package", 'run(["cargo", "+1.99.1", "build", "--release"])\n'),
+        ):
+            (base / name).write_text(body, encoding="utf-8")
+            if not any(f"{name}:1: cargo build is not classified" in error for error in check(base, resolver(None))):
+                raise SystemExit(f"self-test: an unclassified build in {name} was not refused")
+            (base / name).unlink()
+        # A third-party tool install needs no classification.
+        (base / "scripts/tools").write_text('cargo install --locked --version "$V" cargo-deny\n', encoding="utf-8")
+        if check(base, resolver(None)):
+            raise SystemExit("self-test: a tool install was refused")
+        # A classification whose file no longer builds is stale.
+        (base / "scripts/demo").write_text("echo nothing\n", encoding="utf-8")
+        if not any("scripts/demo: classified, but has no cargo build" in error for error in check(base, resolver(None))):
+            raise SystemExit("self-test: a stale classification was not refused")
     for body, expected in (
         ("(cd -- \"$repo_root\" && cargo build --release --bins)\n", "names no package"),
         ("cargo build --release --workspace --bins\n", "selects the whole workspace"),
