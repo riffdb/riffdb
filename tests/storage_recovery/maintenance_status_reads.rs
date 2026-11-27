@@ -509,14 +509,17 @@ async fn admitted_after_release<T>(
 }
 
 // After an online backup, scrub and restore each reports a terminal phase,
-// an immediate start of a new operation is admitted and a repeat of the
-// finished operation is answered from its receipt, each on its first attempt.
+// an immediate start of a new operation, maintenance or contract migration,
+// is admitted and a repeat of a finished operation is answered from its
+// receipt, each on its first attempt.
 // The backup and the scrub are held just after renaming their terminal
 // receipt, so the status, the repeat and the new start all land while the
 // finished task still holds the maintenance slot (ADR-0389 Amendment 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_after_a_terminal_status_is_admitted() {
+    use v1::ContractMigrationStartDisposition as MigrationDisposition;
     use v1::OfflineMaintenanceStartDisposition as Disposition;
+    let (_parent, _candidate, artifacts) = gate_a_artifacts();
     let mut held = HeldBackup::start_with("start-after-terminal", 0x51, true).await;
     let hold_dir = held.hold_dir.clone();
     // Only the terminal receipts are held in this test.
@@ -543,6 +546,22 @@ async fn a_start_after_a_terminal_status_is_admitted() {
         .expect("a repeated backup is answered from its receipt while the task holds the slot");
     assert_eq!(repeat.disposition, Disposition::Terminal as i32);
     assert_eq!(repeat.operation.as_ref(), Some(&finished));
+    // A repeat of the finished contract migration is answered from its
+    // receipt while the backup still holds the slot.
+    let migrated = migration_status(&mut held.client, &held.app, Some(held.migration))
+        .await
+        .expect("the migration status answers")
+        .expect("the migration receipt is published");
+    let migration_repeat = held
+        .client
+        .apply_contract_migration(online_apply(&artifacts, held.migration), &held.app)
+        .await
+        .expect("a repeated migration is answered from its receipt while the task holds the slot");
+    assert_eq!(
+        migration_repeat.disposition,
+        MigrationDisposition::Terminal as i32
+    );
+    assert_eq!(migration_repeat.operation.as_ref(), Some(&migrated));
     let mut scrub_client = held.fixture.client("primary").await;
     let scrub_started = admitted_after_release(
         &hold_dir,
@@ -561,13 +580,36 @@ async fn a_start_after_a_terminal_status_is_admitted() {
         .expect("a repeated scrub is answered from its receipt while the task holds the slot");
     assert_eq!(repeat.disposition, Disposition::Terminal as i32);
     assert_eq!(repeat.operation.as_ref(), Some(&finished));
-    let mut restore_client = held.fixture.client("primary").await;
-    let restore_started = admitted_after_release(
+    let migration_repeat = held
+        .client
+        .apply_contract_migration(online_apply(&artifacts, held.migration), &held.app)
+        .await
+        .expect("a repeated migration is answered from its receipt while the scrub holds the slot");
+    assert_eq!(
+        migration_repeat.disposition,
+        MigrationDisposition::Terminal as i32
+    );
+    assert_eq!(migration_repeat.operation.as_ref(), Some(&migrated));
+    // A new contract migration start waits for the finished scrub's release.
+    // It names the parent already migrated, so it resolves as applied.
+    let mut migration_client = held.fixture.client("primary").await;
+    let migration_started = admitted_after_release(
         &hold_dir,
         "release.OnlineScrubTerminalReceipt",
-        restore_client.restore_offline_backup(restore_backup(&restore, backup_name), &admin),
+        migration_client
+            .apply_contract_migration(online_apply(&artifacts, operation_id(0x53)), &held.app),
     )
     .await;
+    assert_eq!(
+        migration_started.disposition,
+        MigrationDisposition::AlreadyApplied as i32
+    );
+    drop(migration_client);
+    let mut restore_client = held.fixture.client("primary").await;
+    let restore_started = restore_client
+        .restore_offline_backup(restore_backup(&restore, backup_name), &admin)
+        .await
+        .expect("a restore after a migration start is admitted");
     assert_eq!(restore_started.disposition, Disposition::Accepted as i32);
 
     let finished = wait_for_succeeded(&mut restore_client, &admin, &restore, true).await;

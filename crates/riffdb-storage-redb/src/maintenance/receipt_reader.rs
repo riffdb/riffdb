@@ -201,6 +201,30 @@ impl MaintenanceReceiptReader {
         self.checked(|reader| reader.directories.receipts.sync())
     }
 
+    /// Syncs the directory of one published contract migration and the
+    /// migration directory that names it, so the receipt and artifacts a read
+    /// has seen renamed into place are durable. A start answering a repeat
+    /// from them calls it before it answers (ADR-0389 Amendment 2); status
+    /// reads never do. It changes no directory entry and takes no lock.
+    pub fn sync_published_migration(
+        &self,
+        receipt: &MaintenanceMigrationReceiptV1,
+    ) -> Result<(), StorageError> {
+        self.checked(|reader| {
+            let parent = match receipt {
+                MaintenanceMigrationReceiptV1::Offline(_) => &reader.directories.migrations,
+                MaintenanceMigrationReceiptV1::Online(_) => {
+                    reader.online_migrations()?.ok_or_else(corrupt)?
+                }
+            };
+            parent
+                .child_directory(OsStr::new(&receipt.operation_id().to_string()))?
+                .ok_or_else(corrupt)?
+                .sync()?;
+            parent.sync()
+        })
+    }
+
     /// One pass of [`Self::read_offline_maintenance_receipt`]; `None` means a
     /// receipt seen absent by an earlier step exists now.
     fn offline_receipt_pass(

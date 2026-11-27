@@ -18,17 +18,19 @@ use std::sync::{Condvar, Mutex, PoisonError, RwLockWriteGuard};
 use std::time::Duration;
 
 use riffdb_service::{
-    AuthorizedOfflineMaintenanceStart, OfflineMaintenanceStartPermit,
+    AuthorizedContractMigrationStart, AuthorizedOfflineMaintenanceStart, BoxPortCapacityPermit,
+    ContractMigrationStartPortError, ContractMigrationStartResult,
     OfflineMaintenanceStartPortError, OfflineMaintenanceStartResult, PortAdmissionError,
     PortCapacityPermit, PortReceipt, port_completion_channel,
 };
 use riffdb_storage_redb::{
     MaintenanceReceiptReader, OfflineMaintenanceReceiptReadV1, SourceOfflineStorageSlotV1,
 };
-use riffdb_types::OfflineMaintenanceOperationId;
+use riffdb_types::{ContractMigrationOperationId, OfflineMaintenanceOperationId};
 
 use super::{MaintenanceController, SharedMaintenanceStorage};
 use crate::port_driver::BlockingPortExecutor;
+use crate::storage::SharedRedbOperationalPorts;
 
 /// `terminal_release_wait_ms`: the longest a start waits for a finished online
 /// task to release the slot (ADR-0389 Amendment 2, fixed at 2,000).
@@ -183,28 +185,56 @@ fn start_operation_id(start: &AuthorizedOfflineMaintenanceStart) -> OfflineMaint
     }
 }
 
-/// One attempt at an offline maintenance start on a port-pool worker.
-pub(crate) struct StartAttempt {
-    start: AuthorizedOfflineMaintenanceStart,
+fn migration_operation_id(
+    start: &AuthorizedContractMigrationStart,
+) -> ContractMigrationOperationId {
+    match start {
+        AuthorizedContractMigrationStart::Check { request, .. } => request.operation_id(),
+        AuthorizedContractMigrationStart::Apply { request, .. } => request.operation_id(),
+    }
+}
+
+/// One attempt at a start on a port-pool worker.
+pub(crate) struct StartAttempt<Start> {
+    start: Start,
     may_wait: bool,
 }
 
 /// What one attempt did: answered the start, or found the slot held by a
 /// finished online task and handed the untouched start back to wait.
-pub(crate) enum StartAttemptOutcome {
-    Answered(OfflineMaintenanceStartResult),
+pub(crate) enum StartAttemptOutcome<Start, Answer> {
+    Answered(Answer),
     AwaitRelease {
         holder: OfflineMaintenanceOperationId,
-        start: AuthorizedOfflineMaintenanceStart,
+        start: Start,
     },
 }
 
-/// Runs one attempt. It never waits: a start that must wait for a finished
-/// holder is returned so the wait runs off the port pool.
+/// The retryable refusal a start returns when the finished task outlasts
+/// the wait, or no fresh permit is free for the retry.
+pub(crate) trait TerminalReleaseFailure: Send + 'static {
+    fn unavailable() -> Self;
+}
+
+impl TerminalReleaseFailure for OfflineMaintenanceStartPortError {
+    fn unavailable() -> Self {
+        Self::Unavailable
+    }
+}
+
+impl TerminalReleaseFailure for ContractMigrationStartPortError {
+    fn unavailable() -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Runs one offline maintenance start attempt. It never waits: a start that
+/// must wait for a finished holder is returned so the wait runs off the port
+/// pool.
 pub(super) fn attempt_start(
     controller: &MaintenanceController,
-    attempt: StartAttempt,
-) -> Result<StartAttemptOutcome, OfflineMaintenanceStartPortError> {
+    attempt: OfflineStartAttempt,
+) -> Result<OfflineStartAttemptOutcome, OfflineMaintenanceStartPortError> {
     let StartAttempt { start, may_wait } = attempt;
     if may_wait && let Some(holder) = controller.storage.finished_online_task() {
         let operation = start_operation_id(&start);
@@ -225,42 +255,82 @@ pub(super) fn attempt_start(
     super::admit_start(controller, start).map(StartAttemptOutcome::Answered)
 }
 
-pub(super) type StartAttemptExecutor =
-    BlockingPortExecutor<StartAttempt, StartAttemptOutcome, OfflineMaintenanceStartPortError>;
+/// Runs one contract migration start attempt under the same rules: a repeat
+/// of a published migration never waits, and any other start that finds a
+/// finished online task holding the slot is returned to wait for its release.
+pub(super) fn attempt_migration_start(
+    controller: &MaintenanceController,
+    storage: &SharedRedbOperationalPorts,
+    attempt: MigrationStartAttempt,
+) -> Result<MigrationStartAttemptOutcome, ContractMigrationStartPortError> {
+    let StartAttempt { start, may_wait } = attempt;
+    if may_wait && let Some(holder) = controller.storage.finished_online_task() {
+        let answered_from_receipt = controller
+            .storage
+            .receipts()
+            .read_contract_migration_receipt(migration_operation_id(&start))
+            .is_ok_and(|found| found.is_some());
+        if !answered_from_receipt {
+            return Ok(StartAttemptOutcome::AwaitRelease { holder, start });
+        }
+    }
+    super::admit_contract_migration_start(controller, storage, start)
+        .map(StartAttemptOutcome::Answered)
+}
+
+pub(super) type StartAttemptExecutor<Start, Answer, Failure> =
+    BlockingPortExecutor<StartAttempt<Start>, StartAttemptOutcome<Start, Answer>, Failure>;
+
+pub(super) type OfflineStartAttempt = StartAttempt<AuthorizedOfflineMaintenanceStart>;
+type OfflineStartAttemptOutcome =
+    StartAttemptOutcome<AuthorizedOfflineMaintenanceStart, OfflineMaintenanceStartResult>;
+pub(super) type OfflineStartExecutor = StartAttemptExecutor<
+    AuthorizedOfflineMaintenanceStart,
+    OfflineMaintenanceStartResult,
+    OfflineMaintenanceStartPortError,
+>;
+
+pub(super) type MigrationStartAttempt = StartAttempt<AuthorizedContractMigrationStart>;
+type MigrationStartAttemptOutcome =
+    StartAttemptOutcome<AuthorizedContractMigrationStart, ContractMigrationStartResult>;
+pub(super) type MigrationStartExecutor = StartAttemptExecutor<
+    AuthorizedContractMigrationStart,
+    ContractMigrationStartResult,
+    ContractMigrationStartPortError,
+>;
 
 /// The start permit: its first attempt runs on the reserved port-pool permit;
 /// a wait for a finished holder runs on a blocking task; the one retry runs
 /// on a fresh port-pool permit and never waits again.
-pub(super) struct TerminalReleaseStartPermit {
-    pub(super) first: riffdb_service::BoxPortCapacityPermit<
-        StartAttempt,
-        StartAttemptOutcome,
-        OfflineMaintenanceStartPortError,
-    >,
-    pub(super) executor: StartAttemptExecutor,
+pub(super) struct TerminalReleaseStartPermit<Start, Answer, Failure> {
+    pub(super) first:
+        BoxPortCapacityPermit<StartAttempt<Start>, StartAttemptOutcome<Start, Answer>, Failure>,
+    pub(super) executor: StartAttemptExecutor<Start, Answer, Failure>,
     pub(super) storage: SharedMaintenanceStorage,
 }
 
-impl TerminalReleaseStartPermit {
-    pub(super) fn boxed(self) -> OfflineMaintenanceStartPermit {
+impl<Start, Answer, Failure> TerminalReleaseStartPermit<Start, Answer, Failure>
+where
+    Start: Send + 'static,
+    Answer: Send + 'static,
+    Failure: TerminalReleaseFailure,
+{
+    pub(super) fn boxed(self) -> BoxPortCapacityPermit<Start, Answer, Failure> {
         Box::new(self)
     }
 }
 
-impl
-    PortCapacityPermit<
-        AuthorizedOfflineMaintenanceStart,
-        OfflineMaintenanceStartResult,
-        OfflineMaintenanceStartPortError,
-    > for TerminalReleaseStartPermit
+impl<Start, Answer, Failure> PortCapacityPermit<Start, Answer, Failure>
+    for TerminalReleaseStartPermit<Start, Answer, Failure>
+where
+    Start: Send + 'static,
+    Answer: Send + 'static,
+    Failure: TerminalReleaseFailure,
 {
     fn submit(
         self: Box<Self>,
-        start: AuthorizedOfflineMaintenanceStart,
-    ) -> Result<
-        PortReceipt<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError>,
-        PortAdmissionError,
-    > {
+        start: Start,
+    ) -> Result<PortReceipt<Answer, Failure>, PortAdmissionError> {
         let Self {
             first,
             executor,
@@ -278,7 +348,7 @@ impl
             let result = match first.await {
                 Err(_stopped) => return,
                 Ok(Err(failure)) => Err(failure),
-                Ok(Ok(StartAttemptOutcome::Answered(result))) => Ok(result),
+                Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(answer),
                 Ok(Ok(StartAttemptOutcome::AwaitRelease { holder, start })) => {
                     let waiting = storage.clone();
                     let released = tokio::task::spawn_blocking(move || {
@@ -300,7 +370,7 @@ impl
                     } else {
                         // Past the limit: the busy response arrives with
                         // WP-989; until then the retryable refusal.
-                        Err(OfflineMaintenanceStartPortError::Unavailable)
+                        Err(Failure::unavailable())
                     }
                 }
             };
@@ -312,24 +382,27 @@ impl
 }
 
 /// The one retry after a release; it never waits again.
-async fn retry(
-    executor: &StartAttemptExecutor,
-    start: AuthorizedOfflineMaintenanceStart,
-) -> Result<OfflineMaintenanceStartResult, OfflineMaintenanceStartPortError> {
+async fn retry<Start, Answer, Failure>(
+    executor: &StartAttemptExecutor<Start, Answer, Failure>,
+    start: Start,
+) -> Result<Answer, Failure>
+where
+    Start: Send + 'static,
+    Answer: Send + 'static,
+    Failure: TerminalReleaseFailure,
+{
     let permit = executor
         .reserve_continuation()
-        .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
+        .map_err(|_| Failure::unavailable())?;
     let receipt = permit
         .submit(StartAttempt {
             start,
             may_wait: false,
         })
-        .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
+        .map_err(|_| Failure::unavailable())?;
     match receipt.await {
-        Ok(Ok(StartAttemptOutcome::Answered(result))) => Ok(result),
-        Ok(Ok(StartAttemptOutcome::AwaitRelease { .. })) | Err(_) => {
-            Err(OfflineMaintenanceStartPortError::Unavailable)
-        }
+        Ok(Ok(StartAttemptOutcome::Answered(answer))) => Ok(answer),
+        Ok(Ok(StartAttemptOutcome::AwaitRelease { .. })) | Err(_) => Err(Failure::unavailable()),
         Ok(Err(failure)) => Err(failure),
     }
 }

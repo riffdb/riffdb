@@ -183,6 +183,16 @@ changes the receipt, and while another operator call is queued behind them.
 - A status read never removes or repairs anything. Unpublished temporary files
   are cleaned up only by the receipt's owner.
 
+Repeating `ApplyContractMigration` or `CheckContractMigration` with an
+operation ID whose receipt is published is answered from that receipt and its
+artifacts, as `TERMINAL` or `ALREADY_ACCEPTED`, without waiting for a
+maintenance task. A new migration start sent just after an online backup,
+storage scrub or restore preparation reports a terminal phase, while that
+task is still finishing its
+last receipt write, waits for it for at most 2 seconds and is then admitted;
+past that limit it returns the retryable `StorageUnavailable`. A start never
+waits for a maintenance task whose receipt is not yet terminal.
+
 During a promotion, the node is not serving the promoted routes until its
 cutover and startup reconciliation finish. A status call on that node in that
 window returns the retryable `StorageUnavailable` at once; retry it. After the

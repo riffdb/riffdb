@@ -743,7 +743,7 @@ impl fmt::Debug for MaintenanceController {
 }
 
 struct ServerOfflineMaintenanceCoordinator {
-    start: terminal_release::StartAttemptExecutor,
+    start: terminal_release::OfflineStartExecutor,
     storage: SharedMaintenanceStorage,
     observation: BlockingPortExecutor<
         AuthorizedOfflineMaintenanceObservation,
@@ -835,11 +835,8 @@ struct ServerContractMigrationCoordinator {
         ContractMigrationLineageResolution,
         ContractMigrationObservationPortError,
     >,
-    start: BlockingPortExecutor<
-        AuthorizedContractMigrationStart,
-        ContractMigrationStartResult,
-        ContractMigrationStartPortError,
-    >,
+    start: terminal_release::MigrationStartExecutor,
+    maintenance: SharedMaintenanceStorage,
     observation: BlockingPortExecutor<
         AuthorizedContractMigrationObservation,
         Option<ContractMigrationOperationObservation>,
@@ -981,8 +978,9 @@ impl ServerContractMigrationCoordinator {
         let observation_controller = controller.clone();
         let control_controller = controller.clone();
         let control_storage = storage.clone();
-        let start = driver.executor(move |request| {
-            admit_contract_migration_start(&controller, &storage, request)
+        let maintenance = controller.storage.clone();
+        let start = driver.executor(move |attempt| {
+            terminal_release::attempt_migration_start(&controller, &storage, attempt)
         });
         let lineage = driver.executor(move |operation_id| {
             status::resolve_contract_migration_lineage(
@@ -1000,6 +998,7 @@ impl ServerContractMigrationCoordinator {
         Self {
             lineage,
             start,
+            maintenance,
             observation,
             control,
         }
@@ -1036,7 +1035,14 @@ impl ContractMigrationCoordinatorPort for ServerContractMigrationCoordinator {
         &self,
         control: &RequestControl,
     ) -> PortFuture<'_, ContractMigrationStartPermit, PortAdmissionError> {
-        let reservation = self.start.reserve(control);
+        let reservation = self.start.reserve(control).map(|first| {
+            terminal_release::TerminalReleaseStartPermit {
+                first,
+                executor: self.start.clone(),
+                storage: self.maintenance.clone(),
+            }
+            .boxed()
+        });
         Box::pin(async move { reservation })
     }
 
@@ -1124,6 +1130,18 @@ fn admit_contract_migration_start(
     );
     if authorization.request() != &expected_policy {
         return Err(ContractMigrationStartPortError::Integrity);
+    }
+    // ADR-0389 Amendment 2: a repeat is answered from its published receipt
+    // and artifacts before the slot is consulted.
+    if let Some(answer) = answer_contract_migration_repeat(
+        controller,
+        kind,
+        operation_id,
+        input_hash,
+        &artifacts,
+        apply_offline,
+    ) {
+        return answer;
     }
 
     let _receipt_guard = controller
@@ -1314,6 +1332,101 @@ fn admit_contract_migration_start(
             result
         }
     }
+}
+
+/// Answers a repeated migration start from the receipt and artifacts already
+/// published for its operation, made durable first, as the slot path would
+/// answer it. `None` sends the start down the slot path: nothing is
+/// published yet, or the read or the directory sync failed.
+fn answer_contract_migration_repeat(
+    controller: &MaintenanceController,
+    kind: ContractMigrationOperationKind,
+    operation_id: ContractMigrationOperationId,
+    input_hash: ContractMigrationInputHash,
+    artifacts: &riffdb_service::ContractMigrationArtifacts,
+    apply_offline: bool,
+) -> Option<Result<ContractMigrationStartResult, ContractMigrationStartPortError>> {
+    let receipts = controller.storage.receipts();
+    let read = receipts
+        .read_contract_migration(operation_id)
+        .ok()
+        .flatten()?;
+    // The rename a status read can report may still await its directory sync;
+    // an answer to a start reports only a durable receipt.
+    receipts.sync_published_migration(read.receipt()).ok()?;
+    Some(resolve_published_contract_migration(
+        controller,
+        kind,
+        input_hash,
+        artifacts,
+        apply_offline,
+        read,
+    ))
+}
+
+/// [`resolve_existing_contract_migration`] over a lock-free read. The reader
+/// has checked both artifact files against the receipt's recorded length and
+/// SHA-256, so comparing the request's artifacts with those records compares
+/// the bytes.
+fn resolve_published_contract_migration(
+    controller: &MaintenanceController,
+    kind: ContractMigrationOperationKind,
+    input_hash: ContractMigrationInputHash,
+    artifacts: &riffdb_service::ContractMigrationArtifacts,
+    apply_offline: bool,
+    read: riffdb_storage_redb::MaintenanceMigrationReadV1,
+) -> Result<ContractMigrationStartResult, ContractMigrationStartPortError> {
+    let (receipt, migration_bundle) = read.into_parts();
+    let (receipt, online) = match receipt {
+        riffdb_storage_redb::MaintenanceMigrationReceiptV1::Offline(receipt) => (receipt, None),
+        riffdb_storage_redb::MaintenanceMigrationReceiptV1::Online(online) => (
+            online_receipt_to_compat_v1(&online)
+                .map_err(|_| ContractMigrationStartPortError::Integrity)?,
+            Some(online),
+        ),
+    };
+    if kind == ContractMigrationOperationKind::Apply
+        && controller.lifecycle.online_execution_enabled()
+        && online.is_some() == apply_offline
+    {
+        return Err(ContractMigrationStartPortError::InputMismatch);
+    }
+    let expected_kind = match kind {
+        ContractMigrationOperationKind::Check => ContractMigrationOperationKindV1::Check,
+        ContractMigrationOperationKind::Apply => ContractMigrationOperationKindV1::Apply,
+    };
+    let expected_artifacts = ContractMigrationArtifactsV1::new(
+        artifacts.parent_hash(),
+        artifacts.candidate_hash(),
+        artifacts.migration_hash(),
+    );
+    let requested = RedbMaintenanceStorage::contract_migration_operation_artifacts(
+        artifacts.candidate_bundle(),
+        artifacts.migration_bundle(),
+    )
+    .map_err(|_| ContractMigrationStartPortError::InputMismatch)?;
+    if receipt.operation_kind() != expected_kind
+        || receipt.input_hash() != input_hash
+        || receipt.artifacts() != expected_artifacts
+        || receipt.operation_artifacts() != requested
+    {
+        return Err(ContractMigrationStartPortError::InputMismatch);
+    }
+    let disposition = if receipt.current_phase().is_terminal() {
+        ContractMigrationStartDisposition::Terminal
+    } else {
+        ContractMigrationStartDisposition::AlreadyAccepted
+    };
+    let lineage = status::bundle_lineage(&receipt, &migration_bundle)
+        .map_err(|_| ContractMigrationStartPortError::Integrity)?;
+    let observation = observation_from_status(&status::MigrationStatus {
+        receipt,
+        online,
+        lineage,
+    })
+    .map_err(|_| ContractMigrationStartPortError::Integrity)?;
+    ContractMigrationStartResult::new(disposition, observation)
+        .map_err(|_| ContractMigrationStartPortError::Integrity)
 }
 
 fn resolve_already_applied_contract_migration(
