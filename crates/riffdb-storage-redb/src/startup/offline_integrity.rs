@@ -437,12 +437,11 @@ impl RedbOfflineIntegrityScrub {
     ) -> Result<CompleteLogicalValidation, StorageError> {
         let mut store = store;
         let mut inputs = inputs;
-        // At most one catalog-owned index migration and one existing registry
-        // transition. Each consumes its old proof and is followed by a fresh
-        // physical, journal, structural and semantic proof on the same engine.
-        let mut migrated_indexes = false;
+        // At most one existing registry transition. It consumes its old proof
+        // and is followed by a fresh physical, journal, structural and semantic
+        // proof on the same engine.
         let mut completed_registry = false;
-        for _ in 0..3 {
+        for _ in 0..2 {
             let history = store.verify_materialized_journals()?;
             let mut session = store.begin_structural_evidence_for_history(
                 inputs,
@@ -450,36 +449,17 @@ impl RedbOfflineIntegrityScrub {
                 history,
             )?;
             session.set_cancellation(Arc::clone(&cancellation));
-            let (outcome, structural_end, historical_end) = Self::walk_session(&mut session)?;
-            match outcome {
-                CatalogHistoryOutcome::MigrationRequired(context) => {
-                    if migrated_indexes || completed_registry {
-                        return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-                    }
-                    (store, inputs) = session.complete_owned_index_migration(
-                        context,
-                        structural_end,
-                        historical_end,
-                    )?;
-                    migrated_indexes = true;
-                }
-                CatalogHistoryOutcome::Ready(catalog) => {
-                    let proof = Self::finish_complete_session(
-                        session,
-                        catalog,
-                        structural_end,
-                        historical_end,
-                    )?;
-                    if !proof.native_compatibility_required()? {
-                        return Ok(proof);
-                    }
-                    if completed_registry {
-                        return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-                    }
-                    (store, inputs) = proof.complete_required_native_compatibility()?;
-                    completed_registry = true;
-                }
+            let (catalog, structural_end, historical_end) = Self::walk_session(&mut session)?;
+            let proof =
+                Self::finish_complete_session(session, catalog, structural_end, historical_end)?;
+            if !proof.native_compatibility_required()? {
+                return Ok(proof);
             }
+            if completed_registry {
+                return Err(storage_error(StorageErrorKind::IncompatibleFormat));
+            }
+            (store, inputs) = proof.complete_required_native_compatibility()?;
+            completed_registry = true;
         }
         Err(invariant())
     }
@@ -494,9 +474,6 @@ impl RedbOfflineIntegrityScrub {
         mut session: RedbStructuralEvidenceSession,
     ) -> Result<CompleteLogicalValidation, StorageError> {
         let (catalog, structural_end, historical_end) = Self::walk_session(&mut session)?;
-        let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-        };
         Self::finish_complete_session(session, catalog, structural_end, historical_end)
     }
 
@@ -504,7 +481,7 @@ impl RedbOfflineIntegrityScrub {
         session: &mut RedbStructuralEvidenceSession,
     ) -> Result<
         (
-            CatalogHistoryOutcome,
+            riffdb_catalog::ValidatedCatalogHistory,
             RedbStructuralEvidenceEnd,
             RedbHistoricalEvidenceEnd,
         ),

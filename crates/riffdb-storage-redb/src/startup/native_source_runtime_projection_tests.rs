@@ -19,10 +19,7 @@ fn source_projection_fixture_replays_actual_compiled_runtime_events_and_outcomes
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("genuine Fresh Source fixture must pass normal startup");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     let active = native_source_command_fixture::activate_source_projection(&mut ports).unwrap();

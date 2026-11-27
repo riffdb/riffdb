@@ -17,8 +17,7 @@ fn completed_session(
         .unwrap();
     let structural = finish_structural(&mut session);
     let validation = validate_catalog_history(&mut session).unwrap();
-    let (catalog, historical) = validation.into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
+    let (_catalog, historical) = validation.into_parts();
     (session, structural, historical)
 }
 

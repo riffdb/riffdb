@@ -1,9 +1,6 @@
 //! Read-only catalog evidence shares all existing semantic checks.
 use super::*;
-use riffdb_catalog::{
-    ReadOnlyCatalogHistoryEvidenceV1, ReadOnlyCatalogHistoryOutcomeV1,
-    validate_catalog_history_read_only_v1,
-};
+use riffdb_catalog::{ReadOnlyCatalogHistoryEvidenceV1, validate_catalog_history_read_only_v1};
 
 // This test wrapper implements only the read port; the production offline
 // wrapper must additionally own its private actual immutable session brand.
@@ -92,10 +89,7 @@ fn read_only_catalog_entry_preserves_exact_ready_observation_and_backend_end() {
     let (input, _) = complete(CursorFault::None);
     let mut readonly = Reader(input);
     let checked = validate_catalog_history_read_only_v1(&mut readonly).unwrap();
-    let (outcome, end) = checked.into_parts();
-    let ReadOnlyCatalogHistoryOutcomeV1::Ready(proof) = outcome else {
-        panic!("complete current evidence must yield the distinct read-only proof");
-    };
+    let (proof, end) = checked.into_parts();
     assert!(proof.matches(database(), OpenSessionId::new(7).unwrap()));
     assert!(!proof.matches(database(), OpenSessionId::new(8).unwrap()));
     assert_eq!(proof.evidence_count(), ordinary_count);
@@ -132,7 +126,8 @@ fn read_only_catalog_entry_refuses_foreign_and_nonadvancing_evidence_like_legacy
 
 // req: PRJ-004, STO-012, REC-005
 #[test]
-fn read_only_catalog_entry_preserves_checked_migration_status_without_capability() {
+// ADR-0399: the read-only entry refuses a V1 index row exactly as startup does.
+fn read_only_catalog_entry_refuses_a_v1_index_row_like_startup() {
     const INDEXED: &str = r#"
 contract IndexedMigration version 1 {
   entity Row { key (id: u64) field name: string<8> index ByName(name) }
@@ -158,20 +153,14 @@ contract IndexedMigration version 1 {
         s
     };
     let mut normal = build();
-    let ordinary = validate_catalog_history(&mut normal).unwrap();
-    assert!(matches!(
-        ordinary.outcome(),
-        CatalogHistoryOutcome::MigrationRequired(_)
-    ));
+    let ordinary = validate_catalog_history(&mut normal).err().unwrap();
+    assert_eq!(
+        ordinary.storage_kind(),
+        Some(StorageErrorKind::IncompatibleFormat)
+    );
     let mut readonly = Reader(build());
-    let (outcome, end) = validate_catalog_history_read_only_v1(&mut readonly)
-        .unwrap()
-        .into_parts();
-    let ReadOnlyCatalogHistoryOutcomeV1::MigrationRequired(observation) = outcome else {
-        panic!("checked legacy indexes require migration, never a ready read-only proof");
-    };
-    assert!(observation.matches(database(), OpenSessionId::new(7).unwrap()));
-    assert!(!observation.matches(database(), OpenSessionId::new(8).unwrap()));
-    assert_eq!(observation.evidence_count(), 3);
-    assert_eq!(end.cursor().position(), 3);
+    let refused = validate_catalog_history_read_only_v1(&mut readonly)
+        .err()
+        .unwrap();
+    assert_eq!(refused, ordinary);
 }

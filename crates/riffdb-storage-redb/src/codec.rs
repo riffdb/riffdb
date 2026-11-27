@@ -429,7 +429,7 @@ pub(crate) fn decode_index_migration_row(
 ) -> Result<storage::IndexMigrationRowEvidence, storage::StorageError> {
     storage::decode_index_migration_row(physical_key, encoded).map_err(codec_error)
 }
-borrowed_codec!(
+borrowed_decode_test_encode!(
     encode_index_epoch_v1,
     decode_index_epoch_v1,
     storage::StoredIndexEpochV1,

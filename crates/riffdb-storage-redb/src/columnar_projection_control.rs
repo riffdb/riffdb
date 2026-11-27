@@ -554,10 +554,7 @@ mod tests {
     #[test]
     fn follower_columnar_controls_are_complete_and_pinned_without_writer_admission() {
         use riffdb_storage_api::OwnedSnapshotReader;
-        let (_path, ports) = legacy_ports(
-            "columnar-read-pin",
-            RedbTestController::observe_index_migration(),
-        );
+        let (_path, ports) = legacy_ports("columnar-read-pin", RedbTestController::observing());
         let (source, definition) = source();
         let fresh = FreshColumnarProjectionControlV1::new(
             source,
@@ -600,10 +597,7 @@ mod tests {
     #[test]
     fn follower_columnar_control_inventory_refuses_corruption_and_257th_row() {
         use riffdb_storage_api::OwnedSnapshotReader;
-        let (_path, ports) = ports(
-            "columnar-read-bounds",
-            RedbTestController::observe_index_migration(),
-        );
+        let (_path, ports) = ports("columnar-read-bounds", RedbTestController::observing());
         let control = |id: u16| {
             let mut fingerprint = [0x44; 32];
             fingerprint[..2].copy_from_slice(&id.to_be_bytes());
@@ -696,7 +690,7 @@ mod tests {
     fn columnar_history_reset_uses_transaction_current_incarnation() {
         let (_path, ports) = legacy_ports(
             "columnar-history-reset-current",
-            RedbTestController::observe_index_migration(),
+            RedbTestController::observing(),
         );
         let (source, definition) = source();
         let spec = ColumnarProjectionSpecHashV1::from_bytes([0x72; 32]);
@@ -780,7 +774,7 @@ mod tests {
         // offline restore stamp then advances its history to incarnation 2.
         let (path, ports) = ports(
             "columnar-history-reset-unknown",
-            RedbTestController::observe_index_migration(),
+            RedbTestController::observing(),
         );
         install_control_row(&ports, &stale);
         drop(ports);
@@ -900,7 +894,7 @@ mod tests {
     fn redb_columnar_control_concurrent_expected_cas_has_one_winner() {
         let (_path, ports) = ports(
             "columnar-control-concurrent-cas",
-            RedbTestController::observe_index_migration(),
+            RedbTestController::observing(),
         );
         let (source, definition) = source();
         let spec = ColumnarProjectionSpecHashV1::from_bytes([0x22; 32]);
@@ -976,7 +970,7 @@ mod tests {
     fn columnar_control_pointer_cas_bounds_actual_frontier_by_transaction_current_head() {
         let (_path, ports) = ports(
             "columnar-v2-prepared-root-cas",
-            RedbTestController::observe_index_migration(),
+            RedbTestController::observing(),
         );
         let (source, definition) = source();
         let spec = ColumnarProjectionSpecHashV1::from_bytes([0x22; 32]);

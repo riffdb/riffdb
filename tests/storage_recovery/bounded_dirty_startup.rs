@@ -275,12 +275,8 @@ pub(crate) fn corruption_refusal(path: &Path) -> Option<CorruptionRefusal> {
     let Ok(validation) = validate_catalog_history(&mut session) else {
         return Some(CorruptionRefusal::BeforeReadiness);
     };
-    let (catalog, historical_end) = validation.into_parts();
-    if !matches!(catalog, CatalogHistoryOutcome::Ready(_)) {
-        return Some(CorruptionRefusal::BeforeReadiness);
-    }
-    let Ok(StructuralOpenOutcome::Clean(opened)) = session.finish(structural_end, historical_end)
-    else {
+    let (_catalog, historical_end) = validation.into_parts();
+    let Ok(opened) = session.finish(structural_end, historical_end) else {
         return Some(CorruptionRefusal::BeforeReadiness);
     };
     let Ok(ports) = opened

@@ -32,12 +32,9 @@ pub(crate) use promotion::{validate_committed_promotion, validate_reconciled_pro
 mod archive_follower;
 pub(crate) use archive_follower::{open_validated_archive_follower, validate_archive_follower};
 
-mod index_migration_backend;
 #[path = "startup_v3_activation.rs"]
 mod v3_activation;
 pub(crate) use v3_activation::PendingV3Activation;
-
-pub use index_migration_backend::RedbStartupIndexMigrationPort;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -50,25 +47,24 @@ use redb::{
     MultimapTableHandle, Range, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
     ReadableTableMetadata, TableDefinition, TableHandle,
 };
-use riffdb_catalog::{CatalogHistoryOutcome, ValidatedContractBundle, validate_catalog_history};
+use riffdb_catalog::validate_catalog_history;
 use riffdb_storage_api::{
     ApplicationSequenceAllocator, CapabilityLifecycleV1, DormantPortBundle, EvidencePageLimit,
     HistoricalActiveCatalogEvidence, HistoricalBundleBytes, HistoricalBundleEvidence,
     HistoricalCapabilityPartitionEvidenceV1, HistoricalEvidenceCursor, HistoricalEvidenceEnd,
     HistoricalEvidencePage, HistoricalPersistedKeyEvidenceV1, HistoricalSemanticEvidence,
-    IndexMigrationCursor, MAX_RETAINED_QUERY_MODULES, OpenSessionId, ReadableDigestKey,
-    RetainedMetadataV1, StartupIndexMigrationPort, StartupValidationInputs, StorageError,
-    StorageErrorKind, StorageValueError, StructuralEvidenceCursor, StructuralEvidenceEnd,
-    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession, StructuralFinding,
-    StructuralFindingCode, StructuralFindingScope, StructuralOpenOutcome, StructurallyOpened,
-    UniqueIndexTarget, UniqueOccupancyKind,
+    MAX_RETAINED_QUERY_MODULES, OpenSessionId, ReadableDigestKey, RetainedMetadataV1,
+    StartupValidationInputs, StorageError, StorageErrorKind, StorageValueError,
+    StructuralEvidenceCursor, StructuralEvidenceEnd, StructuralEvidenceOpen,
+    StructuralEvidencePage, StructuralEvidenceSession, StructuralFinding, StructuralFindingCode,
+    StructuralFindingScope, StructurallyOpened, UniqueIndexTarget, UniqueOccupancyKind,
 };
 #[cfg(any(test, feature = "benchmark-support"))]
 use riffdb_storage_api::{ReadableCapabilityDigestInventory, ReadableIdempotencyDigestInventory};
 use riffdb_types::{
     CommitSequence, ContractBundleHash, ContractLineage, ContractMigrationOperationId,
-    ContractVersion, DatabaseId, EntityTypeId, FieldId, FrontierPosition, MigrationBundleHash,
-    hash_contract_bundle, hash_query_module, hash_reactive_module, hash_reactive_source,
+    ContractVersion, DatabaseId, FrontierPosition, MigrationBundleHash, hash_contract_bundle,
+    hash_query_module, hash_reactive_module, hash_reactive_source,
 };
 #[cfg(any(test, feature = "benchmark-support"))]
 use riffdb_types::{DigestKeyId, Timestamp};
@@ -96,16 +92,7 @@ use crate::layout::{
     QUERY_MODULES, REACTIVE_MODULES, RETIRED_ENTITIES, SECONDARY_INDEXES, TABLE_NAMES,
     VECTOR_EVIDENCE, VECTOR_EVIDENCE_INDEX, VECTOR_OBSERVATIONS,
 };
-use crate::store::{
-    PRE_APPLICATION_EXPORT_REGISTRY_DIGEST, PRE_APPLICATION_INSTALLATION_REGISTRY_DIGEST,
-    PRE_AUDIT_REQUEST_INDEX_REGISTRY_DIGEST, PRE_CONTRACT_MIGRATION_REGISTRY_DIGEST,
-    PRE_ENTITY_REFERENCE_REGISTRY_DIGEST, PRE_EVENT_ROUTE_REGISTRY_DIGEST,
-    PRE_HISTORY_INCARNATION_REGISTRY_DIGEST, PRE_INDEX_GENERATION_REGISTRY_DIGEST,
-    PRE_RETENTION_WATERMARK_REGISTRY_DIGEST, PRE_VALIDATED_PREFIX_CHECKPOINT_REGISTRY_DIGEST,
-    PRE_VECTOR_EVIDENCE_REGISTRY_DIGEST, PRE_VECTOR_HEALTH_OBSERVATION_REGISTRY_DIGEST,
-    PRE_VECTOR_OBSERVATION_REGISTRY_DIGEST, PRE_WP417_REACTIVE_CONSUMER_REGISTRY_DIGEST,
-    RedbDormantPorts, RedbStore, SharedRedb,
-};
+use crate::store::{RedbDormantPorts, RedbStore, SharedRedb};
 
 static NEXT_OPEN_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -416,10 +403,7 @@ impl RedbBackgroundScrubSession {
                     .unwrap_or(StorageErrorKind::CorruptData),
             )
         })?;
-        let (catalog, historical_end) = validation.into_parts();
-        if !matches!(catalog, CatalogHistoryOutcome::Ready(_)) {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-        }
+        let (_catalog, historical_end) = validation.into_parts();
         self.catalog_history_validated = true;
         Ok(historical_end)
     }
@@ -456,7 +440,6 @@ impl<F: FnMut() -> bool> StructuralEvidenceSession for ScrubCatalogView<'_, F> {
     type DormantPorts = RedbDormantPorts;
     type StructuralEnd = RedbStructuralEvidenceEnd;
     type HistoricalEnd = RedbHistoricalEvidenceEnd;
-    type MigrationPort = RedbStartupIndexMigrationPort;
 
     fn database_id(&self) -> DatabaseId {
         self.session.scan.database_id
@@ -546,7 +529,7 @@ impl<F: FnMut() -> bool> StructuralEvidenceSession for ScrubCatalogView<'_, F> {
         self,
         _structural_end: Self::StructuralEnd,
         _historical_end: Self::HistoricalEnd,
-    ) -> Result<StructuralOpenOutcome<Self::DormantPorts, Self::MigrationPort>, StorageError> {
+    ) -> Result<StructurallyOpened<Self::DormantPorts>, StorageError> {
         Err(invariant())
     }
 }
@@ -587,78 +570,11 @@ const ADDITIVE_STRUCTURAL_TABLE_COUNT: usize =
     EXISTING_ADDITIVE_STRUCTURAL_TABLE_COUNT + source_validation::SOURCE_PHASES;
 const STARTUP_TABLE_COUNT: usize = STRUCTURAL_TABLE_COUNT + ADDITIVE_STRUCTURAL_TABLE_COUNT;
 
+// Before 1.0 startup admits only this release's registry (`ADR-0399`): no
+// allow-list of earlier registries exists.
 fn startup_registry_is_supported(digest: riffdb_types::SchemaHash) -> bool {
     digest == riffdb_storage_api::proto_codec::current_record_registry_digest()
         || digest == crate::changelog_v3_activation::PRE_V3_REGISTRY
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_VECTOR_EVIDENCE_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_VECTOR_OBSERVATION_REGISTRY_DIGEST)
-        || digest
-            == riffdb_types::SchemaHash::from_bytes(PRE_VECTOR_HEALTH_OBSERVATION_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_EVENT_ROUTE_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_ENTITY_REFERENCE_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_CONTRACT_MIGRATION_REGISTRY_DIGEST)
-        || digest
-            == riffdb_types::SchemaHash::from_bytes(PRE_VALIDATED_PREFIX_CHECKPOINT_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_RETENTION_WATERMARK_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_AUDIT_REQUEST_INDEX_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_HISTORY_INCARNATION_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_INDEX_GENERATION_REGISTRY_DIGEST)
-        || digest
-            == riffdb_types::SchemaHash::from_bytes(PRE_WP417_REACTIVE_CONSUMER_REGISTRY_DIGEST)
-        || digest
-            == riffdb_types::SchemaHash::from_bytes(PRE_APPLICATION_INSTALLATION_REGISTRY_DIGEST)
-        || digest == riffdb_types::SchemaHash::from_bytes(PRE_APPLICATION_EXPORT_REGISTRY_DIGEST)
-}
-
-/// Resolves active vector-field SLOs for the predecessor observation
-/// migration. Catalog interpretation remains confined to startup; the store
-/// receives only checked stable identities and thresholds.
-pub(crate) type ActiveVectorSpecsForMigration =
-    Option<(ContractLineage, BTreeMap<(EntityTypeId, FieldId), u64>)>;
-
-pub(crate) fn active_vector_specs_for_migration(
-    shared: &SharedRedb,
-) -> Result<ActiveVectorSpecsForMigration, StorageError> {
-    let transaction = shared.database.begin_read().map_err(transaction_error)?;
-    let active_table = transaction
-        .open_table(CATALOG_ACTIVE)
-        .map_err(table_error)?;
-    let Some(active_bytes) = active_table
-        .get(CATALOG_ACTIVE_KEY.as_slice())
-        .map_err(precommit_storage_error)?
-    else {
-        return Ok(None);
-    };
-    let active = codec::decode_active_catalog_pointer_v1(active_bytes.value())?
-        .into_parts()
-        .0;
-    let bundle_key = keys::encode_contract_bundle_key(active.lineage(), active.contract_version())
-        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-    let bundles = transaction
-        .open_table(CONTRACT_BUNDLES)
-        .map_err(table_error)?;
-    let bundle_bytes = bundles
-        .get(bundle_key.as_slice())
-        .map_err(precommit_storage_error)?
-        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-    let stored = codec::decode_contract_bundle_v1(bundle_bytes.value())?
-        .into_parts()
-        .0;
-    let validated = ValidatedContractBundle::from_stored(&stored)
-        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
-    let specs = validated
-        .bundle()
-        .schema()
-        .vector_field_specs()
-        .iter()
-        .map(|spec| {
-            (
-                (spec.entity(), spec.field()),
-                spec.stale_entity_count_threshold(),
-            )
-        })
-        .collect();
-    Ok(Some((active.lineage().clone(), specs)))
 }
 
 fn exclusive_prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -1615,7 +1531,6 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
     type DormantPorts = RedbDormantPorts;
     type StructuralEnd = RedbStructuralEvidenceEnd;
     type HistoricalEnd = RedbHistoricalEvidenceEnd;
-    type MigrationPort = RedbStartupIndexMigrationPort;
 
     fn database_id(&self) -> DatabaseId {
         self.scan.database_id()
@@ -1682,7 +1597,7 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
         mut self,
         structural_end: Self::StructuralEnd,
         historical_end: Self::HistoricalEnd,
-    ) -> Result<StructuralOpenOutcome<Self::DormantPorts, Self::MigrationPort>, StorageError> {
+    ) -> Result<StructurallyOpened<Self::DormantPorts>, StorageError> {
         if self.scan.shared.is_private_validation() {
             return Err(invariant()); // Private validation cannot release any operational port.
         }
@@ -1703,18 +1618,10 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
         drop(self.open_snapshot_read()?);
         let lease = self.scan.lease.take().ok_or_else(invariant)?;
         if self.scan.saw_v1_index {
-            if self.scan.shared.is_follower_mode() {
-                // A follower cannot acquire a local migration writer. Its
-                // staged bootstrap must already contain the current format.
-                return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-            }
-            Ok(StructuralOpenOutcome::MigrationRequired(
-                RedbStartupIndexMigrationPort::new(
-                    Arc::clone(&self.scan.shared),
-                    lease,
-                    self.scan.database_id,
-                    self.scan.open_session_id,
-                ),
+            // A legacy V1 index row is another release's format. Before 1.0
+            // it is refused, never migrated (`ADR-0399`).
+            Err(StorageError::incompatible_format(
+                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
             ))
         } else {
             if self.scan.v3_activation_required {
@@ -1731,17 +1638,15 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
                     self.scan.terminal_execution_failure_rows,
                     registry_completion,
                 );
-                return Ok(StructuralOpenOutcome::Clean(
-                    StructurallyOpened::from_finished_session(
-                        self.scan.database_id,
-                        self.scan.open_session_id,
-                        self.scan.retained_metadata,
-                        RedbDormantPorts {
-                            shared: Arc::clone(&self.scan.shared),
-                            pending_v3_activation: Some(Box::new(pending)),
-                        },
-                        RedbCompletionAuthority { _private: () },
-                    ),
+                return Ok(StructurallyOpened::from_finished_session(
+                    self.scan.database_id,
+                    self.scan.open_session_id,
+                    self.scan.retained_metadata,
+                    RedbDormantPorts {
+                        shared: Arc::clone(&self.scan.shared),
+                        pending_v3_activation: Some(Box::new(pending)),
+                    },
+                    RedbCompletionAuthority { _private: () },
                 ));
             }
             // ADR-0019 A1 write gate: the checkpoint is written ONLY when this
@@ -1799,17 +1704,15 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
                 .clean_certificate_startup
                 .store(self.scan.clean_close_fast, Ordering::Release);
             drop(lease);
-            Ok(StructuralOpenOutcome::Clean(
-                StructurallyOpened::from_finished_session(
-                    self.scan.database_id,
-                    self.scan.open_session_id,
-                    self.scan.retained_metadata,
-                    RedbDormantPorts {
-                        shared: Arc::clone(&self.scan.shared),
-                        pending_v3_activation: None,
-                    },
-                    RedbCompletionAuthority { _private: () },
-                ),
+            Ok(StructurallyOpened::from_finished_session(
+                self.scan.database_id,
+                self.scan.open_session_id,
+                self.scan.retained_metadata,
+                RedbDormantPorts {
+                    shared: Arc::clone(&self.scan.shared),
+                    pending_v3_activation: None,
+                },
+                RedbCompletionAuthority { _private: () },
             ))
         }
     }
@@ -1827,9 +1730,9 @@ impl RedbStructuralEvidenceSession {
     > {
         self.scan.catalog_validation_complete = false;
         let validation = validate_catalog_history(self)?;
-        let outcome = validation.outcome();
-        self.scan.catalog_validation_complete = matches!(outcome,
-            CatalogHistoryOutcome::Ready(proof) if proof.matches(self.scan.database_id, self.scan.open_session_id));
+        self.scan.catalog_validation_complete = validation
+            .history()
+            .matches(self.scan.database_id, self.scan.open_session_id);
         Ok(validation)
     }
 
@@ -1839,13 +1742,10 @@ impl RedbStructuralEvidenceSession {
     pub(crate) fn ready_catalog_history_fixture(
         &mut self,
     ) -> Result<RedbHistoricalEvidenceEnd, StorageError> {
-        let (outcome, historical_end) = self
+        let (_history, historical_end) = self
             .validate_startup_catalog_history()
             .map_err(|_| invariant())?
             .into_parts();
-        if !matches!(outcome, CatalogHistoryOutcome::Ready(_)) {
-            return Err(invariant());
-        }
         Ok(historical_end)
     }
 
@@ -1921,74 +1821,6 @@ impl RedbStructuralEvidenceSession {
         // Dropping the evidence owner releases its immutable read and lease.
         // This path never claims structural completion or writes a checkpoint.
         Ok(())
-    }
-
-    /// Consumes both exact ends and the catalog's actual migration context.
-    /// This grants only the existing migration driver its original bounded
-    /// backend; a complete fresh proof remains required after the known write.
-    fn complete_owned_index_migration(
-        mut self,
-        context: riffdb_catalog::CatalogIndexMigrationContext,
-        structural_end: RedbStructuralEvidenceEnd,
-        historical_end: RedbHistoricalEvidenceEnd,
-    ) -> Result<(RedbStore, StartupValidationInputs), StorageError> {
-        self.check_cancellation()?;
-        if self.scan.purpose != EvidenceOpenPurpose::OfflineIntegrityScrub
-            || !self.scan.shared.permits_owned_source_compatibility()
-            || self.scan.clean_close_fast
-            || self.scan.bounded_dirty_startup
-            || self.scan.checkpoint_verified
-            || !self.scan.structural_finished
-            || !self.scan.historical_finished
-            || structural_end.cursor != self.scan.next_structural
-            || historical_end.cursor != self.scan.next_historical
-            || self.scan.authoritative_finding_seen
-            || self.scan.any_finding_seen
-            || !self.scan.saw_v1_index
-            || context.database_id() != self.scan.database_id
-            || context.open_session_id() != self.scan.open_session_id
-            || self.scan.shared.durable_commit_epoch() != self.scan.durable_commit_epoch
-        {
-            return Err(corrupt());
-        }
-        self.scan.shared.verify_private_restore_integrity()?;
-        self.verify_structural_continuity(
-            self.scan.validation_read.as_ref().ok_or_else(invariant)?,
-        )?;
-        let lease = self.scan.lease.take().ok_or_else(invariant)?;
-        let database = self.scan.database_id;
-        let session = self.scan.open_session_id;
-        let inputs = self.scan.inputs.clone();
-        let cancellation = self.scan.cancellation.clone();
-        let mut shared = Arc::clone(&self.scan.shared);
-        // All old read transactions, tables and cursors are released before
-        // retiring the native generation and invoking the original writer.
-        drop(self);
-        Arc::get_mut(&mut shared)
-            .ok_or_else(invariant)?
-            .restore_integrity
-            .as_mut()
-            .ok_or_else(invariant)?
-            .begin_controlled_preparation()?;
-        let port = RedbStartupIndexMigrationPort::new(shared, lease, database, session);
-        let mut store = riffdb_catalog::CatalogIndexMigrationDriver::new(context, port)
-            .and_then(riffdb_catalog::CatalogIndexMigrationDriver::run)
-            .map_err(|error| match error {
-                riffdb_catalog::CatalogIndexMigrationDriveError::Storage(error) => error,
-                riffdb_catalog::CatalogIndexMigrationDriveError::Catalog(error) => storage_error(
-                    error
-                        .storage_kind()
-                        .unwrap_or(StorageErrorKind::CorruptData),
-                ),
-            })?;
-        if cancellation
-            .as_ref()
-            .is_some_and(|value| value.load(Ordering::Acquire))
-        {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        store.prepare_owned_restore_before_validation()?;
-        Ok((store, inputs))
     }
 
     fn finish_offline_integrity_scrub(
@@ -5705,18 +5537,6 @@ fn read_contract_migration_edge(
     riffdb_storage_api::StoredContractMigrationEdgeV1::new(retirement, migration)
         .map(Some)
         .map_err(|_| corrupt())
-}
-
-fn read_historical_bundle(
-    transaction: &ReadTransaction,
-    lineage: &ContractLineage,
-    version: ContractVersion,
-    hash: ContractBundleHash,
-) -> Result<Option<HistoricalBundleEvidence>, StorageError> {
-    let table = transaction
-        .open_table(CONTRACT_BUNDLES)
-        .map_err(table_error)?;
-    read_historical_bundle_from_table(&table, lineage, version, hash)
 }
 
 fn read_historical_bundle_from_table(

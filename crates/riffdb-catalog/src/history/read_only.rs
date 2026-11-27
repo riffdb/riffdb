@@ -10,7 +10,7 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{ContractBundleHash, ContractLineage, ContractVersion, DatabaseId};
 
-use super::{CatalogHistoryOutcome, CatalogHistoryValidation, ValidatedCatalogHistory};
+use super::{CatalogHistoryValidation, ValidatedCatalogHistory};
 use crate::{CatalogError, ValidatedContractBundle};
 
 /// Same-immutable-view historical reads without startup or migration ports.
@@ -65,16 +65,8 @@ pub trait ReadOnlyCatalogHistoryEvidenceV1 {
 /// Catalog validation of a read-only view, paired with its own exact-end token.
 /// This result cannot become the ordinary startup catalog handoff.
 pub struct ReadOnlyCatalogHistoryValidationV1<E> {
-    outcome: ReadOnlyCatalogHistoryOutcomeV1,
+    history: ValidatedReadOnlyCatalogHistoryV1,
     historical_end: E,
-}
-
-/// Closed read-only result; neither branch carries a migration capability.
-pub enum ReadOnlyCatalogHistoryOutcomeV1 {
-    /// The same catalog semantic checks succeeded through actual exact end.
-    Ready(ValidatedReadOnlyCatalogHistoryV1),
-    /// A checked predecessor needs migration; only fixed observation is exposed.
-    MigrationRequired(ReadOnlyCatalogMigrationRequiredV1),
 }
 
 /// Opaque read-only catalog proof with no conversion to startup authority.
@@ -106,38 +98,17 @@ impl ValidatedReadOnlyCatalogHistoryV1 {
     }
 }
 
-/// Fixed observation that grants no migration request or mutation authority.
-pub struct ReadOnlyCatalogMigrationRequiredV1 {
-    database_id: DatabaseId,
-    open_session_id: OpenSessionId,
-    evidence_count: u64,
-}
-
-impl ReadOnlyCatalogMigrationRequiredV1 {
-    /// Checks the observation against its actual immutable offline view.
-    #[must_use]
-    pub fn matches(&self, database_id: DatabaseId, open_session_id: OpenSessionId) -> bool {
-        self.database_id == database_id && self.open_session_id == open_session_id
-    }
-
-    /// Number of historical evidence items consumed.
-    #[must_use]
-    pub const fn evidence_count(&self) -> u64 {
-        self.evidence_count
-    }
-}
-
 impl<E> ReadOnlyCatalogHistoryValidationV1<E> {
-    /// Borrows the closed read-only result.
+    /// Borrows the checked read-only history.
     #[must_use]
-    pub const fn outcome(&self) -> &ReadOnlyCatalogHistoryOutcomeV1 {
-        &self.outcome
+    pub const fn history(&self) -> &ValidatedReadOnlyCatalogHistoryV1 {
+        &self.history
     }
 
     /// Consumes this result with its original backend-owned historical end.
     #[must_use]
-    pub fn into_parts(self) -> (ReadOnlyCatalogHistoryOutcomeV1, E) {
-        (self.outcome, self.historical_end)
+    pub fn into_parts(self) -> (ValidatedReadOnlyCatalogHistoryV1, E) {
+        (self.history, self.historical_end)
     }
 }
 
@@ -150,23 +121,11 @@ pub fn validate_catalog_history_read_only_v1<S: ReadOnlyCatalogHistoryEvidenceV1
     session: &mut S,
 ) -> Result<ReadOnlyCatalogHistoryValidationV1<S::HistoricalEnd>, CatalogError> {
     let CatalogHistoryValidation {
-        outcome,
+        history,
         historical_end,
     } = super::validate_catalog_history_reader_v1(session)?;
-    let outcome = match outcome {
-        CatalogHistoryOutcome::Ready(inner) => {
-            ReadOnlyCatalogHistoryOutcomeV1::Ready(ValidatedReadOnlyCatalogHistoryV1 { inner })
-        }
-        CatalogHistoryOutcome::MigrationRequired(context) => {
-            ReadOnlyCatalogHistoryOutcomeV1::MigrationRequired(ReadOnlyCatalogMigrationRequiredV1 {
-                database_id: context.database_id,
-                open_session_id: context.open_session_id,
-                evidence_count: context.evidence_count,
-            })
-        }
-    };
     Ok(ReadOnlyCatalogHistoryValidationV1 {
-        outcome,
+        history: ValidatedReadOnlyCatalogHistoryV1 { inner: history },
         historical_end,
     })
 }

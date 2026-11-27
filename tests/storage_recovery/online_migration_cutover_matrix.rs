@@ -32,7 +32,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use riffdb_api_grpc::CutoverPermitAttempt;
 use riffdb_auth::{CapabilityDigestKeyProvider, SystemEntropy, issue_capability_token};
 use riffdb_catalog::{
-    CatalogHistoryOutcome, ValidatedContractBundle, ValidatedMigrationPlan, migration_finding_code,
+    ValidatedContractBundle, ValidatedMigrationPlan, migration_finding_code,
     validate_catalog_history,
 };
 use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, v1};
@@ -60,7 +60,6 @@ use riffdb_storage_api::{
     PartitionScopeV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
     ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
     StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome,
 };
 use riffdb_storage_redb::{
     RedbCommitProfile, RedbMaintenanceStorage, RedbOnlineMigrationController, RedbOperationalPorts,
@@ -3355,14 +3354,10 @@ fn open_primary_ports(path: &Path) -> RedbOperationalPorts {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (history, history_end) = validate_catalog_history(&mut session)
+    let (_history, history_end) = validate_catalog_history(&mut session)
         .expect("catalog history")
         .into_parts();
-    assert!(matches!(history, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, history_end).expect("finish")
-    else {
-        panic!("expected clean structural open");
-    };
+    let opened = session.finish(end, history_end).expect("finish");
     opened
         .into_parts()
         .3

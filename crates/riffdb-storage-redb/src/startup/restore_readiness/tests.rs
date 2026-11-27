@@ -56,13 +56,7 @@ fn fixture(
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     let (catalog, structural, historical) =
         RedbOfflineIntegrityScrub::walk_session(&mut session).unwrap();
-    let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        panic!("fixture catalog")
-    };
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("fixture startup")
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (db, open, _, dormant) = opened.into_parts();
     assert!(catalog.matches(db, open));
     drop(dormant.into_operational_after_catalog_validation().unwrap());
@@ -169,17 +163,13 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
     // anchor its own engine's startup installed, so it runs on this engine.
     let engine = Arc::clone(&session.scan.shared);
     assert!(session.bounded_dirty_startup_path());
-    let (catalog, structural, historical) =
+    let (_catalog, structural, historical) =
         RedbOfflineIntegrityScrub::walk_session(&mut session).unwrap();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
     assert_eq!(session.scan.command_history_rows_decoded, 0);
     assert!(session.scan.structural_cursors.is_none());
     assert!(!session.scan.command_cache_built);
     assert!(session.scan.recovery_owned_peak_bytes <= MAX_RECOVERY_OWNED_STATE_BYTES as u64);
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("bounded reopen")
-    };
+    let opened = session.finish(structural, historical).unwrap();
     assert_eq!(POPULATION_COUNTS.with(|count| count.get()), 0);
     drop(opened);
     let store = RedbStore { shared: engine };

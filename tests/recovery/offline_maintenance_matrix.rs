@@ -19,7 +19,6 @@ use riffdb_storage_api::{
     OfflineRestoreOverwritePolicyV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
     ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
     StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome,
 };
 use riffdb_storage_redb::{
     RedbMaintenanceFailpoint, RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbStore,
@@ -538,11 +537,9 @@ fn complete_structural_validation(path: &Path) -> TestResult<DatabaseId> {
             HistoricalEvidencePage::ExactEnd(end) => break end,
         }
     };
-    match session.finish(structural_end, historical_end)? {
-        StructuralOpenOutcome::Clean(_) => Ok(database_id),
-        StructuralOpenOutcome::MigrationRequired(_) => Err(test_failure(
-            "WP-190 fixture unexpectedly required migration",
-        )),
+    {
+        let _ = session.finish(structural_end, historical_end)?;
+        Ok(database_id)
     }
 }
 

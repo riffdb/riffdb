@@ -19,12 +19,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use riffdb_catalog::{CatalogHistoryOutcome, validate_catalog_history};
+use riffdb_catalog::validate_catalog_history;
 use riffdb_storage_api::{
     EvidencePageLimit, ReadableCapabilityDigestInventory, ReadableDigestKey,
     ReadableIdempotencyDigestInventory, StartupValidationInputs, StorageErrorKind,
     StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession, StructuralOpenOutcome,
+    StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{PrimaryFenceLineagePlantFixture as Plant, RedbStore};
 use riffdb_types::{DigestKeyId, Timestamp};
@@ -129,7 +129,7 @@ fn source_open(path: &Path) -> SourceOpen {
             Err(error) => return refused(error),
         }
     };
-    let (catalog, historical_end) = match validate_catalog_history(&mut session) {
+    let (_catalog, historical_end) = match validate_catalog_history(&mut session) {
         Ok(validated) => validated.into_parts(),
         Err(error) => {
             return SourceOpen::Refused(
@@ -139,10 +139,8 @@ fn source_open(path: &Path) -> SourceOpen {
             );
         }
     };
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
     let opened = match session.finish(structural_end, historical_end) {
-        Ok(StructuralOpenOutcome::Clean(opened)) => opened,
-        Ok(_) => return SourceOpen::Refused(StorageErrorKind::CorruptData),
+        Ok(opened) => opened,
         Err(error) => return refused(error),
     };
     let (_, _, _, dormant) = opened.into_parts();

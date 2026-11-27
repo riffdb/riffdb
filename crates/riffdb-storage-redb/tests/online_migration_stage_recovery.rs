@@ -13,10 +13,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use riffdb_catalog::{
-    CatalogHistoryOutcome, ValidatedContractBundle, ValidatedMigrationPlan,
-    validate_catalog_history,
-};
+use riffdb_catalog::{ValidatedContractBundle, ValidatedMigrationPlan, validate_catalog_history};
 use riffdb_contract_compiler::{
     compile_contract_source, compile_contract_successor, compile_migration_source,
 };
@@ -49,8 +46,8 @@ use riffdb_storage_api::{
     StoredContractBundleV1, StoredDurableEventV1, StoredEntityRecordV1, StoredEventPolicyAnchorV1,
     StoredIndexEntryV2, StoredOutcomeV1, StoredPendingAdmissionV1, StoredProvenanceRecordV1,
     StoredReadDependenciesV1, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
-    command_write_set_upper_bound_v1, derive_event_hash_v2,
+    StructuralEvidencePage, StructuralEvidenceSession, command_write_set_upper_bound_v1,
+    derive_event_hash_v2,
 };
 use riffdb_storage_redb::{
     OnlineRetentionHold, OnlineRetentionStep, RedbCommitProfile, RedbContractMigrationStage,
@@ -322,16 +319,12 @@ fn open_operational_standard(path: &Path, expected_db: DatabaseId) -> RedbOperat
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog_outcome, historical_end) = validate_catalog_history(&mut session)
+    let (_catalog_outcome, historical_end) = validate_catalog_history(&mut session)
         .expect("validate catalog history")
         .into_parts();
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural_end, historical_end)
-        .expect("finish structural open")
-    else {
-        panic!("expected clean structural open");
-    };
+        .expect("finish structural open");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -2113,12 +2106,7 @@ fn startup_catalog_history(path: &Path) -> Result<(), riffdb_catalog::CatalogErr
         cursor = next;
     }
     validate_catalog_history(&mut session)
-        .map(|validation| {
-            assert!(matches!(
-                validation.outcome(),
-                CatalogHistoryOutcome::Ready(_)
-            ));
-        })
+        .map(drop)
         .map_err(|error| error.kind())
 }
 

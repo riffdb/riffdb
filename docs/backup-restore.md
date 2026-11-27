@@ -669,11 +669,9 @@ startup open; copied clean or checkpoint state cannot replace that proof. Eligib
 property of the complete stopped database, journal, format marker, maintenance
 state, and retained roots, not of certificate bytes alone. A complete stopped
 lifecycle-unit copy preserves eligibility; a bare database-file copy does not
-and takes complete validation. Registry migration, an incompatible internal
-format, maintenance replacement, retention hold or prune, and
-history-incarnation rotation likewise invalidate or fail closed. A backup-bound
-compatible marker-only format upgrade preserves an otherwise unchanged
-lifecycle unit. An offline integrity scrub deliberately preserves the bytes but
+and takes complete validation. Another release's registry or internal format
+is refused; maintenance replacement, retention hold or prune, and
+history-incarnation rotation invalidate or fail closed. An offline integrity scrub deliberately preserves the bytes but
 does not consume, refresh, or replace them.
 
 A destructive restore removes every observation created after the restored

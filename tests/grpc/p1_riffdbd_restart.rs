@@ -22,10 +22,7 @@ use riffdb_auth::bootstrap_secret::{
     BootstrapCredential as RetainedBootstrapCredential, SystemEntropy,
     generate_bootstrap_credential, load_bootstrap_credential_file,
 };
-use riffdb_catalog::{
-    CatalogHistoryOutcome, ValidatedContractBundle, ValidatedReactiveModule,
-    validate_catalog_history,
-};
+use riffdb_catalog::{ValidatedContractBundle, ValidatedReactiveModule, validate_catalog_history};
 use riffdb_client_rust::generated::GeneratedCommand;
 use riffdb_client_rust::generated::legal_spend::{
     AllocateBudget, AllocateBudgetOutcome, Amount, CONTRACT_LINEAGE, CONTRACT_VERSION,
@@ -48,16 +45,16 @@ use riffdb_storage_api::{
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     StartupValidationInputs, StorageScanLimit, StoredAdministrationAuditRecordV1,
     StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession, StructuralOpenOutcome,
+    StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
     RedbDormantPorts, RedbOfflineRetention, RedbOperationalPorts, RedbStore,
     downgrade_all_index_rows_to_v1_fixture, read_validated_prefix_checkpoint_bytes_fixture,
 };
 use riffdb_types::{
-    AdministrationSequence, AggregateTypeId, DecimalSpec, DigestKeyId, EntityKey, EntityKeyBuilder,
-    EntityTypeId, IndexEntryKeyBuilder, IndexId, PartitionKeyBuilder, ReactiveModuleHash,
-    ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceOperationV1, Timestamp,
+    AdministrationSequence, AggregateTypeId, DecimalSpec, DigestKeyId, EntityKeyBuilder,
+    EntityTypeId, PartitionKeyBuilder, ReactiveModuleHash, ServiceAuditLinkV1, ServiceAuditPhaseV1,
+    ServiceOperationV1, Timestamp,
 };
 use tokio::time::timeout;
 use tonic::transport::Endpoint;
@@ -415,8 +412,13 @@ async fn real_riffdbd_restart_preserves_budget_and_bootstrap_replay() -> TestRes
     Ok(())
 }
 
+/// Before 1.0 no open migrates an index row (`ADR-0399` decision 1): a store
+/// holding a V1 secondary-index row never reaches readiness, the daemon exits
+/// with the typed `RDB-FORMAT-0101` refusal, and every later start refuses
+/// the same way.
+// req: STO-022
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_riffdbd_migrates_v1_index_before_public_readiness() -> TestResult<()> {
+async fn real_riffdbd_refuses_a_v1_index_row_before_public_readiness() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
     let database_path = temporary.path().join("riffdb.redb");
     let capability_keys_path = temporary.path().join("capability.keys");
@@ -524,40 +526,39 @@ async fn real_riffdbd_migrates_v1_index_before_public_readiness() -> TestResult<
         "the stopped indexed workload must contain exactly one canonical V2 row"
     );
 
-    let mut migrated_process = ServerProcess::spawn(
-        &database_path,
-        &capability_keys_path,
-        &idempotency_keys_path,
-    )?;
-    let migrated_address = migrated_process.wait_for_ready_address()?;
-    let mut migrated_client = connect(migrated_address).await?;
-
-    assert_principal_less_liveness(&mut migrated_client).await?;
-    let health = bounded_rpc(
-        "Health after V1 index migration",
-        migrated_client.health(authenticated_health_request()?, &restricted_metadata),
-    )
-    .await?;
-    assert_authoritatively_ready_health(&health, Some(CONTRACT_VERSION), Some(1))?;
-
-    let scan = bounded_rpc(
-        "partition-filtered scan after V1 index migration",
-        migrated_client.scan_index(index_scan_request()?, &restricted_metadata),
-    )
-    .await?;
-    assert_migrated_index_scan(&scan, &entity_key)?;
-
-    let after_migration = found_entity(
-        bounded_rpc(
-            "entity read after V1 index migration",
-            migrated_client.get_entity(entity_request(&entity_key)?, &restricted_metadata),
-        )
-        .await?,
-    )?;
-    assert_eq!(after_migration, before_migration);
-
-    migrated_process.shutdown_cleanly()?;
-    drop(migrated_client);
+    // The refusal repeats on every start: no open migrates or repairs the row.
+    // The storage boundary proves the index bytes themselves are unchanged
+    // (storage_recovery_matrix a_v1_index_row_is_refused_on_every_open_without_mutation).
+    for attempt in ["first", "second"] {
+        let mut refused_process = ServerProcess::spawn(
+            &database_path,
+            &capability_keys_path,
+            &idempotency_keys_path,
+        )?;
+        let status = refused_process.wait_for_exit(PROCESS_START_TIMEOUT)?;
+        assert!(
+            !status.success(),
+            "riffdbd served a store holding a V1 index row on the {attempt} start"
+        );
+        assert!(
+            refused_process.wait_for_ready_address().is_err(),
+            "riffdbd reported readiness before refusing on the {attempt} start"
+        );
+        let lines = refused_process.stderr_lines();
+        let failure = lines
+            .iter()
+            .find(|line| line.contains("RDB-LOG-0004"))
+            .unwrap_or_else(|| panic!("no failure event: {lines:?}"));
+        assert!(
+            failure.contains("RDB-FORMAT-0101: unsupported_format")
+                && failure.contains("action=create_new_database"),
+            "the V1 index refusal is not the typed unsupported-format refusal: {failure}"
+        );
+        assert!(
+            !failure.contains(temporary.path().to_string_lossy().as_ref()),
+            "the refusal names the data directory: {failure}"
+        );
+    }
     Ok(())
 }
 
@@ -3326,12 +3327,7 @@ fn open_operational_offline(database_path: &Path) -> RedbOperationalPorts {
     let opened = session
         .finish(structural_end, historical_end)
         .expect("finish structural evidence");
-    let CatalogHistoryOutcome::Ready(_) = history else {
-        panic!("stopped daemon database must not require catalog migration");
-    };
-    let StructuralOpenOutcome::Clean(opened) = opened else {
-        panic!("stopped daemon database must not require index migration");
-    };
+    let _ = history;
     let (_, _, _, dormant): (_, _, _, RedbDormantPorts) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -3584,72 +3580,6 @@ fn budget_partition_key() -> TestResult<Vec<u8>> {
     let mut key = PartitionKeyBuilder::new(aggregate);
     key.push_uuid(&ORGANIZATION_ID)?;
     Ok(key.finish()?.into_bytes())
-}
-
-fn index_scan_request() -> TestResult<v1::ScanIndexRequest> {
-    Ok(v1::ScanIndexRequest {
-        request_id: fresh_request_id_bytes()?,
-        contract: Some(v1::ContractSelection {
-            selection: Some(v1::contract_selection::Selection::Active(v1::Unit {})),
-        }),
-        index_id: 1,
-        leading_components: vec![v1::Value {
-            kind: Some(v1::value::Kind::I64Value(FISCAL_YEAR)),
-        }],
-        fields: Some(v1::FieldSelection {
-            field_ids: Vec::new(),
-        }),
-        page: Some(v1::PageRequest {
-            limit: Some(10),
-            cursor: None,
-        }),
-    })
-}
-
-fn assert_migrated_index_scan(
-    response: &v1::ScanIndexResponse,
-    entity_key: &[u8],
-) -> TestResult<()> {
-    let page = response
-        .page
-        .as_ref()
-        .ok_or_else(|| test_failure("migrated index scan omitted its page"))?;
-    if page.items.len() != 1 || page.next_cursor.is_some() {
-        return Err(test_failure(
-            "migrated index scan did not return one exact-end row",
-        ));
-    }
-    let Some(v1::index_scan_fence::Position::AppliedEpoch(1)) = page
-        .observed_fence
-        .as_ref()
-        .and_then(|fence| fence.position.as_ref())
-    else {
-        return Err(test_failure(
-            "migrated index scan did not retain its authoritative epoch",
-        ));
-    };
-
-    let entity_key = EntityKey::from_bytes(entity_key.to_vec())?;
-    let mut expected_key = IndexEntryKeyBuilder::new(IndexId::new(1).expect("index ID"));
-    expected_key.push_i64(FISCAL_YEAR)?;
-    let expected_key = expected_key.finish(entity_key)?;
-    let row = &page.items[0];
-    if row.index_entry_key != expected_key.as_bytes() {
-        return Err(test_failure(
-            "migrated index scan returned the wrong physical row",
-        ));
-    }
-
-    let values = row
-        .values
-        .as_ref()
-        .ok_or_else(|| test_failure("migrated index row omitted selected values"))?;
-    if !values.fields.is_empty() {
-        return Err(test_failure(
-            "grammar-v1 migrated index row returned nonempty covered values",
-        ));
-    }
-    Ok(())
 }
 
 fn bearer_credential(credential: &RetainedBootstrapCredential) -> TestResult<BearerCredential> {

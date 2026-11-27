@@ -31,7 +31,7 @@ use riffdb_storage_api::{
     ReplicationSourceHoldKindV1 as HoldKind, ReplicationSourceHoldV1 as Hold,
     StartupValidationInputs, StorageError, StorageErrorKind, StoredPrimaryFenceAdministrationV1,
     StoredPromotionAdministrationV1, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+    StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, Audience, CapabilityGrantV1, CapabilityId,
@@ -125,10 +125,7 @@ fn validated_ports(store: crate::RedbStore) -> Result<crate::RedbOperationalPort
         }
     };
     let historical_end = session.ready_catalog_history_fixture()?;
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural_end, historical_end)?
-    else {
-        return Err(invalid());
-    };
+    let opened = session.finish(structural_end, historical_end)?;
     let (_, _, _, dormant) = opened.into_parts();
     dormant.into_operational_after_catalog_validation()
 }

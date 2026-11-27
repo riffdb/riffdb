@@ -3175,12 +3175,9 @@ extent_profile = "compact"
         let (_, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)
             .expect("validate catalog history")
             .into_parts();
-        let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = session
+        let opened = session
             .finish(structural_end, historical_end)
-            .expect("finish reopened startup evidence")
-        else {
-            panic!("expected clean reopen of mixed gRPC + REST audit store");
-        };
+            .expect("finish reopened startup evidence");
         let (_, _, _, dormant) = opened.into_parts();
         let ports = dormant
             .into_operational_after_catalog_validation()

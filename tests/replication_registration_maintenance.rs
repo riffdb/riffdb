@@ -32,11 +32,8 @@ fn open_registered(store: RedbStore) -> RedbOperationalPorts {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, historical).unwrap() else {
-        panic!("current fixture needs no migration");
-    };
+    let (_catalog, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
+    let opened = session.finish(end, historical).unwrap();
     let ports = opened
         .into_parts()
         .3
@@ -95,10 +92,8 @@ fn register(ports: &RedbOperationalPorts, capability: &StoredCapabilityRecordV1,
 fn configured_expiry_persists_health_first_and_budget_alone_never_releases_retention() {
     for expiry in [false, true] {
         let path = TestDatabasePath::new("registration-maintenance");
-        let (mut ports, capability) = prepare_protected_command_database(
-            &path.0,
-            RedbTestController::observe_index_migration(),
-        );
+        let (mut ports, capability) =
+            prepare_protected_command_database(&path.0, RedbTestController::observing());
         register(&ports, &capability, expiry);
         let now = Timestamp::new(1_700_000_020, 0).unwrap();
         assert_eq!(
@@ -176,7 +171,7 @@ fn configured_expiry_persists_health_first_and_budget_alone_never_releases_reten
 fn voter_filtered_progress_counts_degraded_followers_over_the_voter_population() {
     let path = TestDatabasePath::new("registration-voter-population");
     let (mut ports, capability) =
-        prepare_protected_command_database(&path.0, RedbTestController::observe_index_migration());
+        prepare_protected_command_database(&path.0, RedbTestController::observing());
     // Registration 0x76 has a one-commit budget; one command exhausts it.
     register(&ports, &capability, false);
     let fixture = command_fixture_at(1);
@@ -228,10 +223,8 @@ fn policy_health_and_expiry_crashes_preserve_atomic_evidence_and_retention() {
     for expiry_step in [false, true] {
         for committed in [false, true] {
             let path = TestDatabasePath::new("registration-maintenance-crash");
-            let (mut ports, capability) = prepare_protected_command_database(
-                &path.0,
-                RedbTestController::observe_index_migration(),
-            );
+            let (mut ports, capability) =
+                prepare_protected_command_database(&path.0, RedbTestController::observing());
             register(&ports, &capability, true);
             let fixture = command_fixture_at(1);
             commit_command_fixture(&ports, &fixture);
@@ -313,7 +306,7 @@ fn policy_health_and_expiry_crashes_preserve_atomic_evidence_and_retention() {
 fn caught_up_registration_remains_degraded_at_expiry_before_audited_release() {
     let path = TestDatabasePath::new("caught-up-registration-expiry");
     let (mut ports, capability) =
-        prepare_protected_command_database(&path.0, RedbTestController::observe_index_migration());
+        prepare_protected_command_database(&path.0, RedbTestController::observing());
     register(&ports, &capability, true);
     let attached = attach_follower(&ports, &path.0.with_extension("bootstrap"), 0x76);
     let fixture = command_fixture_at(1);

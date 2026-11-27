@@ -19,16 +19,12 @@ fn open_bounded_dirty(path: &std::path::Path) -> crate::RedbOperationalPorts {
         "expected bounded dirty startup path"
     );
     let structural = finish_structural(&mut session);
-    let (catalog, historical) = validate_catalog_history(&mut session)
+    let (_catalog, historical) = validate_catalog_history(&mut session)
         .expect("validate catalog history")
         .into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural, historical)
-        .expect("finish bounded startup")
-    else {
-        panic!("bounded startup must produce clean structural outcome");
-    };
+        .expect("finish bounded startup");
     let (_, _, _, dormant) = opened.into_parts();
     dormant
         .into_operational_after_catalog_validation()
@@ -52,10 +48,7 @@ fn checkpoint_locator_snapshot_fold_publishes_complete_at_startup() {
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("fresh initialization must validate");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     super::native_source_command_fixture::activate(&mut ports).unwrap();
@@ -166,10 +159,7 @@ fn corrupt_or_mismatched_locator_snapshot_falls_back_to_segment_rebuild() {
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("fresh initialization must validate");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     super::native_source_command_fixture::activate(&mut ports).unwrap();

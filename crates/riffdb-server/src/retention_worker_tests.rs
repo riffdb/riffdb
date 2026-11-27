@@ -617,12 +617,9 @@ fn open_ports(path: &std::path::Path) -> RedbOperationalPorts {
     let (_, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)
         .expect("catalog history")
         .into_parts();
-    let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural_end, historical_end)
-        .expect("finish scratch evidence")
-    else {
-        panic!("scratch source must open cleanly");
-    };
+        .expect("finish scratch evidence");
     let (_, _, _, dormant) = opened.into_parts();
     dormant
         .into_operational_after_catalog_validation()

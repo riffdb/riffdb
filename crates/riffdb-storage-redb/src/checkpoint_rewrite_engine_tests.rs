@@ -305,7 +305,7 @@ fn file_backend_wrappers_exclude_another_process_and_release_ownership() {
                 crate::RedbStore::open_with_external_kill_barrier(
                     &path,
                     crate::RedbCommitProfile::Hardened,
-                    crate::RedbTestController::observe_index_migration(),
+                    crate::RedbTestController::observing(),
                 )
                 .unwrap()
             }

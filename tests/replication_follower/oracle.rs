@@ -1,6 +1,6 @@
 //! Full validation and independent byte-model comparison at the follower's pin.
 use super::support::{now, open_primary};
-use riffdb_catalog::{CatalogHistoryOutcome, validate_catalog_history};
+use riffdb_catalog::validate_catalog_history;
 use riffdb_storage_api::*;
 use riffdb_storage_redb::{RedbFollowerApplier, RedbFollowerStore};
 use riffdb_testkit::model::AuthoritativeNamespaceModel;
@@ -43,11 +43,8 @@ pub(super) fn follower(path: &Path) -> RedbFollowerApplier {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (history, history_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    assert!(matches!(history, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, history_end).unwrap() else {
-        panic!("follower startup was not clean")
-    };
+    let (_history, history_end) = validate_catalog_history(&mut session).unwrap().into_parts();
+    let opened = session.finish(end, history_end).unwrap();
     opened
         .into_parts()
         .3

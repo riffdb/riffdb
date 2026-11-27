@@ -26,10 +26,7 @@ pub(super) fn fixture() -> (
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("genuine same-owner Fresh must validate before readiness");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     super::native_source_command_fixture::activate(&mut ports).unwrap();

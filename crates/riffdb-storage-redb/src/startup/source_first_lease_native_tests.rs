@@ -9,10 +9,7 @@ fn complete_reopen(root: &crate::test_path::ScopedDirectory) -> crate::RedbOpera
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("actual cold Source fixture must complete normal startup");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     dormant.into_operational_after_catalog_validation().unwrap()
 }
@@ -199,10 +196,7 @@ fn runtime_source_fixture_for_stale_current() -> (
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("genuine runtime Source fixture must validate before readiness");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     let active =

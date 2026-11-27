@@ -192,10 +192,7 @@ fn fixture_with_public_scrub_control(
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = startup.finish(structural, historical).unwrap()
-    else {
-        panic!("actual Fresh initialization must validate")
-    };
+    let opened = startup.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     native_source_command_fixture::activate_source_projection(&mut ports).unwrap();

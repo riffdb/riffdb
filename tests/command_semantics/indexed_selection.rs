@@ -427,7 +427,7 @@ fn concurrent_selection_has_bounded_work_in_shared_and_independent_pools() {
                     |_, _| {},
                 );
                 seed(&database, population, independent);
-                let controller = RedbTestController::observe_index_migration();
+                let controller = RedbTestController::observing();
                 let ports = database.open_with_controller(controller.clone());
                 ports
                     .wait_for_exact_locator_fixture_completion()

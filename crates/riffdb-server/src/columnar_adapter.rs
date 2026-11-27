@@ -2543,8 +2543,8 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use riffdb_catalog::{
-        ActiveCatalogSnapshot as CatalogSnapshotReadback, CatalogHistoryOutcome,
-        ValidatedContractBundle, validate_catalog_history,
+        ActiveCatalogSnapshot as CatalogSnapshotReadback, ValidatedContractBundle,
+        validate_catalog_history,
     };
     use riffdb_columnar::{
         AggregateOp, AggregateValue, ColumnarQueryRequest, ColumnarSnapshot, ColumnarTestBoundary,
@@ -2562,7 +2562,7 @@ pub(crate) mod tests {
         StoredColumnarProjectionGenerationV1, StoredCommitRecordV1, StoredEntityRecordV1,
         StoredOutcomeV1, StoredProvenanceRecordV1, StoredReadDependenciesV1,
         StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-        StructuralEvidenceSession, StructuralOpenOutcome,
+        StructuralEvidenceSession,
     };
     use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore};
     use riffdb_types::{
@@ -2678,12 +2678,6 @@ contract VectorBoard version 1 {
         let opened = session
             .finish(structural_end, historical_end)
             .expect("finish structural validation");
-        let CatalogHistoryOutcome::Ready(history) = history else {
-            panic!("fresh adapter store cannot require migration");
-        };
-        let StructuralOpenOutcome::Clean(opened) = opened else {
-            panic!("fresh adapter store cannot expose a migration port");
-        };
         assert!(history.matches(opened.database_id(), opened.open_session_id()));
         let (_, _, _, dormant): (_, _, _, RedbDormantPorts) = opened.into_parts();
         dormant

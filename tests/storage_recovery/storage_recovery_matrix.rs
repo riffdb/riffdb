@@ -11,10 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
 };
-use riffdb_catalog::{
-    CatalogHistoryOutcome, CatalogIndexMigrationContext, CatalogIndexMigrationDriveError,
-    CatalogIndexMigrationDriver, ValidatedContractBundle, validate_catalog_history,
-};
+use riffdb_catalog::{ValidatedCatalogHistory, ValidatedContractBundle, validate_catalog_history};
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_storage_api::{
     AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
@@ -49,8 +46,7 @@ use riffdb_storage_api::{
     ExecutionFailureAwaitingDecision, ExecutionFailureTransitionPort,
     ExecutionFailureTransitionRequestV1, ExpectedEntityState, IdempotencyIdentity,
     IdempotencyKeyDigest, IdempotencyLookupCandidatesV1, IndexEntryMutationV1, IndexEpochAdvanceV1,
-    IndexEpochPosition, IndexRangeTarget, MAX_INDEX_MIGRATION_PAGE_BYTES,
-    MAX_INDEX_MIGRATION_PAGE_ENTRIES, NonEmptyCommandBatch, OpenSessionId, OutboxClaimV1,
+    IndexEpochPosition, IndexRangeTarget, NonEmptyCommandBatch, OpenSessionId, OutboxClaimV1,
     OutboxDestinationIdV1, OutboxPageLimit, OutboxRepository, OutboxStatusObservationV1,
     OutboxStatusReadResultV1, OutboxTransitionResultV1, PartitionEventRouteReader,
     PartitionIndexTarget, PartitionScopeV1, PendingOutboxScanV1, PreEvaluationCommitContext,
@@ -63,27 +59,26 @@ use riffdb_storage_api::{
     StoredOutcomeV1, StoredPendingAdmissionV1, StoredProvenanceRecordV1, StoredReadDependenciesV1,
     StoredServiceAuditRecordV1, StructuralEvidenceCursor, StructuralEvidenceOpen,
     StructuralEvidencePage, StructuralEvidenceSession, StructuralFinding, StructuralFindingCode,
-    StructuralFindingScope, StructuralOpenOutcome, StructurallyOpened,
-    ValidatedPrefixEntityTransitionCounts, command_write_set_upper_bound_v1, decode_index_entry_v1,
-    decode_index_entry_v2, decode_index_migration_row, derive_event_hash_v1,
-    encode_administration_sequence_allocator_v1, encode_index_entry_v1_fixture,
-    encode_index_entry_v2, encode_service_audit_record_v2,
+    StructuralFindingScope, StructurallyOpened, ValidatedPrefixEntityTransitionCounts,
+    command_write_set_upper_bound_v1, decode_index_entry_v1, decode_index_entry_v2,
+    derive_event_hash_v1, encode_administration_sequence_allocator_v1,
+    encode_index_entry_v1_fixture, encode_index_entry_v2, encode_service_audit_record_v2,
 };
 use riffdb_storage_redb::{
     ProtectedEventConsumerLeaseV1, ProtectedEventConsumerResolutionV1, RedbCommitProfile,
-    RedbDormantPorts, RedbDurabilityEpoch, RedbOperationalPorts, RedbStartupIndexMigrationPort,
-    RedbStore, RedbTestController, RedbTestOperation,
+    RedbDormantPorts, RedbDurabilityEpoch, RedbOperationalPorts, RedbStore, RedbTestController,
+    RedbTestOperation,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, AggregateTypeId, Audience, CanonicalInputHash,
     CanonicalRecord, CanonicalValue, CapabilityId, CapabilityTokenDigest, CommitSequence,
     DatabaseId, DigestKeyId, EntityKeyBuilder, EntityTypeId, EntityVersion, Environment,
     EventConsumerName, EventId, EventLeaseToken, EventTypeId, ExecutionFailureCode, FieldId,
-    IndexEntryKey, IndexEntryKeyBuilder, IndexId, LogicalTime, MAX_CANONICAL_DOCUMENT_BYTES,
-    OutcomeId, PartitionKeyBuilder, PartitionKeyHash, ProvenanceId, QueryParameterHash,
-    ReactiveModuleHash, ReactiveOperationName, RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1,
-    ServiceAuditTargetV1, ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1,
-    TenantId, TenantScope, Timestamp, hash_partition_key,
+    IndexEntryKey, IndexEntryKeyBuilder, IndexId, LogicalTime, OutcomeId, PartitionKeyBuilder,
+    PartitionKeyHash, ProvenanceId, QueryParameterHash, ReactiveModuleHash, ReactiveOperationName,
+    RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1, ServiceAuditTargetV1,
+    ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1, TenantId, TenantScope,
+    Timestamp, hash_partition_key,
 };
 
 const CHILD_MODE: &str = "RIFFDB_STORAGE_RECOVERY_CHILD_MODE";
@@ -107,7 +102,6 @@ mod retained_extents;
 mod v3_command_attribution;
 #[path = "v3_command_receipts.rs"]
 mod v3_command_receipts;
-mod v3_migration_receipts;
 
 const CHILD_PATH: &str = "RIFFDB_STORAGE_RECOVERY_CHILD_PATH";
 const CHILD_COMMIT_PROFILE: &str = "RIFFDB_STORAGE_RECOVERY_CHILD_COMMIT_PROFILE";
@@ -538,8 +532,8 @@ fn complete_startup_pass(
     store: RedbStore,
 ) -> (
     OpenSessionId,
-    CatalogHistoryOutcome,
-    StructuralOpenOutcome<RedbDormantPorts, RedbStartupIndexMigrationPort>,
+    ValidatedCatalogHistory,
+    StructurallyOpened<RedbDormantPorts>,
 ) {
     let digest_key = DigestKeyId::new(1).expect("digest key ID");
     let inputs = StartupValidationInputs::new(
@@ -583,14 +577,8 @@ fn complete_startup_pass(
 }
 
 fn complete_structural_open(store: RedbStore) -> StructurallyOpened<RedbDormantPorts> {
-    let (_, catalog_outcome, outcome) = complete_startup_pass(store);
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    let opened = match outcome {
-        StructuralOpenOutcome::Clean(opened) => opened,
-        StructuralOpenOutcome::MigrationRequired(_) => {
-            panic!("V2 recovery fixture must not require index migration")
-        }
-    };
+    let (_, _catalog_outcome, outcome) = complete_startup_pass(store);
+    let opened = outcome;
     assert_eq!(opened.database_id(), database_id());
     opened
 }
@@ -1737,40 +1725,6 @@ fn bundle_index_binding(
     )
 }
 
-fn migration_index_entry(entity_value: u64, partition_value: u64) -> StoredIndexEntryV2 {
-    migration_index_entry_with_covered_values(entity_value, partition_value, record(entity_value))
-}
-
-fn migration_index_entry_with_covered_values(
-    entity_value: u64,
-    partition_value: u64,
-    covered_values: CanonicalRecord,
-) -> StoredIndexEntryV2 {
-    let mut entity_key = EntityKeyBuilder::new(EntityTypeId::new(1).expect("entity type ID"));
-    entity_key
-        .push_u64(entity_value)
-        .expect("entity key component");
-    let entity_key = entity_key.finish().expect("entity key");
-    let mut index_key = IndexEntryKeyBuilder::new(IndexId::new(1).expect("index ID"));
-    index_key.push_u64(10).expect("index component");
-    let index_key = index_key.finish(entity_key).expect("index entry key");
-    let mut partition = PartitionKeyBuilder::new(AggregateTypeId::new(1).expect("aggregate"));
-    partition
-        .push_u64(partition_value)
-        .expect("partition component");
-    StoredIndexEntryV2::new(
-        index_key,
-        bundle_index_binding(
-            validated_contract_bundle(),
-            EntityTypeId::new(1).expect("entity type ID"),
-            IndexId::new(1).expect("index ID"),
-        ),
-        covered_values,
-        partition.finish().expect("partition key"),
-    )
-    .expect("migration V2 row")
-}
-
 fn legacy_index_entry(current: &StoredIndexEntryV2) -> StoredIndexEntryV1 {
     StoredIndexEntryV1::new(
         current.key().clone(),
@@ -1889,33 +1843,6 @@ fn read_migration_control_state(path: &Path) -> MigrationControlState {
         metadata,
         receipts,
     }
-}
-
-#[derive(Debug, Default, Eq, PartialEq)]
-struct MigrationObservation {
-    v1_rewrites: usize,
-    v2_confirms: usize,
-    pages: usize,
-}
-
-fn drive_index_migration(
-    port: RedbStartupIndexMigrationPort,
-    context: CatalogIndexMigrationContext,
-    controller: &RedbTestController,
-) -> (RedbStore, MigrationObservation) {
-    let store = CatalogIndexMigrationDriver::new(context, port)
-        .expect("bind same-session catalog migration")
-        .run()
-        .expect("drive catalog-owned migration");
-    let (pages, v1_rewrites, v2_confirms) = controller.index_migration_observation();
-    (
-        store,
-        MigrationObservation {
-            v1_rewrites,
-            v2_confirms,
-            pages,
-        },
-    )
 }
 
 fn assert_precommit_command_state(ports: &RedbOperationalPorts, fixture: &CommandFixture) {
@@ -2231,12 +2158,6 @@ fn process_recovery_child() {
         "after-command-epoch-tail" => {
             RedbTestController::abort_after_commit(RedbTestOperation::CommandEpochTail)
         }
-        "before-index-migration-batch-commit" => {
-            RedbTestController::abort_before_commit(RedbTestOperation::IndexMigrationBatch)
-        }
-        "after-index-migration-batch-commit" => {
-            RedbTestController::abort_after_commit(RedbTestOperation::IndexMigrationBatch)
-        }
         "before-validated-prefix-checkpoint-commit" => {
             RedbTestController::abort_before_commit(RedbTestOperation::ValidatedPrefixCheckpoint)
         }
@@ -2344,16 +2265,6 @@ fn process_recovery_child() {
                 .expect("begin child durability epoch");
             let epoch = apply_unpublished_command_fixture(epoch, &command_fixture());
             let _ = DeferredCommandEpoch::fence(epoch);
-        }
-        "before-index-migration-batch-commit" | "after-index-migration-batch-commit" => {
-            let (_, catalog_outcome, outcome) = complete_startup_pass(store);
-            let CatalogHistoryOutcome::MigrationRequired(context) = catalog_outcome else {
-                panic!("migration failpoint child requires catalog migration context");
-            };
-            let StructuralOpenOutcome::MigrationRequired(port) = outcome else {
-                panic!("migration failpoint child requires one V1 index row");
-            };
-            let _ = drive_index_migration(port, context, &controller);
         }
         "before-validated-prefix-checkpoint-commit"
         | "after-validated-prefix-checkpoint-commit" => {
@@ -2725,7 +2636,7 @@ fn cold_fresh_database_publications_complete_without_history_scans() {
     let prepared = open_operational(RedbStore::open(&path.0).expect("validate fresh database"));
     let _clean = prepared.complete_graceful_close();
     drop(prepared);
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let ports = open_operational(
         RedbStore::open_with_test_controller(&path.0, controller.clone())
             .expect("reopen fresh database"),
@@ -2856,7 +2767,7 @@ fn protected_event_admission(
 #[test]
 fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_coverage() {
     let path = TestDatabasePath::new("fresh-locator-protected-consumer-lanes");
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let (mut ports, capability) = prepare_protected_command_database(&path.0, controller.clone());
 
     let command = two_phase_command_fixture_at(1);
@@ -2998,7 +2909,7 @@ fn every_protected_consumer_mutation_path_preserves_armed_public_and_private_cov
 #[test]
 fn fresh_consumer_empty_prefix_pull_advances_checkpoint_without_integrity_error() {
     let path = TestDatabasePath::new("fresh-consumer-empty-prefix-pull");
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let (mut ports, capability) = prepare_protected_command_database(&path.0, controller);
 
     let command = two_phase_command_fixture_at(1);
@@ -3589,15 +3500,17 @@ fn hardened_profile_rejects_deferred_command_epochs() {
     );
 }
 
-#[test]
 // req: STO-022
-fn all_v1_index_rows_migrate_exactly_and_require_a_fresh_clean_pass() {
-    let path = TestDatabasePath::new("all-v1-index-migration");
+/// ADR-0399: before 1.0 no index row is migrated at open. A store holding a
+/// legacy V1 index row is refused with the typed incompatible-format error on
+/// every open, and the refusal changes no byte, so retrying is idempotent.
+#[test]
+fn a_v1_index_row_is_refused_on_every_open_without_mutation() {
+    let path = TestDatabasePath::new("v1-index-refusal");
     let (_, current) = prepare_committed_command_database(&path.0);
     let current_envelope = encode_index_entry_v2(&current).expect("encode current V2 row");
-    let legacy = legacy_index_entry(&current);
-    let legacy_envelope =
-        encode_index_entry_v1_fixture(&legacy).expect("encode legacy V1 fixture row");
+    let legacy_envelope = encode_index_entry_v1_fixture(&legacy_index_entry(&current))
+        .expect("encode legacy V1 fixture row");
     let previous = write_raw_index_entries(
         &path.0,
         &[(current.key().clone(), legacy_envelope.as_bytes().to_vec())],
@@ -3607,484 +3520,54 @@ fn all_v1_index_rows_migrate_exactly_and_require_a_fresh_clean_pass() {
         vec![Some(current_envelope.as_bytes().to_vec())],
         "the test must replace the normal V2 row with exact canonical V1 bytes"
     );
-
-    let controller = RedbTestController::observe_index_migration();
-    let (first_session, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open_with_test_controller(&path.0, controller.clone())
-            .expect("open all-V1 migration fixture"),
-    );
-    let CatalogHistoryOutcome::MigrationRequired(context) = catalog_outcome else {
-        panic!("a complete all-V1 catalog pass must require migration");
-    };
-    let StructuralOpenOutcome::MigrationRequired(port) = outcome else {
-        panic!("a complete all-V1 startup pass must require migration");
-    };
-    assert_eq!(context.database_id(), database_id());
-    assert_eq!(context.open_session_id(), first_session);
-    let (store, observation) = drive_index_migration(port, context, &controller);
-    assert_eq!(
-        observation,
-        MigrationObservation {
-            v1_rewrites: 1,
-            v2_confirms: 0,
-            pages: 1,
-        }
-    );
-
-    let (fresh_session, catalog_outcome, outcome) = complete_startup_pass(store);
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    assert_ne!(
-        fresh_session, first_session,
-        "post-migration validation must use a fresh OpenSessionId"
-    );
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("the complete post-migration pass must be V2-only and clean");
-    };
-    drop(opened);
-
-    let rows = read_raw_index_entries(&path.0);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, current.key().as_bytes());
-    assert_eq!(rows[0].1, current_envelope.as_bytes());
-    assert_eq!(
-        decode_index_entry_v2(&rows[0].1)
-            .expect("migrated V2 row decodes")
-            .value(),
-        &current
-    );
-    assert!(
-        decode_index_entry_v1(&rows[0].1).is_err(),
-        "successful migration must leave no V1 row"
-    );
-}
-
-fn commit_migration_entities(path: &Path, entity_values: &[u64]) {
-    let ports = open_operational_completed_fixture(
-        RedbStore::open_with_commit_profile(path, RedbCommitProfile::Standard)
-            .expect("reopen migration fixture database"),
-    );
-    let fixtures: Vec<CommandFixture> = entity_values
-        .iter()
-        .enumerate()
-        .map(|(offset, &entity_value)| {
-            let ordinal = 2 + u64::try_from(offset).expect("bounded migration entity count");
-            let target_ordinal = entity_value
-                .checked_sub(6)
-                .expect("migration entity value >= 7");
-            build_command_fixture_with_value(
-                ordinal,
-                target_ordinal,
-                None,
-                AdmissionShape::VacantTerminal,
-                false,
-                Some(10),
-            )
-        })
-        .collect();
-    for chunk in fixtures.chunks(64) {
-        commit_command_group(&ports, chunk);
-    }
-    drop(ports);
-}
-
-#[test]
-fn mixed_index_rows_rewrite_v1_and_confirm_v2_without_changing_its_bytes() {
-    let path = TestDatabasePath::new("mixed-index-migration");
-    let (_, first) = prepare_committed_command_database(&path.0);
-    commit_migration_entities(&path.0, &[8]);
-    let second = migration_index_entry(8, 8);
-    assert!(first.key().as_bytes() < second.key().as_bytes());
-
-    let first_v2_envelope = encode_index_entry_v2(&first).expect("encode first V2 row");
-    let first_v1_envelope = encode_index_entry_v1_fixture(&legacy_index_entry(&first))
-        .expect("encode first legacy row");
-    let second_v2_envelope = encode_index_entry_v2(&second).expect("encode second V2 row");
-    let previous = write_raw_index_entries(
-        &path.0,
-        &[
-            (first.key().clone(), first_v1_envelope.as_bytes().to_vec()),
-            (second.key().clone(), second_v2_envelope.as_bytes().to_vec()),
-        ],
-    );
-    assert_eq!(previous[0], Some(first_v2_envelope.as_bytes().to_vec()));
-    assert!(previous[1].is_some());
     let before = read_raw_index_entries(&path.0);
-    assert_eq!(before.len(), 2);
-    assert_eq!(before[1].1, second_v2_envelope.as_bytes());
 
-    let controller = RedbTestController::observe_index_migration();
-    let (first_session, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open_with_test_controller(&path.0, controller.clone())
-            .expect("open mixed migration fixture"),
-    );
-    let CatalogHistoryOutcome::MigrationRequired(context) = catalog_outcome else {
-        panic!("a mixed V1/V2 catalog pass must require migration");
-    };
-    let StructuralOpenOutcome::MigrationRequired(port) = outcome else {
-        panic!("a mixed V1/V2 startup pass must require migration");
-    };
-    let (store, observation) = drive_index_migration(port, context, &controller);
-    assert_eq!(
-        observation,
-        MigrationObservation {
-            v1_rewrites: 1,
-            v2_confirms: 1,
-            pages: 1,
-        }
-    );
-
-    let (fresh_session, catalog_outcome, outcome) = complete_startup_pass(store);
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    assert_ne!(fresh_session, first_session);
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("mixed migration must be followed by one fresh clean pass");
-    };
-    drop(opened);
-
-    let after = read_raw_index_entries(&path.0);
-    assert_eq!(after.len(), 2);
-    assert_eq!(after[0].0, first.key().as_bytes());
-    assert_eq!(after[0].1, first_v2_envelope.as_bytes());
-    assert_eq!(after[1].0, second.key().as_bytes());
-    assert_eq!(
-        after[1].1, before[1].1,
-        "V2Confirm must perform no write and preserve the exact observed envelope"
-    );
-    assert_eq!(
-        decode_index_entry_v2(&after[0].1)
-            .expect("rewritten first row")
-            .value(),
-        &first
-    );
-    assert_eq!(
-        decode_index_entry_v2(&after[1].1)
-            .expect("confirmed second row")
-            .value(),
-        &second
-    );
-    assert!(
-        after
-            .iter()
-            .all(|(_, envelope)| decode_index_entry_v1(envelope).is_err())
-    );
-}
-
-#[test]
-fn redb_migration_splits_501_rows_at_the_exact_backend_count_boundary() {
-    let path = TestDatabasePath::new("migration-count-boundary");
-    let (_, current) = prepare_committed_command_database(&path.0);
-    let extra_values = (8_u64..508).collect::<Vec<_>>();
-    commit_migration_entities(&path.0, &extra_values);
-    let mut rows = Vec::with_capacity(MAX_INDEX_MIGRATION_PAGE_ENTRIES + 1);
-    rows.push(current);
-    rows.extend(
-        extra_values
-            .into_iter()
-            .map(|value| migration_index_entry(value, value)),
-    );
-    assert_eq!(rows.len(), MAX_INDEX_MIGRATION_PAGE_ENTRIES + 1);
-    rows.sort_by(|left, right| left.key().as_bytes().cmp(right.key().as_bytes()));
-
-    let raw_rows = rows
-        .iter()
-        .map(|row| {
-            let envelope = encode_index_entry_v1_fixture(&legacy_index_entry(row))
-                .expect("encode count-boundary V1 row");
-            (row.key().clone(), envelope.as_bytes().to_vec())
-        })
-        .collect::<Vec<_>>();
-    write_raw_index_entries(&path.0, &raw_rows);
-    let controller = RedbTestController::observe_index_migration();
-    let (_, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open_with_test_controller(&path.0, controller.clone())
-            .expect("open count-boundary migration fixture"),
-    );
-    let CatalogHistoryOutcome::MigrationRequired(context) = catalog_outcome else {
-        panic!("501 V1 catalog rows must require migration");
-    };
-    let StructuralOpenOutcome::MigrationRequired(port) = outcome else {
-        panic!("501 V1 rows must require migration");
-    };
-    let (store, observation) = drive_index_migration(port, context, &controller);
-    assert_eq!(observation.pages, 2);
-    assert_eq!(
-        observation.v1_rewrites,
-        MAX_INDEX_MIGRATION_PAGE_ENTRIES + 1
-    );
-    assert_eq!(observation.v2_confirms, 0);
-    let (_, catalog_outcome, outcome) = complete_startup_pass(store);
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    assert!(matches!(outcome, StructuralOpenOutcome::Clean(_)));
-    drop(outcome);
-    assert_eq!(read_raw_index_entries(&path.0).len(), rows.len());
-}
-
-#[test]
-fn redb_migration_stops_on_instruction_bytes_with_evidence_capacity_remaining() {
-    const CANONICAL_RECORD_OVERHEAD: usize = 16;
-    let path = TestDatabasePath::new("migration-instruction-ledger");
-    let (_, current) = prepare_committed_command_database(&path.0);
-    commit_migration_entities(&path.0, &[8]);
-    let covered_values = CanonicalRecord::new(vec![(
-        FieldId::first(),
-        CanonicalValue::bytes(vec![
-            0xa5;
-            MAX_CANONICAL_DOCUMENT_BYTES - CANONICAL_RECORD_OVERHEAD
-        ])
-        .expect("maximum bytes value"),
-    )])
-    .expect("maximum covered values");
-    let first = StoredIndexEntryV2::new(
-        current.key().clone(),
-        current.schema_binding().clone(),
-        covered_values.clone(),
-        current.partition_key().clone(),
-    )
-    .expect("first maximum migration row");
-    let second = migration_index_entry_with_covered_values(8, 8, covered_values);
-    let mut rows = [first, second];
-    rows.sort_by(|left, right| left.key().as_bytes().cmp(right.key().as_bytes()));
-    let raw_rows = rows
-        .iter()
-        .map(|row| {
-            let envelope = encode_index_entry_v1_fixture(&legacy_index_entry(row))
-                .expect("encode maximum V1 row");
-            (row.key().clone(), envelope.as_bytes().to_vec())
-        })
-        .collect::<Vec<_>>();
-    let evidence = raw_rows
-        .iter()
-        .map(|(key, envelope)| {
-            decode_index_migration_row(key, envelope).expect("decode maximum migration evidence")
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        evidence
-            .iter()
-            .map(|row| row.evidence_page_charge())
-            .sum::<usize>()
-            <= MAX_INDEX_MIGRATION_PAGE_BYTES
-    );
-    assert!(
-        evidence
-            .iter()
-            .map(|row| row.instruction_page_charge())
-            .sum::<usize>()
-            > MAX_INDEX_MIGRATION_PAGE_BYTES
-    );
-    assert!(
-        evidence
-            .iter()
-            .all(|row| row.instruction_page_charge() <= MAX_INDEX_MIGRATION_PAGE_BYTES),
-        "each row must fit independently so migration can make progress"
-    );
-    write_raw_index_entries(&path.0, &raw_rows);
-    let controller = RedbTestController::observe_index_migration();
-    let (_, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open_with_test_controller(&path.0, controller.clone())
-            .expect("open instruction-ledger fixture"),
-    );
-    let CatalogHistoryOutcome::MigrationRequired(context) = catalog_outcome else {
-        panic!("maximum V1 catalog rows must require migration");
-    };
-    let StructuralOpenOutcome::MigrationRequired(port) = outcome else {
-        panic!("maximum V1 rows must require migration");
-    };
-    let (store, observation) = drive_index_migration(port, context, &controller);
-    assert_eq!(observation.pages, 2);
-    assert_eq!(observation.v1_rewrites, 2);
-    assert_eq!(observation.v2_confirms, 0);
-    let (_, catalog_outcome, outcome) = complete_startup_pass(store);
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    assert!(matches!(outcome, StructuralOpenOutcome::Clean(_)));
-}
-
-#[test]
-fn redb_driver_rejects_a_port_from_another_migration_session() {
-    let first_path = TestDatabasePath::new("resume-first-session");
-    let (_, first) = prepare_committed_command_database(&first_path.0);
-    let first_legacy =
-        encode_index_entry_v1_fixture(&legacy_index_entry(&first)).expect("encode first V1 row");
-    write_raw_index_entries(
-        &first_path.0,
-        &[(first.key().clone(), first_legacy.as_bytes().to_vec())],
-    );
-    let (_, first_catalog_outcome, first_outcome) = complete_startup_pass(
-        RedbStore::open(&first_path.0).expect("open first migration session"),
-    );
-    let CatalogHistoryOutcome::MigrationRequired(first_context) = first_catalog_outcome else {
-        panic!("first catalog session must require migration");
-    };
-    let StructuralOpenOutcome::MigrationRequired(first_port) = first_outcome else {
-        panic!("first session must require migration");
-    };
-
-    let second_path = TestDatabasePath::new("resume-second-session");
-    let (_, second) = prepare_committed_command_database(&second_path.0);
-    let second_legacy =
-        encode_index_entry_v1_fixture(&legacy_index_entry(&second)).expect("encode second V1 row");
-    write_raw_index_entries(
-        &second_path.0,
-        &[(second.key().clone(), second_legacy.as_bytes().to_vec())],
-    );
-    let (_, second_catalog_outcome, second_outcome) = complete_startup_pass(
-        RedbStore::open(&second_path.0).expect("open second migration session"),
-    );
-    let CatalogHistoryOutcome::MigrationRequired(second_context) = second_catalog_outcome else {
-        panic!("second catalog session must require migration");
-    };
-    let StructuralOpenOutcome::MigrationRequired(second_port) = second_outcome else {
-        panic!("second session must require migration");
-    };
-
-    let error = match CatalogIndexMigrationDriver::new(first_context, second_port) {
-        Ok(_) => panic!("catalog context must reject another session's backend port"),
-        Err(error) => error,
-    };
-    assert!(matches!(error, CatalogIndexMigrationDriveError::Catalog(_)));
-    drop((first_port, second_context));
-    for path in [&first_path.0, &second_path.0] {
+    for attempt in 0..2 {
+        let error = startup_catalog_refusal(
+            RedbStore::open(&path.0).expect("the store itself opens for validation"),
+        );
         assert_eq!(
-            RedbStore::open(path)
-                .expect("dropped migration capability permits reopen")
-                .probe_database_identity()
-                .expect("probe after dropped migration capability"),
-            DatabaseIdentityProbe::Existing(database_id())
+            error.storage_kind(),
+            Some(riffdb_storage_api::StorageErrorKind::IncompatibleFormat),
+            "attempt {attempt}: a V1 index row is another release's format"
+        );
+        assert_eq!(
+            read_raw_index_entries(&path.0),
+            before,
+            "attempt {attempt}: the refusal must not rewrite the index row"
         );
     }
+    assert!(
+        decode_index_entry_v1(&before[0].1).is_ok(),
+        "the refused row stays the exact V1 bytes"
+    );
 }
 
-// req: REP-003, REC-001, STO-012
-#[test]
-fn crash_before_index_migration_batch_restarts_from_v1_without_a_marker() {
-    let path = TestDatabasePath::new("before-index-migration-batch");
-    let (_, current) = prepare_committed_command_database(&path.0);
-    let current_envelope = encode_index_entry_v2(&current).expect("encode current V2 row");
-    let legacy_envelope =
-        encode_index_entry_v1_fixture(&legacy_index_entry(&current)).expect("encode legacy V1 row");
-    assert_eq!(
-        write_raw_index_entries(
-            &path.0,
-            &[(current.key().clone(), legacy_envelope.as_bytes().to_vec(),)],
-        ),
-        vec![Some(current_envelope.as_bytes().to_vec())]
+/// Runs the startup walk through catalog validation and returns its refusal.
+fn startup_catalog_refusal(store: RedbStore) -> riffdb_catalog::CatalogError {
+    let digest_key = DigestKeyId::new(1).expect("digest key ID");
+    let inputs = StartupValidationInputs::new(
+        Timestamp::new(1_700_000_000, 0).expect("startup timestamp"),
+        ReadableCapabilityDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("capability digest inventory"),
+        ReadableIdempotencyDigestInventory::new(vec![ReadableDigestKey::v1(digest_key)])
+            .expect("idempotency digest inventory"),
     );
-    let control_state = read_migration_control_state(&path.0);
-
-    run_crashing_child("before-index-migration-batch-commit", &path.0);
-
-    let rows = read_raw_index_entries(&path.0);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, current.key().as_bytes());
-    assert_eq!(
-        rows[0].1,
-        legacy_envelope.as_bytes(),
-        "a precommit crash must leave the exact V1 envelope"
-    );
-    v3_migration_receipts::assert_progress(&path.0, &control_state, None);
-
-    let controller = RedbTestController::observe_index_migration();
-    let (migration_session, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open_with_test_controller(&path.0, controller.clone())
-            .expect("restart migration from structural step one"),
-    );
-    let CatalogHistoryOutcome::MigrationRequired(context) = catalog_outcome else {
-        panic!("the exact V1 catalog row must require migration after restart");
-    };
-    let StructuralOpenOutcome::MigrationRequired(port) = outcome else {
-        panic!("the exact V1 row must require migration after restart");
-    };
-    let (store, observation) = drive_index_migration(port, context, &controller);
-    assert_eq!(observation.v1_rewrites, 1);
-    assert_eq!(observation.v2_confirms, 0);
-    drop(store);
-
-    let (clean_session, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open(&path.0).expect("fresh reopen after completed migration"),
-    );
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    assert_ne!(clean_session, migration_session);
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("the fresh post-migration session must be V2-only and clean");
-    };
-    drop(opened);
-    assert_eq!(
-        read_raw_index_entries(&path.0),
-        vec![(
-            current.key().as_bytes().to_vec(),
-            current_envelope.as_bytes().to_vec(),
-        )]
-    );
-    v3_migration_receipts::assert_progress(
-        &path.0,
-        &control_state,
-        Some((&current, legacy_envelope.as_bytes())),
-    );
-
-    let (repeat_session, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open(&path.0).expect("repeat clean post-migration reopen"),
-    );
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    assert_ne!(repeat_session, clean_session);
-    assert!(matches!(outcome, StructuralOpenOutcome::Clean(_)));
-}
-
-// req: REP-003, REC-001, STO-012
-#[test]
-fn crash_after_index_migration_batch_restarts_from_step_one_and_observes_exact_v2() {
-    let path = TestDatabasePath::new("after-index-migration-batch");
-    let (_, current) = prepare_committed_command_database(&path.0);
-    let current_envelope = encode_index_entry_v2(&current).expect("encode current V2 row");
-    let legacy_envelope =
-        encode_index_entry_v1_fixture(&legacy_index_entry(&current)).expect("encode legacy V1 row");
-    assert_eq!(
-        write_raw_index_entries(
-            &path.0,
-            &[(current.key().clone(), legacy_envelope.as_bytes().to_vec(),)],
-        ),
-        vec![Some(current_envelope.as_bytes().to_vec())]
-    );
-    let control_state = read_migration_control_state(&path.0);
-
-    run_crashing_child("after-index-migration-batch-commit", &path.0);
-
-    assert_eq!(
-        read_raw_index_entries(&path.0),
-        vec![(
-            current.key().as_bytes().to_vec(),
-            current_envelope.as_bytes().to_vec(),
-        )],
-        "the after-commit crash must expose the complete exact V2 replacement"
-    );
-    v3_migration_receipts::assert_progress(
-        &path.0,
-        &control_state,
-        Some((&current, legacy_envelope.as_bytes())),
-    );
-
-    let (first_session, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open(&path.0).expect("restart structural validation from step one"),
-    );
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("step-one restart must observe the committed V2 batch as clean");
-    };
-    drop(opened);
-
-    let (fresh_session, catalog_outcome, outcome) = complete_startup_pass(
-        RedbStore::open(&path.0).expect("fresh repeat reopen after uncertain migration commit"),
-    );
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    assert_ne!(fresh_session, first_session);
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("the repeat post-migration session must remain clean");
-    };
-    drop(opened);
-    v3_migration_receipts::assert_progress(
-        &path.0,
-        &control_state,
-        Some((&current, legacy_envelope.as_bytes())),
-    );
+    let mut session = store
+        .begin_structural_evidence(inputs)
+        .expect("begin exclusive structural evidence");
+    let limit = EvidencePageLimit::new(64).expect("page limit");
+    let mut cursor =
+        StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
+    while let StructuralEvidencePage::Page { next, .. } = session
+        .read_structural_evidence(cursor, limit)
+        .expect("read structural evidence")
+    {
+        cursor = next;
+    }
+    validate_catalog_history(&mut session)
+        .err()
+        .expect("catalog validation must refuse a V1 index row")
 }
 
 #[test]
@@ -4528,8 +4011,8 @@ fn complete_startup_observing_checkpoint(
     store: RedbStore,
 ) -> (
     OpenSessionId,
-    CatalogHistoryOutcome,
-    StructuralOpenOutcome<RedbDormantPorts, RedbStartupIndexMigrationPort>,
+    ValidatedCatalogHistory,
+    StructurallyOpened<RedbDormantPorts>,
     bool,
     u64,
 ) {
@@ -4555,8 +4038,8 @@ fn complete_session_observing_checkpoint(
     mut session: riffdb_storage_redb::RedbStructuralEvidenceSession,
 ) -> (
     OpenSessionId,
-    CatalogHistoryOutcome,
-    StructuralOpenOutcome<RedbDormantPorts, RedbStartupIndexMigrationPort>,
+    ValidatedCatalogHistory,
+    StructurallyOpened<RedbDormantPorts>,
     bool,
     u64,
 ) {
@@ -4635,10 +4118,6 @@ fn validated_prefix_checkpoint_binding_mismatch_falls_back_to_full_validation() 
         !verified,
         "corrupted self-hash must ignore checkpoint (full validation)"
     );
-    assert!(
-        matches!(outcome, StructuralOpenOutcome::Clean(_)),
-        "full validation must still open cleanly on otherwise-valid data"
-    );
     drop(outcome);
 }
 
@@ -4673,11 +4152,7 @@ fn crash_before_validated_prefix_checkpoint_commit_leaves_no_meta() {
 
     // Reopen: full validation path (no verified checkpoint at begin).
     let store = RedbStore::open(&path.0).expect("reopen after before-checkpoint crash");
-    let (_, _, outcome, verified, _) = complete_startup_observing_checkpoint(store);
-    assert!(
-        matches!(outcome, StructuralOpenOutcome::Clean(_)),
-        "recovery after pre-checkpoint crash must open clean"
-    );
+    let (_, _, _outcome, verified, _) = complete_startup_observing_checkpoint(store);
     assert!(
         !verified,
         "first reopen after pre-checkpoint crash must not verify a checkpoint"
@@ -4699,11 +4174,7 @@ fn crash_after_validated_prefix_checkpoint_commit_reopens_fast_path() {
         "the checkpoint committed before the crash must admit the bounded dirty path"
     );
     let store = RedbStore::open(&path.0).expect("reopen after after-checkpoint crash");
-    let (_, _, outcome, _, _) = complete_startup_observing_checkpoint(store);
-    assert!(
-        matches!(outcome, StructuralOpenOutcome::Clean(_)),
-        "recovery after post-checkpoint crash must open clean"
-    );
+    let (_, _, _outcome, _, _) = complete_startup_observing_checkpoint(store);
 }
 
 include!("wp774_graceful_close.rs");
@@ -4820,14 +4291,10 @@ fn validated_prefix_checkpoint_entity_fingerprint_mismatch_falls_back() {
     }
 
     let store = RedbStore::open(&path.0).expect("open");
-    let (_, _, outcome, verified, _) = complete_startup_observing_checkpoint(store);
+    let (_, _, _outcome, verified, _) = complete_startup_observing_checkpoint(store);
     assert!(
         !verified,
         "mismatched entity-chain fingerprint must ignore checkpoint (full validation)"
-    );
-    assert!(
-        matches!(outcome, StructuralOpenOutcome::Clean(_)),
-        "full validation of otherwise-valid data must open clean"
     );
 }
 
@@ -4925,14 +4392,10 @@ fn delete_aware_checkpoint_rejects_each_substituted_head_summary() {
             !bounded_dirty,
             "{name} substitution must not admit the bounded dirty path"
         );
-        let (_, _, outcome, verified, _) = complete_startup_observing_checkpoint(
+        let (_, _, _outcome, verified, _) = complete_startup_observing_checkpoint(
             RedbStore::open(&path.0).expect("open substituted checkpoint"),
         );
         assert!(!verified, "{name} substitution cannot use the fast path");
-        assert!(
-            matches!(outcome, StructuralOpenOutcome::Clean(_)),
-            "{name} substitution must fall back to a clean full validation"
-        );
     }
 }
 
@@ -4996,14 +4459,10 @@ fn validated_prefix_checkpoint_incarnation_mismatch_falls_back() {
     }
 
     let store = RedbStore::open(&path.0).expect("open");
-    let (_, _, outcome, verified, _) = complete_startup_observing_checkpoint(store);
+    let (_, _, _outcome, verified, _) = complete_startup_observing_checkpoint(store);
     assert!(
         !verified,
         "incarnation mismatch must ignore checkpoint and full-validate"
-    );
-    assert!(
-        matches!(outcome, StructuralOpenOutcome::Clean(_)),
-        "full validation of unchanged authoritative lineage must open clean"
     );
 }
 
@@ -5145,7 +4604,7 @@ struct TolerantDrain {
     findings: Vec<StructuralFinding>,
     structural_error: bool,
     finish_error: bool,
-    outcome: Option<StructuralOpenOutcome<RedbDormantPorts, RedbStartupIndexMigrationPort>>,
+    outcome: Option<StructurallyOpened<RedbDormantPorts>>,
 }
 
 impl TolerantDrain {
@@ -5761,9 +5220,7 @@ fn public_checkpoint_write_is_gated_on_clean_validation() {
         "fixture must produce a finding"
     );
     let outcome = report.outcome.expect("outbox finding does not refuse open");
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("fixture must not require migration");
-    };
+    let opened = outcome;
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -5788,9 +5245,7 @@ fn public_checkpoint_write_is_gated_on_clean_validation() {
     strip_checkpoint_meta(&clean_path.0);
     let report = drain_tolerating_findings(RedbStore::open(&clean_path.0).expect("clean open"));
     assert!(report.findings.is_empty(), "clean fixture has no findings");
-    let StructuralOpenOutcome::Clean(opened) = report.outcome.expect("clean open completes") else {
-        panic!("clean fixture must not require migration");
-    };
+    let opened = report.outcome.expect("clean open completes");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -5817,11 +5272,8 @@ fn checkpoint_write_failure_after_clean_validation_is_nonfatal() {
         RedbTestController::return_before_commit(RedbTestOperation::ValidatedPrefixCheckpoint);
     let store = RedbStore::open_with_test_controller(&path.0, controller)
         .expect("open with armed checkpoint failpoint");
-    let (_, catalog_outcome, outcome) = complete_startup_pass(store);
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("clean validation with a failed checkpoint write must still open");
-    };
+    let (_, _catalog_outcome, outcome) = complete_startup_pass(store);
+    let opened = outcome;
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -5838,9 +5290,8 @@ fn checkpoint_write_failure_after_clean_validation_is_nonfatal() {
     );
 
     // The lost fast path is the only cost: the next open full-validates clean.
-    let (_, _, outcome, verified, _) =
+    let (_, _, _outcome, verified, _) =
         complete_startup_observing_checkpoint(RedbStore::open(&path.0).expect("reopen"));
-    assert!(matches!(outcome, StructuralOpenOutcome::Clean(_)));
     assert!(!verified, "no checkpoint may exist after the failed write");
 }
 
@@ -5872,9 +5323,7 @@ fn assert_binding_mismatch_falls_back(
         report.findings.is_empty() && !report.refused(),
         "{label}: full validation of otherwise-valid data must open cleanly"
     );
-    let StructuralOpenOutcome::Clean(opened) = report.outcome.expect("open completes") else {
-        panic!("{label}: fixture must not require migration");
-    };
+    let opened = report.outcome.expect("open completes");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -9513,7 +8962,7 @@ fn absence_answers_are_unchanged_without_fresh_locator_coverage() {
 
     let path = TestDatabasePath::new("adr-0236-absence-answers");
     prepare_command_database(&path.0);
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let ports = open_operational_completed_fixture(
         RedbStore::open_with_test_controller(&path.0, controller.clone())
             .expect("open fresh database"),
@@ -9574,7 +9023,7 @@ fn absence_answers_are_unchanged_without_fresh_locator_coverage() {
 
     let _clean = ports.complete_graceful_close();
     drop(ports);
-    let reopened_controller = RedbTestController::observe_index_migration();
+    let reopened_controller = RedbTestController::observing();
     let reopened = open_operational_completed_fixture(
         RedbStore::open_with_test_controller(&path.0, reopened_controller.clone())
             .expect("reopen after a clean close"),
@@ -9741,19 +9190,12 @@ fn finish_structural_open_from(
     mut session: riffdb_storage_redb::RedbStructuralEvidenceSession,
     structural_end: <riffdb_storage_redb::RedbStructuralEvidenceSession as StructuralEvidenceSession>::StructuralEnd,
 ) -> StructurallyOpened<RedbDormantPorts> {
-    let (catalog_outcome, historical_end) = validate_catalog_history(&mut session)
+    let (_catalog_outcome, historical_end) = validate_catalog_history(&mut session)
         .expect("catalog validates the bounded historical stream")
         .into_parts();
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
-    let outcome = session
+    session
         .finish(structural_end, historical_end)
-        .expect("finish bounded dirty evidence");
-    match outcome {
-        StructuralOpenOutcome::Clean(opened) => opened,
-        StructuralOpenOutcome::MigrationRequired(_) => {
-            panic!("bounded dirty recovery fixture must not require index migration")
-        }
-    }
+        .expect("finish bounded dirty evidence")
 }
 
 fn startup_inputs() -> StartupValidationInputs {

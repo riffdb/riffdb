@@ -11,10 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use riffdb_catalog::{
-    CatalogHistoryOutcome, ValidatedContractBundle, ValidatedMigrationPlan,
-    validate_catalog_history,
-};
+use riffdb_catalog::{ValidatedContractBundle, ValidatedMigrationPlan, validate_catalog_history};
 use riffdb_commit::MigrationCoordinator;
 use riffdb_contract_ir::MigrationBundleV1;
 use riffdb_storage_api::{
@@ -31,7 +28,6 @@ use riffdb_storage_api::{
     HistoricalEvidencePage, PartitionScopeV1, ReadableCapabilityDigestInventory, ReadableDigestKey,
     ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
     StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome,
 };
 use riffdb_storage_redb::{
     RedbContractMigrationContext, RedbContractMigrationStage, RedbMaintenanceStorage,
@@ -928,12 +924,7 @@ fn open_operational(store: RedbStore) -> TestResult<RedbOperationalPorts> {
             HistoricalEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural_end, historical_end)?
-    else {
-        return Err(test_failure(
-            "seed unexpectedly required a format migration",
-        ));
-    };
+    let opened = session.finish(structural_end, historical_end)?;
     let (_, _, _, dormant) = opened.into_parts();
     Ok(dormant.into_operational_after_catalog_validation()?)
 }
@@ -971,20 +962,10 @@ fn validated_history(path: &Path) -> TestResult<riffdb_catalog::ValidatedCatalog
     };
     let validation = validate_catalog_history(&mut session)
         .map_err(|error| test_failure(format!("validate stage catalog: {error:?}")))?;
-    let (outcome, historical_end) = validation.into_parts();
-    let CatalogHistoryOutcome::Ready(history) = outcome else {
-        return Err(test_failure("published successor catalog was not ready"));
-    };
-    if !matches!(
-        session
-            .finish(structural_end, historical_end)
-            .map_err(|error| test_failure(format!("finish stage evidence: {error:?}")))?,
-        StructuralOpenOutcome::Clean(_)
-    ) {
-        return Err(test_failure(
-            "published successor required a format migration",
-        ));
-    }
+    let (history, historical_end) = validation.into_parts();
+    session
+        .finish(structural_end, historical_end)
+        .map_err(|error| test_failure(format!("finish stage evidence: {error:?}")))?;
     Ok(history)
 }
 

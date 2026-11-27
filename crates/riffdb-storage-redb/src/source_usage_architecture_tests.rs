@@ -582,12 +582,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["420401714cfa924231e6cf7a00b0a450d99c21fe288351630668c4c9988df1b9"],
     ),
     (
-        "startup/index_migration_backend.rs",
-        "apply_index_migration_substitution_fixture",
-        1,
-        &["23ca2b97dd0f54ab7433201fd4b3fe94464053a874505d549f44f7f4e6034d0b"],
-    ),
-    (
         "startup/offline_logical_proof_tests.rs",
         "complete_logical_proof_refuses_a_later_unclassified_native_commit",
         1,
@@ -627,7 +621,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "startup_v3_tests.rs",
         "follower_uses_existing_structural_and_catalog_validators_without_local_receipts",
         1,
-        &["96bd361f4e2c9c07833c5c4933adf68a69f57c2aee106c2b4ca528cb9c3ce282"],
+        &["4f6b7ab7e023255d6fdb125e77b2bbadf8c5ff1e4119e796f94eebe489f504b5"],
     ),
     (
         "store.rs",
@@ -637,153 +631,9 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "store.rs",
-        "backfill_vector_evidence_index",
-        1,
-        &["c0a4170b18c0b08d5a52cf3d21c175ce9cb7999048f45c35204a93d0961e9b9b"],
-    ),
-    (
-        "store.rs",
-        "backfill_vector_observations_and_health",
-        1,
-        &["3663d6582b23aaaf8e3ac8487165f81dbbd4ce1dfa67b94fa654989a6745be8d"],
-    ),
-    (
-        "store.rs",
-        "ensure_audit_by_request_table",
-        1,
-        &["5d240fc4af0c07e95d8b56688762f3329fa49293a084a7cbad782e50b807938c"],
-    ),
-    (
-        "store.rs",
-        "ensure_current_storage_format",
-        1,
-        &["d693bc4a64ce35602aa6542e7cf696b371a368e09e536f23c23984b070baf77e"],
-    ),
-    (
-        "store.rs",
-        "ensure_event_routes_table",
-        1,
-        &["e19447bff056e813943a4407cc96db2143f333bf0af350a0b397f06fc8fdc698"],
-    ),
-    (
-        "store.rs",
-        "install_application_export_operation_table",
-        1,
-        &["6bd0891eb205c2dd9d3717898008b61a38d0867bbbb67713998751fc3a0d1854"],
-    ),
-    (
-        "store.rs",
-        "install_application_installation_campaign_table",
-        1,
-        &["6347a2a5fc6322dd381fe922cf2bf005b6f0df69d6af240355ce514dc2053c00"],
-    ),
-    (
-        "store.rs",
-        "install_columnar_projection_controls_table",
-        1,
-        &["11bbd139c14ac19f3ff1bda4e9cae9689503a4e6dd82457bd859a7b4d6963888"],
-    ),
-    (
-        "store.rs",
-        "install_contract_migration_tables",
-        1,
-        &["cd744fb886b95029be7874742c38b8b16559fe126069495829c5c21c104b8f57"],
-    ),
-    (
-        "store.rs",
-        "install_history_tombstones_table",
-        1,
-        &["adc7bad7f0f172738fb41e53a2fb6999a1c9bb1e1429e402f68fcb44e28b47b1"],
-    ),
-    (
-        "store.rs",
-        "install_reactive_consumer_tables",
-        1,
-        &["166b0e1de6b77f007f6e70e87989cbf19cebc0c3b770b73290f93d6eb3ef921b"],
-    ),
-    (
-        "store.rs",
         "install_validated_prefix_entity_heads_table",
         1,
         &["3872bc10942dad0d3b6ccf2f38484adb52f05a647033b36e13a1b5e42fdfc504"],
-    ),
-    (
-        "store.rs",
-        "install_vector_evidence_table",
-        1,
-        &["db85eb90020dbcba8fae26513923ae0433b9b69f68e872f028be60a24157fb36"],
-    ),
-    (
-        "store.rs",
-        "install_vector_observations_table",
-        1,
-        &["ea2e1e5f3b24ea1381bf37635222965a9e3448b1b083c10d77e10093c5d77c61"],
-    ),
-    (
-        "store.rs",
-        "install_vector_projection_controls_table",
-        1,
-        &["72ed9d2eb9063d1193ec1b06bcda99f64608aeb8591e6cd914bd6cc17bc34a11"],
-    ),
-    (
-        "store.rs",
-        "migrate_audit_request_index",
-        1,
-        &["2ddf3b1b763e4896bbbb76548464061a5cff18d4ca752fcd8c10fa4f2283d5cd"],
-    ),
-    (
-        "store.rs",
-        "migrate_byte_table",
-        1,
-        &["799581686bad22bc77e859fd089488e59a644956e3276ab4d838299434341d6f"],
-    ),
-    (
-        "store.rs",
-        "migrate_commit_entity_references",
-        1,
-        &["838a313702929d299cca3eaa63d2013800e6ca0a82924198ce20fb75f847e6ce"],
-    ),
-    (
-        "store.rs",
-        "migrate_commit_event_references",
-        1,
-        &["97eb8bba2ff7aa08ad8ca430291fc757e8f74b89d851c7d48ea33e62cc579c24"],
-    ),
-    (
-        "store.rs",
-        "migrate_entity_transition_heads",
-        1,
-        &["354ab631fe06d5df4d6eb984b398229acbdd654bfac814a2071380398028fd57"],
-    ),
-    (
-        "store.rs",
-        "migrate_event_routes",
-        1,
-        &["65d1d87b0daa8293288617a10397952c2496395126307acc7e4a8bd64f063644"],
-    ),
-    (
-        "store.rs",
-        "migrate_history_incarnation",
-        1,
-        &["a59fe7475fdc05217b771eed0a1edd8fc822e3461b26e29a851e432b2fd1190b"],
-    ),
-    (
-        "store.rs",
-        "migrate_outbox_event_references",
-        1,
-        &["28bcc083a0df6f7cd8dfdf37b94f9373bb4699b066bef6e399d6aa9d062649bf"],
-    ),
-    (
-        "store.rs",
-        "migrate_string_table",
-        1,
-        &["6c69b7888d2cd75e86e91dd239bf097729c8eeb1eed58759003c9f7584b33788"],
-    ),
-    (
-        "store.rs",
-        "publish_record_registry",
-        1,
-        &["63bbdab64af49c31e39da2b728a6425d430dfef831306e080b7922470134a614"],
     ),
     (
         "store/initialization.rs",
@@ -826,12 +676,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "follower_restart_lifecycle_must_preserve_the_exact_upstream_successor",
         1,
         &["7fddc8ab0c1351113148827fbcb7055ba9c28db1ff55b7a080d0a070bc79704a"],
-    ),
-    (
-        "store_export_ledger.rs",
-        "install_empty_legacy_table",
-        1,
-        &["0b1e87e637eb388c9bbce5cc435456141057598fb7ead8f1750a131361dd7a40"],
     ),
     (
         "store_graceful_close.rs",
@@ -889,25 +733,18 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "8e2c6609f3201e722834029ba92d1308e0b7b77fc884f1f3675197b04b1f9799",
     ),
     (
+        // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
+        // for tests and benchmark support because the open-time byte-table
+        // migration that read it is gone; no table recipe changed.
         "layout.rs",
-        "78bed78f287194dcfaedebe79f0e51c2afaa3b52254d13e004362b57d9b36a1c",
+        "c10b63f86b914088fc2273c1b31dd3d34469f2658223872f2cd2bac91e9073cf",
     ),
     (
-        // Renewed for the `cut` module declaration (WP-976). The `V2ToV3`
-        // cut commit in `native_source_fresh/cut.rs` installs the source
-        // allocator at its initial value and the four source tables in the
-        // cut transaction itself. It refuses unless the store is catalog V2
-        // and every prior root matches, so no source row can exist before it.
+        // Renewed for WP-998 (ADR-0399): the `cut` module declaration is
+        // gone with the `V2ToV3` conversion it carried, so no helper in this
+        // file installs source tables outside fresh initialization.
         "native_source_fresh.rs",
-        "9b92131a8b2c5d5ac3f6a051f4a8684e548b36ca45bfd178574b80baeea15b41",
-    ),
-    (
-        // The `V2ToV3` cut (WP-976): its one write transaction refuses
-        // unless the catalog is V2, every prior root matches the receipt and
-        // all four source tables are empty, then installs them empty with the
-        // source allocator at its initial value.
-        "native_source_fresh/cut.rs",
-        "81f3449a73a209e86a05f568136d5eda314d764c883a829e976667814db668a7",
+        "83adc16c134b1454d920968efe729b2bf4fa9f3aa89835da9d4b2028c58c5092",
     ),
     (
         "source_usage_fresh.rs",
@@ -921,17 +758,21 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for `RedbWriteAccess::require_catalog_v3_saga_rows`
         // (ADR-0381): it reads the store's cached saga row format and opens
         // no write table. Renewed again for the conversion host's registry
-        // admission (WP-969), which adds no durable write.
+        // admission (WP-969), which adds no durable write. Renewed for WP-998
+        // (ADR-0399): every open-time registry migration writer is deleted and
+        // `ensure_current_storage_format` now only reads and refuses.
         "store.rs",
-        "af7bed6aec4f8ecc4090b93026cda98a6b8ef33917e2c47f6c2226b0ee1bcd69",
+        "e89bc0a0237feffcf9b8cb0503de09e81cf2931346b5c6e7ed316b877a8f5e5a",
     ),
     (
         "store/initialization.rs",
         "f033f2e0ccdc553ad3fe51dc86ac6fe375f8868e4a91de3269ecc968b283c664",
     ),
     (
+        // Renewed for WP-998 (ADR-0399): the open-time legacy table
+        // installation is deleted, so this file owns no write transaction.
         "store_export_ledger.rs",
-        "6d0aaf18756a09d063c8de80aad8f94d8d7438906d462c3acd5a7cbea6c07760",
+        "cfecdafaf2b1ff2c0b92b02ab0b1bc6a54456d879fb848441090fa9c255dcf58",
     ),
     (
         "store_graceful_close.rs",

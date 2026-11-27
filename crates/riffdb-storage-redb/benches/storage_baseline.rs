@@ -21,7 +21,7 @@ use riffdb_storage_api::{
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     ServiceAuditAppendIntentV1, ServiceAuditAppendRepository, ServiceAuditAppendResult,
     StartupValidationInputs, StorageScanLimit, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+    StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore};
 use riffdb_types::{
@@ -341,9 +341,7 @@ fn complete_startup_evidence(path: &Path) -> Result<RedbDormantPorts, String> {
     let outcome = session
         .finish(structural_end, historical_end)
         .map_err(display_error("finish startup evidence"))?;
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        return Err("V2-only benchmark fixture unexpectedly requires index migration".to_owned());
-    };
+    let opened = outcome;
     let (opened_database_id, _, _, dormant) = opened.into_parts();
     if opened_database_id != database_id() {
         return Err("startup handoff returned the wrong database ID".to_owned());

@@ -862,12 +862,6 @@ fn empty_operational_database(
     let opened = session
         .finish(structural_end, historical_end)
         .expect("finish structural validation");
-    let riffdb_catalog::CatalogHistoryOutcome::Ready(history) = history else {
-        panic!("empty database must have ready catalog history");
-    };
-    let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = opened else {
-        panic!("empty database must open cleanly");
-    };
     assert!(history.matches(opened.database_id(), opened.open_session_id()));
     let (_, _, _, dormant): (_, _, _, RedbDormantPorts) = opened.into_parts();
     let ports = dormant

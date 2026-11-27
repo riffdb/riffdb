@@ -13,10 +13,9 @@ use riffdb_auth::{
     RawCapabilityToken,
 };
 use riffdb_catalog::{
-    ActiveCatalogSnapshot, CatalogError, CatalogErrorKind, CatalogHistoryOutcome,
-    CatalogPreparationResult, ResolvedExecutablePlan, ValidatedContractBundle,
-    ValidatedQueryModule, ValidatedReactiveModule, prepare_catalog_activation,
-    resolve_executable_plan, validate_catalog_history,
+    ActiveCatalogSnapshot, CatalogError, CatalogErrorKind, CatalogPreparationResult,
+    ResolvedExecutablePlan, ValidatedContractBundle, ValidatedQueryModule, ValidatedReactiveModule,
+    prepare_catalog_activation, resolve_executable_plan, validate_catalog_history,
 };
 use riffdb_columnar::{
     ColumnarEngine, ColumnarOutcome, ColumnarProjectionDefinition,
@@ -89,7 +88,6 @@ use riffdb_storage_api::{
     ReadableDigestKey, ReadableIdempotencyDigestInventory, StartupValidationInputs,
     StorageScanLimit, StoredAdministrationAuditRecordV1, StructuralEvidenceCursor,
     StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome,
 };
 use riffdb_storage_api::{AuthoritativeScanReader, CommitScanRequest};
 use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbSharedPorts, RedbStore};
@@ -2817,18 +2815,6 @@ fn open_operational(store: RedbStore) -> RedbOperationalPorts {
     let opened = session
         .finish(structural_end, historical_end)
         .expect("finish structural validation");
-    let history = match history {
-        CatalogHistoryOutcome::Ready(history) => history,
-        CatalogHistoryOutcome::MigrationRequired(_) => {
-            panic!("V2-only service harness cannot require index migration")
-        }
-    };
-    let opened = match opened {
-        StructuralOpenOutcome::Clean(opened) => opened,
-        StructuralOpenOutcome::MigrationRequired(_) => {
-            panic!("V2-only service harness cannot expose a migration port")
-        }
-    };
     assert!(
         history.matches(opened.database_id(), opened.open_session_id()),
         "catalog proof belongs to the structural-open session"

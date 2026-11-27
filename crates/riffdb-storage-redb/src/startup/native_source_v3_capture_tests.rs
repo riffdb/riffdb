@@ -20,10 +20,7 @@ fn fixture() -> (
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("genuine same-owner Fresh must validate before readiness");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     let active = super::native_source_command_fixture::activate(&mut ports).unwrap();
@@ -176,10 +173,7 @@ fn cold_new_engine_original_capture_reconstructs_exact_prefix_and_keeps_writes_q
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("genuine cold Fresh must pass complete normal startup");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
     let budget = ports.shared.database.source_working_budget().clone();
@@ -303,10 +297,7 @@ fn cold_locator_pending_refusal_and_completion_are_independent_of_source_quota()
             .validate_startup_catalog_history()
             .unwrap()
             .into_parts();
-        let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-        else {
-            panic!("actual cold startup must retain its bounded readiness rules");
-        };
+        let opened = session.finish(structural, historical).unwrap();
         let (_, _, _, dormant) = opened.into_parts();
         let ports = dormant.into_operational_after_catalog_validation().unwrap();
         let budget = ports.shared.database.source_working_budget().clone();

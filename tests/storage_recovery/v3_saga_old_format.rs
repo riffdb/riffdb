@@ -73,10 +73,7 @@ fn open_error(path: &Path, saga_id: Option<riffdb_types::SagaId>) -> Option<Stor
         .expect("the catalog history itself is current")
         .into_parts();
     let opened = match session.finish(end, historical) {
-        Ok(StructuralOpenOutcome::Clean(opened)) => opened,
-        Ok(StructuralOpenOutcome::MigrationRequired(_)) => {
-            panic!("a current catalog V3 store needs no index migration")
-        }
+        Ok(opened) => opened,
         Err(error) => return Some(error),
     };
     let (_, _, _, dormant) = opened.into_parts();

@@ -790,7 +790,7 @@ fn writer_private_cascade_orders_a_competing_child_delete() {
 #[test]
 fn audited_standard_singleton_uses_one_unpublished_root_and_one_journal_tail() {
     let database = UniqueUserDatabase::create("audited-deferred-singleton");
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let ports = database.open_with_controller(controller.clone());
     let command =
         database.prepare_audited_organization_for(&ports, [0x86; 16], "audit-only", 0x86, 0x96);
@@ -842,7 +842,7 @@ fn audited_standard_singleton_uses_one_unpublished_root_and_one_journal_tail() {
 #[test]
 fn audited_standard_group_uses_one_unpublished_root_and_one_immediate_tail() {
     let database = UniqueUserDatabase::create("audited-deferred-group");
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let ports = database.open_with_controller(controller.clone());
     let organization =
         database.prepare_organization_for(&ports, [0x83; 16], "audit-blocker", 0x83, 0x93);
@@ -1111,7 +1111,7 @@ impl CommitTelemetry for FlushCountingTelemetry {
 #[test]
 fn hardened_audited_group_stays_direct_and_keeps_independent_results() {
     let database = UniqueUserDatabase::create("hardened-grouped-disjoint");
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let ports = database.open_with_controller(controller.clone());
     let organization =
         database.prepare_organization_for(&ports, [0x80; 16], "group-blocker", 0x80, 0x90);

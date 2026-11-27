@@ -43,7 +43,7 @@ use std::num::{NonZeroU8, NonZeroU64};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use riffdb_catalog::{CatalogHistoryOutcome, ValidatedContractBundle, validate_catalog_history};
+use riffdb_catalog::{ValidatedContractBundle, validate_catalog_history};
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_sim::{
     CoordinatorPhase, CoordinatorSchedule, FaultConfig, SimBackend, SimDisk, SimJournalMedia,
@@ -69,8 +69,7 @@ use riffdb_storage_api::{
     StoredDurableEventV1, StoredEntityRecordV1, StoredIndexEntryV2, StoredOutcomeV1,
     StoredPendingAdmissionV1, StoredProvenanceRecordV1, StoredReadDependenciesV1,
     StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-    StructuralEvidenceSession, StructuralOpenOutcome, command_write_set_upper_bound_v1,
-    derive_event_hash_v1,
+    StructuralEvidenceSession, command_write_set_upper_bound_v1, derive_event_hash_v1,
 };
 use riffdb_storage_redb::{RedbOperationalPorts, RedbStorageMedia, RedbStore};
 use riffdb_testkit::inspection::{
@@ -763,19 +762,13 @@ fn open_operational(store: RedbStore) -> RedbOperationalPorts {
         }
     };
     assert!(pages > 0, "structural evidence produced no pages");
-    let (catalog_outcome, historical_end) = validate_catalog_history(&mut session)
+    let (_catalog_outcome, historical_end) = validate_catalog_history(&mut session)
         .expect("catalog validates the complete historical stream")
         .into_parts();
-    assert!(matches!(catalog_outcome, CatalogHistoryOutcome::Ready(_)));
     let outcome = session
         .finish(structural_end, historical_end)
         .expect("finish structural evidence");
-    let opened = match outcome {
-        StructuralOpenOutcome::Clean(opened) => opened,
-        StructuralOpenOutcome::MigrationRequired(_) => {
-            panic!("the oracle fixture must not require index migration")
-        }
-    };
+    let opened = outcome;
     assert_eq!(opened.database_id(), database_id());
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant

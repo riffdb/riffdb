@@ -11,7 +11,7 @@ use riffdb_storage_api::{
     ProjectionRecoveryValidationRequestV1, ProjectionRecoveryValidationResultV1,
     StoredEntityRecordV1, StoredProjectionApplyV1, StoredProjectionControlV1,
     StructuralEvidenceCursor, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome, UniqueIndexTarget, UniqueOccupancyKind,
+    StructurallyOpened, UniqueIndexTarget, UniqueOccupancyKind,
 };
 use riffdb_types::{
     ContractBundleHash, ContractLineage, ContractVersion, DatabaseId, ProjectionIdentity,
@@ -125,7 +125,6 @@ impl StructuralEvidenceSession for RedbFollowerRecoveryCatalogSession {
     type DormantPorts = crate::RedbDormantPorts;
     type StructuralEnd = crate::RedbStructuralEvidenceEnd;
     type HistoricalEnd = crate::RedbHistoricalEvidenceEnd;
-    type MigrationPort = crate::RedbStartupIndexMigrationPort;
     fn database_id(&self) -> DatabaseId {
         self.session.database_id()
     }
@@ -188,7 +187,7 @@ impl StructuralEvidenceSession for RedbFollowerRecoveryCatalogSession {
         self,
         _structural: Self::StructuralEnd,
         _historical: Self::HistoricalEnd,
-    ) -> Result<StructuralOpenOutcome<Self::DormantPorts, Self::MigrationPort>, StorageError> {
+    ) -> Result<StructurallyOpened<Self::DormantPorts>, StorageError> {
         Err(storage_error(StorageErrorKind::CorruptData))
     }
 }

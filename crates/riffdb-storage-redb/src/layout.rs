@@ -138,6 +138,7 @@ pub(crate) const TABLE_NAMES: [&str; 41] = [
     "columnar_projection_controls",
 ];
 
+#[cfg(any(test, feature = "benchmark-support"))]
 pub(crate) const BYTE_TABLES: [TableDefinition<&[u8], &[u8]>; 39] = [
     CONTRACT_BUNDLES,
     CATALOG_ACTIVE,

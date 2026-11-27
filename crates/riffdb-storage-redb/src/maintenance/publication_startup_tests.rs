@@ -423,7 +423,7 @@ fn native_publication_startup_fence_is_durable_before_any_native_write() {
 fn native_publication_startup_consumed_valid_native_writes_require_complete_current_validation() {
     use riffdb_storage_api::{
         EvidencePageLimit, StructuralEvidenceCursor, StructuralEvidencePage,
-        StructuralEvidenceSession, StructuralOpenOutcome,
+        StructuralEvidenceSession,
     };
     let scope = ScopedDirectory::new("native-startup-complete-current");
     let root = scope.join("fixture");
@@ -478,18 +478,11 @@ fn native_publication_startup_consumed_valid_native_writes_require_complete_curr
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog, historical) = session
+    let (_catalog, historical) = session
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    assert!(matches!(
-        catalog,
-        riffdb_catalog::CatalogHistoryOutcome::Ready(_)
-    ));
-    assert!(matches!(
-        session.finish(structural, historical).unwrap(),
-        StructuralOpenOutcome::Clean(_)
-    ));
+    drop(session.finish(structural, historical).unwrap());
     assert_eq!(
         current(&storage, operation).phase,
         PublicationPhase::StartupConsumed
@@ -789,7 +782,7 @@ fn finish_native_session(
 ) -> crate::RedbDormantPorts {
     use riffdb_storage_api::{
         EvidencePageLimit, StructuralEvidenceCursor, StructuralEvidencePage,
-        StructuralEvidenceSession, StructuralOpenOutcome,
+        StructuralEvidenceSession,
     };
     let limit = EvidencePageLimit::new(64).unwrap();
     let mut cursor =
@@ -807,13 +800,7 @@ fn finish_native_session(
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let riffdb_catalog::CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        panic!("native catalog must validate");
-    };
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("native startup must complete");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (database, open, _, dormant) = opened.into_parts();
     assert!(catalog.matches(database, open));
     dormant

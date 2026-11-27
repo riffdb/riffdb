@@ -13,7 +13,6 @@ const CATALOG_PROJECTION_MATERIALIZATION: &str =
 const STORAGE_MANIFEST: &str = include_str!("../../riffdb-storage-api/Cargo.toml");
 const STORAGE_CATALOG: &str = include_str!("../../riffdb-storage-api/src/catalog.rs");
 const STORAGE_LIB: &str = include_str!("../../riffdb-storage-api/src/lib.rs");
-const STORAGE_STARTUP: &str = include_str!("../../riffdb-storage-api/src/startup.rs");
 const INVARIANT_MANIFEST: &str = include_str!("../../riffdb-invariant/Cargo.toml");
 
 #[test]
@@ -269,68 +268,33 @@ fn historical_partition_derivation_uses_only_the_pure_invariant_evaluator() {
     }
 }
 
+// ADR-0399: before 1.0 the catalog never rewrites an index row at open. A
+// legacy V1 row is the typed incompatible-format refusal, and no migration
+// context, driver or branded batch exists.
 #[test]
-fn catalog_exclusively_owns_consuming_migration_tracking_and_completion() {
+fn catalog_history_refuses_v1_index_rows_and_owns_no_index_migration() {
     for required in [
-        "type BackendBrand<B> = PhantomData<fn(B) -> B>;",
-        "pub trait CatalogIndexMigrationBackend: StartupIndexMigrationPort + Sized",
-        "request: CatalogIndexMigrationScanRequest<Self>",
-        "request: CatalogIndexMigrationBundleRequest<Self>",
-        "pending: CatalogIndexMigrationPendingBatch<Self>",
-        "completion: CatalogIndexMigrationCompletion<Self>",
-        "pub struct CatalogIndexMigrationBatch<B> {",
-        "pub struct CatalogIndexMigrationPendingBatch<B> {",
-        "pub struct CatalogIndexMigrationCompletion<B> {",
-        "pub fn run(self) -> Result<B::Output, CatalogIndexMigrationDriveError>",
-        "while let Some(row) = rows.pop_front()",
-        "derive_index_migration_instruction(&context, row, bundle)",
-        ".finish_index_migration(completion)",
+        "IndexMigrationSemanticRow::V1(_) => {",
+        "riffdb_storage_api::FormatRemedy::CreateNewDatabase,",
+        "pub fn into_parts(self) -> (ValidatedCatalogHistory, E)",
     ] {
         assert!(
             CATALOG_HISTORY.contains(required),
-            "catalog migration state omitted `{required}`"
+            "catalog history omitted `{required}`"
         );
     }
-
     for forbidden in [
-        "IndexMigrationCatalogAuthority",
-        "IndexMigrationCatalogTracker",
-        "IndexMigrationCatalogAdvance",
-        "IndexMigrationCatalogCompletion",
-        "IndexMigrationPageWork",
-        "IndexMigrationInstructionBatch",
-        "pub fn into_v1_rewrite",
-        "pub fn into_v2_confirm",
+        "CatalogIndexMigration",
+        "MigrationRequired",
+        "BackendBrand",
+        "derive_index_migration_instruction",
+        "StartupIndexMigrationPort",
     ] {
         assert!(
-            !STORAGE_STARTUP.contains(forbidden),
-            "storage API retained forgeable migration authority through `{forbidden}`"
+            !CATALOG_HISTORY.contains(forbidden),
+            "catalog history retained index migration through `{forbidden}`"
         );
     }
-
-    for proof in [
-        "CatalogIndexMigrationBatch<B>",
-        "CatalogIndexMigrationPendingBatch<B>",
-        "CatalogIndexMigrationApplied<B>",
-        "CatalogIndexMigrationCompletion<B>",
-    ] {
-        let declaration = CATALOG_HISTORY
-            .split_once(&format!("pub struct {proof}"))
-            .unwrap_or_else(|| panic!("missing proof declaration {proof}"))
-            .1
-            .split_once('}')
-            .expect("closed proof body")
-            .0;
-        assert!(
-            declaration.contains("_backend: BackendBrand<B>"),
-            "{proof} is not invariantly backend-branded"
-        );
-    }
-
-    assert!(CATALOG_HISTORY.contains("```compile_fail"));
-    assert!(CATALOG_HISTORY.contains("fn substitute<A, B>("));
-    assert!(!CATALOG_HISTORY.contains("pub fn derive_index_migration_instruction"));
-    assert!(!CATALOG_HISTORY.contains("pub fn new(\n        start: IndexMigrationCursor"));
 }
 
 #[test]

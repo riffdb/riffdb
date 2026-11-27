@@ -207,7 +207,7 @@ pub(super) async fn run_online_retention_kill_case() -> TestResult<()> {
 fn open_stopped(path: &Path) -> TestResult<riffdb_storage_redb::RedbOperationalPorts> {
     use riffdb_storage_api::{
         StructuralEvidenceCursor, StructuralEvidenceOpen, StructuralEvidencePage,
-        StructuralEvidenceSession, StructuralOpenOutcome,
+        StructuralEvidenceSession,
     };
     let store = riffdb_storage_redb::RedbStore::open(path)?;
     let mut session = store.begin_structural_evidence(startup_inputs()?)?;
@@ -229,10 +229,7 @@ fn open_stopped(path: &Path) -> TestResult<riffdb_storage_redb::RedbOperationalP
         }
     };
     let (_, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)?.into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural_end, historical_end)?
-    else {
-        return Err(test_failure("stopped database did not open cleanly"));
-    };
+    let opened = session.finish(structural_end, historical_end)?;
     let (_, _, _, dormant) = opened.into_parts();
     Ok(dormant.into_operational_after_catalog_validation()?)
 }

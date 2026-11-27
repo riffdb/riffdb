@@ -9,24 +9,19 @@ use std::error::Error;
 use std::fmt;
 use std::path::Path;
 
-use riffdb_catalog::{
-    CatalogError, CatalogHistoryOutcome, CatalogIndexMigrationContext,
-    CatalogIndexMigrationDriveError, CatalogIndexMigrationDriver, ValidatedCatalogHistory,
-    ValidatedContractBundle,
-};
+use riffdb_catalog::{CatalogError, ValidatedCatalogHistory, ValidatedContractBundle};
 use riffdb_commit::{
     DatabaseInitializationDecision, DatabaseInitializationExecutor, InitializedDatabase,
 };
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, ApplicationSequenceAllocator, EvidencePageLimit,
-    RetainedMetadataV1, StartupIndexMigrationPort, StartupValidationInputs, StorageError,
-    StructuralEvidenceCursor, StructuralEvidenceEnd, StructuralEvidencePage,
-    StructuralEvidenceSession, StructuralOpenOutcome, StructurallyOpened,
+    RetainedMetadataV1, StartupValidationInputs, StorageError, StructuralEvidenceCursor,
+    StructuralEvidenceEnd, StructuralEvidencePage, StructuralEvidenceSession, StructurallyOpened,
 };
 use riffdb_storage_redb::{
     RedbCommitProfile, RedbDormantPorts, RedbDurableFormatPreflight,
-    RedbDurableFormatPreflightError, RedbOperationalPorts, RedbStartupIndexMigrationPort,
-    RedbStore, preflight_durable_format_path,
+    RedbDurableFormatPreflightError, RedbOperationalPorts, RedbStore,
+    preflight_durable_format_path,
 };
 use riffdb_types::{ContractBundleHash, ContractLineage, ContractVersion, DatabaseId};
 
@@ -179,35 +174,17 @@ pub(crate) enum StartupIntegrityFailure {
     StructuralContinuationMismatch,
     StructuralFinding,
     CatalogSessionMismatch,
-    StartupOutcomeMismatch,
-    MigrationRepeated,
     RetainedIdentityMismatch,
     ActiveCatalogMismatch,
     InvalidBootstrapLifecycle,
     PrivateRestoreInputMismatch,
 }
 
-enum RedbStartupPass {
-    Ready {
-        catalog_history: ValidatedCatalogHistory,
-        structurally_opened: StructurallyOpened<RedbDormantPorts>,
-    },
-    MigrationRequired {
-        context: CatalogIndexMigrationContext,
-        port: RedbStartupIndexMigrationPort,
-    },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CatalogStartupOutcomeKind {
-    Ready,
-    MigrationRequired,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StorageStartupOutcomeKind {
-    Clean,
-    MigrationRequired,
+/// One completed startup pass. Before 1.0 a pass never yields an index
+/// migration (`ADR-0399`): a legacy row fails catalog validation instead.
+struct RedbStartupPass {
+    catalog_history: ValidatedCatalogHistory,
+    structurally_opened: StructurallyOpened<RedbDormantPorts>,
 }
 
 /// Closed source-free durable-format reason discovered before redb can open,
@@ -294,6 +271,13 @@ impl From<StorageError> for RedbStartupError {
 
 impl From<CatalogError> for RedbStartupError {
     fn from(error: CatalogError) -> Self {
+        // Catalog validation refuses a row in an earlier encoding (a V1
+        // secondary-index row) as storage `IncompatibleFormat`. Before 1.0 that
+        // is the same typed refusal as an earlier catalog or origin
+        // (`ADR-0399` decisions 1 and 3), never a generic validation failure.
+        if error.storage_kind() == Some(riffdb_storage_api::StorageErrorKind::IncompatibleFormat) {
+            return Self::Format(StartupFormatFailure::UnsupportedOrigin);
+        }
         Self::Catalog(error)
     }
 }
@@ -371,17 +355,11 @@ pub(crate) fn open_published_restore_startup(
             .map_err(RedbStartupError::from)
     })?;
     let database_id = session.database_id();
-    let mut checked = match run_redb_evidence_session(session, database_id)? {
-        RedbStartupPass::Ready {
-            catalog_history,
-            structurally_opened,
-        } => complete_ready_redb_startup(catalog_history, structurally_opened)?,
-        RedbStartupPass::MigrationRequired { .. } => {
-            return Err(RedbStartupError::Integrity(
-                StartupIntegrityFailure::MigrationRepeated,
-            ));
-        }
-    };
+    let RedbStartupPass {
+        catalog_history,
+        structurally_opened,
+    } = run_redb_evidence_session(session, database_id)?;
+    let mut checked = complete_ready_redb_startup(catalog_history, structurally_opened)?;
     riffdb_storage_api::ChangelogPublicationPort::observe_published_snapshot_v3(
         publication.as_ref(),
         checked
@@ -520,32 +498,11 @@ fn complete_initialized_redb_startup(
     initialized: InitializedDatabase<RedbStore>,
     inputs: StartupValidationInputs,
 ) -> Result<CheckedRedbStartup, RedbStartupError> {
-    match run_redb_startup_pass(initialized, inputs.clone())? {
-        RedbStartupPass::Ready {
-            catalog_history,
-            structurally_opened,
-        } => complete_ready_redb_startup(catalog_history, structurally_opened),
-        RedbStartupPass::MigrationRequired { context, port } => {
-            let store = drive_index_migration(context, port)?;
-            let reopened = match DatabaseInitializationExecutor::new(store).probe()? {
-                DatabaseInitializationDecision::Existing(initialized) => initialized,
-                DatabaseInitializationDecision::NeedsInitialization(_) => {
-                    return Err(RedbStartupError::Integrity(
-                        StartupIntegrityFailure::InitializationIdentityMismatch,
-                    ));
-                }
-            };
-            match run_redb_startup_pass(reopened, inputs)? {
-                RedbStartupPass::Ready {
-                    catalog_history,
-                    structurally_opened,
-                } => complete_ready_redb_startup(catalog_history, structurally_opened),
-                RedbStartupPass::MigrationRequired { .. } => Err(RedbStartupError::Integrity(
-                    StartupIntegrityFailure::MigrationRepeated,
-                )),
-            }
-        }
-    }
+    let RedbStartupPass {
+        catalog_history,
+        structurally_opened,
+    } = run_redb_startup_pass(initialized, inputs)?;
+    complete_ready_redb_startup(catalog_history, structurally_opened)
 }
 
 fn run_redb_startup_pass(
@@ -581,50 +538,17 @@ fn run_redb_evidence_session(
     let storage_outcome = timed(StartupStage::EvidenceFinish, || {
         session.finish(structural_end, historical_end)
     })?;
-    validate_startup_outcome_kinds(
-        match &catalog_outcome {
-            CatalogHistoryOutcome::Ready(_) => CatalogStartupOutcomeKind::Ready,
-            CatalogHistoryOutcome::MigrationRequired(_) => {
-                CatalogStartupOutcomeKind::MigrationRequired
-            }
-        },
-        match &storage_outcome {
-            StructuralOpenOutcome::Clean(_) => StorageStartupOutcomeKind::Clean,
-            StructuralOpenOutcome::MigrationRequired(_) => {
-                StorageStartupOutcomeKind::MigrationRequired
-            }
-        },
-    )?;
-    match (catalog_outcome, storage_outcome) {
-        (CatalogHistoryOutcome::Ready(catalog_history), StructuralOpenOutcome::Clean(opened)) => {
-            if !catalog_history.matches(initialized_database_id, opened.open_session_id()) {
-                return Err(RedbStartupError::Integrity(
-                    StartupIntegrityFailure::CatalogSessionMismatch,
-                ));
-            }
-            Ok(RedbStartupPass::Ready {
-                catalog_history,
-                structurally_opened: opened,
-            })
-        }
-        (
-            CatalogHistoryOutcome::MigrationRequired(context),
-            StructuralOpenOutcome::MigrationRequired(port),
-        ) => {
-            if context.database_id() != port.database_id()
-                || context.open_session_id() != port.open_session_id()
-                || context.database_id() != initialized_database_id
-            {
-                return Err(RedbStartupError::Integrity(
-                    StartupIntegrityFailure::CatalogSessionMismatch,
-                ));
-            }
-            Ok(RedbStartupPass::MigrationRequired { context, port })
-        }
-        _ => Err(RedbStartupError::Integrity(
-            StartupIntegrityFailure::StartupOutcomeMismatch,
-        )),
+    let catalog_history = catalog_outcome;
+    let opened = storage_outcome;
+    if !catalog_history.matches(initialized_database_id, opened.open_session_id()) {
+        return Err(RedbStartupError::Integrity(
+            StartupIntegrityFailure::CatalogSessionMismatch,
+        ));
     }
+    Ok(RedbStartupPass {
+        catalog_history,
+        structurally_opened: opened,
+    })
 }
 
 /// Names the startup path this open selected, and why, on one stderr line.
@@ -648,23 +572,6 @@ fn report_clean_close_startup_selection(
     );
 }
 
-fn validate_startup_outcome_kinds(
-    catalog: CatalogStartupOutcomeKind,
-    storage: StorageStartupOutcomeKind,
-) -> Result<(), RedbStartupError> {
-    match (catalog, storage) {
-        (CatalogStartupOutcomeKind::Ready, StorageStartupOutcomeKind::Clean)
-        | (
-            CatalogStartupOutcomeKind::MigrationRequired,
-            StorageStartupOutcomeKind::MigrationRequired,
-        ) => Ok(()),
-        (CatalogStartupOutcomeKind::Ready, StorageStartupOutcomeKind::MigrationRequired)
-        | (CatalogStartupOutcomeKind::MigrationRequired, StorageStartupOutcomeKind::Clean) => Err(
-            RedbStartupError::Integrity(StartupIntegrityFailure::StartupOutcomeMismatch),
-        ),
-    }
-}
-
 fn complete_ready_redb_startup(
     catalog_history: ValidatedCatalogHistory,
     structurally_opened: StructurallyOpened<RedbDormantPorts>,
@@ -684,8 +591,12 @@ fn complete_ready_redb_startup(
         dormant_ports.into_operational_after_catalog_validation()
     })?;
     // An old saga format the start can see without reading every saga: a
-    // `.sagalog` beside a catalog V3 store (`ADR-0381` decision 11).
-    operational_ports.refuse_legacy_saga_log()?;
+    // `.sagalog` beside a catalog V3 store (`ADR-0381` decision 11). It is the
+    // storage-class `IncompatibleFormat` refusal, not the catalog or origin
+    // refusal: the store's own catalog and origin already validated.
+    operational_ports
+        .refuse_legacy_saga_log()
+        .map_err(RedbStartupError::Storage)?;
     Ok(CheckedRedbStartup {
         database_id,
         retained_metadata,
@@ -818,15 +729,10 @@ pub(crate) fn open_redb_follower_startup_cancellable(
     let database_id = session.database_id();
     let evidence = run_redb_evidence_session(session, database_id);
     crate::replication_bootstrap::check_cancel(&cancellation)?;
-    let RedbStartupPass::Ready {
+    let RedbStartupPass {
         catalog_history,
         structurally_opened,
-    } = evidence?
-    else {
-        return Err(RedbStartupError::Integrity(
-            StartupIntegrityFailure::StartupOutcomeMismatch,
-        ));
-    };
+    } = evidence?;
     let (database_id, session, retained_metadata, dormant) = structurally_opened.into_parts();
     let (lifecycle, allocator_capacity) =
         validate_ready_join(&catalog_history, database_id, session, &retained_metadata)?;
@@ -847,23 +753,6 @@ pub(crate) fn open_redb_follower_startup_cancellable(
         allocator_capacity,
         applier,
     })
-}
-
-fn drive_index_migration(
-    context: CatalogIndexMigrationContext,
-    port: RedbStartupIndexMigrationPort,
-) -> Result<RedbStore, RedbStartupError> {
-    CatalogIndexMigrationDriver::new(context, port)
-        .map_err(map_index_migration_drive_error)?
-        .run()
-        .map_err(map_index_migration_drive_error)
-}
-
-fn map_index_migration_drive_error(error: CatalogIndexMigrationDriveError) -> RedbStartupError {
-    match error {
-        CatalogIndexMigrationDriveError::Catalog(error) => RedbStartupError::Catalog(error),
-        CatalogIndexMigrationDriveError::Storage(error) => RedbStartupError::Storage(error),
-    }
 }
 
 fn drive_structural_evidence<S>(session: &mut S) -> Result<S::StructuralEnd, RedbStartupError>
@@ -1178,21 +1067,6 @@ mod tests {
         }
     }
 
-    struct FakeMigrationPort {
-        database_id: DatabaseId,
-        open_session_id: OpenSessionId,
-    }
-
-    impl StartupIndexMigrationPort for FakeMigrationPort {
-        fn database_id(&self) -> DatabaseId {
-            self.database_id
-        }
-
-        fn open_session_id(&self) -> OpenSessionId {
-            self.open_session_id
-        }
-    }
-
     struct FindingSession {
         database_id: DatabaseId,
         open_session_id: OpenSessionId,
@@ -1208,7 +1082,6 @@ mod tests {
         type DormantPorts = FakeDormantPorts;
         type StructuralEnd = FakeStructuralEnd;
         type HistoricalEnd = FakeHistoricalEnd;
-        type MigrationPort = FakeMigrationPort;
 
         fn database_id(&self) -> DatabaseId {
             self.database_id
@@ -1283,8 +1156,7 @@ mod tests {
             self,
             _structural_end: Self::StructuralEnd,
             _historical_end: Self::HistoricalEnd,
-        ) -> Result<StructuralOpenOutcome<Self::DormantPorts, Self::MigrationPort>, StorageError>
-        {
+        ) -> Result<StructurallyOpened<Self::DormantPorts>, StorageError> {
             Err(StorageError::new(StorageErrorKind::Unavailable, None))
         }
     }
@@ -1318,41 +1190,6 @@ mod tests {
             Err(RedbStartupError::Integrity(
                 StartupIntegrityFailure::StructuralContinuationMismatch
             ))
-        );
-    }
-
-    #[test]
-    fn crossed_catalog_and_storage_startup_outcomes_fail_closed() {
-        let mismatch = Err(RedbStartupError::Integrity(
-            StartupIntegrityFailure::StartupOutcomeMismatch,
-        ));
-        assert_eq!(
-            validate_startup_outcome_kinds(
-                CatalogStartupOutcomeKind::Ready,
-                StorageStartupOutcomeKind::MigrationRequired,
-            ),
-            mismatch
-        );
-        assert_eq!(
-            validate_startup_outcome_kinds(
-                CatalogStartupOutcomeKind::MigrationRequired,
-                StorageStartupOutcomeKind::Clean,
-            ),
-            mismatch
-        );
-        assert_eq!(
-            validate_startup_outcome_kinds(
-                CatalogStartupOutcomeKind::Ready,
-                StorageStartupOutcomeKind::Clean,
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            validate_startup_outcome_kinds(
-                CatalogStartupOutcomeKind::MigrationRequired,
-                StorageStartupOutcomeKind::MigrationRequired,
-            ),
-            Ok(())
         );
     }
 

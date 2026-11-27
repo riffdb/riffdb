@@ -581,7 +581,6 @@ fn stopped_store_ports(
         EvidencePageLimit, ReadableCapabilityDigestInventory, ReadableDigestKey,
         ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
         StructuralEvidenceOpen as _, StructuralEvidencePage, StructuralEvidenceSession as _,
-        StructuralOpenOutcome,
     };
     use riffdb_types::{DigestKeyId, Timestamp};
 
@@ -609,9 +608,7 @@ fn stopped_store_ports(
         }
     };
     let (_, historical) = riffdb_catalog::validate_catalog_history(&mut session)?.into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, historical)? else {
-        return Err("a current store needs no migration".into());
-    };
+    let opened = session.finish(end, historical)?;
     let ports = opened
         .into_parts()
         .3

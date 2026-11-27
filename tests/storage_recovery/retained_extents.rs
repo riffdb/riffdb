@@ -248,10 +248,7 @@ fn production_retention_lane_releases_receipts_then_retires_extent_after_reader_
     let (_, historical) = riffdb_catalog::validate_catalog_history(&mut session)
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("refreshed source must open cleanly");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
     // Bounded readiness above returns before exact locator construction. This

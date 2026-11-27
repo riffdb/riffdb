@@ -5,10 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
-use riffdb_catalog::{
-    CatalogHistoryOutcome, CatalogIndexMigrationDriveError, CatalogIndexMigrationDriver,
-    ValidatedContractBundle, validate_catalog_history,
-};
+use riffdb_catalog::{ValidatedContractBundle, validate_catalog_history};
 use riffdb_contract_compiler::compile_contract_source;
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AdministrationSequenceAllocator, AffectedEntityV1,
@@ -25,10 +22,9 @@ use riffdb_storage_api::{
     RevocationReasonCodeV1, StoredAdministrationAuditRecordV1, StoredAdmittedProvenanceClaimsV1,
     StoredCapabilityAdministrationV1, StoredCapabilityRecordV1, StoredCatalogAdministrationV1,
     StoredCommitRecordV1, StoredContractBundleV1, StoredEntityRecordV1, StoredIndexEntryV1,
-    StoredIndexEntryV2, StoredOutcomeV1, StoredProjectionApplyV1, StoredProjectionControlV1,
-    StoredProvenanceRecordV1, StoredReactiveModuleV1, StoredReadDependenciesV1,
-    StoredServiceAuditRecordV1, StructuralEvidenceEnd, StructuralEvidencePage,
-    derive_entity_record_hash_v1,
+    StoredOutcomeV1, StoredProjectionApplyV1, StoredProjectionControlV1, StoredProvenanceRecordV1,
+    StoredReactiveModuleV1, StoredReadDependenciesV1, StoredServiceAuditRecordV1,
+    StructuralEvidenceEnd, StructuralEvidencePage, derive_entity_record_hash_v1,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, AdmittedActorContext, AggregateTypeId, Audience,
@@ -113,9 +109,6 @@ mod v2_primary;
 
 #[path = "../startup_v3_retention_tests.rs"]
 mod v3_retention;
-
-#[path = "../startup_v3_migration_tests.rs"]
-mod v3_migration;
 
 fn database_id(seed: u8) -> DatabaseId {
     DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [seed; 10])
@@ -281,188 +274,6 @@ fn compiled_migration_legacy_row(value: u64) -> StoredIndexEntryV1 {
         CanonicalRecord::new(Vec::new()).expect("covered values"),
     )
     .expect("legacy migration row")
-}
-
-fn compiled_migration_entity_row(value: u64) -> StoredEntityRecordV1 {
-    let bundle = validated_migration_bundle();
-    let entity_schema = bundle
-        .bundle()
-        .schema()
-        .entities()
-        .first()
-        .expect("migration entity");
-    let mut entity = EntityKeyBuilder::new(entity_schema.id());
-    entity.push_u64(value).expect("entity key component");
-    let target = EntityTarget::new(entity_schema.id(), entity.finish().expect("entity key"))
-        .expect("migration entity target");
-    let fields = entity_schema
-        .record()
-        .fields()
-        .iter()
-        .map(|field| (field.id(), CanonicalValue::U64(value)))
-        .collect::<Vec<_>>();
-    StoredEntityRecordV1::new(
-        target,
-        EntityVersion::first(),
-        bundle.contract_version(),
-        DurableKeySchemaBindingV1::new(
-            bundle.lineage().clone(),
-            bundle.contract_version(),
-            bundle.bundle_hash(),
-        ),
-        CanonicalRecord::new(fields).expect("migration entity fields"),
-    )
-    .expect("migration entity record")
-}
-
-fn seed_migration_entities(write: &impl FixtureRowSink, id: DatabaseId, values: &[u64]) {
-    let bundle = validated_migration_bundle();
-    let command = bundle
-        .bundle()
-        .commands()
-        .first()
-        .expect("migration command");
-    let plan = ExecutablePlanRef::new(
-        bundle.lineage().clone(),
-        bundle.contract_version(),
-        bundle.bundle_hash(),
-        command.command_id(),
-        command.plan_hash(),
-    );
-    let mut built = Vec::with_capacity(values.len());
-    for (ordinal, &value) in values.iter().enumerate() {
-        let entity = compiled_migration_entity_row(value);
-        let encoded = codec::encode_entity_record_v1(&entity).expect("encode migration entity");
-        write.put(
-            ENTITIES,
-            entity.target().key().as_bytes(),
-            encoded.as_bytes(),
-        );
-        let head = test_genesis_entity_head(&entity, CommitSequence::first(), ordinal);
-        let encoded_head = riffdb_storage_api::encode_entity_chain_head_v1(&head)
-            .expect("encode migration entity head");
-        write.put(
-            crate::layout::ENTITY_CHAIN_HEADS,
-            entity.target().key().as_bytes(),
-            encoded_head.as_bytes(),
-        );
-        built.push(entity);
-    }
-    let refs: Vec<&StoredEntityRecordV1> = built.iter().collect();
-    let commit = history_commit(CommitSequence::first(), plan, &refs);
-    {
-        let key = keys::encode_application_sequence_key(commit.commit_sequence());
-        let encoded = codec::encode_commit_record_v1(&commit).expect("encode commit");
-        write.put(COMMITS, key.as_slice(), encoded.as_bytes());
-        let identity = IdempotencyIdentity::new(
-            id,
-            Environment::new("test").expect("environment"),
-            TenantScope::Global,
-            commit.actor().principal_id().clone(),
-            commit.plan().contract_lineage().clone(),
-            commit.plan().command_id(),
-            IdempotencyKeyDigest::from_hmac_bytes(
-                DigestKeyId::new(1).expect("digest key"),
-                [0x31u8; 32],
-            ),
-        );
-        let outcome = StoredOutcomeV1::new(
-            identity.clone(),
-            commit.commit_sequence(),
-            commit.admission_request_id(),
-            commit.plan().clone(),
-            commit.canonical_input_hash(),
-            commit.actor().clone(),
-            commit.logical_time(),
-            compiled_migration_partition(1),
-            commit.partition_hash(),
-            commit.conflict_hashes().to_vec(),
-            commit.declared_outcome().clone(),
-            StoredAdmittedProvenanceClaimsV1::default(),
-            commit.provenance_id(),
-            commit.durability_mode(),
-        )
-        .expect("outcome");
-        let affected = commit
-            .entity_references()
-            .iter()
-            .map(|reference| {
-                AffectedEntityV1::from_stored_parts(
-                    reference.target().clone(),
-                    reference.entity_version(),
-                )
-            })
-            .collect();
-        let provenance = StoredProvenanceRecordV1::new(
-            commit.provenance_id(),
-            commit.commit_sequence(),
-            identity,
-            commit.admission_request_id(),
-            commit.plan().clone(),
-            commit.canonical_input_hash(),
-            commit.actor().clone(),
-            commit.logical_time(),
-            commit.partition_hash(),
-            commit.conflict_hashes().to_vec(),
-            commit.declared_outcome().outcome_id(),
-            affected,
-            commit.outbox_event_ids().to_vec(),
-            StoredAdmittedProvenanceClaimsV1::default(),
-        )
-        .expect("provenance");
-        let outcome_encoded = codec::encode_stored_outcome_v1(&outcome).expect("encode outcome");
-        let identity_key = outcome.identity().storage_key().expect("identity key");
-        write.put(
-            IDEMPOTENCY,
-            identity_key.as_bytes(),
-            outcome_encoded.as_bytes(),
-        );
-        let provenance_encoded =
-            codec::encode_provenance_record_v1(&provenance).expect("encode provenance");
-        let provenance_key = keys::encode_provenance_key(commit.provenance_id());
-        write.put(
-            PROVENANCE,
-            provenance_key.as_slice(),
-            provenance_encoded.as_bytes(),
-        );
-    }
-    let next = commit.commit_sequence().checked_next().expect("next seq");
-    let encoded_alloc =
-        codec::encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::Next(next))
-            .expect("allocator");
-    write.put_meta(META_APPLICATION_SEQUENCE, encoded_alloc.as_bytes());
-}
-
-fn compiled_migration_partition(value: u64) -> riffdb_types::PartitionKey {
-    let aggregate = validated_migration_bundle()
-        .bundle()
-        .schema()
-        .aggregates()
-        .first()
-        .expect("migration aggregate");
-    let mut partition = PartitionKeyBuilder::new(aggregate.id());
-    partition.push_u64(value).expect("partition key component");
-    partition.finish().expect("partition key")
-}
-
-fn compiled_migration_index_binding() -> riffdb_storage_api::DurableIndexSchemaBindingV1 {
-    let bundle = validated_migration_bundle();
-    let entity = bundle
-        .bundle()
-        .schema()
-        .entities()
-        .first()
-        .expect("migration entity");
-    let index = entity.indexes().first().expect("migration index");
-    let epoch =
-        riffdb_catalog::compute_index_layout_epoch_v1(bundle.bundle().schema(), entity, index)
-            .expect("migration index layout epoch");
-    riffdb_storage_api::DurableIndexSchemaBindingV1::new(
-        bundle.lineage().clone(),
-        entity.id(),
-        index.id(),
-        riffdb_storage_api::IndexLayoutEpoch::new(epoch),
-    )
 }
 
 #[test]
@@ -663,14 +474,7 @@ pub(crate) fn validate_source_store_fixture(
     let (structural_end, findings) = collect_structural(&mut session);
     assert!(findings.is_empty(), "source findings: {findings:?}");
     let (catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        panic!("invalid source catalog");
-    };
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("invalid source structure");
-    };
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let (database, session_id, _, dormant) = opened.into_parts();
     assert!(catalog.matches(database, session_id));
     dormant
@@ -690,14 +494,7 @@ pub(crate) fn open_validated_follower_fixture(
         .unwrap();
     let structural_end = finish_structural(&mut session);
     let (catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        panic!("invalid fixture catalog");
-    };
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("invalid fixture structure");
-    };
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let (database, session_id, _, dormant) = opened.into_parts();
     assert!(catalog.matches(database, session_id));
     dormant.into_follower_after_catalog_validation().unwrap()
@@ -785,9 +582,7 @@ fn initialized_empty_store_reaches_both_exact_ends_and_reopens() {
     let outcome = session
         .finish(structural_end, historical_end)
         .expect("finish evidence");
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("empty V2 store must finish cleanly");
-    };
+    let opened = outcome;
     assert_eq!(opened.database_id(), id);
     assert_eq!(opened.retained_metadata(), &fresh_initial_metadata(id));
     let (opened_id, opened_session, metadata, dormant) = opened.into_parts();
@@ -822,12 +617,9 @@ fn fresh_full_startup_completes_its_captured_locator_owner_before_writes() {
     );
     let structural = finish_structural(&mut session);
     let historical = finish_historical(&mut session);
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural, historical)
-        .expect("complete genuine startup evidence")
-    else {
-        panic!("a fresh current source must complete structural startup");
-    };
+        .expect("complete genuine startup evidence");
     let (_, _, _, dormant) = opened.into_parts();
     // Capture only the source for this test before operational handoff. Its
     // admitted owner must complete rather than being replaced by a newly
@@ -895,12 +687,9 @@ fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activatio
     );
     let structural_end = finish_structural(&mut first);
     let historical_end = finish_historical(&mut first);
-    let StructuralOpenOutcome::Clean(opened) = first
+    let opened = first
         .finish(structural_end, historical_end)
-        .expect("finish predecessor full validation")
-    else {
-        panic!("initialized current store must finish cleanly");
-    };
+        .expect("finish predecessor full validation");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -985,12 +774,9 @@ fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activatio
     );
     let structural_end = finish_structural(&mut bounded);
     let historical_end = finish_historical(&mut bounded);
-    let StructuralOpenOutcome::Clean(opened) = bounded
+    let opened = bounded
         .finish(structural_end, historical_end)
-        .expect("consume clean lifecycle")
-    else {
-        panic!("bounded startup must not request migration");
-    };
+        .expect("consume clean lifecycle");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -1042,16 +828,12 @@ fn certify_clean_close(store: RedbStore) {
         .begin_structural_evidence(inputs())
         .expect("begin full validation before certification");
     let structural_end = finish_structural(&mut session);
-    let (catalog, historical_end) = validate_catalog_history(&mut session)
+    let (_catalog, historical_end) = validate_catalog_history(&mut session)
         .expect("validate catalog before certification")
         .into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural_end, historical_end)
-        .expect("finish full validation before certification")
-    else {
-        panic!("initialized store must finish cleanly");
-    };
+        .expect("finish full validation before certification");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -1309,12 +1091,9 @@ fn activate_without_certifying(store: RedbStore) {
         .expect("begin full validation before an uncertified close");
     let structural_end = finish_structural(&mut session);
     let historical_end = finish_historical(&mut session);
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural_end, historical_end)
-        .expect("finish full validation before an uncertified close")
-    else {
-        panic!("initialized store must finish cleanly");
-    };
+        .expect("finish full validation before an uncertified close");
     let (_, _, _, dormant) = opened.into_parts();
     drop(
         dormant
@@ -1345,12 +1124,9 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
     assert!(bounded.scan.clean_close_fast);
     let structural_end = finish_structural(&mut bounded);
     let historical_end = finish_historical(&mut bounded);
-    let StructuralOpenOutcome::Clean(opened) = bounded
+    let opened = bounded
         .finish(structural_end, historical_end)
-        .expect("finish bounded clean startup")
-    else {
-        panic!("bounded startup must not request migration");
-    };
+        .expect("finish bounded clean startup");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -1643,98 +1419,6 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
     assert_eq!(
         decline(&incarnation_path),
         (Some("incarnation_mismatch"), 1)
-    );
-}
-
-#[test]
-fn migration_compare_mismatch_rolls_back_the_complete_catalog_batch() {
-    let path = TestDatabasePath::new("migration-compare-mismatch");
-    let id = database_id(0x18);
-    let store = fresh_deployed_migration_store(&path, id);
-    let rows = [
-        compiled_migration_legacy_row(1),
-        compiled_migration_legacy_row(2),
-    ];
-    let envelopes = rows
-        .iter()
-        .map(|row| {
-            riffdb_storage_api::encode_index_entry_v1_fixture(row)
-                .expect("encode V1 migration row")
-                .into_bytes()
-        })
-        .collect::<Vec<_>>();
-    plant_receipted(&store, |write| {
-        seed_migration_entities(write, id, &[1, 2]);
-        for (row, envelope) in rows.iter().zip(&envelopes) {
-            write.put(SECONDARY_INDEXES, row.key().as_bytes(), envelope.as_slice());
-        }
-    });
-
-    let substituted = StoredIndexEntryV2::new(
-        rows[1].key().clone(),
-        compiled_migration_index_binding(),
-        CanonicalRecord::new(vec![(FieldId::first(), CanonicalValue::U64(999))])
-            .expect("substituted covered values"),
-        compiled_migration_partition(2),
-    )
-    .expect("substituted V2 row");
-    let substituted_envelope = codec::encode_index_entry_v2(&substituted)
-        .expect("encode substituted V2 row")
-        .into_bytes();
-
-    let mut session = store
-        .begin_structural_evidence(inputs())
-        .expect("begin migration evidence");
-    let structural_end = finish_structural(&mut session);
-    let (catalog_outcome, historical_end) = validate_catalog_history(&mut session)
-        .expect("catalog validates migration history")
-        .into_parts();
-    let CatalogHistoryOutcome::MigrationRequired(context) = catalog_outcome else {
-        panic!("V1 catalog history must require migration");
-    };
-    let StructuralOpenOutcome::MigrationRequired(mut port) = session
-        .finish(structural_end, historical_end)
-        .expect("finish migration evidence")
-    else {
-        panic!("V1 storage history must retain a migration port");
-    };
-    port.substitute_before_apply(substituted);
-    let error = CatalogIndexMigrationDriver::new(context, port)
-        .expect("bind same-session migration driver")
-        .run()
-        .expect_err("stale compare must reject the complete batch");
-    assert!(matches!(
-        error,
-        CatalogIndexMigrationDriveError::Storage(ref error)
-            if error.kind() == StorageErrorKind::CorruptData
-    ));
-
-    let reopened = RedbStore::open(&path.0).expect("reopen after rejected batch");
-    let read = reopened
-        .shared
-        .database
-        .begin_read()
-        .expect("read rejected batch state");
-    let table = read
-        .open_table(SECONDARY_INDEXES)
-        .expect("secondary index table");
-    assert_eq!(
-        table
-            .get(rows[0].key().as_bytes())
-            .expect("read first row")
-            .expect("first row exists")
-            .value(),
-        envelopes[0].as_slice(),
-        "the first rewrite must roll back when the second compare is stale"
-    );
-    assert_eq!(
-        table
-            .get(rows[1].key().as_bytes())
-            .expect("read second row")
-            .expect("second row exists")
-            .value(),
-        substituted_envelope.as_slice(),
-        "the independently committed stale row must remain exact"
     );
 }
 
@@ -4058,9 +3742,7 @@ fn projection_frontier_and_marker_prefix_defects_are_derived_only() {
     let outcome = session
         .finish(structural_end, historical_end)
         .expect("derived findings do not withhold ports");
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("V2 derived-state fixture must finish cleanly");
-    };
+    let opened = outcome;
     assert_eq!(opened.database_id(), database_id(0x75));
 
     // The complete walk (background scrub) owns population findings: the
@@ -4883,9 +4565,7 @@ fn the_publication_proof_survives_the_validated_prefix_fast_path() {
         .finish(structural_end, historical_end)
         .expect("a clean structural pass must release the ports");
 
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("intact publication fixture must validate cleanly");
-    };
+    let opened = outcome;
     let (_, _, _, dormant) = opened.into_parts();
     drop(
         dormant
@@ -5605,9 +5285,7 @@ pub(crate) fn open_cleanly(store: RedbStore) -> crate::RedbOperationalPorts {
     let outcome = session
         .finish(structural_end, historical_end)
         .expect("a clean structural pass must release the ports");
-    let StructuralOpenOutcome::Clean(opened) = outcome else {
-        panic!("an intact history must open clean");
-    };
+    let opened = outcome;
     let (_, _, _, dormant) = opened.into_parts();
     dormant
         .into_operational_after_catalog_validation()
@@ -6175,12 +5853,11 @@ fn a_drifted_terminal_census_is_refused_at_the_next_open() {
     );
     let structural_end = finish_structural(&mut session);
     let historical_end = drain_historical(&mut session);
-    assert!(matches!(
+    drop(
         session
             .finish(structural_end, historical_end)
             .expect("bounded exact ends over a drifted count claim"),
-        StructuralOpenOutcome::Clean(_)
-    ));
+    );
     drop(shared);
 
     // The drifted proof can never be retained as exact-current: invalidate

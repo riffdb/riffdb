@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use riffdb_auth::{CapabilityDigestKeyProvider, SystemEntropy, issue_capability_token};
-use riffdb_catalog::{CatalogHistoryOutcome, validate_catalog_history};
+use riffdb_catalog::validate_catalog_history;
 use riffdb_client_rust::{
     BearerCredential, CallMetadata, ClientError, DatabaseAlias, DetailsFreeStatus, RiffDbClient, v1,
 };
@@ -23,7 +23,7 @@ use riffdb_storage_api::{
     CapabilityBootstrapResult, CapabilityRequestedRecordV1, EvidencePageLimit,
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+    StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{RedbOperationalPorts, RedbStore};
 use riffdb_types::{
@@ -83,13 +83,8 @@ fn open_stopped_primary(path: &Path) -> TestResult<RedbOperationalPorts> {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (history, history_end) = validate_catalog_history(&mut session)?.into_parts();
-    if !matches!(history, CatalogHistoryOutcome::Ready(_)) {
-        return Err("fresh primary catalog history is not ready".into());
-    }
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, history_end)? else {
-        return Err("fresh primary did not open cleanly".into());
-    };
+    let (_history, history_end) = validate_catalog_history(&mut session)?.into_parts();
+    let opened = session.finish(end, history_end)?;
     Ok(opened
         .into_parts()
         .3

@@ -29,14 +29,7 @@ fn receipts(shared: &crate::store::SharedRedb) -> Vec<AuthoritativeTransactionV3
 fn finish_v3(mut session: RedbStructuralEvidenceSession) -> crate::RedbOperationalPorts {
     let structural_end = finish_structural(&mut session);
     let (catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        panic!("V3 fixture catalog must validate");
-    };
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("complete V3 must not require a legacy migration");
-    };
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let (database_id, session_id, _, dormant) = opened.into_parts();
     assert!(catalog.matches(database_id, session_id));
     dormant.into_operational_after_catalog_validation().unwrap()
@@ -70,11 +63,7 @@ fn fresh_v3_activation_waits_for_catalog_join_and_cancelled_handoff_is_read_only
     assert!(!session.scan.checkpoint_verified);
     let structural_end = finish_structural(&mut session);
     let historical_end = finish_historical(&mut session);
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("fresh database must not require an index migration");
-    };
+    let opened = session.finish(structural_end, historical_end).unwrap();
     assert_eq!(shared.durable_commit_epoch(), epoch);
     assert_eq!(metadata(&shared), before);
     assert!(opened.into_parts().3.pending_v3_activation.is_some());
@@ -776,14 +765,7 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
             assert_eq!(session.scan.checkpoint_verified, prefix);
             let (catalog, historical) =
                 validate_catalog_history(&mut session).unwrap().into_parts();
-            let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-                panic!("catalog validation");
-            };
-            let StructuralOpenOutcome::Clean(opened) =
-                session.finish(structural, historical).unwrap()
-            else {
-                panic!("follower requires complete current format");
-            };
+            let opened = session.finish(structural, historical).unwrap();
             let (database_id, session_id, _, dormant) = opened.into_parts();
             assert!(catalog.matches(database_id, session_id));
             let applier = dormant.into_follower_after_catalog_validation().unwrap();
@@ -879,13 +861,7 @@ fn newly_materialized_follower_preserves_validated_prefix_and_reopens_with_uncha
         let structural = finish_structural(&mut session);
         assert_eq!(session.scan.checkpoint_verified, prefix);
         let (catalog, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
-        let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-            panic!("materialized catalog");
-        };
-        let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-        else {
-            panic!("materialized current format");
-        };
+        let opened = session.finish(structural, historical).unwrap();
         let (database, session_id, _, dormant) = opened.into_parts();
         assert!(catalog.matches(database, session_id));
         let applier = dormant.into_follower_after_catalog_validation().unwrap();

@@ -120,13 +120,8 @@ fn graceful_close_preserves_complete_protected_source_and_refuses_pending_resche
     let store = RedbStore::open(&source_path).unwrap();
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     let structural_end = finish_structural(&mut session);
-    let (catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("genuine command fixture must validate completely");
-    };
+    let (_catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
     // Use the supported production admission path if this actual source starts Pending.
@@ -504,12 +499,9 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
         assert!(!session.clean_close_fast_path());
         let structural_end = finish_structural(&mut session);
         let historical_end = drain_historical(&mut session);
-        assert!(matches!(
-            session
+        drop(session
                 .finish(structural_end, historical_end)
-                .expect("stage-failure exact ends"),
-            StructuralOpenOutcome::Clean(_)
-        ));
+                .expect("stage-failure exact ends"));
     }
 
     let before_path = TestDatabasePath::new("graceful-clean-before-commit");
@@ -547,12 +539,9 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
     assert!(session.bounded_dirty_startup_path());
     let structural_end = finish_structural(&mut session);
     let historical_end = drain_historical(&mut session);
-    assert!(matches!(
-        session
+    drop(session
             .finish(structural_end, historical_end)
-            .expect("dirty fallback exact ends"),
-        StructuralOpenOutcome::Clean(_)
-    ));
+            .expect("dirty fallback exact ends"));
 
     let after_path = TestDatabasePath::new("graceful-clean-after-commit");
     let (store, _) = fresh_checkpointable_history_store(&after_path, 4);
@@ -591,12 +580,9 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
     );
     let structural_end = finish_structural(&mut session);
     let historical_end = drain_historical(&mut session);
-    assert!(matches!(
-        session
+    drop(session
             .finish(structural_end, historical_end)
-            .expect("clean successor exact ends"),
-        StructuralOpenOutcome::Clean(_)
-    ));
+            .expect("clean successor exact ends"));
 }
 
 // req: STO-023, REC-001, REC-002, REC-004, PERF-007, PERF-013, PERF-019
@@ -729,12 +715,9 @@ fn assert_dirty_reopen_reaches_exact_ends(path: &TestDatabasePath) {
     assert!(!session.clean_close_fast_path());
     let structural_end = finish_structural(&mut session);
     let historical_end = drain_historical(&mut session);
-    assert!(matches!(
-        session
+    drop(session
             .finish(structural_end, historical_end)
-            .expect("unusable-checkpoint exact ends"),
-        StructuralOpenOutcome::Clean(_)
-    ));
+            .expect("unusable-checkpoint exact ends"));
 }
 
 /// These fixtures deliberately omit graceful certification to exercise DIRTY
@@ -794,13 +777,8 @@ fn genuine_close_schedule_source(
     };
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     let structural_end = finish_structural(&mut session);
-    let (catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("genuine command fixture must validate completely");
-    };
+    let (_catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
     if let Some(waiter) = ports.initial_native_dependency().unwrap() {

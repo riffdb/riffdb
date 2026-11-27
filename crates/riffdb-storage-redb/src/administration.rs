@@ -1044,31 +1044,6 @@ impl CatalogRepository for RedbOperationalPorts {
     }
 }
 
-pub(crate) fn validate_non_envelope_migration_or_retirement_row(
-    table_name: &str,
-    key: &[u8],
-    value: &[u8],
-) -> Result<bool, StorageError> {
-    use redb::TableHandle as _;
-    if table_name == CONTRACT_WRITE_RETIREMENTS.name()
-        && crate::keys::is_catalog_serving_floor_key(key)
-    {
-        let lineage = crate::keys::decode_catalog_serving_floor_key(key).map_err(|_| corrupt())?;
-        crate::keys::decode_catalog_serving_floor_value(&lineage, value).map_err(|_| corrupt())?;
-        return Ok(true);
-    }
-    if table_name == CONTRACT_MIGRATIONS.name()
-        && crate::keys::is_contract_migration_bundle_key(key)
-    {
-        let migration =
-            crate::keys::decode_contract_migration_bundle_key(key).map_err(|_| corrupt())?;
-        crate::keys::decode_contract_migration_bundle_value(migration, value)
-            .map_err(|_| corrupt())?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 impl RedbOperationalPorts {
     /// Publishes and checkpoints any pending/published journal suffix under
     /// the mutation gate after awaiting background locator readiness so

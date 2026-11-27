@@ -17,10 +17,7 @@ fn native_prune_then_outbox_drain_preserves_source_validation_qualification() {
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     let structural = finish_structural(&mut session);
     let (_, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("actual native command source must validate");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     let outcomes_text = std::fs::read_to_string(directory.join("expected-outcomes.hex")).unwrap();
@@ -245,10 +242,7 @@ fn eligible_native_extent_retries_after_global_barrier_release_without_scanning_
         let mut session = store.begin_structural_evidence(inputs()).unwrap();
         let structural = finish_structural(&mut session);
         let (_, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
-        let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-        else {
-            panic!("native command fixture must validate");
-        };
+        let opened = session.finish(structural, historical).unwrap();
         let (_, _, _, dormant) = opened.into_parts();
         let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
         let PendingOutboxScanV1::ExactEnd { items } = ports

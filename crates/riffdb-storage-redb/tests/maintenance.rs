@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use redb::{ReadableDatabase, TableDefinition};
-use riffdb_catalog::{CatalogHistoryOutcome, validate_catalog_history};
+use riffdb_catalog::validate_catalog_history;
 use riffdb_storage_api::{
     AuditPrincipalV1, BackupBuildMetadataV1, ContractMigrationAdmissionV1,
     ContractMigrationArtifactFileV1, ContractMigrationArtifactsV1,
@@ -21,7 +21,7 @@ use riffdb_storage_api::{
     OfflineMaintenanceReceiptV2, OfflineRestoreOverwritePolicyV1,
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
     StartupValidationInputs, StorageErrorKind, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+    StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
     RedbMaintenanceFailpoint, RedbMaintenanceStorage, RedbMaintenanceTestController, RedbStore,
@@ -727,12 +727,11 @@ fn complete_structural_validation(path: &Path) -> DatabaseId {
             HistoricalEvidencePage::ExactEnd(end) => break end,
         }
     };
-    assert!(matches!(
+    drop(
         session
             .finish(structural_end, historical_end)
             .expect("finish validation"),
-        StructuralOpenOutcome::Clean(_)
-    ));
+    );
     database_id
 }
 
@@ -776,16 +775,12 @@ fn certify_clean_close(path: &Path) {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog, historical_end) = validate_catalog_history(&mut session)
+    let (_catalog, historical_end) = validate_catalog_history(&mut session)
         .expect("catalog history")
         .into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural_end, historical_end)
-        .expect("finish startup")
-    else {
-        panic!("current format must not require migration");
-    };
+        .expect("finish startup");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
@@ -2618,16 +2613,12 @@ fn deploy_rejects_revoked_capability_inside_write_transaction() {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog, historical_end) = validate_catalog_history(&mut session)
+    let (_catalog, historical_end) = validate_catalog_history(&mut session)
         .expect("catalog history")
         .into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural_end, historical_end)
-        .expect("finish startup")
-    else {
-        panic!("fresh store must open cleanly");
-    };
+        .expect("finish startup");
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant
         .into_operational_after_catalog_validation()

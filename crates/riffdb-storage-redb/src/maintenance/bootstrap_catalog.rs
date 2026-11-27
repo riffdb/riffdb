@@ -4,7 +4,7 @@ use super::*;
 use riffdb_storage_api::{
     EntityTarget, EvidencePageLimit, HistoricalBundleEvidence, HistoricalEvidenceCursor,
     HistoricalEvidencePage, OpenSessionId, StoredEntityRecordV1, StructuralEvidenceCursor,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome, UniqueIndexTarget,
+    StructuralEvidencePage, StructuralEvidenceSession, StructurallyOpened, UniqueIndexTarget,
     UniqueOccupancyKind,
 };
 use riffdb_types::{ContractBundleHash, ContractLineage, ContractVersion, DatabaseId};
@@ -94,7 +94,6 @@ impl StructuralEvidenceSession for RedbBootstrapCatalogSession {
     type DormantPorts = crate::RedbDormantPorts;
     type StructuralEnd = crate::RedbStructuralEvidenceEnd;
     type HistoricalEnd = crate::RedbHistoricalEvidenceEnd;
-    type MigrationPort = crate::RedbStartupIndexMigrationPort;
     fn database_id(&self) -> DatabaseId {
         self.session.database_id()
     }
@@ -157,7 +156,7 @@ impl StructuralEvidenceSession for RedbBootstrapCatalogSession {
         self,
         _structural: Self::StructuralEnd,
         _historical: Self::HistoricalEnd,
-    ) -> Result<StructuralOpenOutcome<Self::DormantPorts, Self::MigrationPort>, StorageError> {
+    ) -> Result<StructurallyOpened<Self::DormantPorts>, StorageError> {
         Err(corrupt())
     }
 }

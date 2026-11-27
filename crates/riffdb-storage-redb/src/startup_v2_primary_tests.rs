@@ -105,14 +105,7 @@ fn finish_source(store: RedbStore) -> crate::RedbOperationalPorts {
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        panic!("valid fresh catalog");
-    };
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("fresh structural proof");
-    };
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let (id, session_id, _, dormant) = opened.into_parts();
     assert!(catalog.matches(id, session_id));
     dormant.into_operational_after_catalog_validation().unwrap()
@@ -246,16 +239,11 @@ fn restored_incarnation_requires_full_proof_before_registry_completion_renewal()
     assert!(!session.bounded_dirty_startup_path());
     assert!(!session.clean_close_fast_path());
     let structural_end = finish_structural(&mut session);
-    let (catalog, historical_end) = session
+    let (_catalog, historical_end) = session
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("complete successor structural proof");
-    };
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let ports = opened
         .into_parts()
         .3
@@ -302,10 +290,6 @@ fn registry_completion_requires_exact_end_and_survives_only_compatible_writes() 
     let _structural = finish_structural(&mut session);
     assert_eq!(registry().validation(), RecordRegistryValidation::Pending);
     let validation = session.validate_startup_catalog_history().unwrap();
-    assert!(matches!(
-        validation.outcome(),
-        CatalogHistoryOutcome::Ready(_)
-    ));
     // Even both successful walks are insufficient until their owner's atomic
     // completion receipt commits. Cancellation drops the exclusive capability.
     drop(validation);
@@ -664,13 +648,8 @@ fn v2_clean_close_requires_complete_startup_and_keeps_lifecycle_bytes() {
     // point-validated at open), never to the clean-certificate fast path.
     assert!(session.bounded_dirty_startup_path());
     let structural_end = finish_structural(&mut session);
-    let (catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) =
-        session.finish(structural_end, historical_end).unwrap()
-    else {
-        panic!("complete V2 validation must succeed");
-    };
+    let (_catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
+    let opened = session.finish(structural_end, historical_end).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
     // The ports-level `clean_close_fast_startup` flag now covers both bounded

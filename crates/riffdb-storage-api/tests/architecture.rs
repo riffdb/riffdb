@@ -104,21 +104,17 @@ fn completed_startup_handoff_owns_the_same_session_retained_metadata() {
     assert!(source.contains("_authority: P::CompletionAuthority"));
 }
 
+// ADR-0399: before 1.0 startup never migrates an index row; a finished
+// session yields only checked dormant ports, never a migration capability.
 #[test]
-fn startup_migration_port_exposes_identity_but_no_catalog_authority() {
+fn startup_finish_releases_no_index_migration_capability() {
     let source = include_str!("../src/startup.rs");
-    for required in [
-        "pub trait StartupIndexMigrationPort: Sized {",
-        "fn database_id(&self) -> DatabaseId;",
-        "fn open_session_id(&self) -> OpenSessionId;",
-    ] {
-        assert!(
-            source.contains(required),
-            "missing identity-only port surface `{required}`"
-        );
-    }
-
+    assert!(source.contains(") -> Result<StructurallyOpened<Self::DormantPorts>, StorageError>;"));
     for forbidden in [
+        "StartupIndexMigrationPort",
+        "type MigrationPort",
+        "MigrationRequired",
+        "StructuralOpenOutcome",
         "IndexMigrationCatalogAuthority",
         "IndexMigrationCatalogTracker",
         "IndexMigrationCatalogAdvance",

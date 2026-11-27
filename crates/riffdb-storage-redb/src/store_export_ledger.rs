@@ -17,17 +17,3 @@ pub(super) fn needs_installation(
         Err(error) => Err(table_error(error)),
     }
 }
-
-pub(super) fn install_empty_legacy_table(shared: &SharedRedb) -> Result<(), StorageError> {
-    let mut transaction = shared.database.begin_write().map_err(transaction_error)?;
-    transaction.set_two_phase_commit(shared.application_commit_profile.uses_two_phase());
-    transaction
-        .set_durability(Durability::Immediate)
-        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    drop(
-        transaction
-            .open_table(crate::layout::APPLICATION_EXPORT_PAGE_COMMITMENTS)
-            .map_err(table_error)?,
-    );
-    shared.commit_durable(transaction)
-}

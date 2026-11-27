@@ -37,9 +37,7 @@ fn fresh_operational() -> (
     crate::test_path::ScopedDirectory,
     crate::RedbOperationalPorts,
 ) {
-    use riffdb_storage_api::{
-        StructuralEvidenceOpen, StructuralEvidenceSession, StructuralOpenOutcome,
-    };
+    use riffdb_storage_api::{StructuralEvidenceOpen, StructuralEvidenceSession};
     let directory = crate::test_path::ScopedDirectory::new("source-usage-capture-handoff");
     let mut store = crate::RedbStore::open(directory.join("database.redb")).unwrap();
     let database =
@@ -53,10 +51,7 @@ fn fresh_operational() -> (
         .validate_startup_catalog_history()
         .unwrap()
         .into_parts();
-    let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-    else {
-        panic!("same-owner Fresh fixture must complete genuine startup");
-    };
+    let opened = session.finish(structural, historical).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let mut ports = dormant.into_operational_after_catalog_validation().unwrap();
     super::native_source_command_fixture::activate(&mut ports).unwrap();

@@ -1,6 +1,7 @@
 //! Isolated typed-row cache evidence; these fixtures do not grant server readiness.
 // req: REP-002, REP-003, PERF-007
 use super::*;
+use crate::layout::OUTBOX;
 use riffdb_storage_api::{
     OutboxDestinationIdV1, StoredDurableEventV1, StoredEventRouteV1, StoredOutboxIntentV1,
     StoredOutboxStatusV1,

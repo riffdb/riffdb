@@ -719,19 +719,13 @@ mod tests {
                 StructuralEvidencePage::ExactEnd(end) => break end,
             }
         };
-        let (catalog, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)
+        let (_catalog, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)
             .expect("catalog history")
             .into_parts();
-        assert!(matches!(
-            catalog,
-            riffdb_catalog::CatalogHistoryOutcome::Ready(_)
-        ));
         let outcome = session
             .finish(structural_end, historical_end)
             .expect("finish scratch evidence");
-        let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = outcome else {
-            panic!("scratch source must open cleanly");
-        };
+        let opened = outcome;
         let (_, _, _, dormant) = opened.into_parts();
         let ports = dormant
             .into_operational_after_catalog_validation()
@@ -772,19 +766,13 @@ mod tests {
                 StructuralEvidencePage::ExactEnd(end) => break end,
             }
         };
-        let (catalog, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)
+        let (_catalog, historical_end) = riffdb_catalog::validate_catalog_history(&mut session)
             .expect("catalog history")
             .into_parts();
-        assert!(matches!(
-            catalog,
-            riffdb_catalog::CatalogHistoryOutcome::Ready(_)
-        ));
         let outcome = session
             .finish(structural_end, historical_end)
             .expect("finish shared-handle evidence");
-        let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = outcome else {
-            panic!("shared-handle open must be clean")
-        };
+        let opened = outcome;
         let (_, _, _, dormant) = opened.into_parts();
         dormant
             .into_operational_after_catalog_validation()

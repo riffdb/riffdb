@@ -1235,12 +1235,6 @@ fn open_operational(store: RedbStore) -> RedbOperationalPorts {
     let opened = session
         .finish(structural_end, historical_end)
         .expect("finish structural validation");
-    let riffdb_catalog::CatalogHistoryOutcome::Ready(history) = history else {
-        panic!("unexpected migration requirement");
-    };
-    let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = opened else {
-        panic!("unexpected migration port");
-    };
     assert!(history.matches(opened.database_id(), opened.open_session_id()));
     let (_, _, _, dormant): (_, _, _, RedbDormantPorts) = opened.into_parts();
     dormant

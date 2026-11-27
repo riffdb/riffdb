@@ -180,12 +180,12 @@ then the initialization marker before creating the redb container. A crash
 with only those markers (or an empty container) resumes initialization on the
 next start.
 
-The current durable-record registry adds the private clean-close lifecycle
-record through one exact predecessor-to-successor registry migration. That
-migration does not synthesize clean evidence: the first open performs complete
-validation and records dirty lifecycle state. A matching clean lifecycle record
-is eligible only under the exact successor registry digest. Older binaries do
-not recognize that registry and downgrade remains unsupported.
+The daemon opens only a store whose durable-record registry is this release's
+own; it migrates no registry and rewrites no legacy index row at open
+(`ADR-0399`). A store holding another release's registry, or a legacy V1 index
+row, is refused with the incompatible-format error and left unchanged. A
+matching clean lifecycle record is eligible only under this release's registry
+digest. Downgrade remains unsupported.
 
 Clean-close compatibility is exact rather than best effort:
 
@@ -195,11 +195,10 @@ Clean-close compatibility is exact rather than best effort:
 | Destructive restore or maintenance replacement | May be copied as source bytes | Invalidated by the new history incarnation; dirty startup |
 | Complete stopped lifecycle-unit copy | Preserved with its matching journal and format marker | Preserved while every bound root and identity remains exact |
 | Bare database-file copy | May be copied | Ineligible without the matching journal, marker, and lifecycle unit; dirty startup |
-| Registry migration or incompatible internal format | Old bytes may remain readable during the transition | Invalidated or refused fail-closed; complete validation is never skipped |
-| Compatible marker-only format upgrade | Preserved with the unchanged internal lifecycle unit | Preserved after the backup-bound marker transition |
+| Another release's registry or incompatible internal format | Not read | Refused fail-closed before readiness; nothing is changed |
 | History-incarnation rotation | Preserved until ordinary lifecycle replacement | Invalidated; dirty startup |
 | Retention hold change or prune | Preserved until ordinary lifecycle replacement | Invalidated by changed retention roots; dirty startup |
-| Offline storage scrub (`riffdb storage scrub`) | Engine repair, journal recovery, or compatible registry migration may physically change bytes | Complete validation fails closed as applicable, creates no eligibility, and makes no new semantic application-authority mutation; the reopen is an ordinary startup |
+| Offline storage scrub (`riffdb storage scrub`) | Engine repair or journal recovery may physically change bytes | Complete validation fails closed as applicable, creates no eligibility, and makes no new semantic application-authority mutation; the reopen is an ordinary startup |
 
 Only an unchanged, completely and gracefully stopped lifecycle unit can reuse a
 matching record. A dirty startup recovers the journal suffix and validates the

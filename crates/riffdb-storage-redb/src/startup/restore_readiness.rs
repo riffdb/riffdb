@@ -97,9 +97,6 @@ pub(crate) fn validate_private_restore_readiness_with_history(
     session.set_cancellation(cancellation);
     let (catalog, structural_end, historical_end) =
         RedbOfflineIntegrityScrub::walk_session(&mut session)?;
-    let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-    };
     session.check_cancellation()?;
     if session.scan.purpose != EvidenceOpenPurpose::PrivateRestoreReadiness
         || !session.scan.bounded_dirty_startup

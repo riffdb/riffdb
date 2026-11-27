@@ -1,15 +1,9 @@
 //! Exact-end same-session historical catalog validation.
 
-use std::collections::VecDeque;
 use std::num::{NonZeroU16, NonZeroU32};
 
 use riffdb_catalog::{
-    CatalogErrorKind, CatalogHistoryOutcome, CatalogHistoryValidation,
-    CatalogIndexMigrationApplied, CatalogIndexMigrationBackend, CatalogIndexMigrationBundleRequest,
-    CatalogIndexMigrationBundleResponse, CatalogIndexMigrationCompletion,
-    CatalogIndexMigrationContext, CatalogIndexMigrationDriveError, CatalogIndexMigrationDriver,
-    CatalogIndexMigrationInstruction, CatalogIndexMigrationPendingBatch, CatalogIndexMigrationScan,
-    CatalogIndexMigrationScanRequest, ValidatedCatalogHistory, ValidatedContractBundle,
+    CatalogErrorKind, CatalogHistoryValidation, ValidatedCatalogHistory, ValidatedContractBundle,
     validate_catalog_history,
 };
 use riffdb_contract_compiler::{compile_contract_source, compile_contract_successor};
@@ -20,12 +14,11 @@ use riffdb_storage_api::{
     EvidencePageLimit, HistoricalActiveCatalogEvidence, HistoricalBundleBytes,
     HistoricalBundleEvidence, HistoricalCapabilityPartitionEvidenceV1, HistoricalEvidenceCursor,
     HistoricalEvidenceEnd, HistoricalEvidencePage, HistoricalPersistedKeyEvidenceV1,
-    HistoricalSemanticEvidence, IndexMigrationCursor, IndexMigrationRowEvidence,
-    LegacyStoredIndexEpochV1, OpenSessionId, PartitionScopeV1, StartupIndexMigrationPort,
-    StorageError, StorageErrorKind, StorageValueError, StoredCapabilityRecordV1,
+    HistoricalSemanticEvidence, IndexMigrationRowEvidence, LegacyStoredIndexEpochV1, OpenSessionId,
+    PartitionScopeV1, StorageError, StorageErrorKind, StoredCapabilityRecordV1,
     StoredEntityRecordV1, StoredIndexEntryV1, StoredIndexEntryV2, StructuralEvidenceCursor,
     StructuralEvidenceEnd, StructuralEvidencePage, StructuralEvidenceSession,
-    StructuralOpenOutcome, StructurallyDecodedIndexRangePrefixV1, UniqueIndexTarget,
+    StructurallyDecodedIndexRangePrefixV1, StructurallyOpened, UniqueIndexTarget,
     UniqueOccupancyKind,
 };
 use riffdb_types::{
@@ -91,21 +84,6 @@ impl StructuralEvidenceEnd for FakeStructuralEnd {
     }
 }
 
-struct FakeMigrationPort {
-    database_id: DatabaseId,
-    open_session_id: OpenSessionId,
-}
-
-impl StartupIndexMigrationPort for FakeMigrationPort {
-    fn database_id(&self) -> DatabaseId {
-        self.database_id
-    }
-
-    fn open_session_id(&self) -> OpenSessionId {
-        self.open_session_id
-    }
-}
-
 struct FakeDormantPorts;
 
 impl DormantPortBundle for FakeDormantPorts {
@@ -137,7 +115,6 @@ impl StructuralEvidenceSession for FakeSession {
     type DormantPorts = FakeDormantPorts;
     type StructuralEnd = FakeStructuralEnd;
     type HistoricalEnd = FakeHistoricalEnd;
-    type MigrationPort = FakeMigrationPort;
 
     fn database_id(&self) -> DatabaseId {
         self.database_id
@@ -271,7 +248,7 @@ impl StructuralEvidenceSession for FakeSession {
         self,
         _structural_end: Self::StructuralEnd,
         _historical_end: Self::HistoricalEnd,
-    ) -> Result<StructuralOpenOutcome<Self::DormantPorts, Self::MigrationPort>, StorageError> {
+    ) -> Result<StructurallyOpened<Self::DormantPorts>, StorageError> {
         Err(storage_error(StorageErrorKind::InvariantViolation))
     }
 }
@@ -318,12 +295,7 @@ fn session(
 }
 
 fn ready_history<E>(validation: &CatalogHistoryValidation<E>) -> &ValidatedCatalogHistory {
-    match validation.outcome() {
-        CatalogHistoryOutcome::Ready(history) => history,
-        CatalogHistoryOutcome::MigrationRequired(_) => {
-            panic!("fixture unexpectedly requires index migration")
-        }
-    }
+    validation.history()
 }
 
 fn storage_error(kind: StorageErrorKind) -> StorageError {
@@ -986,12 +958,7 @@ fn startup_unique_reciprocity_accepts_exact_owner_and_rejects_torn_or_orphan_sta
     );
     exact.entities.push(record.clone());
     exact.unique_state = FakeUniqueState::Owned;
-    assert!(matches!(
-        validate_catalog_history(&mut exact)
-            .expect("exact reciprocal unique state validates")
-            .outcome(),
-        CatalogHistoryOutcome::Ready(_)
-    ));
+    validate_catalog_history(&mut exact).expect("exact reciprocal unique state validates");
 
     let mut orphan = session(
         vec![
@@ -1108,7 +1075,10 @@ fn startup_history_wires_the_exact_bundle_count_boundary() {
 }
 
 #[test]
-fn index_rows_require_migration_for_v1_and_exact_historical_partition_for_v2() {
+// ADR-0399: a legacy V1 index row is refused with the typed
+// incompatible-format error, never migrated; a V2 row must carry its exact
+// historical partition.
+fn index_rows_refuse_v1_and_require_exact_historical_partition_for_v2() {
     const INDEXED: &str = r#"
 contract IndexedMigration version 1 {
   entity Row {
@@ -1140,16 +1110,14 @@ contract IndexedMigration version 1 {
         CursorFault::None,
     );
     legacy.entities.push(migration_row_entity(&bundle, 42));
-    let legacy = validate_catalog_history(&mut legacy).expect("valid V1 history");
-    let CatalogHistoryOutcome::MigrationRequired(context) = legacy.outcome() else {
-        panic!("a checked V1 row must not produce readiness");
-    };
-    assert_eq!(context.database_id(), database());
+    let refused = validate_catalog_history(&mut legacy)
+        .err()
+        .expect("a V1 index row must not produce readiness");
+    assert_eq!(refused.kind(), CatalogErrorKind::Storage);
     assert_eq!(
-        context.open_session_id(),
-        OpenSessionId::new(7).expect("session")
+        refused.storage_kind(),
+        Some(StorageErrorKind::IncompatibleFormat)
     );
-    assert_eq!(context.evidence_count(), 3);
 
     let mut current = session(
         vec![
@@ -1166,7 +1134,7 @@ contract IndexedMigration version 1 {
     );
     current.entities.push(migration_row_entity(&bundle, 42));
     let current = validate_catalog_history(&mut current).expect("valid V2 history");
-    assert!(matches!(current.outcome(), CatalogHistoryOutcome::Ready(_)));
+    assert_eq!(ready_history(&current).evidence_count(), 3);
 
     let mut wrong = PartitionKeyBuilder::new(AggregateTypeId::new(99).expect("aggregate"));
     wrong.push_u64(42).expect("partition component");
@@ -1190,353 +1158,6 @@ contract IndexedMigration version 1 {
             .kind(),
         CatalogErrorKind::InvalidHistoricalEvidence
     );
-}
-
-#[derive(Debug)]
-struct DriverOutput {
-    final_cursor: IndexMigrationCursor,
-    rewritten_partition: Option<PartitionKey>,
-    bundle_reads: usize,
-    apply_count: usize,
-    instruction_count: usize,
-}
-
-struct DriverBackend {
-    database_id: DatabaseId,
-    open_session_id: OpenSessionId,
-    pages: VecDeque<Vec<IndexMigrationRowEvidence>>,
-    bundle: HistoricalBundleEvidence,
-    next: IndexMigrationCursor,
-    rewritten_partition: Option<PartitionKey>,
-    bundle_reads: usize,
-    apply_count: usize,
-    instruction_count: usize,
-}
-
-impl StartupIndexMigrationPort for DriverBackend {
-    fn database_id(&self) -> DatabaseId {
-        self.database_id
-    }
-
-    fn open_session_id(&self) -> OpenSessionId {
-        self.open_session_id
-    }
-}
-
-impl CatalogIndexMigrationBackend for DriverBackend {
-    type Output = DriverOutput;
-
-    fn read_index_migration_page(
-        mut self,
-        request: CatalogIndexMigrationScanRequest<Self>,
-    ) -> Result<CatalogIndexMigrationScan<Self>, StorageError> {
-        if request.cursor() != self.next {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-        let Some(rows) = self.pages.pop_front() else {
-            return request.exact_end(self).map_err(migration_value_error);
-        };
-        let next = request
-            .cursor()
-            .advanced(
-                u64::try_from(rows.len())
-                    .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?,
-            )
-            .map_err(migration_value_error)?;
-        self.next = next;
-        request
-            .page(self, rows, next)
-            .map_err(migration_value_error)
-    }
-
-    fn read_historical_bundle(
-        mut self,
-        request: CatalogIndexMigrationBundleRequest<Self>,
-    ) -> Result<CatalogIndexMigrationBundleResponse<Self>, StorageError> {
-        self.bundle_reads += 1;
-        let bundle = self.bundle.clone();
-        request.respond(self, bundle).map_err(migration_value_error)
-    }
-
-    fn apply_index_migration_batch(
-        mut self,
-        pending: CatalogIndexMigrationPendingBatch<Self>,
-    ) -> Result<CatalogIndexMigrationApplied<Self>, StorageError> {
-        if pending.batch().instructions().is_empty() {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-        for instruction in pending.batch().instructions() {
-            let CatalogIndexMigrationInstruction::V1Rewrite(rewrite) = instruction else {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
-            };
-            self.rewritten_partition = Some(rewrite.replacement().partition_key().clone());
-            self.instruction_count += 1;
-        }
-        self.apply_count += 1;
-        pending.applied(self).map_err(migration_value_error)
-    }
-
-    fn finish_index_migration(
-        self,
-        completion: CatalogIndexMigrationCompletion<Self>,
-    ) -> Result<Self::Output, StorageError> {
-        if completion.final_cursor() != self.next {
-            return Err(storage_error(StorageErrorKind::InvariantViolation));
-        }
-        Ok(DriverOutput {
-            final_cursor: completion.final_cursor(),
-            rewritten_partition: self.rewritten_partition,
-            bundle_reads: self.bundle_reads,
-            apply_count: self.apply_count,
-            instruction_count: self.instruction_count,
-        })
-    }
-}
-
-fn migration_value_error(error: StorageValueError) -> StorageError {
-    let kind = match error {
-        StorageValueError::LimitExceeded | StorageValueError::SizeOverflow => {
-            StorageErrorKind::LimitExceeded
-        }
-        StorageValueError::Empty
-        | StorageValueError::NonCanonicalOrder
-        | StorageValueError::Duplicate
-        | StorageValueError::IdentityMismatch
-        | StorageValueError::InvalidShape => StorageErrorKind::InvariantViolation,
-    };
-    storage_error(kind)
-}
-
-fn migration_context(
-    bundle: &ValidatedContractBundle,
-    stored: &HistoricalBundleEvidence,
-    key: riffdb_types::IndexEntryKey,
-) -> CatalogIndexMigrationContext {
-    let entity = bundle.bundle().schema().entities().first().expect("entity");
-    let index = entity.indexes().first().expect("index");
-    let decoded = index
-        .key_schema()
-        .decode_index(&key)
-        .expect("decode index key");
-    let id = match entity
-        .primary_key()
-        .decode_entity(decoded.entity_key())
-        .expect("decode entity key")
-        .as_slice()
-    {
-        [CanonicalValue::U64(id)] => *id,
-        other => panic!("unexpected entity key components: {other:?}"),
-    };
-    let mut startup = session(
-        vec![
-            vec![HistoricalSemanticEvidence::Bundle(stored.clone())],
-            vec![active(bundle)],
-            vec![migration_v1_evidence(bundle, key)],
-        ],
-        vec![stored.clone()],
-        CursorFault::None,
-    );
-    startup.entities.push(migration_row_entity(bundle, id));
-    let validation = validate_catalog_history(&mut startup).expect("valid V1 history");
-    let (outcome, _) = validation.into_parts();
-    let CatalogHistoryOutcome::MigrationRequired(context) = outcome else {
-        panic!("V1 history requires migration");
-    };
-    context
-}
-
-#[test]
-fn catalog_driver_owns_scan_bundle_derivation_apply_and_completion() {
-    const INDEXED: &str = r#"
-contract IndexedMigrationLinear version 1 {
-  entity Row {
-    key (id: u64)
-    field name: string<8>
-    index ByName(name)
-  }
-  aggregate Rows {
-    root Row
-    partition_by id
-    conflict_key (id)
-  }
-}
-
-"#;
-    let bundle = ValidatedContractBundle::from_compiler_bundle(
-        compile_contract_source(INDEXED).expect("indexed migration contract"),
-    )
-    .expect("validated bundle");
-    let stored = stored_bundle(&bundle);
-    let (key, expected_partition) = migration_index_key_and_partition(&bundle);
-    let mut session = session(
-        vec![
-            vec![HistoricalSemanticEvidence::Bundle(stored.clone())],
-            vec![active(&bundle)],
-            vec![migration_v1_evidence(&bundle, key.clone())],
-        ],
-        vec![stored.clone()],
-        CursorFault::None,
-    );
-    session.entities.push(migration_row_entity(&bundle, 42));
-    let validation = validate_catalog_history(&mut session).expect("valid V1 history");
-    let (outcome, _) = validation.into_parts();
-    let CatalogHistoryOutcome::MigrationRequired(context) = outcome else {
-        panic!("V1 history requires migration");
-    };
-    let start = IndexMigrationCursor::start(database(), session.open_session_id);
-    assert_eq!(
-        start,
-        IndexMigrationCursor::start(database(), session.open_session_id)
-    );
-
-    let HistoricalSemanticEvidence::IndexMigrationRow(evidence) =
-        migration_v1_evidence(&bundle, key)
-    else {
-        unreachable!("helper returns migration evidence");
-    };
-    let next = start.advanced(1).expect("one-row continuation");
-    let backend = DriverBackend {
-        database_id: database(),
-        open_session_id: session.open_session_id,
-        pages: VecDeque::from([vec![evidence]]),
-        bundle: stored,
-        next: start,
-        rewritten_partition: None,
-        bundle_reads: 0,
-        apply_count: 0,
-        instruction_count: 0,
-    };
-    let output = CatalogIndexMigrationDriver::new(context, backend)
-        .expect("same-session driver")
-        .run()
-        .expect("complete catalog-owned migration");
-    assert_eq!(output.final_cursor, next);
-    assert_eq!(output.rewritten_partition, Some(expected_partition));
-    assert_eq!(output.bundle_reads, 1);
-    assert_eq!(output.apply_count, 1);
-    assert_eq!(output.instruction_count, 1);
-}
-
-#[test]
-fn catalog_driver_rejects_duplicate_and_reordered_keys_across_pages() {
-    const INDEXED: &str = r#"
-contract IndexedMigrationCrossPage version 1 {
-  entity Row {
-    key (id: u64)
-    field name: string<8>
-    index ByName(name)
-  }
-  aggregate Rows { root Row partition_by id conflict_key (id) }
-}
-"#;
-    let bundle = ValidatedContractBundle::from_compiler_bundle(
-        compile_contract_source(INDEXED).expect("indexed migration contract"),
-    )
-    .expect("validated bundle");
-    let stored = stored_bundle(&bundle);
-    let (lower, _) = migration_index_key_and_partition_for(&bundle, 1);
-    let (higher, _) = migration_index_key_and_partition_for(&bundle, 2);
-    assert!(lower.as_bytes() < higher.as_bytes());
-
-    for (second, label) in [(higher.clone(), "duplicate"), (lower.clone(), "reordered")] {
-        let context = migration_context(&bundle, &stored, lower.clone());
-        let start = IndexMigrationCursor::start(database(), context.open_session_id());
-        let backend = DriverBackend {
-            database_id: database(),
-            open_session_id: context.open_session_id(),
-            pages: VecDeque::from([
-                vec![migration_v1_row_evidence(&bundle, higher.clone())],
-                vec![migration_v1_row_evidence(&bundle, second)],
-            ]),
-            bundle: stored.clone(),
-            next: start,
-            rewritten_partition: None,
-            bundle_reads: 0,
-            apply_count: 0,
-            instruction_count: 0,
-        };
-        let error = CatalogIndexMigrationDriver::new(context, backend)
-            .expect("same-session driver")
-            .run()
-            .err()
-            .unwrap_or_else(|| panic!("{label} cross-page key must fail closed"));
-        let CatalogIndexMigrationDriveError::Storage(error) = error else {
-            panic!("{label} page shape is a backend invariant failure");
-        };
-        assert_eq!(error.kind(), StorageErrorKind::InvariantViolation);
-    }
-}
-
-#[test]
-fn catalog_driver_accepts_500_rows_and_rejects_501_before_bundle_reads() {
-    const INDEXED: &str = r#"
-contract IndexedMigrationPageBound version 1 {
-  entity Row {
-    key (id: u64)
-    field name: string<8>
-    index ByName(name)
-  }
-  aggregate Rows { root Row partition_by id conflict_key (id) }
-}
-"#;
-    let bundle = ValidatedContractBundle::from_compiler_bundle(
-        compile_contract_source(INDEXED).expect("indexed migration contract"),
-    )
-    .expect("validated bundle");
-    let stored = stored_bundle(&bundle);
-    let (context_key, _) = migration_index_key_and_partition_for(&bundle, 0);
-    let rows = |count: u64| {
-        (1..=count)
-            .map(|id| {
-                let (key, _) = migration_index_key_and_partition_for(&bundle, id);
-                migration_v1_row_evidence(&bundle, key)
-            })
-            .collect::<Vec<_>>()
-    };
-
-    let context = migration_context(&bundle, &stored, context_key.clone());
-    let start = IndexMigrationCursor::start(database(), context.open_session_id());
-    let backend = DriverBackend {
-        database_id: database(),
-        open_session_id: context.open_session_id(),
-        pages: VecDeque::from([rows(500)]),
-        bundle: stored.clone(),
-        next: start,
-        rewritten_partition: None,
-        bundle_reads: 0,
-        apply_count: 0,
-        instruction_count: 0,
-    };
-    let output = CatalogIndexMigrationDriver::new(context, backend)
-        .expect("same-session driver")
-        .run()
-        .expect("500-row page is accepted");
-    assert_eq!(output.final_cursor.position(), 500);
-    assert_eq!(output.bundle_reads, 500);
-    assert_eq!(output.apply_count, 1);
-    assert_eq!(output.instruction_count, 500);
-
-    let context = migration_context(&bundle, &stored, context_key);
-    let start = IndexMigrationCursor::start(database(), context.open_session_id());
-    let backend = DriverBackend {
-        database_id: database(),
-        open_session_id: context.open_session_id(),
-        pages: VecDeque::from([rows(501)]),
-        bundle: stored,
-        next: start,
-        rewritten_partition: None,
-        bundle_reads: 0,
-        apply_count: 0,
-        instruction_count: 0,
-    };
-    let error = CatalogIndexMigrationDriver::new(context, backend)
-        .expect("same-session driver")
-        .run()
-        .expect_err("501-row page must fail before row consumption");
-    let CatalogIndexMigrationDriveError::Storage(error) = error else {
-        panic!("page count is a backend shape failure");
-    };
-    assert_eq!(error.kind(), StorageErrorKind::LimitExceeded);
 }
 
 #[test]

@@ -2,6 +2,7 @@
 // req: REP-007, REP-003
 
 use super::*;
+use crate::layout::ENTITIES;
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, ApplicationSequenceAllocator, CommandSegmentDigestV1,
     StoredCommandSegmentV1, encode_administration_sequence_allocator_v1,

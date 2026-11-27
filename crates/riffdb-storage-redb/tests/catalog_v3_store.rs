@@ -4,13 +4,12 @@
 //! catalog V2 store. `scripts/check-catalog-v3-leg` requires this test.
 // req: CVT-001, CVT-014
 
-use riffdb_catalog::CatalogHistoryOutcome;
 use riffdb_storage_api::{
     AuthoritativeStateCatalogV3, DatabaseIdentityProbe, DatabaseIdentityProbePort,
     DatabaseInitializationResult, EvidencePageLimit, ReadableCapabilityDigestInventory,
     ReadableDigestKey, ReadableIdempotencyDigestInventory, ReplicationPrimaryAdmissionReadPort,
     StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+    StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{RedbOperationalPorts, RedbStore};
 use riffdb_types::{DatabaseId, DigestKeyId, Timestamp};
@@ -49,17 +48,13 @@ fn open_operational(store: RedbStore) -> RedbOperationalPorts {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog, historical_end) = session
+    let (_catalog, historical_end) = session
         .validate_startup_catalog_history()
         .expect("catalog history validates")
         .into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session
+    let opened = session
         .finish(structural_end, historical_end)
-        .expect("finish structural evidence")
-    else {
-        panic!("a fresh store opens clean");
-    };
+        .expect("finish structural evidence");
     let (_, _, _, dormant) = opened.into_parts();
     dormant
         .into_operational_after_catalog_validation()

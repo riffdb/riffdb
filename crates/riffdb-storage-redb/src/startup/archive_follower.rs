@@ -50,13 +50,8 @@ pub(crate) fn validate_archive_follower(
     let (catalog, historical) = validate_catalog_history(&mut session)
         .map_err(|_| corrupt())?
         .into_parts();
-    let CatalogHistoryOutcome::Ready(catalog) = catalog else {
-        return Err(corrupt());
-    };
     cancelled(cancellation)?;
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, historical)? else {
-        return Err(corrupt());
-    };
+    let opened = session.finish(end, historical)?;
     let (database, session_id, _, dormant) = opened.into_parts();
     if !catalog.matches(database, session_id) {
         return Err(corrupt());

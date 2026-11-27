@@ -148,7 +148,7 @@ impl Drop for RedbCheckpointTestSchedule {
 impl RedbTestController {
     #[must_use]
     pub fn checkpoint_schedule() -> (Self, RedbCheckpointTestSchedule) {
-        Self::observe_index_migration().with_checkpoint_schedule()
+        Self::observing().with_checkpoint_schedule()
     }
 
     /// Adds a schedule before this controller has been cloned or installed.

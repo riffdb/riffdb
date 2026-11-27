@@ -13,10 +13,7 @@ pub use receiver::{
 };
 pub use source::{BootstrapSourceJob, BootstrapSourceJobs, HeldBootstrapSourceJob};
 
-use riffdb_catalog::{
-    CatalogHistoryOutcome, ResolvedProjectionPlan, ValidatedCatalogHistory,
-    validate_catalog_history,
-};
+use riffdb_catalog::{ResolvedProjectionPlan, ValidatedCatalogHistory, validate_catalog_history};
 use riffdb_projection::{evaluate_and_prepare_projection_commit, validate_projection_generation};
 use riffdb_storage_api::{
     AuthoritativeScanReader, CheckedProjectionSchema, CommitScanRequest,
@@ -145,9 +142,6 @@ impl BootstrapProjectionRebuild {
         let result = validate_catalog_history(&mut session);
         check_cancel(&cancellation)?;
         let (history, end) = result.map_err(|_| corrupt())?.into_parts();
-        let CatalogHistoryOutcome::Ready(history) = history else {
-            return Err(corrupt());
-        };
         if !history.matches(database, session_id) {
             return Err(corrupt());
         }
@@ -450,9 +444,7 @@ pub(crate) fn rebuild_follower_projection_session(
     let (outcome, end) = validate_catalog_history(&mut session)
         .map_err(|_| corrupt())?
         .into_parts();
-    let CatalogHistoryOutcome::Ready(history) = outcome else {
-        return Err(corrupt());
-    };
+    let history = outcome;
     if !history.matches(database, session_id) {
         return Err(corrupt());
     }

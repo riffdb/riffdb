@@ -6,7 +6,7 @@ use std::fs;
 use std::num::NonZeroU16;
 use std::path::Path;
 
-use riffdb_catalog::{CatalogError, CatalogHistoryOutcome, validate_catalog_history};
+use riffdb_catalog::{CatalogError, validate_catalog_history};
 use riffdb_storage_api::{
     AdministrationAuditReader, AdministrationAuditScan, AdministrationAuditScanRequest,
     AdmissionLookupResultV1, AdmissionRepository, AuthoritativePointReader,
@@ -19,8 +19,7 @@ use riffdb_storage_api::{
     StoredAdministrationAuditRecordV1, StoredAdmissionStateV1, StoredCommitRecordV1,
     StoredDurableEventV1, StoredEntityRecordV1, StoredIndexEntryV2, StoredOutboxIntentV1,
     StoredOutcomeV1, StoredProvenanceRecordV1, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession, StructuralFinding, StructuralOpenOutcome,
-    derive_event_hash_v1,
+    StructuralEvidencePage, StructuralEvidenceSession, StructuralFinding, derive_event_hash_v1,
 };
 use riffdb_storage_redb::{RedbDormantPorts, RedbOperationalPorts, RedbStore};
 use riffdb_types::{ContractLineage, FrontierPosition, ProjectionIdentity};
@@ -758,24 +757,12 @@ fn open_validated_with_session(
     let (catalog, historical_end) = validate_catalog_history(&mut session)
         .map_err(DurableInspectionError::Catalog)?
         .into_parts();
-    let catalog = match catalog {
-        CatalogHistoryOutcome::Ready(catalog) => catalog,
-        CatalogHistoryOutcome::MigrationRequired(_) => {
-            return Err(DurableInspectionError::MigrationRequired);
-        }
-    };
     if !catalog.matches(database_id, open_session_id) {
         return Err(DurableInspectionError::StartupIdentityMismatch);
     }
-    let opened = match session
+    let opened = session
         .finish(structural_end, historical_end)
-        .map_err(DurableInspectionError::Storage)?
-    {
-        StructuralOpenOutcome::Clean(opened) => opened,
-        StructuralOpenOutcome::MigrationRequired(_) => {
-            return Err(DurableInspectionError::MigrationRequired);
-        }
-    };
+        .map_err(DurableInspectionError::Storage)?;
     if opened.database_id() != database_id || opened.open_session_id() != open_session_id {
         return Err(DurableInspectionError::StartupIdentityMismatch);
     }
@@ -1040,8 +1027,6 @@ pub enum DurableInspectionError {
     RecordLimit,
     /// A backend page contradicted its own canonical continuation.
     NonCanonicalPage,
-    /// A V1 index requires the separately owned migration driver.
-    MigrationRequired,
     /// Structural and catalog evidence did not bind the same startup session.
     StartupIdentityMismatch,
     /// A commit's required provenance, event, or outbox intent was absent.
@@ -1061,7 +1046,6 @@ impl fmt::Display for DurableInspectionError {
             Self::NonCanonicalTargets => "durable inspection targets are not canonical",
             Self::RecordLimit => "durable inspection record bound exceeded",
             Self::NonCanonicalPage => "durable inspection page is not canonical",
-            Self::MigrationRequired => "durable inspection requires the migration owner",
             Self::StartupIdentityMismatch => "durable inspection startup identities differ",
             Self::MissingReciprocalRecord => "durable inspection reciprocal record is absent",
             Self::EventHash => "durable inspection event hash does not reproduce",

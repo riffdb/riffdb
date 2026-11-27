@@ -5929,9 +5929,7 @@ mod tests {
         let outcome = session
             .finish(structural_end, historical_end)
             .expect("finish restored structural scan");
-        let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) = outcome else {
-            panic!("V2 backup fixture must reopen cleanly");
-        };
+        let opened = outcome;
         assert_eq!(opened.database_id(), database_id);
         database_id
     }
@@ -7286,19 +7284,11 @@ mod tests {
                     StructuralEvidencePage::ExactEnd(end) => break end,
                 }
             };
-            let (catalog, historical_end) = session
+            let (_catalog, historical_end) = session
                 .validate_startup_catalog_history()
                 .unwrap()
                 .into_parts();
-            assert!(matches!(
-                catalog,
-                riffdb_catalog::CatalogHistoryOutcome::Ready(_)
-            ));
-            let riffdb_storage_api::StructuralOpenOutcome::Clean(opened) =
-                session.finish(structural_end, historical_end).unwrap()
-            else {
-                panic!("current source must not require migration");
-            };
+            let opened = session.finish(structural_end, historical_end).unwrap();
             let (_, _, _, dormant) = opened.into_parts();
             dormant
                 .into_operational_after_catalog_validation()

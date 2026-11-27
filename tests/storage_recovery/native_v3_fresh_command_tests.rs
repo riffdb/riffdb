@@ -151,7 +151,7 @@ fn bounded_history_fallback_remains_the_only_absence_backstop() {
     let _clean = prepared.complete_graceful_close();
     drop(prepared);
 
-    let controller = RedbTestController::observe_index_migration();
+    let controller = RedbTestController::observing();
     let ports = open_operational(
         RedbStore::open_with_test_controller(&path.0, controller.clone())
             .expect("reopen fresh database"),
@@ -212,11 +212,6 @@ fn bounded_history_fallback_remains_the_only_absence_backstop() {
     assert!(
         rows <= PUBLICATIONS,
         "a scan may cover at most the span from the checkpoint frontier to the captured frontier"
-    );
-    assert_eq!(
-        controller.index_migration_observation().0,
-        0,
-        "the backstop carries the absence answer without rebuilding the transient index"
     );
 }
 

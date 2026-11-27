@@ -34,10 +34,8 @@ pub enum RedbTestOperation {
     /// Real asynchronous checkpoint transaction; fixture-only failure boundary.
     #[cfg(feature = "test-fixtures")]
     JournalCheckpoint,
-    StorageFormatMigrationBatch,
     ContractMigrationBatch,
     ContractMigrationCutover,
-    IndexMigrationBatch,
     CatalogAdministration,
     /// Immutable query-module activation.
     QueryModuleAdministration,
@@ -135,7 +133,6 @@ struct TestControllerInner {
     operation: Option<RedbTestOperation>,
     steps: Mutex<VecDeque<(RedbTestPhase, FailpointAction)>>,
     events: Mutex<Vec<RedbTestEvent>>,
-    index_migration: Mutex<IndexMigrationObservation>,
     selection_reads: AtomicU64,
     selection_entries: AtomicU64,
     selection_max_entries: AtomicU64,
@@ -148,13 +145,6 @@ struct TestControllerInner {
     external_kill_barrier: Option<PathBuf>,
     #[cfg(feature = "test-fixtures")]
     external_engine_sync_armed: AtomicU64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct IndexMigrationObservation {
-    pages: usize,
-    v1_rewrites: usize,
-    v2_confirms: usize,
 }
 
 #[cfg(test)]
@@ -215,9 +205,9 @@ pub(crate) fn abort_without_core_dump() -> ! {
 }
 
 impl RedbTestController {
-    /// Observes bounded migration control flow without arming a failure.
+    /// Observes storage control flow without arming a failure.
     #[must_use]
-    pub fn observe_index_migration() -> Self {
+    pub fn observing() -> Self {
         Self {
             inner: Arc::new(TestControllerInner {
                 #[cfg(feature = "test-fixtures")]
@@ -225,7 +215,6 @@ impl RedbTestController {
                 operation: None,
                 steps: Mutex::new(VecDeque::new()),
                 events: Mutex::new(Vec::new()),
-                index_migration: Mutex::new(IndexMigrationObservation::default()),
                 selection_reads: AtomicU64::new(0),
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
@@ -245,7 +234,7 @@ impl RedbTestController {
     /// Installs a controller that counts service-audit sequence begin_read calls.
     #[must_use]
     pub fn count_audit_sequence_begin_reads() -> Self {
-        Self::observe_index_migration()
+        Self::observing()
     }
 
     /// Deprecated alias — prefer [`Self::count_audit_sequence_begin_reads`].
@@ -306,7 +295,6 @@ impl RedbTestController {
                 operation: None,
                 steps: Mutex::new(VecDeque::new()),
                 events: Mutex::new(Vec::new()),
-                index_migration: Mutex::new(IndexMigrationObservation::default()),
                 selection_reads: AtomicU64::new(0),
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
@@ -418,7 +406,6 @@ impl RedbTestController {
                     FailpointAction::ArmExternalKillAfterEngineSync,
                 )])),
                 events: Mutex::new(Vec::new()),
-                index_migration: Mutex::new(IndexMigrationObservation::default()),
                 selection_reads: AtomicU64::new(0),
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
@@ -456,7 +443,6 @@ impl RedbTestController {
                     FailpointAction::WaitForExternalKillBeforeCommit,
                 )])),
                 events: Mutex::new(Vec::new()),
-                index_migration: Mutex::new(IndexMigrationObservation::default()),
                 selection_reads: AtomicU64::new(0),
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
@@ -520,17 +506,6 @@ impl RedbTestController {
             .map_or_else(|_| Vec::new(), |events| events.clone())
     }
 
-    /// Returns page, V1-rewrite, and V2-confirm counts without row material.
-    #[must_use]
-    pub fn index_migration_observation(&self) -> (usize, usize, usize) {
-        self.inner
-            .index_migration
-            .lock()
-            .map_or((0, 0, 0), |value| {
-                (value.pages, value.v1_rewrites, value.v2_confirms)
-            })
-    }
-
     fn new(operation: RedbTestOperation, phase: RedbTestPhase, action: FailpointAction) -> Self {
         Self::sequence(operation, &[(phase, action)])
     }
@@ -543,7 +518,6 @@ impl RedbTestController {
                 operation: Some(operation),
                 steps: Mutex::new(steps.iter().copied().collect()),
                 events: Mutex::new(Vec::new()),
-                index_migration: Mutex::new(IndexMigrationObservation::default()),
                 selection_reads: AtomicU64::new(0),
                 selection_entries: AtomicU64::new(0),
                 selection_max_entries: AtomicU64::new(0),
@@ -557,19 +531,6 @@ impl RedbTestController {
                 #[cfg(feature = "test-fixtures")]
                 external_engine_sync_armed: AtomicU64::new(0),
             }),
-        }
-    }
-
-    pub(crate) fn observe_index_migration_page(&self) {
-        if let Ok(mut observation) = self.inner.index_migration.lock() {
-            observation.pages = observation.pages.saturating_add(1);
-        }
-    }
-
-    pub(crate) fn observe_index_migration_batch(&self, v1_rewrites: usize, v2_confirms: usize) {
-        if let Ok(mut observation) = self.inner.index_migration.lock() {
-            observation.v1_rewrites = observation.v1_rewrites.saturating_add(v1_rewrites);
-            observation.v2_confirms = observation.v2_confirms.saturating_add(v2_confirms);
         }
     }
 

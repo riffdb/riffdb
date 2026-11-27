@@ -261,10 +261,6 @@ impl HistoricalEvidenceCursor {
         self.database_id == other.database_id && self.open_session_id == other.open_session_id
     }
 }
-evidence_position_type!(
-    /// Continuation for one exclusive physical index-row migration scan.
-    IndexMigrationCursor
-);
 
 /// Structural component owning one integrity finding.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -1164,8 +1160,6 @@ pub trait StructuralEvidenceSession: Sized {
     type StructuralEnd: StructuralEvidenceEnd;
     /// Backend-owned unforgeable historical exact-end token.
     type HistoricalEnd: HistoricalEvidenceEnd;
-    /// Backend-owned exclusive migration capability returned only after V1 was observed.
-    type MigrationPort: StartupIndexMigrationPort;
 
     /// Returns the durable database identity bound to this session.
     fn database_id(&self) -> DatabaseId;
@@ -1242,44 +1236,16 @@ pub trait StructuralEvidenceSession: Sized {
         key: &riffdb_types::IndexEntryKey,
     ) -> Result<bool, StorageError>;
 
-    /// Consumes a completely scanned session into exactly one startup outcome.
+    /// Consumes a completely scanned session into its checked dormant ports.
+    ///
+    /// Before 1.0 no index row is migrated at open (`ADR-0399`): a session
+    /// that observed a legacy V1 index row fails with the typed
+    /// incompatible-format error instead.
     fn finish(
         self,
         structural_end: Self::StructuralEnd,
         historical_end: Self::HistoricalEnd,
-    ) -> Result<StructuralOpenOutcome<Self::DormantPorts, Self::MigrationPort>, StorageError>;
-}
-
-/// Backend-owned linear startup migration capability.
-///
-/// This trait deliberately exposes identity only. The catalog-owned migration
-/// driver supplies separately branded requests to a concrete backend; merely
-/// holding this port grants no scan, point-read, mutation, or completion call.
-pub trait StartupIndexMigrationPort: Sized {
-    /// Returns the durable database bound to the pre-migration startup session.
-    fn database_id(&self) -> DatabaseId;
-
-    /// Returns the exact process-local startup session that observed V1.
-    fn open_session_id(&self) -> OpenSessionId;
-}
-
-/// Exact result of consuming both startup exact-end authorities.
-pub enum StructuralOpenOutcome<P, M> {
-    /// The complete checked physical range was V2-only.
-    Clean(StructurallyOpened<P>),
-    /// At least one V1 row was observed; no readiness-bearing ports are released.
-    MigrationRequired(M),
-}
-
-impl<P, M> fmt::Debug for StructuralOpenOutcome<P, M> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Clean(_) => formatter.write_str("StructuralOpenOutcome::Clean([CHECKED])"),
-            Self::MigrationRequired(_) => {
-                formatter.write_str("StructuralOpenOutcome::MigrationRequired([LINEAR])")
-            }
-        }
-    }
+    ) -> Result<StructurallyOpened<Self::DormantPorts>, StorageError>;
 }
 
 /// A dormant initialized backend that can enter exactly one exclusive session.
@@ -1503,22 +1469,12 @@ mod tests {
     }
 
     #[test]
-    fn migration_evidence_and_cursor_retain_neutral_bounds_and_identity() {
+    fn index_row_evidence_retains_neutral_bounds() {
         let evidence = synthetic_migration_row(7);
         assert!(evidence.evidence_page_charge() <= MAX_INDEX_MIGRATION_PAGE_BYTES);
         assert!(evidence.instruction_page_charge() <= MAX_INDEX_MIGRATION_PAGE_BYTES);
         assert!(evidence.evidence_page_charge() > 0);
         assert!(evidence.instruction_page_charge() > evidence.evidence_page_charge());
-
-        let database_id =
-            DatabaseId::from_bytes(uuid_v7(GOLDEN_CAPABILITY_ID_BYTES, 0x31)).expect("database ID");
-        let session = OpenSessionId::new(2).expect("session");
-        let start = IndexMigrationCursor::start(database_id, session);
-        let next = start.advanced(1).expect("one-row continuation");
-        assert_eq!(next.database_id(), database_id);
-        assert_eq!(next.open_session_id(), session);
-        assert_eq!(next.position(), 1);
-        assert_eq!(start.advanced(0), Err(StorageValueError::InvalidShape));
     }
 
     #[test]

@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 
 use riffdb_catalog::{
     ActiveCatalogSnapshot, CatalogErrorKind, ReadOnlyCatalogHistoryEvidenceV1,
-    ReadOnlyCatalogHistoryOutcomeV1, ValidatedContractBundle, ValidatedMigrationPlan,
-    prepare_catalog_activation, validate_catalog_history_read_only_v1,
+    ValidatedContractBundle, ValidatedMigrationPlan, prepare_catalog_activation,
+    validate_catalog_history_read_only_v1,
 };
 use riffdb_contract_compiler::{
     compile_contract_migration_successor, compile_contract_source, compile_contract_successor,
@@ -771,8 +771,7 @@ impl History {
     fn validate(mut self) -> Result<usize, CatalogErrorKind> {
         let validation =
             validate_catalog_history_read_only_v1(&mut self).map_err(|error| error.kind())?;
-        let (outcome, _) = validation.into_parts();
-        assert!(matches!(outcome, ReadOnlyCatalogHistoryOutcomeV1::Ready(_)));
+        drop(validation);
         Ok(self.migration_reads)
     }
 }

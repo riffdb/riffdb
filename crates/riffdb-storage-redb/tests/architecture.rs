@@ -89,67 +89,6 @@ fn v3_checkpoint_receipt_rechecks_physical_audit_bound_from_its_own_pin() {
 }
 
 #[test]
-// req: REP-003, REC-001, STO-012
-fn v3_index_migration_owners_capture_without_new_transaction_or_profile() {
-    let backend = without_whitespace(&production_source(
-        crate_root().join("src/startup/index_migration_backend.rs"),
-    ));
-    let batch = backend
-        .split_once("fnapply_index_migration_batch(")
-        .unwrap()
-        .1
-        .split_once("fnfinish_index_migration(")
-        .unwrap()
-        .0;
-    assert_eq!(batch.matches(".begin_write()").count(), 1);
-    assert_eq!(
-        batch
-            .matches("transaction.finish()?.commit(&self.shared)?")
-            .count(),
-        1
-    );
-    assert!(batch.contains("ChangelogAttributionV3::IndexMigrationBatch"));
-    let capture = batch
-        .find("OperationalWriteTransaction::from_drained(")
-        .unwrap();
-    assert!(batch.find("set_durability(Durability::Immediate)").unwrap() < capture);
-    assert!(capture < batch.find(".open_table(SECONDARY_INDEXES)").unwrap());
-    let store = without_whitespace(&production_source(crate_root().join("src/store.rs")));
-    for (start, end) in [
-        (
-            "fnmark_index_epoch_rows_repaired(",
-            "fnread_legacy_index_epoch_maxima(",
-        ),
-        (
-            "fnmigrate_partition_index_generation_rows(",
-            "fnremove_legacy_index_epoch_rows(",
-        ),
-        (
-            "fnremove_legacy_index_epoch_rows(",
-            "fnvalidate_partition_index_generation_rows(",
-        ),
-    ] {
-        let body = store
-            .split_once(start)
-            .unwrap()
-            .1
-            .split_once(end)
-            .unwrap()
-            .0;
-        assert_eq!(body.matches(".begin_write()").count(), 1);
-        assert_eq!(
-            body.matches("transaction.finish()?.commit(shared)?")
-                .count(),
-            1
-        );
-        assert!(body.contains("ChangelogAttributionV3::StorageFormatMigration"));
-        assert!(!body.contains("shared.commit_durable(transaction)"));
-        assert!(body.contains("set_two_phase_commit(true)"));
-        assert!(body.contains("set_durability(Durability::Immediate)"));
-    }
-}
-
-#[test]
 // req: REP-003, REC-001, PERF-007
 fn v3_startup_streams_retained_history_only_after_the_bounded_clean_return() {
     let startup = production_source(crate_root().join("src/startup.rs"));
@@ -665,7 +604,6 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
     let source = crate_root().join("src");
     let startup = source.join("startup.rs");
     let startup_tests = source.join("startup/tests.rs");
-    let migration_backend = source.join("startup/index_migration_backend.rs");
     let prefix_catalog = source.join("command_prefix/catalog.rs");
     let offline_catalog = source.join("startup/offline_integrity.rs");
     let native_command_fixture = source.join("startup/native_source_command_fixture.rs");
@@ -690,7 +628,6 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
         }
         if path == startup
             || path == startup_tests
-            || path == migration_backend
             || path == prefix_catalog
             || path == offline_catalog
             || path == native_command_fixture
@@ -722,7 +659,7 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
     for forbidden in [
         "RedbOperationalPorts",
         "into_operational_after_catalog_validation",
-        "CatalogIndexMigrationDriver",
+        "CatalogIndexMigration",
     ] {
         assert!(
             !offline.contains(forbidden),
@@ -734,9 +671,11 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
     let prefix = read(prefix_catalog);
     assert!(prefix.contains("validate_command_prefix_index_images_with_writer_v1"));
     assert!(!prefix.contains("CatalogIndexMigration"));
-    let migration = read(migration_backend);
-    assert!(migration.contains("CatalogIndexMigrationBackend"));
-    assert!(!migration.contains("ValidatedCatalogHistory"));
+    // ADR-0399: no startup source drives an index migration.
+    assert!(
+        !rust_sources().contains("CatalogIndexMigration"),
+        "storage source drives a catalog index migration"
+    );
 }
 
 #[test]
@@ -1178,24 +1117,6 @@ fn partial_contract_migration_reopen_is_confined_to_the_witness_gate() {
 }
 
 #[test]
-fn index_migration_rechecks_replacement_charge_before_staging_any_write() {
-    let migration = read(crate_root().join("src/startup/index_migration_backend.rs"));
-    let charge_check = migration
-        .find("replacement.encoded_content_charge().get()")
-        .expect("migration replacement charge check");
-    let insert = migration[charge_check..]
-        .find("table\n                    .insert(key, replacement.as_bytes())")
-        .map(|offset| charge_check + offset)
-        .expect("migration replacement insertion");
-    assert!(charge_check < insert);
-    assert!(
-        migration[charge_check..insert]
-            .contains("expected.conservative_v2_envelope_charge().get()")
-    );
-    assert!(migration[charge_check..insert].contains("return Err(invariant())"));
-}
-
-#[test]
 fn startup_session_holds_at_most_one_structural_read_transaction() {
     // ADR-0073: one read transaction for the structural pass only (savepoint pin).
     // It must be Option-wrapped and cleared when structural finishes; it must not
@@ -1241,8 +1162,6 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
                     // Extracted store-owned graceful-close boundary; its sole
                     // final write commits through `SharedRedb::commit_durable`.
                     || name == "store_graceful_close.rs"
-                    // Extracted pre-V3 migration helper, checked below.
-                    || name == "store_export_ledger.rs"
                     // Sole follower frame/ack owner, checked explicitly below.
                     || name == "store_follower.rs"
                     // Derived persistence under that same move-only owner.
@@ -1283,8 +1202,8 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
         1
     );
     assert!(store.contains("fncommit_durable("));
-    assert!(store.contains("self.shared.commit_durable(transaction)?"));
-    assert!(store.contains("self.shared.commit_durable(transaction)"));
+    assert!(store.contains("self.commit_durable(transaction)?"));
+    assert!(store.contains("shared.commit_durable(transaction)"));
     let unclassified_commit = store
         .split_once("pub(crate)fncommit_durable(")
         .expect("unclassified commit boundary")
@@ -1334,29 +1253,15 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert!(engine_commit.contains("publication.checked_add(2)"));
     assert!(engine_commit.contains("current.checked_add(1)"));
     assert!(engine_commit.contains("self.fence_writes()"));
-    let export_migration = without_whitespace(&production_source(
+    // ADR-0399: the export ledger no longer installs a legacy table on open,
+    // so it owns no write transaction at all.
+    let export_ledger = without_whitespace(&production_source(
         source_dir.join("store_export_ledger.rs"),
     ));
-    assert_eq!(
-        export_migration
-            .matches("shared.database.begin_write()")
-            .count(),
-        1
-    );
-    assert_eq!(
-        export_migration
-            .matches("shared.commit_durable(transaction)")
-            .count(),
-        1
-    );
-    assert_eq!(export_migration.matches(".commit()").count(), 0);
-    assert_eq!(
-        export_migration
-            .matches("set_durability(Durability::Immediate)")
-            .count(),
-        1
-    );
-    assert!(!export_migration.contains("RedbOperationalPorts"));
+    assert!(!export_ledger.contains("begin_write("));
+    assert!(!export_ledger.contains("commit_durable("));
+    assert!(!export_ledger.contains(".commit()"));
+    assert!(!export_ledger.contains("RedbOperationalPorts"));
     let follower = without_whitespace(&production_source(source_dir.join("store_follower.rs")));
     assert_eq!(
         follower
@@ -1560,19 +1465,12 @@ fn every_live_database_engine_commit_routes_through_the_epoch_boundary() {
     assert!(audit_begin.contains("transaction:None"));
     assert!(!audit_begin.contains("database.begin_write()"));
 
-    let startup = without_whitespace(&format!(
-        "{}\n{}",
-        production_source(source_dir.join("startup.rs")),
-        production_source(source_dir.join("startup/index_migration_backend.rs")),
-    ));
+    let startup = without_whitespace(&production_source(source_dir.join("startup.rs")));
     assert!(!startup.contains("transaction.commit()"));
     assert_eq!(startup.matches("commit_durable(transaction)?").count(), 0);
-    assert_eq!(
-        startup
-            .matches("transaction.finish()?.commit(&self.shared)?")
-            .count(),
-        1
-    );
+    // ADR-0399: the index-migration batch was startup's only sealed write;
+    // startup now validates and refuses without committing anything itself.
+    assert_eq!(startup.matches(".commit(&self.shared)").count(), 0);
     let receipt = without_whitespace(&production_source(source_dir.join("changelog_v3_write.rs")));
     let sealed_commit = receipt
         .split_once("pub(crate)fncommit(self,shared:&SharedRedb)")

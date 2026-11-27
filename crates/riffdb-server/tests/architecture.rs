@@ -613,40 +613,25 @@ fn the_riffdb_config_ring_allow_list_refuses_every_bypass() {
     }
 }
 
+// ADR-0399: before 1.0 startup never drives an index migration.
 #[test]
-fn server_source_cannot_receive_catalog_branded_migration_states() {
+fn server_source_drives_no_index_migration() {
     let source_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let sources = rust_sources(&source_root);
     for forbidden in [
-        "CatalogIndexMigrationBackend",
-        "CatalogIndexMigrationScanRequest",
-        "CatalogIndexMigrationScan",
-        "CatalogIndexMigrationPage",
-        "CatalogIndexMigrationExactEnd",
-        "CatalogIndexMigrationBundleRequest",
-        "CatalogIndexMigrationBundleResponse",
-        "CatalogIndexMigrationInstruction",
-        "CatalogIndexMigrationV1Rewrite",
-        "CatalogIndexMigrationV2Confirm",
-        "CatalogIndexMigrationBatch",
-        "CatalogIndexMigrationPendingBatch",
-        "CatalogIndexMigrationApplied",
-        "CatalogIndexMigrationCompletion",
-        "RedbIndexMigrationPage",
-        "RedbIndexMigrationBatch",
+        "CatalogIndexMigration",
+        "IndexMigrationPort",
+        "RedbIndexMigration",
+        "drive_index_migration",
     ] {
         for (path, source) in &sources {
             assert!(
                 !source.contains(forbidden),
-                "server source {} acquired branded migration state through `{forbidden}`",
+                "server source {} retained index migration through `{forbidden}`",
                 path.display()
             );
         }
     }
-
-    let startup = std::fs::read_to_string(source_root.join("startup.rs"))
-        .expect("read server startup source");
-    assert!(startup.contains("CatalogIndexMigrationDriver::new(context, port)"));
 }
 
 #[test]

@@ -93,15 +93,9 @@ enum IdentityRegistryAdmissionV1<'owner> {
 impl IdentityRegistryAdmissionV1<'_> {
     fn accepts(&self, observed: &SchemaHash) -> bool {
         match self {
-            Self::Current(_) => {
+            // Before 1.0 an earlier release's registry is refused (`ADR-0399`).
+            Self::Current(_) | Self::SourceRecovery => {
                 observed == &riffdb_storage_api::proto_codec::current_record_registry_digest()
-                    || observed == &PRE_COMPLETION_REGISTRY
-                    || observed == &crate::changelog_v3_activation::PRE_V3_REGISTRY
-            }
-            Self::SourceRecovery => {
-                observed == &riffdb_storage_api::proto_codec::current_record_registry_digest()
-                    || observed == &PRE_COMPLETION_REGISTRY
-                    || observed == &PRE_SOURCE_CUT_REGISTRY
                     || observed == &crate::changelog_v3_activation::PRE_V3_REGISTRY
             }
         }

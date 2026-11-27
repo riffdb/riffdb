@@ -638,7 +638,6 @@ fn open_stopped_database(
         EvidencePageLimit, ReadableCapabilityDigestInventory, ReadableDigestKey,
         ReadableIdempotencyDigestInventory, StartupValidationInputs, StructuralEvidenceCursor,
         StructuralEvidenceOpen as _, StructuralEvidencePage, StructuralEvidenceSession as _,
-        StructuralOpenOutcome,
     };
     use riffdb_types::{DigestKeyId, Timestamp};
 
@@ -671,15 +670,9 @@ fn open_stopped_database(
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog, historical) =
+    let (_catalog, historical) =
         riffdb_catalog::validate_catalog_history(&mut session)?.into_parts();
-    assert!(matches!(
-        catalog,
-        riffdb_catalog::CatalogHistoryOutcome::Ready(_)
-    ));
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, historical)? else {
-        return Err("a current store needs no migration".into());
-    };
+    let opened = session.finish(end, historical)?;
     let ports = opened
         .into_parts()
         .3

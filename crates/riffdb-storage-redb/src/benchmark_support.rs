@@ -2335,7 +2335,7 @@ fn drain_startup_evidence_linear(
         EvidencePageLimit, HistoricalEvidenceCursor, HistoricalEvidencePage,
         ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
         StartupValidationInputs, StructuralEvidenceCursor, StructuralEvidenceOpen,
-        StructuralEvidencePage, StructuralEvidenceSession, StructuralOpenOutcome,
+        StructuralEvidencePage, StructuralEvidenceSession,
     };
     use riffdb_types::{DigestKeyId, Timestamp};
 
@@ -2404,16 +2404,12 @@ fn drain_startup_evidence_linear(
     let outcome = session
         .finish(structural_end, historical_end)
         .map_err(|_| EngineBenchmarkError::Engine)?;
-    match outcome {
-        StructuralOpenOutcome::Clean(opened) => {
-            let (_, _, _, dormant) = opened.into_parts();
-            let _ = dormant
-                .into_operational_after_catalog_validation()
-                .map_err(|_| EngineBenchmarkError::Engine)?;
-        }
-        StructuralOpenOutcome::MigrationRequired(_) => {
-            return Err(EngineBenchmarkError::Engine);
-        }
+    {
+        let opened = outcome;
+        let (_, _, _, dormant) = opened.into_parts();
+        let _ = dormant
+            .into_operational_after_catalog_validation()
+            .map_err(|_| EngineBenchmarkError::Engine)?;
     }
     Ok(DrainLinearDetail {
         first_half: Duration::from_nanos(first_half_ns),

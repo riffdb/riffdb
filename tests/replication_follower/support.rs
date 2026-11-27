@@ -1,6 +1,6 @@
 //! Bounded process harness and legitimate source authority fixture setup.
 use riffdb_auth::*;
-use riffdb_catalog::{CatalogHistoryOutcome, validate_catalog_history};
+use riffdb_catalog::validate_catalog_history;
 use riffdb_client_rust::{BearerCredential, CallMetadata, RiffDbClient, v1};
 use riffdb_config::{
     CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
@@ -656,11 +656,8 @@ pub(super) fn validate_primary_store(store: RedbStore) -> RedbOperationalPorts {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (history, history_end) = validate_catalog_history(&mut session).unwrap().into_parts();
-    assert!(matches!(history, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, history_end).unwrap() else {
-        panic!("unclean primary fixture")
-    };
+    let (_history, history_end) = validate_catalog_history(&mut session).unwrap().into_parts();
+    let opened = session.finish(end, history_end).unwrap();
     opened
         .into_parts()
         .3

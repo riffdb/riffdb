@@ -488,8 +488,7 @@ pub use shared_ports::RedbSharedPorts;
 pub use startup::{
     BackgroundScrubHistoricalPage, BackgroundScrubPage, OfflineIntegrityScrubReceiptV1,
     RedbBackgroundScrubSession, RedbCompletionAuthority, RedbHistoricalEvidenceEnd,
-    RedbOfflineIntegrityScrub, RedbStartupIndexMigrationPort, RedbStructuralEvidenceEnd,
-    RedbStructuralEvidenceSession,
+    RedbOfflineIntegrityScrub, RedbStructuralEvidenceEnd, RedbStructuralEvidenceSession,
 };
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]

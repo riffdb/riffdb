@@ -42,11 +42,8 @@ pub(super) fn open_follower(path: &Path) -> RedbFollowerApplier {
             StructuralEvidencePage::ExactEnd(end) => break end,
         }
     };
-    let (catalog, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
-    assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-    let StructuralOpenOutcome::Clean(opened) = session.finish(end, historical).unwrap() else {
-        panic!("current source bootstrap needs no migration");
-    };
+    let (_catalog, historical) = validate_catalog_history(&mut session).unwrap().into_parts();
+    let opened = session.finish(end, historical).unwrap();
     opened
         .into_parts()
         .3

@@ -305,9 +305,6 @@ impl RedbStore {
         if self.shared.open_mode == OpenMode::OfflineSource {
             self.ensure_current_storage_format()?;
             self.recover_durability_journal()?;
-            // This routine takes its own mutation lease. No completed proof
-            // lease is held here, including for a no-op registry transition.
-            self.upgrade_registry_completion_pending()?;
         }
         // Private promotion retains the existing no-source-preparation path.
         // Its copied binding cannot authorize operational source machinery.
@@ -760,7 +757,6 @@ impl RedbStore {
         if open_mode.is_source() {
             store.ensure_current_storage_format()?;
             store.recover_durability_journal()?;
-            store.upgrade_registry_completion_pending()?;
         }
         store.cache_verified_retention_watermark()?;
         Ok(store)

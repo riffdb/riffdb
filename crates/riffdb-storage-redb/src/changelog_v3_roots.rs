@@ -700,16 +700,12 @@ impl CheckpointRegistryAdmissionV1<'_> {
     fn accepts_known(&self, registry: riffdb_types::SchemaHash) -> bool {
         self.accepts_active(registry) || (self.permits_inactive() && registry == PRE_V3_REGISTRY)
     }
+    // Before 1.0 only this release's registry is active (`ADR-0399`); an
+    // earlier release's registry digest is refused, never completed.
     fn accepts_active(&self, registry: riffdb_types::SchemaHash) -> bool {
         match self {
-            Self::Current(_) => {
+            Self::Current(_) | Self::RegistryCompletion => {
                 registry == current_record_registry_digest()
-                    || registry == crate::store::PRE_COMPLETION_REGISTRY
-            }
-            Self::RegistryCompletion => {
-                registry == current_record_registry_digest()
-                    || registry == crate::store::PRE_COMPLETION_REGISTRY
-                    || registry == crate::store::PRE_SOURCE_CUT_REGISTRY
             }
         }
     }
