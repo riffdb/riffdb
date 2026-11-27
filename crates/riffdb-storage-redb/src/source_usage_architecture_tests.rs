@@ -336,22 +336,13 @@ fn reviewed_inventory() -> Vec<(String, String, usize, Vec<String>)> {
 }
 const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     (
+        // Renewed for WP-978 (ADR-0399): the fixture starts from a Fresh V3
+        // store instead of the removed legacy fixture; its raw write is the
+        // same malformed metadata row.
         "administration.rs",
         "submitted_service_audit_refuses_partial_malformed_and_unknown_v3_metadata",
         1,
-        &["65c845bbb24f869b9df8ae598cad59bf02ac546b787d9e373b70b88b13645aa5"],
-    ),
-    (
-        "administration_v3_retention_tests.rs",
-        "control_only_publication_pins_exact_history_without_advancing_application_frontier",
-        1,
-        &["e9b5e344c221821170337da7099617b1edbdba1d77bc1c925010d515d21ce73f"],
-    ),
-    (
-        "application_export_ledger/tests.rs",
-        "open",
-        1,
-        &["b4c49d12b157379fa266d58588dbb4369662453cef7d5ce1bae3f42981a11c02"],
+        &["0773c2c027c8ff29c8324a3e84d71c190c1d4ad3b1d6a5ec0bd9d14587ff7ca5"],
     ),
     (
         "changelog_bootstrap_attachment_tests.rs",
@@ -450,12 +441,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["1c704a4753670482e5fab00006044aae9fb82262ca1433f299a929a7a554e0e2"],
     ),
     (
-        "changelog_v3_control_tests.rs",
-        "initialize_store",
-        1,
-        &["b422789cca7cceaad416a39b0b3105b8cd4477c0f66d8fc6c7400abf2ebd2508"],
-    ),
-    (
         "extent_reclamation.rs",
         "extent_reader_tracking_is_bounded_and_releases_dropped_roots",
         1,
@@ -541,12 +526,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "retention/logical_observer_tests.rs",
-        "logical_bytes_and_online_retention_accept_pre_restore_segments_and_tombstones",
-        2,
-        &["7998a67567c9f190afc42d162bb7b87fca05058218a7da3e9c303cf8cc61aeab"],
-    ),
-    (
-        "retention/logical_observer_tests.rs",
         "logical_bytes_gap_refuses_and_owner_retirement_releases_metric_work",
         1,
         &["85bfcd0003beb6d76c67c718aa0093122d3ee6549932d17e943f4912f8704fae"],
@@ -556,18 +535,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "logical_bytes_preserve_original_operator_hold_and_refuse_unknown_prefix_as_zero",
         2,
         &["056777d5c7e3951eaf9b78626341b3639fcc170285036b338fd1e84944c0182c"],
-    ),
-    (
-        "retention/logical_observer_tests.rs",
-        "populate",
-        1,
-        &["11aeecb1309b53d5b60d9f8d1801605eda2e9a7febee1858b844d5c05d9f34b8"],
-    ),
-    (
-        "retention/logical_observer_tests.rs",
-        "segment_fixture",
-        1,
-        &["f0916e5465d1bf568ddc9cb962acebf51d2b26563cee9dbdf275f66f08512da9"],
     ),
     (
         "startup/background_history.rs",
@@ -612,12 +579,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["c9bb35f5f5d42b3530d82b6a29971666450a23feaec24ff412b719590927f4b9"],
     ),
     (
-        "startup_v3_activation.rs",
-        "install_compatible_history",
-        1,
-        &["fd91a091d44a2ed0aab94b0675ea6f213a171331c2a92c996284afcf928905e8"],
-    ),
-    (
         // Renewed for WP-978 (ADR-0399): the test's file lost the removed
         // catalog-V1 activation test; its own body and writer are unchanged.
         "startup_v3_tests.rs",
@@ -641,10 +602,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["3872bc10942dad0d3b6ccf2f38484adb52f05a647033b36e13a1b5e42fdfc504"],
     ),
     (
+        // Renewed for WP-978 (ADR-0399): the legacy-fixture source creation
+        // arm is deleted; Fresh V3 initialization is unchanged.
         "store/initialization.rs",
         "initialize_source",
         1,
-        &["4da266f972ea498b0db352e6514e167e70079fcf1a2480d5761c509cb6944f1c"],
+        &["15c89ef3d19be11ed8ae25cbdf2097ad40beca51dc0c8ac6affb32ff86325358"],
     ),
     (
         "store/locator_publication_tests.rs",
@@ -669,12 +632,6 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "assert_payload_keeps_captured_authority",
         1,
         &["32db120662d5cd3a21bb4d1c8086ec399ab316615f41e35169c4b12205dc2c95"],
-    ),
-    (
-        "store/transient_access.rs",
-        "install_payload_fixture",
-        1,
-        &["4000449dd2f9f1253e080c49d857bbf78399c5f9196e65127cfe55f9c961c395"],
     ),
     (
         // Renewed for WP-978 (ADR-0399): only the removed verified-CLEAN
@@ -732,12 +689,17 @@ fn raw_source_absence_recipe_files_match_reviewed_native_helpers() {
 
 const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
     (
+        // Renewed for WP-978 (ADR-0399): the test-only V3 activation
+        // primitive is deleted; only the frozen table definitions and the
+        // pre-V3 registry constant remain, and no helper here writes.
         "changelog_v3_activation.rs",
-        "9972fa9c3732b316324255dbca08785899fa13f9f91ac370f863a9c53a38d2ea",
+        "05b2eda86750f2148460f2e0623b7998bcaab172deec9283ff455ddc1451845e",
     ),
     (
+        // Renewed for WP-978 (ADR-0399): a capture under any catalog but V3
+        // is refused as corrupt before a write; no table recipe changed.
         "changelog_v3_write.rs",
-        "8e2c6609f3201e722834029ba92d1308e0b7b77fc884f1f3675197b04b1f9799",
+        "aeb96613b1ae5761deb3a71ff19aed0b6c98fdb927e118a072c892fbe7c418f3",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -758,12 +720,6 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "e1b18a34c5c0475ddbcfbc05127abca37b639929adfdc3570b7a8cc20ecc637a",
     ),
     (
-        // Renewed for WP-978 (ADR-0399): the DIRTY lifecycle call lost its
-        // verified-CLEAN argument; no table recipe changed.
-        "startup_v3_activation.rs",
-        "7ced80c04f18c37e8b2a0558986acfe363c5c9310047ebf0b457fa1f59cb3a38",
-    ),
-    (
         // Renewed for `RedbWriteAccess::require_catalog_v3_saga_rows`
         // (ADR-0381): it reads the store's cached saga row format and opens
         // no write table. Renewed again for the conversion host's registry
@@ -774,12 +730,17 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // certificate verifier is reduced to a read-only record
         // classification, and the DIRTY lifecycle writer lost its
         // verified-CLEAN argument; no table recipe changed.
+        // Renewed again for WP-978: the legacy-fixture initializer and its
+        // unused imports are gone; no table recipe changed.
         "store.rs",
-        "b73c4e7522909a589fc92a7965e2ca7f25de703320d9024466c7f6a58225b4f4",
+        "257900f1030a7d02e0493f08c4ee9ed92a063fa239c332535558025cbae20820",
     ),
     (
+        // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
+        // `initialize_legacy_fixture` and its metadata writer are deleted;
+        // the Fresh V3 recipe is unchanged.
         "store/initialization.rs",
-        "f033f2e0ccdc553ad3fe51dc86ac6fe375f8868e4a91de3269ecc968b283c664",
+        "656a137083a7923b48aaa46fb9fecdffe3820be742c7c26119b2e685eab73370",
     ),
     (
         // Renewed for WP-998 (ADR-0399): the open-time legacy table
