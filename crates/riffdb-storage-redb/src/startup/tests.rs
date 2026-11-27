@@ -2693,9 +2693,15 @@ fn entity_chain_duplicate_target_in_one_commit_via_structural_session() {
     let corrupted = riffdb_storage_api::inject_duplicate_entity_reference_v3(encoded.as_bytes())
         .expect("inject duplicate");
     let key = keys::encode_application_sequence_key(CommitSequence::first());
-    plant_receipted(&store, |write| {
-        write.put(COMMITS, key.as_slice(), corrupted.as_bytes());
-    });
+    // No receipt can capture an undecodable command, so the corruption is
+    // written raw; the structural session reads rows, not the history.
+    let write = store.shared.database.begin_write().expect("corrupt");
+    write
+        .open_table(COMMITS)
+        .expect("commits")
+        .insert(key.as_slice(), corrupted.as_bytes())
+        .expect("corrupt commit");
+    write.commit().expect("commit corruption");
 
     let transaction = store.shared.database.begin_read().expect("read");
     let chains = build_entity_chains(&transaction, 2, None).expect("chains");
@@ -4852,7 +4858,7 @@ fn write_checkpoint_count_shape(
 fn encoded_checkpoints_from_both_count_sources(
     shared: &SharedRedb,
     execution_failed_rows: u64,
-) -> (Vec<u8>, Vec<u8>, u64) {
+) -> (Vec<u8>, Vec<u8>, u64, u64) {
     use crate::validated_prefix::{CheckpointCountSource, build_checkpoint_from_snapshot};
 
     let transaction = shared.database.begin_read().expect("checkpoint snapshot");
@@ -4881,7 +4887,7 @@ fn encoded_checkpoints_from_both_count_sources(
             .as_bytes()
             .to_vec()
     };
-    (encode(&walked), encode(&derived), derived_rows)
+    (encode(&walked), encode(&derived), walked_rows, derived_rows)
 }
 
 /// The O(1) count source must produce the SAME checkpoint bytes as the
@@ -4958,15 +4964,21 @@ fn checkpoint_counts_from_durable_lengths_are_byte_identical_to_the_walk() {
         let store = fresh_store(&path, id);
         let bundle = stored_bundle("checkpoint-counts", 1, b"checkpoint-counts-bundle");
         write_checkpoint_count_shape(&store, id, &bundle, &shape);
-        let (walked, derived, derived_rows) =
+        let (walked, derived, walked_rows, derived_rows) =
             encoded_checkpoints_from_both_count_sources(&store.shared, shape.failures);
+        // With S == 0, an event-keyed row above S fails the O(1) precondition
+        // and the build falls back to the reference walk. That walk reads only
+        // the audit rows below the bound, which the Fresh V3 catalog origin's
+        // audit row makes non-empty.
+        let fallback = shape.commits == 0 && shape.events + shape.outbox + shape.outbox_status > 0;
         assert_eq!(
             derived, walked,
             "trial {trial}: the O(1) count source must encode byte-identical \
                  checkpoint bytes to the reference walk; shape={shape:?}"
         );
         assert_eq!(
-            derived_rows, 0,
+            derived_rows,
+            if fallback { walked_rows } else { 0 },
             "trial {trial}: the O(1) count source must not iterate history; \
                  shape={shape:?}"
         );
@@ -5011,7 +5023,7 @@ fn an_event_keyed_row_above_s_falls_back_to_the_reference_walk() {
     write_checkpoint_count_shape(&store, id, &bundle, &shape);
 
     // Control: with every row at or below S the build touches no row at all.
-    let (walked, derived, derived_rows) =
+    let (walked, derived, _, derived_rows) =
         encoded_checkpoints_from_both_count_sources(&store.shared, shape.failures);
     assert_eq!(
         derived, walked,
@@ -5040,7 +5052,7 @@ fn an_event_keyed_row_above_s_falls_back_to_the_reference_walk() {
     }
     write.commit().expect("commit row above S");
 
-    let (walked, derived, derived_rows) =
+    let (walked, derived, _, derived_rows) =
         encoded_checkpoints_from_both_count_sources(&store.shared, shape.failures);
     assert!(
         derived_rows > 0,
@@ -5609,7 +5621,7 @@ fn a_committed_terminal_execution_failure_advances_the_census_it_is_counted_by()
         "the committed terminal execution failure must be censused"
     );
 
-    let (walked, derived, derived_rows) = encoded_checkpoints_from_both_count_sources(
+    let (walked, derived, _, derived_rows) = encoded_checkpoints_from_both_count_sources(
         &ports.shared,
         ports.terminal_execution_failure_rows(),
     );

@@ -294,7 +294,13 @@ thread_local! { static PAYLOAD_PIN_CAPTURES: std::cell::Cell<usize> = const { st
 #[cfg(test)]
 impl RedbOperationalPorts {
     fn install_payload_fixture(&self, segment: &Arc<StoredCommandSegmentV1>, encoded: &[u8]) {
-        let write = self.shared.database.begin_write().unwrap();
+        // One direct receipt covers the planted segment and its allocator.
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &self.shared.database,
+            crate::RedbCommitProfile::Standard,
+            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+        )
+        .unwrap();
         let key = crate::keys::encode_application_sequence_key(segment.first_commit_sequence());
         write
             .open_table(crate::layout::COMMITS)
@@ -315,7 +321,7 @@ impl RedbOperationalPorts {
                 allocator.as_bytes(),
             )
             .unwrap();
-        self.shared.commit_durable(write).unwrap();
+        write.finish().unwrap().commit_for_test().unwrap();
         let mut indexes = TransientIndexes::default();
         indexes.apply(
             crate::transient::TransientIndexDelta::CommandSegmentPublished(

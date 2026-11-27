@@ -3,6 +3,7 @@
 use super::bootstrap_stage::*;
 use riffdb_storage_api::*;
 
+/// The frozen catalog V3 transfer: the only catalog a receiver materializes.
 fn fixture() -> (
     ReplicationBootstrapManifestV1,
     Vec<ReplicationBootstrapPageV3>,
@@ -14,10 +15,10 @@ fn fixture() -> (
             .collect()
     }
     let manifest = ReplicationBootstrapManifestV1::decode(&unhex(
-        include_str!("../../../../fixtures/replication/bootstrap-manifest-v1.hex").trim(),
+        include_str!("../../../../fixtures/replication/bootstrap-manifest-catalog-v3.hex").trim(),
     ))
     .unwrap();
-    let pages = include_str!("../../../../fixtures/replication/bootstrap-pages-v1.hex")
+    let pages = include_str!("../../../../fixtures/replication/bootstrap-pages-catalog-v3.hex")
         .lines()
         .map(|l| ReplicationBootstrapPageV3::decode(&unhex(l)).unwrap())
         .collect();

@@ -154,7 +154,14 @@ fn prune_overlay_checks_canonical_before_images_without_changing_receipt_hashes(
         )
         .unwrap();
         resolver.note_pending_frame(frame_hash, &pending);
-        let write = store.shared.database.begin_write().expect("fixture write");
+        // The command and its allocators are planted under one direct
+        // receipt, so the Fresh V3 roots cover them.
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &store.shared.database,
+            crate::RedbCommitProfile::Standard,
+            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+        )
+        .expect("fixture write");
         write
             .open_table(crate::layout::COMMITS)
             .expect("commits")
@@ -185,7 +192,11 @@ fn prune_overlay_checks_canonical_before_images_without_changing_receipt_hashes(
             )
             .expect("admin");
         }
-        write.commit().expect("fixture commit");
+        write
+            .finish()
+            .expect("fixture receipt")
+            .commit_for_test()
+            .expect("fixture commit");
         let root = crate::checkpoint_root::CheckpointRootOwner::new(
             CheckpointRoot::new(
                 store

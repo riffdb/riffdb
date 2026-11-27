@@ -19,56 +19,106 @@ fn fixture() -> (
     )
 }
 
-fn populate(ports: &crate::store::RedbOperationalPorts, count: u64) -> Vec<usize> {
-    let capsule = super::super::tests::capsule();
-    let base = capsule.commit();
-    let write = ports.shared.database.begin_write().unwrap();
-    let lengths = {
-        let mut commits = write.open_table(COMMITS).unwrap();
-        (1..=count)
-            .map(|sequence| {
-                let record = riffdb_storage_api::StoredCommitRecordV1::new(
-                    CommitSequence::new(sequence).unwrap(),
-                    base.admission_request_id(),
-                    base.plan().clone(),
-                    base.canonical_input_hash(),
-                    base.actor().clone(),
-                    base.logical_time(),
-                    base.partition_hash(),
-                    (1..=sequence % 4)
-                        .map(|byte| riffdb_types::ConflictKeyHash::from_bytes([byte as u8; 32]))
-                        .collect(),
-                    base.read_dependencies().clone(),
-                    vec![],
-                    vec![],
-                    base.declared_outcome().clone(),
-                    base.provenance_id(),
-                    vec![],
-                    base.durability_mode(),
-                )
-                .unwrap();
-                let encoded = codec::encode_commit_record_v1(&record).unwrap();
-                commits
-                    .insert(sequence.to_be_bytes().as_slice(), encoded.as_bytes())
-                    .unwrap();
-                encoded.as_bytes().len()
-            })
-            .collect()
-    };
-    let head = codec::encode_application_sequence_allocator_v1(
-        riffdb_storage_api::ApplicationSequenceAllocator::Next(
-            CommitSequence::new(count + 1).unwrap(),
-        ),
+/// Advances the closed store's history incarnation through the production
+/// offline restore stamp, as a restore does, and reopens it.
+fn restamp(
+    scope: &crate::test_path::ScopedDirectory,
+    ports: crate::store::RedbOperationalPorts,
+    incarnation: u64,
+) -> crate::store::RedbOperationalPorts {
+    drop(ports);
+    crate::backup::stamp_history_incarnation(
+        &scope.join("db.redb"),
+        incarnation,
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
     )
     .unwrap();
-    write
-        .open_table(META)
+    let store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
+    crate::store::RedbOperationalPorts {
+        shared: store.shared,
+    }
+}
+
+fn populate(ports: &crate::store::RedbOperationalPorts, count: u64) -> Vec<usize> {
+    use redb::ReadableDatabase;
+    let capsule = super::super::tests::capsule();
+    let base = capsule.commit();
+    let encoded = (1..=count)
+        .map(|sequence| {
+            let record = riffdb_storage_api::StoredCommitRecordV1::new(
+                CommitSequence::new(sequence).unwrap(),
+                base.admission_request_id(),
+                base.plan().clone(),
+                base.canonical_input_hash(),
+                base.actor().clone(),
+                base.logical_time(),
+                base.partition_hash(),
+                (1..=sequence % 4)
+                    .map(|byte| riffdb_types::ConflictKeyHash::from_bytes([byte as u8; 32]))
+                    .collect(),
+                base.read_dependencies().clone(),
+                vec![],
+                vec![],
+                base.declared_outcome().clone(),
+                base.provenance_id(),
+                vec![],
+                base.durability_mode(),
+            )
+            .unwrap();
+            codec::encode_commit_record_v1(&record).unwrap()
+        })
+        .collect::<Vec<_>>();
+    // A repeated population extends the history: rows already planted are
+    // the identical canonical bytes and are not rewritten.
+    let present = ports
+        .shared
+        .database
+        .begin_read()
         .unwrap()
-        .insert(META_APPLICATION_SEQUENCE, head.as_bytes())
+        .open_table(COMMITS)
+        .unwrap()
+        .len()
         .unwrap();
-    ports.shared.commit_durable(write).unwrap();
+    // Planted under direct receipts on the Fresh V3 store, each within one
+    // receipt's command bound.
+    let mut next = present + 1;
+    while next <= count {
+        let last = count.min(next + 127);
+        let lease = ports.shared.mutation_gate.acquire().unwrap();
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &ports.shared.database,
+            crate::RedbCommitProfile::Standard,
+            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+        )
+        .unwrap();
+        {
+            let mut commits = write.open_table(COMMITS).unwrap();
+            for sequence in next..=last {
+                commits
+                    .insert(
+                        sequence.to_be_bytes().as_slice(),
+                        encoded[usize::try_from(sequence - 1).unwrap()].as_bytes(),
+                    )
+                    .unwrap();
+            }
+        }
+        let head = codec::encode_application_sequence_allocator_v1(
+            riffdb_storage_api::ApplicationSequenceAllocator::Next(
+                CommitSequence::new(last + 1).unwrap(),
+            ),
+        )
+        .unwrap();
+        write
+            .open_table(META)
+            .unwrap()
+            .insert(META_APPLICATION_SEQUENCE, head.as_bytes())
+            .unwrap();
+        write.finish().unwrap().commit(&ports.shared).unwrap();
+        drop(lease);
+        next = last + 1;
+    }
     ports.shared.rebuild_test_source_indexes().unwrap();
-    lengths
+    encoded.iter().map(|value| value.as_bytes().len()).collect()
 }
 
 fn bytes(probe: &Probe, now: Instant) -> Option<Bytes> {
@@ -143,7 +193,14 @@ fn segment_fixture(
     let last = segment.last_commit_sequence().get();
     let mut expected = Bytes::default();
     expected.add(encoded.as_bytes().len(), 8).unwrap();
-    let write = ports.shared.database.begin_write().unwrap();
+    // One direct receipt covers the planted segment and its rows.
+    let lease = ports.shared.mutation_gate.acquire().unwrap();
+    let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+        &ports.shared.database,
+        crate::RedbCommitProfile::Standard,
+        riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+    )
+    .unwrap();
     write
         .open_table(COMMITS)
         .unwrap()
@@ -219,7 +276,8 @@ fn segment_fixture(
         .unwrap()
         .insert(META_APPLICATION_SEQUENCE, head.as_bytes())
         .unwrap();
-    ports.shared.commit_durable(write).unwrap();
+    write.finish().unwrap().commit(&ports.shared).unwrap();
+    drop(lease);
     (scope, ports, expected, first, last)
 }
 
@@ -416,27 +474,26 @@ fn logical_bytes_capture_rate_and_refusal_never_preserve_a_partial_measurement()
 
 #[test]
 fn logical_bytes_and_online_retention_accept_pre_restore_segments_and_tombstones() {
-    let (_scope, ports, expected, _first, last) = segment_fixture(true);
-    let write = ports.shared.database.begin_write().unwrap();
-    write
-        .open_table(META)
-        .unwrap()
-        .insert(
-            META_HISTORY_INCARNATION,
-            codec::encode_history_incarnation_v1(2).unwrap().as_bytes(),
-        )
-        .unwrap();
-    ports.shared.commit_durable(write).unwrap();
+    let (scope, ports, expected, _first, last) = segment_fixture(true);
+    let ports = restamp(&scope, ports, 2);
     let now = Instant::now();
     let mut probe = Probe::capture(&ports, NonZeroU64::MIN, now).unwrap();
     probe.advance(&ports, now).unwrap();
     assert_eq!(bytes(&probe, now), Some(expected));
     assert_eq!(probe.next, last + 1);
 
-    let (_scope, ports) = fixture();
+    let (scope, ports) = fixture();
     populate(&ports, 4);
+    let ports = restamp(&scope, ports, 2);
     let root_digest = current_record_registry_digest();
-    let write = ports.shared.database.begin_write().unwrap();
+    // The restored incarnation's pruned prefix, under one prune receipt.
+    let lease = ports.shared.mutation_gate.acquire().unwrap();
+    let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+        &ports.shared.database,
+        crate::RedbCommitProfile::Standard,
+        riffdb_storage_api::ChangelogAttributionV3::RetentionPrune,
+    )
+    .unwrap();
     write
         .open_table(COMMITS)
         .unwrap()
@@ -473,15 +530,8 @@ fn logical_bytes_and_online_retention_accept_pre_restore_segments_and_tombstones
                 .as_bytes(),
         )
         .unwrap();
-    write
-        .open_table(META)
-        .unwrap()
-        .insert(
-            META_HISTORY_INCARNATION,
-            codec::encode_history_incarnation_v1(2).unwrap().as_bytes(),
-        )
-        .unwrap();
-    ports.shared.commit_durable(write).unwrap();
+    write.finish().unwrap().commit(&ports.shared).unwrap();
+    drop(lease);
     ports.shared.rebuild_test_source_indexes().unwrap();
     assert_eq!(
         ports

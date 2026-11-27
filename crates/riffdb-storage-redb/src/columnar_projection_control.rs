@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn follower_columnar_controls_are_complete_and_pinned_without_writer_admission() {
         use riffdb_storage_api::OwnedSnapshotReader;
-        let (_path, ports) = ports("columnar-read-pin", RedbTestController::observing());
+        let (path, ports) = ports("columnar-read-pin", RedbTestController::observing());
         let (source, definition) = source();
         let fresh = FreshColumnarProjectionControlV1::new(
             source,
@@ -546,6 +546,7 @@ mod tests {
         ports
             .initialize_fresh_v1(std::slice::from_ref(&fresh))
             .unwrap();
+        let ports = restamp_history(&path, ports, 2);
         let old = ports.open_owned_snapshot().unwrap();
         let expected = ports
             .recover_expected_control(fresh.control().source())
@@ -557,7 +558,6 @@ mod tests {
             vec![expected.clone()]
         );
         assert_eq!(ports.mutation_gate_tickets(), tickets);
-        stamp_current_history(&ports, 2);
         ports
             .reset_for_current_history_incarnation(&expected)
             .unwrap();
@@ -647,27 +647,33 @@ mod tests {
         );
     }
 
-    fn stamp_current_history(ports: &RedbOperationalPorts, incarnation: u64) {
-        let access = ports.begin_write().expect("begin history stamp");
-        let encoded = crate::codec::encode_history_incarnation_v1(incarnation)
-            .expect("encode history incarnation");
-        let mut meta = access
-            .transaction()
-            .expect("history transaction")
-            .open_table(META)
-            .expect("open metadata");
-        meta.insert(META_HISTORY_INCARNATION, encoded.as_bytes())
-            .expect("stamp current history");
-        drop(meta);
-        access
-            .commit_for(RedbTestOperation::Initialization)
-            .expect("commit history stamp");
+    /// Advances the closed store's history incarnation through the
+    /// production offline restore stamp and reopens it.
+    fn restamp_history(
+        path: &TestPath,
+        ports: RedbOperationalPorts,
+        incarnation: u64,
+    ) -> RedbOperationalPorts {
+        drop(ports);
+        crate::backup::stamp_history_incarnation(
+            &path.0,
+            incarnation,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .expect("restore stamp");
+        let store = RedbStore::open(&path.0).expect("reopen");
+        RedbDormantPorts {
+            shared: store.shared,
+        }
+        .into_operational_after_catalog_validation()
+        .expect("operational")
     }
 
     // req: REC-001, PRJ-004, PRJ-006, PRJ-008, PRJ-009, PRJ-010
     #[test]
     fn columnar_history_reset_uses_transaction_current_incarnation() {
-        let (_path, ports) = ports(
+        let (path, ports) = ports(
             "columnar-history-reset-current",
             RedbTestController::observing(),
         );
@@ -683,7 +689,7 @@ mod tests {
                 .expect("install stale fixture"),
             ColumnarProjectionControlWriteResultV1::Applied
         );
-        stamp_current_history(&ports, 7);
+        let ports = restamp_history(&path, ports, 7);
 
         assert_eq!(
             ports

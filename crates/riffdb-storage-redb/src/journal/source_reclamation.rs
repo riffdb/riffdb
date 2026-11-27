@@ -509,6 +509,22 @@ mod tests {
     // req: AFC-001, STO-030, STO-032, REC-001
     #[test]
     fn source_reclamation_v5_encoding_matches_its_frozen_fixture() {
+        // The frozen vector was captured from a pre-V3 activated store and is
+        // never regenerated (VER-007): its exact bytes must still decode and
+        // re-encode identically under the v5 frame codec.
+        let frozen: Vec<u8> = include_str!(
+            "../../../../fixtures/compatibility/journal-frame-v5-source-reclamation.hex"
+        )
+        .trim()
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+        let (decoded, hash) = JournalFrame::decode(&frozen).unwrap();
+        let reencoded = decoded.encode().unwrap();
+        assert_eq!(reencoded.as_bytes(), frozen.as_slice());
+        assert_eq!(hash, reencoded.frame_hash());
+        // A proof over a Fresh V3 store's history uses the same encoding.
         let (predecessor, retained, bytes) = fixture();
         let proof = SourceReclamationProof::new(
             predecessor,
@@ -518,27 +534,6 @@ mod tests {
         .unwrap();
         let frame = JournalFrame::source_reclamation(proof, [5; HASH_BYTES]).unwrap();
         let encoded = frame.encode().unwrap();
-        let text: String = encoded
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if std::env::var_os("RIFFDB_REGENERATE_SOURCE_RECLAMATION_FIXTURE").is_some() {
-            std::fs::write(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/compatibility/journal-frame-v5-source-reclamation.hex"),
-                text + "\n",
-            )
-            .unwrap();
-            return;
-        }
-        assert_eq!(
-            text,
-            include_str!(
-                "../../../../fixtures/compatibility/journal-frame-v5-source-reclamation.hex"
-            )
-            .trim()
-        );
         let (decoded, hash) = JournalFrame::decode(encoded.as_bytes()).unwrap();
         assert_eq!(decoded.encode().unwrap().as_bytes(), encoded.as_bytes());
         assert_eq!(hash, encoded.frame_hash());

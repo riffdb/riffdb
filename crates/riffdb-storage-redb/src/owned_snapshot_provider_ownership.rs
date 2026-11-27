@@ -418,14 +418,17 @@ mod tests {
             segment(vec![capsule(second)], Some(base_segment.segment_digest()));
         let scope = crate::test_path::ScopedDirectory::new("provider-pending-checkpoint-composite");
         let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
-        // Use the supported pre-V3 physical fixture constructor, as the
-        // canonical composite-prune fixtures do. This unit fixture writes
-        // command authority directly; it must not claim a V3 receipt chain
-        // whose tail still describes an empty database.
+        // A Fresh V3 store; the base command and its allocators are planted
+        // under one direct receipt, so the receipt tail covers them.
         store
             .initialize_database(base_segment.database_id())
             .unwrap();
-        let write = store.shared.database.begin_write().unwrap();
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &store.shared.database,
+            crate::RedbCommitProfile::Standard,
+            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+        )
+        .unwrap();
         write
             .open_table(crate::layout::COMMITS)
             .unwrap()
@@ -459,7 +462,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        write.commit().unwrap();
+        write.finish().unwrap().commit_for_test().unwrap();
         store
             .shared
             .register_history_resolver(base_segment.database_id());

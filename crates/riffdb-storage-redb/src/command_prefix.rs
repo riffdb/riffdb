@@ -343,8 +343,10 @@ mod tests {
                 assert_eq!(retained.as_ref().map(|row| row.value()), physical);
             }
             transaction.delete_table(crate::layout::ENTITIES).unwrap();
-            let absent = crate::changelog_v3_write::table_inventory(&transaction).unwrap();
-            assert!(absent.is_empty());
+            // Without a declared catalog V3 the inventory is refused
+            // (ADR-0399); an empty inventory still cannot hold the predecessor.
+            assert!(crate::changelog_v3_write::table_inventory(&transaction).is_err());
+            let absent = std::collections::BTreeSet::new();
             assert!(
                 validate_independent_prefixes(&transaction, &absent, &evidence, &receipt).is_err()
             );
