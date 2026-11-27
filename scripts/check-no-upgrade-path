@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -140,45 +141,122 @@ def production_rust(name: str) -> bool:
     return parts[1] not in {"riffdb-testkit", "riffdb-testkit-server"}
 
 
-def strip_comment(line: str) -> str:
-    in_string = False
+INCLUDE_MACRO = re.compile(r'\binclude!\s*\(\s*"([^"]+)"\s*\)')
+
+
+def lex(text: str) -> tuple[list[str], list[str]]:
+    """Two same-shaped views of Rust source: comments blanked, and comments
+    plus the contents of string, raw-string, byte-string and char literals
+    blanked. Structure (braces, keywords, readers) is read from the second, so
+    a literal `{`, `}`, `"` or `//` can neither open, close nor hide code;
+    attribute and `include!` arguments are read from the first."""
+    plain = list(text)
+    code = list(text)
     index = 0
-    while index < len(line):
-        char = line[index]
-        if char == "\\" and in_string:
-            index += 2
-            continue
-        if char == '"':
-            in_string = not in_string
-        elif not in_string and line.startswith("//", index):
-            return line[:index]
-        index += 1
-    return line
+    length = len(text)
+
+    def blank(start: int, end: int, both: bool) -> None:
+        for position in range(start, end):
+            if text[position] != "\n":
+                code[position] = " "
+                if both:
+                    plain[position] = " "
+
+    def ident(position: int) -> bool:
+        return position >= 0 and (text[position].isalnum() or text[position] == "_")
+
+    while index < length:
+        char = text[index]
+        if text.startswith("//", index):
+            end = text.find("\n", index)
+            end = length if end < 0 else end
+            blank(index, end, True)
+            index = end
+        elif text.startswith("/*", index):
+            depth, position = 1, index + 2
+            while position < length and depth:
+                if text.startswith("/*", position):
+                    depth, position = depth + 1, position + 2
+                elif text.startswith("*/", position):
+                    depth, position = depth - 1, position + 2
+                else:
+                    position += 1
+            blank(index, position, True)
+            index = position
+        elif char in "rb" and not ident(index - 1):
+            # r"..", r#".."#, br"..", b"..", b'.'
+            position = index + 1 if char == "r" else index + 1
+            if char == "b" and position < length and text[position] == "r":
+                position += 1
+            raw = text[index] == "r" or (char == "b" and text[index + 1 : index + 2] == "r")
+            hashes = 0
+            while raw and position < length and text[position] == "#":
+                hashes, position = hashes + 1, position + 1
+            if raw and position < length and text[position] == '"':
+                closing = '"' + "#" * hashes
+                end = text.find(closing, position + 1)
+                end = length if end < 0 else end
+                blank(position + 1, end, False)
+                index = end + len(closing)
+            elif not raw and position < length and text[position] in "\"'":
+                index = position
+            else:
+                index += 1
+        elif char == '"':
+            position = index + 1
+            while position < length and text[position] != '"':
+                position += 2 if text[position] == "\\" else 1
+            blank(index + 1, min(position, length), False)
+            index = position + 1
+        elif char == "'":
+            # A char literal, never a lifetime or label.
+            if text[index + 1 : index + 2] == "\\":
+                end = text.find("'", index + 3)
+            elif index + 2 < length and text[index + 2] == "'":
+                end = index + 2
+            else:
+                end = -1
+            if end > 0:
+                blank(index + 1, end, False)
+                index = end + 1
+            else:
+                index += 1
+        else:
+            index += 1
+    return "".join(plain).split("\n"), "".join(code).split("\n")
 
 
-def gated_lines(lines: list[str]) -> set[int]:
+def source_views(root: Path, name: str) -> tuple[list[str], list[str]] | None:
+    try:
+        return lex((root / name).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def gated_lines(views: tuple[list[str], list[str]]) -> set[int]:
     """Zero-based line indexes inside an item, statement, match arm or enum
     variant gated to tests by the attribute that precedes it."""
+    lines, code = views
     gated: set[int] = set()
     index = 0
     while index < len(lines):
-        found = GATED_CFG.search(strip_comment(lines[index]))
+        found = GATED_CFG.search(lines[index])
         if not found:
             index += 1
             continue
         start = index
         # `#[cfg(test)] use x;` gates the rest of its own line, not the next.
-        rest = strip_comment(lines[index])[found.end() :]
+        rest = lines[index][found.end() :]
         while rest.strip().startswith("#["):
             close = rest.find("]")
             rest = rest[close + 1 :] if close >= 0 else ""
         column = 0
         if rest.strip():
-            column = len(strip_comment(lines[index])) - len(rest)
+            column = len(lines[index]) - len(rest)
             first = rest
         else:
             index += 1
-            while index < len(lines) and strip_comment(lines[index]).strip().startswith("#["):
+            while index < len(lines) and lines[index].strip().startswith("#["):
                 index += 1
             if index >= len(lines):
                 break
@@ -186,8 +264,8 @@ def gated_lines(lines: list[str]) -> set[int]:
         commas_end = not ITEM_KEYWORDS.match(first)
         stream = [
             (row, char)
-            for row in range(index, len(lines))
-            for char in (strip_comment(lines[row]) + "\n")[column if row == index else 0 :]
+            for row in range(index, len(code))
+            for char in (code[row] + "\n")[column if row == index else 0 :]
         ]
         depth = 0
         arrow = False
@@ -232,8 +310,9 @@ def module_file(root: Path, declaring: str, module: str, path_attribute: str | N
     else:
         directory = declaring_path.parent / declaring_path.stem
     if path_attribute is not None:
-        base = declaring_path.parent if declaring_path.name in {"lib.rs", "main.rs", "mod.rs"} else declaring_path.parent
-        return [str(base / path_attribute)]
+        # Relative to the declaring file's directory; `..` is resolved so a
+        # path cannot reach a file under a name the graph does not know.
+        return [os.path.normpath(str(declaring_path.parent / path_attribute))]
     return [str(directory / f"{module}.rs"), str(directory / module / "mod.rs")]
 
 
@@ -257,19 +336,27 @@ def gated_modules(root: Path, names: list[str]) -> set[str]:
     sources = {name for name in names if name.startswith("crates/") and name.endswith(".rs")}
     declared: dict[str, list[tuple[str, bool]]] = {}
     for name in sources:
-        try:
-            lines = (root / name).read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
+        views = source_views(root, name)
+        if views is None:
             continue
+        lines, code = views
         children: list[tuple[str, bool]] = []
-        inside_gated = gated_lines(lines)
+        inside_gated = gated_lines(views)
         for number, line in enumerate(lines):
-            match = MOD_DECLARATION.match(strip_comment(line))
+            # `include!("x.rs")` compiles x.rs where it stands: an edge gated
+            # exactly when the macro's own line is.
+            for included in INCLUDE_MACRO.finditer(line):
+                if code[number][included.start() : included.start() + 8] != "include!":
+                    continue
+                target = os.path.normpath(str(Path(name).parent / included.group(1)))
+                if target in sources:
+                    children.append((target, number in inside_gated))
+            match = MOD_DECLARATION.match(code[number])
             if not match:
                 continue
             attributes = []
             back = number - 1
-            while back >= 0 and strip_comment(lines[back]).strip().startswith("#["):
+            while back >= 0 and lines[back].strip().startswith("#["):
                 attributes.append(lines[back])
                 back -= 1
             gated = number in inside_gated or any(GATED_CFG.search(attribute) for attribute in attributes)
@@ -279,7 +366,7 @@ def gated_modules(root: Path, names: list[str]) -> set[str]:
                 if found:
                     path_attribute = found.group(1)
             for candidate in module_file(root, name, match.group(1), path_attribute):
-                normalized = str(Path(candidate))
+                normalized = os.path.normpath(candidate)
                 if normalized in sources:
                     children.append((normalized, gated))
         declared[name] = children
@@ -310,15 +397,14 @@ def reserved_catalog_readers(root: Path, names: list[str]) -> list[str]:
     for name in names:
         if not production_rust(name) or name in RESERVED_DECLARATIONS or name in gated_files:
             continue
-        try:
-            lines = (root / name).read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
+        views = source_views(root, name)
+        if views is None:
             continue
-        skipped = gated_lines(lines)
-        for index, line in enumerate(lines):
+        skipped = gated_lines(views)
+        for index, line in enumerate(views[1]):
             if index in skipped:
                 continue
-            match = RESERVED_CATALOG_READER.search(strip_comment(line))
+            match = RESERVED_CATALOG_READER.search(line)
             if match:
                 errors.append(
                     f"{name}:{index + 1}: catalog V1/V2 reader in a production binary remains: "
@@ -485,10 +571,43 @@ def self_test() -> None:
         ),
         # A test-named file compiled by an ungated `mod` is production code.
         ("crates/s/src/store_tests.rs", "fn t() { store.initialize_legacy_fixture(id); }\n"),
+        # A `..` path from production reaches a file a gated mod also names.
+        ("crates/s/src/a/evil_tests.rs", "fn e() { AuthoritativeStateCatalogV1.digest(); }\n"),
+        # `include!` from production compiles a file a gated mod also names.
+        ("crates/s/src/included_tests.rs", "fn n() { AuthoritativeStateCatalogV2.digest(); }\n"),
+        # A brace inside a string, raw string or char literal must not stretch
+        # a gated item over the production code after it.
+        (
+            "crates/s/src/string_brace.rs",
+            '#[cfg(test)]\nfn t() { let s = "{"; }\npub fn f() { AuthoritativeStateCatalogV1.digest(); }\n',
+        ),
+        (
+            "crates/s/src/raw_brace.rs",
+            '#[cfg(test)]\nfn t() { let s = r#"{"#; }\npub fn f() { AuthoritativeStateCatalogV2.digest(); }\n',
+        ),
+        (
+            "crates/s/src/char_brace.rs",
+            "#[cfg(test)]\nfn t() { let c = '{'; }\npub fn f() { AuthoritativeStateCatalogV1.digest(); }\n",
+        ),
+        # A char literal quote must not hide a reader behind a fake comment.
+        (
+            "crates/s/src/char_quote.rs",
+            "pub fn f() { let c = '\"'; let s = \"//\"; AuthoritativeStateCatalogV1.digest(); }\n",
+        ),
     ):
         extra = {name: body}
         if name.endswith("store_tests.rs"):
             extra["crates/s/src/lib.rs"] = "mod store_tests;\n"
+        if name.endswith("evil_tests.rs"):
+            extra["crates/s/src/lib.rs"] = (
+                "#[path = \"b/../a/evil_tests.rs\"]\nmod shipped;\n"
+                "#[cfg(test)]\n#[path = \"a/evil_tests.rs\"]\nmod frozen;\n"
+            )
+        if name.endswith("included_tests.rs"):
+            extra["crates/s/src/lib.rs"] = (
+                "pub mod shipped {\n    include!(\"included_tests.rs\");\n}\n"
+                "#[cfg(test)]\nmod included_tests;\n"
+            )
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch) / "reader"
             tree(base, extra)
