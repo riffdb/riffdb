@@ -1,11 +1,11 @@
 ---
 adr: "0403"
 title: A Continued Designation Steps Its Epoch With One Replicated Receipt
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-27
-accepted: null
-acceptance: null
+accepted: 2026-11-27
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 1657ce3fa'
 requires: [ADR-0387, ADR-0384, ADR-0395, ADR-0399]
 amends:
   - ADR-0387 decisions 4, 5, 6(a) and 10 and annex 4.1, 4.2 and 4.6, by defining how a `Continue` designee reaches its designated epoch and what a frame's epoch means; decision 4's "[R]" note is corrected.

@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-21
 accepted: 2026-11-22
-acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-27, exact text as it stands at 2b139e763'
+acceptance: 'maintainer, in session, 2026-11-22: exact text accepted as it stands at fdc486840; Amendment 1 accepted in session, 2026-11-27, exact text as it stands at 2b139e763; Amendment 2 accepted in session, 2026-11-27, exact text as it stands at 15c596b54'
 requires: [ADR-0373, ADR-0352]
 amends: [ADR-0373]
 supersedes: []
@@ -148,7 +148,7 @@ store, which this record does not decide. A node changing role answers
 4. **Unchanged.** Decisions 1 to 12, both obligations and MSC-001 and MSC-003
    to MSC-009 are unchanged.
 
-### Amendment 2: a start after a terminal status (proposed 2026-11-27)
+### Amendment 2: a start after a terminal status (accepted 2026-11-27)
 
 Decision 4 lets a status read report a terminal receipt as soon as it is
 renamed into place. The task that wrote it still holds the slot, and custody,

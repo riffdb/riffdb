@@ -1,11 +1,11 @@
 ---
 adr: "0404"
 title: Offline Maintenance Reports An Unsupported Format With Its Remedy
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-27
-accepted: null
-acceptance: null
+accepted: 2026-11-27
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 004d9a875'
 requires: [ADR-0399, ADR-0401]
 amends:
   - ADR-0399 decision 3 and ADR-0401 decision 2, by carrying a restore's or archive replay's format refusal, with both identities and its remedy, to the operator API and CLI instead of collapsing it into an integrity failure.

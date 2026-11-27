@@ -1798,6 +1798,11 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   member stream closed on each node, from the first request after that node
   applies the removal; and a leaf listed in a configured revocation list MUST be
   refused at the handshake after the list is reloaded.
+- `CPC-027`: A `Continue` designee MUST reach its designated epoch only by one
+  epoch-step receipt at its designation's anchor, written with admission
+  closed, before it admits a write; followers, archives and restores MUST change
+  epoch only by applying that receipt, and a lagging follower MUST report its
+  old epoch until it does (ADR-0403).
 
 ### Follower columnar views (ADR-0178 amendment accepted 2026-09-15)
 
@@ -10973,6 +10978,10 @@ behavior:
   database, and change no file in the data directory or backup root; restore of
   a newer backup MUST refuse the same way before replacing the target
   (ADR-0401).
+- `AFC-016`: An offline restore, archive replay or archive extension refused for
+  another release's format MUST record and report, through the operator API and
+  CLI, the retained and binary identities and the remedy, and MUST NOT report it
+  as an integrity, storage or internal failure (ADR-0404).
 - `CVT-001`: A store created by the Fresh V3 recipe MUST bootstrap its first
   capability, deploy a contract, commit, serve composite views and consumers,
   export, scrub with authority withdrawal, back up and reopen under both commit

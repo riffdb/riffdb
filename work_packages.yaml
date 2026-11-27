@@ -39260,8 +39260,8 @@ work_packages:
     runs, with the CPC-014 claim, move to WP-975. Until WP-984 removes
     `voters` and `auto_failover`, a configuration relying on the removed
     custom election refuses to start.
-  requirements: [REP-003, REP-005, REP-006, CPC-004, CPC-005, CPC-006, CPC-008, CPC-020]
-  required_adrs: [ADR-0387, ADR-0337, ADR-0072, ADR-0353, ADR-0384]
+  requirements: [REP-003, REP-005, REP-006, CPC-004, CPC-005, CPC-006, CPC-008, CPC-020, CPC-027]
+  required_adrs: [ADR-0387, ADR-0337, ADR-0072, ADR-0353, ADR-0384, ADR-0402, ADR-0403]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md
@@ -39537,6 +39537,7 @@ work_packages:
   - docs/backup-restore.md
   - docs/contracts/MIGRATIONS.md
   deliverables:
+  - "ADR-0389 Amendment 2: a repeat of an existing operation ID is answered from its receipt before custody or the slot is consulted, and a start that finds custody or the slot held by a task whose own receipt is already terminal waits on a blocking task for at most terminal_release_wait_ms (2,000) for its release; proof a_start_after_a_terminal_status_is_admitted for online backup, scrub and restore, and the three replication_follower tests (store_instance::restored_store_refuses_the_role_state_of_its_source and the two promoted_restart backup tests) pass unweakened."
   - MaintenanceReceiptReader in riffdb-storage-redb with path-guarded, open-once, bounded, lock-free reads of every receipt kind and migration artifact.
   - observe_receipt, resolve_contract_migration_lineage, observe_contract_migration, and InstallationMigrationReceiptReader reading only through it, with the observation cache and the try_write in observe_receipt removed.
   - Test-fixture barriers that hold an online backup inside its artifact build and a promotion inside its cutover.
@@ -39562,8 +39563,8 @@ work_packages:
   - A status read can report an unpublished receipt or a phase earlier than one it already reported on the same node.
   - Any writer's hold of the maintenance slot or the exclusion between maintenance custody holders changes.
   closure:
-    status: complete
-    completed_at: '2026-11-27'
+    status: reopened
+    completed_at: null
     requirements_satisfied: [MIG-018, MSC-001, MSC-002, MSC-003, MSC-004, MSC-005]
     evidence: Real daemons in online_migration_cutover_matrix (maintenance_status_reads.rs)
       prove maintenance_status_reads_answer_during_an_online_backup (MSC-001) and
@@ -40719,8 +40720,8 @@ work_packages:
     action use_newer_release instead of create_new_database, adding
     FormatRemedy::UseNewerRelease and SafeFormatCommand::UseNewerRelease, and update the
     handbook and error reference.
-  requirements: [AFC-009, AFC-013, AFC-015]
-  required_adrs: [ADR-0401, ADR-0399]
+  requirements: [AFC-009, AFC-013, AFC-015, AFC-016]
+  required_adrs: [ADR-0401, ADR-0399, ADR-0404]
   allowed_paths:
   - work_packages.yaml
   - crates/riffdb-storage-api/**
@@ -40745,8 +40746,8 @@ work_packages:
     scale: One comparison of two decoded identities per open.
   human_review_triggers: *id001
   closure:
-    status: complete
-    completed_at: '2026-11-27'
+    status: reopened
+    completed_at: null
     requirements_satisfied: [AFC-009, AFC-013, AFC-015]
     evidence: The boundary test
       real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newer_release
