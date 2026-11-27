@@ -40777,7 +40777,18 @@ work_packages:
       "primary-backups created" and the .maintenance layout and owner.lock created, and is
       GREEN. The preflight matrix case of a newer fence beside an empty v2 marker was RED
       (RerunInterruptedOperation) and is GREEN. The third acceptance run had the same three
-      known environment failures and nothing else.
+      known environment failures and nothing else. In the follow-up that decides the format
+      before role-state binding and demotion reconciliation, two real-riffdbd boundary tests
+      in tests/replication_follower/refused_start.rs snapshot every file in the fixture
+      root. a_bound_follower_whose_newer_engine_the_identity_probe_cannot_read_is_refused_as_newer
+      (a follower role state bound to its store, a newer-epoch marker, an engine header the
+      identity probe cannot read) was RED with "RDB-CONFIG-0001 the replication role state
+      beside database 'default' was not written for that store" and is GREEN with
+      RDB-FORMAT-0101 use_newer_release and its RDB-LOG-0004 event.
+      an_interrupted_demotion_over_a_newer_store_is_refused_before_reconciliation (an
+      attachment intent with the target role file published, and with a demoted-standby role
+      file) was RED with "role_published=true - the attachment intent was removed or
+      rewritten" and is GREEN, the intent and role file byte-identical.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
@@ -40791,7 +40802,20 @@ work_packages:
       (handbook), 7b6338eb1 (store.rs recipe digest re-pin, approved in review), 3cb4345f9
       (follower format decision before role recovery, restore identities) and cd2bc0b80
       (handbook coverage corrections), 2442cc050 (format gate before the maintenance owner)
-      and 7280ec618 (a decoded foreign marker decided before an empty partner).
+      and 7280ec618 (a decoded foreign marker decided before an empty partner), and
+      f2bc9ef63 (the format decided before role binding and demotion reconciliation).
+    - The storage-format decision comes first on daemon start. Under the data-directory
+      locks, refuse_foreign_formats_at_startup runs the read-only gate for every configured
+      store before role-state binding probes an engine and before
+      reconcile_pending_attachment_intents removes an intent or publishes a role file. Only
+      a decoded foreign marker or an undecodable one is refused there; an ambiguous or
+      unavailable inventory still goes to reconciliation. The gates in prepare_role stay.
+      own_and_bind_at_startup is split into own_at_startup, the gate and bind_at_startup,
+      so a role-state refusal is still decided before logging is installed, while the
+      early format refusal is returned after logging is installed so its RDB-LOG-0004
+      event carries the remedy, as the later gates' refusals do.
+    - The forged interrupted-demotion test helper gains role_published, the crash after
+      the target role file is published and before the intent is removed.
     - Re-review F1 - the read-only foreign-format gate runs on the configured store before
       acquire_for_startup_recovery creates the backup-root layout and owner lock, and again
       under the owner. With the backup root absent or empty, a refused primary or follower
@@ -40841,3 +40865,14 @@ work_packages:
       defect. No existing public error kind, OfflineMaintenanceFailureClass value or
       OfflineMaintenanceOperation field can carry the identities and remedy, so AFC-009 is
       not met on that surface.
+    - An inventory reload (own_and_bind_for_reload) still binds an added database's role
+      state, probing its engine, before any format gate; an added store a newer release
+      wrote whose engine the probe cannot read is refused as RoleStateOfAnotherStore. The
+      reload's own open refuses the format later, so nothing is opened, but the reason
+      names the role state, not the newer release.
+    - Three replication_follower tests fail at da95b746b without the follow-up, each with
+      an offline-maintenance gRPC call returning StorageUnavailable -
+      store_instance::restored_store_refuses_the_role_state_of_its_source,
+      promoted_restart::promoted_backup_restore_rewinds_data_and_recovers_source_role_after_restart
+      and promoted_restart::promoted_source_backup_and_retirement_resume_writes_and_survive_a_fresh_owner.
+      The follow-up neither causes nor fixes them; the other 69 tests in the binary pass.
