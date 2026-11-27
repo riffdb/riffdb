@@ -1,5 +1,5 @@
 riffdb-durable-registry-v1
-records 135
+records 136
 riffdb.storage.v1.StoredStorageFormatVersionV1 source=metadata.proto message=StoredStorageFormatVersionV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8284 schema-hash=07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab
 riffdb.storage.v1.StoredDatabaseIdentityV1 source=metadata.proto message=StoredDatabaseIdentityV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8280 schema-hash=de6f4f35fa52ca7664a85d9ffaa0041c506f3c5eb22632ba0ecd757dc6df1dea
 riffdb.storage.v1.StoredApplicationSequenceAllocatorV1 source=metadata.proto message=StoredApplicationSequenceAllocatorV1 descriptor-bytes=1498 max-payload-bytes=8192 max-envelope-bytes=8292 schema-hash=ff01f9e77e1d0ae47de12badcd541131a58fc6926b27543c681f0151f49aa24a
@@ -135,3 +135,4 @@ riffdb.storage.v1.ServiceAuditRecordV5 source=service_audit_v5.proto message=Ser
 riffdb.storage.v1.StoredCommandCapsuleV8 source=saga_compensation_command_authority_v8.proto message=StoredCommandCapsuleV8 descriptor-bytes=37625 max-payload-bytes=16777128 max-envelope-bytes=16777216 schema-hash=5fb6c52e2bb9dcef8b101ca108b6175aac77b94952c5d724284ab898e26e062a
 riffdb.storage.v1.StoredCommandSegmentV7 source=saga_compensation_command_authority_v8.proto message=StoredCommandSegmentV7 descriptor-bytes=37625 max-payload-bytes=16777128 max-envelope-bytes=16777216 schema-hash=da23246a339ec62becdde822f43cf9e61a0561b13bab531b0e7967c814939ed0
 riffdb.storage.v1.StoredPromotionRetirementAdministrationV1 source=promotion_retirement_v1.proto message=StoredPromotionRetirementAdministrationV1 descriptor-bytes=2671 max-payload-bytes=407 max-envelope-bytes=512 schema-hash=75c65e4fe019c3044f00fd7c514150258940b2ab6b7b5c4106014679fe89d13c
+riffdb.storage.v1.StoredEpochStepAdministrationV1 source=epoch_step_v1.proto message=StoredEpochStepAdministrationV1 descriptor-bytes=1241 max-payload-bytes=417 max-envelope-bytes=512 schema-hash=0b53a7602aa1a49d318ac2ff535247759cb6d5880964609b7a08209b2394a90d

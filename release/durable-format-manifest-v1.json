@@ -27,7 +27,7 @@
   "writable_format_upgrade_receipt_versions": [1],
   "readable_format_marker_versions": [1, 2],
   "writable_format_marker_versions": [2],
-  "record_registry_digest": "eb0a5c28489a76253a8ba57e5ecc40c9bd77d2100dd6a55696634dfda9523dbd",
+  "record_registry_digest": "85918ed5ae06e815bb8008b437e650631a16bdb4eb8288556307c8b5c9cf772e",
   "readable_records": [
     {"record_type":"riffdb.storage.v1.StoredStorageFormatVersionV1","tag":1,"revision":1,"schema_hash":"07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab"},
     {"record_type":"riffdb.storage.v1.StoredDatabaseIdentityV1","tag":2,"revision":1,"schema_hash":"de6f4f35fa52ca7664a85d9ffaa0041c506f3c5eb22632ba0ecd757dc6df1dea"},
@@ -163,7 +163,8 @@
     {"record_type":"riffdb.storage.v1.ServiceAuditRecordV5","tag":22,"revision":5,"schema_hash":"888a38707d67600ae74ad801bf3389fd2de2bbef429abb6bda9ef5a65861b9f7"},
     {"record_type":"riffdb.storage.v1.StoredCommandCapsuleV8","tag":54,"revision":7,"schema_hash":"5fb6c52e2bb9dcef8b101ca108b6175aac77b94952c5d724284ab898e26e062a"},
     {"record_type":"riffdb.storage.v1.StoredCommandSegmentV7","tag":55,"revision":7,"schema_hash":"da23246a339ec62becdde822f43cf9e61a0561b13bab531b0e7967c814939ed0"},
-    {"record_type":"riffdb.storage.v1.StoredPromotionRetirementAdministrationV1","tag":87,"revision":1,"schema_hash":"75c65e4fe019c3044f00fd7c514150258940b2ab6b7b5c4106014679fe89d13c"}
+    {"record_type":"riffdb.storage.v1.StoredPromotionRetirementAdministrationV1","tag":87,"revision":1,"schema_hash":"75c65e4fe019c3044f00fd7c514150258940b2ab6b7b5c4106014679fe89d13c"},
+    {"record_type":"riffdb.storage.v1.StoredEpochStepAdministrationV1","tag":88,"revision":1,"schema_hash":"0b53a7602aa1a49d318ac2ff535247759cb6d5880964609b7a08209b2394a90d"}
   ],
   "writable_records": [
     {"record_type":"riffdb.storage.v1.StoredStorageFormatVersionV1","tag":1,"revision":1,"schema_hash":"07371c0b9eba9bfcad3118b345064b3d33a20a13641c6bde017e5c99dc6020ab"},
@@ -277,9 +278,10 @@
     {"record_type":"riffdb.storage.v1.ServiceAuditRecordV5","tag":22,"revision":5,"schema_hash":"888a38707d67600ae74ad801bf3389fd2de2bbef429abb6bda9ef5a65861b9f7"},
     {"record_type":"riffdb.storage.v1.StoredCommandCapsuleV8","tag":54,"revision":7,"schema_hash":"5fb6c52e2bb9dcef8b101ca108b6175aac77b94952c5d724284ab898e26e062a"},
     {"record_type":"riffdb.storage.v1.StoredCommandSegmentV7","tag":55,"revision":7,"schema_hash":"da23246a339ec62becdde822f43cf9e61a0561b13bab531b0e7967c814939ed0"},
-    {"record_type":"riffdb.storage.v1.StoredPromotionRetirementAdministrationV1","tag":87,"revision":1,"schema_hash":"75c65e4fe019c3044f00fd7c514150258940b2ab6b7b5c4106014679fe89d13c"}
+    {"record_type":"riffdb.storage.v1.StoredPromotionRetirementAdministrationV1","tag":87,"revision":1,"schema_hash":"75c65e4fe019c3044f00fd7c514150258940b2ab6b7b5c4106014679fe89d13c"},
+    {"record_type":"riffdb.storage.v1.StoredEpochStepAdministrationV1","tag":88,"revision":1,"schema_hash":"0b53a7602aa1a49d318ac2ff535247759cb6d5880964609b7a08209b2394a90d"}
   ],
-  "compatibility_fixture_digest": "a2a2083ac78493f6fef94ee6ad4e36ead19577945e66694f13a966d8024fc6c1",
+  "compatibility_fixture_digest": "bce3fcc0e4c38d8fce6d542318b3283b371e99bab07a724ac46d1e3f446c4b45",
   "upgrade_table": "compatibility/release-pairs-v1.json",
   "physical_format_inventory": "compatibility/physical-formats-v1.json",
   "backup_required_before_upgrade": true,
