@@ -40763,15 +40763,42 @@ work_packages:
       (passed alone) and the store.rs recipe digest, re-pinned in 7b6338eb1. The handbook
       check stops only at its TypeScript recipe step and check-container-startup needs a
       release build, both known environment failures. ./scripts/check-adr-obligations,
-      ./scripts/check-requirement-coverage and ./scripts/check-adr-form pass.
+      ./scripts/check-requirement-coverage and ./scripts/check-adr-form pass. After review
+      (D1, D3a) the boundary test also starts a configured follower over a newer-epoch,
+      newer-writer and earlier-writer store, with the primary up and down, and asserts the
+      restore text (RDB-FORMAT-0101, unsupported_format, retained=, binary=, action=, fix=).
+      It was RED first on the restore text and then, with only the role-path change
+      withheld, on "follower newer-epoch primary_up=true - the refusal must carry
+      RDB-FORMAT-0101", and is GREEN. The second acceptance run passed every step but
+      nextest (6526 of 6528; zero_downtime_evolution needs tsc and writer_fail_fast passed
+      alone), the handbook TypeScript step and check-container-startup.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
-      a greater active writer, is refused at every format refusal site with RDB-FORMAT-0101
-      unsupported_format and action use_newer_release, naming both identities, changing
-      nothing and never advising a new database. Earlier identities and corrupt, ambiguous
-      or undecodable markers keep their refusals.
+      a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
+      use_newer_release, naming both identities, changing nothing and never advising a new
+      database, at primary and follower start, offline maintenance, backup creation and
+      restore of a store or backup. An archive destination keeps create_new_database, and
+      riffdb backup restore refuses a newer backup but reports only a failed restore (no
+      typed surface carries the remedy). Earlier identities and corrupt, ambiguous or
+      undecodable markers keep their refusals.
     decisions_taken:
     - Commits 9e659f993 (classification, remedies, refusal rendering, tests), 04d27676f
-      (handbook) and 7b6338eb1 (store.rs recipe digest re-pin).
+      (handbook), 7b6338eb1 (store.rs recipe digest re-pin, approved in review), 3cb4345f9
+      (follower format decision before role recovery, restore identities) and cd2bc0b80
+      (handbook coverage corrections).
+    - Review D1 - prepare_role decides the format under the exclusive owner before any
+      promotion discovery or receipt reconciliation, on every role path. A decoded foreign
+      identity or an undecodable marker is the ordinary startup format refusal; an ambiguous
+      or unavailable inventory is left to reconciliation, which may complete this release's
+      own interrupted publication, and the ordinary preflight decides it afterwards. This
+      closes the inherited ADR-0399 gap for earlier stores on a follower as well.
+    - Review D3a - StorageError carries the decoded DurableFormatPreflightError, set only by
+      DurableFormatPreflightError::storage_error, so a restore refusal prints the startup
+      line's identities, action and fix; it holds manifest identities only.
+    - A newer v1 fence on its own gets use_newer_release, because the fence was decoded.
+    - The archive-destination exception stands; it binds a catalog digest and carries no
+      decoded identity, so it keeps create_new_database.
+    - A backup whose manifest range excludes its own marker keeps the inherited
+      create_new_database refusal.
     - DurableFormatIdentity::is_newer_than is the single comparison; the remedy is derived
       only inside DurableFormatPreflightError from an identity the preflight decoded, so no
       caller can name use_newer_release for an undecoded marker.
@@ -40792,3 +40819,10 @@ work_packages:
     - A newer release's backup whose manifest range does not contain its own marker is
       refused as create_new_database, as before; only a self-consistent newer backup names
       the newer release.
+    - Review D3b is open and needs a decision record; riffdb backup restore maps
+      IncompatibleFormat to OfflineMaintenanceStartPortError::Integrity
+      (maintenance_adapter.rs map_start_read_error, map_receipt_create_error,
+      map_observation_error), which riffdb-service reports as an internal maintenance
+      defect. No existing public error kind, OfflineMaintenanceFailureClass value or
+      OfflineMaintenanceOperation field can carry the identities and remedy, so AFC-009 is
+      not met on that surface.
