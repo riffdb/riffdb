@@ -290,7 +290,11 @@ release carries beside its v2 marker (CVT-013). Its bytes must equal this
 release's fence exactly. Restore refuses a backup whose fence is missing or
 belongs to another release as `unsupported_format` (remedy
 `create_new_database`), and a fence that does not decode as corruption, before
-it discovers, creates, locks, stages or replaces the target.
+it discovers, creates, locks, stages or replaces the target. A backup whose
+`format.riffdb` marker decodes to a newer identity than the binary's (a
+greater storage epoch, or the same epoch and a greater writer) is refused at
+the same point as `unsupported_format` with remedy `use_newer_release`
+(`ADR-0401`): restore it with the release that wrote it, or a later one.
 
 The manifest authenticates the redb checkpoint, the complete fixed-size
 durability-journal extent, and the exact pre-open format marker as one unit. It

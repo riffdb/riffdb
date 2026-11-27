@@ -37,10 +37,23 @@ there, the store was moved or deleted under its role state. Give each daemon
 its own data directory; see
 [One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory).
 
-If stderr reports `RDB-FORMAT-0101 ... unsupported_format`, the database was
-written by another release (an earlier one, a newer one, or another build of
-this one): this release does not read earlier databases, and it changed
-nothing. The refusal names the retained and binary identities and the action
+If stderr reports `RDB-FORMAT-0101 ... unsupported_format` with
+`action=use_newer_release`, the database was written by a newer RiffDB
+release, usually because the binary was rolled back after an upgrade. The
+database is current and this release changed nothing. Reinstall the release
+that wrote it (the `retained=` identity names its format), or a later one, and
+start that. Do not move the data aside or create a new database. With
+operational logging on, the `RDB-LOG-0004` start failure record carries
+`remedy` `use_newer_release`, `fix`
+`run_the_newer_release_that_wrote_this_database` and the diagnostic "this
+database was written by a newer RiffDB release; run that release or a later
+one; this release changed nothing". Restore refuses a newer backup the same
+way, before changing its target.
+
+If stderr reports `RDB-FORMAT-0101 ... unsupported_format` with
+`action=create_new_database`, the database was written by another release (an
+earlier one, or another build of this one): this release does not read
+earlier databases, and it changed nothing. The refusal names the retained and binary identities and the action
 `create_new_database`. With operational logging on, the same refusal text
 appears as the `refusal` attribute of the `RDB-LOG-0004` start failure record.
 Restore and archive extension refuse an earlier backup or archive the same way,

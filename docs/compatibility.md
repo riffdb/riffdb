@@ -100,7 +100,10 @@ refuses every other store with `RDB-FORMAT-0101 unsupported_format` and the
 action `create_new_database`, changing nothing. Restore refuses an earlier
 backup before creating or changing the target. Keep the earlier binary to read
 old data and create a new database; see
-[Upgrade and Removal](upgrade-removal.md).
+[Upgrade and Removal](upgrade-removal.md). A store or backup whose decoded
+marker is newer than the binary's (a greater epoch, or the same epoch and a
+greater writer) is refused the same way with the action `use_newer_release`
+instead: run the release that wrote it, or a later one (`ADR-0401`).
 
 The paragraphs below record the frozen encodings this release's identity
 carries; the epoch-1 writers they mention are refused, not read.
@@ -165,7 +168,8 @@ can open the file. Only no store, or this release's exact marker pair (the
 `.riffdb-format-v1` fence written first and the `.riffdb-format-v2` marker),
 passes; any other inventory exits with `RDB-FORMAT-0101`, reason
 `unsupported_format`, the retained and binary epoch/writer identities, and
-the action `create_new_database`, and changes nothing. On the exact pair the
+the action `create_new_database` (or `use_newer_release` when the retained
+identity is newer than the binary's), and changes nothing. On the exact pair the
 ordinary repairing open runs, and the store is served only when its catalog is
 V3 with a `FreshV3` origin; any other store is refused the same way with its
 markers and logical content unchanged. Before 1.0.0 no release upgrades an
