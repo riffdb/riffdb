@@ -38207,21 +38207,42 @@ work_packages:
     - The catalog V3 rotation of the simulator corpus was rerun under the fence-first
       initialization, where 0x51C2C000 moved to witness 0x51C2C004, 0x51C2C30A gained witness
       0x51C2C30B, and the other two kept their seeds.
-    - 'Tests that exercise machinery ADR-0399 removes (the conversion host, previous-binary
-      conversion, the online and offline format upgrade, OnlineCompatibleAdvance) or that build
-      an earlier store through a legacy fixture (catalog V1 or V2 fixtures, genuine engine-42
-      fixtures, epoch-1 predecessor stores) carry #[ignore = "ADR-0399: conversion/upgrade path
-      removed by WP-998"], 332 in all. The conversion host, upgrade tools, pinned binaries and
+    - 'Tests whose subject is machinery ADR-0399 removes carry #[ignore = "ADR-0399: conversion/upgrade
+      path removed by WP-998"], 121 in all: the conversion host, previous-binary conversion, the
+      online and offline format upgrade, OnlineCompatibleAdvance, open-time registry-digest and V1
+      index-row migration, pre-V3 changelog activation and epoch-1 predecessors. By file:
+      riffdb-cli online_format_upgrade 2; format_upgrade 10; engine_compatibility_tests 2;
+      native_source_admission_tests 8; offline_predecessor 31; startup/tests 1;
+      startup_v2_primary_tests 1; startup_v3_migration_tests 6; startup_v3_tests 1; store/tests 16;
+      storage-redb tests/retention 2; replication_follower conversion_refusals 7 and primary_fence 1;
+      storage_recovery conversion_classes 1, conversion_cut 6, conversion_intake 10,
+      online_migration_cutover_matrix 4, retained_extents 1, storage_conversion_host 10 and
+      storage_recovery_matrix 1. The conversion host, upgrade tools, pinned binaries and
       allow-lists are kept for WP-998.'
+    - 'Five tests of the ADR-0156 clean-close fast startup carry #[ignore = "ADR-0399: catalog V1
+      running path removed by WP-978"]: clean_roots_available admits only catalog V1 sources
+      (ADR-0260 decision 5, inherited by V3), so no store this release opens takes that path.'
+    - Every other test that built its starting store through a legacy fixture is ported to a Fresh
+      V3 store with its assertions kept, through shared helpers (initialize_fresh_v3_fixture,
+      attach_fresh_v3_follower_fixture, fresh_deployed_store, WP-997's fresh_command_fixture, the
+      Fresh startup and catalog fixture helpers); edge and corrupt states are planted on the Fresh
+      store inside V3 receipts. Assertion values that changed are arithmetic consequences of the
+      FreshV3 origin at administration sequence 1 or catalog V3 truths (restore-anchor inheritance
+      fact, capture budget allocations, tentative locator, clean-certificate decline reason).
+    - A ControlPlane service-audit link naming the FreshV3 catalog origin was CorruptData on a
+      healthy store; both link resolvers now pass over catalog-fact rows and the link is an
+      ordinary non-match (tests/service_audit_recovery).
+    - The 0.3.0 marker stays writer 4, minimum reader 4 after WP-997; it covers ADR-0398's store
+      instance reader floor, which a const assertion keeps.
     known_limitations:
-    - scripts/check-adr-obligations fails on ADR-0398's WP-997 proof, which is absent at this
-      package's base; it is WP-997's.
+    - The clean-close fast startup is unreachable on catalog V3; startup after a graceful close
+      takes the bounded dirty path.
     hazards:
     - Backups do not carry the fence; restore writes the target's fence. A backup is still
       checked by its own v2 marker.
-    - About 330 ignored tests built earlier stores through legacy fixtures or exercised the
-      conversion host. WP-998 should port the ones that test current behaviour to Fresh V3
-      stores rather than delete them, or that coverage is lost.
+    - The clean-close certificate declines an intact CLEAN record on catalog V3 with the reason
+      bounded_roots_unavailable, which misnames the cause. WP-978 deletes the certificate
+      machinery and should take that reason with it.
 - id: WP-971
   name: Multi-node endurance orchestration, fault injection, manifest, and receipt validator
   tier: guarantee

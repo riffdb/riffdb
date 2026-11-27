@@ -155,17 +155,21 @@ use redb::{
     Builder, Database, Durability, MultimapTableHandle, ReadTransaction, ReadableDatabase,
     ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
 };
+#[cfg(any(test, feature = "test-fixtures"))]
 use riffdb_storage_api::{
-    ApplicationSequenceAllocator, CommandSegmentDigestV1, CommittedEntityTransitionV1,
-    DatabaseIdentityProbe, DatabaseIdentityProbePort, DatabaseInitializationPort,
-    DatabaseInitializationResult, DeferredCommandFence, EntityChainHeadV1, EntityChainStateV1,
-    HISTORY_INCARNATION_INITIAL, MAX_VECTOR_MODELS_PER_OBSERVATION, StorageError, StorageErrorKind,
-    StorageFormatVersion, StoredIndexEpochV1,
+    ApplicationSequenceAllocator,
+    proto_codec::{encode_application_sequence_allocator_v1, encode_database_identity_v1},
+};
+use riffdb_storage_api::{
+    CommandSegmentDigestV1, CommittedEntityTransitionV1, DatabaseIdentityProbe,
+    DatabaseIdentityProbePort, DatabaseInitializationPort, DatabaseInitializationResult,
+    DeferredCommandFence, EntityChainHeadV1, EntityChainStateV1, HISTORY_INCARNATION_INITIAL,
+    MAX_VECTOR_MODELS_PER_OBSERVATION, StorageError, StorageErrorKind, StorageFormatVersion,
+    StoredIndexEpochV1,
     proto_codec::{
         decode_administration_sequence_allocator_v1, decode_application_sequence_allocator_v1,
         decode_database_identity_v1, decode_history_incarnation_v1, decode_record_registry_digest,
         decode_storage_format_version_v1, encode_administration_sequence_allocator_v1,
-        encode_application_sequence_allocator_v1, encode_database_identity_v1,
         encode_history_incarnation_v1, encode_record_registry_v2, encode_storage_format_version_v1,
         transcode_durable_record_to_v2,
     },
