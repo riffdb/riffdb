@@ -101,3 +101,51 @@ async fn a_suspension_after_the_last_acknowledged_round_ends_the_lease() {
         node.stop(&net).await;
     }
 }
+
+/// A failed boot-time read fails that admission check closed, but records
+/// no offset sample: once reads succeed again, the next acknowledged round
+/// credits the lease as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_boot_time_read_closes_admission_only_while_it_fails() {
+    let config = config();
+    let net = Net::default();
+    let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
+    form_group(&net, &mut nodes, config).await;
+    let designated = nodes[0].plane().designate(designation()).await.unwrap();
+    eventually("the leader's admission opens", || {
+        nodes[0].check() == Ok(designated)
+    })
+    .await;
+
+    nodes[0].clock.fail_reads(true);
+    // The check itself reads past every bounded deadline.
+    assert_eq!(nodes[0].check(), Err(AdmissionRefusal::LeaseExpired));
+    // Let the authority task sample the failing clock: wait for leader
+    // heartbeats, each sent after at least one more tick of the task.
+    let leader = nodes[0].id();
+    let sent = Arc::new(AtomicU64::new(0));
+    let watched = Arc::new(Notify::new());
+    {
+        let (sent, watched) = (sent.clone(), watched.clone());
+        net.on_send(Arc::new(move |request| {
+            if request.header.sender == leader
+                && matches!(&request.body, ControlRpc::Append(append) if append.entries.is_empty())
+                && sent.fetch_add(1, Ordering::SeqCst) + 1 == WATCHED_HEARTBEATS * 2
+            {
+                watched.notify_one();
+            }
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(15), watched.notified())
+        .await
+        .expect("the leader kept sending heartbeats");
+
+    nodes[0].clock.fail_reads(false);
+    eventually("admission reopens once reads succeed", || {
+        nodes[0].check() == Ok(designated)
+    })
+    .await;
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}

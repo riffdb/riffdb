@@ -48,8 +48,15 @@ impl AuthorityInstant {
 
 /// The clock admission compares lease deadlines with.
 pub trait ControlLeaseClock: Send + Sync + 'static {
-    /// The current reading.
+    /// The current reading. A clock that cannot be read answers a reading
+    /// past every bounded deadline, so an admission check fails closed.
     fn now(&self) -> AuthorityInstant;
+
+    /// The current reading, or `None` when the clock cannot be read. Lease
+    /// bookkeeping (offset samples) records only successful readings.
+    fn try_now(&self) -> Option<AuthorityInstant> {
+        Some(self.now())
+    }
 }
 
 /// Process-monotonic lease clock.
@@ -133,10 +140,12 @@ impl BoottimeLeaseClock {
 
 impl ControlLeaseClock for BoottimeLeaseClock {
     fn now(&self) -> AuthorityInstant {
-        match (self.source)() {
-            Some(nanos) => AuthorityInstant(nanos.saturating_sub(self.origin).min(u64::MAX - 1)),
-            None => AuthorityInstant(u64::MAX - 1),
-        }
+        self.try_now().unwrap_or(AuthorityInstant(u64::MAX - 1))
+    }
+
+    fn try_now(&self) -> Option<AuthorityInstant> {
+        (self.source)()
+            .map(|nanos| AuthorityInstant(nanos.saturating_sub(self.origin).min(u64::MAX - 1)))
     }
 }
 
@@ -381,6 +390,7 @@ mod tests {
         // A failed reading answers past every bounded deadline.
         raw.store(u64::MAX, Ordering::SeqCst);
         assert_eq!(clock.now().as_nanos(), u64::MAX - 1);
+        assert_eq!(clock.try_now(), None);
         assert_eq!(
             BoottimeLeaseClock::new(Arc::new(|| None)).map(|_| ()),
             Err(LeaseClockUnavailable)

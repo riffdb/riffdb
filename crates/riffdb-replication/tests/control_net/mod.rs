@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -363,13 +363,18 @@ pub(crate) struct Node {
 pub(crate) struct TestClock {
     production: BoottimeLeaseClock,
     suspended: Arc<AtomicU64>,
+    failing: Arc<AtomicBool>,
 }
 
 impl Default for TestClock {
     fn default() -> Self {
         let suspended = Arc::new(AtomicU64::new(0));
-        let jump = Arc::clone(&suspended);
+        let failing = Arc::new(AtomicBool::new(false));
+        let (jump, fail) = (Arc::clone(&suspended), Arc::clone(&failing));
         let production = BoottimeLeaseClock::new(Arc::new(move || {
+            if fail.load(Ordering::SeqCst) {
+                return None;
+            }
             read_boottime_nanos()
                 .ok()
                 .map(|nanos| nanos + jump.load(Ordering::SeqCst))
@@ -378,6 +383,7 @@ impl Default for TestClock {
         Self {
             production,
             suspended,
+            failing,
         }
     }
 }
@@ -388,11 +394,20 @@ impl TestClock {
         let nanos = u64::try_from(duration.as_nanos()).unwrap();
         self.suspended.fetch_add(nanos, Ordering::SeqCst);
     }
+
+    /// Makes every boot-time read fail, or succeed again.
+    pub(crate) fn fail_reads(&self, failing: bool) {
+        self.failing.store(failing, Ordering::SeqCst);
+    }
 }
 
 impl riffdb_commit::ControlLeaseClock for TestClock {
     fn now(&self) -> riffdb_commit::AuthorityInstant {
         self.production.now()
+    }
+
+    fn try_now(&self) -> Option<riffdb_commit::AuthorityInstant> {
+        self.production.try_now()
     }
 }
 
@@ -584,6 +599,24 @@ pub(crate) async fn propose(
         }
     }
     Err(riffdb_replication::ControlPlaneError::MembershipInProgress)
+}
+
+/// Designates through `leader`, retrying, within a bound, while a new leader
+/// is still inside the window in which OpenRaft refuses its writes until its
+/// lease is credited (it answers `NotLeader` though it reports leading).
+pub(crate) async fn designate_as_leader(
+    leader: &ControlPlane,
+    request: ControlDesignationRequest,
+) -> Result<LeadershipEpochV1, riffdb_replication::ControlPlaneError> {
+    for _ in 0..1_500 {
+        match leader.designate(request).await {
+            Err(riffdb_replication::ControlPlaneError::NotLeader) if leader.is_leader() => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => return other,
+        }
+    }
+    Err(riffdb_replication::ControlPlaneError::NotLeader)
 }
 
 /// The node that leads, if exactly one does.

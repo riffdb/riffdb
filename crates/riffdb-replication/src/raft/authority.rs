@@ -145,8 +145,18 @@ pub(crate) fn authority(
         return Some((term, epoch, AuthorityInstant::UNBOUNDED));
     }
     let acked = metrics.last_quorum_acked.as_ref()?;
-    let deadline = samples.convert(**acked)?.checked_add(window)?;
-    Some((term, epoch, AuthorityInstant::from_nanos(deadline)))
+    let deadline = bounded_deadline(samples.convert(**acked)?, window)?;
+    Some((term, epoch, deadline))
+}
+
+/// The deadline `window` after the converted send time `sent`. It never
+/// reaches [`AuthorityInstant::UNBOUNDED`], which only a self-quorum leader
+/// holds, and an overflow closes the cell.
+fn bounded_deadline(sent: u64, window: u64) -> Option<AuthorityInstant> {
+    let deadline = sent
+        .checked_add(window)?
+        .min(AuthorityInstant::UNBOUNDED.as_nanos() - 1);
+    Some(AuthorityInstant::from_nanos(deadline))
 }
 
 /// The lease timing the task works to.
@@ -187,9 +197,12 @@ pub(crate) async fn run(
     let mut samples = OffsetSamples::new(lease);
     loop {
         // The lease clock is read first, so a suspension between the two
-        // reads only shrinks the sample (annex 4.3).
-        let reading = clock.now();
-        samples.record(reading, TokioInstant::now());
+        // reads only shrinks the sample (annex 4.3). A failed read records
+        // nothing: admission checks read the failing clock past every
+        // deadline, and the samples stay usable once reads succeed again.
+        if let Some(reading) = clock.try_now() {
+            samples.record(reading, TokioInstant::now());
+        }
         let decided = {
             let current = metrics.borrow_watched();
             authority(me, &current, &shared.state(), &samples, window)
@@ -213,4 +226,27 @@ pub(crate) async fn run(
         }
     }
     revoke(&slot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bounded_deadline_never_reaches_unbounded() {
+        let max = AuthorityInstant::UNBOUNDED.as_nanos();
+        assert_eq!(
+            bounded_deadline(10, 5).map(AuthorityInstant::as_nanos),
+            Some(15)
+        );
+        assert_eq!(
+            bounded_deadline(max - 5, 5).map(AuthorityInstant::as_nanos),
+            Some(max - 1)
+        );
+        assert_eq!(
+            bounded_deadline(max - 1, 1).map(AuthorityInstant::as_nanos),
+            Some(max - 1)
+        );
+        assert_eq!(bounded_deadline(max - 1, 2), None);
+    }
 }

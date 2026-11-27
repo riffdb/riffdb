@@ -8,7 +8,9 @@ mod control_net;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use control_net::{Net, Node, config, designation, eventually, fork, form_group, leader_of};
+use control_net::{
+    Net, Node, config, designate_as_leader, designation, eventually, fork, form_group, leader_of,
+};
 use riffdb_commit::{AdmissionRefusal, ControlLeaseClock as _};
 use riffdb_replication::rpc::ControlRpc;
 use riffdb_storage_api::control_store::ControlNodeIdV1;
@@ -69,7 +71,7 @@ async fn a_leader_closes_admission_before_it_sends_a_transfer_or_vote_request() 
     nodes[0].plane().transfer_leadership(target).await.unwrap();
     eventually("the target leads", || leader_of(&nodes) == Some(2)).await;
     // The new leader designates itself and opens; the old leader stays shut.
-    nodes[2].plane().designate(fork()).await.unwrap();
+    designate_as_leader(nodes[2].plane(), fork()).await.unwrap();
     eventually("the new leader's admission opens", || {
         nodes[2].check().is_ok()
     })
