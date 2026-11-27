@@ -15,6 +15,7 @@
 //! [`wire`] messages; WP-983 adds the admission gating.
 
 mod control_plane;
+mod designation;
 mod raft;
 pub mod rpc;
 pub mod wire;
@@ -22,4 +23,8 @@ pub mod wire;
 pub use control_plane::{
     ControlDesignationRequest, ControlMembershipView, ControlPlane, ControlPlaneCells,
     ControlPlaneConfig, ControlPlaneError, MAX_CLOCK_RATE_ERROR_PPM, MIN_CLOCK_RATE_ERROR_PPM,
+};
+pub use designation::{
+    ControlLatestDesignation, ControlRanking, ControlRankingRefusal, ControlReportLineage,
+    rank_reports, report_lineage,
 };
