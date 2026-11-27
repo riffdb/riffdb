@@ -22,8 +22,6 @@ struct MidBackfillCluster {
     target: v1::ReplicationFollowerTarget,
     registration_generation: u64,
     operation: ContractMigrationOperationId,
-    /// Taken before the migration was requested, so before its cutover frame.
-    migration_requested_at: std::time::Instant,
     /// Candidate bundle, migration bundle and migration hash.
     artifacts: [Vec<u8>; 3],
 }
@@ -353,7 +351,6 @@ impl MidBackfillCluster {
             plan.canonical_migration_bundle().to_vec(),
             plan.migration_bundle_hash().as_bytes().to_vec(),
         ];
-        let migration_requested_at = std::time::Instant::now();
         if migrate {
             match control
                 .apply_contract_migration(apply_request(&artifacts, operation), &app)
@@ -392,7 +389,6 @@ impl MidBackfillCluster {
             target,
             registration_generation: registered.registration_generation,
             operation,
-            migration_requested_at,
             artifacts,
         }
     }
@@ -612,158 +608,6 @@ async fn promoting_a_follower_mid_backfill_discards_its_stage_and_reports_the_ab
     cluster.fixture.stop(&mut cluster.primary);
 }
 
-const SILENCED_ELECTION_TIMEOUT: Duration = Duration::from_millis(4_000);
-const SILENCED_LEASE: Duration = Duration::from_millis(1_000);
-
-/// A follower that is the only voter, holding a cutover behind its backfill
-/// and renewing against a live primary without automatic failover of its own.
-async fn sole_voter_behind_a_pending_cutover(label: &str) -> MidBackfillCluster {
-    MidBackfillCluster::start_with(
-        label,
-        None,
-        &format!(
-            "\n[server.replication]\nauto_failover = true\nlease_duration_ms = {}\nelection_timeout_ms = {}\nvoters = [\"01010101010101010101010101010101\"]\n",
-            SILENCED_LEASE.as_millis(),
-            SILENCED_ELECTION_TIMEOUT.as_millis()
-        ),
-        true,
-    )
-    .await
-}
-
-/// Waits for the follower to have promoted itself after its primary fell
-/// silent at `silenced`, and checks when it did.
-async fn expect_self_election_after_silence(
-    cluster: &MidBackfillCluster,
-    silenced: std::time::Instant,
-) {
-    let mut follower = cluster.fixture.client("follower").await;
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-    loop {
-        // The route is unavailable while the promotion swaps the graph.
-        if let Ok(stats) = follower
-            .stats(
-                v1::StatsRequest {
-                    request_id: next_request_id(),
-                },
-                &cluster.admin,
-            )
-            .await
-            && stats
-                .replication
-                .as_ref()
-                .map(|replication| replication.role)
-                == Some(v1::ReplicationRole::Primary as i32)
-        {
-            assert_eq!(stats.history_incarnation, 2);
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a follower whose renewals go unanswered must elect during its backfill"
-        );
-        tokio::task::yield_now().await;
-    }
-    // The last frame arrived after the migration was requested and every
-    // answered renewal is later still; this voter has rank zero, so no election
-    // can start within one plain election timeout of that instant.
-    let since_last_frame = cluster.migration_requested_at.elapsed();
-    assert!(
-        since_last_frame >= SILENCED_ELECTION_TIMEOUT,
-        "the election started {since_last_frame:?} after the last frame, inside the election timeout"
-    );
-    // Nor is it late. The election is due one timeout after the last answered
-    // renewal, which precedes the silence, and the last unanswered renewal is
-    // sent before that; the vote waits only for that renewal's exclusion of
-    // 1.05 lease periods. It is not spent on a refusal and repeated a whole
-    // election timeout later, which is what two timeouts would mean.
-    let since_silence = silenced.elapsed();
-    assert!(
-        since_silence < SILENCED_ELECTION_TIMEOUT * 2,
-        "the follower promoted {since_silence:?} after its primary fell silent"
-    );
-
-    // As a primary whose only configured voter is itself it holds no lease and
-    // serves no reads; what it promoted on is visible in what it discarded:
-    // the stage of the cutover it never applied.
-    assert_eq!(
-        cluster.fixture.follower_stage_files("follower"),
-        Vec::<String>::new()
-    );
-}
-
-// While a cutover waits on local backfill the follower reads no frames; its
-// evidence of the primary is the renewals the primary answers. When the
-// primary dies the renewals are refused and the normal election timeout
-// applies from the last answered one or the last frame (`F-48`): the backfill
-// neither hastens nor suspends the election, and as the only voter here the
-// follower wins, on the contract it had applied.
-// req: REP-005, MIG-023
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_behind_a_pending_cutover_elects_on_time_when_its_primary_dies() {
-    let mut cluster = sole_voter_behind_a_pending_cutover("pending-cutover-election-bound").await;
-    // The primary dies with its cutover frame pending on the only voter.
-    assert!(
-        !cluster
-            .primary
-            .kill(RPC_TIMEOUT)
-            .expect("kill the primary")
-            .status
-            .success()
-    );
-    let silenced = std::time::Instant::now();
-    expect_self_election_after_silence(&cluster, silenced).await;
-    cluster.fixture.stop(&mut cluster.follower);
-    assert_eq!(cluster.abandoned_migration_events().len(), 1);
-}
-
-// The same when the primary does not die but stops answering: its listener
-// still accepts connections, so every renewal blocks for its open timeout
-// instead of being refused. The election is neither earlier nor later.
-// req: REP-005, MIG-023
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_behind_a_pending_cutover_elects_on_time_when_its_primary_stops_answering() {
-    let mut cluster = sole_voter_behind_a_pending_cutover("pending-cutover-blackholed").await;
-    // Stop, not kill: the kernel keeps accepting on the primary's socket.
-    let config = cluster.fixture.config("primary");
-    let primary_pid = fs::read_dir("/proc")
-        .expect("read the process table")
-        .filter_map(|entry| {
-            entry
-                .ok()?
-                .file_name()
-                .into_string()
-                .ok()?
-                .parse::<u32>()
-                .ok()
-        })
-        .find(|pid| {
-            fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
-                cmdline
-                    .split(|byte| *byte == 0)
-                    .any(|argument| argument == config.as_os_str().as_encoded_bytes())
-            })
-        })
-        .expect("the primary daemon process");
-    let stopped = std::process::Command::new("kill")
-        .args(["-STOP", &primary_pid.to_string()])
-        .status()
-        .expect("signal the primary");
-    assert!(stopped.success());
-    let silenced = std::time::Instant::now();
-    expect_self_election_after_silence(&cluster, silenced).await;
-    cluster.fixture.stop(&mut cluster.follower);
-    assert!(
-        !cluster
-            .primary
-            .kill(RPC_TIMEOUT)
-            .expect("kill the stopped primary")
-            .status
-            .success()
-    );
-}
-
 // A database that started as a follower has online maintenance enabled when it
 // is promoted, as primary startup enables it. Otherwise an online contract
 // migration is admitted and then run as an offline one, which takes the new
@@ -841,71 +685,6 @@ async fn a_promoted_primary_runs_an_online_migration_online_and_keeps_serving() 
     );
     exec_save_row(&mut promoted, &cluster.app, Some(1), 7_002, 21).await;
     drop(promoted);
-    cluster.fixture.stop(&mut cluster.follower);
-    cluster.fixture.stop(&mut cluster.primary);
-}
-
-// A follower finishing its backfill behind a pending cutover reads no frames,
-// but it keeps renewing its acknowledgement of the position it already holds.
-// A leased primary therefore keeps its lease, and each renewal the primary
-// answers is the follower's evidence that it is alive: however long the
-// backfill runs, the follower starts no election against it.
-// req: REP-005, MIG-023
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_renewing_voter_behind_a_pending_cutover_keeps_its_primary_leased_and_unchallenged() {
-    const LEASE: Duration = Duration::from_millis(1_000);
-    const ELECTION_TIMEOUT: Duration = Duration::from_millis(2_000);
-    let replication = format!(
-        "\n[server.replication]\nauto_failover = true\nlease_duration_ms = {}\nelection_timeout_ms = {}\nvoters = [\"01010101010101010101010101010101\"]\n",
-        LEASE.as_millis(),
-        ELECTION_TIMEOUT.as_millis()
-    );
-    let mut cluster = MidBackfillCluster::start_with(
-        "lease-during-pending-cutover",
-        Some(&replication),
-        &replication,
-        true,
-    )
-    .await;
-    let mut primary = cluster.fixture.client("primary").await;
-    let mut follower = cluster.fixture.client("follower").await;
-    // Many lease periods and several election timeouts pass with the cutover
-    // still pending on the only voter, which could elect itself alone. Every
-    // primary read below is admitted only under a valid lease.
-    let observed_until = std::time::Instant::now() + ELECTION_TIMEOUT * 5;
-    while std::time::Instant::now() < observed_until {
-        assert_eq!(active_contract_version(&mut primary, &cluster.app).await, 2);
-        let stats = follower
-            .stats(
-                v1::StatsRequest {
-                    request_id: next_request_id(),
-                },
-                &cluster.admin,
-            )
-            .await
-            .expect("the follower keeps serving while it backfills");
-        assert_eq!(
-            stats.replication.map(|replication| replication.role),
-            Some(v1::ReplicationRole::Follower as i32),
-            "a follower whose renewals the primary answers must not elect itself"
-        );
-        tokio::task::yield_now().await;
-    }
-
-    // The follower then finishes, applies the cutover it held, and the pair
-    // serves the new contract with the primary never having fenced.
-    release_barrier_file(&cluster.hold_dir, "release.FollowerBackfill");
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-    while active_contract_version(&mut follower, &cluster.app).await != 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the follower never applied the pending cutover"
-        );
-        tokio::task::yield_now().await;
-    }
-    exec_save_row(&mut primary, &cluster.app, Some(2), 7_003, 31).await;
-    drop(primary);
-    drop(follower);
     cluster.fixture.stop(&mut cluster.follower);
     cluster.fixture.stop(&mut cluster.primary);
 }

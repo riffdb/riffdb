@@ -128,60 +128,36 @@ for replication within the request's `wait_nanos` and then returns
 frontier. The follower's generation is its own, and it can differ from the
 primary's.
 
-## Primary fencing, promotion, quorum durability, and automatic failover
+## Primary fencing, promotion, and quorum durability
 
 RiffDB exposes `riffdb follower fence-primary`, `riffdb follower promote`, and
 `riffdb follower failover` through the same checked Rust client, gRPC service,
 and policy owner, and supports deployment-configured quorum commit durability
-and epoch-fenced automatic failover (`[server.replication]`):
+(`[server.replication]`):
 
 ```toml
 [server.replication]
 commit_acknowledgement = "quorum"
 quorum_ack_followers = 1
 quorum_ack_timeout_ms = 5000
-auto_failover = true
-lease_duration_ms = 3000
-election_timeout_ms = 6000
-voters = [
-  "71717171717171717171717171717171@https://follower-1.example.com:7443#follower-1.example.com",
-  "72727272727272727272727272727272@https://follower-2.example.com:7443#follower-2.example.com",
-]
 ```
 
-The voter list contains distinct follower hold IDs. Automatic failover
-requires a nonempty list. Each switchover-eligible voter entry binds its hold ID
-to an HTTPS endpoint (`<hold>@https://<host>:<port>`, which verifies the
-endpoint authority as its TLS server identity, or
-`<hold>@https://<host>:<port>#<server_name>` for an explicit TLS server name);
-bare `<hold>` entries fail closed during switchover attachment. With `N`
-configured voters, an election needs a
-strict majority and the source lease needs at least `ceil(N / 2)` live
-voters. A configured quorum acknowledgement must be between `ceil(N / 2)`
-and `N`. The lease and acknowledgement thresholds each intersect a strict
-majority. Invalid voter entries and duplicate holds are configuration errors.
-`retire_follower` always requires a valid primary lease when `auto_failover`
-is enabled; a primary that has not established or has lost its lease refuses
-the request. After committing, it waits for the configured quorum
-acknowledgement like any other administrative write. The wait is skipped only
-when the target is a configured voter the primary has not received an
-authenticated acknowledgement from for three lease periods
-(`3 * lease_duration_ms`) and fewer than `quorum_ack_followers` other
-registered voters remain that are not silent for the same period, so a dead
-follower can be retired when the quorum could not be reached without it. A
-follower that is merely behind the changelog tail is not treated as dead.
-The skip does not apply without `auto_failover` (the primary then has no
-acknowledgement recency signal), nor during the first three lease periods
-after the primary starts or while the target has acknowledged within that
-period. If the quorum is unreachable in those cases, the retirement still
-commits locally on the primary, the call returns `OutcomeUnknown` after
-`quorum_ack_timeout_ms`, and every exact retry returns `OutcomeUnknown` again
-until enough followers acknowledge. The retirement is not rolled back; the
-retry returns the original receipt once the quorum is back.
+Automatic failover runs only over a Raft control plane, which this release
+cannot configure yet. The hand-built election it replaces is
+removed: a `[server.replication]` section that sets `auto_failover = true` or
+lists any `voters` refuses to start with `RDB-CONFIG-0001`, naming both
+settings; remove them. Failover is the operator-driven fence and promotion
+below.
+
+`retire_follower` commits on the primary and then waits for the configured
+quorum acknowledgement like any other administrative write. If the quorum is
+unreachable, the retirement still commits locally on the primary, the call
+returns `OutcomeUnknown` after `quorum_ack_timeout_ms`, and every exact retry
+returns `OutcomeUnknown` again until enough followers acknowledge. The
+retirement is not rolled back; the retry returns the original receipt once the
+quorum is back.
 
 - **Quorum Commit Durability (`commit_acknowledgement = "quorum"`):** The primary commits locally to the authoritative journal and holds external command outcome release until `quorum_ack_followers` distinct registered followers durably acknowledge the committed sequence. If the quorum barrier times out (`quorum_ack_timeout_ms`), `riffdbd` returns `OutcomeUnknown` so idempotent retry resolves the outcome safely.
-- **Unreachable-Primary Quorum Epoch Fencing (`QuorumFenceCertificateV1`):** When the former primary is unreachable during promotion, a voter follower requests `RequestReplicationEpochVote` across configured `voters`. Each voter durably persists `promised_leadership_epoch` in `.maintenance/promised-epoch.v1` before granting a vote—immediately fencing out any frames from older epochs—and only grants its vote if the candidate's durable frontier is at least as up to date as the voter's own.
-- **Monotonic Lease Self-Fencing and Automatic Failover (`auto_failover = true`):** On startup the primary starts without synthetic voter contacts and refuses authoritative write and linearizable read admission (while keeping follower registration, health, replication streams, and direct primary fencing open) until `ceil(N / 2)` distinct configured voters deliver authenticated durable acknowledgements. Outgoing frames and unauthenticated/tail contacts never extend the lease. Once active, if fewer than `ceil(N / 2)` voters refresh authenticated acknowledgements within `lease_duration_ms` (`< election_timeout_ms`), the primary permanently self-fences (`CoordinatorFenced`) and revalidates the lease at admission and result release. Each voter records a local exclusion window of `lease_duration_ms` before sending an acknowledgement (and conservatively after voter restart), refusing higher-epoch votes during that exclusion and refusing renewals for older epochs after promising a higher epoch. Quorum fallback requires `auto_failover = true`, and a follower's failure detector refreshes primary activity after frame apply completes so long applies are not treated as primary silence. While a follower is applying the local backfill for a pending online-migration cutover it reads no frames, but it keeps renewing its acknowledgement of the position it had already applied, never of the pending cutover, so a leased primary does not lose its lease to a voter that is only busy. Each renewal that the primary of the current epoch answers counts as primary activity for that follower's election timer and for nothing else: a follower whose renewals are answered does not start an election however long the backfill runs. The follower renews every third of a lease period and bounds each backfill slice to a sixth, so two consecutive renewals reach the primary within three quarters of the lease. When a renewal fails or falls overdue, the normal effective election timeout (`election_timeout_ms + 50 ms * voter rank`, the rank being the follower's zero-based position in `voters`) applies from the last answered renewal or received frame; the follower then stops renewing and starts its election as soon as the voter exclusion of the last renewal it sent has lapsed, that is at most 1.05 lease periods after the election became due, and while the backfill continues at most once per effective election timeout. The same holds outside a backfill: once a voter's effective election timeout has elapsed it stops sending acknowledgements, so its retries against a lost primary do not keep renewing its exclusion, and it listens on an unacknowledged tail stream instead. Its first answer from the primary of the current epoch counts as primary activity and acknowledgements resume; otherwise the voter can vote, for itself or another, at most 1.05 lease periods after its last acknowledgement.
 
 Fencing requires the distinct global, all-partition
 `fence_replication_primary` permission and a currently attached registration.
@@ -262,9 +238,9 @@ window, it continues serving as a follower and can keep catching up for a retry.
 Additional caught-up sibling followers from the predecessor epoch can be repointed to the
 promoted primary at `leadership_epoch + 1` (after registering their `hold_id` on
 the promoted primary) and resume delta replication across the switchover anchor
-without wiping their data volume or re-bootstrapping. Uncoordinated crash or
-quorum failover (`riffdb follower failover` or `auto_failover = true`) continues
-to advance `history_incarnation + 1`.
+without wiping their data volume or re-bootstrapping. Uncoordinated crash
+failover (`riffdb follower failover`) continues to advance
+`history_incarnation + 1`.
 
 Every store this release opens is catalog V3, and the two kinds of promotion
 record differently. A lossless switchover writes exactly a start,

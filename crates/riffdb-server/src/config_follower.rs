@@ -156,6 +156,17 @@ pub(super) struct ReplicationQuorumDocument {
 
 impl ReplicationQuorumDocument {
     pub(super) fn resolve(self) -> Result<ReplicationQuorumConfig, ServerConfigError> {
+        // ADR-0387 decision 14: the hand-built election is gone, and automatic
+        // failover runs only over the control plane. A configuration that
+        // still names it refuses to start rather than run without it.
+        if self
+            .voters
+            .as_ref()
+            .is_some_and(|voters| !voters.is_empty())
+            || self.auto_failover == Some(true)
+        {
+            return Err(ServerConfigError::RemovedCustomElection);
+        }
         let commit_acknowledgement = match self.commit_acknowledgement.as_deref() {
             None | Some("local") => {
                 if self.quorum_ack_followers.is_some() || self.quorum_ack_timeout_ms.is_some() {

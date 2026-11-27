@@ -11,8 +11,6 @@ mod stream_audit;
 
 #[path = "replication_follower/administration.rs"]
 mod administration;
-#[path = "replication_follower/auto_failover.rs"]
-mod auto_failover;
 #[path = "replication_follower/causal_query_wait.rs"]
 mod causal_query_wait;
 #[path = "replication_follower/columnar_reads.rs"]

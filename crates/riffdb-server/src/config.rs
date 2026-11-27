@@ -2136,6 +2136,10 @@ pub(crate) enum ServerConfigError {
     InvalidRetentionConfiguration,
     InvalidLimitsConfiguration,
     InvalidFollowerConfiguration,
+    /// `voters` or `auto_failover = true` configures the hand-built
+    /// election ADR-0387 removed; automatic failover runs only over its
+    /// control plane (decision 14).
+    RemovedCustomElection,
     UnknownOption,
     MissingValue,
     DuplicateOption,
@@ -2209,6 +2213,9 @@ impl fmt::Display for ServerConfigError {
             }
             Self::InvalidFollowerConfiguration => {
                 "follower source configuration is invalid or incomplete"
+            }
+            Self::RemovedCustomElection => {
+                "`voters` and `auto_failover` configured the removed hand-built election; remove them from [server.replication]: automatic failover runs only over a Raft control plane"
             }
             Self::UnknownOption => "unknown riffdbd option",
             Self::MissingValue => "riffdbd option is missing its value",

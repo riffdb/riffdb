@@ -90,10 +90,14 @@ fn explicitly_selected_toml_can_supply_every_server_field() -> TestResult<()> {
     Ok(())
 }
 
-// req: REP-011
+// Automatic failover runs only over an ADR-0387 control plane (decision 14):
+// the hand-built election's `voters` list and `auto_failover` switch are
+// refused at start with a typed configuration error naming the remedy, before
+// any listener opens or store is created, whatever else the section holds.
+// req: REP-005
 #[test]
-fn automatic_failover_rejects_nonintersecting_ack_quorums_and_ambiguous_voters() -> TestResult<()> {
-    let root = TestRoot::new("intersecting-quorums")?;
+fn a_configuration_relying_on_the_removed_custom_election_refuses_to_start() -> TestResult<()> {
+    let root = TestRoot::new("removed-custom-election")?;
     let paths = ProcessPaths::new(root.path())?;
     let config =
         paths.write_config("toml.redb", "127.0.0.1:0", "quorum", "riffdb-grpc-loopback")?;
@@ -103,19 +107,23 @@ fn automatic_failover_rejects_nonintersecting_ack_quorums_and_ambiguous_voters()
         "72727272727272727272727272727272",
         "73737373737373737373737373737373",
     ];
-    for (voters, required, case) in [
-        (&voters[..], 1, "disjoint quorum"),
-        (&voters[..2], 3, "unattainable quorum"),
-        (&[voters[0], voters[0]][..], 2, "duplicate hold"),
-        (&[voters[0], "malformed"][..], 2, "invalid hold"),
-        (&[][..], 1, "missing election membership"),
+    let quorum = "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 2\n";
+    for (section, case) in [
+        (
+            format!("auto_failover = true\n{quorum}voters = {voters:?}\n"),
+            "automatic failover over a voter list",
+        ),
+        (
+            format!("{quorum}voters = {voters:?}\n"),
+            "a voter list alone",
+        ),
+        (format!("voters = {:?}\n", &voters[..1]), "a one-voter list"),
+        (
+            format!("auto_failover = true\n{quorum}"),
+            "automatic failover alone",
+        ),
     ] {
-        fs::write(
-            &config,
-            format!(
-                "{base}\n[server.replication]\nauto_failover = true\ncommit_acknowledgement = \"quorum\"\nquorum_ack_followers = {required}\nvoters = {voters:?}\n"
-            ),
-        )?;
+        fs::write(&config, format!("{base}\n[server.replication]\n{section}"))?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
         clear_server_environment(&mut command);
         let mut child = command
@@ -132,8 +140,23 @@ fn automatic_failover_rejects_nonintersecting_ack_quorums_and_ambiguous_voters()
         let stderr = String::from_utf8(output.stderr)?;
         assert!(!output.status.success(), "{case} reached daemon startup");
         assert!(output.stdout.is_empty(), "{case} opened the listener");
-        assert!(stderr.starts_with("RDB-CONFIG-0001: "), "{case}: {stderr}");
+        assert_eq!(
+            stderr.trim_end(),
+            "RDB-CONFIG-0001: `voters` and `auto_failover` configured the removed hand-built election; remove them from [server.replication]: automatic failover runs only over a Raft control plane",
+            "{case}"
+        );
+        assert!(!paths.toml_database.exists(), "{case} created the store");
     }
+    // Without them the same quorum section starts, as does an empty voter
+    // list beside `auto_failover = false`, which names no voter.
+    fs::write(
+        &config,
+        format!("{base}\n[server.replication]\nauto_failover = false\n{quorum}voters = []\n"),
+    )?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    clear_server_environment(&mut command);
+    command.arg("--config").arg(&config);
+    run_to_readiness_and_shutdown(command)?;
     Ok(())
 }
 
