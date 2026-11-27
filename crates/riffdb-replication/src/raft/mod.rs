@@ -29,7 +29,8 @@ use riffdb_types::LeadershipEpochV1;
 use tokio::sync::Semaphore;
 
 use crate::control_plane::{
-    ControlDesignationRequest, ControlMembershipView, ControlPlaneConfig, ControlPlaneError,
+    ControlDesignationAttempt, ControlDesignationRequest, ControlMembershipView,
+    ControlPlaneConfig, ControlPlaneError,
 };
 use crate::rpc::{
     ControlFrontierReport, ControlFrontierSource, ControlPeerTransport, ControlRpc,
@@ -66,6 +67,8 @@ pub(crate) struct Binding {
     recorded: bool,
     writer: WriterSlot,
     authority: Option<tokio::task::JoinHandle<()>>,
+    /// The designation driver's latest (term, outcome).
+    attempts: tokio::sync::watch::Sender<Option<(u64, ControlDesignationAttempt)>>,
     stopped: bool,
 }
 
@@ -269,6 +272,7 @@ impl Binding {
             recorded,
             writer,
             authority: Some(authority),
+            attempts: tokio::sync::watch::Sender::new(None),
             stopped: false,
         })
     }
@@ -311,17 +315,30 @@ impl Binding {
         &self,
         request: ControlDesignationRequest,
     ) -> Result<LeadershipEpochV1, ControlPlaneError> {
+        let term = self.raft.metrics().borrow_watched().current_term;
+        self.designate_at(term, request).await
+    }
+
+    /// Proposes this node's designation at the epoch of `term`, the term its
+    /// reports were sealed for. Appended in any other term, apply refuses it
+    /// as an epoch mismatch, so a designation never outlives its reports'
+    /// term (review D4).
+    pub(crate) async fn designate_at(
+        &self,
+        term: u64,
+        request: ControlDesignationRequest,
+    ) -> Result<LeadershipEpochV1, ControlPlaneError> {
         let metrics = self.raft.metrics().borrow_watched().clone();
-        if metrics.state != ServerState::Leader || metrics.current_leader != Some(self.me) {
+        if metrics.state != ServerState::Leader
+            || metrics.current_leader != Some(self.me)
+            || metrics.current_term != term
+        {
             return Err(ControlPlaneError::NotLeader);
         }
         let state = self.shared.state();
         let policy = state.policy.ok_or(ControlPlaneError::NotInitialised)?;
         let epoch = state
-            .designation_epoch(ControlLogIdV1 {
-                term: metrics.current_term,
-                index: 0,
-            })
+            .designation_epoch(ControlLogIdV1 { term, index: 0 })
             .ok_or(ControlPlaneError::NotInitialised)?;
         let designation = ControlDesignatePrimaryV1 {
             node_id: self.me,
@@ -536,6 +553,33 @@ impl Binding {
             self.me,
             self.election_timeout_min,
         ))
+    }
+
+    /// Follows the designation driver's latest (term, outcome).
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn designation_attempts(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<(u64, ControlDesignationAttempt)>> {
+        self.attempts.subscribe()
+    }
+
+    /// Appends a replication policy entry on the leader, unchecked: the
+    /// audited `cluster policy` surface and its K range check are WP-984's.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) async fn propose_policy(
+        &self,
+        policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1,
+    ) -> Result<(), ControlPlaneError> {
+        self.leader_metrics()?;
+        let response = self
+            .raft
+            .client_write(ControlCommand::ReplicationPolicy(policy))
+            .await
+            .map_err(|_| ControlPlaneError::NotLeader)?;
+        match response.data {
+            ControlApplyOutcomeV1::Applied => Ok(()),
+            ControlApplyOutcomeV1::Refused(refusal) => Err(ControlPlaneError::Refused(refusal)),
+        }
     }
 
     /// Closes admission for good, as `shutdown` and drop do.

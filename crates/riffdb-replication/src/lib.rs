@@ -21,11 +21,11 @@ pub mod rpc;
 pub mod wire;
 
 pub use control_plane::{
-    ControlDesignationRequest, ControlDesignee, ControlMembershipView, ControlPlane,
-    ControlPlaneCells, ControlPlaneConfig, ControlPlaneError, MAX_CLOCK_RATE_ERROR_PPM,
-    MIN_CLOCK_RATE_ERROR_PPM,
+    ControlDesignationAttempt, ControlDesignationRequest, ControlDesignee, ControlMembershipView,
+    ControlPlane, ControlPlaneCells, ControlPlaneConfig, ControlPlaneError,
+    MAX_CLOCK_RATE_ERROR_PPM, MIN_CLOCK_RATE_ERROR_PPM,
 };
 pub use designation::{
-    ControlLatestDesignation, ControlRanking, ControlRankingRefusal, ControlReportLineage,
-    rank_reports, report_lineage,
+    ControlRanking, ControlRankingRefusal, ControlReportLineage, automatic_failover,
+    automatic_fork_permitted, rank_reports, report_lineage,
 };

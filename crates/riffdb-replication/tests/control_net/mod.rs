@@ -15,8 +15,8 @@ use riffdb_commit::{
     AdmissionAuthorityCell, AdmissionRefusal, ControlVoteCell, MonotonicLeaseClock,
 };
 use riffdb_replication::rpc::{
-    ControlPeerTransport, ControlRpcFuture, ControlRpcMethod, ControlRpcReply, ControlRpcRequest,
-    ControlTransportError,
+    ControlPeerTransport, ControlRpc, ControlRpcFuture, ControlRpcMethod, ControlRpcReply,
+    ControlRpcRequest, ControlTransportError,
 };
 use riffdb_replication::{
     ControlDesignationRequest, ControlPlane, ControlPlaneCells, ControlPlaneConfig, wire,
@@ -170,6 +170,10 @@ struct Inner {
     deliveries: Mutex<Vec<Delivery>>,
     /// Called as each request enters the network, before it is carried.
     on_send: Mutex<Option<SendHook>>,
+    /// Called as each carried request reaches its target, before it is served.
+    on_arrive: Mutex<Option<SendHook>>,
+    /// Directed links that drop appends carrying entries, heartbeats passing.
+    entries_blocked: Mutex<BTreeSet<(ControlNodeIdV1, ControlNodeIdV1)>>,
     /// One-way delay of every request and every reply.
     delay: Mutex<Duration>,
 }
@@ -223,6 +227,15 @@ impl ControlPeerTransport for Port {
             }
             if lock(&inner.blocked).contains(&(from, to)) {
                 return Err(ControlTransportError::Unreachable);
+            }
+            if matches!(&request.body, ControlRpc::Append(append) if !append.entries.is_empty())
+                && lock(&inner.entries_blocked).contains(&(from, to))
+            {
+                return Err(ControlTransportError::Unreachable);
+            }
+            let arrive = lock(&inner.on_arrive).clone();
+            if let Some(arrive) = arrive {
+                arrive(&request);
             }
             let plane = lock(&inner.planes)
                 .get(&to)
@@ -289,6 +302,26 @@ impl Net {
     /// Calls `hook` with every request as its sender hands it over.
     pub(crate) fn on_send(&self, hook: SendHook) {
         *lock(&self.inner.on_send) = Some(hook);
+    }
+
+    /// Calls `hook` with every carried request as it reaches its target.
+    pub(crate) fn on_arrive(&self, hook: SendHook) {
+        *lock(&self.inner.on_arrive) = Some(hook);
+    }
+
+    /// Drops appends carrying entries from `from` to `to`; heartbeats pass.
+    pub(crate) fn drop_entries(&self, from: ControlNodeIdV1, to: ControlNodeIdV1) {
+        lock(&self.inner.entries_blocked).insert((from, to));
+    }
+
+    /// Carries every append again.
+    pub(crate) fn pass_entries(&self) {
+        lock(&self.inner.entries_blocked).clear();
+    }
+
+    /// The plane serving `id`, while attached.
+    pub(crate) fn plane(&self, id: ControlNodeIdV1) -> Option<Arc<ControlPlane>> {
+        lock(&self.inner.planes).get(&id).cloned()
     }
 
     /// Delays every request and every reply by `delay` each way.

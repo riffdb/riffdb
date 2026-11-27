@@ -1,41 +1,41 @@
-//! The designation driver (ADR-0387 decisions 6 and 9, annex 4.2).
+//! The designation driver (ADR-0387 decisions 6 and 9, annex 4.2 and 4.8).
 //!
-//! Once per term it leads, a leader without a designation of that term
-//! collects frontier reports, ranks them, and either transfers leadership to
-//! a strictly better reporter and stops, or drains its durably received
-//! frames and designates itself at its head. A ranking that fails, or a
-//! drained head that is not the head this node reported, re-collects in a
-//! new term. It designates a node other than the latest designee (`Fork`)
-//! only when the replicated policy and the latest designation both carry
-//! quorum mode with automatic failover; the latest designee re-designates
-//! itself (`Continue`) under any policy.
+//! Once per term it leads, a leader first applies its own log through the
+//! term's first entry, then, without a designation of that term, collects
+//! frontier reports, ranks them against the applied designation chain, and
+//! either transfers leadership to a strictly better reporter and stops, or
+//! drains its durably received frames and designates itself at its head. A
+//! ranking that fails, or a drained head that is not the head this node
+//! reported, hands leadership on so reports are collected again in a new
+//! term. The latest designee may always be designated again (`Continue`, by
+//! itself or through a transfer to it); designating any other node (`Fork`)
+//! is automatic only when the replicated policy carries quorum mode with
+//! automatic failover and every epoch the Fork can discard was designated so
+//! (annex 4.8); otherwise the designation is left to an operator.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use openraft::ServerState;
 use openraft::type_config::async_runtime::WatchReceiver as _;
 use riffdb_storage_api::control_store::{
-    ControlAcknowledgementModeV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
-    ControlNodeIdV1, ControlReplicationPolicyV1, ControlReportDigestInputV1,
-    control_reports_digest_v1,
+    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlNodeIdV1, ControlRefusalV1,
+    ControlReportDigestInputV1, control_reports_digest_v1,
 };
 
 use super::Binding;
+use crate::control_plane::ControlDesignationAttempt as Attempt;
 use crate::control_plane::{ControlDesignationRequest, ControlDesignee, ControlPlaneError};
-use crate::designation::{ControlLatestDesignation, rank_reports};
+use crate::designation::{automatic_failover, automatic_fork_permitted, rank_reports};
 use crate::rpc::{ControlFrontierPosition, ControlFrontierReport};
 
 /// Designation attempts within one term while the new leader's lease is
 /// being credited; together they wait at most L.
 const DESIGNATE_TRIES: u32 = 16;
 
-/// Whether `policy` permits an automatic `Fork` (decision 9).
-fn automatic(policy: &ControlReplicationPolicyV1) -> bool {
-    policy.auto_failover && policy.mode == ControlAcknowledgementModeV1::Quorum
-}
-
+/// The digest input of one report, in the order
+/// `control_reports_digest_v1` documents.
 fn digest_input(report: &ControlFrontierReport) -> ControlReportDigestInputV1 {
     let position = &report.position;
     ControlReportDigestInputV1 {
@@ -59,29 +59,45 @@ fn anchor(position: &ControlFrontierPosition) -> ControlDesignationAnchorV1 {
     }
 }
 
-/// What one attempt at a term ended in.
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Attempt {
-    /// This node is not the leader of the term, or the term already holds a
-    /// designation.
-    Idle,
-    /// The policy leaves this designation to an operator.
-    Operator,
-    /// Designated this node.
-    Designated,
-    /// Transferred leadership to a strictly better reporter.
-    Transferred,
-    /// Nothing could be designated in this term.
-    Failed,
-}
-
 impl Binding {
+    /// Waits, at most L, until this leader has applied an entry of `term`:
+    /// its blank first entry of the term, and so every entry before it
+    /// (review D2). Applied control state read earlier can miss a designation
+    /// or policy that an earlier leader committed.
+    async fn applied_through_own_term(&self, term: u64) -> Result<(), ControlPlaneError> {
+        let applied = || {
+            self.shared
+                .state()
+                .last_applied
+                .is_some_and(|id| id.term >= term)
+        };
+        let mut metrics = self.raft.metrics();
+        let waited = tokio::time::timeout(self.lease_duration, async {
+            while !applied() {
+                if metrics.changed().await.is_err() {
+                    return Err(ControlPlaneError::Stopped);
+                }
+                if metrics.borrow_watched().current_term != term {
+                    return Err(ControlPlaneError::NotLeader);
+                }
+            }
+            Ok(())
+        })
+        .await;
+        waited.unwrap_or(Err(ControlPlaneError::ApplyBehind))
+    }
+
     /// One designation attempt at the current term.
     pub(crate) async fn designate_once(&self, designee: &dyn ControlDesignee) -> Attempt {
         let Ok(metrics) = self.leader_metrics() else {
             return Attempt::Idle;
         };
         let term = metrics.current_term;
+        match self.applied_through_own_term(term).await {
+            Ok(()) => {}
+            Err(ControlPlaneError::ApplyBehind) => return Attempt::Failed,
+            Err(_) => return Attempt::Idle,
+        }
         let state = self.shared.state();
         if state.designation_log_id.is_some_and(|id| id.term == term) {
             return Attempt::Idle;
@@ -89,19 +105,15 @@ impl Binding {
         let Some(policy) = state.policy else {
             return Attempt::Idle;
         };
-        let latest = state.designation;
-        let continuing = latest.is_none_or(|latest| latest.node_id == self.me);
-        let may_fork = automatic(&policy) && latest.is_none_or(|latest| automatic(&latest.policy));
-        if !continuing && !may_fork {
-            return Attempt::Operator;
-        }
+        let chain = state.designation_chain;
+        let latest = chain.last().map(|link| link.node_id);
         let Ok(collected) = self.collect_frontier_reports(self.lease_duration).await else {
             return Attempt::Failed;
         };
         let reports = collected
             .into_iter()
             .filter_map(|(id, report)| report.ok().map(|report| (id, report)))
-            .collect::<BTreeMap<_, _>>();
+            .collect();
         let configurations = metrics
             .membership_config
             .membership()
@@ -109,20 +121,23 @@ impl Binding {
             .iter()
             .map(|config| config.iter().copied().collect::<BTreeSet<_>>())
             .collect::<Vec<_>>();
-        let lineage = latest.map(|latest| ControlLatestDesignation {
-            epoch: latest.epoch,
-            anchor: latest.anchor,
-        });
-        let Ok(ranking) = rank_reports(term, &configurations, &reports, lineage.as_ref()) else {
+        let Ok(ranking) = rank_reports(term, &configurations, &reports, &chain) else {
             return Attempt::Failed;
         };
         let Some(chosen) = ranking.designee(self.me) else {
             return Attempt::Failed;
         };
+        let Some(head) = ranking.used.get(&chosen).map(|report| report.position) else {
+            return Attempt::Failed;
+        };
+        // Designating the latest designee again continues its lineage under
+        // any policy; designating any other node forks it (decision 9).
+        let continuing = latest.is_none_or(|latest| latest == chosen);
+        if !continuing && !(automatic_failover(&policy) && automatic_fork_permitted(&chain, &head))
+        {
+            return Attempt::Operator;
+        }
         if chosen != self.me {
-            if !may_fork {
-                return Attempt::Operator;
-            }
             return match self.transfer_leadership(chosen).await {
                 Ok(()) => Attempt::Transferred,
                 Err(_) => Attempt::Failed,
@@ -134,55 +149,92 @@ impl Binding {
             ControlDesignationKindV1::Fork
         };
         // The drain applies only frames this node already reported durable:
-        // a head other than the reported one fails closed (decision 6a).
-        let Some(reported) = reports.get(&self.me).map(|report| report.position) else {
+        // a head other than the reported one fails closed (decision 6a). The
+        // designation is appended only after the drain returns (U11).
+        let Some(drained) = designee.drain().await else {
             return Attempt::Failed;
         };
-        let Some(head) = designee.drain().await else {
-            return Attempt::Failed;
-        };
-        if head.leadership_epoch != reported.leadership_epoch
-            || head.transaction_sequence != reported.transaction_sequence
-            || head.history_hash != reported.history_hash
+        if drained.leadership_epoch != head.leadership_epoch
+            || drained.transaction_sequence != head.transaction_sequence
+            || drained.history_hash != head.history_hash
         {
             return Attempt::Failed;
         }
+        // The digest covers exactly the reports the ranking read, in node-id
+        // order (review D5).
         let digest = control_reports_digest_v1(
-            &reports
+            &ranking
+                .used
                 .iter()
                 .map(|(id, report)| (*id, digest_input(report)))
                 .collect(),
         );
         let request = ControlDesignationRequest {
             kind,
-            anchor: anchor(&head),
+            anchor: anchor(&drained),
             reports_digest: digest,
             accepted_loss: false,
         };
         // A new leader's writes are refused until a heartbeat round has
-        // credited its lease; retry within the term, bounded by L.
+        // credited its lease; retry within the term, bounded by L. The
+        // designation is appended only in the term its reports were sealed
+        // for: a moved term collects again (review D4).
         let step = self.lease_duration / DESIGNATE_TRIES;
         for _ in 0..DESIGNATE_TRIES {
-            match self.designate(request).await {
+            if self
+                .leader_metrics()
+                .map_or(true, |metrics| metrics.current_term != term)
+            {
+                return Attempt::Idle;
+            }
+            match self.designate_at(term, request).await {
                 Ok(_) => return Attempt::Designated,
-                Err(ControlPlaneError::NotLeader)
-                    if self
-                        .leader_metrics()
-                        .is_ok_and(|metrics| metrics.current_term == term) =>
-                {
-                    tokio::time::sleep(step).await;
+                Err(ControlPlaneError::Refused(ControlRefusalV1::EpochMismatch)) => {
+                    return Attempt::Idle;
                 }
+                Err(ControlPlaneError::NotLeader) => tokio::time::sleep(step).await,
                 Err(_) => return Attempt::Failed,
             }
         }
         Attempt::Failed
     }
 
-    /// Starts a new term after a failed attempt, so reports are collected
-    /// again under fresh votes (annex 4.2). Admission closes before the vote
-    /// request is sent.
-    pub(crate) async fn campaign(&self) {
-        let _ = self.raft.trigger().elect(false).await;
+    /// Hands leadership on after a failed attempt, so reports are collected
+    /// again under fresh votes in a new term (annex 4.2). A leader cannot
+    /// start a term of its own; it transfers, with admission closed first
+    /// (annex 4.7), to the next voter after it in id order, wrapping, among
+    /// those that hold its whole log, so a dead or lagging voter is never
+    /// the target. Returns false when there is none, and the leader retries
+    /// in its own term.
+    pub(crate) async fn hand_over(&self) -> bool {
+        let Ok(metrics) = self.leader_metrics() else {
+            return true;
+        };
+        let replicated = metrics.replication.clone().unwrap_or_default();
+        let voters = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .filter(|voter| {
+                replicated
+                    .get(voter)
+                    .and_then(|matched| matched.as_ref())
+                    .map(|matched| matched.index)
+                    == metrics.last_log_index
+            })
+            .collect::<BTreeSet<ControlNodeIdV1>>();
+        let next = voters
+            .iter()
+            .find(|voter| **voter > self.me)
+            .or_else(|| voters.iter().find(|voter| **voter != self.me))
+            .copied();
+        match next {
+            Some(next) => {
+                let _ = self.transfer_leadership(next).await;
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -211,9 +263,13 @@ pub(crate) async fn run(
             let Some(binding) = binding.upgrade() else {
                 return;
             };
-            if binding.designate_once(designee.as_ref()).await == Attempt::Failed {
+            let attempt = binding.designate_once(designee.as_ref()).await;
+            binding.attempts.send_replace(Some((term, attempt)));
+            if attempt == Attempt::Failed {
                 tokio::time::sleep(retry).await;
-                binding.campaign().await;
+                if !binding.hand_over().await {
+                    attempted = None;
+                }
             }
         }
         // A timeout re-reads the metrics: an applied designation does not

@@ -8,32 +8,28 @@
 //! and equal (epoch, sequence) pairs with different hashes, or equal attempts
 //! with different cutover hashes, fail closed.
 //!
-//! Lineage is judged against the latest applied designation, at epoch E with
-//! anchor A, from the single writer of each epoch: frames of epoch E come only
-//! from its designee and extend A; frames of A's epoch at or below A's
-//! sequence are a prefix of A's history, and above it are a suffix the
-//! designee never held; frames of an epoch strictly between A's and E were
-//! written under a designation the latest one did not build on. A frame of an
-//! epoch below A's cannot be placed on or off the lineage from the report
-//! alone, so it is never chosen: when no report is on the lineage the choice
-//! fails closed and the leader collects again in a new term.
+//! Lineage is judged against the applied designation chain (annex 4.2), from
+//! the single writer of each epoch: frames of epoch E come only from E's
+//! designee and extend its anchor A. A report of epoch E or later is on the
+//! latest lineage; one of A's epoch is a prefix of A's history at or below A's
+//! sequence and a suffix the designee never held above it; one of an epoch
+//! strictly between A's and E was written under a designation the latest one
+//! did not build on. A report of an epoch below A's is judged the same way
+//! against the designation of A's epoch, which wrote A's frames on its own
+//! anchor, and so on down the chain. A report that needs a designation older
+//! than the oldest retained one cannot be placed, so it is never chosen: when
+//! no report is on the lineage the choice fails closed and the leader collects
+//! again in a new term.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use riffdb_storage_api::control_store::{ControlDesignationAnchorV1, ControlNodeIdV1};
-use riffdb_types::LeadershipEpochV1;
+use riffdb_storage_api::control_store::{
+    ControlAcknowledgementModeV1, ControlDesignationLinkV1, ControlNodeIdV1,
+    ControlReplicationPolicyV1, MAX_DESIGNATION_CHAIN_V1,
+};
 
 use crate::rpc::{ControlFrontierPosition, ControlFrontierReport};
-
-/// The latest applied designation a ranking judges lineage against.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ControlLatestDesignation {
-    /// Its epoch, E.
-    pub epoch: LeadershipEpochV1,
-    /// Its designee's head when it was appended, A.
-    pub anchor: ControlDesignationAnchorV1,
-}
 
 /// Where a report stands against the latest designated lineage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,8 +38,7 @@ pub enum ControlReportLineage {
     On,
     /// It holds frames the latest designation did not build on.
     Off,
-    /// Its last frame is of an epoch below the anchor's; the report alone
-    /// cannot place it.
+    /// Placing it needs a designation the retained chain does not hold.
     Unproven,
 }
 
@@ -65,6 +60,9 @@ pub enum ControlRankingRefusal {
 pub struct ControlRanking {
     /// Every node whose report ranks highest; they hold the same history.
     pub top: BTreeSet<ControlNodeIdV1>,
+    /// Every report the ranking read, those sealed for the collecting term,
+    /// in node-id order. A designation's reports digest covers exactly these.
+    pub used: BTreeMap<ControlNodeIdV1, ControlFrontierReport>,
 }
 
 impl ControlRanking {
@@ -80,35 +78,128 @@ impl ControlRanking {
     }
 }
 
-/// Places `position` against `latest` (annex 4.2). With no designation yet,
-/// every report is on the lineage.
+/// The retained designation of `epoch`, if any.
+fn link_of(chain: &[ControlDesignationLinkV1], epoch: u64) -> Option<&ControlDesignationLinkV1> {
+    chain.iter().rev().find(|link| link.epoch.get() == epoch)
+}
+
+/// Where `position` stands against the epoch-ordered designation `chain`,
+/// the latest last (annex 4.2). With no designation yet, every report is on
+/// the lineage.
 #[must_use]
 pub fn report_lineage(
     position: &ControlFrontierPosition,
-    latest: Option<&ControlLatestDesignation>,
+    chain: &[ControlDesignationLinkV1],
 ) -> ControlReportLineage {
-    let Some(latest) = latest else {
+    let Some(latest) = chain.last() else {
         return ControlReportLineage::On;
     };
     let epoch = position.leadership_epoch;
-    let anchor = &latest.anchor;
     if epoch >= latest.epoch.get() {
         return ControlReportLineage::On;
     }
-    match epoch.cmp(&anchor.leadership_epoch) {
-        Ordering::Greater => ControlReportLineage::Off,
-        Ordering::Less => ControlReportLineage::Unproven,
-        Ordering::Equal => match position
-            .transaction_sequence
-            .cmp(&anchor.transaction_sequence)
-        {
-            Ordering::Less => ControlReportLineage::On,
-            Ordering::Equal if position.history_hash == anchor.history_hash => {
-                ControlReportLineage::On
+    let mut current = latest;
+    // Each step moves to a strictly older designation, so the walk is
+    // bounded by the chain.
+    for _ in 0..chain.len() {
+        let anchor = &current.anchor;
+        if anchor.leadership_epoch >= current.epoch.get() {
+            return ControlReportLineage::Unproven;
+        }
+        match epoch.cmp(&anchor.leadership_epoch) {
+            Ordering::Greater => return ControlReportLineage::Off,
+            Ordering::Equal => {
+                return match position
+                    .transaction_sequence
+                    .cmp(&anchor.transaction_sequence)
+                {
+                    Ordering::Less => ControlReportLineage::On,
+                    Ordering::Equal if position.history_hash == anchor.history_hash => {
+                        ControlReportLineage::On
+                    }
+                    _ => ControlReportLineage::Off,
+                };
             }
-            _ => ControlReportLineage::Off,
-        },
+            Ordering::Less => match link_of(chain, anchor.leadership_epoch) {
+                Some(previous) => current = previous,
+                None => return ControlReportLineage::Unproven,
+            },
+        }
     }
+    ControlReportLineage::Unproven
+}
+
+/// Whether `policy` permits an automatic `Fork` (decision 9): quorum mode
+/// with automatic failover.
+#[must_use]
+pub fn automatic_failover(policy: &ControlReplicationPolicyV1) -> bool {
+    policy.auto_failover && policy.mode == ControlAcknowledgementModeV1::Quorum
+}
+
+/// Whether an automatic `Fork` to a designee at `head` discards only epochs
+/// designated under quorum with automatic failover (decision 9, annex 4.8).
+///
+/// The latest designation, and every retained designation whose epoch lies
+/// between the head's and the latest anchor's, the anchor epoch's own
+/// included, must carry such a policy. Every epoch with frames past the head
+/// on the latest lineage must have its designation retained, and a head older
+/// than the oldest link of a full chain fails closed: an epoch whose
+/// designation cannot be read is never discarded automatically.
+#[must_use]
+pub fn automatic_fork_permitted(
+    chain: &[ControlDesignationLinkV1],
+    head: &ControlFrontierPosition,
+) -> bool {
+    let Some(latest) = chain.last() else {
+        return true;
+    };
+    if !automatic_failover(&latest.policy) {
+        return false;
+    }
+    let epoch = head.leadership_epoch;
+    if epoch >= latest.epoch.get() {
+        return true;
+    }
+    if chain.len() >= MAX_DESIGNATION_CHAIN_V1
+        && chain
+            .first()
+            .is_none_or(|oldest| epoch < oldest.epoch.get())
+    {
+        return false;
+    }
+    let anchor_epoch = latest.anchor.leadership_epoch;
+    if !chain
+        .iter()
+        .filter(|link| (epoch..=anchor_epoch).contains(&link.epoch.get()))
+        .all(|link| automatic_failover(&link.policy))
+    {
+        return false;
+    }
+    // Walk the lineage down to the head: every epoch with frames past it
+    // needs its designation retained and automatic.
+    let mut current = latest;
+    for _ in 0..chain.len() {
+        let anchor = &current.anchor;
+        if anchor.leadership_epoch >= current.epoch.get() {
+            return false;
+        }
+        match epoch.cmp(&anchor.leadership_epoch) {
+            Ordering::Greater => return false,
+            Ordering::Equal => {
+                return match head.transaction_sequence.cmp(&anchor.transaction_sequence) {
+                    Ordering::Less => link_of(chain, anchor.leadership_epoch)
+                        .is_some_and(|link| automatic_failover(&link.policy)),
+                    Ordering::Equal => head.history_hash == anchor.history_hash,
+                    Ordering::Greater => false,
+                };
+            }
+            Ordering::Less => match link_of(chain, anchor.leadership_epoch) {
+                Some(previous) if automatic_failover(&previous.policy) => current = previous,
+                _ => return false,
+            },
+        }
+    }
+    false
 }
 
 /// Whether `voters` holds a strict majority of `reporters`.
@@ -123,7 +214,7 @@ pub fn rank_reports(
     term: u64,
     configurations: &[BTreeSet<ControlNodeIdV1>],
     reports: &BTreeMap<ControlNodeIdV1, ControlFrontierReport>,
-    latest: Option<&ControlLatestDesignation>,
+    chain: &[ControlDesignationLinkV1],
 ) -> Result<ControlRanking, ControlRankingRefusal> {
     let sealed = reports
         .iter()
@@ -148,7 +239,7 @@ pub fn rank_reports(
     }
     let on = sealed
         .iter()
-        .filter(|(_, report)| report_lineage(&report.position, latest) == ControlReportLineage::On)
+        .filter(|(_, report)| report_lineage(&report.position, chain) == ControlReportLineage::On)
         .map(|(id, report)| (**id, report.position))
         .collect::<Vec<_>>();
     let best = on
@@ -180,5 +271,9 @@ pub fn rank_reports(
         .filter(|(_, position)| rank(position) == highest)
         .map(|(id, _)| *id)
         .collect();
-    Ok(ControlRanking { top })
+    let used = sealed
+        .into_iter()
+        .map(|(id, report)| (*id, *report))
+        .collect();
+    Ok(ControlRanking { top, used })
 }

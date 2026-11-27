@@ -8,10 +8,14 @@ use riffdb_replication::rpc::{
     ControlFrontierPosition, ControlFrontierReport, ControlPreparedCutoverRank,
 };
 use riffdb_replication::{
-    ControlLatestDesignation, ControlRankingRefusal, ControlReportLineage, rank_reports,
+    ControlRankingRefusal, ControlReportLineage, automatic_fork_permitted, rank_reports,
     report_lineage,
 };
-use riffdb_storage_api::control_store::{ControlDesignationAnchorV1, ControlNodeIdV1};
+use riffdb_storage_api::control_store::{
+    ControlAcknowledgementModeV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
+    ControlDesignationLinkV1, ControlNodeIdV1, ControlReplicationPolicyV1,
+    MAX_DESIGNATION_CHAIN_V1,
+};
 use riffdb_types::LeadershipEpochV1;
 
 const TERM: u64 = 7;
@@ -54,31 +58,50 @@ fn reports(
         .collect()
 }
 
-/// The latest designation at epoch 10, anchored at (8, 100).
-fn latest() -> ControlLatestDesignation {
-    ControlLatestDesignation {
-        epoch: LeadershipEpochV1::new(10).unwrap(),
+const QUORUM: ControlReplicationPolicyV1 = ControlReplicationPolicyV1 {
+    mode: ControlAcknowledgementModeV1::Quorum,
+    acknowledgement_count: 1,
+    auto_failover: true,
+};
+
+const LOCAL: ControlReplicationPolicyV1 = ControlReplicationPolicyV1 {
+    mode: ControlAcknowledgementModeV1::Local,
+    acknowledgement_count: 0,
+    auto_failover: false,
+};
+
+/// A designation of node 1 at `epoch` anchored at `anchor`, under `policy`.
+fn link(
+    epoch: u64,
+    anchor: (u64, u64, u8),
+    policy: ControlReplicationPolicyV1,
+) -> ControlDesignationLinkV1 {
+    ControlDesignationLinkV1 {
+        node_id: id(1),
+        epoch: LeadershipEpochV1::new(epoch).unwrap(),
+        kind: ControlDesignationKindV1::Continue,
         anchor: ControlDesignationAnchorV1 {
-            leadership_epoch: 8,
-            transaction_sequence: 100,
+            leadership_epoch: anchor.0,
+            transaction_sequence: anchor.1,
             history_incarnation: 1,
-            history_hash: hash(0xa0),
+            history_hash: hash(anchor.2),
         },
+        policy,
     }
 }
 
+/// Only the latest designation retained: epoch 10, anchored at (8, 100).
+fn latest() -> Vec<ControlDesignationLinkV1> {
+    vec![link(10, (8, 100, 0xa0), QUORUM)]
+}
+
 fn top(entries: &[(u64, ControlFrontierPosition)]) -> Vec<u64> {
-    rank_reports(
-        TERM,
-        &voters(&[1, 2, 3]),
-        &reports(entries),
-        Some(&latest()),
-    )
-    .unwrap()
-    .top
-    .into_iter()
-    .map(ControlNodeIdV1::get)
-    .collect()
+    rank_reports(TERM, &voters(&[1, 2, 3]), &reports(entries), &latest())
+        .unwrap()
+        .top
+        .into_iter()
+        .map(ControlNodeIdV1::get)
+        .collect()
 }
 
 #[test]
@@ -99,7 +122,7 @@ fn a_report_off_the_latest_lineage_is_never_ahead() {
     // Epoch 9 lies between the anchor's epoch and the designation's: the
     // latest designation did not build on it.
     assert_eq!(
-        report_lineage(&at(9, 500, 1), Some(&latest())),
+        report_lineage(&at(9, 500, 1), &latest()),
         ControlReportLineage::Off
     );
     assert_eq!(
@@ -108,11 +131,11 @@ fn a_report_off_the_latest_lineage_is_never_ahead() {
     );
     // A suffix of the anchor's own epoch beyond the anchor is off too.
     assert_eq!(
-        report_lineage(&at(8, 101, 1), Some(&latest())),
+        report_lineage(&at(8, 101, 1), &latest()),
         ControlReportLineage::Off
     );
     assert_eq!(
-        report_lineage(&at(8, 100, 0xbb), Some(&latest())),
+        report_lineage(&at(8, 100, 0xbb), &latest()),
         ControlReportLineage::Off
     );
     assert_eq!(
@@ -124,14 +147,14 @@ fn a_report_off_the_latest_lineage_is_never_ahead() {
 #[test]
 fn a_report_below_the_anchor_epoch_is_never_chosen() {
     assert_eq!(
-        report_lineage(&at(7, 900, 1), Some(&latest())),
+        report_lineage(&at(7, 900, 1), &latest()),
         ControlReportLineage::Unproven
     );
     let refused = rank_reports(
         TERM,
         &voters(&[1, 2, 3]),
         &reports(&[(1, at(7, 900, 1)), (2, at(9, 1, 2)), (3, at(6, 5, 3))]),
-        Some(&latest()),
+        &latest(),
     );
     assert_eq!(refused, Err(ControlRankingRefusal::NoLineage));
     // An on-lineage report still wins over it.
@@ -147,7 +170,7 @@ fn equal_pairs_with_different_hashes_fail_closed() {
         TERM,
         &voters(&[1, 2, 3]),
         &reports(&[(1, at(10, 5, 1)), (2, at(10, 5, 2)), (3, at(8, 9, 3))]),
-        Some(&latest()),
+        &latest(),
     );
     assert_eq!(refused, Err(ControlRankingRefusal::Corrupt));
 }
@@ -192,7 +215,7 @@ fn the_prepared_rank_orders_only_equal_reports() {
             (2, prepared(base, 1, 9)),
             (3, base),
         ]),
-        Some(&latest()),
+        &latest(),
     );
     assert_eq!(refused, Err(ControlRankingRefusal::Corrupt));
 }
@@ -200,12 +223,12 @@ fn the_prepared_rank_orders_only_equal_reports() {
 #[test]
 fn a_designation_needs_sealed_reports_from_a_majority_of_every_configuration() {
     let entries = reports(&[(1, at(10, 5, 1)), (2, at(10, 4, 2))]);
-    assert!(rank_reports(TERM, &voters(&[1, 2, 3]), &entries, Some(&latest())).is_ok());
+    assert!(rank_reports(TERM, &voters(&[1, 2, 3]), &entries, &latest()).is_ok());
     // A report read under an older vote is not sealed for this term.
     let mut stale = entries.clone();
     stale.get_mut(&id(2)).unwrap().vote_term = TERM - 1;
     assert_eq!(
-        rank_reports(TERM, &voters(&[1, 2, 3]), &stale, Some(&latest())),
+        rank_reports(TERM, &voters(&[1, 2, 3]), &stale, &latest()),
         Err(ControlRankingRefusal::NoQuorum)
     );
     // A joint membership needs a majority of each configuration.
@@ -214,7 +237,7 @@ fn a_designation_needs_sealed_reports_from_a_majority_of_every_configuration() {
         [3, 4, 5].into_iter().map(id).collect::<BTreeSet<_>>(),
     ];
     assert_eq!(
-        rank_reports(TERM, &joint, &entries, Some(&latest())),
+        rank_reports(TERM, &joint, &entries, &latest()),
         Err(ControlRankingRefusal::NoQuorum)
     );
 }
@@ -225,9 +248,134 @@ fn a_leader_tied_for_the_top_designates_itself() {
         TERM,
         &voters(&[1, 2, 3]),
         &reports(&[(1, at(10, 5, 1)), (2, at(10, 5, 1)), (3, at(8, 9, 3))]),
-        Some(&latest()),
+        &latest(),
     )
     .unwrap();
     assert_eq!(ranking.designee(id(2)), Some(id(2)));
     assert_eq!(ranking.designee(id(3)), Some(id(1)));
+}
+
+/// Review D3: a primary designated at epoch 8 on (6, 50) writes (8, 1) alone
+/// and continues at epoch 10 anchored there, then dies. The survivors hold
+/// (6, 50), the epoch-8 designation's own anchor: a prefix of the lineage,
+/// judged through the chain.
+#[test]
+fn survivors_at_an_older_designation_anchor_are_on_the_lineage() {
+    let chain = vec![
+        link(8, (6, 50, 0x65), QUORUM),
+        link(10, (8, 1, 0x81), QUORUM),
+    ];
+    assert_eq!(
+        report_lineage(&at(6, 50, 0x65), &chain),
+        ControlReportLineage::On
+    );
+    assert_eq!(
+        report_lineage(&at(6, 49, 0x64), &chain),
+        ControlReportLineage::On
+    );
+    // Past epoch 8's anchor, or of an epoch between 6 and 8: off.
+    assert_eq!(
+        report_lineage(&at(6, 51, 0x66), &chain),
+        ControlReportLineage::Off
+    );
+    assert_eq!(
+        report_lineage(&at(7, 1, 0x71), &chain),
+        ControlReportLineage::Off
+    );
+    // Below epoch 6, whose designation is not retained: unproven.
+    assert_eq!(
+        report_lineage(&at(5, 1, 0x51), &chain),
+        ControlReportLineage::Unproven
+    );
+    let ranked = rank_reports(
+        TERM,
+        &voters(&[1, 2, 3]),
+        &reports(&[(2, at(6, 50, 0x65)), (3, at(7, 9, 0x79))]),
+        &chain,
+    )
+    .unwrap();
+    // The off-lineage (7, 9) ranks higher and loses.
+    assert_eq!(
+        ranked
+            .top
+            .into_iter()
+            .map(ControlNodeIdV1::get)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+    // Without the epoch-8 link the survivors cannot be placed: fail closed.
+    assert_eq!(
+        rank_reports(
+            TERM,
+            &voters(&[1, 2, 3]),
+            &reports(&[(2, at(6, 50, 0x65)), (3, at(6, 50, 0x65))]),
+            &chain[1..],
+        ),
+        Err(ControlRankingRefusal::NoLineage)
+    );
+}
+
+/// Review D1 (annex 4.8): an automatic Fork never discards an epoch that
+/// was not designated under quorum with automatic failover.
+#[test]
+fn an_automatic_fork_discards_only_epochs_designated_under_quorum() {
+    // e_a = 8 designated under local acknowledgement on (6, 50); the primary
+    // released to (8, 100) and continued at 10 under quorum, anchored there.
+    let chain = vec![
+        link(8, (6, 50, 0x65), LOCAL),
+        link(10, (8, 100, 0xa0), QUORUM),
+    ];
+    assert!(!automatic_fork_permitted(&chain, &at(8, 80, 0x80)));
+    // Holding the whole anchor discards only epoch 10's frames, but the
+    // anchor epoch's own designation is in range: left to an operator.
+    assert!(!automatic_fork_permitted(&chain, &at(8, 100, 0xa0)));
+    // A holder of epoch 10's frames discards only epoch 10.
+    assert!(automatic_fork_permitted(&chain, &at(10, 3, 0x13)));
+    // All under quorum: permitted, down the chain too.
+    let chain = vec![
+        link(8, (6, 50, 0x65), QUORUM),
+        link(10, (8, 100, 0xa0), QUORUM),
+    ];
+    assert!(automatic_fork_permitted(&chain, &at(8, 80, 0x80)));
+    assert!(automatic_fork_permitted(&chain, &at(6, 50, 0x65)));
+    // Discarding epoch 6's frames past (6, 40) needs epoch 6's designation,
+    // which is not retained: fail closed.
+    assert!(!automatic_fork_permitted(&chain, &at(6, 40, 0x64)));
+    // The latest designation itself under local acknowledgement: never.
+    let chain = vec![
+        link(8, (6, 50, 0x65), QUORUM),
+        link(10, (8, 100, 0xa0), LOCAL),
+    ];
+    assert!(!automatic_fork_permitted(&chain, &at(10, 3, 0x13)));
+    // A full chain cannot vouch for a head older than its oldest link.
+    let full = (0..u64::try_from(MAX_DESIGNATION_CHAIN_V1).unwrap())
+        .map(|step| link(100 + 2 * step, (99 + 2 * step, 1, 0x11), QUORUM))
+        .collect::<Vec<_>>();
+    assert!(!automatic_fork_permitted(&full, &at(98, 1, 0x11)));
+    assert_eq!(
+        report_lineage(&at(98, 1, 0x11), &full),
+        ControlReportLineage::Unproven
+    );
+}
+
+/// Review D5: the ranking names exactly the reports it read, those sealed
+/// for the collecting term, so a designation's digest covers them alone.
+#[test]
+fn a_ranking_names_exactly_the_sealed_reports_it_used() {
+    let mut entries = reports(&[(1, at(10, 5, 1)), (2, at(10, 4, 2)), (3, at(10, 9, 3))]);
+    entries.get_mut(&id(3)).unwrap().vote_term = TERM - 1;
+    let ranking = rank_reports(TERM, &voters(&[1, 2, 3]), &entries, &latest()).unwrap();
+    assert_eq!(
+        ranking.used.keys().map(|id| id.get()).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(ranking.used[&id(1)], entries[&id(1)]);
+    assert_eq!(
+        ranking
+            .top
+            .into_iter()
+            .map(ControlNodeIdV1::get)
+            .collect::<Vec<_>>(),
+        [1]
+    );
 }

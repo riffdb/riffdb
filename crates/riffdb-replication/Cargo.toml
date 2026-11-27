@@ -8,6 +8,10 @@ publish.workspace = true
 
 [features]
 default = []
+# Test-only hooks: a raw replication-policy proposal (the audited
+# `cluster policy` surface is WP-984's) and the designation driver's
+# per-term outcomes. Never enabled by a production build.
+test-fixtures = []
 
 [dependencies]
 # ADR-0387 decision 2: the only crate that depends on OpenRaft.
@@ -21,6 +25,8 @@ riffdb-types = { version = "0.2.5", path = "../riffdb-types", default-features =
 tokio = { version = "=1.54.1", default-features = false, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+riffdb-commit = { version = "0.2.5", path = "../riffdb-commit", default-features = false, features = ["test-fixtures"] }
+riffdb-replication = { version = "0.2.5", path = ".", default-features = false, features = ["test-fixtures"] }
 riffdb-storage-redb = { version = "0.2.5", path = "../riffdb-storage-redb", default-features = false, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }

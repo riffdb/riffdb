@@ -118,6 +118,9 @@ pub enum ControlPlaneError {
     /// An earlier membership change, or the leader's first entry of its
     /// term, has not committed yet; the change may be retried.
     MembershipInProgress,
+    /// A new leader did not apply its own term's first entry within the
+    /// bound, so its applied control state cannot be read yet.
+    ApplyBehind,
 }
 
 impl std::fmt::Display for ControlPlaneError {
@@ -134,6 +137,7 @@ impl std::fmt::Display for ControlPlaneError {
             Self::AuthorityClaimed => "admission authority cell already has a writer",
             Self::InvalidMembership => "control membership change is refused",
             Self::MembershipInProgress => "a control membership change is in progress",
+            Self::ApplyBehind => "the control leader has not applied its own term yet",
         })
     }
 }
@@ -205,6 +209,22 @@ pub struct ControlDesignationRequest {
     pub reports_digest: [u8; 32],
     /// Whether the designation accepts loss.
     pub accepted_loss: bool,
+}
+
+/// What the designation driver did in one term this node led.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlDesignationAttempt {
+    /// This node did not lead the term, or the term already held a
+    /// designation.
+    Idle,
+    /// The policy leaves this designation to an operator (decision 9).
+    Operator,
+    /// This node designated itself.
+    Designated,
+    /// Leadership was transferred to a strictly better reporter.
+    Transferred,
+    /// Nothing could be designated in the term; a new term collects again.
+    Failed,
 }
 
 /// The data plane a designation drives (decision 6a and 6c).
@@ -377,6 +397,25 @@ impl ControlPlane {
         ControlPlaneError,
     > {
         self.binding.collect_frontier_reports(timeout).await
+    }
+
+    /// Follows the designation driver's latest (term, outcome). Test-only.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn designation_attempts(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<(u64, ControlDesignationAttempt)>> {
+        self.binding.designation_attempts()
+    }
+
+    /// Appends a replication policy on the leader, without the range checks
+    /// of the audited `cluster policy` surface. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    pub async fn propose_policy(
+        &self,
+        policy: riffdb_storage_api::control_store::ControlReplicationPolicyV1,
+    ) -> Result<(), ControlPlaneError> {
+        self.binding.propose_policy(policy).await
     }
 
     /// This node's id.

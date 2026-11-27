@@ -6,6 +6,7 @@
 
 mod control_net;
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use control_net::{BASE, Net, Node, config, eventually, form_group_with, init};
@@ -13,13 +14,17 @@ use riffdb_replication::rpc::{ControlFrontierPosition, ControlFrontierSource};
 use riffdb_replication::{ControlDesignee, ControlPlane};
 use riffdb_storage_api::control_store::{
     ControlAcknowledgementModeV1, ControlDesignationKindV1, ControlReplicationPolicyV1,
+    ControlReportDigestInputV1, control_reports_digest_v1,
 };
+use tokio::sync::{Semaphore, mpsc};
 
-/// One node's data plane: its durable received frontier and its drain.
+/// One node's data plane: its durable received frontier and its drain. A
+/// held drain announces that it started and waits for the test to release
+/// it, so the test observes the control state between drain and append.
 #[derive(Default)]
 struct DataPlane {
     head: Mutex<Option<ControlFrontierPosition>>,
-    drains: Mutex<u64>,
+    hold: Mutex<Option<(Arc<Semaphore>, mpsc::UnboundedSender<()>)>>,
 }
 
 impl DataPlane {
@@ -36,6 +41,16 @@ impl DataPlane {
     fn head(&self) -> Option<ControlFrontierPosition> {
         *self.head.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Holds every later drain until `release` gets a permit; each drain
+    /// that starts is announced on the returned receiver.
+    fn hold(&self) -> (Arc<Semaphore>, mpsc::UnboundedReceiver<()>) {
+        let release = Arc::new(Semaphore::new(0));
+        let (started, receiver) = mpsc::unbounded_channel();
+        *self.hold.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((Arc::clone(&release), started));
+        (release, receiver)
+    }
 }
 
 impl ControlFrontierSource for DataPlane {
@@ -50,8 +65,18 @@ impl ControlDesignee for DataPlane {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Option<ControlFrontierPosition>> + Send + '_>,
     > {
-        *self.drains.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        Box::pin(async move { self.head() })
+        let hold = self
+            .hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Box::pin(async move {
+            if let Some((release, started)) = hold {
+                let _ = started.send(());
+                release.acquire().await.ok()?.forget();
+            }
+            self.head()
+        })
     }
 }
 
@@ -104,7 +129,20 @@ async fn two_survivors_designate_the_holder_of_every_quorum_acknowledged_commit(
     data[0].set(epoch, 20, 0x20);
     data[1].set(epoch, 15, 0x15);
     data[2].set(BASE, 40, 0x40);
+    let (release, mut started) = data[1].hold();
     nodes[0].stop(&net).await;
+
+    // U11, by order: while node 1's drain runs, nothing of its term is
+    // appended; its designation follows the drain's return.
+    tokio::time::timeout(std::time::Duration::from_secs(15), started.recv())
+        .await
+        .expect("node 1 drains")
+        .unwrap();
+    let during = nodes[1].plane().applied();
+    assert_eq!(during.designation.unwrap().node_id, nodes[0].id());
+    assert_eq!(during.designation_chain.len(), 1);
+    // Later drains, should a retry need one, pass.
+    release.add_permits(64);
 
     eventually("node 1 is designated and admits", || {
         nodes[1].plane.as_ref().is_some_and(|plane| {
@@ -124,15 +162,26 @@ async fn two_survivors_designate_the_holder_of_every_quorum_acknowledged_commit(
     // sequence 15 of the lost primary's epoch.
     assert_eq!(designation.anchor.leadership_epoch, epoch);
     assert_eq!(designation.anchor.transaction_sequence, 15);
-    assert_ne!(designation.reports_digest, [0; 32]);
-    // The designee drained before it appended its designation (U11).
-    assert!(
-        *data[1]
-            .drains
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            >= 1
-    );
+    // The digest covers exactly the two sealed reports the ranking used,
+    // in node-id order, each read under a vote of the designation's term.
+    let used = [(1, &data[1]), (2, &data[2])]
+        .into_iter()
+        .map(|(index, plane)| {
+            let position = plane.head().unwrap();
+            (
+                nodes[index].id(),
+                ControlReportDigestInputV1 {
+                    vote_term: term,
+                    leadership_epoch: position.leadership_epoch,
+                    transaction_sequence: position.transaction_sequence,
+                    history_incarnation: position.history_incarnation,
+                    history_hash: position.history_hash,
+                    prepared_cutover: None,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(designation.reports_digest, control_reports_digest_v1(&used));
     assert!(
         nodes[2].check().is_err(),
         "the stale-lineage voter never admits"
@@ -146,4 +195,379 @@ fn init_with(
     policy: ControlReplicationPolicyV1,
 ) -> riffdb_storage_api::control_store::ControlClusterInitV1 {
     riffdb_storage_api::control_store::ControlClusterInitV1 { policy, ..init() }
+}
+
+/// Waits for the first survivor-led term after `after` whose attempt did
+/// something, by the driver's own per-term outcomes.
+async fn first_outcome(
+    planes: &[&ControlPlane],
+    after: u64,
+) -> (u64, riffdb_replication::ControlDesignationAttempt) {
+    use riffdb_replication::ControlDesignationAttempt;
+    let mut receivers = planes
+        .iter()
+        .map(|plane| plane.designation_attempts())
+        .collect::<Vec<_>>();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            for receiver in &mut receivers {
+                if let Some((term, attempt)) = *receiver.borrow_and_update()
+                    && term > after
+                    && attempt != ControlDesignationAttempt::Idle
+                {
+                    return (term, attempt);
+                }
+            }
+            let changes = receivers
+                .iter_mut()
+                .map(|receiver| Box::pin(receiver.changed()))
+                .collect::<Vec<_>>();
+            let _ = futures_select_any(changes).await;
+        }
+    })
+    .await
+    .expect("a survivor's driver acted")
+}
+
+/// Resolves when any of `futures` does.
+async fn futures_select_any<F: std::future::Future + Unpin>(futures: Vec<F>) {
+    let mut futures = futures;
+    std::future::poll_fn(move |cx| {
+        for future in &mut futures {
+            if std::pin::Pin::new(future).poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+}
+
+fn quorum_auto() -> ControlReplicationPolicyV1 {
+    ControlReplicationPolicyV1 {
+        mode: ControlAcknowledgementModeV1::Quorum,
+        acknowledgement_count: 1,
+        auto_failover: true,
+    }
+}
+
+/// Starts three voters under `policy`, each reporting (BASE, 10), and waits
+/// for node 0's first designation.
+async fn three_designated(
+    net: &Net,
+    policy: ControlReplicationPolicyV1,
+) -> (Vec<Node>, Vec<Arc<DataPlane>>, u64) {
+    let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
+    form_group_with(net, &mut nodes, config(), init_with(policy)).await;
+    let data = (0..3)
+        .map(|_| Arc::new(DataPlane::default()))
+        .collect::<Vec<_>>();
+    for plane in &data {
+        plane.set(BASE, 10, 3);
+    }
+    for (node, plane) in nodes.iter().zip(&data) {
+        attach(node.plane(), plane);
+    }
+    eventually("the first primary is designated and admits", || {
+        nodes[0].check().is_ok()
+    })
+    .await;
+    let epoch = nodes[0].plane().applied().designation.unwrap().epoch.get();
+    (nodes, data, epoch)
+}
+
+/// Node 0 hands leadership to node 1 and takes it back in a new term, where
+/// it continues its own lineage at its head. A leader cannot start a term of
+/// its own, so the test drives both transfers once node 1's driver acted.
+async fn continue_in_a_new_term(nodes: &[Node], epoch: u64) -> u64 {
+    let mut attempts = nodes[1].plane().designation_attempts();
+    nodes[0]
+        .plane()
+        .transfer_leadership(nodes[1].id())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while attempts.borrow_and_update().is_none() {
+            attempts.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("node 1's driver acted in its term");
+    let _ = nodes[1].plane().transfer_leadership(nodes[0].id()).await;
+    eventually("the primary continues in a new term", || {
+        nodes[0]
+            .plane()
+            .applied()
+            .designation
+            .is_some_and(|designation| {
+                designation.epoch.get() > epoch && designation.node_id == nodes[0].id()
+            })
+            && nodes[0].check().is_ok()
+    })
+    .await;
+    let continued = nodes[0].plane().applied().designation.unwrap();
+    assert_eq!(continued.kind, ControlDesignationKindV1::Continue);
+    continued.epoch.get()
+}
+
+/// Review D3 and T1: lineage below the latest anchor's epoch is judged
+/// through the designation chain. The primary designated at e_a wrote
+/// (e_a, 1) alone and continued at e_b anchored there; its survivors hold
+/// (BASE, 10), e_a's own anchor, and (BASE, 40), a higher (epoch, sequence)
+/// off the lineage. The holder of the lineage prefix is designated; the
+/// off-lineage report loses although it ranks higher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn survivors_on_an_older_anchor_designate_through_the_chain_and_off_lineage_loses() {
+    let net = Net::default();
+    let (mut nodes, data, e_a) = three_designated(&net, quorum_auto()).await;
+    data[0].set(e_a, 1, 0xa1);
+    let e_b = continue_in_a_new_term(&nodes, e_a).await;
+    let anchored = nodes[0].plane().applied().designation.unwrap().anchor;
+    assert_eq!(
+        (anchored.leadership_epoch, anchored.transaction_sequence),
+        (e_a, 1)
+    );
+    data[2].set(BASE, 40, 0x40);
+    let term_b = nodes[0].plane().applied().designation_log_id.unwrap().term;
+    nodes[0].stop(&net).await;
+
+    let (_, attempt) = first_outcome(&[nodes[1].plane(), nodes[2].plane()], term_b).await;
+    assert_ne!(
+        attempt,
+        riffdb_replication::ControlDesignationAttempt::Failed,
+        "the survivors are on the lineage"
+    );
+    eventually("node 1 is designated and admits", || {
+        nodes[1]
+            .plane()
+            .applied()
+            .designation
+            .is_some_and(|designation| {
+                designation.node_id == nodes[1].id() && designation.epoch.get() > e_b
+            })
+            && nodes[1].check().is_ok()
+    })
+    .await;
+    let designation = nodes[1].plane().applied().designation.unwrap();
+    assert_eq!(designation.kind, ControlDesignationKindV1::Fork);
+    assert_eq!(
+        (
+            designation.anchor.leadership_epoch,
+            designation.anchor.transaction_sequence
+        ),
+        (BASE, 10)
+    );
+    assert!(
+        nodes[2].check().is_err(),
+        "the off-lineage voter never admits"
+    );
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}
+
+/// Review D1: an epoch designated under local acknowledgement is never
+/// discarded by an automatic Fork. e_a is designated under local
+/// acknowledgement and the primary releases to (e_a, 100) while node 1 holds
+/// (e_a, 80); the policy becomes quorum with automatic failover and the
+/// primary continues at e_b anchored at (e_a, 100); then it dies. Forking to
+/// node 1 would discard 81..100, released under local acknowledgement: the
+/// designation is left to an operator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_automatic_fork_never_discards_an_epoch_designated_under_local_acknowledgement() {
+    let local = ControlReplicationPolicyV1 {
+        mode: ControlAcknowledgementModeV1::Local,
+        acknowledgement_count: 0,
+        auto_failover: false,
+    };
+    let net = Net::default();
+    let (mut nodes, data, e_a) = three_designated(&net, local).await;
+    data[0].set(e_a, 100, 0xa0);
+    data[1].set(e_a, 80, 0x80);
+    nodes[0]
+        .plane()
+        .propose_policy(quorum_auto())
+        .await
+        .unwrap();
+    let e_b = continue_in_a_new_term(&nodes, e_a).await;
+    let continued = nodes[0].plane().applied().designation.unwrap();
+    assert_eq!(continued.policy, quorum_auto());
+    assert_eq!(continued.anchor.transaction_sequence, 100);
+    let term_b = nodes[0].plane().applied().designation_log_id.unwrap().term;
+    nodes[0].stop(&net).await;
+
+    let (_, attempt) = first_outcome(&[nodes[1].plane(), nodes[2].plane()], term_b).await;
+    assert_eq!(
+        attempt,
+        riffdb_replication::ControlDesignationAttempt::Operator,
+        "a Fork to (e_a, 80) would discard (e_a, 81..100), released under local acknowledgement"
+    );
+    for node in &nodes[1..] {
+        let latest = node.plane().applied().designation.unwrap();
+        assert_eq!(latest.node_id, nodes[0].id());
+        assert_eq!(latest.epoch.get(), e_b);
+    }
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}
+
+/// Review D2: a new leader reads applied control state only after applying
+/// its own term's first entry. The primary's designation commits on the
+/// primary, but the round that would tell the followers so is lost with it;
+/// the followers hold the entry unapplied. The next leader must see that
+/// designation once its own blank commits, and so fork from it, never
+/// continue as if no primary had been designated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_leader_reads_the_designation_chain_only_after_applying_its_own_term() {
+    let net = Net::default();
+    let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
+    form_group_with(&net, &mut nodes, config(), init_with(quorum_auto())).await;
+    let data = (0..3)
+        .map(|_| Arc::new(DataPlane::default()))
+        .collect::<Vec<_>>();
+    for plane in &data {
+        plane.set(BASE, 10, 3);
+    }
+    let ids = nodes.iter().map(Node::id).collect::<Vec<_>>();
+    let next = nodes[0].plane().applied().last_applied.unwrap().index + 1;
+    // The first append that tells a follower the designation committed is
+    // the primary's last: the primary is cut off as it hands it over.
+    let cut = net.clone();
+    net.on_send(Arc::new(move |request| {
+        if let riffdb_replication::rpc::ControlRpc::Append(append) = &request.body
+            && request.header.sender == ids[0]
+            && append
+                .leader_commit
+                .is_some_and(|commit| commit.index >= next)
+        {
+            cut.partition(ids[0], ids[1]);
+            cut.partition(ids[0], ids[2]);
+        }
+    }));
+    let designated = nodes[0]
+        .plane()
+        .designate(control_net::designation())
+        .await
+        .unwrap();
+    for (node, plane) in nodes.iter().zip(&data).skip(1) {
+        assert!(
+            node.plane().applied().designation.is_none(),
+            "the follower has not applied the designation"
+        );
+        attach(node.plane(), plane);
+    }
+    nodes[0].stop(&net).await;
+
+    eventually("a survivor is designated and admits", || {
+        nodes[1..].iter().any(|node| {
+            node.plane()
+                .applied()
+                .designation
+                .is_some_and(|designation| designation.node_id == node.id())
+                && node.check().is_ok()
+        })
+    })
+    .await;
+    let designee = nodes[1..]
+        .iter()
+        .find(|node| node.check().is_ok())
+        .expect("a survivor admits");
+    let applied = designee.plane().applied();
+    let designation = applied.designation.unwrap();
+    assert_eq!(designation.node_id, designee.id());
+    assert_eq!(
+        designation.kind,
+        ControlDesignationKindV1::Fork,
+        "the new primary forks from the lost primary's designation"
+    );
+    assert_eq!(applied.designation_chain.len(), 2);
+    assert_eq!(applied.designation_chain[0].epoch, designated);
+    assert_eq!(applied.refused_entries, 0);
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
+}
+
+/// Review D4: a designation is appended only in the term its reports were
+/// sealed for. Node 0 collects in its first term and drains; meanwhile
+/// leadership moves to node 1 and back, so node 0 leads a later term when
+/// its drain returns. It must collect again in that term, and its digest
+/// covers reports sealed for the term the designation is appended in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_designation_is_appended_only_in_the_term_its_reports_were_sealed_for() {
+    let net = Net::default();
+    let mut nodes = (0..3).map(|_| Node::create()).collect::<Vec<_>>();
+    form_group_with(&net, &mut nodes, config(), init_with(quorum_auto())).await;
+    let data = (0..3)
+        .map(|_| Arc::new(DataPlane::default()))
+        .collect::<Vec<_>>();
+    for plane in &data {
+        plane.set(BASE, 10, 3);
+    }
+    let (release_0, mut started_0) = data[0].hold();
+    let (release_1, mut started_1) = data[1].hold();
+    for (node, plane) in nodes.iter().zip(&data) {
+        attach(node.plane(), plane);
+    }
+    let wait = std::time::Duration::from_secs(15);
+    tokio::time::timeout(wait, started_0.recv())
+        .await
+        .expect("node 0 drains in its first term")
+        .unwrap();
+    nodes[0]
+        .plane()
+        .transfer_leadership(nodes[1].id())
+        .await
+        .unwrap();
+    tokio::time::timeout(wait, started_1.recv())
+        .await
+        .expect("node 1 drains in its term")
+        .unwrap();
+    nodes[1]
+        .plane()
+        .transfer_leadership(nodes[0].id())
+        .await
+        .unwrap();
+    eventually("node 0 leads again", || nodes[0].plane().is_leader()).await;
+    release_0.add_permits(2);
+
+    eventually("node 0 is designated and admits", || {
+        nodes[0]
+            .plane()
+            .applied()
+            .designation
+            .is_some_and(|designation| designation.node_id == nodes[0].id())
+            && nodes[0].check().is_ok()
+    })
+    .await;
+    let applied = nodes[0].plane().applied();
+    let term = applied.designation_log_id.unwrap().term;
+    let designation = applied.designation.unwrap();
+    assert_eq!(designation.epoch.get(), BASE + term);
+    let sealed = nodes
+        .iter()
+        .map(|node| {
+            (
+                node.id(),
+                ControlReportDigestInputV1 {
+                    vote_term: term,
+                    leadership_epoch: BASE,
+                    transaction_sequence: 10,
+                    history_incarnation: 1,
+                    history_hash: [3; 32],
+                    prepared_cutover: None,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        designation.reports_digest,
+        control_reports_digest_v1(&sealed),
+        "the digest names reports sealed for the designation's own term"
+    );
+    release_1.add_permits(1);
+    for node in &mut nodes {
+        node.stop(&net).await;
+    }
 }

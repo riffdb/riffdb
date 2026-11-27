@@ -2358,6 +2358,7 @@ dependencies = [
  "prost",
  "riffdb-commit",
  "riffdb-proto",
+ "riffdb-replication",
  "riffdb-storage-api",
  "riffdb-storage-redb",
  "riffdb-types",

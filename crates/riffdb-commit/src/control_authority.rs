@@ -151,6 +151,9 @@ pub struct AdmissionAuthorityCell {
     epoch: AtomicU64,
     deadline: AtomicU64,
     writer_claimed: AtomicBool,
+    /// Every `open` by the writer, for tests that prove a cell stayed shut.
+    #[cfg(feature = "test-fixtures")]
+    opens: AtomicU64,
 }
 
 impl AdmissionAuthorityCell {
@@ -161,7 +164,16 @@ impl AdmissionAuthorityCell {
             epoch: AtomicU64::new(0),
             deadline: AtomicU64::new(0),
             writer_claimed: AtomicBool::new(false),
+            #[cfg(feature = "test-fixtures")]
+            opens: AtomicU64::new(0),
         }
+    }
+
+    /// How many times the writer opened or extended the cell. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn opens(&self) -> u64 {
+        self.opens.load(Ordering::SeqCst)
     }
 
     /// Claims the cell's only writer, once. Every later claim is refused.
@@ -243,6 +255,8 @@ impl AuthorityWriter {
     /// loading the deadline holds that epoch's deadline.
     pub fn open(&self, epoch: LeadershipEpochV1, deadline: AuthorityInstant) {
         let cell = &self.cell;
+        #[cfg(feature = "test-fixtures")]
+        cell.opens.fetch_add(1, Ordering::SeqCst);
         // Only this writer stores, so its own load is current.
         if cell.epoch.load(Ordering::SeqCst) != epoch.get() {
             cell.store_epoch(0);
