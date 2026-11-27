@@ -338,7 +338,12 @@ are not part of the `v0.2.5` artifacts.
   open. `StreamChangelog` no longer negotiates a catalog version: the
   `max_catalog_version` (14) and `negotiated_catalog_version` (7) fields are
   reserved, and a peer offering any catalog other than V3 receives
-  `UNSUPPORTED_CATALOG`. See `docs/upgrade-removal.md`.
+  `UNSUPPORTED_CATALOG`. `riffdb storage upgrade` (with and without
+  `--online`), `riffdb server upgrade-check` and `riffdbd --convert-storage`
+  are removed; `cargo riffdb upgrade` only replaces the binaries, verifies
+  authenticated health, and restores the previous binaries and reports the
+  refusal when the new daemon refuses the store. See
+  `docs/upgrade-removal.md`.
 
 ## Product Binaries
 

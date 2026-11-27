@@ -54,38 +54,22 @@ To move to 0.3.0 from an earlier release:
 3. Start 0.3.0; it creates a new database.
 4. Redeploy the application.
 
-`cargo riffdb upgrade` does not carry a store across this change: the new
-daemon refuses the earlier store, fails readiness, and the upgrade rolls back
-to the previous binaries as described below.
+No command converts or upgrades a store before 1.0.0, and the conversion and
+upgrade commands of earlier builds do not exist in this release.
+`riffdb storage preflight` reports, without
+opening the database, whether this binary would initialize or open a path,
+or names the refusal it would give.
 
-The sections below describe tools of earlier releases that remain in this
-build until their removal. None of them lets 0.3.0 open an earlier store.
-### Pre-Upgrade Preflight (`riffdb server upgrade-check`)
+### Binary Replacement (`cargo riffdb upgrade`)
 
-Before replacing binaries, inspect the candidate release's exact upgrade strategy against
-the configured `.redb` paths and live server health:
-
-```bash
-riffdb --config ~/.config/riffdb/client.toml server upgrade-check \
-  --candidate-cli ./target/release/riffdb \
-  --database-path /absolute/path/to/riffdb.redb
-```
-
-Use `--offline` when `riffdbd` is already stopped. `server upgrade-check` reports one of:
-
-- `already_current` or `compatible_restart`: safe for immediate binary replacement and
-  sub-second in-place restart.
-- `online_epoch_upgrade`: stage the new format epoch online with `riffdb storage upgrade --online`
-  or automatically through `cargo riffdb upgrade`.
-- `offline_in_place` or `export_reimport_only`: follow the explicit stopped-service
-  backup or export/reimport procedure below.
-
-### One-Command Source Convenience Upgrade (`cargo riffdb upgrade`)
-
-For `--user`, `--system`, or `--config-root` installations, `cargo riffdb upgrade` runs
-`server upgrade-check` with the candidate CLI, executes `storage upgrade --online` automatically
-when an online epoch transition is required, atomically installs `riffdbd`, `riffdb`, and
-`riffdb-mcp`, restarts the daemon, and verifies post-start authenticated `server health`:
+For `--user`, `--system`, or `--config-root` installations, `cargo riffdb upgrade`
+replaces `riffdbd`, `riffdb`, and `riffdb-mcp` and verifies the new daemon's
+post-start authenticated `server health` with the installation's `client.toml`.
+It has no storage step. When the new daemon refuses the store (a store written
+by another release fails readiness with `RDB-FORMAT-0101 unsupported_format`)
+or does not pass authenticated health, the script restores the previous
+binaries, restarts the previous daemon when one was running, exits non-zero,
+and reports the refusal:
 
 ```bash
 verified_bin_dir="$PWD/target/release"
@@ -97,118 +81,28 @@ cargo riffdb upgrade --user --from-binaries "$verified_bin_dir"
 cargo riffdb upgrade --system --from-binaries "$verified_bin_dir"
 ```
 
-Close any client-spawned `riffdb-mcp` stdio bridges so newly spawned bridges pick up the
-upgraded binary. In `--config-root` mode, `scripts/release-source-upgrade` stages candidate
-binaries before stopping the live daemon and waits up to `RIFFDB_UPGRADE_STOP_TIMEOUT_SECS`
-(default `60` seconds) for clean shutdown; if the predecessor does not stop in time or the
-restarted daemon fails readiness, the script rolls back the previous binaries automatically.
+Without `--no-restart` the command requires `client.toml` and refuses before
+changing anything when it is missing, since it cannot verify health without
+it. Close any client-spawned `riffdb-mcp` stdio bridges so newly spawned
+bridges pick up the new binary. In `--config-root` mode,
+`scripts/release-source-upgrade` stages candidate binaries before stopping the
+live daemon and waits up to `RIFFDB_UPGRADE_STOP_TIMEOUT_SECS` (default `60`
+seconds) for clean shutdown; if the predecessor does not stop in time, or the
+new daemon fails readiness or authenticated health, the script rolls back the
+previous binaries automatically.
 
 After a rollback the script exits non-zero and leaves at most one `riffdbd` running, from the
 restored binaries. The predecessor is only ever sent `SIGTERM`. If it misses the stop timeout,
 the script waits one more stop timeout: a predecessor that exits in that window is restarted,
 and one that is still alive is reported as still running (it has received `SIGTERM`, so check
 it before retrying). If the PID in `riffdbd.pid` stops being `riffdbd` for this `server.toml`
-during the upgrade, that process is not signalled and the predecessor is restarted. An upgraded
+during the upgrade, that process is not signalled and the predecessor is restarted. A new
 daemon that does not report readiness within `RIFFDB_UPGRADE_READY_TIMEOUT_SECS` (default `30`
 seconds) is stopped, with `SIGKILL` if it ignores `SIGTERM`, before the predecessor is
 restarted; a restarted predecessor that is slow to report readiness is left running. If the
 predecessor cannot be restarted, the script removes `riffdbd.pid` and reports that `riffdbd` is
 not running. Both timeout variables must be whole seconds from `1` to `99999` without leading
 zeros; any other set value, including an empty one, is rejected before anything is changed.
-
-### Single-Node Online Epoch Upgrade (`riffdb storage upgrade --online`)
-
-When moving across a physical storage epoch on a single node without `cargo riffdb upgrade`,
-stage the successor store online against the live primary:
-
-```bash
-riffdb --config /etc/riffdb/client.toml storage upgrade --online \
-  --database-path /var/lib/riffdb/data/default.redb \
-  --candidate-binary /path/to/candidate/riffdbd \
-  --server-config /etc/riffdb/server.toml \
-  --predecessor-pid "$(pidof riffdbd)"
-```
-
-`storage upgrade --online` mints a short-lived replication capability, registers a loopback
-candidate follower, streams `Changelog V3` bootstrap and live delta catch-up into a private
-sibling directory while foreground writes continue, fences the predecessor at cutover,
-drains the final delta sequence (`RPO = 0`), promotes the successor store, stops the
-predecessor cleanly when `--predecessor-pid` is provided, retains predecessor artifacts in
-`predecessor-retained/`, and swaps the promoted store into `--database-path`.
-The swap uses storage's checked file inventory for both stores, including
-sealed journal generations and spare or interrupted journal workspaces. If a
-rerun follows a crash mid-swap or after promotion, `storage upgrade --online`
-verifies the predecessor is stopped (failing closed if the database ownership
-lock is still contended), resumes the persisted swap journal or `promoted_stopped`
-stage, and restores the original file UID/GID on Unix.
-
-`--predecessor-pid` is signalled only after the CLI proves the PID is a
-`riffdbd` process whose configuration file is the same file as
-`--server-config`. On Linux the CLI reads `/proc/<pid>/cmdline` for `--config`
-and, when the daemon was started without `--config`, `/proc/<pid>/environ` for
-`RIFFDB_CONFIG`. Any other live process is left untouched and the command
-fails with `predecessor_identity_unverified`; so does a daemon whose
-environment the CLI is not permitted to read (for example when it runs as
-another user). On `predecessor_identity_unverified`, nothing was signalled and
-no file was moved: stop the daemon yourself (or run the CLI as a user allowed
-to inspect it), then rerun the same command. Outside Linux the CLI
-reads the command line from `ps`, so the daemon is verified only when it was
-started with an absolute `--config` path containing no whitespace, and a
-`RIFFDB_BACKUP_ROOT` override in its environment cannot be seen: pass the same
-`RIFFDB_BACKUP_ROOT` to the CLI yourself. A PID that has already exited counts as stopped. Stopping the named PID or unit is never taken as proof that
-the database is free: immediately before every swap, first run or resumed, the
-CLI probes the database file, the retained predecessor file, and the backup
-root's `.maintenance/owner.lock`. If a live process still holds one of them (for
-example a supervisor restarted `riffdbd`, or the PID file was stale) the command
-fails with `predecessor_still_running` and moves no file. Stop the running
-daemon, or pass its current PID, and rerun the same command.
-
-The backup root is resolved the way `riffdbd` resolves it: `RIFFDB_BACKUP_ROOT`
-(absolute) in the command's environment overrides the backup root in
-`--server-config`. If the daemon was started with `RIFFDB_BACKUP_ROOT` or
-`--backup-root`, run `storage upgrade --online` with the same
-`RIFFDB_BACKUP_ROOT`; when the CLI can see that the daemon named by
-`--predecessor-pid` uses a different root it fails with
-`predecessor_backup_root_mismatch` before staging, fencing, or signalling
-anything. `--predecessor-systemd` applies the same identity and backup-root
-checks to the unit's main PID before stopping the unit. On Linux, if the
-daemon's environment cannot be read, an override cannot be ruled out and the
-command fails with `predecessor_identity_unverified` without signalling it;
-stop the daemon yourself and rerun. The CLI holds that root's `.maintenance/owner.lock` until the last
-file of the swap has been moved, so a daemon started during the swap refuses to
-open the store. If neither an `owner.lock` nor the database file can be found to
-probe, the command fails with `predecessor_lock_probe_failed` instead of
-swapping; check `--database-path` and the backup root.
-
-#### Recovering from `corrupt_swap_journal`
-
-The swap records its progress in `swap-journal.json` inside the stage directory
-`.riffdb-online-upgrade-<database-file>-<id>/` beside the database. If that
-journal is unreadable, a rerun fails with `corrupt_swap_journal`, prints the
-journal path, and moves nothing. Only a journal in a stage directory of the
-database being upgraded blocks it; other databases in the same directory are
-unaffected. The swap never deletes a store file: it first moves every
-predecessor file (the database file, then its sidecars) into
-`<stage>/predecessor-retained/`, and only then moves the successor files from
-`<stage>/data/` to the database directory. To finish by hand:
-
-1. Keep `riffdbd` stopped for this database and copy the database directory,
-   including the stage directory, somewhere safe.
-2. Find how far the swap got, using the database file name (for example
-   `default.redb`):
-   - `predecessor-retained/default.redb` is absent: nothing moved. Go to step 4,
-     then rerun `storage upgrade --online` with the same arguments.
-   - `predecessor-retained/default.redb` and `data/default.redb` both exist: the
-     database directory holds only predecessor files. Move the remaining
-     `default.redb.*` sidecars into `predecessor-retained/`, then move every
-     `default.redb*` file from `data/` into the database directory.
-   - `predecessor-retained/default.redb` exists and `data/default.redb` does
-     not: the database directory holds only successor files. Move the remaining
-     `default.redb.*` files from `data/` into the database directory.
-3. Restore the daemon user's ownership on the moved files.
-4. Rename the unreadable journal out of the way (for example to
-   `swap-journal.json.corrupt`), then start the candidate `riffdbd`, or rerun
-   the upgrade if step 2 said so.
 
 ### Multi-Node HA Same-Format Rolling Restart (`riffdb follower switchover`)
 
@@ -219,7 +113,8 @@ continuation tokens remain uninterrupted. A release that changes the durable
 format refuses every earlier store, so it cannot be rolled through a running
 cluster; create new databases as described above.
 
-1. Run `riffdb server upgrade-check` against each node's `.redb` path with the candidate CLI.
+1. Run `riffdb storage preflight` with the candidate CLI against each stopped
+   node's `.redb` path, or rely on the daemon's own refusal at start.
 2. Restart each follower pod or daemon on the new binary one at a time. Each
    follower opens its unchanged store, its markers untouched, and streams
    catalog V3 from the existing primary.
@@ -276,45 +171,7 @@ only catalog V3 stores, which hold no V1 saga row or `.sagalog`; a store that
 does was not created by this release. Keep the earlier binary for the old data
 and create a new database as described above.
 
-### Offline Backup-Bound Upgrade Procedure
-
-When `riffdb storage preflight` or `riffdb server upgrade-check` reports `offline_in_place`:
-
-1. Read `release/RELEASE_NOTES.md` and `docs/compatibility.md`.
-2. Run `./scripts/ci-all`, `./scripts/demo --assert`, and
-   `./scripts/release-poc --verify` at the exact source revision.
-3. Quiesce application writes, close client-spawned MCP bridges, and stop the
-   optional MCP socket and instances when installed. Keep only the
-   administrative path needed for backup available.
-4. Create an offline backup and poll its caller-stable operation ID to a
-   terminal success. Do not readmit application traffic after the backup.
-5. Stop `riffdbd` with SIGTERM and confirm a clean unit exit.
-6. Preserve the old binaries, key documents, release bundle, SBOM, and
-   checksums outside the database and backup roots.
-7. Install all three binaries from one verified bundle.
-8. With `riffdbd` still stopped, inspect the new binary's source-free decision:
-
-   ```bash
-   riffdb storage preflight --database-path /absolute/path/to/riffdb.redb
-   ```
-
-   If it reports `upgrade_required`, run only the printed action with the exact
-   verified backup from step 4:
-
-   ```bash
-   riffdb storage upgrade \
-     --database-path /absolute/path/to/riffdb.redb \
-     --backup /absolute/path/to/verified-backup
-   ```
-
-   Keep the database closed throughout. A backup mismatch refuses before an
-   upgrade receipt or format marker is created. Interrupted admitted upgrades
-   are retried with the same database and backup; do not delete or edit the
-   sibling `.riffdb-format-upgrade-v1` receipt.
-9. Start `riffdbd` and require the complete startup validation and authenticated
-   health result before admitting application traffic.
-10. Re-run the budget smoke, inspect projection/outbox derived health, and only
-    then restart MCP bridges and application clients.
+### Binary Replacement Hygiene
 
 For the optional system bridge, stop activation before draining instances:
 
@@ -325,12 +182,12 @@ sudo systemctl stop 'riffdb-mcp@*.service'
 
 Restart the socket only after authenticated database health succeeds.
 
-Do not rotate digest keys in the same maintenance window as a binary or storage
-upgrade. A retired key must remain in the readable list until no authoritative
+Do not rotate digest keys in the same maintenance window as a binary
+replacement. A retired key must remain in the readable list until no authoritative
 or idempotency record needs it.
 
-Downgrade is unsupported. Restoring a pre-upgrade backup is a destructive
-history rewind, not a downgrade mechanism. It invalidates the destroyed suffix
+Downgrade is unsupported. Restoring an earlier backup of the same release is a
+destructive history rewind, not a downgrade mechanism. It invalidates the destroyed suffix
 even though `DatabaseId` is preserved.
 
 ## Removal

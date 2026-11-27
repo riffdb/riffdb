@@ -531,25 +531,6 @@ pub async fn run() -> ExitCode {
             &mut io::stderr().lock(),
         );
     }
-    if let TopLevel::Server {
-        command:
-            ServerCommand::UpgradeCheck {
-                database_paths,
-                candidate_cli,
-                offline: true,
-            },
-    } = &cli.command
-    {
-        return crate::online_format_upgrade::server_upgrade_check_offline(
-            database_paths,
-            candidate_cli.as_ref(),
-        )
-        .emit(
-            cli.output.unwrap_or(OutputMode::Human),
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        );
-    }
     if matches!(cli.command, TopLevel::Lsp) {
         return crate::lsp::run_stdio();
     }
@@ -2278,35 +2259,6 @@ async fn dispatch(
         TopLevel::Storage {
             command: StorageCommand::Scrub,
         } => storage_scrub_command(config, environment).await,
-        TopLevel::Storage {
-            command:
-                StorageCommand::Upgrade {
-                    database_path,
-                    online: true,
-                    candidate_binary,
-                    server_config,
-                    predecessor_pid,
-                    predecessor_systemd,
-                    leadership_epoch,
-                    max_cutover_lag,
-                    ..
-                },
-        } => {
-            crate::online_format_upgrade::online_storage_upgrade(
-                crate::online_format_upgrade::OnlineStorageUpgradeArgs {
-                    database_path,
-                    candidate_binary,
-                    server_config,
-                    predecessor_pid,
-                    predecessor_systemd,
-                    leadership_epoch,
-                    max_cutover_lag,
-                },
-                config,
-                environment,
-            )
-            .await
-        }
         TopLevel::Storage { command } => storage_command(command),
         TopLevel::Retention { command } => retention_command(command),
         TopLevel::Demo { command } => demo_command(command, config, environment),
@@ -15118,20 +15070,6 @@ async fn server_command(
 ) -> Terminal {
     match command {
         ServerCommand::Health => {}
-        ServerCommand::UpgradeCheck {
-            database_paths,
-            candidate_cli,
-            offline,
-        } => {
-            return crate::online_format_upgrade::server_upgrade_check(
-                &database_paths,
-                candidate_cli.as_ref(),
-                offline,
-                config,
-                environment,
-            )
-            .await;
-        }
     }
     let (metadata, authenticated) = match normal_credential(config, environment) {
         Ok(credential) => (credential.metadata, true),
@@ -16440,9 +16378,6 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Server {
             command: ServerCommand::Health,
         } => CommandIdentity::ServerHealth,
-        TopLevel::Server {
-            command: ServerCommand::UpgradeCheck { .. },
-        } => CommandIdentity::ServerUpgradeCheck,
         TopLevel::Backup {
             command: BackupCommand::Create { .. },
         } => CommandIdentity::BackupCreate,
@@ -16488,9 +16423,6 @@ const fn command_identity(command: &TopLevel) -> CommandIdentity {
         TopLevel::Storage {
             command: StorageCommand::Preflight { .. },
         } => CommandIdentity::StoragePreflight,
-        TopLevel::Storage {
-            command: StorageCommand::Upgrade { .. },
-        } => CommandIdentity::StorageUpgrade,
         TopLevel::Storage {
             command: StorageCommand::Compact { .. },
         } => CommandIdentity::StorageCompact,
@@ -16637,67 +16569,6 @@ fn storage_command(command: StorageCommand) -> Terminal {
                 ),
             }
         }
-        StorageCommand::Upgrade {
-            database_path,
-            backup,
-            online,
-            ..
-        } => {
-            let identity = CommandIdentity::StorageUpgrade;
-            if online {
-                return invalid_input(identity);
-            }
-            let Some(backup) = backup else {
-                return invalid_input(identity);
-            };
-            if validate_path(&database_path).is_err() || validate_path(&backup).is_err() {
-                return local_error(identity, "path_invalid", "an input path is invalid");
-            }
-            match riffdb_storage_redb::RedbDurableFormatUpgrade::bind(
-                Path::new(&database_path),
-                Path::new(&backup),
-            )
-            .run()
-            {
-                Ok(result) => success(
-                    identity,
-                    "complete",
-                    &StorageFormatUpgradeView::from(result),
-                ),
-                Err(error) => {
-                    let recovery_action = match &error {
-                        riffdb_storage_redb::RedbDurableFormatUpgradeError::BackupInvalid(_)
-                        | riffdb_storage_redb::RedbDurableFormatUpgradeError::BackupDoesNotMatchSource(_) => {
-                            "create a verified offline backup with the source release, keep the database closed, and retry"
-                        }
-                        riffdb_storage_redb::RedbDurableFormatUpgradeError::ReceiptInvalid => {
-                            "preserve the database, backup, and receipt and run the matching source binary"
-                        }
-                        riffdb_storage_redb::RedbDurableFormatUpgradeError::Preflight(_)
-                        | riffdb_storage_redb::RedbDurableFormatUpgradeError::UnsupportedAction => {
-                            "run riffdb storage preflight and follow its exact safe action"
-                        }
-                        riffdb_storage_redb::RedbDurableFormatUpgradeError::InsufficientSpace => {
-                            "provision sufficient space on the source filesystem, leave the database closed, and retry the same command with the same verified backup"
-                        }
-                        riffdb_storage_redb::RedbDurableFormatUpgradeError::Storage(_)
-                        | riffdb_storage_redb::RedbDurableFormatUpgradeError::Unavailable => {
-                            "leave the database closed and retry the same command with the same verified backup"
-                        }
-                    };
-                    local_error_with(
-                        identity,
-                        &StorageFormatFailureView {
-                            reason: error.to_string(),
-                            recovery_action,
-                        },
-                        "durable_format_upgrade_failed",
-                        "durable-format upgrade failed closed",
-                        2,
-                    )
-                }
-            }
-        }
         StorageCommand::Compact { database_path } => {
             let identity = CommandIdentity::StorageCompact;
             if validate_path(&database_path).is_err() {
@@ -16796,146 +16667,8 @@ impl StorageFormatPreflightView {
                 one_way: false,
                 next_command: "start riffdbd",
             },
-            riffdb_storage_redb::RedbDurableFormatPreflight::OnlineCompatibleAdvance {
-                current,
-                target,
-            } => Self {
-                status: "compatible",
-                current: Some(current.identity().into()),
-                binary: target.identity().into(),
-                action: "online_compatible_advance",
-                backup_required: false,
-                free_space_source_multiples: 0,
-                downtime_required: false,
-                one_way: true,
-                next_command: "restart riffdbd",
-            },
-            riffdb_storage_redb::RedbDurableFormatPreflight::OfflineUpgradeRequired {
-                current,
-                binary,
-                action,
-            } => match action {
-                riffdb_storage_redb::DurableFormatAction::OnlineEpochUpgrade {
-                    backup_required,
-                    downtime_required,
-                    next_command,
-                } => Self {
-                    status: "online_upgrade_required",
-                    current: Some(current.into()),
-                    binary: binary.into(),
-                    action: "online_epoch_upgrade",
-                    backup_required,
-                    free_space_source_multiples: 1,
-                    downtime_required,
-                    one_way: true,
-                    next_command: next_command.render(),
-                },
-                riffdb_storage_redb::DurableFormatAction::OfflineInPlace {
-                    backup_required,
-                    free_space_source_multiples,
-                    downtime_required,
-                    one_way,
-                    next_command,
-                } => Self {
-                    status: "upgrade_required",
-                    current: Some(current.into()),
-                    binary: binary.into(),
-                    action: "offline_in_place",
-                    backup_required,
-                    free_space_source_multiples,
-                    downtime_required,
-                    one_way,
-                    next_command: next_command.render(),
-                },
-                riffdb_storage_redb::DurableFormatAction::ExportReimportOnly {
-                    backup_required,
-                    downtime_required,
-                    next_command,
-                } => Self {
-                    status: "export_reimport_required",
-                    current: Some(current.into()),
-                    binary: binary.into(),
-                    action: "export_reimport_only",
-                    backup_required,
-                    free_space_source_multiples: 0,
-                    downtime_required,
-                    one_way: true,
-                    next_command: next_command.render(),
-                },
-                riffdb_storage_redb::DurableFormatAction::OpenCurrent
-                | riffdb_storage_redb::DurableFormatAction::OnlineCompatibleAdvance => Self {
-                    status: "invalid",
-                    current: Some(current.into()),
-                    binary: binary.into(),
-                    action: "invalid",
-                    backup_required: false,
-                    free_space_source_multiples: 0,
-                    downtime_required: false,
-                    one_way: false,
-                    next_command: "run the matching RiffDB binary",
-                },
-            },
         }
     }
-}
-
-#[derive(Serialize)]
-struct StorageFormatUpgradeView {
-    disposition: &'static str,
-    phase: Option<&'static str>,
-    source: Option<StorageFormatIdentityView>,
-    target: Option<StorageFormatIdentityView>,
-    database_id: Option<String>,
-    backup_manifest_checksum: Option<String>,
-    compatibility_fixture_digest: Option<String>,
-    downgrade_supported: bool,
-}
-
-impl From<riffdb_storage_redb::RedbDurableFormatUpgradeResult> for StorageFormatUpgradeView {
-    fn from(result: riffdb_storage_redb::RedbDurableFormatUpgradeResult) -> Self {
-        let disposition = match result.disposition() {
-            riffdb_storage_redb::RedbDurableFormatUpgradeDisposition::AlreadyCurrent => {
-                "already_current"
-            }
-            riffdb_storage_redb::RedbDurableFormatUpgradeDisposition::Upgraded => "upgraded",
-            riffdb_storage_redb::RedbDurableFormatUpgradeDisposition::Reconciled => "reconciled",
-        };
-        let Some(receipt) = result.receipt() else {
-            return Self {
-                disposition,
-                phase: None,
-                source: None,
-                target: None,
-                database_id: None,
-                backup_manifest_checksum: None,
-                compatibility_fixture_digest: None,
-                downgrade_supported: false,
-            };
-        };
-        let phase = match receipt.phase() {
-            riffdb_storage_redb::RedbDurableFormatUpgradePhase::Accepted => "accepted",
-            riffdb_storage_redb::RedbDurableFormatUpgradePhase::Migrated => "migrated",
-            riffdb_storage_redb::RedbDurableFormatUpgradePhase::Complete => "complete",
-        };
-        Self {
-            disposition,
-            phase: Some(phase),
-            source: Some(receipt.source().into()),
-            target: Some(receipt.target().into()),
-            database_id: Some(receipt.database_id().to_string()),
-            backup_manifest_checksum: Some(hex(receipt.backup_manifest_checksum().as_bytes())),
-            compatibility_fixture_digest: Some(hex(receipt
-                .compatibility_fixture_digest()
-                .as_bytes())),
-            downgrade_supported: false,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct StorageFormatFailureView {
-    reason: String,
-    recovery_action: &'static str,
 }
 
 #[derive(Serialize)]

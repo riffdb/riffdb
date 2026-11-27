@@ -109,7 +109,6 @@ pub use promotion_retirement_fixtures::{
 };
 mod follower_lifecycle;
 mod format_preflight;
-mod format_upgrade;
 mod gate;
 mod history_stub;
 mod hooks;
@@ -421,11 +420,6 @@ pub use fixtures::{
 pub use format_preflight::{
     RedbDurableFormatPreflight, RedbDurableFormatPreflightError, durable_format_fence_marker_path,
     durable_format_marker_path, preflight_durable_format_path,
-};
-pub use format_upgrade::{
-    RedbDurableFormatUpgrade, RedbDurableFormatUpgradeDisposition, RedbDurableFormatUpgradeError,
-    RedbDurableFormatUpgradePhase, RedbDurableFormatUpgradeReceipt, RedbDurableFormatUpgradeResult,
-    durable_format_upgrade_receipt_path, durable_store_file_suffixes,
 };
 #[doc(hidden)]
 #[cfg(feature = "test-fixtures")]

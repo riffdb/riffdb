@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 # req: AFC-014
+# `cargo riffdb upgrade`: replace the installed binaries and verify the new
+# daemon's authenticated health. Before 1.0 there is no storage step
+# (ADR-0399 decision 7): a new daemon refuses a store written by another
+# release with RDB-FORMAT-0101, and this script then restores the previous
+# binaries, restarts the previous daemon and reports the refusal.
 set -euo pipefail
 export LC_ALL=C
 umask 077
@@ -120,43 +125,8 @@ case "$scope" in
 esac
 
 [[ -f "$server_toml" ]] || fail "server configuration not found: $server_toml"
-
-mapfile -t db_paths < <(python3 - "$server_toml" <<'PY'
-import pathlib, sys, tomllib
-
-cfg_path = pathlib.Path(sys.argv[1]).resolve()
-base = cfg_path.parent
-with cfg_path.open("rb") as fh:
-    doc = tomllib.load(fh)
-
-paths = []
-server = doc.get("server") or {}
-if isinstance(server.get("database"), str):
-    p = pathlib.Path(server["database"])
-    paths.append(str(p if p.is_absolute() else (base / p)))
-
-dbs = doc.get("databases") or {}
-if isinstance(dbs, dict):
-    for entry in dbs.values():
-        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-            p = pathlib.Path(entry["path"])
-            paths.append(str(p if p.is_absolute() else (base / p)))
-
-for item in paths:
-    print(item)
-PY
-)
-
-((${#db_paths[@]} >= 1)) || fail "no database paths configured in $server_toml"
-
-db_args=()
-for p in "${db_paths[@]}"; do
-    db_args+=(--database-path "$p")
-done
-
-client_args=()
-if [[ -f "$client_toml" ]]; then
-    client_args+=(--config "$client_toml")
+if ((no_restart == 0)); then
+    [[ -f "$client_toml" ]] || fail "authenticated health verification requires $client_toml; nothing was changed"
 fi
 
 # Seconds from an environment override, else the default when the variable is
@@ -266,65 +236,6 @@ elif [[ "$scope" == "system" ]] && command -v systemctl >/dev/null 2>&1; then
         live_running=1
     fi
 fi
-
-check_args=(--output json)
-if ((live_running == 1)) && [[ -f "$client_toml" ]]; then
-    check_args+=("${client_args[@]}" server upgrade-check "${db_args[@]}")
-else
-    check_args+=(server upgrade-check --offline "${db_args[@]}")
-fi
-
-check_cmd=("$candidate_dir/riffdb")
-if [[ "$scope" == "system" ]]; then
-    check_cmd=(sudo "$candidate_dir/riffdb")
-fi
-if ! check_json="$("${check_cmd[@]}" "${check_args[@]}")"; then
-    printf '%s\n' "$check_json" >&2
-    fail "candidate upgrade-check failed closed; existing installation was not modified"
-fi
-
-strategy="$(jq -r '.result.strategy // empty' <<<"$check_json")"
-[[ -n "$strategy" ]] || fail "upgrade-check returned no strategy"
-
-case "$strategy" in
-    already_current|compatible_restart)
-        ;;
-    online_epoch_upgrade)
-        ((live_running == 1)) || fail "online_epoch_upgrade requires the predecessor riffdbd to be running"
-        [[ -f "$client_toml" ]] || fail "online_epoch_upgrade requires $client_toml for replication authority"
-        ((${#db_paths[@]} == 1)) || fail "online_epoch_upgrade currently requires a single-database server.toml"
-        online_args=(
-            --output json
-            "${client_args[@]}"
-            storage upgrade --online
-            --database-path "${db_paths[0]}"
-            --candidate-binary "$candidate_dir/riffdbd"
-            --server-config "$server_toml"
-        )
-        case "$scope" in
-            config_root)
-                [[ -n "$running_pid" ]] || fail "online_epoch_upgrade requires a live predecessor PID in $pid_file"
-                online_args+=(--predecessor-pid "$running_pid")
-                "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
-                ;;
-            user)
-                online_args+=(--predecessor-systemd user)
-                "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
-                ;;
-            system)
-                online_args+=(--predecessor-systemd system)
-                sudo "$candidate_dir/riffdb" "${online_args[@]}" >/dev/null
-                ;;
-        esac
-        live_running=0
-        ;;
-    offline_in_place|export_reimport_only)
-        fail "upgrade-check reported strategy '$strategy'; follow the explicit offline procedure"
-        ;;
-    *)
-        fail "unrecognized upgrade-check strategy: $strategy"
-        ;;
-esac
 
 fsync_path() {
     local target="$1"
@@ -481,6 +392,14 @@ stop_pid_gracefully() {
     return 1
 }
 
+# The refusal the candidate printed after OFFSET bytes of its stderr log.
+format_refusal_since() {
+    local stderr_log="$1"
+    local offset="$2"
+    [[ -f "$stderr_log" ]] || return 0
+    tail -c "+$((offset + 1))" "$stderr_log" 2>/dev/null | grep -m 1 'RDB-FORMAT-0101' || true
+}
+
 # Starts "$bin_dir/riffdbd" and waits for its readiness line. MODE is `candidate`
 # or `predecessor`. Returns 0 when ready and 1 when the process is not running
 # afterwards. A candidate that is not ready in time is stopped (SIGTERM, then
@@ -494,6 +413,10 @@ start_config_root_daemon() {
     local start_offset=0
     if [[ -f "$stdout_log" ]]; then
         start_offset="$(wc -c <"$stdout_log" | tr -d '[:space:]')"
+    fi
+    started_stderr_offset=0
+    if [[ -f "$stderr_log" ]]; then
+        started_stderr_offset="$(wc -c <"$stderr_log" | tr -d '[:space:]')"
     fi
     "$bin_dir/riffdbd" --config "$server_toml" </dev/null >>"$stdout_log" 2>>"$stderr_log" &
     local new_pid=$!
@@ -561,6 +484,7 @@ restart_predecessor_after_rollback() {
 }
 
 started_pid=""
+started_stderr_offset=0
 if [[ "$scope" == "config_root" ]]; then
     mkdir -p -- "$bin_dir"
     was_running="$live_running"
@@ -590,15 +514,19 @@ if [[ "$scope" == "config_root" ]]; then
     fi
     if ((no_restart == 0)); then
         if ! start_config_root_daemon candidate; then
+            refusal="$(format_refusal_since "$cfg_dir/riffdbd.stderr.log" "$started_stderr_offset")"
+            reason="upgraded riffdbd failed readiness"
+            if [[ -n "$refusal" ]]; then
+                reason="upgraded riffdbd refused the store: $refusal"
+            fi
             rollback_binaries_in "$bin_dir" 0
             if ((was_running == 1)); then
-                restart_predecessor_after_rollback "upgraded riffdbd failed readiness"
+                restart_predecessor_after_rollback "$reason"
             fi
             rm -f -- "$pid_file"
-            fail "restarted riffdbd failed readiness; rolled back binaries"
+            fail "$reason; rolled back binaries"
         fi
     fi
-    cleanup_staged_binaries "$bin_dir" 0
 elif [[ "$scope" == "user" ]]; then
     mkdir -p -- "$bin_dir"
     install_binaries_into "$bin_dir" 0 || fail "failed to install candidate binaries; previous binaries preserved"
@@ -609,7 +537,6 @@ elif [[ "$scope" == "user" ]]; then
             fail "user riffdbd.service restart failed; rolled back binaries"
         fi
     fi
-    cleanup_staged_binaries "$bin_dir" 0
 elif [[ "$scope" == "system" ]]; then
     install_binaries_into "$bin_dir" 1 || fail "failed to install candidate binaries; previous binaries preserved"
     if ((no_restart == 0)); then
@@ -619,10 +546,9 @@ elif [[ "$scope" == "system" ]]; then
             fail "system riffdbd.service restart failed; rolled back binaries"
         fi
     fi
-    cleanup_staged_binaries "$bin_dir" 1
 fi
 
-if ((no_restart == 0)) && [[ -f "$client_toml" ]]; then
+if ((no_restart == 0)); then
     health_cmd=("$bin_dir/riffdb")
     if [[ "$scope" == "system" ]]; then
         health_cmd=(sudo "$bin_dir/riffdb")
@@ -636,7 +562,38 @@ if ((no_restart == 0)) && [[ -f "$client_toml" ]]; then
         fi
         sleep 0.05
     done
-    ((health_ok == 1)) || fail "post-upgrade authenticated server health check failed"
+    if ((health_ok == 0)); then
+        # The new daemon started but did not pass authenticated health, which
+        # is how a refused store looks under a service manager.
+        reason="post-upgrade authenticated server health check failed (a store written by another release is refused with RDB-FORMAT-0101; keep the earlier binary for it and create a new database)"
+        case "$scope" in
+            config_root)
+                if [[ -n "$started_pid" ]] && pid_is_live "$started_pid"; then
+                    stop_pid_gracefully "$started_pid" || true
+                fi
+                rollback_binaries_in "$bin_dir" 0
+                if ((was_running == 1)); then
+                    restart_predecessor_after_rollback "$reason"
+                fi
+                rm -f -- "$pid_file"
+                ;;
+            user)
+                rollback_binaries_in "$bin_dir" 0
+                systemctl --user restart riffdbd.service || true
+                ;;
+            system)
+                rollback_binaries_in "$bin_dir" 1
+                sudo systemctl restart riffdbd.service || true
+                ;;
+        esac
+        fail "$reason; rolled back binaries"
+    fi
 fi
 
-printf 'RiffDB upgrade complete (strategy=%s).\n' "$strategy"
+# The previous binaries are kept for a rollback until health is verified.
+if [[ "$scope" == "system" ]]; then
+    cleanup_staged_binaries "$bin_dir" 1
+else
+    cleanup_staged_binaries "$bin_dir" 0
+fi
+printf 'RiffDB upgrade complete.\n'

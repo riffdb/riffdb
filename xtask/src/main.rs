@@ -72,7 +72,7 @@ Usage:
 
 Commands:
   install    Build and install the three binaries, configuration, and systemd unit
-  upgrade    Preflight durable formats, stage online upgrades if needed, install binaries, and verify health
+  upgrade    Replace the three binaries and verify health; restore them if the new daemon refuses the store
   uninstall  Remove installed binaries and systemd unit while preserving data and keys
   bootstrap  Create or renew generic operator authority and an MCP developer capability
 "

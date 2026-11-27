@@ -3778,57 +3778,6 @@ pub(crate) fn validate_immutable_backup(
     Ok((manifest, identity))
 }
 
-/// Proves that a closed predecessor database and journal are exactly the
-/// immutable artifacts authenticated by a verified backup. This check performs
-/// bounded-memory streaming hashes and never opens or mutates the source.
-pub(crate) fn validate_exact_source_matches_backup(
-    source_database: &Path,
-    manifest: &OfflineBackupManifestV1,
-) -> Result<(), StorageError> {
-    if sha256_file(source_database)? != manifest_checksum(manifest)? {
-        return Err(corrupt());
-    }
-    let source_journal = crate::journal::journal_path(source_database);
-    match manifest_journal_checksum(manifest)? {
-        Some(expected) => {
-            match source_journal.try_exists() {
-                Ok(true) => {
-                    if sha256_file(&source_journal)? != expected {
-                        return Err(corrupt());
-                    }
-                    validate_backup_journal(
-                        &source_journal,
-                        manifest.database_id(),
-                        manifest.last_commit_sequence(),
-                    )?;
-                }
-                // The predecessor backup adapter canonicalizes an absent,
-                // empty suffix into a checked journal artifact. Absence on the
-                // closed source is therefore semantically exact, not missing
-                // durability, because the authenticated artifact was already
-                // validated as an empty suffix at the same frontier.
-                Ok(false) => {}
-                Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
-            }
-        }
-        None => match source_journal.try_exists() {
-            Ok(false) => {}
-            Ok(true) => return Err(corrupt()),
-            Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
-        },
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn create_pre_format_compatibility_backup_fixture(
-    source_database: &Path,
-    backup_directory: &Path,
-    build: &BackupBuildMetadataV1,
-) -> Result<OfflineBackupManifestV1, StorageError> {
-    create_compatible_backup_fixture(source_database, backup_directory, build, None)
-}
-
 #[cfg(any(test, feature = "test-fixtures"))]
 pub(crate) fn create_compatible_backup_fixture(
     source_database: &Path,

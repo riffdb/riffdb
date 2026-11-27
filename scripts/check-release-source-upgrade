@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# req: AFC-014
+# Proves `cargo riffdb upgrade` (scripts/release-source-upgrade) at its
+# boundary with stand-in binaries in a scratch --config-root installation:
+# it replaces the binaries and verifies authenticated health, and when the
+# new daemon refuses the store (RDB-FORMAT-0101) or fails authenticated
+# health it restores the previous binaries and reports the refusal. There is
+# no storage step (ADR-0399 decision 7).
+set -euo pipefail
+export LC_ALL=C
+
+repo_root="$(git rev-parse --show-toplevel)"
+upgrade="$repo_root/scripts/release-source-upgrade"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/riffdb-source-upgrade.XXXXXX")"
+cleanup() {
+    if [[ -f "$scratch/root/riffdbd.pid" ]]; then
+        kill -TERM "$(tr -d '[:space:]' <"$scratch/root/riffdbd.pid")" 2>/dev/null || true
+    fi
+    # A stand-in the upgrade declined to signal (it is not a real riffdbd).
+    pkill -TERM -f -- "$scratch/" 2>/dev/null || true
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT INT TERM
+
+fail() {
+    printf 'check-release-source-upgrade: %s\n' "$1" >&2
+    exit 1
+}
+
+# write_binary PATH BODY: an executable stand-in.
+write_binary() {
+    printf '#!/usr/bin/env bash\n%s\n' "$2" >"$1"
+    chmod 0755 "$1"
+}
+
+# install_root: a --config-root installation holding the previous binaries.
+install_root() {
+    rm -rf -- "$scratch/root" "$scratch/candidate"
+    mkdir -p "$scratch/root/bin" "$scratch/candidate"
+    printf '[server]\ndatabase = "riffdb.redb"\n' >"$scratch/root/server.toml"
+    printf '# client\n' >"$scratch/root/client.toml"
+    local name
+    for name in riffdbd riffdb riffdb-mcp; do
+        write_binary "$scratch/root/bin/$name" "echo previous-$name"
+        write_binary "$scratch/candidate/$name" "echo candidate-$name"
+    done
+}
+
+run_upgrade() {
+    RIFFDB_UPGRADE_READY_TIMEOUT_SECS=5 RIFFDB_UPGRADE_STOP_TIMEOUT_SECS=5 \
+        "$upgrade" upgrade --config-root "$scratch/root" --from-binaries "$scratch/candidate" \
+        >"$scratch/out" 2>"$scratch/err"
+}
+
+assert_restored_binaries() {
+    local name
+    for name in riffdbd riffdb riffdb-mcp; do
+        grep -q "previous-$name" "$scratch/root/bin/$name" \
+            || fail "$1: $name was not restored to the previous binary"
+    done
+    if compgen -G "$scratch/root/bin/.*.prev.*" >/dev/null \
+        || compgen -G "$scratch/root/bin/.*.upgrade.*" >/dev/null; then
+        fail "$1: staged binaries were left behind"
+    fi
+}
+
+ready_daemon='printf "riffdbd-ready-v1\tstand-in\n"; exec sleep 30'
+healthy_cli='if [[ " $* " == *" server health"* ]]; then echo "{\"ok\":true}"; else exit 2; fi'
+
+# 1. The new daemon refuses the store: binaries restored, refusal reported.
+install_root
+write_binary "$scratch/candidate/riffdbd" \
+    'echo "RDB-FORMAT-0101 unsupported_format retained=(epoch 1, writer 5) binary=(epoch 2, writer 4) action=create_new_database" >&2; exit 1'
+if run_upgrade; then
+    fail "refused store: the upgrade reported success"
+fi
+grep -q 'refused the store: RDB-FORMAT-0101 unsupported_format' "$scratch/err" \
+    || fail "refused store: the refusal was not reported: $(cat "$scratch/err")"
+grep -q 'rolled back binaries' "$scratch/err" || fail "refused store: no rollback reported"
+assert_restored_binaries "refused store"
+[[ ! -e "$scratch/root/riffdbd.pid" ]] || fail "refused store: a pid file was left behind"
+
+# 2. The new daemon starts but fails authenticated health: binaries restored.
+install_root
+write_binary "$scratch/candidate/riffdbd" "$ready_daemon"
+write_binary "$scratch/candidate/riffdb" 'echo "{\"ok\":false}"'
+if run_upgrade; then
+    fail "failed health: the upgrade reported success"
+fi
+grep -q 'authenticated server health check failed' "$scratch/err" \
+    || fail "failed health: the failure was not reported: $(cat "$scratch/err")"
+assert_restored_binaries "failed health"
+
+# 3. The new daemon is ready and healthy: binaries replaced, no storage step.
+install_root
+write_binary "$scratch/candidate/riffdbd" "$ready_daemon"
+write_binary "$scratch/candidate/riffdb" "$healthy_cli"
+run_upgrade || fail "healthy upgrade failed: $(cat "$scratch/err")"
+grep -q '^RiffDB upgrade complete\.$' "$scratch/out" || fail "healthy upgrade: no completion line"
+grep -q 'riffdbd-ready-v1' "$scratch/root/bin/riffdbd" || fail "healthy upgrade: riffdbd not replaced"
+grep -q 'server health' "$scratch/root/bin/riffdb" || fail "healthy upgrade: riffdb not replaced"
+
+printf 'check-release-source-upgrade: refusal, failed health and healthy upgrade behave as AFC-014 requires\n'

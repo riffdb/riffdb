@@ -54,6 +54,9 @@ cargo machete
 # catalog V2 reader remains.
 ./scripts/check-no-upgrade-path
 ./scripts/check-no-upgrade-path --self-test
+# AFC-014: `cargo riffdb upgrade` only replaces binaries and restores them on a
+# refusal.
+./scripts/check-release-source-upgrade
 ./scripts/check-sdk-runtimes
 ./scripts/check-sdk-runtimes --self-test
 ./scripts/downstream-adapter-check --self-test

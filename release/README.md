@@ -36,14 +36,15 @@ operator installation surface.
 Every assembled release carries `release/durable-format-manifest-v1.json` and
 its exact `release/compatibility/` fixture inventory and upgrade table. The
 release verifier rejects a missing or stale format statement. This is a
-pre-1.0 compatibility contract: downgrade is unsupported, and a breaking
-epoch requires the declared application export/reimport ceremony rather than a
-physical backup restore or destructive reset.
+pre-1.0 compatibility contract: downgrade is unsupported, and data written by
+another release stays with that release's binary, which can export it.
 
-For a same-epoch mismatch, stop the service and run `riffdb storage preflight`.
-Only a release-table edge may proceed through the backup-bound, checksummed,
-restartable `riffdb storage upgrade` command. Release tooling exposes no force,
-ignore, reset, best-effort decoder, or downgrade path.
+Before 1.0 the release table declares no edge: a release opens only stores
+with its own marker pair and refuses every other store with
+`RDB-FORMAT-0101 unsupported_format` (`ADR-0399`). Run `riffdb storage
+preflight` with the service stopped to see the decision. Release tooling
+exposes no upgrade, conversion, force, ignore, reset, best-effort decoder, or
+downgrade path.
 
 The matching full source checkout also provides
 `cargo riffdb install --user|--system` and the separate authoritative

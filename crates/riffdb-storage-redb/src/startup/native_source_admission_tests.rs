@@ -57,34 +57,6 @@ pub(super) fn fresh_command_fixture(directory: &std::path::Path) {
     std::fs::write(directory.join("expected-outcomes.hex"), expected).unwrap();
 }
 
-pub(super) fn upgrade_fixture(directory: &std::path::Path) {
-    let database = directory.join("db.redb");
-    let unmarked_backup = directory.join("unmarked-backup");
-    if !unmarked_backup.exists() {
-        let v1_marker = crate::format_preflight::durable_format_fence_marker_path(&database);
-        if v1_marker.exists() {
-            std::fs::remove_file(&v1_marker).expect("remove retired v1 marker");
-        }
-        let build = riffdb_storage_api::BackupBuildMetadataV1::new(
-            "0.1.0",
-            "registry-completion-unmarked",
-            "rustc-test",
-            1,
-            Vec::new(),
-        )
-        .expect("backup build metadata");
-        crate::backup::create_pre_format_compatibility_backup_fixture(
-            &database,
-            &unmarked_backup,
-            &build,
-        )
-        .expect("stage unmarked predecessor backup");
-    }
-    crate::RedbDurableFormatUpgrade::bind(&database, &unmarked_backup)
-        .run()
-        .expect("explicit backup-bound predecessor upgrade");
-}
-
 fn open_existing(directory: &std::path::Path) -> crate::RedbOperationalPorts {
     open_existing_at(directory, None)
 }
@@ -456,13 +428,4 @@ fn source_drain_process_crashes_preserve_acknowledged_prune_outcomes_and_provena
             );
         }
     }
-}
-
-// req: AFC-001, AFC-002, REC-005, REC-006, REC-007, STO-032, END-008
-#[test]
-fn registry_completion_upgrade_process_child() {
-    let Some(path) = std::env::var_os("RIFFDB_REGISTRY_UPGRADE_CRASH_PATH") else {
-        return;
-    };
-    upgrade_fixture(&std::path::PathBuf::from(path));
 }

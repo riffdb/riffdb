@@ -514,14 +514,6 @@ pub enum SafeFormatCommand {
     /// database with this release (`ADR-0399` decision 3); before 1.0 no
     /// release opens another release's format.
     CreateNewDatabase,
-    /// Restart `riffdbd` in place; `OnlineCompatibleAdvance` completes in `<1s`.
-    Restart,
-    /// Stage an online physical epoch transition over loopback `Changelog V3`.
-    OnlineUpgrade,
-    /// Run the explicit offline upgrade command.
-    Upgrade,
-    /// Export with the source release and reimport into a new epoch.
-    ExportReimport,
     /// Use the binary named by the database's retained manifest.
     UseMatchingBinary,
     /// This release's own inventory is incomplete or ambiguous, as an
@@ -536,10 +528,6 @@ impl SafeFormatCommand {
     pub const fn render(self) -> &'static str {
         match self {
             Self::CreateNewDatabase => "create a new database with this release",
-            Self::Restart => "restart riffdbd",
-            Self::OnlineUpgrade => "riffdb storage upgrade --online",
-            Self::Upgrade => "riffdb storage upgrade",
-            Self::ExportReimport => "riffdb application export with the source release",
             Self::UseMatchingBinary => {
                 "run the RiffDB binary matching the database format manifest"
             }
@@ -551,45 +539,12 @@ impl SafeFormatCommand {
 }
 
 /// A positively selected compatible action. There is deliberately no force,
-/// ignore, reset, best-effort, or caller-chosen decoder arm.
+/// ignore, reset, best-effort, or caller-chosen decoder arm, and before 1.0
+/// no transition from another release's format (`ADR-0399` decision 7).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DurableFormatAction {
     /// The database already matches this binary's active writer and layout.
     OpenCurrent,
-    /// Matching `(storage_epoch, physical_layout_version)` and `min_reader_version <= binary_reader_version`:
-    /// opens directly in place in `<1s` and atomically advances `active_writer_version` (`ADR-0353`).
-    OnlineCompatibleAdvance,
-    /// Physical epoch transition staged online via loopback `Changelog V3` catch-up (`ADR-0353`).
-    OnlineEpochUpgrade {
-        /// Whether a separate offline backup is required before staging.
-        backup_required: bool,
-        /// Whether extended offline downtime is required.
-        downtime_required: bool,
-        /// Exact next operator command.
-        next_command: SafeFormatCommand,
-    },
-    /// One declared same-epoch offline transition is required.
-    OfflineInPlace {
-        /// A verified backup is mandatory before mutation.
-        backup_required: bool,
-        /// Conservative required free space expressed as source-size multiples.
-        free_space_source_multiples: u8,
-        /// The database is unavailable during the transition.
-        downtime_required: bool,
-        /// The transition does not support downgrade.
-        one_way: bool,
-        /// Exact next operator command.
-        next_command: SafeFormatCommand,
-    },
-    /// A breaking epoch is portable only through the application surface.
-    ExportReimportOnly {
-        /// A verified physical backup is mandatory before export.
-        backup_required: bool,
-        /// The transition requires downtime.
-        downtime_required: bool,
-        /// Exact next operator command.
-        next_command: SafeFormatCommand,
-    },
 }
 
 /// One supported source-to-target release edge.

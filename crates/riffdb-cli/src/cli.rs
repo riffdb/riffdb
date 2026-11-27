@@ -1576,18 +1576,6 @@ pub(crate) enum CapabilityCommand {
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServerCommand {
     Health,
-    /// Preflights configured database paths and live server health before a binary upgrade.
-    UpgradeCheck {
-        /// One or more database `.redb` paths to preflight without opening Redb.
-        #[arg(long = "database-path", value_name = "PATH", required = true)]
-        database_paths: Vec<OsString>,
-        /// Optional candidate `riffdb` CLI binary to run preflight with.
-        #[arg(long = "candidate-cli", value_name = "PATH")]
-        candidate_cli: Option<OsString>,
-        /// Evaluate local durable-format markers without probing a live server.
-        #[arg(long)]
-        offline: bool,
-    },
 }
 
 #[derive(Debug, Args)]
@@ -1808,66 +1796,11 @@ pub(crate) enum StorageCommand {
         #[arg(long, value_name = "PATH")]
         database_path: OsString,
     },
-    /// Upgrades a database format offline from a verified backup or online via loopback Changelog V3 staging.
-    Upgrade {
-        #[arg(long, value_name = "PATH")]
-        database_path: OsString,
-        #[arg(
-            long,
-            value_name = "BACKUP_DIRECTORY",
-            required_unless_present = "online",
-            conflicts_with = "online"
-        )]
-        backup: Option<OsString>,
-        /// Stage a successor store online over loopback Changelog V3 from the live primary.
-        #[arg(long)]
-        online: bool,
-        /// Candidate daemon binary spawned as the loopback stage follower during `--online`.
-        #[arg(long = "candidate-binary", value_name = "PATH", requires = "online")]
-        candidate_binary: Option<OsString>,
-        /// Live primary configuration file (`server.toml`) mirrored for the loopback stage follower.
-        #[arg(long = "server-config", value_name = "PATH", requires = "online")]
-        server_config: Option<OsString>,
-        /// Optional PID of the live predecessor daemon to stop cleanly before swapping files into place.
-        #[arg(long = "predecessor-pid", value_name = "PID", requires = "online")]
-        predecessor_pid: Option<u32>,
-        /// Optional systemd scope (`user` or `system`) managing `riffdbd.service` to stop cleanly before swapping files into place.
-        #[arg(
-            long = "predecessor-systemd",
-            value_enum,
-            value_name = "user|system",
-            requires = "online",
-            conflicts_with = "predecessor_pid"
-        )]
-        predecessor_systemd: Option<PredecessorSystemdScope>,
-        /// Current leadership epoch on the live primary.
-        #[arg(
-            long = "leadership-epoch",
-            value_name = "NONZERO_U64",
-            default_value_t = std::num::NonZeroU64::MIN,
-            requires = "online"
-        )]
-        leadership_epoch: std::num::NonZeroU64,
-        /// Maximum replication lag in sequences before entering RPO=0 cutover.
-        #[arg(
-            long = "max-cutover-lag",
-            value_name = "SEQUENCES",
-            default_value_t = 8,
-            requires = "online"
-        )]
-        max_cutover_lag: u64,
-    },
     /// Compacts freed pages in a closed database file and lowers its on-disk high-water mark.
     Compact {
         #[arg(long, value_name = "PATH")]
         database_path: OsString,
     },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-pub(crate) enum PredecessorSystemdScope {
-    User,
-    System,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2471,22 +2404,17 @@ mod tests {
             }
         ));
 
-        let upgrade = Cli::try_parse_from([
+        // ADR-0399 decision 7: no release before 1.0 upgrades a store, so the
+        // storage group has no upgrade subcommand.
+        let error = Cli::try_parse_from([
             "riffdb",
             "storage",
             "upgrade",
             "--database-path",
-            "/home/operator/data/application.redb",
-            "--backup",
-            "/home/operator/backups/pre-upgrade",
+            "/data/application.redb",
         ])
-        .expect("storage upgrade");
-        assert!(matches!(
-            upgrade.command,
-            TopLevel::Storage {
-                command: StorageCommand::Upgrade { .. }
-            }
-        ));
+        .expect_err("removed upgrade command");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
 
         let compact = Cli::try_parse_from([
             "riffdb",

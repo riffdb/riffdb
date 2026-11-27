@@ -72,8 +72,8 @@ bound.
 - `release/durable-format-manifest-v1.json`, the exact epoch/writer and complete
   readable/writable record, redb-layout, journal, backup, marker, and named
   receipt-family inventory plus the minimum/maximum supported source release;
-- `fixtures/compatibility/release-pairs-v1.json`, the closed supported upgrade
-  graph;
+- `fixtures/compatibility/release-pairs-v1.json`, the release-pair table,
+  which before 1.0 declares no edge (`ADR-0399`);
 - `fixtures/compatibility/physical-formats-v1.json`, the redb, journal, backup,
   receipt, history-incarnation, retention, and recovery-validation inventory;
   and
@@ -87,32 +87,23 @@ generated artifact. A release bundle is rejected if the manifest, upgrade
 table, fixture digest, export posture, downgrade posture, or known limitations
 are absent or stale.
 
-The current durable format identity is epoch `1`, writer `4`. Downgrade is
-unsupported. A format marker from another epoch or writer is not evidence that
-its bytes are readable merely because a decoder accepts some records.
+The current durable format identity is the v2 marker at epoch `2`, layout `1`,
+minimum reader `4`, writer `4`, beside the v1 fence marker at epoch `2`,
+writer `4`. Downgrade is unsupported. A format marker from another epoch or
+writer is not evidence that its bytes are readable merely because a decoder
+accepts some records.
 
-RiffDB retains explicit backup-bound offline upgrades from writers 0, 1,
-2 and 3. Writers 2 and 3 are accepted only with their exact frozen registry and
-compatibility inventory; an epoch or writer number alone grants no transition. Use the
-existing `riffdb storage upgrade` operation with a verified matching backup,
-downtime and free space of at least twice the source size. The native upgrade
-checks this floor before any mutation on initial admission and every retry. It
-counts logical lengths of the database and its retained journal, extent, marker,
-receipt and lifecycle working files, excluding the immutable backup and unrelated
-siblings. Directory discovery is limited to 16,384 entries; missing, ambiguous,
-nonregular or unreadable source artifacts and arithmetic overflow refuse.
-An insufficient-space refusal requires provisioning space and retrying with the
-same immutable backup. Availability is observed for the invoking principal on
-the target filesystem; it reserves no space, and later I/O failures still use
-existing fenced recovery. The backup remains immutable. Ordinary startup and older binaries refuse incompatible markers
-before opening storage; downgrade remains unsupported.
+Before 1.0 no release opens, converts or upgrades a store, backup or archive
+written by another release (`ADR-0399`). The daemon opens a store only when
+both markers equal its own and the catalog is V3 with a `FreshV3` origin, and
+refuses every other store with `RDB-FORMAT-0101 unsupported_format` and the
+action `create_new_database`, changing nothing. Restore refuses an earlier
+backup before creating or changing the target. Keep the earlier binary to read
+old data and create a new database; see
+[Upgrade and Removal](upgrade-removal.md).
 
-A predecessor physical backup remains valid as immutable upgrade evidence,
-but current-binary physical restore requires its declared format range to
-include writer 4. Upgrade the source and create a new verified backup, or use
-the matching predecessor binary for restoration before its supported offline
-upgrade. A successor restore refuses an incompatible backup before creating
-or changing the target. It never promotes or rewrites the frozen backup.
+The paragraphs below record the frozen encodings this release's identity
+carries; the epoch-1 writers they mention are refused, not read.
 
 The writer-3 registry adds private `StoredRecordRegistryV3` metadata with
 Pending or Completed state at the existing metadata key. Upgrade reconciles
@@ -465,21 +456,9 @@ Inspect the format while the server is stopped:
 riffdb storage preflight --database-path "$HOME/.local/share/riffdb/riffdb.redb"
 ```
 
-The supported epoch-1 predecessor edges are offline, backup-required,
-one-way transitions from writers 0, 1, 2 or 3 to writer 4:
-
-```bash
-riffdb storage upgrade \
-  --database-path "$HOME/.local/share/riffdb/riffdb.redb" \
-  --backup "$HOME/.local/share/riffdb/backups/pre-format-upgrade"
-```
-
-The backup must have been produced and verified by the source release after
-writes stopped. The upgrade binds its exact manifest and database identity in a
-checksummed sibling receipt, resumes safely across accepted/migrated/marker
-crash boundaries, and reports success only after the current marker is durable
-and revalidated. There is deliberately no `--force`, `--ignore`, `--reset`, or
-downgrade option.
+It reports `initialize_current` for a path with no store, `current` for this
+release's own marker pair, and otherwise the refusal the daemon would give.
+There is deliberately no `--force`, `--ignore`, `--reset`, or downgrade option.
 
 The production storage engine in `riffdbd` is redb. Any Fjall comparison lives
 in an isolated nested workspace and cannot be substituted into the server.
@@ -499,11 +478,9 @@ in an isolated nested workspace and cannot be substituted into the server.
   configured database. Clean evidence remains bound to the stored database
   identity, history incarnation, registry, frontiers, journal, and bounded
   roots; any mismatch selects complete validation.
-- A backup should be restored with the release family that created and verifies
-  its declared restore range before any later migration is attempted. A legacy
-  backup without a physical compatibility range is inspected but not restored
-  by the current binary; restore it with its source release, validate it, take
-  the prescribed pre-upgrade backup, then run the exact offline transition.
+- A backup is restored only by the release that wrote it. An earlier release's
+  backup is refused before the target is created or changed; restore it with
+  its own release.
 - Digest-key rotation is compatible only while every key needed to read
   retained records remains present with its original ID and material.
 - A migration targets one exact parent bundle and one exact canonical

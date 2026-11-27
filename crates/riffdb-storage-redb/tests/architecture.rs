@@ -625,7 +625,6 @@ fn sha256_dependency_is_confined_to_reviewed_integrity_boundaries() {
                         | "source_usage_architecture_tests.rs"
                         | "benchmark_support.rs"
                         | "changelog_v3.rs" // ADR-0186 exact allocator precondition, no new primitive.
-                        | "format_upgrade.rs"
                         | "journal.rs"
                         | "migration_stage.rs"
                 )
@@ -650,10 +649,6 @@ fn sha256_dependency_is_confined_to_reviewed_integrity_boundaries() {
         read(crate_root().join("src/journal.rs")).contains("sha2"),
         "durability journal integrity must retain SHA-256"
     );
-    assert!(
-        read(crate_root().join("src/format_upgrade.rs")).contains("sha2"),
-        "durable-format upgrade receipts must retain SHA-256"
-    );
 }
 
 #[test]
@@ -673,7 +668,6 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
     let migration_backend = source.join("startup/index_migration_backend.rs");
     let prefix_catalog = source.join("command_prefix/catalog.rs");
     let offline_catalog = source.join("startup/offline_integrity.rs");
-    let offline_predecessor = source.join("startup/offline_predecessor.rs");
     let native_command_fixture = source.join("startup/native_source_command_fixture.rs");
     let staging_map_evaluate = source.join("maintenance/source_staging_map_evaluate.rs");
     let publication_tests = source.join("maintenance/publication_startup_tests.rs");
@@ -699,7 +693,6 @@ fn only_catalog_adapters_import_catalog_and_storage_never_imports_ir() {
             || path == migration_backend
             || path == prefix_catalog
             || path == offline_catalog
-            || path == offline_predecessor
             || path == native_command_fixture
             || path == staging_map_evaluate
             || path == publication_tests

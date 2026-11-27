@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use crate::media::{JournalMedia, RealJournalMedia};
 use riffdb_storage_api::{
-    DURABLE_FORMAT_MARKER_BYTES, DURABLE_FORMAT_MARKER_V1_BYTES, DurableFormatAction,
-    DurableFormatIdentity, DurableFormatMarker, DurableFormatMarkerError, DurableFormatMarkerV1,
+    DURABLE_FORMAT_MARKER_BYTES, DURABLE_FORMAT_MARKER_V1_BYTES, DurableFormatIdentity,
+    DurableFormatMarker, DurableFormatMarkerError, DurableFormatMarkerV1,
     DurableFormatPreflightError, SafeFormatCommand, current_durable_format_fence_marker,
     current_durable_format_manifest, current_durable_format_marker, decode_durable_format_marker,
     decode_durable_format_marker_v1, encode_durable_format_marker, encode_durable_format_marker_v1,
@@ -34,24 +34,6 @@ pub enum RedbDurableFormatPreflight {
     InitializeCurrent,
     /// The exact current marker pair is present and checked.
     OpenCurrent,
-    /// Retired by `ADR-0399` decision 2: preflight never selects it, and no
-    /// marker is advanced at open. WP-998 deletes it with its last consumer.
-    OnlineCompatibleAdvance {
-        /// Retained compatible marker on disk before open.
-        current: DurableFormatMarker,
-        /// Target marker atomically published upon open.
-        target: DurableFormatMarker,
-    },
-    /// Retired by `ADR-0399` decision 7: preflight never selects it. WP-998
-    /// deletes it with the offline upgrade tool.
-    OfflineUpgradeRequired {
-        /// The retained predecessor identity.
-        current: DurableFormatIdentity,
-        /// This binary's identity.
-        binary: DurableFormatIdentity,
-        /// The only manifest-declared transition.
-        action: DurableFormatAction,
-    },
 }
 
 /// Safe pre-open failures that retain no filesystem path or data value.
@@ -299,36 +281,6 @@ pub(crate) fn ensure_current_fence_with_media(
         &fence_path,
         &encode_durable_format_marker_v1(expected),
         true,
-    )
-}
-
-/// Publishes the current marker only for an explicit offline backup-bound
-/// transition. Retired with the offline upgrade tool (WP-998).
-pub(crate) fn publish_upgraded_current_marker(
-    database_path: &Path,
-    preflight: RedbDurableFormatPreflight,
-) -> Result<(), RedbDurableFormatPreflightError> {
-    let RedbDurableFormatPreflight::OfflineUpgradeRequired {
-        current,
-        binary,
-        action,
-    } = preflight
-    else {
-        return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
-    };
-    let manifest = current_durable_format_manifest();
-    if binary != manifest.identity()
-        || current.epoch() != manifest.epoch()
-        || current.writer() >= manifest.writer()
-        || !matches!(action, DurableFormatAction::OfflineInPlace { .. })
-    {
-        return Err(RedbDurableFormatPreflightError::AmbiguousInventory);
-    }
-    publish_marker_bytes(
-        &RealJournalMedia,
-        database_path,
-        current_durable_format_marker(),
-        Some(preflight),
     )
 }
 

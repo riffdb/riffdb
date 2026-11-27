@@ -488,12 +488,6 @@ fn preflight_redb_startup_format(path: &Path) -> Result<(), RedbStartupError> {
         Ok(
             RedbDurableFormatPreflight::InitializeCurrent | RedbDurableFormatPreflight::OpenCurrent,
         ) => Ok(()),
-        Ok(
-            RedbDurableFormatPreflight::OnlineCompatibleAdvance { .. }
-            | RedbDurableFormatPreflight::OfflineUpgradeRequired { .. },
-        ) => Err(RedbStartupError::Format(StartupFormatFailure::Preflight(
-            RedbDurableFormatPreflightError::AmbiguousInventory,
-        ))),
         Err(error) => Err(RedbStartupError::Format(StartupFormatFailure::Preflight(
             error,
         ))),

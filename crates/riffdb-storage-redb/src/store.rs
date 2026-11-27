@@ -2962,31 +2962,6 @@ impl RedbStore {
         )
     }
 
-    pub(crate) fn open_for_durable_format_upgrade(
-        path: &Path,
-        format_preflight: RedbDurableFormatPreflight,
-        backend: Option<Box<dyn redb::StorageBackend>>,
-    ) -> Result<Self, StorageError> {
-        if !matches!(
-            format_preflight,
-            RedbDurableFormatPreflight::OfflineUpgradeRequired { .. }
-        ) || preflight_durable_format_path(path).map_err(format_preflight_storage_error)?
-            != format_preflight
-        {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-        }
-        Self::open_after_format_preflight(
-            OpenMode::Source,
-            path,
-            RedbCommitProfile::Hardened,
-            None,
-            default_changelog_port(),
-            None,
-            backend,
-            Arc::new(RealJournalMedia),
-        )
-    }
-
     fn open_derived_database(path: &Path, memory: bool) -> Result<Database, StorageError> {
         let mut sidecar_builder = Builder::new();
         let sidecar_cache = REDB_CACHE_SIZE_BYTES;

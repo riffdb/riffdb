@@ -111,8 +111,8 @@ instance identity (see
 operations when you want `ConfigMap` edits to remain decoupled from automatic
 StatefulSet pod restarts.
 
-For compatible binary releases (`riffdb server upgrade-check` reporting
-`compatible_restart`), upgrade follower StatefulSets first, run `riffdb follower
+For a binary release that keeps the durable format (the same marker pair),
+upgrade follower StatefulSets first, run `riffdb follower
 switchover` to move primary leadership losslessly (`RPO = 0`, preserving
 `history_incarnation`), and then upgrade the former primary StatefulSet—without
 stopping the cluster or wiping persistent volumes.
@@ -149,10 +149,12 @@ decision:
 riffdb storage preflight --database-path /var/lib/riffdb/data/riffdb.redb
 ```
 
-`ready` permits target startup. `upgrade_required` permits only the exact
-manifest-authorized `riffdb storage upgrade` action printed by the release,
-using the verified pre-upgrade backup. Any other result is a refusal. Do not
-edit a marker, receipt, database, or journal to bypass it.
+`current` (or `initialize_current` for an empty volume) permits target
+startup. Any other result is a refusal: before 1.0 no release opens a store
+written by another release, and nothing converts or upgrades one (`ADR-0399`).
+Keep the earlier release for that data and create a new database; see
+[Upgrade and Removal](../upgrade-removal.md). Do not edit a marker, receipt,
+database, or journal to bypass it.
 
 ## Chart upgrade
 
