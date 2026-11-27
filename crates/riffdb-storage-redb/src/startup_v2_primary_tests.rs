@@ -479,53 +479,6 @@ fn registry_completion_receipt_process_child() {
     panic!("the completion receipt crash edge was not reached");
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
-// req: REC-005, REC-006, REC-007, STO-032, END-008
-#[test]
-fn legacy_activation_completion_requires_native_catalog_semantics() {
-    for native_proof in [false, true] {
-        let path = TestDatabasePath::new("legacy-registry-completion-proof");
-        let mut store = RedbStore::open(&path.0).unwrap();
-        let id = database_id(0xe7);
-        store.initialize_legacy_fixture(id).unwrap();
-        drop(store);
-        let store = RedbStore::open(&path.0).unwrap();
-        let shared = Arc::clone(&store.shared);
-        let mut session = store.begin_structural_evidence(inputs()).unwrap();
-        let structural = finish_structural(&mut session);
-        let validation = if native_proof {
-            session.validate_startup_catalog_history().unwrap()
-        } else {
-            validate_catalog_history(&mut session).unwrap()
-        };
-        let (catalog, historical) = validation.into_parts();
-        assert!(matches!(catalog, CatalogHistoryOutcome::Ready(_)));
-        let StructuralOpenOutcome::Clean(opened) = session.finish(structural, historical).unwrap()
-        else {
-            panic!("legacy fixture must complete validation");
-        };
-        let (_, _, _, dormant) = opened.into_parts();
-        let ports = dormant.into_operational_after_catalog_validation().unwrap();
-        let read = shared.database.begin_read().unwrap();
-        let meta = read.open_table(META).unwrap();
-        let registry = riffdb_storage_api::decode_record_registry(
-            meta.get(META_RECORD_REGISTRY).unwrap().unwrap().value(),
-        )
-        .unwrap();
-        assert_eq!(
-            registry.value().completed_for(
-                id,
-                1,
-                riffdb_storage_api::current_record_registry_digest()
-            ),
-            native_proof
-        );
-        drop(meta);
-        drop(read);
-        drop(ports);
-    }
-}
-
 // req: REC-005, REC-006, REC-007, STO-032, END-008
 #[test]
 fn registry_completion_process_crashes_preserve_pending_or_atomic_completed_checkpoint() {

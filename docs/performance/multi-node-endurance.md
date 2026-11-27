@@ -746,7 +746,7 @@ follow-up commit then rewrites this section to point at the SPEC entries.
 | END-018 | WP-971 | evidence redaction and slot-only naming (absorbs ADR-0386's former slot-naming obligation) |
 | END-019 | WP-971 | former ADR-0385 obligation: validator rejects every failure class |
 | END-020, END-021 | WP-972 | former ADR-0385 obligations: oracle defects, clean real history |
-| END-022 | WP-975 | former ADR-0385 obligation: conversion preserves state |
+| END-022 | none | withdrawn by ADR-0399 with the conversion; never reused |
 | END-023 | WP-974 | former ADR-0385 obligation: shake-down subset in the battery |
 | END-024 | WP-975 | former ADR-0385 obligation: release-tag check |
 | END-025, END-026 | WP-971 | former ADR-0386 obligations: budget and teardown, committed cloud topology |

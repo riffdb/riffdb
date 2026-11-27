@@ -17,11 +17,6 @@ mod auto_failover;
 mod causal_query_wait;
 #[path = "replication_follower/columnar_reads.rs"]
 mod columnar_reads;
-#[allow(dead_code)]
-#[path = "storage_recovery/conversion_host_cli.rs"]
-mod conversion_host_cli;
-#[path = "replication_follower/conversion_refusals.rs"]
-mod conversion_refusals;
 #[path = "replication_follower/data_directory.rs"]
 mod data_directory;
 #[path = "replication_follower/exact_reads.rs"]
@@ -38,9 +33,6 @@ mod keep_up;
 mod live_promotion;
 #[path = "replication_follower/oracle.rs"]
 mod oracle;
-#[allow(dead_code)]
-#[path = "storage_recovery/previous_binaries.rs"]
-mod previous_binaries;
 #[path = "replication_follower/primary_fence.rs"]
 mod primary_fence;
 #[path = "replication_follower/projection_reads.rs"]

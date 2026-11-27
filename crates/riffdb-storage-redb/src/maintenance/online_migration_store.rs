@@ -694,19 +694,6 @@ impl RedbMaintenanceStorage {
     }
 }
 
-/// The receipt in one operation directory, read without removing its
-/// unpublished temporary; `None` when no receipt was ever published there.
-pub(super) fn read_online_receipt_in(
-    operation_directory: &Path,
-) -> Result<Option<OnlineContractMigrationReceiptV1>, StorageError> {
-    let path = operation_directory.join(ONLINE_MIGRATION_RECEIPT_FILE_NAME);
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_unavailable(error)),
-        Ok(_) => read_online_migration_receipt_file(&path).map(Some),
-    }
-}
-
 fn read_online_migration_receipt_file(
     path: &Path,
 ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {

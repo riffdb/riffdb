@@ -39,7 +39,7 @@ pub(crate) struct NativeFileCustody {
 }
 
 impl NativeFileCustody {
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pub(crate) fn verify_path_binding(&self, path: &std::path::Path) -> Result<(), StorageError> {
         use std::os::unix::fs::MetadataExt;
         let current = std::fs::symlink_metadata(path)
@@ -58,10 +58,6 @@ impl NativeFileCustody {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }
         Ok(())
-    }
-    #[cfg(not(unix))]
-    pub(crate) fn verify_path_binding(&self, _: &std::path::Path) -> Result<(), StorageError> {
-        Err(storage_error(StorageErrorKind::IncompatibleFormat))
     }
 
     pub(crate) fn acquire(file: File) -> Result<Self, StorageError> {
@@ -227,28 +223,4 @@ mod tests {
     }
 }
 
-impl NativeFileCustody {
-    pub(crate) fn source_quote_capture_bytes() -> Result<u64, StorageError> {
-        redb::backends::FullRangeFileCustody::quote_capture_bytes()
-            .map_err(crate::store::native_read_error)
-    }
-    pub(crate) fn source_retained_resource_bytes(&self) -> Result<u64, StorageError> {
-        self.backend
-            .as_ref()
-            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?
-            .retained_resource_bytes()
-            .map_err(crate::store::native_read_error)
-    }
-    pub(crate) fn inspect_source_firstparty_fields(
-        &self,
-        inspection: &mut riffdb_types::OwnedCapacityInspectionV1<'_>,
-    ) -> Result<(), riffdb_types::OwnedCapacityInspectionErrorV1> {
-        let Self { file, backend } = self;
-        let LegacyFileCustody { file } = file;
-        crate::source_descriptor_capacity::file(inspection, file)?;
-        // The actual Native backend's full header+hash allocation is ADDED from
-        // its own pure quote, never inferred here from Option presence/len.
-        let _: &Option<redb::backends::FullRangeFileCustody> = backend;
-        Ok(())
-    }
-}
+impl NativeFileCustody {}

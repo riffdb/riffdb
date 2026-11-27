@@ -250,40 +250,31 @@ cluster; create new databases as described above.
 4. Restart the former primary on the new binary; it opens its unchanged store
    as an attached follower and catches up any delta commits.
 
-### Stopped-Node Storage Conversion (`riffdbd --convert-storage`)
+### Saga Rows on Catalog V3 Stores
 
-`riffdbd --convert-storage` is not an upgrade path to 0.3.0, and no release
-before 1.0.0 provides one (`ADR-0399`). The flag remains in this build only
-until its removal. A store it has converted carries this release's marker
-pair over a catalog whose origin is `V2ToV3`, and 0.3.0 refuses that store
-after its ordinary open with `RDB-FORMAT-0101 unsupported_format` and the
-action `create_new_database`, changing no row. Do not run it; keep the
-earlier binary for the old data and create a new database as described
-above.
-
-**Saga rows on catalog V3 stores.** A catalog V3 store holds saga rows only in
-the `riffdb.saga.instance/v2` encoding, which records the capability that
-authorised each step (`ADR-0381`). On a catalog V3 store, a V1 saga row or
-saga journal frame, or a `.sagalog` file beside the database, is a typed
-`IncompatibleFormat` storage error naming this offline conversion; it is never
-treated as "not a saga". A `.sagalog` stops the daemon at start-up. A V1 row
-stops it at start-up when the start validates every table (after an unclean
-stop whose validation checkpoint it cannot use); otherwise the row, like a V1
-journal frame, is refused when a saga is first read. The error carries the
-closed remedy `convert_storage`, and the daemon's failure event reads:
+A catalog V3 store holds saga rows only in the `riffdb.saga.instance/v2`
+encoding, which records the capability that authorised each step
+(`ADR-0381`). On a catalog V3 store, a V1 saga row or saga journal frame, or a
+`.sagalog` file beside the database, is a typed `IncompatibleFormat` storage
+error; it is never treated as "not a saga". A `.sagalog` stops the daemon at
+start-up. A V1 row stops it at start-up when the start validates every table
+(after an unclean stop whose validation checkpoint it cannot use); otherwise
+the row, like a V1 journal frame, is refused when a saga is first read. The
+error carries the closed remedy `create_new_database`, and the daemon's
+failure event reads:
 
 ```text
-RDB-LOG-0004 [server] server lifecycle failed {"cause":"startup","class":"IncompatibleFormat","diagnostic":"stop the node and rerun the offline storage conversion: riffdbd --convert-storage <ALIAS>","fix":"stop_the_node_and_rerun_riffdbd_convert_storage","remedy":"convert_storage"}
+RDB-LOG-0004 [server] server lifecycle failed {"cause":"startup","class":"IncompatibleFormat","diagnostic":"unsupported_format: this release does not open data written by another release; keep the earlier binary to read it and create a new database","fix":"create_a_new_database_with_this_release","remedy":"create_new_database"}
 ```
 
 When operational logging cannot start, the same refusal is the plain line
 `riffdbd startup validation refused the database class=IncompatibleFormat
-remedy=convert_storage: stop the node and rerun the offline storage conversion:
-riffdbd --convert-storage <ALIAS>`. Neither names a path, alias or stored value.
-0.3.0 creates only catalog V3 stores, which hold no V1 saga row or
-`.sagalog`; a store that does was not created by this release. Do not run the
-conversion it names: keep the earlier binary for the old data and create a
-new database as described above.
+remedy=create_new_database: unsupported_format: this release does not open
+data written by another release; keep the earlier binary to read it and create
+a new database`. Neither names a path, alias or stored value. 0.3.0 creates
+only catalog V3 stores, which hold no V1 saga row or `.sagalog`; a store that
+does was not created by this release. Keep the earlier binary for the old data
+and create a new database as described above.
 
 ### Offline Backup-Bound Upgrade Procedure
 

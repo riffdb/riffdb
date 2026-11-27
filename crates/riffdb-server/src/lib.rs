@@ -142,38 +142,6 @@ pub mod test_fixtures {
     pub fn riffdbd_main_with_maintenance_abort(point: MaintenanceRecoveryTestPoint) -> ExitCode {
         crate::daemon::riffdbd_test_fixture_main(point)
     }
-
-    /// Observes the storage conversion host's phase edges in the fixture
-    /// binary only (`PRT-008`).
-    pub fn install_storage_conversion_probe(probe: fn(&'static str)) -> bool {
-        crate::daemon::storage_conversion::install_probe(probe)
-    }
-
-    /// Runs `riffdbd` with the conversion host's test-fixtures registry. The
-    /// normal `riffdbd` entrypoint registers no conversion.
-    #[must_use]
-    pub fn riffdbd_main_with_conversion_fixture() -> ExitCode {
-        crate::daemon::riffdbd_conversion_fixture_main()
-    }
-
-    /// Runs `riffdbd` with the production conversion registry, so the
-    /// installed probe observes the catalog conversion's edges (`CVT-007`).
-    #[must_use]
-    pub fn riffdbd_main_with_production_conversion() -> ExitCode {
-        crate::daemon::riffdbd_production_conversion_fixture_main()
-    }
-
-    /// Lowers the scratch space the conversion host's dry run observes, so a
-    /// test reaches the exact space refusal (`ADR-0384` decision 9).
-    pub fn install_storage_conversion_scratch_limit(bytes: u64) -> bool {
-        crate::daemon::storage_conversion::install_scratch_available_limit(bytes)
-    }
-
-    /// Leaves the conversion host's dry run no scratch space from now on, as a
-    /// scratch filesystem that runs short mid-run (`ADR-0384` decision 9).
-    pub fn exhaust_storage_conversion_scratch() {
-        crate::daemon::storage_conversion::exhaust_scratch();
-    }
 }
 
 /// Verified administrative source connection used by follower composition.

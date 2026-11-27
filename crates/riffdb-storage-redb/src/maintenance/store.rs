@@ -48,25 +48,8 @@ mod archive_reconciliation;
 mod archive_receipts;
 use archive_receipts::{archive_receipt_file_name, read_archive_receipt_file};
 
-#[path = "conversion_cut.rs"]
-mod conversion_cut;
-#[path = "conversion_intake.rs"]
-mod conversion_intake;
-pub use conversion_cut::ConvertedRecordsV1;
-#[path = "conversion_marker.rs"]
-mod conversion_marker;
-pub use conversion_marker::{
-    ConversionMarkerInventoryV1, ConversionOriginalMarkerV1, conversion_v1_fence_marker,
-    conversion_v2_marker,
-};
 #[path = "inspection_engine.rs"]
 mod inspection_engine;
-pub(crate) use conversion_intake::IntakeCustody;
-pub use conversion_intake::{
-    CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
-    ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,
-    ConversionPredecessorV1, ConversionStoreV1, conversion_dry_run_required_bytes,
-};
 use inspection_engine::InspectionEngine;
 #[path = "demotion_cutover_store.rs"]
 mod demotion_cutover;
@@ -3930,12 +3913,6 @@ mod source_execution;
 #[path = "source_ordinary.rs"]
 mod source_ordinary;
 #[cfg(unix)]
-pub use source_execution::{
-    SourceOfflineStorageSlotV1, SourceOwnedOperationV1, SourceReturnedStorageV1,
-    SourceStorageReturnFailureV1,
-};
+pub use source_execution::SourceOfflineStorageSlotV1;
 #[cfg(unix)]
 pub use source_ordinary::{SourceMaintenanceAccessV1, SourceOrdinaryMaintenanceV1};
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use source_execution::{ConfiguredDerivedBindingV1, ConfiguredDerivedContinuationV1};

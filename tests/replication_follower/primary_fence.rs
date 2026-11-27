@@ -331,40 +331,6 @@ async fn primary_fence_public_tls_distinct_authority_replay_restart_and_audit_li
     }
 }
 
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
-#[test]
-fn primary_fence_runtime_refuses_legacy_without_inventing_active_admission() {
-    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort;
-    let fixture = Fixture::new();
-    let mut store = riffdb_storage_redb::RedbStore::open(fixture.database("primary")).unwrap();
-    let id = riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1, [1; 10]).unwrap();
-    riffdb_storage_redb::initialize_legacy_database_fixture(&mut store, id).unwrap();
-    drop(store);
-    let (lineage, _, _) = seed_primary(&fixture.database("primary"));
-    assert_eq!(
-        lineage.catalog_digest(),
-        riffdb_storage_api::AuthoritativeStateCatalogV1.digest()
-    );
-    assert!(
-        open_primary(&fixture.database("primary"))
-            .read_replication_primary_admission()
-            .is_err()
-    );
-    let mut primary = fixture.spawn("primary", None);
-    assert!(
-        !primary
-            .wait_for_exit(std::time::Duration::from_secs(30))
-            .unwrap()
-            .status
-            .success()
-    );
-    assert!(
-        open_primary(&fixture.database("primary"))
-            .read_replication_primary_admission()
-            .is_err()
-    );
-}
-
 async fn assert_fenced_health(
     client: &mut riffdb_client_rust::RiffDbClient,
     metadata: &CallMetadata,

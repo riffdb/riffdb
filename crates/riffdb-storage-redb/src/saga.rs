@@ -209,10 +209,10 @@ pub(crate) fn saga_row_format_from_meta(
 
 /// Maps a saga row decode failure. An old-format row on a catalog V3 store is
 /// the typed `IncompatibleFormat`, never "not a saga" (`ADR-0381` decision
-/// 11), and it names the offline conversion as its closed remedy.
+/// 11), with this release's only remedy for an earlier format (`ADR-0399`).
 fn saga_decode_error(error: SagaInstanceErrorV1) -> StorageError {
-    if error == SagaInstanceErrorV1::LegacyFormatRequiresConversion {
-        StorageError::incompatible_format(riffdb_storage_api::FormatRemedy::ConvertStorage)
+    if error == SagaInstanceErrorV1::LegacyFormatUnsupported {
+        StorageError::incompatible_format(riffdb_storage_api::FormatRemedy::CreateNewDatabase)
     } else {
         storage_error(StorageErrorKind::CorruptData)
     }
@@ -361,11 +361,11 @@ pub(crate) fn saga_wal_path(database_path: &Path) -> PathBuf {
 }
 
 /// A `.sagalog` at `wal_path` beside a catalog V3 store is the typed format
-/// refusal naming the offline conversion (`ADR-0381` decision 11).
+/// refusal (`ADR-0381` decision 11, `ADR-0399`).
 fn refuse_saga_log(wal_path: &Path) -> Result<(), StorageError> {
     match std::fs::symlink_metadata(wal_path) {
         Ok(_) => Err(saga_decode_error(
-            SagaInstanceErrorV1::LegacyFormatRequiresConversion,
+            SagaInstanceErrorV1::LegacyFormatUnsupported,
         )),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(storage_error(StorageErrorKind::Unavailable)),
@@ -1541,13 +1541,18 @@ mod tests {
     /// V2 rows (`ADR-0381` decision 1), so each committed step carries the pin
     /// of the saga's retained capability.
     fn in_leg_format(row: StoredSagaInstanceV2) -> StoredSagaInstanceV2 {
-        riffdb_types::convert_saga_row_v1_to_v2(row, |saga, _| {
-            riffdb_types::StepAuthorityPinV1::Pinned {
-                capability_id: saga.retained_authority().capability_id(),
-                capability_revision: saga.retained_authority().capability_revision(),
-            }
-        })
-        .expect("V2 row")
+        let pin = riffdb_types::StepAuthorityPinV1::Pinned {
+            capability_id: row.retained_authority().capability_id(),
+            capability_revision: row.retained_authority().capability_revision(),
+        };
+        let mut parts = row.to_parts();
+        parts.step_ledger = row
+            .step_ledger()
+            .iter()
+            .map(|entry| entry.clone().with_authority_pin(pin))
+            .collect();
+        parts.row_format = riffdb_types::SagaRowFormatV1::V2;
+        parts.build().expect("V2 row")
     }
 
     // req: WF-002, WF-005, ID-001, ID-002

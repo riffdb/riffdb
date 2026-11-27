@@ -11,9 +11,6 @@ pub(crate) struct SourceWorkingDomain {
     usage: crate::source_usage_domain::SourceUsageDomain,
     prefix_pins: crate::source_prefix_pin::SourcePrefixPins,
     execution: Option<crate::source_execution_domain::ConfiguredSourceExecutionDomainV1>,
-    // The configured domain alone does not retain its active operation/lock.
-    // This SAME closed ClaimData alias follows every actual native read alias.
-    operation: Option<crate::source_execution_domain::SourceOperationPhysicalCustodyV1>,
     paired_derived: bool,
     // Admitted before the enclosing EngineOwner allocation. This is bounded
     // inline control, not a second heap-allocated domain or an engine pin.
@@ -39,7 +36,6 @@ impl SourceWorkingDomain {
             usage: crate::source_usage_domain::SourceUsageDomain::new_unavailable(),
             prefix_pins,
             execution: None,
-            operation: None,
             paired_derived: false,
             _control: control,
         })
@@ -47,17 +43,8 @@ impl SourceWorkingDomain {
 
     pub(crate) fn from_configured(
         domain: &crate::source_execution_domain::ConfiguredSourceExecutionDomainV1,
-        operation: Option<&crate::source_execution_domain::SourceOperationClaimV1>,
     ) -> Result<Self, StorageError> {
-        match operation {
-            Some(claim) => {
-                claim.require_current()?;
-                if !claim.belongs_to(domain) {
-                    return Err(unavailable());
-                }
-            }
-            None => domain.require_idle()?,
-        }
+        domain.require_idle()?;
         let control_bytes = Self::control_bytes()?;
         let control = domain
             .budget()
@@ -68,14 +55,11 @@ impl SourceWorkingDomain {
             usage: crate::source_usage_domain::SourceUsageDomain::new_unavailable(),
             prefix_pins: domain.prefix_pins().clone(),
             execution: Some(domain.clone()),
-            operation: operation
-                .map(|claim| claim.retain_physical_custody())
-                .transpose()?,
             paired_derived: false,
             _control: control,
         })
     }
-    // Inherit an already-owned paired domain, never a new Source operation.
+    // Inherit an already-owned paired domain.
     // Only the closed ordinary construction guard calls this helper.
     pub(super) fn try_share(&self) -> Result<Self, StorageError> {
         let control_bytes = Self::control_bytes()?;
@@ -88,11 +72,6 @@ impl SourceWorkingDomain {
             usage: crate::source_usage_domain::SourceUsageDomain::new_unavailable(),
             prefix_pins: self.prefix_pins.clone(),
             execution: self.execution.clone(),
-            operation: self
-                .operation
-                .as_ref()
-                .map(|actual| actual.try_share())
-                .transpose()?,
             paired_derived: true,
             _control: control,
         })
@@ -152,19 +131,6 @@ impl SourceWorkingDomain {
         &self.prefix_pins
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn require_same_operation(
-        &self,
-        actual: &crate::source_execution_domain::SourceOperationPhysicalCustodyV1,
-    ) -> Result<(), StorageError> {
-        let operation = self.operation.as_ref().ok_or_else(unavailable)?;
-        operation.require_current()?;
-        actual.require_current()?;
-        if !operation.same_operation_as(actual) {
-            return Err(unavailable());
-        }
-        Ok(())
-    }
     pub(crate) fn usage(&self) -> &crate::source_usage_domain::SourceUsageDomain {
         &self.usage
     }

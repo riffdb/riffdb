@@ -1,8 +1,8 @@
 //! `ADR-0381` decision 11 at the store boundary: on a catalog V3 store an
 //! old-format saga row, an old-format journal saga frame, and any `.sagalog`
 //! are each the typed `IncompatibleFormat` carrying the closed remedy
-//! `FormatRemedy::ConvertStorage`, which names the offline conversion
-//! (`riffdbd --convert-storage`); never "not a saga" and never silently skipped.
+//! `FormatRemedy::CreateNewDatabase` (`ADR-0399` decision 3); never "not a
+//! saga" and never silently skipped.
 // req: SGC-011
 
 use super::*;
@@ -21,9 +21,9 @@ fn saga() -> riffdb_types::StoredSagaInstanceV2 {
 }
 
 /// The refusal every old saga format on a catalog V3 store must give.
-const CONVERT_STORAGE: Option<(StorageErrorKind, Option<FormatRemedy>)> = Some((
+const UNSUPPORTED_FORMAT: Option<(StorageErrorKind, Option<FormatRemedy>)> = Some((
     StorageErrorKind::IncompatibleFormat,
-    Some(FormatRemedy::ConvertStorage),
+    Some(FormatRemedy::CreateNewDatabase),
 ));
 
 /// Opens `path` through the production startup path (structural evidence,
@@ -134,8 +134,8 @@ fn an_old_format_saga_row_on_a_catalog_v3_store_is_the_typed_format_error() {
     assert!(!contains(&row, b"riffdb.saga.instance/v2"));
     assert_eq!(
         open_refusal(&path.0, saga.saga_id()),
-        CONVERT_STORAGE,
-        "a V1 row on a catalog V3 store names the offline conversion"
+        UNSUPPORTED_FORMAT,
+        "a V1 row on a catalog V3 store is the typed format refusal"
     );
 }
 
@@ -178,8 +178,8 @@ fn an_old_format_journal_saga_frame_on_a_catalog_v3_store_is_the_typed_format_er
     );
     assert_eq!(
         open_refusal(&path.0, saga.saga_id()),
-        CONVERT_STORAGE,
-        "replaying a V1 saga frame on a catalog V3 store names the offline conversion"
+        UNSUPPORTED_FORMAT,
+        "replaying a V1 saga frame on a catalog V3 store is the typed format refusal"
     );
 }
 
@@ -193,17 +193,14 @@ fn a_sagalog_beside_a_catalog_v3_store_is_the_typed_format_error() {
     std::fs::write(PathBuf::from(log), b"RDBSAGA1").unwrap();
     assert_eq!(
         open_refusal(&path.0, saga().saga_id()),
-        CONVERT_STORAGE,
-        "a .sagalog on a catalog V3 store names the offline conversion"
+        UNSUPPORTED_FORMAT,
+        "a .sagalog on a catalog V3 store is the typed format refusal"
     );
-    // The operator-facing text names the conversion and nothing stored.
+    // The operator-facing text names the remedy and nothing stored.
     let refusal = open_error(&path.0, Some(saga().saga_id()))
         .expect("refused")
         .to_string();
-    assert!(
-        refusal.contains("riffdbd --convert-storage <ALIAS>"),
-        "{refusal}"
-    );
+    assert!(refusal.contains("create a new database"), "{refusal}");
     assert!(!refusal.contains(".sagalog"), "{refusal}");
 }
 
@@ -264,7 +261,7 @@ fn an_old_format_saga_row_after_a_crash_is_refused_by_the_startup_scan() {
     });
     assert_eq!(
         startup_refusal(&path.0),
-        CONVERT_STORAGE,
-        "the startup structural scan names the offline conversion"
+        UNSUPPORTED_FORMAT,
+        "the startup structural scan is the typed format refusal"
     );
 }

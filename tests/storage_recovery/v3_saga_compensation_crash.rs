@@ -93,14 +93,16 @@ fn parked() -> StoredSagaInstanceV2 {
         )
         .unwrap(),
     ];
-    let v1 = parts.build().unwrap();
-    let converted =
-        riffdb_types::convert_saga_row_v1_to_v2(v1, |_, _| StepAuthorityPinV1::Pinned {
-            capability_id: pinned_capability(),
-            capability_revision: NonZeroU64::new(2).unwrap(),
-        })
-        .unwrap();
-    let mut parts = converted.to_parts();
+    let pin = StepAuthorityPinV1::Pinned {
+        capability_id: pinned_capability(),
+        capability_revision: NonZeroU64::new(2).unwrap(),
+    };
+    parts.step_ledger = parts
+        .step_ledger
+        .into_iter()
+        .map(|entry| entry.with_authority_pin(pin))
+        .collect();
+    parts.row_format = riffdb_types::SagaRowFormatV1::V2;
     parts.lifecycle_status = SagaLifecycleStatusV1::CompensationFailed;
     parts.stuck_reason = Some(SagaCompensationStuckReasonV1::NoHandler);
     parts.diagnostic_reason = Some("compensation of step 0 cannot proceed: no_handler".to_owned());

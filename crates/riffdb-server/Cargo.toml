@@ -41,11 +41,6 @@ name = "riffdbd-exact-provider-fixture"
 path = "tests/fixtures/exact_provider_daemon.rs"
 required-features = ["test-fixtures"]
 
-[[bin]]
-name = "riffdbd-storage-conversion-fixture"
-path = "tests/fixtures/storage_conversion_daemon.rs"
-required-features = ["test-fixtures"]
-
 [dependencies]
 # Existing HTTP stack: direct pins expose already-enabled client/http1/tokio
 # capabilities; these add no transport feature or crypto provider.
@@ -165,26 +160,6 @@ path = "../../tests/replication_follower.rs"
 [[test]]
 name = "online_migration_cutover_matrix"
 path = "../../tests/storage_recovery/online_migration_cutover_matrix.rs"
-
-[[test]]
-name = "storage_conversion_host"
-path = "../../tests/storage_recovery/storage_conversion_host.rs"
-required-features = ["test-fixtures"]
-
-[[test]]
-name = "conversion_intake"
-path = "../../tests/storage_recovery/conversion_intake.rs"
-required-features = ["test-fixtures"]
-
-[[test]]
-name = "conversion_cut"
-path = "../../tests/storage_recovery/conversion_cut.rs"
-required-features = ["test-fixtures"]
-
-[[test]]
-name = "conversion_classes"
-path = "../../tests/storage_recovery/conversion_classes.rs"
-required-features = ["test-fixtures"]
 
 [[bin]]
 name = "riffdbd"

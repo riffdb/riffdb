@@ -1,4 +1,5 @@
-//! Private numerical backing for genuine weak ownership relationships.
+//! Private numerical backing for genuine weak ownership relationships, used by
+//! tests to observe engine liveness without retaining it.
 //! No engine/resolver/back-reference/callable is stored in the controls.
 use super::*;
 use riffdb_types::{

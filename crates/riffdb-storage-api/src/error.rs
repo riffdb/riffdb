@@ -48,13 +48,10 @@ impl StorageErrorKind {
 }
 
 /// The closed operator remedy an [`StorageErrorKind::IncompatibleFormat`]
-/// refusal names (`ADR-0381` decision 11). It carries no path, alias or
-/// stored value, only which supported procedure brings the store current.
+/// refusal names (`ADR-0381` decision 11, `ADR-0399` decision 3). It carries
+/// no path, alias or stored value.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FormatRemedy {
-    /// The store holds a format only the offline storage conversion reads:
-    /// stop the node and rerun `riffdbd --convert-storage <ALIAS>`.
-    ConvertStorage,
     /// The store, backup or archive was written by another release or build
     /// and this release provides no upgrade from it (`ADR-0399` decision 3):
     /// keep the earlier binary to read the old data and create a new
@@ -67,7 +64,6 @@ impl FormatRemedy {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::ConvertStorage => "convert_storage",
             Self::CreateNewDatabase => "create_new_database",
         }
     }
@@ -77,7 +73,6 @@ impl FormatRemedy {
     #[must_use]
     pub const fn fix(self) -> &'static str {
         match self {
-            Self::ConvertStorage => "stop_the_node_and_rerun_riffdbd_convert_storage",
             Self::CreateNewDatabase => "create_a_new_database_with_this_release",
         }
     }
@@ -86,9 +81,6 @@ impl FormatRemedy {
     #[must_use]
     pub const fn safe_message(self) -> &'static str {
         match self {
-            Self::ConvertStorage => {
-                "stop the node and rerun the offline storage conversion: riffdbd --convert-storage <ALIAS>"
-            }
             Self::CreateNewDatabase => {
                 "unsupported_format: this release does not open data written by another release; keep the earlier binary to read it and create a new database"
             }

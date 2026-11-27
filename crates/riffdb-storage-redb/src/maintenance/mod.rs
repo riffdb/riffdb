@@ -64,7 +64,6 @@ pub(crate) use store::rebind_receipt_loss_acknowledgement;
 #[cfg(unix)]
 pub use store::{
     SourceMaintenanceAccessV1, SourceOfflineStorageSlotV1, SourceOrdinaryMaintenanceV1,
-    SourceOwnedOperationV1, SourceReturnedStorageV1, SourceStorageReturnFailureV1,
 };
 
 #[doc(hidden)]
@@ -77,16 +76,11 @@ pub use staged::{
     RedbPrivateArchiveRestoreCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
     RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedPrivateArchiveRestore,
 };
-pub(crate) use store::{IntakeCustody, PromotionValidationBinding};
+pub(crate) use store::PromotionValidationBinding;
 mod retained_publication;
 pub use store::{
-    CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
-    ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,
-    ConversionMarkerInventoryV1, ConversionOriginalMarkerV1, ConversionPredecessorV1,
-    ConversionStoreV1, ConvertedRecordsV1, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
-    RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
-    RedbMigrationDiskReservation, conversion_dry_run_required_bytes, conversion_v1_fence_marker,
-    conversion_v2_marker,
+    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbMaintenanceOperationEvidence,
+    RedbMaintenanceReconciliation, RedbMaintenanceStorage, RedbMigrationDiskReservation,
 };
 pub use store::{
     PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,
@@ -124,9 +118,6 @@ pub(crate) use restore_custody::ClosedPublicationCustody;
 pub(crate) use codec::publication_intent::{ArtifactKind, ArtifactSeal, PublicationIntent};
 
 pub(crate) use failpoint::native_move_failpoints;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use store::{ConfiguredDerivedBindingV1, ConfiguredDerivedContinuationV1};
 
 #[cfg(any(test, feature = "projection-source-driver"))]
 mod source_staging_disk;

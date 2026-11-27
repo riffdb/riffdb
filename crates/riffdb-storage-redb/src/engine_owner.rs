@@ -524,7 +524,5 @@ mod tests {
 #[path = "source_working_domain_tests.rs"]
 mod source_working_domain_tests;
 
-#[cfg(unix)]
-pub(crate) mod source_reopen;
+#[cfg(test)]
 mod weak_backing;
-pub(crate) use weak_backing::MaintenanceWeakBackingControlV1;

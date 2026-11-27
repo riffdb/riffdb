@@ -15,7 +15,7 @@ use crate::{
 /// Domain-separated magic header of the V1 saga row layout (`ADR-0334`).
 ///
 /// A catalog V2 store reads and writes only this layout. On a catalog V3
-/// store it is conversion input only (`ADR-0381` decision 11).
+/// store it is a typed format error (`ADR-0381` decision 11, `ADR-0399`).
 pub const SAGA_INSTANCE_MAGIC: &[u8] = b"riffdb.saga.instance/v1\0";
 
 /// Domain-separated magic header of the V2 saga row layout (`ADR-0381`
@@ -25,9 +25,6 @@ pub const SAGA_INSTANCE_MAGIC_V2: &[u8] = b"riffdb.saga.instance/v2\0";
 
 /// Maximum UTF-8 bytes of an operator's abandon reason (`ADR-0381` decision 9).
 pub const MAX_SAGA_ABANDON_REASON_BYTES_V1: usize = 1024;
-
-/// The offline conversion an old-format saga row, frame or log names.
-pub const SAGA_OFFLINE_CONVERSION_COMMAND: &str = "riffdbd --convert-storage <ALIAS>";
 
 /// The durable layout one in-memory saga row is persisted in.
 ///
@@ -1034,8 +1031,8 @@ pub enum SagaInstanceErrorV1 {
     /// the lifecycle status (`ADR-0381` decisions 2, 7, 9 and 11).
     InvalidFormatState,
     /// A V1 saga row, frame or `.sagalog` was found on a catalog V3 store.
-    /// Only the offline conversion reads it (`ADR-0381` decision 11).
-    LegacyFormatRequiresConversion,
+    /// This release does not read it (`ADR-0381` decision 11, `ADR-0399`).
+    LegacyFormatUnsupported,
 }
 
 impl fmt::Display for SagaInstanceErrorV1 {
@@ -1072,10 +1069,9 @@ impl fmt::Display for SagaInstanceErrorV1 {
             Self::InvalidFormatState => formatter.write_str(
                 "saga authority pins, stuck reason or abandon record do not match the row format",
             ),
-            Self::LegacyFormatRequiresConversion => write!(
-                formatter,
+            Self::LegacyFormatUnsupported => formatter.write_str(
                 "a V1 saga row, frame or .sagalog is present on a catalog V3 store; \
-                 stop the node and run `{SAGA_OFFLINE_CONVERSION_COMMAND}`"
+                 this release does not read it",
             ),
         }
     }
@@ -2048,8 +2044,8 @@ impl StoredSagaInstanceV2 {
     /// Decodes one saga row that a store holding `format` rows may read.
     ///
     /// A V1 row on a store that holds V2 rows (a catalog V3 store) is the
-    /// typed [`SagaInstanceErrorV1::LegacyFormatRequiresConversion`]: only the
-    /// offline conversion reads it (`ADR-0381` decision 11). A V2 row on a
+    /// typed [`SagaInstanceErrorV1::LegacyFormatUnsupported`]: this release
+    /// does not read it (`ADR-0381` decision 11). A V2 row on a
     /// store that holds V1 rows is corrupt: a catalog V2 store never holds one.
     pub fn decode_for_format(
         bytes: &[u8],
@@ -2057,7 +2053,7 @@ impl StoredSagaInstanceV2 {
     ) -> Result<Self, SagaInstanceErrorV1> {
         match format {
             SagaRowFormatV1::V2 if is_encoded_saga_instance_v1(bytes) => {
-                Err(SagaInstanceErrorV1::LegacyFormatRequiresConversion)
+                Err(SagaInstanceErrorV1::LegacyFormatUnsupported)
             }
             SagaRowFormatV1::V1 if is_encoded_saga_instance_v2(bytes) => {
                 Err(SagaInstanceErrorV1::CorruptEncoding)
@@ -2105,52 +2101,9 @@ pub fn is_encoded_saga_instance(bytes: &[u8]) -> bool {
     is_encoded_saga_instance_v1(bytes) || is_encoded_saga_instance_v2(bytes)
 }
 
-/// Rewrites one V1 saga row as the V2 row the offline conversion commits
-/// (`ADR-0381` decision 12). WP-976 registers and runs it; it is not run by a
-/// running server.
-///
-/// `pin_for` derives the pin of each ledger entry (see the storage crate's
-/// derivation, which names a capability by its identity, never by revision
-/// equality, and answers `Underivable` when no evidence names an existing
-/// capability). A `BlockedAuthority` row with a pending `Compensate`
-/// invocation is written as `Compensating`; a `CompensationFailed` row, whose
-/// V1 layout records no reason, is parked with `OutcomeNotSuccess`, the only
-/// reason a V1 server could reach. Nothing else changes: the revision and
-/// fencing token are kept, so a V2 row is never mistaken for a newer write.
-/// A V2 row is returned unchanged (the conversion is idempotent per row).
-pub fn convert_saga_row_v1_to_v2(
-    row: StoredSagaInstanceV2,
-    mut pin_for: impl FnMut(&StoredSagaInstanceV2, &CommittedSagaStepRecordV1) -> StepAuthorityPinV1,
-) -> Result<StoredSagaInstanceV2, SagaInstanceErrorV1> {
-    if row.row_format() == SagaRowFormatV1::V2 {
-        return Ok(row);
-    }
-    let mut parts = row.to_parts();
-    parts.step_ledger = row
-        .step_ledger()
-        .iter()
-        .map(|entry| entry.clone().with_authority_pin(pin_for(&row, entry)))
-        .collect();
-    if parts.lifecycle_status == SagaLifecycleStatusV1::BlockedAuthority
-        && parts
-            .pending_invocation
-            .as_ref()
-            .is_some_and(|pending| pending.direction() == SagaStepDirectionV1::Compensate)
-    {
-        parts.lifecycle_status = SagaLifecycleStatusV1::Compensating;
-        parts.diagnostic_reason = None;
-    }
-    if parts.lifecycle_status == SagaLifecycleStatusV1::CompensationFailed {
-        parts.stuck_reason = Some(SagaCompensationStuckReasonV1::OutcomeNotSuccess);
-    }
-    parts.row_format = SagaRowFormatV1::V2;
-    parts.build()
-}
-
 /// Derives the request id of one saga step command: the saga id masked by the
 /// step's idempotency UUID, as a UUIDv7. The step command's audit rows are
-/// keyed by it, which is how the offline conversion finds the principal that
-/// authorised a committed step (`ADR-0381` decision 12).
+/// keyed by it.
 pub fn derive_saga_step_request_id(
     saga_id: SagaId,
     step_index: u16,

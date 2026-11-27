@@ -90,21 +90,6 @@ pub(crate) fn read_checkpoint_roots_for_registry_completion(
     )
 }
 
-/// Only this closed entry can select the retained writer-4 marker registry.
-/// Its read is opened internally from the immutable artifact owner.
-#[cfg(unix)]
-pub(crate) fn read_checkpoint_roots_owned_backup_v1(
-    owner: &crate::backup::OwnedBackupReadOnlyV1,
-) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
-    let read = owner.begin_read()?;
-    let history = read_checkpoint_roots_with_admission(
-        &read,
-        CheckpointRegistryAdmissionV1::OwnedBackup(owner),
-    )?;
-    owner.verify()?;
-    Ok(history)
-}
-
 fn read_checkpoint_roots_with_admission(
     transaction: &ReadTransaction,
     admission: CheckpointRegistryAdmissionV1<'_>,
@@ -228,19 +213,6 @@ pub(crate) fn validate_retained_history_for_registry_completion(
     )
 }
 
-#[cfg(unix)]
-pub(crate) fn validate_retained_history_owned_backup_v1(
-    owner: &crate::backup::OwnedBackupReadOnlyV1,
-) -> Result<Option<ChangelogHistoryStateV3>, StorageError> {
-    let read = owner.begin_read()?;
-    let history = validate_retained_history_with_admission(
-        &read,
-        CheckpointRegistryAdmissionV1::OwnedBackup(owner),
-    )?;
-    owner.verify()?;
-    Ok(history)
-}
-
 fn validate_retained_history_with_admission(
     transaction: &ReadTransaction,
     admission: CheckpointRegistryAdmissionV1<'_>,
@@ -341,55 +313,11 @@ fn validate_retained_audit_and_links(
     promotion.finish(history, table)
 }
 
-thread_local! {
-    static CONVERTED_PREDECESSOR_ROWS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// While held on this thread, the retained walk of a store begins at its
-/// minimum resume point instead of its first row, so the catalog V2 rows a
-/// conversion keeps below its `V2ToV3` cut until the below-anchor deletion
-/// (`ADR-0384` decisions 10 (vi) and 12) are not walked as part of the V3
-/// chain. Entered only by the stopped-node conversion's own steps, which
-/// separately bind the row below the cut to the fact's predecessor tail.
-/// Everywhere else a row below the minimum resume point stays corruption.
-/// Leaving a scope restores the value it found, so nested scopes compose.
-pub(crate) struct ConvertedPredecessorRowsScopeV1 {
-    previous: bool,
-}
-
-impl ConvertedPredecessorRowsScopeV1 {
-    pub(crate) fn enter() -> Self {
-        Self {
-            previous: CONVERTED_PREDECESSOR_ROWS.with(|scope| scope.replace(true)),
-        }
-    }
-}
-
-impl Drop for ConvertedPredecessorRowsScopeV1 {
-    fn drop(&mut self) {
-        CONVERTED_PREDECESSOR_ROWS.with(|scope| scope.set(self.previous));
-    }
-}
-
-/// Whether this thread is inside a conversion step's scope.
-pub(crate) fn converted_predecessor_scope_active() -> bool {
-    CONVERTED_PREDECESSOR_ROWS.with(std::cell::Cell::get)
-}
-
-/// The retained walk: every row, or inside a conversion step's scope the rows
-/// from the minimum resume point on.
+/// The retained walk: every row.
 fn retained_walk<'table>(
     table: &'table impl ReadableTable<&'static [u8], &'static [u8]>,
-    history: ChangelogHistoryStateV3,
 ) -> Result<redb::Range<'table, &'static [u8], &'static [u8]>, StorageError> {
-    if converted_predecessor_scope_active() {
-        let start = history.minimum_resume().sequence().get().to_be_bytes();
-        table
-            .range::<&[u8]>(start.as_slice()..)
-            .map_err(precommit_storage_error)
-    } else {
-        table.iter().map_err(precommit_storage_error)
-    }
+    table.iter().map_err(precommit_storage_error)
 }
 
 // Shared chain check; does not grant a V1 or V2 writer permit.
@@ -426,7 +354,7 @@ pub(crate) fn validate_retained_rows(
         }
         let mut batch_bytes = Vec::with_capacity(8 * 1024 * 1024);
         let mut batch_rows: Vec<BatchRow> = Vec::with_capacity(BATCH_ROWS);
-        let mut iter = retained_walk(table, history)?;
+        let mut iter = retained_walk(table)?;
         loop {
             batch_bytes.clear();
             batch_rows.clear();
@@ -533,7 +461,7 @@ pub(crate) fn validate_retained_rows(
         }
     }
     #[cfg(not(all(unix, not(test))))]
-    for entry in retained_walk(table, history)? {
+    for entry in retained_walk(table)? {
         let (key, value) = entry.map_err(precommit_storage_error)?;
         let summary = crate::history_stub::resolve_history_summary(value.value())?;
         if key.value() != summary.binding().sequence.get().to_be_bytes()
@@ -761,8 +689,6 @@ pub(crate) fn read_checkpoint_roots_for_write(
 enum CheckpointRegistryAdmissionV1<'owner> {
     Current(std::marker::PhantomData<&'owner ()>),
     RegistryCompletion,
-    #[cfg(unix)]
-    OwnedBackup(&'owner crate::backup::OwnedBackupReadOnlyV1),
 }
 impl CheckpointRegistryAdmissionV1<'_> {
     fn current() -> Self {
@@ -771,35 +697,19 @@ impl CheckpointRegistryAdmissionV1<'_> {
     fn permits_inactive(&self) -> bool {
         matches!(self, Self::Current(_) | Self::RegistryCompletion)
     }
-    fn accepts_known(
-        &self,
-        registry: riffdb_types::SchemaHash,
-        database: riffdb_types::DatabaseId,
-    ) -> bool {
-        self.accepts_active(registry, database)
-            || (self.permits_inactive() && registry == PRE_V3_REGISTRY)
+    fn accepts_known(&self, registry: riffdb_types::SchemaHash) -> bool {
+        self.accepts_active(registry) || (self.permits_inactive() && registry == PRE_V3_REGISTRY)
     }
-    fn accepts_active(
-        &self,
-        registry: riffdb_types::SchemaHash,
-        database: riffdb_types::DatabaseId,
-    ) -> bool {
+    fn accepts_active(&self, registry: riffdb_types::SchemaHash) -> bool {
         match self {
             Self::Current(_) => {
                 registry == current_record_registry_digest()
-                    || crate::conversion_admission::admits(&registry, database)
                     || registry == crate::store::PRE_COMPLETION_REGISTRY
             }
             Self::RegistryCompletion => {
                 registry == current_record_registry_digest()
-                    || crate::conversion_admission::admits(&registry, database)
                     || registry == crate::store::PRE_COMPLETION_REGISTRY
                     || registry == crate::store::PRE_SOURCE_CUT_REGISTRY
-            }
-            #[cfg(unix)]
-            Self::OwnedBackup(owner) => {
-                owner.marker().identity().writer().get() == 4
-                    && registry == owner.marker().registry_digest()
             }
         }
     }
@@ -906,7 +816,7 @@ fn validate_root_evidence(
     let database = *decode_database_identity_v1(&root_read(reader, META_DATABASE_ID)?)
         .map_err(codec_error)?
         .value();
-    if !admission.accepts_known(registry, database) {
+    if !admission.accepts_known(registry) {
         return Err(storage_error(StorageErrorKind::IncompatibleFormat));
     }
     let mut present = 0;
@@ -934,10 +844,7 @@ fn validate_root_evidence(
         }
         return Ok(None);
     }
-    if !admission.accepts_active(registry, database)
-        || present != required
-        || !reader.holds_present()
-    {
+    if !admission.accepts_active(registry) || present != required || !reader.holds_present() {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
     if !reader.history_present() {

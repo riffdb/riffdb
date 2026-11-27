@@ -27,18 +27,6 @@ pub(crate) fn require_reconciled_source_open(
 ) -> Result<(), StorageError> {
     match current_promotion(transaction)? {
         CurrentPromotion::None | CurrentPromotion::Retired(..) => Ok(()),
-        // Inside the stopped-node conversion only: a converted store's catalog
-        // V2 promotion, reconciled before the cut, is retired after step (vi)'s
-        // validation (`ADR-0384` decisions 10 and 12).
-        CurrentPromotion::Unretired(record)
-            if crate::changelog_v3_roots::converted_predecessor_scope_active()
-                && record.attempt().selection().is_some_and(|selection| {
-                    selection.published_lineage().catalog_digest()
-                        == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-                }) =>
-        {
-            Ok(())
-        }
         CurrentPromotion::Unretired(_) => Err(storage_error(StorageErrorKind::Unavailable)),
     }
 }
@@ -231,13 +219,7 @@ fn current_record_and_lineage(
         return Ok(None);
     }
     let audit = transaction.open_table(AUDIT).map_err(table_error)?;
-    // A converted store's anchor is its `V2ToV3` cut, whose fact keeps the
-    // catalog V2 predecessor history: the promotion's control row is found
-    // from that predecessor anchor and matched against the predecessor
-    // lineage, which differs from the current one only in the catalog digest
-    // (`ADR-0384` decision 12).
-    let named =
-        crate::native_source_fresh::cut::read_cut_predecessor(&audit, current)?.unwrap_or(current);
+    let named = current;
     // A promotion's anchor covers exactly start/control/success, so its control
     // key is determined by the retained anchor even after history reclamation.
     // This is one bounded lookup, preserving the existing V1 CLEAN open path.
@@ -655,19 +637,6 @@ pub(crate) fn validate_record(
     {
         return Err(corrupt());
     }
-    // On a converted store the catalog V2 promotion is checked against the
-    // predecessor history its `V2ToV3` cut fact keeps, which differs from the
-    // converted lineage only in the catalog digest (`ADR-0384` decision 12).
-    // Any other store keeps the ordinary check against its own history.
-    let retained = if expected.lineage().catalog_digest()
-        == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-        && retained.lineage().catalog_digest()
-            == riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-    {
-        crate::native_source_fresh::cut::read_cut_predecessor(audit, retained)?.unwrap_or(retained)
-    } else {
-        retained
-    };
     for row in record.service_audits().map_err(|_| corrupt())? {
         let encoded = encode_service_audit_record_v3(&row).map_err(codec_error)?;
         if audit

@@ -851,7 +851,14 @@ mod tests {
             timestamp(130),
         )
         .expect("v1 row");
-        let converted = riffdb_types::convert_saga_row_v1_to_v2(v1, |_, _| pin).expect("v2 row");
+        let mut parts = v1.to_parts();
+        parts.step_ledger = v1
+            .step_ledger()
+            .iter()
+            .map(|entry| entry.clone().with_authority_pin(pin))
+            .collect();
+        parts.row_format = riffdb_types::SagaRowFormatV1::V2;
+        let converted = parts.build().expect("v2 row");
         let mut parts = converted.to_parts();
         parts.pending_invocation = Some(
             PendingStepInvocationV1::new(

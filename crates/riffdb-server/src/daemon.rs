@@ -16,11 +16,6 @@ pub(crate) mod promotion_retry;
 
 #[path = "daemon_replication_roles.rs"]
 pub(crate) mod replication_roles;
-#[path = "daemon_storage_conversion.rs"]
-pub(crate) mod storage_conversion;
-#[cfg(feature = "test-fixtures")]
-#[path = "daemon_storage_conversion_fixture.rs"]
-mod storage_conversion_fixture;
 
 mod checkpoint_progress;
 
@@ -525,13 +520,8 @@ fn restore_request_from_receipt(
 /// diagnostics. All later process failures retain one static nonsecret message.
 #[must_use]
 pub fn riffdbd_main() -> ExitCode {
-    if let Some(code) = crate::version::early_version_from_env()
-        .or_else(crate::version::early_help_from_env)
-        .or_else(|| {
-            storage_conversion::early_storage_conversion_from_env(
-                &storage_conversion::ConversionRegistry::PRODUCTION,
-            )
-        })
+    if let Some(code) =
+        crate::version::early_version_from_env().or_else(crate::version::early_help_from_env)
     {
         return code;
     }
@@ -712,22 +702,6 @@ fn test_failure_evidence(error: &DaemonError) -> String {
         _ => {}
     }
     evidence
-}
-
-/// `riffdbd` with the conversion host running the test-fixtures registry
-/// instead of the empty production one; every other invocation is `riffdbd`.
-#[cfg(feature = "test-fixtures")]
-pub(crate) fn riffdbd_conversion_fixture_main() -> ExitCode {
-    storage_conversion::early_storage_conversion_from_env(&storage_conversion_fixture::REGISTRY)
-        .unwrap_or_else(riffdbd_main)
-}
-
-#[cfg(feature = "test-fixtures")]
-pub(crate) fn riffdbd_production_conversion_fixture_main() -> ExitCode {
-    storage_conversion::early_storage_conversion_from_env(
-        &storage_conversion::ConversionRegistry::PRODUCTION,
-    )
-    .unwrap_or_else(riffdbd_main)
 }
 
 #[cfg(feature = "test-fixtures")]

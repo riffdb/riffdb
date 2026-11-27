@@ -39,7 +39,6 @@ pub(crate) fn early_help_from_env() -> Option<ExitCode> {
         return None;
     }
     let usage = b"Usage: riffdbd [--config PATH] [OPTIONS]\n\
-       riffdbd --convert-storage ALIAS [--config PATH] [OPTIONS]\n\
 \n\
   --config PATH              Read server settings from TOML\n\
   --mode primary|follower    Select the configured replication role\n\
@@ -49,9 +48,6 @@ pub(crate) fn early_help_from_env() -> Option<ExitCode> {
   --audience NAME            Set the authentication audience\n\
   --capability-keys PATH     Set the protected capability digest key file\n\
   --idempotency-keys PATH    Set the protected idempotency digest key file\n\
-  --convert-storage ALIAS    As the first argument, on a stopped node: run\n\
-                             the registered storage conversions of that\n\
-                             database in place, then exit\n\
   -h, --help                 Print usage\n\
   -V, --version              Print the version\n\
 \n\

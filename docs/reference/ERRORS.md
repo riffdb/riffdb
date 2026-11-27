@@ -105,8 +105,7 @@ the plain startup refusal line carries the same remedy and prose.
 
 | Remedy | Raised for | Operator action |
 |---|---|---|
-| `convert_storage` | A V1 saga row, a V1 saga journal frame, or a `.sagalog` file on a catalog V3 store (`ADR-0381`). | `fix` is `stop_the_node_and_rerun_riffdbd_convert_storage`: stop the node and rerun `riffdbd --convert-storage <ALIAS>`. See [Upgrade and Removal](../upgrade-removal.md). |
-| `create_new_database` | A store, backup or archive written by another release: any marker inventory that carries another release's marker or fence, or a present store with no marker (refused before any engine open), or this release's pair over a store whose catalog is not V3 or whose origin is not `FreshV3` (`ADR-0399`). | `fix` is `create_a_new_database_with_this_release`. The daemon exits with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and binary identities and `action=create_new_database`, and changes nothing. Keep the earlier binary to read the old data; see [Upgrade and Removal](../upgrade-removal.md). |
+| `create_new_database` | A V1 saga row, a V1 saga journal frame, or a `.sagalog` file on a catalog V3 store (`ADR-0381`); a store, backup or archive written by another release: any marker inventory that carries another release's marker or fence, or a present store with no marker (refused before any engine open), or this release's pair over a store whose catalog is not V3 or whose origin is not `FreshV3` (`ADR-0399`). | `fix` is `create_a_new_database_with_this_release`. The daemon exits with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and binary identities and `action=create_new_database`, and changes nothing. Keep the earlier binary to read the old data; see [Upgrade and Removal](../upgrade-removal.md). |
 
 A present store that holds only half of this release's own marker pair (the
 fence without the v2 marker, or the v2 marker without the fence) was left by an

@@ -1,32 +1,20 @@
 //! The scoped resolver is never registered for ambient same-database lookup.
 //! Constructors below require actual native preparation/validation custody.
 use super::*;
-#[cfg(unix)]
-#[path = "history_stub_private_reads/immutable_backup.rs"]
-mod immutable_backup;
-#[cfg(unix)]
-pub(crate) use immutable_backup::{ImmutableBackupReadsV1, begin_immutable_backup_reads};
-#[cfg(unix)]
-use riffdb_types::OwnedCapacitySharedV1;
 use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
 // Ordinary restoration retains its unchanged owner/registration behavior.
-// Only the closed immutable-maintenance arm constructs the charged variant.
 #[derive(Clone)]
 pub(super) enum PrivateResolverOwnerV1 {
     Restore(Arc<HistoryResolver>),
-    #[cfg(unix)]
-    Immutable(OwnedCapacitySharedV1<immutable_backup::ImmutableResolverV1>),
 }
 impl std::ops::Deref for PrivateResolverOwnerV1 {
     type Target = HistoryResolver;
     fn deref(&self) -> &HistoryResolver {
         match self {
             Self::Restore(owner) => owner,
-            #[cfg(unix)]
-            Self::Immutable(owner) => owner,
         }
     }
 }
@@ -34,17 +22,6 @@ impl PrivateResolverOwnerV1 {
     fn same_allocation(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Restore(left), Self::Restore(right)) => Arc::ptr_eq(left, right),
-            #[cfg(unix)]
-            (Self::Immutable(left), Self::Immutable(right)) => left.same_allocation(right),
-            #[cfg(unix)]
-            _ => false,
-        }
-    }
-    #[cfg(unix)]
-    fn immutable(&self) -> Option<&OwnedCapacitySharedV1<immutable_backup::ImmutableResolverV1>> {
-        match self {
-            Self::Immutable(owner) => Some(owner),
-            Self::Restore(_) => None,
         }
     }
 }
@@ -141,13 +118,6 @@ impl Drop for ScopedPrivateReads {
                     *current = None;
                 }
             });
-        }
-        #[cfg(unix)]
-        if matches!(&self.resolver, PrivateResolverOwnerV1::Immutable(_)) {
-            // Retire the actual immutable interval BEFORE its resolver charge.
-            // Ordinary Restore never takes this branch: its fields keep the
-            // exact old resolver-first, interval-second destruction order.
-            drop(self.owner.take());
         }
         // Dropping the unfinished actual read owner permanently invalidates it.
     }

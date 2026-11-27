@@ -133,12 +133,6 @@ pub fn durable_format_fence_marker_path(database_path: &Path) -> PathBuf {
     sibling_with_suffix(database_path, FENCE_MARKER_SUFFIX)
 }
 
-/// The `.riffdb-format-v1` sibling path, by its historical name.
-#[must_use]
-pub(crate) fn legacy_v1_durable_format_marker_path(database_path: &Path) -> PathBuf {
-    durable_format_fence_marker_path(database_path)
-}
-
 /// Compares immutable path/marker identity without opening redb.
 pub fn preflight_durable_format_path(
     database_path: &Path,

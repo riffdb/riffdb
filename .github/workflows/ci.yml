@@ -87,39 +87,9 @@ jobs:
       - name: Prove exactly-once target scheduling
         run: ./scripts/check-test-partition-coverage
 
-  # ADR-0384 "Earlier binaries in CI": the pinned earlier binaries of
-  # fixtures/compatibility/previous-binaries-v1.json, each built once from its
-  # exact commit with --locked and cached by the manifest's commits and
-  # features, before any test partition runs. The tests that use them fail
-  # when a binary is missing; nothing here builds one on demand.
-  previous-binaries:
-    name: Pinned earlier binaries
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Cache pinned earlier binaries
-        id: previous-binaries
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/riffdb/previous-binaries
-          key: previous-binaries-${{ runner.os }}-${{ hashFiles('fixtures/compatibility/previous-binaries-v1.json', 'scripts/build-previous-binaries') }}
-      - name: Install pinned Rust toolchain
-        if: steps.previous-binaries.outputs.cache-hit != 'true'
-        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-      - name: Fetch the pinned commits
-        if: steps.previous-binaries.outputs.cache-hit != 'true'
-        # The checkout is shallow: fetch exactly the pinned commits.
-        run: ./scripts/build-previous-binaries --fetch
-      - name: Build the pinned earlier binaries
-        if: steps.previous-binaries.outputs.cache-hit != 'true'
-        run: ./scripts/build-previous-binaries
-
   test:
     name: Tests (${{ matrix.partition }}/4)
-    needs: [test-partition-coverage, previous-binaries]
+    needs: [test-partition-coverage]
     strategy:
       fail-fast: false
       matrix:
@@ -149,12 +119,6 @@ jobs:
         with:
           path: target
           key: target-${{ runner.os }}-${{ env.RUST_TARGET }}-${{ env.RUST_TOOLCHAIN }}-test-d0-${{ matrix.partition }}-${{ hashFiles('Cargo.lock') }}
-      - name: Restore pinned earlier binaries
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/riffdb/previous-binaries
-          key: previous-binaries-${{ runner.os }}-${{ hashFiles('fixtures/compatibility/previous-binaries-v1.json', 'scripts/build-previous-binaries') }}
-          fail-on-cache-miss: true
       - name: Install pinned cargo-nextest
         run: |
           source scripts/tool-versions

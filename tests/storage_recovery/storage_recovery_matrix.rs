@@ -67,7 +67,7 @@ use riffdb_storage_api::{
     ValidatedPrefixEntityTransitionCounts, command_write_set_upper_bound_v1, decode_index_entry_v1,
     decode_index_entry_v2, decode_index_migration_row, derive_event_hash_v1,
     encode_administration_sequence_allocator_v1, encode_index_entry_v1_fixture,
-    encode_index_entry_v2, encode_record_registry_v2, encode_service_audit_record_v2,
+    encode_index_entry_v2, encode_service_audit_record_v2,
 };
 use riffdb_storage_redb::{
     ProtectedEventConsumerLeaseV1, ProtectedEventConsumerResolutionV1, RedbCommitProfile,
@@ -5005,39 +5005,6 @@ fn validated_prefix_checkpoint_incarnation_mismatch_falls_back() {
         matches!(outcome, StructuralOpenOutcome::Clean(_)),
         "full validation of unchanged authoritative lineage must open clean"
     );
-}
-
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
-#[test]
-fn pre_validated_prefix_registry_digest_migrates_on_open() {
-    let path = TestDatabasePath::new("pre-validated-prefix-migrate");
-    let mut store = RedbStore::open(&path.0).expect("open");
-    riffdb_storage_redb::initialize_legacy_database_fixture(&mut store, database_id())
-        .expect("initialize");
-    drop(store);
-
-    // Downgrade registry digest to PRE_VALIDATED (44-schema frozen digest).
-    const PRE: [u8; 32] = [
-        0xe1, 0x59, 0x2f, 0xba, 0x8c, 0x33, 0x8a, 0xee, 0x4e, 0xd7, 0x17, 0x8b, 0x6a, 0x09, 0xbb,
-        0xcf, 0x88, 0x26, 0x7e, 0x5c, 0xd4, 0x33, 0xfa, 0x23, 0x31, 0x19, 0x9c, 0xaa, 0x3c, 0xd2,
-        0xe8, 0xcd,
-    ];
-    {
-        let database = Database::create(&path.0).expect("open");
-        let txn = database.begin_write().expect("write");
-        {
-            let mut meta = txn.open_table(META).expect("meta");
-            let encoded = encode_record_registry_v2(riffdb_types::SchemaHash::from_bytes(PRE))
-                .expect("encode pre digest");
-            meta.insert("record_registry/v2", encoded.as_bytes())
-                .expect("insert");
-        }
-        txn.commit().expect("commit");
-    }
-
-    // Open must migrate PRE_VALIDATED → current without error.
-    let store = RedbStore::open(&path.0).expect("migrate from PRE_VALIDATED");
-    let _ = complete_startup_pass(store);
 }
 
 // ===== RT-A fix round: count-guard, write-gate, binding, and seeded-chain coverage =====

@@ -35,10 +35,8 @@ mod retention_admission;
 mod source_command_prefix;
 #[path = "store/source_native_read.rs"]
 mod source_native_read;
-mod source_offline_original;
 #[path = "store/source_original_cursor.rs"]
 mod source_original_cursor;
-pub(crate) use source_offline_original::SourceOriginalHistoryConstructionV1;
 #[path = "store/source_original_retention.rs"]
 mod source_original_retention;
 #[path = "store/source_primary_base.rs"]
@@ -46,7 +44,6 @@ mod source_primary_base;
 pub(crate) use retention_admission::RetentionWriteBegin;
 #[cfg(test)]
 pub(crate) use source_native_read::SourceOwnedNativeRead;
-pub(crate) use source_native_read::native_read_error;
 #[cfg(any(test, feature = "projection-source-driver"))]
 pub(crate) use source_original_cursor::OriginalSourceCursor;
 pub(crate) use source_original_retention::{
@@ -3185,7 +3182,6 @@ impl RedbStore {
                     .map_err(crate::error::codec_error)?;
                 if observed.value()
                     == &riffdb_storage_api::proto_codec::current_record_registry_digest()
-                    || crate::conversion_admission::admits_meta(observed.value(), &metadata)
                 {
                     RegistryMigration::Current
                 } else if observed.value() == &PRE_COMPLETION_REGISTRY
@@ -9944,27 +9940,17 @@ impl Drop for SharedRedb {
 #[path = "locator_close_preflight_tests.rs"]
 mod locator_close_preflight_tests;
 
-#[cfg(unix)]
-pub(crate) use source_native_read::{
-    OfflineKernelConstructionV1, SourceOwnedOfflineReadV1, offline_source_control_bytes,
-};
-
 #[cfg(test)]
 #[path = "store/retention_rotation_fixture.rs"]
 mod retention_rotation_fixture;
 
 mod configured_source_open;
-#[cfg(unix)]
-pub(crate) use configured_source_open::read_identity_from_owned_backup_v1;
 pub(crate) use configured_source_open::{
     open_configured_current, read_identity_from_read_transaction,
 };
 use configured_source_open::{
     read_identity_from_read_transaction_for_recovery, read_identity_from_write_transaction,
 };
-
-#[cfg(all(unix, test, feature = "projection-source-driver"))]
-mod source_checkpoint_input;
 
 #[path = "store/source_usage_commit.rs"]
 mod source_usage_commit;

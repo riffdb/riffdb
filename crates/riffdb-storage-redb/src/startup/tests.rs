@@ -92,6 +92,7 @@ fn validated_migration_bundle() -> &'static ValidatedContractBundle {
 struct TestDatabasePath(
     PathBuf,
     // Held only so `Drop` removes the whole scope.
+    #[expect(dead_code, reason = "held only so Drop removes the whole scope")]
     crate::test_path::ScopedDirectory,
 );
 
@@ -1277,70 +1278,6 @@ fn sealed_offline_scrub_refuses_exclusive_owner_and_corruption_without_mutation(
     assert_authority_snapshot_unchanged(
         &before_corrupt_refusal,
         &complete_authority_snapshot(&path.0),
-    );
-}
-
-#[ignore = "ADR-0399: conversion/upgrade path removed by WP-998"]
-// req: STO-023, REC-004
-#[test]
-fn complete_copy_preserves_clean_eligibility_but_registry_migration_invalidates_it() {
-    let source = TestDatabasePath::new("clean-lifecycle-copy-source");
-    certify_clean_close(initialized_store(&source, database_id(0x7c)));
-    let copied = source.1.join("complete-copy.redb");
-    std::fs::copy(&source.0, &copied).expect("copy database file");
-    let mut source_journal = source.0.as_os_str().to_os_string();
-    source_journal.push(".riffjournal");
-    let mut copied_journal = copied.as_os_str().to_os_string();
-    copied_journal.push(".riffjournal");
-    std::fs::copy(PathBuf::from(source_journal), PathBuf::from(copied_journal))
-        .expect("copy matching journal");
-    std::fs::copy(
-        crate::format_preflight::durable_format_fence_marker_path(&source.0),
-        crate::format_preflight::durable_format_fence_marker_path(&copied),
-    )
-    .expect("copy matching fence marker");
-    std::fs::copy(
-        crate::durable_format_marker_path(&source.0),
-        crate::durable_format_marker_path(&copied),
-    )
-    .expect("copy matching format marker");
-
-    let copied_store = RedbStore::open(&copied).expect("open complete lifecycle copy");
-    let copied_session = copied_store
-        .begin_structural_evidence(inputs())
-        .expect("select copied lifecycle mode");
-    assert!(
-        copied_session.clean_close_fast_path(),
-        "a byte-exact complete stopped lifecycle unit preserves eligibility"
-    );
-    drop(copied_session);
-
-    // A predecessor fixture must actually be inactive. Downgrading only the
-    // registry of the already active V3 source leaves incompatible V3 roots.
-    let predecessor = TestDatabasePath::new("clean-lifecycle-inactive-predecessor");
-    drop(initialized_store(&predecessor, database_id(0x7c)));
-    let raw = redb::Database::open(&predecessor.0).expect("open registry migration source");
-    let write = raw.begin_write().expect("begin registry migration fixture");
-    {
-        let mut meta = write.open_table(META).expect("open migration meta");
-        let encoded = riffdb_storage_api::proto_codec::encode_record_registry_v2(
-            riffdb_types::SchemaHash::from_bytes(PRE_RETENTION_WATERMARK_REGISTRY_DIGEST),
-        )
-        .expect("encode predecessor registry");
-        meta.insert(META_RECORD_REGISTRY, encoded.as_bytes())
-            .expect("install predecessor registry");
-        meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
-            .expect("remove lifecycle absent from predecessor registry");
-    }
-    write.commit().expect("commit registry migration fixture");
-    drop(raw);
-    let migrated = RedbStore::open(&predecessor.0).expect("migrate predecessor registry");
-    let migrated_session = migrated
-        .begin_structural_evidence(inputs())
-        .expect("select post-migration lifecycle mode");
-    assert!(
-        !migrated_session.clean_close_fast_path(),
-        "registry migration from a lifecycle-free predecessor must require complete validation"
     );
 }
 

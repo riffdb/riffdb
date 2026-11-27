@@ -186,11 +186,6 @@ pub(crate) fn decode_contract_migration_journal_v2_key(
 const ONLINE_MIGRATION_SYNC_KEY_TAG: u8 = 0x68;
 const ONLINE_MIGRATION_SYNC_KEY_BYTES: usize = 1 + UUID_KEY_BYTES;
 
-/// Every online-migration sync key in `CONTRACT_MIGRATION_JOURNAL`.
-pub(crate) fn online_migration_sync_key_range() -> std::ops::Range<&'static [u8]> {
-    &[ONLINE_MIGRATION_SYNC_KEY_TAG]..&[ONLINE_MIGRATION_SYNC_KEY_TAG + 1]
-}
-
 pub(crate) const fn encode_online_migration_sync_key(
     operation_id: ContractMigrationOperationId,
 ) -> [u8; ONLINE_MIGRATION_SYNC_KEY_BYTES] {
@@ -612,14 +607,6 @@ fn contract_bundle_key_capacity(lineage: &ContractLineage) -> Result<usize, Phys
         .checked_add(lineage.as_bytes().len())
         .and_then(|value| value.checked_add(U64_KEY_BYTES))
         .ok_or(PhysicalKeyError::SizeOverflow)
-}
-/// Same builder capacity, priced before a Source catalog key is constructed.
-#[cfg(all(test, feature = "projection-source-driver"))]
-pub(crate) fn contract_bundle_key_allocation_bound(
-    lineage: &ContractLineage,
-) -> Result<u64, PhysicalKeyError> {
-    riffdb_types::owned_allocation_capacity_bound_v1(contract_bundle_key_capacity(lineage)?, 1)
-        .map_err(|_| PhysicalKeyError::SizeOverflow)
 }
 
 pub(crate) fn decode_contract_bundle_key(

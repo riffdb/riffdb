@@ -65,7 +65,6 @@ mod command_prefix;
 mod command_segment_preparation;
 mod compaction;
 mod control_store;
-mod conversion_admission;
 pub use control_store::{
     CONTROL_STORE_SUFFIX, ControlDurabilityBoundary, ControlKillPhase, ControlKillPoint,
     RedbControlStore, control_store_path,
@@ -132,7 +131,7 @@ mod source_working_domain;
 #[doc(hidden)]
 pub use joined_maintenance_worker::RedbJoinedMaintenanceWorkerControl;
 pub use native_initial_dependency::{NativeDependencyCancellation, OwnedNativeDependencyWait};
-pub use source_execution_domain::{SourceExecutionBootstrapV1, SourceOperationTaskRetirementV1};
+pub use source_execution_domain::SourceExecutionBootstrapV1;
 
 mod locator_build_domain;
 mod locator_builder;
@@ -170,8 +169,6 @@ mod query_diagnostics;
 mod reads;
 mod retention;
 mod saga;
-#[doc(hidden)]
-pub mod saga_conversion;
 mod shared_ports;
 mod source_charge;
 mod source_continuation;
@@ -446,22 +443,18 @@ pub use maintenance::validate_maintenance_receipt_fixture;
 pub use maintenance::validate_migration_receipt_fixture;
 pub use maintenance::{
     ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1,
-    CONVERSION_HYDRATION_MARGIN_PERCENT, ConversionArchiveV1, ConversionCatalogV1,
-    ConversionDryRunRefusalV1, ConversionIntakeRefusalV1, ConversionIntakeV1,
-    ConversionMarkerInventoryV1, ConversionOriginalMarkerV1, ConversionPredecessorV1,
-    ConversionStoreV1, ConvertedRecordsV1, DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES,
-    RedbArchiveFrames, RedbArchiveProjectionRebuild, RedbArchiveRepository,
-    RedbArchiveRestoreStage, RedbBootstrapCandidate, RedbBootstrapCatalogSession,
-    RedbBootstrapCustodyRead, RedbBootstrapMaterializationInput, RedbBootstrapMaterializer,
-    RedbBootstrapReceiverRepository, RedbBootstrapRepository, RedbBootstrapSourceBuild,
-    RedbBootstrapStage, RedbBootstrapVerification, RedbFollowerAcknowledgementPreparation,
-    RedbFollowerColumnarBuild, RedbFollowerColumnarScratch, RedbHeldBootstrapSource,
-    RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
-    RedbMigrationDiskReservation, RedbPreparedArchiveRestore, RedbPrivateArchiveRestoreCandidate,
-    RedbPublishedBootstrapCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
-    RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedBootstrapCandidate,
-    RedbValidatedPrivateArchiveRestore, RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
-    conversion_dry_run_required_bytes, conversion_v1_fence_marker, conversion_v2_marker,
+    DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbArchiveFrames, RedbArchiveProjectionRebuild,
+    RedbArchiveRepository, RedbArchiveRestoreStage, RedbBootstrapCandidate,
+    RedbBootstrapCatalogSession, RedbBootstrapCustodyRead, RedbBootstrapMaterializationInput,
+    RedbBootstrapMaterializer, RedbBootstrapReceiverRepository, RedbBootstrapRepository,
+    RedbBootstrapSourceBuild, RedbBootstrapStage, RedbBootstrapVerification,
+    RedbFollowerAcknowledgementPreparation, RedbFollowerColumnarBuild, RedbFollowerColumnarScratch,
+    RedbHeldBootstrapSource, RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation,
+    RedbMaintenanceStorage, RedbMigrationDiskReservation, RedbPreparedArchiveRestore,
+    RedbPrivateArchiveRestoreCandidate, RedbPublishedBootstrapCandidate,
+    RedbReplayedArchiveRestore, RedbSealedArchiveRestore, RedbSealedStagedRestore,
+    RedbStagedRestore, RedbValidatedBootstrapCandidate, RedbValidatedPrivateArchiveRestore,
+    RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
 };
 pub use maintenance::{
     PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,
@@ -532,14 +525,12 @@ pub use administration::{
 pub use compaction::{MAX_COMPACTION_PASSES, RedbOfflineCompaction, StorageCompactionResultV1};
 pub use owned_snapshot::RedbOwnedSnapshot;
 
-mod source_descriptor_capacity;
 #[path = "store/source_native_numerical_pool.rs"]
 mod source_native_numerical_pool;
 
 #[cfg(unix)]
 pub use maintenance::{
     SourceMaintenanceAccessV1, SourceOfflineStorageSlotV1, SourceOrdinaryMaintenanceV1,
-    SourceOwnedOperationV1, SourceReturnedStorageV1, SourceStorageReturnFailureV1,
 };
 
 #[cfg(test)]

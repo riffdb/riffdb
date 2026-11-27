@@ -324,16 +324,6 @@ hold_id = {hold_hex:?}
         self.start_with_env(name, mode, &[])
     }
 
-    /// [`Self::start`] with `binary`, such as a pinned earlier `riffdbd`.
-    pub(super) fn start_binary(
-        &self,
-        binary: &Path,
-        name: &str,
-        mode: Option<&str>,
-    ) -> ChildProcessController {
-        self.start_binary_with_env(binary, name, mode, &[])
-    }
-
     /// Starts node `name` with the given extra environment and waits for
     /// ordinary readiness.
     pub(super) fn start_with_env(

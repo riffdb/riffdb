@@ -6772,18 +6772,6 @@ is authorized.
 - `PRT-005`: A retired store whose receipt is absent MUST stay ready and report
   the standing promotion-receipt finding until the receipt is restored or the
   loss acknowledged.
-- `PRT-006`: An unretired earlier-release promotion MUST be reconciled before
-  the cut and retired after it with `receipt_evidence = Joined`, a rerun after a
-  cut between them MUST complete it, and no row MAY be lost.
-- `PRT-007`: With the ledger lost, the conversion MUST refuse an unretired
-  promotion unless the operator passes the explicit acceptance, MUST then retire
-  it as `AbsentAccepted` keeping every row, and MUST never override a present
-  receipt.
-- `PRT-008`: The conversion host MUST refuse a running or foreign store, resolve
-  configuration and validation inputs as the daemon does, run a registered
-  test-fixtures conversion idempotently across a process cut in each phase,
-  decide refusals before any change leaving the store byte-identical, and change
-  its fixture marker only after preparation and before the first commit.
 - `PRT-009`: The frozen retirement vectors MUST decode byte-identically.
 
 ## 13.6 MVP authorization
@@ -10807,10 +10795,6 @@ behavior:
 - `SGC-011`: The V2 saga encoding MUST round-trip its golden fixture, and a V1
   saga row or frame, or a `.sagalog` file, on a catalog V3 store MUST be a typed
   format error.
-- `SGC-012`: The conversion MUST carry every saga held in rows, in the
-  `.sagalog` and in journal saga frames, pin each committed effectful step or
-  list it as underivable, write a revoked-capability saga so that it
-  compensates, and delete the `.sagalog` after the saga rows commit.
 
 ### 24.5.6 Exact application installation and adapter conformance
 
@@ -10997,57 +10981,6 @@ behavior:
 - `CVT-005`: A catalog V3 follower MUST promote with its inheritance fact and
   retirement record, restart as a full primary, complete an online contract
   migration and seed a new follower.
-- `CVT-006`: The conversion MUST decide the marker inventory before any engine
-  open, refusing an unknown one, including an epoch-2 writer-3 store, with no
-  file touched; MAY then repair the engine of a store it holds; and MUST refuse,
-  before any change to markers or logical content (the rows of the last durable
-  engine commit) and with a typed reason and remedy, a running daemon, a fenced
-  store, an attached follower, a registration that is not Retired, a legacy
-  hold, an unshipped archive tail, a projection or derived-provider checkpoint
-  behind the tail, an online contract migration in flight, an open maintenance
-  receipt, an unresolved fence, an epoch-2 writer-3 store, and a promotion with
-  a contradictory receipt or an absent one without the explicit acceptance.
-- `CVT-007`: Preparation MUST hydrate every stub, verify none remains, and
-  remove the journal files and locator snapshot in the fixed order; every
-  resolved commit and history row MUST stay byte-identical; at each process cut
-  the store MUST be opened and served by the pinned binary that wrote it, the
-  other pinned binary MUST refuse it or offer only its own upgrade, and a rerun
-  MUST complete it.
-- `CVT-008`: A dry run MUST hold the original's exclusive maintenance owner from
-  before the marker decision until the copy is deleted, MUST never open the
-  original's engine, MUST read the original's maintenance store read-only and
-  write nothing to the backup root, MUST refuse with the exact byte count of its
-  measured estimate and margin when scratch space is short, also when the
-  filesystem runs short during the run, and MUST run the full conversion on a
-  copy outside the data directory; on a cleanly stopped and on a crashed v0.2.5
-  Standard fixture its outcome, predicted cut receipt, retirement record, counts
-  and final size MUST equal the real run's on the same fixture, the original's
-  markers and logical content MUST be unchanged, and the copy MUST be gone
-  afterwards.
-- `CVT-009`: The conversion of a v0.2.5 store and of an epoch-2 catalog V2
-  store, pruned or not, promoted or not, each fixture holding outbox rows,
-  consumer checkpoints, at least one idempotency record and a retired follower
-  registration, MUST keep byte-identical every resolved entity, commit, event,
-  outcome, idempotency record, audit fact, capability, consumer checkpoint and
-  outbox row and the application frontier; within those kept classes the only
-  differences MUST be the added `V2ToV3`, retirement and completion facts, the
-  removed validated Retired registrations and the converted saga rows, while
-  history below the cut anchor is deleted and the catalog, admission, registry
-  and source tables change as the cut defines; the host's final validation MUST
-  pass.
-- `CVT-010`: A process cut at every edge from the first marker write to the
-  post-cut retirement MUST leave a store that both pinned earlier binaries
-  refuse at format preflight without offering an upgrade; a rerun MUST accept
-  each intermediate inventory and complete without a second allocation; a
-  failure or rerun refusal before the cut MUST restore the saved original
-  markers in reverse order; the saved file MUST be written atomically and be
-  gone after the cut and before the completion fact.
-- `CVT-011`: After conversion no history row below the cut anchor, no stub, no
-  journal file and no epoch-promise file in the maintenance store MAY remain,
-  and the promise MUST survive any refusal or failure before the cut; a process
-  cut during deletion or before the completion fact MUST be refused by both
-  pinned earlier binaries and completed by a rerun; the completion fact MUST be
-  written last.
 - `CVT-012`: The release daemon MUST refuse with the unsupported-format refusal,
   before any engine open and with every file unchanged, every marker inventory
   other than its own pair or no store (which Fresh V3 creation initialises);
@@ -11213,11 +11146,6 @@ behavior:
 - `END-021`: A clean history recorded from real daemons MUST pass the oracle in
   its continuous and complete modes. Proof:
   `history_oracle_accepts_a_clean_two_node_history`.
-- `END-022`: The pre-phase MUST convert a historied 0.2.5 store by the supported
-  procedure and pass the public-surface comparison of ADR-0385 decision 14 with
-  only the declared deltas; a dropped entity, a moved consumer checkpoint, or a
-  changed stored outcome MUST fail it. Proof:
-  `upgrade_pre_phase_conversion_preserves_authoritative_state`.
 - `END-023`: A seeded ten-minute shake-down subset MUST run every scenario
   family on local containers in the full battery, starting from a fresh
   candidate store until every U1 prerequisite closes, the projection successor
@@ -11778,14 +11706,14 @@ The implementation MUST prefer primary project documentation and pin reviewed ve
 | `DEL-*` | Compiler-bounded one-hop cascade deletion and adapter lifecycle |
 | `OQ-*` | Bounded operational RiffQL, text keys, cursors, aggregates, and catalog introspection |
 | `WF-*` | Revision transitions, service-owned values, fenced leases, and scheduler safety |
-| `SGC-*` | Saga compensation |
+| `SGC-*` | Saga compensation (the conversion identifier ADR-0399 withdrew is never reused) |
 | `APE-*` | Exact application installation, evolution campaigns, receipts, and adapter conformance |
 | `RAP-*` | Compiled principal-aware row policy and cross-surface enforcement |
 | `AFC-*` | Alpha durable-format compatibility, upgrade refusal, and epoch ceremony |
-| `CVT-*` | Catalog V3 and the 0.3.0 conversion |
-| `PRT-*` | Promotion retirement |
+| `CVT-*` | Catalog V3 and the 0.3.0 marker pair (the conversion identifiers ADR-0399 withdrew are never reused) |
+| `PRT-*` | Promotion retirement (the conversion identifiers ADR-0399 withdrew are never reused) |
 | `EXP-*` | Snapshot-consistent symbolic application export and compiled reimport |
-| `END-*` | Exercised disaster recovery, sustained lifecycle load, and bounded-growth evidence |
+| `END-*` | Exercised disaster recovery, sustained lifecycle load, and bounded-growth evidence (the conversion identifier ADR-0399 withdrew is never reused) |
 | `SIM-*` | Deterministic simulation of the durable engine under seeded fault schedules |
 | `VEC-*` | Native vector search projections, embedding writes, staleness, and recall contracts |
 | `SECF-*` | Secret-field classification and structural display-surface redaction (ADR-0118's SEC-F family) |

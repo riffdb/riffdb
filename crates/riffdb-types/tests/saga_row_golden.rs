@@ -5,9 +5,9 @@
 //!
 //! The V2 rows (`riffdb.saga.instance/v2`) are golden: every pin form, the
 //! stuck reason and the abandon record must round-trip byte-identically. The
-//! V1 row is kept as the offline conversion's input, and a store that holds
-//! V2 rows (catalog V3) refuses it with the typed conversion error, never as
-//! "not a saga". Regenerate the files only with an accepted format change:
+//! V1 row stays a frozen reserved identity (`ADR-0399` decision 5), and a
+//! store that holds V2 rows (catalog V3) refuses it with the typed format
+//! error, never as "not a saga". Regenerate the files only with an accepted format change:
 //! `RIFFDB_REGENERATE_SAGA_ROW_GOLDEN=1 cargo test -p riffdb-types --test saga_row_golden`.
 
 use std::num::NonZeroU64;
@@ -19,9 +19,8 @@ use riffdb_types::{
     SagaAbandonRecordV1, SagaCompensationStuckReasonV1, SagaFencingToken, SagaId,
     SagaInstanceErrorV1, SagaLifecycleStatusV1, SagaRetainedAuthorityV1, SagaRevision,
     SagaRowFormatV1, SagaStepDirectionV1, SagaStepEffectDispositionV1, StepAuthorityPinV1,
-    StoredSagaInstanceV2, TenantScope, Timestamp, convert_saga_row_v1_to_v2,
-    format_saga_delegated_actor_id, is_encoded_saga_instance, is_encoded_saga_instance_v1,
-    is_encoded_saga_instance_v2,
+    StoredSagaInstanceV2, TenantScope, Timestamp, format_saga_delegated_actor_id,
+    is_encoded_saga_instance, is_encoded_saga_instance_v1, is_encoded_saga_instance_v2,
 };
 
 fn uuid(seed: u8) -> [u8; 16] {
@@ -93,20 +92,29 @@ fn v1_row() -> StoredSagaInstanceV2 {
     .expect("v1 row")
 }
 
-/// The conversion of [`v1_row`]: step 0 pinned, step 1 underivable, parked
+/// [`v1_row`] in the V2 layout: step 0 pinned, step 1 underivable, parked
 /// with `AuthorityUnderivable`.
 fn v2_stuck_row() -> StoredSagaInstanceV2 {
-    let converted = convert_saga_row_v1_to_v2(v1_row(), |_, entry| {
-        if entry.step_index() == 0 {
-            StepAuthorityPinV1::Pinned {
-                capability_id: CapabilityId::from_bytes(uuid(0x21)).expect("capability"),
-                capability_revision: NonZeroU64::new(3).expect("revision"),
-            }
-        } else {
-            StepAuthorityPinV1::Underivable
-        }
-    })
-    .expect("conversion");
+    let v1 = v1_row();
+    let mut parts = v1.to_parts();
+    parts.step_ledger = v1
+        .step_ledger()
+        .iter()
+        .map(|entry| {
+            entry
+                .clone()
+                .with_authority_pin(if entry.step_index() == 0 {
+                    StepAuthorityPinV1::Pinned {
+                        capability_id: CapabilityId::from_bytes(uuid(0x21)).expect("capability"),
+                        capability_revision: NonZeroU64::new(3).expect("revision"),
+                    }
+                } else {
+                    StepAuthorityPinV1::Underivable
+                })
+        })
+        .collect();
+    parts.row_format = SagaRowFormatV1::V2;
+    let converted = parts.build().expect("v2 row");
     let mut parts = converted.to_parts();
     parts.revision = converted.revision().checked_next().expect("revision");
     parts.lifecycle_status = SagaLifecycleStatusV1::CompensationFailed;
@@ -206,7 +214,7 @@ fn v2_saga_rows_round_trip_their_golden_fixtures() {
 }
 
 #[test]
-fn v1_saga_row_is_conversion_input_and_refused_on_a_v2_store() {
+fn v1_saga_row_is_a_frozen_identity_refused_on_a_v2_store() {
     let v1 = v1_row();
     assert_eq!(v1.row_format(), SagaRowFormatV1::V1);
     check_golden("saga-instance-v1.hex", &v1);
@@ -216,20 +224,11 @@ fn v1_saga_row_is_conversion_input_and_refused_on_a_v2_store() {
     assert!(is_encoded_saga_instance(&bytes), "a V1 row is still a saga");
     assert_eq!(
         StoredSagaInstanceV2::decode_for_format(&bytes, SagaRowFormatV1::V2).err(),
-        Some(SagaInstanceErrorV1::LegacyFormatRequiresConversion),
-        "a catalog V3 store must name the offline conversion"
+        Some(SagaInstanceErrorV1::LegacyFormatUnsupported),
+        "a catalog V3 store refuses a V1 row with the typed format error"
     );
     // A catalog V2 store keeps reading its V1 rows, and never a V2 row.
     assert!(StoredSagaInstanceV2::decode_for_format(&bytes, SagaRowFormatV1::V1).is_ok());
     let v2 = v2_stuck_row().encode_canonical_bytes();
     assert!(StoredSagaInstanceV2::decode_for_format(&v2, SagaRowFormatV1::V1).is_err());
-    // The conversion is idempotent per row.
-    let converted = v2_stuck_row();
-    let again =
-        convert_saga_row_v1_to_v2(converted.clone(), |_, _| StepAuthorityPinV1::Underivable)
-            .expect("idempotent");
-    assert_eq!(
-        again.encode_canonical_bytes(),
-        converted.encode_canonical_bytes()
-    );
 }

@@ -20,61 +20,6 @@ impl OfflineScrubOpen {
 }
 
 impl RedbStore {
-    /// Host-only catalog V1/V2 recovery of a held store to its tail, under
-    /// the markers as found (`ADR-0384` decision 10 (ii)(a)): the ordinary
-    /// source preparation, journal recovery included, with Hardened commits,
-    /// no marker advance and no operational handle. The running server never
-    /// calls this; only the conversion host's preparation does.
-    pub(crate) fn recover_for_conversion(
-        path: &Path,
-        promotion: Option<(
-            &std::fs::File,
-            Arc<crate::maintenance::PromotionValidationBinding>,
-        )>,
-    ) -> Result<(), StorageError> {
-        // A promoted store opens as a source only through its committed
-        // promotion binding, as the daemon's reconciled start opens it.
-        if let Some((file, binding)) = promotion {
-            let store = Self::open_reconciled_promotion(
-                path,
-                file,
-                binding,
-                RedbCommitProfile::Hardened,
-                default_changelog_port(),
-            )?;
-            drop(store);
-            return Ok(());
-        }
-        let store = Self::open_after_format_preflight(
-            OpenMode::Source,
-            path,
-            RedbCommitProfile::Hardened,
-            None,
-            default_changelog_port(),
-            None,
-            None,
-            Arc::new(RealJournalMedia),
-        )?;
-        drop(store);
-        Ok(())
-    }
-
-    /// Opens a held, recovered, hydrated and journal-free store in place for
-    /// the conversion's complete predecessor validation (`ADR-0384` decision
-    /// 10 (iii)): offline source mode, engine repair refused, no recovery.
-    pub(crate) fn open_for_conversion_validation(path: &Path) -> Result<Self, StorageError> {
-        Self::open_after_format_preflight(
-            OpenMode::OfflineSource,
-            path,
-            RedbCommitProfile::Hardened,
-            None,
-            default_changelog_port(),
-            None,
-            None,
-            Arc::new(RealJournalMedia),
-        )
-    }
-
     pub(crate) fn open_offline_scrub(
         path: &Path,
         copy: &crate::maintenance::PhysicalScrubCopy,

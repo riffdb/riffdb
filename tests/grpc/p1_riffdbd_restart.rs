@@ -617,12 +617,12 @@ fn shutdown_census_observes_retention_after_the_lane_joins() -> TestResult<()> {
 }
 
 /// The refusal line `docs/upgrade-removal.md` quotes: a catalog V3 store with a
-/// `.sagalog` beside it refuses to start with the closed `convert_storage`
-/// remedy naming the offline conversion, and no path or stored value
-/// (`ADR-0381` decision 11).
+/// `.sagalog` beside it refuses to start with the closed `create_new_database`
+/// remedy, and no path or stored value (`ADR-0381` decision 11, `ADR-0399`
+/// decision 3).
 // req: SGC-011
 #[test]
-fn catalog_v3_store_with_a_sagalog_refuses_start_naming_the_offline_conversion() -> TestResult<()> {
+fn catalog_v3_store_with_a_sagalog_refuses_start_as_an_unsupported_format() -> TestResult<()> {
     let temporary = TemporaryDirectory::new()?;
     let database_path = temporary.path().join("riffdb.redb");
     let capability_keys_path = temporary.path().join("capability.keys");
@@ -652,10 +652,11 @@ fn catalog_v3_store_with_a_sagalog_refuses_start_naming_the_offline_conversion()
     let expected = concat!(
         "[server] server lifecycle failed ",
         r#"{"cause":"startup","class":"IncompatibleFormat","#,
-        r#""diagnostic":"stop the node and rerun the offline storage conversion: "#,
-        r#"riffdbd --convert-storage <ALIAS>","#,
-        r#""fix":"stop_the_node_and_rerun_riffdbd_convert_storage","#,
-        r#""remedy":"convert_storage"}"#,
+        r#""diagnostic":"unsupported_format: this release does not open data "#,
+        r#"written by another release; keep the earlier binary to read it and "#,
+        r#"create a new database","#,
+        r#""fix":"create_a_new_database_with_this_release","#,
+        r#""remedy":"create_new_database"}"#,
     );
     let failure = lines
         .iter()

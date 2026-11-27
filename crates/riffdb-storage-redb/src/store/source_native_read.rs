@@ -57,12 +57,6 @@ enum ActualBaseAccess {
         _engine:
             riffdb_types::OwnedCapacitySharedV1<crate::engine_owner::EngineOwner<redb::Database>>,
     },
-    // One actual closed predecessor session, moved original ledger/worker and
-    // retained artifact graph. No independent read/identity token can enter.
-    #[cfg(unix)]
-    Offline {
-        _owner: crate::engine_owner::source_reopen::OfflineSourceReadDataV1,
-    },
 }
 struct ActualBaseReadData {
     _access: ActualBaseAccess,
@@ -494,11 +488,3 @@ pub(in crate::store) use first_entry::OriginalNativeBase;
 #[cfg(test)]
 #[path = "source_native_read/error_tests.rs"]
 mod tests;
-
-#[cfg(unix)]
-#[path = "source_native_read/offline.rs"]
-pub(in crate::store) mod offline;
-#[cfg(unix)]
-pub(crate) use offline::{
-    OfflineKernelConstructionV1, SourceOwnedOfflineReadV1, offline_source_control_bytes,
-};
