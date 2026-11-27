@@ -335,6 +335,55 @@ fn native_transfer_reconciliation_resumes_owned_partial_transfer_without_copy_pr
     );
 }
 
+/// CVT-013: a foreign fence beside the configured target refuses the native
+/// transfer as an unsupported format before its Prepared intent exists, so
+/// nothing is left uncertain and recovery has nothing to finish.
+// req: CVT-013
+#[test]
+fn native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent() {
+    let scope = crate::test_path::ScopedDirectory::new("native-transfer-foreign-fence");
+    let root = scope.join("fixture");
+    fs::create_dir(&root).unwrap();
+    let NativeTransferFixture {
+        mut storage,
+        sealed,
+        configured,
+        operation,
+        ..
+    } = native_transfer_fixture(&root);
+    let fence = crate::format_preflight::durable_format_fence_marker_path(&configured);
+    let current = current_durable_format_fence_marker();
+    let foreign = encode_durable_format_marker_v1(DurableFormatMarkerV1::new(
+        DurableFormatIdentity::new(
+            current.identity().epoch(),
+            DurableFormatWriter::new(current.identity().writer().get() + 1),
+        ),
+        current.registry_digest(),
+        current.compatibility_fixture_digest(),
+    ));
+    fs::write(&fence, foreign).unwrap();
+    assert!(sealed.permits_native_transfer().unwrap());
+    let error = storage
+        .publish_sealed_restore(sealed, OfflineRestoreOverwritePolicyV1::RefuseNonEmpty)
+        .unwrap_err();
+    assert_eq!(error.kind(), StorageErrorKind::IncompatibleFormat);
+    let intent = root
+        .join("backups/.maintenance/receipts")
+        .join(format!("{operation}.publication-intent-v1"));
+    assert!(!intent.exists(), "no Prepared intent precedes the refusal");
+    for path in [
+        configured.clone(),
+        crate::journal::journal_path(&configured),
+        crate::durable_format_marker_path(&configured),
+    ] {
+        assert!(!path.exists(), "nothing is published: {}", path.display());
+    }
+    assert_eq!(fs::read(&fence).unwrap(), foreign, "the fence is unchanged");
+    // Nothing is uncertain, so every later recovery succeeds.
+    storage.reconcile().unwrap();
+    storage.reconcile().unwrap();
+}
+
 pub(in crate::maintenance) fn prepared_transfer_fixture(
     root: &Path,
 ) -> (

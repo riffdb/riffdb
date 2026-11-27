@@ -90,6 +90,11 @@ impl RedbSealedStagedRestore {
                 return Err(corrupt());
             }
         }
+        // CVT-013: a target fence that is not this release's refuses here,
+        // cleanly, before any Prepared intent could make the outcome
+        // uncertain or leave recovery an unpublishable transfer.
+        self.configured_parent_guard
+            .check_current_fence(&self.configured_database_file)?;
         // A failed/uncertain intent rename may already leave Prepared durable.
         // Preserve the stage before attempting that write, not only after it.
         self.stage_cleanup.disarm();
