@@ -415,6 +415,109 @@ async fn continuous_receiver_wrong_phase_or_corrupt_frame_fuses_without_advancin
     assert_eq!(fixture.jobs.capacity.available_permits(), 1);
 }
 
+/// A registered catalog V3 frame relabelled to `catalog` at its header's
+/// catalog field; `reseal` recomputes the footer checksum as a peer would.
+fn relabelled_frame(catalog: [u8; 32], reseal: bool) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let hex = include_str!(
+        "../../../fixtures/replication/changelog-frame-v3-catalog-v3-promotion-retirement.hex"
+    )
+    .trim();
+    let mut bytes: Vec<u8> = hex
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    assert_eq!(
+        ChangelogFrameV3::declared_catalog(&bytes),
+        Some(riffdb_storage_api::AuthoritativeStateCatalogV3.digest())
+    );
+    // Magic, version, database ID, incarnation and epoch precede the catalog.
+    bytes[42..74].copy_from_slice(&catalog);
+    if reseal {
+        // The footer is magic, total length and the checksum of the body.
+        let end = bytes.len() - 48;
+        let checksum: [u8; 32] = Sha256::digest(&bytes[..end]).into();
+        let at = bytes.len() - 32;
+        bytes[at..].copy_from_slice(&checksum);
+    }
+    bytes
+}
+
+// req: AFC-013, REP-010, REP-002
+#[tokio::test]
+async fn continuous_receiver_refuses_a_reserved_catalog_frame_as_an_unsupported_format() {
+    // ADR-0399: a peer's frame naming the reserved catalog V1 or V2 is another
+    // release's format. The receiver refuses it before decoding, so the typed
+    // refusal does not depend on whether the build compiles the frozen-vector
+    // decoders; a damaged V3 catalog field stays corruption.
+    let mut damaged = riffdb_storage_api::AuthoritativeStateCatalogV3.digest();
+    damaged[0] ^= 1;
+    let cases = [
+        (
+            relabelled_frame(
+                riffdb_storage_api::AuthoritativeStateCatalogV1.digest(),
+                true,
+            ),
+            riffdb_service::ReplicationStreamErrorV3::UnsupportedFormat,
+        ),
+        (
+            relabelled_frame(
+                riffdb_storage_api::AuthoritativeStateCatalogV2.digest(),
+                true,
+            ),
+            riffdb_service::ReplicationStreamErrorV3::UnsupportedFormat,
+        ),
+        (
+            relabelled_frame(
+                riffdb_storage_api::AuthoritativeStateCatalogV2.digest(),
+                false,
+            ),
+            riffdb_service::ReplicationStreamErrorV3::UnsupportedFormat,
+        ),
+        (
+            relabelled_frame(damaged, false),
+            riffdb_service::ReplicationStreamErrorV3::CorruptHistory,
+        ),
+    ];
+    let (fixture, build) = fixture().await;
+    let mut receiver = Some(
+        build
+            .publish_and_follow(fixture.path.clone())
+            .await
+            .unwrap(),
+    );
+    for (frame, expected) in cases {
+        let mut current = match receiver.take() {
+            Some(current) => current,
+            None => fixture
+                .jobs
+                .reopen_follower(
+                    fixture.path.clone(),
+                    inputs(),
+                    fixture.manifest.fence().history().lineage(),
+                    fixture.manifest.fence().hold_id(),
+                    Some(fixture.manifest),
+                )
+                .await
+                .unwrap(),
+        };
+        let peer = ItemPeer {
+            item: Mutex::new(Some(ReplicationItem::Frame(frame.into()))),
+        };
+        assert_eq!(current.advance(&peer).await, Err(Failure::Source(expected)));
+        drop(current);
+        let opened = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
+        assert_eq!(
+            opened.applier.durable_position().unwrap(),
+            fixture.manifest.fence().history().tail(),
+            "a refused frame applies nothing"
+        );
+        drop(opened);
+    }
+    assert_eq!(fixture.jobs.capacity.available_permits(), 1);
+}
+
 #[tokio::test]
 async fn continuous_receiver_cancelled_blocking_apply_retains_the_sole_writer_until_completion() {
     let (fixture, build) = fixture().await;

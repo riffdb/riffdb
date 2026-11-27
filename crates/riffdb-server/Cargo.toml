@@ -122,6 +122,8 @@ tonic-prost = { version = "=0.14.9", default-features = false }
 hyper = { version = "=1.12.0", default-features = false, features = ["client", "http2"] }
 # Test-only: classifies a crashed store and builds its engine-repaired oracle.
 redb = { version = "=4.4.0", default-features = false }
+# Test-only: re-seals a relabelled peer frame's footer checksum.
+sha2 = { version = "=0.11.1", default-features = false }
 tempfile = { workspace = true }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
 

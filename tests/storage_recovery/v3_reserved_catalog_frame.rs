@@ -26,6 +26,49 @@ fn follower_refuses_a_frame_whose_lineage_names_a_reserved_catalog() {
     drop(ports);
 
     let lineage = baseline.lineage();
+    // A damaged V3 catalog field is corruption, not another release: only an
+    // exact reserved identity is the format refusal. Resealing the footer as
+    // a peer would still leaves bytes no catalog V3 writer produces.
+    let genuine = ChangelogFrameV3::new(
+        ChangelogFrameBindingV3::new(
+            lineage.database_id(),
+            lineage.history_incarnation(),
+            lineage.leadership_epoch().get(),
+            lineage.catalog_digest(),
+            baseline.tail().history_hash(),
+        )
+        .unwrap(),
+        receipts.clone(),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    for reseal in [false, true] {
+        use sha2::{Digest, Sha256};
+        let mut damaged = genuine.clone();
+        // Magic, version, database ID, incarnation and epoch precede it.
+        damaged[42] ^= 1;
+        if reseal {
+            let end = damaged.len() - 48;
+            let checksum: [u8; 32] = Sha256::digest(&damaged[..end]).into();
+            let at = damaged.len() - 32;
+            damaged[at..].copy_from_slice(&checksum);
+        }
+        let mut applier = open_follower(&follower);
+        let refused = applier
+            .apply_frame(&damaged)
+            .expect_err("a damaged catalog field must be refused");
+        assert_eq!(
+            refused.kind(),
+            StorageErrorKind::CorruptData,
+            "reseal {reseal}"
+        );
+        drop(applier);
+        assert_eq!(
+            open_follower(&follower).durable_history().unwrap(),
+            baseline
+        );
+    }
     for reserved in [
         AuthoritativeStateCatalogV1.digest(),
         AuthoritativeStateCatalogV2.digest(),
