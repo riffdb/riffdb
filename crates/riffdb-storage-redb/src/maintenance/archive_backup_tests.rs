@@ -4,7 +4,7 @@ use super::*;
 use crate::backup::{DATABASE_ARTIFACT_FILE_NAME, MANIFEST_FILE_NAME};
 use redb::ReadableDatabase;
 use riffdb_storage_api::*;
-use riffdb_types::{DatabaseId, DualFrontier};
+use riffdb_types::DatabaseId;
 use std::{fs, path::Path};
 
 // req: OQ-040, TXN-042, STO-032
@@ -114,11 +114,18 @@ fn backup_with_pruned_head(
     let source = scope.join("source.redb");
     let mut store = crate::RedbStore::open(&source).unwrap();
     let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x74; 10]).unwrap();
-    store.initialize_database(id).unwrap();
-    let frontier = if pruned {
+    let mut history = store.initialize_fresh_v3_fixture(id).unwrap();
+    if pruned {
         use riffdb_storage_api::proto_codec::*;
         let first = riffdb_types::CommitSequence::first();
-        let write = store.shared.database.begin_write().unwrap();
+        // The retained command head is pruned: the application allocator
+        // passes commit 1 without its row, under one direct receipt.
+        let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+            &store.shared.database,
+            crate::RedbCommitProfile::Hardened,
+            riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
+        )
+        .unwrap();
         {
             let mut meta = write.open_table(crate::layout::META).unwrap();
             meta.insert(
@@ -146,17 +153,14 @@ fn backup_with_pruned_head(
             )
             .unwrap();
         }
-        write.commit().unwrap();
-        DualFrontier::new(Some(first), None)
-    } else {
-        DualFrontier::INITIAL
-    };
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-        frontier,
-    )
-    .unwrap();
+        write.finish().unwrap().commit_for_test().unwrap();
+        history = crate::changelog_v3_roots::validate_retained_history(
+            &store.shared.database.begin_read().unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(history.tail().frontier().application(), Some(first));
+    }
     drop(store);
     let path = scope.join("backup");
     crate::RedbOfflineBackup::bind(&source, &path)

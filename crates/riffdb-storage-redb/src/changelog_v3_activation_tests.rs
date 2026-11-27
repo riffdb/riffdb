@@ -1,4 +1,5 @@
-//! Isolated installation-transaction tests, not complete startup/readiness proof.
+//! Isolated changelog transaction tests over Fresh V3 stores, not complete
+//! startup/readiness proof.
 // req: REP-003, REC-001, STO-012
 
 use super::*;
@@ -18,51 +19,24 @@ mod journal_materialization;
 mod direct_capture;
 
 fn lineage() -> ChangelogLineageV3 {
-    ChangelogLineageV3::new(
+    ChangelogLineageV3::new_with_catalog(
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap(),
         1,
         LeadershipEpochV1::initial(),
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
     )
     .unwrap()
 }
 
-fn fixture(path: &Path, registry: SchemaHash) -> Database {
-    let database = Database::create(path).unwrap();
-    let transaction = database.begin_write().unwrap();
-    create_all_tables(&transaction).unwrap();
-    {
-        let mut meta = transaction.open_table(META).unwrap();
-        for (key, bytes) in [
-            (
-                META_DATABASE_ID,
-                encode_database_identity_v1(lineage().database_id()).unwrap(),
-            ),
-            (
-                META_HISTORY_INCARNATION,
-                encode_history_incarnation_v1(1).unwrap(),
-            ),
-            (
-                META_APPLICATION_SEQUENCE,
-                encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::initial())
-                    .unwrap(),
-            ),
-            (
-                META_ADMINISTRATION_SEQUENCE,
-                encode_administration_sequence_allocator_v1(
-                    AdministrationSequenceAllocator::initial(),
-                )
-                .unwrap(),
-            ),
-            (
-                META_RECORD_REGISTRY,
-                encode_record_registry_v2(registry).unwrap(),
-            ),
-        ] {
-            meta.insert(key, bytes.as_bytes()).unwrap();
-        }
-    }
-    transaction.commit().unwrap();
-    database
+/// A Fresh V3 store of `lineage()`, the only source a release creates, and
+/// its retained history.
+fn fresh(path: &Path) -> (crate::RedbStore, ChangelogHistoryStateV3) {
+    let mut store = crate::RedbStore::open(path).unwrap();
+    let history = store
+        .initialize_fresh_v3_fixture(lineage().database_id())
+        .unwrap();
+    assert_eq!(history.lineage(), lineage());
+    (store, history)
 }
 
 fn metadata(database: &Database) -> BTreeMap<String, Vec<u8>> {
@@ -80,166 +54,11 @@ fn metadata(database: &Database) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
-fn assert_complete(
-    database: &Database,
-    before: &BTreeMap<String, Vec<u8>>,
-) -> ChangelogHistoryStateV3 {
-    let actual = metadata(database);
-    let get = |namespace| actual.get(key(namespace).unwrap()).unwrap().as_slice();
-    assert_eq!(
-        *decode_authoritative_state_catalog_v1(get(N::AuthoritativeStateCatalog))
-            .unwrap()
-            .value(),
-        AuthoritativeStateCatalogV1
-    );
-    assert_eq!(
-        *decode_leadership_epoch_v1(get(N::LeadershipEpoch))
-            .unwrap()
-            .value(),
-        lineage().leadership_epoch()
-    );
-    assert!(
-        decode_replication_follower_state_v3(get(N::ReplicationFollowerState))
-            .unwrap()
-            .value()
-            .attached_state()
-            .is_none()
-    );
-    let history = *decode_changelog_history_state_v3(get(N::ChangelogHistoryState))
-        .unwrap()
-        .value();
-    assert_eq!(history.lineage(), lineage());
-    assert_eq!(history.anchor().sequence().get(), 1);
-    assert_eq!(history.anchor(), history.tail());
-    assert_eq!(history.anchor(), history.minimum_resume());
-    history
-        .validate_allocator(
-            *decode_changelog_transaction_allocator_v3(get(N::NextChangelogTransaction))
-                .unwrap()
-                .value(),
-        )
-        .unwrap();
-    for namespace in [
-        META_DATABASE_ID,
-        META_HISTORY_INCARNATION,
-        META_APPLICATION_SEQUENCE,
-        META_ADMINISTRATION_SEQUENCE,
-    ] {
-        assert_eq!(actual[namespace], before[namespace]);
-    }
-    let read = database.begin_read().unwrap();
-    assert!(read.open_table(SOURCE_HOLDS).unwrap().is_empty().unwrap());
-    let table = read.open_table(HISTORY).unwrap();
-    assert_eq!(table.len().unwrap(), 1);
-    let bytes = table.get(1_u64.to_be_bytes().as_slice()).unwrap().unwrap();
-    let receipt = AuthoritativeTransactionV3::decode(bytes.value()).unwrap();
-    history.validate_terminal_receipt(&receipt).unwrap();
-    assert_eq!(receipt.attribution(), ChangelogAttributionV3::V3Activation);
-    assert_eq!(receipt.binding().predecessor, None);
-    assert_eq!(receipt.binding().prior_history_hash, [0; 32]);
-    assert_eq!(
-        receipt.binding().predecessor_frontier,
-        DualFrontier::INITIAL
-    );
-    assert_eq!(receipt.binding().covered_frontier, DualFrontier::INITIAL);
-    let changed = before[META_RECORD_REGISTRY] != actual[META_RECORD_REGISTRY];
-    assert_eq!(receipt.mutations().len(), usize::from(changed));
-    if changed {
-        let mutation = &receipt.mutations()[0];
-        assert_eq!(mutation.namespace(), N::RecordRegistry);
-        assert!(mutation.matches_prior(Some(&before[META_RECORD_REGISTRY])));
-        assert_eq!(
-            mutation.value(),
-            Some(actual[META_RECORD_REGISTRY].as_slice())
-        );
-    }
-    assert_eq!(
-        *decode_record_registry_digest(&actual[META_RECORD_REGISTRY])
-            .unwrap()
-            .value(),
-        current_record_registry_digest()
-    );
-    history
-}
-
-#[test]
-fn activation_installs_all_roots_and_exact_registry_receipt_in_one_transaction() {
-    let root = crate::test_path::ScopedDirectory::new("v3-activation");
-    let path = root.join("database.redb");
-    let database = fixture(&path, PRE_V3_REGISTRY);
-    let before = metadata(&database);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
-    assert_eq!(history, assert_complete(&database, &before));
-    let complete = metadata(&database);
-    assert!(
-        activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL
-        )
-        .is_err()
-    );
-    assert_eq!(metadata(&database), complete);
-    drop(database);
-    assert_eq!(
-        assert_complete(&Database::open(&path).unwrap(), &before),
-        history
-    );
-}
-
-#[test]
-fn activation_refuses_a_current_registry_even_when_all_roots_are_absent() {
-    let root = crate::test_path::ScopedDirectory::new("v3-erased-activation");
-    let database = fixture(
-        &root.join("database.redb"),
-        current_record_registry_digest(),
-    );
-    let before = metadata(&database);
-    for _ in 0..2 {
-        assert!(
-            activate_validated(
-                database.begin_write().unwrap(),
-                lineage(),
-                DualFrontier::INITIAL,
-            )
-            .is_err()
-        );
-        assert_eq!(metadata(&database), before);
-        let read = database.begin_read().unwrap();
-        assert!(read.open_table(HISTORY).is_err());
-        assert!(read.open_table(SOURCE_HOLDS).is_err());
-    }
-}
-
 #[test]
 fn write_transaction_root_validation_uses_current_bytes_without_creating_missing_tables() {
     let root = crate::test_path::ScopedDirectory::new("v3-write-root");
-    let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-    let before = metadata(&database);
-    let transaction = database.begin_write().unwrap();
-    assert_eq!(
-        crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction).unwrap(),
-        None
-    );
-    assert!(
-        !transaction
-            .list_tables()
-            .unwrap()
-            .any(|table| table.name() == HISTORY.name())
-    );
-    transaction.commit().unwrap();
-    assert_eq!(metadata(&database), before);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&root.join("database.redb"));
+    let database: &Database = &store.shared.database;
     let complete = metadata(&database);
     let transaction = database.begin_write().unwrap();
     assert_eq!(
@@ -287,21 +106,16 @@ fn immediate_receipt_publishes_exact_mutations_allocator_and_tail_atomically() {
     use crate::changelog_v3_write::PreparedImmediateReceipt;
     let root = crate::test_path::ScopedDirectory::new("v3-immediate-receipt");
     let path = root.join("database.redb");
-    let database = fixture(&path, PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&path);
+    let database: &Database = &store.shared.database;
     let receipt = AuthoritativeTransactionV3::new(
         AuthoritativeTransactionBindingV3 {
             database_id: lineage().database_id(),
             history_incarnation: 1,
             predecessor: Some(history.tail().sequence()),
             sequence: history.expected_allocator().allocate_one().unwrap().0,
-            predecessor_frontier: DualFrontier::INITIAL,
-            covered_frontier: DualFrontier::INITIAL,
+            predecessor_frontier: history.tail().frontier(),
+            covered_frontier: history.tail().frontier(),
             prior_history_hash: history.tail().history_hash(),
         },
         ChangelogAttributionV3::ValidatedPrefixCheckpoint,
@@ -358,7 +172,7 @@ fn immediate_receipt_publishes_exact_mutations_allocator_and_tail_atomically() {
         PreparedImmediateReceipt::apply(&database, RedbCommitProfile::Hardened, &receipt).is_err(),
         "duplicate predecessor refuses, never overwrites"
     );
-    drop(database);
+    drop(store);
     let reopened = Database::open(path).unwrap();
     assert_eq!(
         crate::changelog_v3_roots::read_checkpoint_roots(&reopened.begin_read().unwrap()).unwrap(),
@@ -394,20 +208,16 @@ fn checkpoint_receipt_plan_binds_one_pinned_prefix_and_exact_metadata_before_ima
         ValidatedPrefixRetainedSnapshot, ValidatedPrefixSequenceCounts,
     };
     let root = crate::test_path::ScopedDirectory::new("v3-checkpoint-plan");
-    let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&root.join("database.redb"));
+    let database: &Database = &store.shared.database;
     let checkpoint_with_parent = |parent| {
         let base = StoredValidatedPrefixCheckpointV1::new(
             lineage().database_id(),
             1,
             current_record_registry_digest(),
             0,
-            0,
+            // The FreshV3 catalog origin's audit row holds sequence 1.
+            1,
             ValidatedPrefixSequenceCounts {
                 commits_count: 0,
                 events_count: 0,
@@ -422,7 +232,7 @@ fn checkpoint_receipt_plan_binds_one_pinned_prefix_and_exact_metadata_before_ima
             ValidatedPrefixRetainedSnapshot {
                 next_application_sequence: 1,
                 application_sequence_exhausted: false,
-                next_administration_sequence: 1,
+                next_administration_sequence: 2,
                 administration_sequence_exhausted: false,
             },
             parent,
@@ -546,13 +356,8 @@ fn immediate_receipt_history_retains_original_put_after_later_delete() {
     for profile in [RedbCommitProfile::Standard, RedbCommitProfile::Hardened] {
         let root = crate::test_path::ScopedDirectory::new("v3-direct-history");
         let path = root.join("database.redb");
-        let database = fixture(&path, PRE_V3_REGISTRY);
-        let history = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let (store, history) = fresh(&path);
+        let database: &Database = &store.shared.database;
         let put = direct_receipt(
             history,
             vec![
@@ -606,7 +411,7 @@ fn immediate_receipt_history_retains_original_put_after_later_delete() {
             Some(prior)
         );
         drop(pin);
-        drop(database);
+        drop(store);
         let database = Database::open(path).unwrap();
         let read = database.begin_read().unwrap();
         assert!(
@@ -651,13 +456,8 @@ fn immediate_receipt_refuses_wrong_preconditions_missing_tables_and_false_fronti
     use crate::changelog_v3_write::PreparedImmediateReceipt;
     for arm in 0..3 {
         let root = crate::test_path::ScopedDirectory::new("v3-direct-refusal");
-        let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-        let history = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let (store, history) = fresh(&root.join("database.redb"));
+        let database: &Database = &store.shared.database;
         let mut receipt = direct_receipt(
             history,
             vec![
@@ -686,8 +486,10 @@ fn immediate_receipt_refuses_wrong_preconditions_missing_tables_and_false_fronti
             }
             2 => {
                 let mut binding = receipt.binding();
-                binding.covered_frontier =
-                    DualFrontier::new(riffdb_types::CommitSequence::new(1), None);
+                binding.covered_frontier = DualFrontier::new(
+                    riffdb_types::CommitSequence::new(1),
+                    binding.covered_frontier.administration(),
+                );
                 receipt = AuthoritativeTransactionV3::new(
                     binding,
                     receipt.attribution(),
@@ -768,28 +570,48 @@ fn immediate_receipt_process_edges_recover_old_or_complete_rows_and_exact_histor
     for edge in ["mutations", "receipt", "roots", "committed"] {
         let root = crate::test_path::ScopedDirectory::new("v3-direct-crash");
         let path = root.join("database.redb");
-        let database = fixture(&path, PRE_V3_REGISTRY);
-        let transaction = database.begin_write().unwrap();
-        {
-            let mut heads = transaction
-                .open_table(VALIDATED_PREFIX_ENTITY_HEADS)
-                .unwrap();
-            heads
-                .insert(b"delete-me".as_slice(), b"before-delete".as_slice())
-                .unwrap();
-            heads
-                .insert(b"overwrite-me".as_slice(), b"before-overwrite".as_slice())
-                .unwrap();
-        }
-        transaction.commit().unwrap();
-        let history = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
+        let (store, history) = fresh(&path);
+        // The rows the child deletes and overwrites, planted under their own
+        // receipt so the retained history covers them.
+        let seed = direct_receipt(
+            history,
+            vec![
+                AuthoritativeMutationV3::put(
+                    N::ValidatedPrefixEntityHeads,
+                    b"delete-me",
+                    None,
+                    b"before-delete",
+                )
+                .unwrap(),
+                AuthoritativeMutationV3::put(
+                    N::ValidatedPrefixEntityHeads,
+                    b"overwrite-me",
+                    None,
+                    b"before-overwrite",
+                )
+                .unwrap(),
+            ],
+        );
+        crate::changelog_v3_write::PreparedImmediateReceipt::apply(
+            &store.shared.database,
+            RedbCommitProfile::Hardened,
+            &seed,
         )
+        .unwrap()
+        .commit_for_test()
         .unwrap();
-        let before = metadata(&database);
-        drop(database);
+        let history = history.advance(&seed).unwrap();
+        let before = metadata(&store.shared.database);
+        let receipts_before = store
+            .shared
+            .database
+            .begin_read()
+            .unwrap()
+            .open_table(HISTORY)
+            .unwrap()
+            .len()
+            .unwrap();
+        drop(store);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -809,7 +631,8 @@ fn immediate_receipt_process_edges_recover_old_or_complete_rows_and_exact_histor
         let heads = read.open_table(VALIDATED_PREFIX_ENTITY_HEADS).unwrap();
         let receipts = read.open_table(HISTORY).unwrap();
         if edge == "committed" {
-            assert_eq!(recovered.tail().sequence().get(), 2);
+            let next = history.tail().sequence().get() + 1;
+            assert_eq!(recovered.tail().sequence().get(), next);
             assert!(heads.get(b"delete-me".as_slice()).unwrap().is_none());
             assert_eq!(
                 heads
@@ -819,9 +642,9 @@ fn immediate_receipt_process_edges_recover_old_or_complete_rows_and_exact_histor
                     .value(),
                 b"after-overwrite"
             );
-            assert_eq!(receipts.len().unwrap(), 2);
+            assert_eq!(receipts.len().unwrap(), receipts_before + 1);
             let row = receipts
-                .get(2_u64.to_be_bytes().as_slice())
+                .get(next.to_be_bytes().as_slice())
                 .unwrap()
                 .unwrap();
             let receipt = AuthoritativeTransactionV3::decode(row.value()).unwrap();
@@ -845,7 +668,7 @@ fn immediate_receipt_process_edges_recover_old_or_complete_rows_and_exact_histor
                     .value(),
                 b"before-overwrite"
             );
-            assert_eq!(receipts.len().unwrap(), 1);
+            assert_eq!(receipts.len().unwrap(), receipts_before);
         }
     }
 }
@@ -853,24 +676,8 @@ fn immediate_receipt_process_edges_recover_old_or_complete_rows_and_exact_histor
 #[test]
 fn retained_v3_root_validation_is_pinned_and_rejects_complete_root_erasure() {
     let root = crate::test_path::ScopedDirectory::new("v3-root-pin");
-    let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-    let pinned_inactive = database.begin_read().unwrap();
-    assert!(
-        crate::changelog_v3_roots::read_checkpoint_roots(&pinned_inactive)
-            .unwrap()
-            .is_none()
-    );
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
-    assert!(
-        crate::changelog_v3_roots::read_checkpoint_roots(&pinned_inactive)
-            .unwrap()
-            .is_none()
-    );
+    let (store, history) = fresh(&root.join("database.redb"));
+    let database: &Database = &store.shared.database;
     let pinned_active = database.begin_read().unwrap();
     assert_eq!(
         crate::changelog_v3_roots::read_checkpoint_roots(&pinned_active).unwrap(),
@@ -904,13 +711,8 @@ fn retained_v3_root_validation_is_pinned_and_rejects_complete_root_erasure() {
 fn retained_v3_roots_refuse_missing_malformed_or_cross_bound_state_read_only() {
     for arm in 0..18 {
         let root = crate::test_path::ScopedDirectory::new("v3-roots-refusal");
-        let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-        let history = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let (store, history) = fresh(&root.join("database.redb"));
+        let database: &Database = &store.shared.database;
         let transaction = database.begin_write().unwrap();
         {
             let mut meta = transaction.open_table(META).unwrap();
@@ -974,8 +776,9 @@ fn retained_v3_roots_refuse_missing_malformed_or_cross_bound_state_read_only() {
                     meta.insert(
                         META_ADMINISTRATION_SEQUENCE,
                         encode_administration_sequence_allocator_v1(
+                            // One past the FreshV3 origin's actual Next(2).
                             AdministrationSequenceAllocator::Next(
-                                AdministrationSequence::new(2).unwrap(),
+                                AdministrationSequence::new(3).unwrap(),
                             ),
                         )
                         .unwrap()
@@ -1074,153 +877,5 @@ fn retained_v3_roots_refuse_missing_malformed_or_cross_bound_state_read_only() {
             "accepted arm {arm}"
         );
         assert_eq!(metadata(&database), before);
-    }
-}
-
-#[test]
-fn partial_or_foreign_activation_refuses_without_overwriting_any_existing_bytes() {
-    // Each partial metadata root and either empty control table is corruption,
-    // not an initialization hint. Failed attempts leave the exact bytes intact.
-    for arm in 0..12 {
-        let root = crate::test_path::ScopedDirectory::new("v3-activation-refusal");
-        let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-        let transaction = database.begin_write().unwrap();
-        let mut expected_frontier = DualFrontier::INITIAL;
-        match arm {
-            0..=4 => {
-                let namespaces = [
-                    N::AuthoritativeStateCatalog,
-                    N::LeadershipEpoch,
-                    N::ChangelogHistoryState,
-                    N::NextChangelogTransaction,
-                    N::ReplicationFollowerState,
-                ];
-                transaction
-                    .open_table(META)
-                    .unwrap()
-                    .insert(key(namespaces[arm]).unwrap(), b"untrusted".as_slice())
-                    .unwrap();
-            }
-            5 => {
-                transaction.open_table(HISTORY).unwrap();
-            }
-            6 => {
-                transaction.open_table(SOURCE_HOLDS).unwrap();
-            }
-            7 => {
-                transaction
-                    .open_table(META)
-                    .unwrap()
-                    .insert(
-                        META_RECORD_REGISTRY,
-                        encode_record_registry_v2(SchemaHash::from_bytes([0xff; 32]))
-                            .unwrap()
-                            .as_bytes(),
-                    )
-                    .unwrap();
-            }
-            8 => {
-                transaction
-                    .open_table(META)
-                    .unwrap()
-                    .remove(META_DATABASE_ID)
-                    .unwrap();
-            }
-            9 => {
-                transaction
-                    .open_table(META)
-                    .unwrap()
-                    .insert(
-                        META_HISTORY_INCARNATION,
-                        encode_history_incarnation_v1(2).unwrap().as_bytes(),
-                    )
-                    .unwrap();
-            }
-            10 => {
-                expected_frontier = DualFrontier::new(CommitSequence::new(1), None);
-            }
-            11 => {
-                transaction
-                    .open_table(META)
-                    .unwrap()
-                    .insert(META_RECORD_REGISTRY, [0xff; 513].as_slice())
-                    .unwrap();
-            }
-            _ => unreachable!(),
-        }
-        transaction.commit().unwrap();
-        let before = metadata(&database);
-        let tables = database
-            .begin_read()
-            .unwrap()
-            .list_tables()
-            .unwrap()
-            .map(|table| table.name().to_owned())
-            .collect::<Vec<_>>();
-        assert!(
-            activate_validated(
-                database.begin_write().unwrap(),
-                lineage(),
-                expected_frontier
-            )
-            .is_err()
-        );
-        assert_eq!(metadata(&database), before);
-        assert_eq!(
-            database
-                .begin_read()
-                .unwrap()
-                .list_tables()
-                .unwrap()
-                .map(|table| table.name().to_owned())
-                .collect::<Vec<_>>(),
-            tables
-        );
-    }
-}
-
-#[test]
-fn activation_process_exit_leaves_old_inactive_or_complete_receipted_state() {
-    const CHILD: &str = "RIFFDB_WP772_ACTIVATION_DATABASE";
-    if let Some(path) = std::env::var_os(CHILD) {
-        let database = Database::open(path).unwrap();
-        activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
-        panic!("requested process boundary did not fire");
-    }
-    for edge in ["preflight", "roots", "receipt", "committed"] {
-        let root = crate::test_path::ScopedDirectory::new("v3-activation-crash");
-        let path = root.join("database.redb");
-        let database = fixture(&path, PRE_V3_REGISTRY);
-        let before = metadata(&database);
-        drop(database);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "changelog_v3_activation::tests::activation_process_exit_leaves_old_inactive_or_complete_receipted_state"])
-            .env(CHILD, &path).env("RIFFDB_WP772_ACTIVATION_CRASH", edge).status().unwrap();
-        assert_eq!(status.code(), Some(91));
-        let database = Database::open(&path).unwrap();
-        if edge == "committed" {
-            assert_complete(&database, &before);
-        } else {
-            assert_eq!(metadata(&database), before);
-            let read = database.begin_read().unwrap();
-            assert!(read.open_table(HISTORY).is_err());
-            assert!(read.open_table(SOURCE_HOLDS).is_err());
-            drop(read);
-            // Repeated recovery has one effect; it never invents earlier history.
-            activate_validated(
-                database.begin_write().unwrap(),
-                lineage(),
-                DualFrontier::INITIAL,
-            )
-            .unwrap();
-            assert_complete(&database, &before);
-        }
-        drop(database);
-        assert_complete(&Database::open(&path).unwrap(), &before);
     }
 }

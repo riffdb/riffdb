@@ -623,29 +623,6 @@ impl CompleteRegistryValidation {
             && prior.history_incarnation() < history_incarnation
     }
 
-    #[cfg(test)]
-    pub(crate) fn activation_registry(
-        &self,
-        before_registry: &[u8],
-        lineage: riffdb_storage_api::ChangelogLineageV3,
-    ) -> Result<riffdb_storage_api::CanonicalStoredEnvelopeV1, StorageError> {
-        if before_registry != self.prior_registry
-            || lineage.database_id() != self.database_id
-            || lineage.history_incarnation() != self.history_incarnation
-        {
-            return Err(corrupt());
-        }
-        riffdb_storage_api::encode_record_registry_v3(
-            riffdb_storage_api::StoredRecordRegistry::completed(
-                riffdb_storage_api::current_record_registry_digest(),
-                self.database_id,
-                self.history_incarnation,
-            )
-            .map_err(crate::error::codec_error)?,
-        )
-        .map_err(crate::error::codec_error)
-    }
-
     pub(crate) fn check_epoch(&self, shared: &SharedRedb) -> Result<(), StorageError> {
         if self.durable_commit_epoch != shared.durable_commit_epoch() {
             return Err(corrupt());

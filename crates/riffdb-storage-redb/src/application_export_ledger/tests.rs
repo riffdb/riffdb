@@ -291,32 +291,9 @@ fn successor(
 }
 
 fn open(path: &std::path::Path) -> RedbOperationalPorts {
-    use redb::ReadableDatabase;
     let mut store = RedbStore::open(path).unwrap();
     let database = DatabaseId::from_unix_milliseconds_and_random(1, [0x21; 10]).unwrap();
     store.initialize_database(database).unwrap();
-    if crate::changelog_v3_roots::validate_retained_history(
-        &store.shared.database.begin_read().unwrap(),
-    )
-    .unwrap()
-    .is_none()
-    {
-        // This unit fixture starts with empty authority. Production reaches
-        // this boundary only through complete catalog/startup validation.
-        let mut transaction = store.shared.database.begin_write().unwrap();
-        crate::changelog_v3_activation::stage_validated(
-            &mut transaction,
-            riffdb_storage_api::ChangelogLineageV3::new(
-                database,
-                1,
-                riffdb_storage_api::LeadershipEpochV1::initial(),
-            )
-            .unwrap(),
-            riffdb_types::DualFrontier::INITIAL,
-        )
-        .unwrap();
-        store.shared.commit_durable(transaction).unwrap();
-    }
     RedbDormantPorts {
         shared: store.shared,
     }

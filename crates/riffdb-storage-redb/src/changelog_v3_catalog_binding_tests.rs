@@ -1,8 +1,9 @@
-//! Catalog codecs cannot change production activation or accept mixed roots.
+//! Root validation never accepts mixed-catalog or revision-1 roots.
 // req: REP-003, REP-005, REC-001, STO-012
 use super::*;
 use riffdb_storage_api::AuthoritativeStateCatalogV2;
 
+/// `lineage()` under the reserved catalog V2: a checksum-valid foreign root.
 fn successor_lineage() -> ChangelogLineageV3 {
     let original = lineage();
     ChangelogLineageV3::new_with_catalog(
@@ -15,34 +16,11 @@ fn successor_lineage() -> ChangelogLineageV3 {
 }
 
 #[test]
-fn existing_activation_refuses_successor_catalog_without_installing_any_roots() {
-    let root = crate::test_path::ScopedDirectory::new("v3-foreign-activation-catalog");
-    let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-    let before = metadata(&database);
-    let error = activate_validated(
-        database.begin_write().unwrap(),
-        successor_lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), StorageErrorKind::IncompatibleFormat);
-    assert_eq!(metadata(&database), before);
-    let read = database.begin_read().unwrap();
-    assert!(read.open_table(HISTORY).is_err());
-    assert!(read.open_table(SOURCE_HOLDS).is_err());
-}
-
-#[test]
 fn root_validation_rejects_checksum_valid_history_with_different_catalog_without_writes() {
     let root = crate::test_path::ScopedDirectory::new("v3-substituted-root-catalog");
     let path = root.join("database.redb");
-    let database = fixture(&path, PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&path);
+    let database: &Database = &store.shared.database;
     let foreign = ChangelogHistoryStateV3::new(
         successor_lineage(),
         history.anchor(),
@@ -80,7 +58,7 @@ fn root_validation_rejects_checksum_valid_history_with_different_catalog_without
         assert_eq!(metadata(database), before);
     };
     check(&database);
-    drop(database);
+    drop(store);
     check(&Database::open(&path).unwrap());
 }
 
@@ -103,49 +81,15 @@ fn successor_admission_vectors() -> Vec<Vec<u8>> {
 }
 
 #[test]
-fn v1_activation_never_ignores_existing_successor_admission_or_fence_evidence() {
-    let admission_key = riffdb_storage_api::AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
-        .metadata_key()
-        .unwrap();
-    for bytes in successor_admission_vectors() {
-        let root = crate::test_path::ScopedDirectory::new("v3-activation-stray-admission");
-        let database = fixture(&root.join("database.redb"), PRE_V3_REGISTRY);
-        let write = database.begin_write().unwrap();
-        write
-            .open_table(META)
-            .unwrap()
-            .insert(admission_key, bytes.as_slice())
-            .unwrap();
-        write.commit().unwrap();
-        let before = metadata(&database);
-        let result = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        );
-        assert_eq!(result.unwrap_err().kind(), StorageErrorKind::CorruptData);
-        assert_eq!(metadata(&database), before);
-        let read = database.begin_read().unwrap();
-        assert!(read.open_table(HISTORY).is_err());
-        assert!(read.open_table(SOURCE_HOLDS).is_err());
-    }
-}
-
-#[test]
-fn v1_root_permits_never_ignore_successor_admission_or_fence_evidence() {
+fn v3_roots_refuse_revision_one_or_malformed_admission_evidence() {
     let admission_key = riffdb_storage_api::AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
         .metadata_key()
         .unwrap();
     for bytes in successor_admission_vectors() {
         let root = crate::test_path::ScopedDirectory::new("v3-root-stray-admission");
         let path = root.join("database.redb");
-        let database = fixture(&path, PRE_V3_REGISTRY);
-        activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let (store, _history) = fresh(&path);
+        let database: &Database = &store.shared.database;
         let write = database.begin_write().unwrap();
         write
             .open_table(META)
@@ -173,7 +117,7 @@ fn v1_root_permits_never_ignore_successor_admission_or_fence_evidence() {
             assert_eq!(metadata(database), before);
         };
         check(&database);
-        drop(database);
+        drop(store);
         check(&Database::open(&path).unwrap());
     }
 }

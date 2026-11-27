@@ -6,7 +6,8 @@ use super::*;
 #[test]
 fn direct_table_capture_retains_original_preconditions_and_only_net_changes() {
     let scope = crate::test_path::ScopedDirectory::new("v3-direct-capture");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
+    let (store, _) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let transaction = database.begin_write().unwrap();
     transaction
         .open_table(ENTITIES)
@@ -65,7 +66,8 @@ fn direct_table_capture_retains_original_preconditions_and_only_net_changes() {
 #[test]
 fn direct_table_capture_refuses_control_mutations_and_poisons_the_whole_plan() {
     let scope = crate::test_path::ScopedDirectory::new("v3-direct-capture-control");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
+    let (store, _) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let transaction = database.begin_write().unwrap();
     let capture = crate::changelog_v3_capture::MutationCapture::default();
     {
@@ -77,8 +79,12 @@ fn direct_table_capture_refuses_control_mutations_and_poisons_the_whole_plan() {
     {
         let mut meta = capture.table(transaction.open_table(META).unwrap());
         let key = key(N::NextChangelogTransaction).unwrap();
+        let before = meta.get(key).unwrap().map(|value| value.value().to_vec());
         assert!(meta.insert(key, b"forged-control".as_slice()).is_err());
-        assert!(meta.get(key).unwrap().is_none());
+        assert_eq!(
+            meta.get(key).unwrap().map(|value| value.value().to_vec()),
+            before
+        );
     }
     assert!(capture.finish().is_err());
     transaction.abort().unwrap();
@@ -87,7 +93,8 @@ fn direct_table_capture_refuses_control_mutations_and_poisons_the_whole_plan() {
 #[test]
 fn direct_table_capture_refuses_whole_receipt_overflow_before_the_offending_write() {
     let scope = crate::test_path::ScopedDirectory::new("v3-direct-capture-bound");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
+    let (store, _) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let transaction = database.begin_write().unwrap();
     let capture = crate::changelog_v3_capture::MutationCapture::default();
     let value = vec![0x42; 64 * 1024];
@@ -133,13 +140,8 @@ fn direct_table_capture_refuses_whole_receipt_overflow_before_the_offending_writ
 fn captured_immediate_transaction_commits_one_exact_receipt_without_reopening_the_writer() {
     use crate::changelog_v3_write::CapturedImmediateWrite;
     let scope = crate::test_path::ScopedDirectory::new("v3-captured-immediate");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
         &database,
         RedbCommitProfile::Hardened,
@@ -193,13 +195,8 @@ fn captured_immediate_binds_actual_allocator_post_images_and_refuses_lineage_cha
     use crate::changelog_v3_write::CapturedImmediateWrite;
     use riffdb_types::CommitSequence;
     let scope = crate::test_path::ScopedDirectory::new("v3-captured-allocators");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
         &database,
         RedbCommitProfile::Standard,
@@ -230,7 +227,10 @@ fn captured_immediate_binds_actual_allocator_post_images_and_refuses_lineage_cha
         .unwrap();
     assert_eq!(
         after.tail().frontier(),
-        DualFrontier::new(CommitSequence::new(1), None)
+        DualFrontier::new(
+            CommitSequence::new(1),
+            history.tail().frontier().administration()
+        )
     );
     assert_eq!(
         after.tail().sequence().get(),
@@ -259,13 +259,8 @@ fn captured_immediate_binds_actual_allocator_post_images_and_refuses_lineage_cha
 fn captured_immediate_noop_keeps_position_and_missing_table_poisons_finish() {
     use crate::changelog_v3_write::CapturedImmediateWrite;
     let scope = crate::test_path::ScopedDirectory::new("v3-captured-noop");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
         &database,
         RedbCommitProfile::Standard,
@@ -311,13 +306,8 @@ fn captured_immediate_process_child() {
     let Some(path) = std::env::var_os("RIFFDB_V3_CAPTURE_PATH") else {
         return;
     };
-    let database = fixture(Path::new(&path), PRE_V3_REGISTRY);
-    activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, _history) = fresh(Path::new(&path));
+    let database: &Database = &store.shared.database;
     let write = CapturedImmediateWrite::begin(
         &database,
         RedbCommitProfile::Hardened,
@@ -382,7 +372,8 @@ fn primary_fencing_cannot_enter_generic_direct_mutation_owners() {
         StorageErrorKind::InvariantViolation,
     );
     let scope = crate::test_path::ScopedDirectory::new("primary-fence-direct-refusal");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
+    let (store, _) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let before = metadata(&database);
     for profile in [RedbCommitProfile::Standard, RedbCommitProfile::Hardened] {
         let result =
@@ -396,21 +387,25 @@ fn primary_fencing_cannot_enter_generic_direct_mutation_owners() {
 
 // req: REP-003, STO-012, PRJ-004, REC-001
 #[test]
-fn direct_capture_uses_exact_active_catalog_and_preserves_source_and_control_classes() {
+fn direct_capture_uses_only_catalog_v3_and_preserves_source_and_control_classes() {
     use crate::changelog_v3_capture::MutationCapture;
     use riffdb_storage_api::{
         AuthoritativeNamespaceV3 as Source, AuthoritativeStateCatalogV1,
         AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
     };
-    let catalogs = [
+    // Only catalog V3 is captured; the reserved catalogs are refused like
+    // any unknown digest (ADR-0399).
+    for refused in [
         AuthoritativeStateCatalogV1.digest(),
         AuthoritativeStateCatalogV2.digest(),
-        AuthoritativeStateCatalogV3.digest(),
-    ];
-    assert!(
-        matches!(MutationCapture::for_active_catalog([0xff;32]),Err(error)
-        if error.kind()==StorageErrorKind::IncompatibleFormat)
-    );
+        [0xff; 32],
+    ] {
+        assert!(
+            matches!(MutationCapture::for_active_catalog(refused), Err(error)
+            if error.kind() == StorageErrorKind::IncompatibleFormat)
+        );
+    }
+    let catalogs = [AuthoritativeStateCatalogV3.digest()];
     let domains = [
         Source::ProjectionSourceRows,
         Source::ProjectionSourceObjects,

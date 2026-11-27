@@ -6,6 +6,9 @@ use super::*;
 use crate::journal::{JournalFrame, JournalMutation, JournalTable};
 use riffdb_types::AdministrationSequence;
 
+/// The audit row of a Fresh V3 store's catalog origin.
+const ORIGIN_AUDIT_ROWS: u64 = 1;
+
 fn audit_source(history: ChangelogHistoryStateV3) -> JournalFrame {
     let predecessor = history.tail().frontier();
     let assigned = AdministrationSequence::new(
@@ -87,13 +90,8 @@ fn publish_recovery_sources(path: &Path, sources: &[&JournalFrame]) {
 #[test]
 fn journal_recovery_admits_nested_terminal_work_before_any_replay_mutation() {
     let scope = crate::test_path::ScopedDirectory::new("recovery-nested-capacity");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let source = audit_source(history);
     let mut mutations = source.mutations().to_vec();
     for ordinal in 0_u64..250_000 {
@@ -174,7 +172,7 @@ fn journal_recovery_admits_nested_terminal_work_before_any_replay_mutation() {
     );
     assert_eq!(
         pin.open_table(crate::layout::AUDIT).unwrap().len().unwrap(),
-        0
+        ORIGIN_AUDIT_ROWS
     );
     assert_eq!(
         pin.open_table(crate::layout::AUDIT_BY_REQUEST)
@@ -188,13 +186,8 @@ fn journal_recovery_admits_nested_terminal_work_before_any_replay_mutation() {
 #[test]
 fn journal_recovery_preserves_a_materialized_prefix_and_replays_only_its_exact_successor() {
     let scope = crate::test_path::ScopedDirectory::new("v3-recovery-partial-overlap");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let first = audit_source(history);
     let transaction = database.begin_write().unwrap();
     let original =
@@ -232,7 +225,7 @@ fn journal_recovery_preserves_a_materialized_prefix_and_replays_only_its_exact_s
     );
     assert_eq!(
         pin.open_table(crate::layout::AUDIT).unwrap().len().unwrap(),
-        2
+        ORIGIN_AUDIT_ROWS + 2
     );
 }
 
@@ -241,13 +234,8 @@ fn journal_recovery_refuses_skipped_or_duplicate_v3_positions_before_replay() {
     use riffdb_storage_api::{ChangelogTransactionAllocator, ChangelogTransactionSequence};
     for assigned in [2, 4] {
         let scope = crate::test_path::ScopedDirectory::new("v3-recovery-position-refusal");
-        let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-        let history = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let (store, history) = fresh(&scope.join("db.redb"));
+        let database: &Database = &store.shared.database;
         let first = audit_source(history);
         let transaction = database.begin_write().unwrap();
         let receipt =
@@ -303,7 +291,7 @@ fn journal_recovery_refuses_skipped_or_duplicate_v3_positions_before_replay() {
                 .unwrap()
                 .len()
                 .unwrap(),
-            0
+            ORIGIN_AUDIT_ROWS
         );
     }
 }
@@ -311,13 +299,8 @@ fn journal_recovery_refuses_skipped_or_duplicate_v3_positions_before_replay() {
 #[test]
 fn journal_recovery_materializes_v3_before_reclaim_and_retries_without_another_receipt() {
     let scope = crate::test_path::ScopedDirectory::new("v3-actual-journal-recovery");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let source = audit_source(history);
     let path = scope.join("source.journal");
     publish_recovery_source(&path, &source);
@@ -348,13 +331,8 @@ fn journal_recovery_materializes_v3_before_reclaim_and_retries_without_another_r
 #[test]
 fn journal_recovery_verifies_original_v3_overlap_after_a_later_direct_overwrite() {
     let scope = crate::test_path::ScopedDirectory::new("v3-actual-journal-overlap");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let source = command_source(history, None, Some(b"original"));
     let path = scope.join("source.journal");
     publish_recovery_source(&path, &source);
@@ -427,13 +405,8 @@ fn journal_recovery_refuses_v3_gaps_and_partial_evidence_without_reclaiming_sour
         "wrong-before-image",
     ] {
         let scope = crate::test_path::ScopedDirectory::new("v3-recovery-refusal");
-        let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-        let history = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let (store, history) = fresh(&scope.join("db.redb"));
+        let database: &Database = &store.shared.database;
         let mut source = command_source(history, None, Some(b"original"));
         if fault == "missing-counter" {
             source = JournalFrame::command(
@@ -541,17 +514,11 @@ fn v3_journal_recovery_process_crashes_preserve_at_least_one_exact_receipt_sourc
     for edge in ["staged", "committed", "before-reclaim", "reclaimed"] {
         let scope = crate::test_path::ScopedDirectory::new("v3-recovery-process");
         let path = scope.join("db.redb");
-        let database = fixture(&path, PRE_V3_REGISTRY);
-        let history = activate_validated(
-            database.begin_write().unwrap(),
-            lineage(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let (store, history) = fresh(&path);
         let source = command_source(history, None, Some(b"original"));
         let journal = crate::journal::journal_path(&path);
         publish_recovery_source(&journal, &source);
-        drop(database);
+        drop(store);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("changelog_v3_activation::tests::journal_materialization::v3_journal_recovery_process_child")
@@ -607,13 +574,8 @@ fn v3_journal_recovery_process_crashes_preserve_at_least_one_exact_receipt_sourc
 #[test]
 fn recovered_journal_receipt_and_allocator_share_the_existing_checkpoint_transaction() {
     let scope = crate::test_path::ScopedDirectory::new("v3-journal-materialization");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let source = audit_source(history);
     let source_bytes = source.encode().unwrap();
     let transaction = database.begin_write().unwrap();
@@ -735,13 +697,8 @@ fn command_source(
 #[test]
 fn journal_overlap_checks_original_receipt_bytes_after_overwrite_and_delete() {
     let scope = crate::test_path::ScopedDirectory::new("v3-journal-overlap");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let mut history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, mut history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let mut sources = Vec::new();
     let mut receipts = Vec::new();
     for (before, after) in [
@@ -796,13 +753,8 @@ fn journal_overlap_checks_original_receipt_bytes_after_overwrite_and_delete() {
 #[test]
 fn journal_materialization_refuses_cancelled_wrong_before_image_and_partial_roots() {
     let scope = crate::test_path::ScopedDirectory::new("v3-journal-refusals");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let source = command_source(history, None, Some(b"transient"));
     let mut mutations = source.mutations().to_vec();
     mutations.push(
@@ -857,18 +809,8 @@ fn journal_materialization_refuses_cancelled_wrong_before_image_and_partial_root
 fn complete_changelog_history_validation_rejects_rechecksummed_broken_interiors() {
     use riffdb_storage_api::AuthoritativeMutationV3;
     let scope = crate::test_path::ScopedDirectory::new("v3-complete-history");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    assert_eq!(
-        crate::changelog_v3_roots::validate_retained_history(&database.begin_read().unwrap())
-            .unwrap(),
-        None
-    );
-    let mut history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, mut history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let original_source = audit_source(history);
     let path = scope.join("source.journal");
     publish_recovery_source(&path, &original_source);
@@ -960,13 +902,8 @@ fn recorded_binding(
 #[test]
 fn recovery_refuses_a_version_3_frame_whose_recorded_binding_disagrees_with_the_roots() {
     let scope = crate::test_path::ScopedDirectory::new("v3-recorded-binding");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     let source = audit_source(history);
     let good = recorded_binding(history, &source);
 
@@ -999,13 +936,8 @@ fn recovery_refuses_a_version_3_frame_whose_recorded_binding_disagrees_with_the_
 #[test]
 fn journal_recovery_validates_referenced_preimages_without_enumerating_untouched_history() {
     let scope = crate::test_path::ScopedDirectory::new("bounded-recovery-history");
-    let database = fixture(&scope.join("db.redb"), PRE_V3_REGISTRY);
-    let mut history = activate_validated(
-        database.begin_write().unwrap(),
-        lineage(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let (store, mut history) = fresh(&scope.join("db.redb"));
+    let database: &Database = &store.shared.database;
     for _ in 0..6 {
         let source = audit_source(history);
         let tx = database.begin_write().unwrap();
