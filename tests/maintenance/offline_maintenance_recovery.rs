@@ -241,40 +241,17 @@ async fn public_backup_restore_preserves_identity_and_rewinds_authoritative_hist
         ));
     }
     for request_id in create_retry_ids {
-        // The status read reports the published Succeeded receipt while the
-        // backup task may still hold the maintenance slot for its last steps
-        // (ADR-0389 decision 2). Until ADR-0389 decision 8 (WP-989) answers a
-        // repeated start from its receipt before custody, such a start can
-        // see the retryable StorageUnavailable in that window; retry only that.
-        let response = timeout(RPC_TIMEOUT, async {
-            loop {
-                match client
-                    .create_offline_backup(
-                        create_backup_request(
-                            request_id.clone(),
-                            create_operation.operation_id(),
-                            &backup_name,
-                        ),
-                        &authenticated,
-                    )
-                    .await
-                {
-                    Err(ClientError::Public(error))
-                        if error.kind() == PublicErrorKind::StorageUnavailable =>
-                    {
-                        tokio::task::yield_now().await;
-                    }
-                    other => return other,
-                }
-            }
-        })
-        .await
-        .map_err(|_| test_failure("terminal CreateOfflineBackup retry exceeded its deadline"))?
-        .map_err(|error| {
-            test_failure(format!(
-                "terminal CreateOfflineBackup retry failed: {error}"
-            ))
-        })?;
+        // A repeat is answered from its published receipt before the slot is
+        // consulted, so it never waits for the finished task (ADR-0389
+        // Amendment 2): one attempt resolves it.
+        let response = bounded_rpc(
+            "terminal CreateOfflineBackup retry",
+            client.create_offline_backup(
+                create_backup_request(request_id, create_operation.operation_id(), &backup_name),
+                &authenticated,
+            ),
+        )
+        .await?;
         let operation = require_started_operation(
             response.disposition,
             response.operation.as_ref(),
