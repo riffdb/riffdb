@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use riffdb_api_grpc::CutoverPermitAttempt;
 use riffdb_server::test_fixtures::{
-    FollowerBackfillTestPoint, OnlineCutoverTestPoint as Point, install_follower_backfill_probe,
+    FollowerBackfillTestPoint, MaintenanceStatusTestPoint, OnlineCutoverTestPoint as Point,
+    install_follower_backfill_probe, install_maintenance_status_probe,
     install_online_cutover_probe,
 };
 
@@ -128,6 +129,27 @@ fn main() -> std::process::ExitCode {
                     write_marker(&dir, "reached.FollowerCutoverPending");
                 }
                 false
+            }
+        }));
+    }
+
+    // Holds an online backup inside its artifact build, or a promotion inside
+    // its cutover, the first time each is reached, until released (ADR-0389).
+    if let Some(dir) = std::env::var_os("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR").map(PathBuf::from) {
+        let backup_held = AtomicBool::new(false);
+        let promotion_held = AtomicBool::new(false);
+        assert!(install_maintenance_status_probe(move |point| {
+            let (held, name) = match point {
+                MaintenanceStatusTestPoint::OnlineBackupArtifactBuild => {
+                    (&backup_held, "OnlineBackupArtifactBuild")
+                }
+                MaintenanceStatusTestPoint::PromotionCutover => {
+                    (&promotion_held, "PromotionCutover")
+                }
+            };
+            if !held.swap(true, Ordering::AcqRel) {
+                write_marker(&dir, &format!("reached.{name}"));
+                wait_for_marker(&dir, &format!("release.{name}"), Duration::from_secs(120));
             }
         }));
     }

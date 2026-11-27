@@ -1217,6 +1217,10 @@ pub(crate) fn run_online_create_backup(
         match receipt.current_phase() {
             OfflineMaintenanceReceiptPhaseV1::Offline => {
                 let build = production_backup_build_metadata()?;
+                #[cfg(feature = "test-fixtures")]
+                crate::maintenance_status_probe::observe(
+                    crate::maintenance_status_probe::MaintenanceStatusTestPoint::OnlineBackupArtifactBuild,
+                );
                 let (manifest, identity) = storage
                     .ordinary_ref()
                     .create_online_named_backup(shared_ports, operation_id, &backup_name, &build)

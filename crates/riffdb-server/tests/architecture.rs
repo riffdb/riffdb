@@ -663,3 +663,98 @@ fn recovery_abort_controller_is_closed_and_absent_from_riffdbd_entrypoint() {
     assert!(!controller.contains("args_os"));
     assert!(!controller.contains("RIFFDB_"));
 }
+
+/// The body of the first `fn name(` item in `source`, through its closing
+/// brace at module or impl indentation.
+fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source
+        .find(&format!("fn {name}("))
+        .unwrap_or_else(|| panic!("function {name} is defined"));
+    let rest = &source[start..];
+    let end = [rest.find("\n}\n"), rest.find("\n    }\n")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or_else(|| panic!("function {name} ends"));
+    &rest[..end]
+}
+
+// Every status read reaches receipts through the lock-free reader alone: none
+// of the status paths, nor the pure helpers they build observations with,
+// names the maintenance slot, the online receipt lock or a writer lock, and
+// the reader itself mutates nothing and takes no lock (ADR-0389 decisions 1
+// to 3).
+// req: MSC-003, MSC-005
+#[test]
+fn maintenance_status_reads_take_no_slot_custody_or_receipt_lock() {
+    const STATUS: &str = include_str!("../src/maintenance_status.rs");
+    const ADAPTER: &str = include_str!("../src/maintenance_adapter.rs");
+    const SCRUB: &str = include_str!("../src/maintenance_scrub_adapter.rs");
+    const ARCHIVE: &str = include_str!("../src/maintenance_archive_adapter.rs");
+    const READER: &str =
+        include_str!("../../riffdb-storage-redb/src/maintenance/receipt_reader.rs");
+    const SLOT_ACCESS: [&str; 10] = [
+        ".read()",
+        ".try_read()",
+        ".write()",
+        ".try_write()",
+        "lock_online_receipt",
+        "ordinary_ref",
+        "ordinary_mut",
+        "RwLock",
+        "Mutex",
+        "Condvar",
+    ];
+    let helpers = [
+        function_body(ADAPTER, "observation_from_status"),
+        function_body(ADAPTER, "receipt_observation"),
+        function_body(ADAPTER, "retire_receipt_observation"),
+        function_body(ADAPTER, "map_observation_error"),
+        function_body(ADAPTER, "online_receipt_to_compat_v1"),
+        function_body(SCRUB, "observation"),
+        function_body(ARCHIVE, "observation"),
+    ];
+    for (name, source) in std::iter::once(("maintenance_status.rs", STATUS))
+        .chain(helpers.iter().map(|body| ("status helper", *body)))
+    {
+        for forbidden in SLOT_ACCESS {
+            assert!(
+                !source.contains(forbidden),
+                "{name} must not reach the maintenance slot or a lock: found {forbidden}"
+            );
+        }
+    }
+    for executor in [
+        "status::observe_receipt(&observation_controller",
+        "status::observe_contract_migration(&observation_controller",
+        "status::resolve_contract_migration_lineage(",
+        "InstallationMigrationReceiptReader::new(self.storage.receipts().clone())",
+    ] {
+        assert!(
+            ADAPTER.contains(executor),
+            "the status port is served by the lock-free status path: {executor}"
+        );
+    }
+    for removed in [
+        "observation_cache",
+        "cache_observation",
+        "cached_observation",
+    ] {
+        assert!(
+            !ADAPTER.contains(removed) && !STATUS.contains(removed),
+            "no observation cache may remain on MaintenanceController: found {removed}"
+        );
+    }
+    for forbidden in SLOT_ACCESS.into_iter().chain([
+        "remove_file",
+        "rename(",
+        "create_dir",
+        "OpenOptions",
+        "write_all",
+    ]) {
+        assert!(
+            !READER.contains(forbidden),
+            "the receipt reader takes no lock and mutates nothing: found {forbidden}"
+        );
+    }
+}

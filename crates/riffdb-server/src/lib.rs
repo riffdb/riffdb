@@ -56,6 +56,8 @@ mod maintenance_driver;
 mod maintenance_lifecycle;
 mod maintenance_migration;
 mod maintenance_recovery_controller;
+#[cfg(feature = "test-fixtures")]
+mod maintenance_status_probe;
 mod notifications;
 #[cfg(feature = "test-fixtures")]
 mod online_cutover_probe;
@@ -120,6 +122,9 @@ pub mod test_fixtures {
         FollowerBackfillTestPoint, install_follower_backfill_probe,
     };
     pub use crate::maintenance_recovery_controller::MaintenanceRecoveryTestPoint;
+    pub use crate::maintenance_status_probe::{
+        MaintenanceStatusTestPoint, install_maintenance_status_probe,
+    };
     pub use crate::online_cutover_probe::{OnlineCutoverTestPoint, install_online_cutover_probe};
     pub use crate::projection_checkpoint_probe::{
         ProjectionCheckpointRead, ProjectionProbeRetentionStep, ProjectionValidationEvent,

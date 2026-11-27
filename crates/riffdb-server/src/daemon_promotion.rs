@@ -556,6 +556,10 @@ async fn execute(
         owner
             .apply_promotion_cutover(&record)
             .map_err(|_| Failure::StorageUnavailable)?;
+        #[cfg(feature = "test-fixtures")]
+        crate::maintenance_status_probe::observe(
+            crate::maintenance_status_probe::MaintenanceStatusTestPoint::PromotionCutover,
+        );
         let store_instance = owner
             .read_store_instance_id()
             .map_err(|_| Failure::StorageUnavailable)?;

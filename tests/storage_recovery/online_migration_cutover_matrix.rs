@@ -305,6 +305,9 @@ migration DestructiveOnlineCutover from 1 to 2 {
 "#;
 
 #[cfg(feature = "test-fixtures")]
+#[path = "maintenance_status_reads.rs"]
+mod maintenance_status_reads;
+#[cfg(feature = "test-fixtures")]
 #[path = "online_migration_cutover_promotion.rs"]
 mod promotion_mid_backfill;
 

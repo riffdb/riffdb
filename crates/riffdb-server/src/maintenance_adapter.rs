@@ -5,7 +5,6 @@
 
 //! Receipt-backed admission for the private offline-maintenance driver.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::mpsc as sync_mpsc;
 use std::sync::{Arc, Condvar, Mutex, RwLock, TryLockError};
@@ -51,7 +50,8 @@ use riffdb_storage_api::{
     OfflineMaintenanceReceiptV1, OfflineMaintenanceReceiptV2, StorageError, StorageErrorKind,
 };
 use riffdb_storage_redb::{
-    RedbMaintenanceStorage, SourceMaintenanceAccessV1, SourceOfflineStorageSlotV1,
+    MaintenanceReceiptReader, RedbMaintenanceStorage, SourceMaintenanceAccessV1,
+    SourceOfflineStorageSlotV1,
 };
 use riffdb_types::{
     ContractMigrationInputHash, ContractMigrationOperationId, ContractMigrationOperationKind,
@@ -86,9 +86,16 @@ pub(crate) const MAINTENANCE_TRIGGER_BUFFER: usize = 1;
 pub(crate) struct SharedMaintenanceStorage {
     slot: Arc<RwLock<SourceOfflineStorageSlotV1>>,
     online_receipt_lock: Arc<Mutex<()>>,
+    receipts: MaintenanceReceiptReader,
 }
 
 impl SharedMaintenanceStorage {
+    /// The lock-free reader every status read goes through (ADR-0389
+    /// decision 2). It takes neither the slot nor the online receipt lock.
+    pub(crate) const fn receipts(&self) -> &MaintenanceReceiptReader {
+        &self.receipts
+    }
+
     pub(crate) fn read(
         &self,
     ) -> Result<
@@ -143,36 +150,9 @@ impl SharedMaintenanceStorage {
     }
 }
 
-/// Read-only exact migration-receipt capability for installation reconciliation.
-#[derive(Clone)]
-pub(crate) struct InstallationMigrationReceiptReader {
-    storage: SharedMaintenanceStorage,
-}
-
-impl InstallationMigrationReceiptReader {
-    pub(crate) fn read(
-        &self,
-        operation_id: ContractMigrationOperationId,
-    ) -> Result<Option<ContractMigrationReceiptV1>, StorageError> {
-        let slot = match self.storage.try_read() {
-            Ok(slot) => slot,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(StorageError::new(StorageErrorKind::Unavailable, None));
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                return Err(StorageError::new(StorageErrorKind::CorruptData, None));
-            }
-        };
-        let maintenance = slot.ordinary_ref()?;
-        read_any_contract_migration_receipt(maintenance, operation_id)
-    }
-}
-
-impl fmt::Debug for InstallationMigrationReceiptReader {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("InstallationMigrationReceiptReader([READ_ONLY_RECEIPTS])")
-    }
-}
+#[path = "maintenance_status.rs"]
+mod status;
+pub(crate) use status::InstallationMigrationReceiptReader;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MigrationProcessOwner {
@@ -271,9 +251,11 @@ pub(crate) fn maintenance_trigger_channel() -> (
 pub(crate) fn shared_maintenance_storage(
     storage: RedbMaintenanceStorage,
 ) -> SharedMaintenanceStorage {
+    let receipts = storage.receipt_reader();
     SharedMaintenanceStorage {
         slot: Arc::new(RwLock::new(SourceOfflineStorageSlotV1::new(storage))),
         online_receipt_lock: Arc::new(Mutex::new(())),
+        receipts,
     }
 }
 
@@ -418,8 +400,6 @@ impl fmt::Debug for RecoveryMaintenanceCompletion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecoveryMaintenanceCompletionError;
 
-const MAX_CACHED_OBSERVATIONS: usize = 256;
-
 /// Process-wide maintenance authority reused across fresh graph generations.
 #[derive(Clone)]
 pub(crate) struct MaintenanceController {
@@ -430,9 +410,6 @@ pub(crate) struct MaintenanceController {
     migration_exclusion: Arc<MigrationProcessExclusion>,
     active_online_worker: Arc<Mutex<Option<Arc<OnlineWorkerSyncHandle>>>>,
     cutover_finished: Arc<(Mutex<u64>, Condvar)>,
-    observation_cache: Arc<
-        RwLock<BTreeMap<OfflineMaintenanceOperationId, OfflineMaintenanceOperationObservation>>,
-    >,
 }
 
 impl MaintenanceController {
@@ -464,29 +441,7 @@ impl MaintenanceController {
             migration_exclusion,
             active_online_worker: Arc::new(Mutex::new(None)),
             cutover_finished: Arc::new((Mutex::new(0), Condvar::new())),
-            observation_cache: Arc::new(RwLock::new(BTreeMap::new())),
         }
-    }
-
-    fn cache_observation(&self, observation: OfflineMaintenanceOperationObservation) {
-        if let Ok(mut cache) = self.observation_cache.write() {
-            if cache.len() >= MAX_CACHED_OBSERVATIONS
-                && !cache.contains_key(&observation.operation_id())
-            {
-                let _ = cache.pop_first();
-            }
-            cache.insert(observation.operation_id(), observation);
-        }
-    }
-
-    fn cached_observation(
-        &self,
-        operation_id: OfflineMaintenanceOperationId,
-    ) -> Option<OfflineMaintenanceOperationObservation> {
-        self.observation_cache
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(&operation_id).cloned())
     }
 
     /// Registers the synchronization handle for the currently running background online migration worker.
@@ -715,9 +670,7 @@ impl MaintenanceController {
 
     /// Narrows maintenance authority to exact migration-receipt observation.
     pub(crate) fn installation_migration_receipts(&self) -> InstallationMigrationReceiptReader {
-        InstallationMigrationReceiptReader {
-            storage: self.storage.clone(),
-        }
+        InstallationMigrationReceiptReader::new(self.storage.receipts().clone())
     }
 
     /// Releases the exact retained process lease after the database is ready.
@@ -956,15 +909,9 @@ impl fmt::Debug for ServerRecoveryOfflineMaintenanceCoordinator {
 impl ServerOfflineMaintenanceCoordinator {
     fn new(controller: MaintenanceController, driver: &BlockingPortDriver) -> Self {
         let observation_controller = controller.clone();
-        let start = driver.executor(move |request| {
-            let result = admit_start(&controller, request);
-            if let Ok(ref started) = result {
-                controller.cache_observation(started.operation().clone());
-            }
-            result
-        });
-        let observation =
-            driver.executor(move |request| observe_receipt(&observation_controller, request));
+        let start = driver.executor(move |request| admit_start(&controller, request));
+        let observation = driver
+            .executor(move |request| status::observe_receipt(&observation_controller, request));
         Self { start, observation }
     }
 }
@@ -1008,10 +955,15 @@ impl ServerContractMigrationCoordinator {
             admit_contract_migration_start(&controller, &storage, request)
         });
         let lineage = driver.executor(move |operation_id| {
-            resolve_contract_migration_lineage(&lineage_controller, &lineage_storage, operation_id)
+            status::resolve_contract_migration_lineage(
+                &lineage_controller,
+                &lineage_storage,
+                operation_id,
+            )
         });
-        let observation = driver
-            .executor(move |request| observe_contract_migration(&observation_controller, request));
+        let observation = driver.executor(move |request| {
+            status::observe_contract_migration(&observation_controller, request)
+        });
         let control = driver.executor(move |request| {
             control_contract_migration(&control_controller, &control_storage, request)
         });
@@ -1487,94 +1439,6 @@ fn resolve_existing_contract_migration(
     contract_migration_start_result(disposition, maintenance, &receipt)
 }
 
-fn resolve_contract_migration_lineage(
-    controller: &MaintenanceController,
-    storage: &SharedRedbOperationalPorts,
-    operation_id: Option<ContractMigrationOperationId>,
-) -> Result<
-    Option<(
-        Option<ContractMigrationOperationId>,
-        riffdb_types::ContractLineage,
-    )>,
-    ContractMigrationObservationPortError,
-> {
-    let maintenance_slot = match controller.storage.try_read() {
-        Ok(slot) => slot,
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return Err(ContractMigrationObservationPortError::Unavailable);
-        }
-        Err(std::sync::TryLockError::Poisoned(_)) => {
-            return Err(ContractMigrationObservationPortError::Integrity);
-        }
-    };
-    let maintenance = maintenance_slot
-        .ordinary_ref()
-        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
-    match operation_id {
-        Some(exact_id) => {
-            let Some(receipt) = read_any_contract_migration_receipt(maintenance, exact_id)
-                .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
-            else {
-                return Ok(None);
-            };
-            let lineage = receipt_lineage(maintenance, &receipt)?;
-            Ok(Some((Some(exact_id), lineage)))
-        }
-        None => {
-            if let Some(latest_id) = maintenance
-                .latest_contract_migration_operation_id()
-                .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
-            {
-                let Some(receipt) = read_any_contract_migration_receipt(maintenance, latest_id)
-                    .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
-                else {
-                    return Ok(None);
-                };
-                let lineage = receipt_lineage(maintenance, &receipt)?;
-                return Ok(Some((Some(latest_id), lineage)));
-            }
-            let active_lineage = CatalogRepository::read_active_catalog(storage)
-                .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
-                .map(|active| active.lineage().clone());
-            Ok(active_lineage.map(|lineage| (None, lineage)))
-        }
-    }
-}
-
-fn observe_contract_migration(
-    controller: &MaintenanceController,
-    observation: AuthorizedContractMigrationObservation,
-) -> Result<Option<ContractMigrationOperationObservation>, ContractMigrationObservationPortError> {
-    let (operation_id, authorization) = observation.into_parts();
-    let maintenance_slot = match controller.storage.try_read() {
-        Ok(slot) => slot,
-        Err(std::sync::TryLockError::WouldBlock) => {
-            return Err(ContractMigrationObservationPortError::Unavailable);
-        }
-        Err(std::sync::TryLockError::Poisoned(_)) => {
-            return Err(ContractMigrationObservationPortError::Integrity);
-        }
-    };
-    let maintenance = maintenance_slot
-        .ordinary_ref()
-        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
-    let Some(receipt) = read_any_contract_migration_receipt(maintenance, operation_id)
-        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
-    else {
-        return Ok(None);
-    };
-    let lineage = receipt_lineage(maintenance, &receipt)?;
-    let expected = ContractMigrationAuthorizationRequest::control(
-        Some(operation_id),
-        riffdb_policy::ContractMigrationPolicyOperation::GetOperation,
-        lineage,
-    );
-    if authorization.request() != &expected {
-        return Err(ContractMigrationObservationPortError::Integrity);
-    }
-    contract_migration_observation(maintenance, &receipt).map(Some)
-}
-
 fn control_contract_migration(
     controller: &MaintenanceController,
     storage: &SharedRedbOperationalPorts,
@@ -1834,15 +1698,7 @@ fn receipt_lineage(
 ) -> Result<riffdb_types::ContractLineage, ContractMigrationObservationPortError> {
     let (_, migration) = read_any_contract_migration_artifacts(maintenance, receipt.operation_id())
         .map_err(|_| ContractMigrationObservationPortError::Unavailable)?;
-    let migration = MigrationBundleV1::decode(&migration)
-        .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
-    if migration.parent_bundle_hash() != receipt.artifacts().parent()
-        || migration.candidate_bundle_hash() != receipt.artifacts().candidate()
-        || migration.bundle_hash() != receipt.artifacts().migration()
-    {
-        return Err(ContractMigrationObservationPortError::Integrity);
-    }
-    Ok(migration.lineage().clone())
+    status::bundle_lineage(receipt, &migration)
 }
 
 fn read_any_contract_migration_receipt(
@@ -2000,6 +1856,21 @@ fn contract_migration_observation(
     maintenance: &RedbMaintenanceStorage,
     receipt: &ContractMigrationReceiptV1,
 ) -> Result<ContractMigrationOperationObservation, ContractMigrationObservationPortError> {
+    let status = status::MigrationStatus {
+        receipt: receipt.clone(),
+        online: maintenance
+            .read_online_contract_migration_receipt(receipt.operation_id())
+            .map_err(|_| ContractMigrationObservationPortError::Unavailable)?,
+        lineage: receipt_lineage(maintenance, receipt)?,
+    };
+    observation_from_status(&status)
+}
+
+/// Builds one observation from a single read of a migration's receipts.
+fn observation_from_status(
+    status: &status::MigrationStatus,
+) -> Result<ContractMigrationOperationObservation, ContractMigrationObservationPortError> {
+    let receipt = &status.receipt;
     let kind = match receipt.operation_kind() {
         ContractMigrationOperationKindV1::Check => ContractMigrationOperationKind::Check,
         ContractMigrationOperationKindV1::Apply => ContractMigrationOperationKind::Apply,
@@ -2023,7 +1894,7 @@ fn contract_migration_observation(
     let mut obs = ContractMigrationOperationObservation::new(
         receipt.operation_id(),
         kind,
-        receipt_lineage(maintenance, receipt)?,
+        status.lineage.clone(),
         receipt.input_hash(),
         receipt.artifacts().parent(),
         receipt.artifacts().candidate(),
@@ -2034,10 +1905,7 @@ fn contract_migration_observation(
         backup_manifest_hash,
     )
     .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
-    if let Some(online) = maintenance
-        .read_online_contract_migration_receipt(receipt.operation_id())
-        .map_err(|_| ContractMigrationObservationPortError::Unavailable)?
-    {
+    if let Some(online) = &status.online {
         use riffdb_storage_api::OnlineMigrationPhaseV1 as O;
         let online_phase = match online.current_phase() {
             O::Snapshotting => OnlineContractMigrationObservationPhase::Snapshotting,
@@ -2687,72 +2555,6 @@ fn resolve_existing(
             OfflineMaintenanceStartDisposition::AlreadyAccepted,
         ),
     }
-}
-
-fn observe_receipt(
-    controller: &MaintenanceController,
-    observation: AuthorizedOfflineMaintenanceObservation,
-) -> Result<Option<OfflineMaintenanceOperationObservation>, OfflineMaintenanceObservationPortError>
-{
-    let (request, authorization) = observation.into_parts();
-    let operation_id = request.operation_id();
-    if authorization.request()
-        != &OfflineMaintenanceAuthorizationRequest::get_operation(operation_id)
-    {
-        return Err(OfflineMaintenanceObservationPortError::Integrity);
-    }
-
-    let mut storage_slot = match controller.storage.try_write() {
-        Ok(storage) => storage,
-        Err(TryLockError::WouldBlock) => {
-            if !controller.lifecycle.ordinary_admission_available() {
-                return Err(OfflineMaintenanceObservationPortError::Unavailable);
-            }
-            return match controller.cached_observation(operation_id) {
-                Some(observation) => Ok(Some(observation)),
-                None => Err(OfflineMaintenanceObservationPortError::Unavailable),
-            };
-        }
-        Err(TryLockError::Poisoned(poisoned)) => {
-            drop(poisoned.into_inner());
-            controller.lifecycle.fail_closed(operation_id);
-            return Err(OfflineMaintenanceObservationPortError::Integrity);
-        }
-    };
-    let mut storage = storage_slot
-        .ordinary_mut()
-        .map_err(|_| OfflineMaintenanceObservationPortError::Unavailable)?;
-    if !controller.lifecycle.ordinary_admission_available() {
-        return Err(OfflineMaintenanceObservationPortError::Unavailable);
-    }
-    let observed = if let Some(receipt) = storage
-        .read_receipt(operation_id)
-        .map_err(|error| map_observation_error(controller, operation_id, error))?
-    {
-        Some(receipt_observation(&receipt)?)
-    } else if let Some(receipt) = storage
-        .read_retire_receipt(operation_id)
-        .map_err(|error| map_observation_error(controller, operation_id, error))?
-    {
-        Some(retire_receipt_observation(&receipt)?)
-    } else if let Some(receipt) = storage
-        .read_scrub_receipt(operation_id)
-        .map_err(|error| map_observation_error(controller, operation_id, error))?
-    {
-        Some(scrub::observation(&receipt)?)
-    } else {
-        use riffdb_storage_api::OfflineArchiveReceiptPersistencePort;
-        storage
-            .read_archive_receipt(operation_id)
-            .map_err(|error| map_observation_error(controller, operation_id, error))?
-            .as_ref()
-            .map(archive::observation)
-            .transpose()?
-    };
-    if let Some(ref observation) = observed {
-        controller.cache_observation(observation.clone());
-    }
-    Ok(observed)
 }
 
 pub(crate) fn start_result(
@@ -3432,5 +3234,85 @@ mod tests {
             .reconcile_online_migration_after_reopen(&shared_ports, &build)
             .expect_err("reconcile must take the online receipt lock");
         assert_eq!(error.kind(), StorageErrorKind::Unavailable);
+    }
+
+    // With the slot write lock held by one writer and a second writer queued
+    // behind it, every status read still answers from published receipts: a
+    // `std` RwLock favours the waiting writer, so a status read that touched
+    // the slot at all would park here until both writers finished.
+    // req: MSC-003
+    #[test]
+    fn maintenance_status_reads_answer_while_the_slot_is_held_and_awaited() {
+        let lifecycle = Arc::new(MaintenanceLifecycle::ready());
+        let (_directory, controller, _receiver) = controller(lifecycle);
+        let receipt = prepared_create(21).receipt;
+        let operation = receipt.operation_id();
+        {
+            let mut slot = controller.storage.write().expect("slot");
+            let mut owner = slot.ordinary_mut().expect("installed owner");
+            assert_eq!(
+                owner
+                    .create_or_read_receipt(&receipt)
+                    .expect("persist accepted receipt"),
+                OfflineMaintenanceReceiptCreateResultV1::Created
+            );
+        }
+
+        let (held, held_signal) = std::sync::mpsc::channel();
+        let (release, release_signal) = std::sync::mpsc::channel::<()>();
+        let holder_storage = controller.storage.clone();
+        let holder = std::thread::spawn(move || {
+            let _slot = holder_storage.write().expect("first writer");
+            held.send(()).expect("signal held");
+            release_signal.recv().expect("release");
+        });
+        held_signal.recv().expect("slot held");
+        let (queued, queued_signal) = std::sync::mpsc::channel();
+        let waiter_storage = controller.storage.clone();
+        let waiter = std::thread::spawn(move || {
+            queued.send(()).expect("signal queued");
+            let _slot = waiter_storage.write().expect("second writer");
+        });
+        queued_signal.recv().expect("second writer started");
+        assert!(
+            matches!(
+                controller.storage.try_read(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ),
+            "the slot is held for the whole check"
+        );
+
+        let observed = status::offline_maintenance_status(&controller, operation)
+            .expect("GetOfflineMaintenanceOperation answers while the slot is held")
+            .expect("the published receipt");
+        assert_eq!(observed.operation_id(), operation);
+        assert_eq!(
+            observed.phase(),
+            OfflineMaintenanceObservationPhase::Accepted
+        );
+        assert!(
+            status::contract_migration_status(&controller, migration_operation_id(21))
+                .expect("GetContractMigrationOperation answers while the slot is held")
+                .is_none()
+        );
+        assert!(
+            controller
+                .installation_migration_receipts()
+                .read(migration_operation_id(21))
+                .expect("installation reads answer while the slot is held")
+                .is_none()
+        );
+        assert!(
+            controller
+                .storage
+                .receipts()
+                .latest_contract_migration_operation_id()
+                .expect("latest selection answers while the slot is held")
+                .is_none()
+        );
+
+        release.send(()).expect("release the first writer");
+        holder.join().expect("first writer");
+        waiter.join().expect("second writer");
     }
 }

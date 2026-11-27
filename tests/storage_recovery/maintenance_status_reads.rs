@@ -1,0 +1,723 @@
+//! Maintenance and migration status reads while long maintenance holds the
+//! maintenance slot (`ADR-0389`), over real daemons.
+//!
+//! The primary is the cutover fixture daemon, which holds an online backup
+//! inside its artifact build, or a promotion inside its cutover, at a barrier
+//! until the test releases it. Nothing here waits on a timer: every step is a
+//! barrier marker, an RPC result, or a bounded poll of one.
+
+use super::*;
+
+const BACKUP_HELD: &str = "reached.OnlineBackupArtifactBuild";
+const BACKUP_RELEASE: &str = "release.OnlineBackupArtifactBuild";
+const PROMOTION_HELD: &str = "reached.PromotionCutover";
+const PROMOTION_RELEASE: &str = "release.PromotionCutover";
+
+/// Candidate bundle, migration bundle and migration hash of the Gate A
+/// migration from v1 to v2.
+fn gate_a_artifacts() -> (
+    riffdb_contract_ir::ContractBundle,
+    riffdb_contract_ir::ContractBundle,
+    [Vec<u8>; 3],
+) {
+    let parent = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let candidate = compile_contract_successor(GATE_A_V2, &parent).expect("compile v2");
+    let migration =
+        compile_migration_source(GATE_A_MIGRATION, &parent, &candidate).expect("compile migration");
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(parent.clone()).expect("v1"),
+        ValidatedContractBundle::from_compiler_bundle(candidate.clone()).expect("v2"),
+        migration,
+    )
+    .expect("plan");
+    let artifacts = [
+        candidate.canonical_bytes().to_vec(),
+        plan.canonical_migration_bundle().to_vec(),
+        plan.migration_bundle_hash().as_bytes().to_vec(),
+    ];
+    (parent, candidate, artifacts)
+}
+
+fn online_apply(
+    artifacts: &[Vec<u8>; 3],
+    operation: ContractMigrationOperationId,
+) -> v1::ApplyContractMigrationRequest {
+    v1::ApplyContractMigrationRequest {
+        request_id: next_request_id(),
+        operation_id: operation.as_bytes().to_vec(),
+        candidate_bundle: artifacts[0].clone(),
+        migration_bundle: artifacts[1].clone(),
+        confirmation: v1::ContractMigrationApplyConfirmation::AllowApplyContractMigration as i32,
+        confirmed_migration_hash: artifacts[2].clone(),
+        offline: false,
+    }
+}
+
+/// `GetContractMigrationOperation` on `client`, for `operation` or, with
+/// `None`, the active or latest one.
+async fn migration_status(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    operation: Option<ContractMigrationOperationId>,
+) -> Result<Option<v1::ContractMigrationOperation>, Option<PublicErrorKind>> {
+    match client
+        .get_contract_migration_operation(
+            v1::GetContractMigrationOperationRequest {
+                request_id: next_request_id(),
+                operation_id: operation.map_or_else(Vec::new, |id| id.as_bytes().to_vec()),
+            },
+            meta,
+        )
+        .await
+    {
+        Ok(response) => Ok(match response.result {
+            Some(v1::get_contract_migration_operation_response::Result::Found(found)) => {
+                Some(found)
+            }
+            _ => None,
+        }),
+        Err(error) => Err(error.public_error().map(|public| public.kind())),
+    }
+}
+
+/// `GetOfflineMaintenanceOperation` on `client`.
+async fn maintenance_status(
+    client: &mut RiffDbClient,
+    meta: &CallMetadata,
+    operation: &[u8],
+) -> Result<Option<v1::OfflineMaintenanceOperation>, Option<PublicErrorKind>> {
+    match client
+        .get_offline_maintenance_operation(
+            v1::GetOfflineMaintenanceOperationRequest {
+                request_id: next_request_id(),
+                operation_id: operation.to_vec(),
+            },
+            meta,
+        )
+        .await
+    {
+        Ok(response) => Ok(match response.result {
+            Some(v1::get_offline_maintenance_operation_response::Result::Found(found)) => {
+                Some(found)
+            }
+            _ => None,
+        }),
+        Err(error) => Err(error.public_error().map(|public| public.kind())),
+    }
+}
+
+/// The order in which an online migration's receipt moves forward. A cutover
+/// that overruns its budget defers back to catching up, so the two share one
+/// rank; paused and backfilling share one for the same reason.
+fn online_rank(operation: &v1::ContractMigrationOperation) -> u8 {
+    use v1::OnlineContractMigrationPhase as P;
+    match P::try_from(operation.online_phase).expect("online phase") {
+        P::Unspecified | P::Snapshotting => 0,
+        P::Backfilling | P::Paused => 1,
+        P::CatchingUp | P::CuttingOver => 2,
+        P::Complete | P::FailedClosed | P::Aborted => 3,
+    }
+}
+
+/// Polls `operation` from two concurrent clients until it is terminal. Every
+/// read must return a whole published receipt, and none may report an earlier
+/// phase than a read that completed before it started.
+async fn poll_never_backward(
+    fixture: &ClusterFixture,
+    role: &str,
+    meta: &CallMetadata,
+    operation: ContractMigrationOperationId,
+) -> v1::ContractMigrationOperation {
+    let completed = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let mut pollers = Vec::new();
+    for _ in 0..2 {
+        let mut client = fixture.client(role).await;
+        let meta = meta.clone();
+        let completed = Arc::clone(&completed);
+        pollers.push(tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+            let mut reads = 0_u32;
+            loop {
+                let floor = completed.load(Ordering::Acquire);
+                let observed = migration_status(&mut client, &meta, Some(operation))
+                    .await
+                    .expect("a status read answers while the migration runs")
+                    .expect("the accepted migration is published");
+                reads += 1;
+                assert_eq!(observed.operation_id, operation.as_bytes().to_vec());
+                let rank = online_rank(&observed);
+                assert!(
+                    rank >= floor,
+                    "a status read reported online phase {} (rank {rank}) after a completed read reported rank {floor}",
+                    observed.online_phase
+                );
+                completed.fetch_max(rank, Ordering::AcqRel);
+                if rank == 3 {
+                    return (observed, reads);
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the online migration never finished"
+                );
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+    let mut last = None;
+    for poller in pollers {
+        let (observed, reads) = poller.await.expect("poller");
+        assert!(reads > 0);
+        last = Some(observed);
+    }
+    let last = last.expect("terminal observation");
+    assert_eq!(
+        last.online_phase,
+        v1::OnlineContractMigrationPhase::Complete as i32
+    );
+    assert_eq!(last.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    last
+}
+
+/// A primary that has completed one online migration and, once
+/// [`HeldBackup::hold_backup`] returns, holds an online backup inside its
+/// artifact build.
+struct HeldBackup {
+    fixture: ClusterFixture,
+    hold_dir: PathBuf,
+    primary: ChildProcessController,
+    client: RiffDbClient,
+    admin: CallMetadata,
+    app: CallMetadata,
+    migration: ContractMigrationOperationId,
+    backup: Vec<u8>,
+}
+
+impl HeldBackup {
+    async fn start(label: &str, seed: u8) -> Self {
+        let fixture = ClusterFixture::new(label);
+        let hold_dir = fixture.root.path().join("status-holds");
+        let cutover_dir = fixture.root.path().join("cutover-barriers");
+        fs::create_dir_all(&hold_dir).expect("create hold dir");
+        fs::create_dir_all(&cutover_dir).expect("create cutover dir");
+        let mut boot = fixture.start("primary", None);
+        fixture.stop(&mut boot);
+        let (_lineage, admin) = fixture.seed_primary_bootstrap();
+        let hold = hold_dir.to_str().expect("hold dir path").to_owned();
+        let primary = fixture.start_cutover_fixture(
+            &cutover_dir,
+            &[("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR", hold.as_str())],
+        );
+        let mut client = fixture.client("primary").await;
+        deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+        let (parent, candidate, artifacts) = gate_a_artifacts();
+        let app = create_union_capability(
+            &mut client,
+            &admin,
+            GATE_A_LINEAGE,
+            &parent,
+            &candidate,
+            seed,
+        )
+        .await;
+        for id in 1..=20_u64 {
+            exec_save_row(&mut client, &app, Some(1), id, (id * 3) as i64).await;
+        }
+        let migration = operation_id(seed.wrapping_add(1));
+        let accepted = client
+            .apply_contract_migration(online_apply(&artifacts, migration), &app)
+            .await
+            .expect("online migration accepted");
+        assert_eq!(
+            accepted.disposition,
+            v1::ContractMigrationStartDisposition::Accepted as i32
+        );
+        wait_for_migration_terminal(&mut client, &app, migration).await;
+        Self {
+            fixture,
+            hold_dir,
+            primary,
+            client,
+            admin,
+            app,
+            migration,
+            backup: Vec::new(),
+        }
+    }
+
+    /// Starts an online backup and waits until it is held inside its
+    /// artifact build.
+    async fn hold_backup(mut self) -> Self {
+        self.backup = next_request_id();
+        let started = self
+            .client
+            .create_offline_backup(
+                v1::CreateOfflineBackupRequest {
+                    request_id: next_request_id(),
+                    operation_id: self.backup.clone(),
+                    backup_name: "status-held-backup".into(),
+                },
+                &self.admin,
+            )
+            .await
+            .expect("online backup accepted");
+        assert_eq!(
+            started.disposition,
+            v1::OfflineMaintenanceStartDisposition::Accepted as i32
+        );
+        wait_for_barrier_file(&self.hold_dir, BACKUP_HELD).await;
+        self
+    }
+
+    fn stop(mut self) {
+        drop(self.client);
+        self.fixture.stop(&mut self.primary);
+    }
+
+    /// Releases the backup and waits for its published terminal phase.
+    async fn release_and_finish(mut self) {
+        release_barrier_file(&self.hold_dir, BACKUP_RELEASE);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            let observed = maintenance_status(&mut self.client, &self.admin, &self.backup)
+                .await
+                .expect("status answers while the backup finishes")
+                .expect("the backup receipt is published");
+            if observed.phase == v1::OfflineMaintenancePhase::Succeeded as i32 {
+                break;
+            }
+            assert_ne!(
+                observed.phase,
+                v1::OfflineMaintenancePhase::FailedClosed as i32,
+                "the held backup failed"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the released backup never finished"
+            );
+            tokio::task::yield_now().await;
+        }
+        drop(self.client);
+        self.fixture.stop(&mut self.primary);
+    }
+}
+
+// While an online backup holds the maintenance slot inside its artifact
+// build, its own status and an earlier migration's status answer from their
+// published receipts instead of failing as StorageUnavailable.
+// req: MSC-001, MIG-018
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_status_reads_answer_during_an_online_backup() {
+    let mut held = HeldBackup::start("status-during-backup", 0x41)
+        .await
+        .hold_backup()
+        .await;
+    let backup = maintenance_status(&mut held.client, &held.admin, &held.backup)
+        .await
+        .expect("GetOfflineMaintenanceOperation answers during the artifact build")
+        .expect("the backup receipt is published");
+    assert_eq!(backup.operation_id, held.backup);
+    assert_eq!(
+        backup.phase,
+        v1::OfflineMaintenancePhase::Offline as i32,
+        "the backup reports its current durable phase"
+    );
+    for selector in [Some(held.migration), None] {
+        let migration = migration_status(&mut held.client, &held.app, selector)
+            .await
+            .expect("GetContractMigrationOperation answers during the artifact build")
+            .expect("the earlier migration is Found");
+        assert_eq!(migration.operation_id, held.migration.as_bytes().to_vec());
+        assert_eq!(
+            migration.phase,
+            v1::ContractMigrationPhase::Succeeded as i32
+        );
+        assert_eq!(
+            migration.online_phase,
+            v1::OnlineContractMigrationPhase::Complete as i32
+        );
+    }
+    held.release_and_finish().await;
+}
+
+// The backup's receipt moves from Accepted through Draining to Offline before
+// the artifact build, all while the slot is held. Each status read reports
+// the receipt last published, not a phase remembered from the start call.
+// req: MSC-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_maintenance_observation_reports_the_published_receipt_not_a_cache() {
+    let mut held = HeldBackup::start("status-not-a-cache", 0x45)
+        .await
+        .hold_backup()
+        .await;
+    for _ in 0..3 {
+        let observed = maintenance_status(&mut held.client, &held.admin, &held.backup)
+            .await
+            .expect("GetOfflineMaintenanceOperation answers while the slot is held")
+            .expect("the backup receipt is published");
+        assert_eq!(
+            observed.phase,
+            v1::OfflineMaintenancePhase::Offline as i32,
+            "the observation reports the published Offline transition, not the accepted phase"
+        );
+    }
+    held.release_and_finish().await;
+}
+
+// A latest-migration status poll is a read. It must never remove the
+// temporary file a receipt writer is building beside a published receipt.
+// req: MIG-024
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_latest_migration_status_poll_never_removes_an_unpublished_receipt() {
+    let mut held = HeldBackup::start("status-poll-keeps-temp", 0x49).await;
+    let temporary = held
+        .fixture
+        .backups("primary")
+        .join(".maintenance")
+        .join("online_migrations")
+        .join(held.migration.to_string())
+        .join(".online-receipt-v1.tmp");
+    write_protected(&temporary, b"a receipt replacement being written");
+    let latest = migration_status(&mut held.client, &held.app, None)
+        .await
+        .expect("the latest selector answers")
+        .expect("the latest migration is Found");
+    assert_eq!(latest.operation_id, held.migration.as_bytes().to_vec());
+    assert!(
+        temporary.exists(),
+        "a status poll removed the file a receipt writer is building"
+    );
+    fs::remove_file(&temporary).expect("remove the planted temporary");
+    held.stop();
+}
+
+// Status reads polled while an online migration's receipt changes phase each
+// return one whole published receipt, and no read reports an earlier phase
+// than a read that completed before it started.
+// req: MSC-004, MIG-018
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_status_reads_never_go_backward_across_phase_transitions() {
+    let fixture = ClusterFixture::new("status-never-backward");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (_lineage, admin) = fixture.seed_primary_bootstrap();
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin, GATE_A_V1).await;
+    let (parent, candidate, artifacts) = gate_a_artifacts();
+    let app = create_union_capability(
+        &mut client,
+        &admin,
+        GATE_A_LINEAGE,
+        &parent,
+        &candidate,
+        0x4d,
+    )
+    .await;
+    // More rows than one backfill batch holds, so the receipt moves through
+    // several published transitions.
+    for id in 1..=300_u64 {
+        exec_save_row(&mut client, &app, Some(1), id, id as i64).await;
+    }
+    let migration = operation_id(0x4e);
+    let accepted = client
+        .apply_contract_migration(online_apply(&artifacts, migration), &app)
+        .await
+        .expect("online migration accepted");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    poll_never_backward(&fixture, "primary", &app, migration).await;
+    drop(client);
+    fixture.stop(&mut primary);
+}
+
+// While a promotion holds the slot inside its cutover, the node's routes are
+// not yet the promoted ones, so a migration status call answers at once with
+// the retryable StorageUnavailable: it never waits for custody, the slot or the
+// receipt lock (the cutover is held until after it answers). Once the promoted
+// route is installed, the same call finds the migration this node completed
+// as primary before it was switched over and back.
+// req: MSC-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_status_reads_answer_during_the_promotion_cutover() {
+    let fixture = ClusterFixture::new("status-during-promotion");
+    let hold_dir = fixture.root.path().join("status-holds");
+    let cutover_dir = fixture.root.path().join("cutover-barriers");
+    fs::create_dir_all(&hold_dir).expect("create hold dir");
+    fs::create_dir_all(&cutover_dir).expect("create cutover dir");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (lineage, admin) = fixture.seed_primary_bootstrap();
+    let hold = hold_dir.to_str().expect("hold dir path").to_owned();
+    // Node A: the primary, later switched over to B and then promoted back.
+    let mut a = fixture.start_cutover_fixture(
+        &cutover_dir,
+        &[("RIFFDB_MAINTENANCE_STATUS_HOLD_DIR", hold.as_str())],
+    );
+    let mut control = fixture.client("primary").await;
+    deploy_contract_source(&mut control, &admin, GATE_A_V1).await;
+    let replication = fixture
+        .create_replication_capability(&mut control, &admin)
+        .await;
+    let fence = super::promotion_mid_backfill::create_fence_capability(&mut control, &admin).await;
+    let (parent, candidate, artifacts) = gate_a_artifacts();
+    let app = create_union_capability(
+        &mut control,
+        &admin,
+        GATE_A_LINEAGE,
+        &parent,
+        &candidate,
+        0x51,
+    )
+    .await;
+    for id in 1..=20_u64 {
+        exec_save_row(&mut control, &app, Some(1), id, id as i64).await;
+    }
+    let first = v1::ReplicationFollowerTarget {
+        database_id: lineage.database_id().as_bytes().to_vec(),
+        history_incarnation: lineage.history_incarnation(),
+        leadership_epoch: lineage.leadership_epoch().get(),
+        hold_id: vec![1; 16],
+    };
+    let generation = register_on(&mut control, &admin, first.clone()).await;
+    fixture.configure_follower(lineage, &replication);
+    let mut b = fixture.start("follower", Some("follower"));
+
+    // A completes a migration as primary, and B applies its cutover.
+    let migration = operation_id(0x52);
+    let accepted = control
+        .apply_contract_migration(online_apply(&artifacts, migration), &app)
+        .await
+        .expect("online migration accepted");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    wait_for_migration_terminal(&mut control, &app, migration).await;
+    drop(control);
+    let mut follower = fixture.client("follower").await;
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while active_contract_version(&mut follower, &app).await != 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the follower never applied the cutover"
+        );
+        tokio::task::yield_now().await;
+    }
+    drop(follower);
+
+    // Switch over A to B: A is demoted in place and attached to B.
+    let (receipt, second) = switchover(
+        &fixture,
+        ("primary", "follower"),
+        &admin,
+        &fence,
+        first,
+        generation,
+        2,
+    )
+    .await;
+    let second_generation = register_on(
+        &mut fixture.client("follower").await,
+        &admin,
+        second.clone(),
+    )
+    .await;
+    attach(&fixture, "primary", "follower", &fence, &receipt, &second).await;
+
+    // Switch back: demote B, then promote A, which holds inside its cutover.
+    let fence_operation = demote(&fixture, "follower", &fence, &second, second_generation)
+        .await
+        .fence_operation_id;
+    let mut promoting = fixture.client("primary").await;
+    let promotion_admin = admin.clone();
+    let promotion = tokio::spawn(async move {
+        promoting
+            .promote_follower(
+                v1::PromoteFollowerRequest {
+                    request_id: next_request_id(),
+                    operation_id: next_request_id(),
+                    fence_operation_id: fence_operation,
+                    target: Some(second),
+                    registration_generation: second_generation,
+                    lossless_switchover: true,
+                },
+                &promotion_admin,
+            )
+            .await
+            .map(|response| response.receipt.expect("promotion receipt"))
+    });
+    wait_for_barrier_file(&hold_dir, PROMOTION_HELD).await;
+    let mut status = fixture.client("primary").await;
+    // The cutover stays held until this call has answered, so an answer at
+    // all proves it waited for neither custody, the slot nor the receipt lock.
+    let during = tokio::time::timeout(
+        RPC_TIMEOUT,
+        migration_status(&mut status, &app, Some(migration)),
+    )
+    .await
+    .expect("the status call answers while the cutover is held");
+    assert_eq!(
+        during,
+        Err(Some(PublicErrorKind::StorageUnavailable)),
+        "during the cutover the node answers with the retryable StorageUnavailable"
+    );
+    assert!(
+        !hold_dir.join(PROMOTION_RELEASE).exists(),
+        "the answer came while the cutover was still held"
+    );
+    release_barrier_file(&hold_dir, PROMOTION_RELEASE);
+    promotion
+        .await
+        .expect("promotion task")
+        .expect("A is promoted once its cutover is released");
+    let after = migration_status(&mut status, &app, Some(migration))
+        .await
+        .expect("the promoted node answers")
+        .expect("the migration completed before the promotion is Found");
+    assert_eq!(after.operation_id, migration.as_bytes().to_vec());
+    assert_eq!(after.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    drop(status);
+    fixture.stop(&mut a);
+    fixture.stop(&mut b);
+}
+
+async fn register_on(
+    client: &mut RiffDbClient,
+    admin: &CallMetadata,
+    target: v1::ReplicationFollowerTarget,
+) -> u64 {
+    let Some(v1::register_follower_response::Result::Receipt(registered)) = client
+        .register_follower(
+            v1::RegisterFollowerRequest {
+                request_id: next_request_id(),
+                target: Some(target),
+                hold_budget_sequences: 4096,
+                expires_at_application_sequence: None,
+            },
+            admin,
+        )
+        .await
+        .expect("register follower")
+        .result
+    else {
+        panic!("follower registration receipt");
+    };
+    registered.registration_generation
+}
+
+/// Phase 1 of a switchover: drains and demotes `from` to a fenced standby and
+/// returns the request, whose fence operation the promotion names.
+async fn demote(
+    fixture: &ClusterFixture,
+    from: &str,
+    fence: &CallMetadata,
+    target: &v1::ReplicationFollowerTarget,
+    generation: u64,
+) -> v1::DemotePrimaryToFollowerRequest {
+    let prepare = v1::DemotePrimaryToFollowerRequest {
+        request_id: next_request_id(),
+        fence_operation_id: next_request_id(),
+        target: Some(target.clone()),
+        registration_generation: generation,
+        ..Default::default()
+    };
+    let Some(v1::demote_primary_to_follower_response::Result::Receipt(handoff)) = fixture
+        .client(from)
+        .await
+        .demote_primary_to_follower(prepare.clone(), fence)
+        .await
+        .expect("demote the primary")
+        .result
+    else {
+        panic!("demotion handoff receipt");
+    };
+    assert!(!handoff.attached_as_follower);
+    prepare
+}
+
+/// Demotes `from` and losslessly promotes `to`, returning the demotion
+/// request, the promotion receipt and the target `from` re-attaches under,
+/// with hold `hold`.
+async fn switchover(
+    fixture: &ClusterFixture,
+    (from, to): (&str, &str),
+    admin: &CallMetadata,
+    fence: &CallMetadata,
+    current: v1::ReplicationFollowerTarget,
+    generation: u64,
+    hold: u8,
+) -> (
+    (
+        v1::DemotePrimaryToFollowerRequest,
+        v1::FollowerPromotionReceipt,
+    ),
+    v1::ReplicationFollowerTarget,
+) {
+    let prepare = demote(fixture, from, fence, &current, generation).await;
+    let receipt = fixture
+        .client(to)
+        .await
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: next_request_id(),
+                operation_id: next_request_id(),
+                fence_operation_id: prepare.fence_operation_id.clone(),
+                target: Some(current.clone()),
+                registration_generation: generation,
+                lossless_switchover: true,
+            },
+            admin,
+        )
+        .await
+        .expect("lossless promotion")
+        .receipt
+        .expect("promotion receipt");
+    let reattached = v1::ReplicationFollowerTarget {
+        leadership_epoch: receipt.leadership_epoch,
+        hold_id: vec![hold; 16],
+        ..current
+    };
+    ((prepare, receipt), reattached)
+}
+
+/// Phase 2 of a switchover: attaches the demoted `from` to `to` at the
+/// handoff anchor of `receipt`, under the hold of `target`.
+async fn attach(
+    fixture: &ClusterFixture,
+    from: &str,
+    to: &str,
+    fence: &CallMetadata,
+    (prepare, receipt): &(
+        v1::DemotePrimaryToFollowerRequest,
+        v1::FollowerPromotionReceipt,
+    ),
+    target: &v1::ReplicationFollowerTarget,
+) {
+    let root = fixture.root.path();
+    let Some(v1::demote_primary_to_follower_response::Result::Receipt(attached)) = fixture
+        .client(from)
+        .await
+        .demote_primary_to_follower(
+            v1::DemotePrimaryToFollowerRequest {
+                request_id: next_request_id(),
+                new_source_endpoint: fixture.endpoint(to),
+                new_source_server_name: "127.0.0.1".into(),
+                new_follower_hold_id: target.hold_id.clone(),
+                new_leadership_epoch: receipt.leadership_epoch,
+                handoff_promotion_receipt: receipt.handoff_promotion_receipt.clone(),
+                new_source_trust_root_path: root.join("ca.crt").display().to_string(),
+                new_source_credential_path: root.join("replication.token").display().to_string(),
+                ..prepare.clone()
+            },
+            fence,
+        )
+        .await
+        .expect("attach the demoted primary")
+        .result
+    else {
+        panic!("demotion attachment receipt");
+    };
+    assert!(attached.attached_as_follower);
+}
