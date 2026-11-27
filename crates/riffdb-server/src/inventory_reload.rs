@@ -55,6 +55,10 @@ pub(crate) enum InventoryReloadError {
     RoleStateOfAnotherStore,
     /// A primary role state is beside an added database whose store is not.
     RoleStateWithoutStore,
+    /// AFC-015: another release's format wrote an added database's store, or
+    /// its markers do not decode. Refused from its markers before its role
+    /// state is bound, with the ordinary `RDB-FORMAT-0101` refusal.
+    UnsupportedFormat(crate::startup::StartupFormatFailure),
 }
 
 impl InventoryReloadError {
@@ -73,12 +77,20 @@ impl InventoryReloadError {
             Self::DataDirectoryInUse => "data_directory_in_use",
             Self::RoleStateOfAnotherStore => "role_state_of_another_store",
             Self::RoleStateWithoutStore => "role_state_without_store",
+            Self::UnsupportedFormat(_) => "unsupported_format",
         }
     }
 
     /// The reload refusal for a data-directory ownership or role-state
     /// binding failure; any other role-state failure is a refused document.
-    fn from_ownership(error: &ServerConfigError) -> Self {
+    fn from_ownership(error: &crate::data_directory::ReloadOwnershipError) -> Self {
+        use crate::data_directory::ReloadOwnershipError;
+        let error = match error {
+            ReloadOwnershipError::UnsupportedFormat(refusal) => {
+                return Self::UnsupportedFormat(*refusal);
+            }
+            ReloadOwnershipError::Configuration(error) => error,
+        };
         match error {
             ServerConfigError::DataDirectoryInUse { .. } => Self::DataDirectoryInUse,
             ServerConfigError::RoleStateOfAnotherStore { .. } => Self::RoleStateOfAnotherStore,

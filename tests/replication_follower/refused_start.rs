@@ -986,3 +986,170 @@ async fn primary_store_started_as_follower_is_refused_without_rewriting_it() {
     assert_refused(&fixture, "primary", Some("follower"));
     assert_unchanged(&before, &snapshot(fixture.root()));
 }
+
+/// AFC-015 on an inventory reload: a database added to a running
+/// multi-database server whose store a newer release wrote is refused with
+/// `use_newer_release` before its role state is bound, even when a role state
+/// of another store lies beside it. The reload is rejected, the daemon keeps
+/// running its previous inventory, and the added store, its data directory
+/// and its backup root are byte-identical.
+// req: AFC-015, AFC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_store_added_by_reload_is_refused_as_newer_before_role_binding() {
+    use super::refused_cutover::Role;
+    use super::store_instance::{FOLLOWER_IDENTITY, write_role_state_for};
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let store = fixture.database("primary");
+    let probed = riffdb_storage_redb::probe_store_identity(&store)
+        .unwrap()
+        .expect("an initialized store");
+    // A role state of another store of this database, beside the added store.
+    write_role_state_for(
+        &fixture
+            .data_directory("primary")
+            .join("beta-replication-role-state-v1.json"),
+        "beta",
+        FOLLOWER_IDENTITY,
+        &Role::Primary {
+            database_id: probed.database_id.to_string(),
+            history_incarnation: 1,
+            leadership_epoch: 1,
+        },
+    );
+    let newer = newer_epoch_marker(&store);
+    fs::write(
+        sibling(&store, ".riffdb-format-v2"),
+        encode_durable_format_marker(newer),
+    )
+    .unwrap();
+
+    // A running multi-database server serving `alpha` alone.
+    let root = fixture.root();
+    fs::create_dir(root.join("alpha")).unwrap();
+    fs::create_dir(root.join("alpha-backups")).unwrap();
+    let endpoint = fixture.endpoint("follower");
+    let port = endpoint.rsplit(':').next().unwrap();
+    let database = |alias: &str, path: &Path, backups: &Path| {
+        format!(
+            "[databases.{alias}]\npath = {path:?}\nbackup_root = {backups:?}\n\
+             environment = \"replication-test\"\n"
+        )
+    };
+    let server = format!(
+        "[server]\naudience = \"replication-process-test\"\n\
+         capability_keys = {:?}\nidempotency_keys = {:?}\n\
+         [server.application_listener]\nmode = \"direct_tls\"\n\
+         listen = \"127.0.0.1:{port}\"\npublic_endpoint = {endpoint:?}\n\
+         certificate_chain = {:?}\nprivate_key = {:?}\n",
+        root.join("capability.keys"),
+        root.join("idempotency.keys"),
+        root.join("tls.crt"),
+        root.join("tls.key"),
+    );
+    let alpha = database(
+        "alpha",
+        &root.join("alpha").join("alpha.redb"),
+        &root.join("alpha-backups"),
+    );
+    let config = root.join("reload.toml");
+    fs::write(&config, format!("{server}{alpha}")).unwrap();
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_riffdbd"))
+        .env_clear()
+        .arg("--config")
+        .arg(&config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (lines, received) = mpsc::channel::<String>();
+    let stdout = BufReader::new(daemon.stdout.take().unwrap());
+    let stdout_lines = lines.clone();
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            let _ = stdout_lines.send(line);
+        }
+    });
+    let stderr = BufReader::new(daemon.stderr.take().unwrap());
+    std::thread::spawn(move || {
+        for line in stderr.lines().map_while(Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    let next_matching = |needle: &str| {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match received.recv_timeout(left) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(line) => seen.push(line),
+                Err(_) => panic!("no {needle:?} line: {seen:#?}"),
+            }
+        }
+    };
+    next_matching("riffdbd-ready-v1\t");
+
+    // The reload adds `beta` over the newer store.
+    let before = snapshot(&fixture.data_directory("primary"));
+    let backups_before = snapshot(&root.join("primary-backups"));
+    let beta = database("beta", &store, &root.join("primary-backups"));
+    let staged = root.join("reload.toml.next");
+    fs::write(&staged, format!("{server}{alpha}{beta}")).unwrap();
+    fs::rename(&staged, &config).unwrap();
+    let event = next_matching("RDB-LOG-0101");
+
+    let binary = decode_durable_format_marker(&frozen("release-format-markers-v1.hex")[1].2)
+        .unwrap()
+        .identity();
+    for needle in [
+        r#""cause":"unsupported_format""#.to_owned(),
+        r#""remedy":"use_newer_release""#.to_owned(),
+        r#""fix":"run_the_newer_release_that_wrote_this_database""#.to_owned(),
+        "RDB-FORMAT-0101".to_owned(),
+        format!(
+            "retained=alpha-{}.{}",
+            newer.identity().epoch().get(),
+            newer.identity().writer().get()
+        ),
+        format!(
+            "binary=alpha-{}.{}",
+            binary.epoch().get(),
+            binary.writer().get()
+        ),
+    ] {
+        assert!(
+            event.contains(&needle),
+            "the reload refusal must carry {needle}: {event}"
+        );
+    }
+    let root_text = root.display().to_string();
+    for forbidden in [
+        "role_state_of_another_store",
+        "provisioning_failed",
+        "create_new_database",
+        root_text.as_str(),
+    ] {
+        assert!(
+            !event.contains(forbidden),
+            "the reload refusal names {forbidden:?}: {event}"
+        );
+    }
+    assert_unchanged(&before, &snapshot(&fixture.data_directory("primary")));
+    assert_unchanged(&backups_before, &snapshot(&root.join("primary-backups")));
+
+    // The rejected reload leaves the daemon running its previous inventory.
+    assert!(
+        daemon.try_wait().unwrap().is_none(),
+        "the reload must not stop the daemon"
+    );
+    drop(daemon.stdin.take());
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}

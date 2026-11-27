@@ -467,6 +467,16 @@ impl OperationalEvent<'_> {
                 if let Some(alias) = database {
                     attributes["database_alias"] = json!(alias.as_str());
                 }
+                // AFC-015: the same typed refusal a start prints, naming both
+                // identities, the action and its fix, and no path or value.
+                if let InventoryReloadError::UnsupportedFormat(refusal) = reason {
+                    attributes["refusal"] = json!(format!("RDB-FORMAT-0101: {refusal}"));
+                    if let Some(remedy) = refusal.newer_release_remedy() {
+                        attributes["remedy"] = json!(remedy.as_str());
+                        attributes["fix"] = json!(remedy.fix());
+                        attributes["diagnostic"] = json!(remedy.safe_message());
+                    }
+                }
                 attributes
             }
             Self::ReloadApplied { added, removed } => {

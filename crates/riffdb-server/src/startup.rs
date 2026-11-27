@@ -537,18 +537,22 @@ fn open_redb_store(
 pub(crate) fn refuse_foreign_format_before_role_recovery(
     path: &Path,
 ) -> Result<(), RedbStartupError> {
+    foreign_format_refusal(path).map_or(Ok(()), |refusal| Err(RedbStartupError::Format(refusal)))
+}
+
+/// The format refusal [`refuse_foreign_format_before_role_recovery`] decides,
+/// as the typed failure itself: markers only, nothing written.
+pub(crate) fn foreign_format_refusal(path: &Path) -> Option<StartupFormatFailure> {
     match preflight_durable_format_path(path) {
         Err(
             error @ (RedbDurableFormatPreflightError::Unsupported(_)
             | RedbDurableFormatPreflightError::Marker(_)),
-        ) => Err(RedbStartupError::Format(StartupFormatFailure::Preflight(
-            error,
-        ))),
+        ) => Some(StartupFormatFailure::Preflight(error)),
         Ok(_)
         | Err(
             RedbDurableFormatPreflightError::AmbiguousInventory
             | RedbDurableFormatPreflightError::Unavailable,
-        ) => Ok(()),
+        ) => None,
     }
 }
 

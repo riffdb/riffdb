@@ -11,10 +11,11 @@
 //!    it while it serves a database there. The kernel releases it when the
 //!    process exits, so a crash leaves nothing to clean up. A second daemon
 //!    whose database file is in a held directory is refused.
-//! 2. **Format, at startup.** Under that lock, and before anything reads a
-//!    store's engine, every configured store whose markers another release
-//!    wrote, or whose markers do not decode, is refused with
-//!    `RDB-FORMAT-0101` (AFC-015). Only markers are read.
+//! 2. **Format.** Under that lock, and before anything reads a store's
+//!    engine, every configured store at startup, and every added store on a
+//!    reload, whose markers another release wrote, or whose markers do not
+//!    decode, is refused with `RDB-FORMAT-0101` (AFC-015). Only markers are
+//!    read.
 //! 3. **Binding.** Under that lock each role state is read exactly once and
 //!    applied only if it names the store beside it: the same database and the
 //!    same store instance (`ADR-0398` decision 5). Every role variant records
@@ -160,21 +161,50 @@ pub(crate) fn bind_at_startup(
     Ok(())
 }
 
+/// Why a reload could not own and bind an added database.
+#[derive(Debug)]
+pub(crate) enum ReloadOwnershipError {
+    /// Ownership or role-state binding refused it.
+    Configuration(ServerConfigError),
+    /// AFC-015: another release's format wrote the added store, or its
+    /// markers do not decode. Decided from markers before its role state is
+    /// bound; nothing was written.
+    UnsupportedFormat(crate::startup::StartupFormatFailure),
+}
+
+impl From<ServerConfigError> for ReloadOwnershipError {
+    fn from(error: ServerConfigError) -> Self {
+        Self::Configuration(error)
+    }
+}
+
 /// For an inventory reload: owns the data directories of the `added`
-/// databases, binds their role states to their stores, and applies every
-/// candidate database's role state once. Retained databases already hold
-/// their directories and serve their open stores, so their role states are
-/// read but not probed again. Blocking: run it off the async workers.
+/// databases, refuses any added store another release's format wrote, binds
+/// their role states to their stores, and applies every candidate database's
+/// role state once. As at startup the format decision comes first: under the
+/// directory locks and before a role state is bound, so a newer store is
+/// refused as newer, never as a role state of another store. Retained
+/// databases already hold their directories and serve their open stores, so
+/// their role states are read but not probed again. Blocking: run it off the
+/// async workers.
 pub(crate) fn own_and_bind_for_reload(
     candidate: &mut ServerConfig,
     added: &BTreeSet<DatabaseAlias>,
     current_directory: &Path,
-) -> Result<DirectoryClaims, ServerConfigError> {
+) -> Result<DirectoryClaims, ReloadOwnershipError> {
     let mut claims = DirectoryClaims::default();
     for database in candidate.databases() {
         if added.contains(database.alias()) {
             let database_path = resolved_database_path(database, current_directory);
             claim(database.alias(), &database_path, &mut claims)?;
+        }
+    }
+    for database in candidate.databases() {
+        if added.contains(database.alias()) {
+            let database_path = resolved_database_path(database, current_directory);
+            if let Some(refusal) = crate::startup::foreign_format_refusal(&database_path) {
+                return Err(ReloadOwnershipError::UnsupportedFormat(refusal));
+            }
         }
     }
     let roles = read_role_states(candidate, current_directory, |database| {

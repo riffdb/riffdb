@@ -69,9 +69,14 @@ async fn register(
 /// checksum covers the compact encoding of the same object without it, in
 /// declaration order, which is what the daemon recomputes.
 pub(super) fn write_role_state(path: &Path, identity: &str, role: &Role) {
+    write_role_state_for(path, "default", identity, role);
+}
+
+/// As [`write_role_state`], for the database configured as `alias`.
+pub(super) fn write_role_state_for(path: &Path, alias: &str, identity: &str, role: &Role) {
     let state = serde_json::to_string(role).unwrap();
     let canonical = format!(
-        "{{\"schema\":\"{ROLE_STATE_SCHEMA}\",\"database_alias\":\"default\",\
+        "{{\"schema\":\"{ROLE_STATE_SCHEMA}\",\"database_alias\":\"{alias}\",\
          \"store_instance_id\":\"{identity}\",\"state\":{state}}}"
     );
     let file = format!(
