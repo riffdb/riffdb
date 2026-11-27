@@ -149,3 +149,17 @@ fn follower_budget_handles_the_complete_application_counter_range_without_wrappi
     assert_eq!(observation.remaining_sequences(), 0);
     assert!(observation.is_exhausted());
 }
+
+/// ADR-0403: a Continue designation steps the source's epoch, never its
+/// incarnation; a hold registered or acknowledged under an earlier epoch of
+/// the same incarnation still observes its budget against the stepped
+/// history.
+// req: CPC-027
+#[test]
+fn follower_budget_observes_a_hold_from_before_an_epoch_step() {
+    let budget = FollowerHoldBudget::new(10).unwrap();
+    let anchor = point(1, 0, 0);
+    let stepped = History::new(lineage(1, 4), anchor, point(20, 3, 1), anchor).unwrap();
+    let observation = budget.observe(hold(anchor), stepped).unwrap();
+    assert_eq!(observation.application_lag_sequences(), 3);
+}

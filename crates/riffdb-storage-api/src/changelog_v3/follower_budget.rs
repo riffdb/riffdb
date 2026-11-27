@@ -43,7 +43,7 @@ impl FollowerHoldBudget {
         history: ChangelogHistoryStateV3,
     ) -> Result<FollowerHoldBudgetObservation, ChangelogV3Error> {
         if hold.kind() != ReplicationSourceHoldKindV1::FollowerAcknowledgement
-            || hold.lineage() != history.lineage()
+            || !hold.lineage().continues_into(history.lineage())
             || !history.minimum_resume().precedes_or_equals(hold.fence())
             || !hold.fence().precedes_or_equals(history.tail())
         {
