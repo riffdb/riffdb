@@ -99,12 +99,11 @@ database size, and it reports the phase last published, such as `Offline` while
 the artifact is built. Contract migration status
 (`GetContractMigrationOperation`) answers during the backup in the same way.
 Contention with a running backup never makes either call fail. Either call
-still returns the retryable `StorageUnavailable` when:
-
-- storage fails;
-- offline maintenance holds the database, for example an offline restore;
-- the database's maintenance lifecycle has failed closed;
-- a promotion cutover is in progress on the node.
+still returns the retryable `StorageUnavailable` when storage fails or a
+promotion cutover is in progress on the node. `GetOfflineMaintenanceOperation`
+also returns it while offline maintenance holds the database, for example an
+offline restore, and after the database's maintenance lifecycle has failed
+closed.
 
 Retry after the condition clears.
 
