@@ -38750,6 +38750,10 @@ work_packages:
   - release/**
   - scripts/**
   - examples/app-baseline/riffdb/src/server.rs
+  - Cargo.toml
+  - Cargo.lock
+  - .github/workflows/ci.yml
+  - governance/tiers.yaml
   deliverables:
   - Deletion of the listed paths, with WP-970's refusal tests unchanged and every frozen vector still decoding.
   - An architecture check that no catalog V1 or V2 reader is reachable from any binary.
