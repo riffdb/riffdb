@@ -152,13 +152,22 @@ fn inputs_at(seconds: i64) -> StartupValidationInputs {
     )
 }
 
+/// The starting store of the startup tests: a Fresh V3 store created by the
+/// production recipe (ADR-0399 decision 2), the only store this release opens.
 fn initialized_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
+    fresh_store(path, id)
+}
+
+/// Frozen pre-V3 starting store for the structural validators' raw-row
+/// corruption fixtures. These write entity, commit and audit rows directly,
+/// which a Fresh V3 store's retained history refuses before any structural
+/// finding is reached; the store is used in-process only and never reopened,
+/// since no release opens it (ADR-0399 decision 2).
+fn raw_row_structural_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
     let mut store = RedbStore::open(&path.0).expect("open store");
-    // These structural corruption/migration fixtures predate V3 activation.
-    // Current source initialization is exercised separately by v2_primary.
     store
         .initialize_legacy_fixture(id)
-        .expect("initialize legacy fixture");
+        .expect("initialize frozen pre-V3 fixture");
     store
 }
 
@@ -215,11 +224,7 @@ pub(super) fn deployed_restore_readiness_fixture(
     path: &std::path::Path,
     id: DatabaseId,
 ) -> RedbStore {
-    let mut store = RedbStore::open(path).expect("open deployed fixture");
-    store
-        .initialize_legacy_fixture(id)
-        .expect("initialize deployed fixture");
-    activate_migration_catalog(store, path)
+    fresh_deployed_restore_readiness_fixture(path, id)
 }
 
 fn activate_migration_catalog(store: RedbStore, path: &std::path::Path) -> RedbStore {
@@ -610,10 +615,9 @@ fn fresh_full_startup_completes_its_captured_locator_owner_before_writes() {
     let mut session = store
         .begin_structural_evidence(inputs())
         .expect("begin full startup");
-    assert!(!session.scan.clean_close_fast);
     assert_eq!(
         session.clean_close_declined_reason(),
-        Some("engine_initialized_at_open")
+        "engine_initialized_at_open"
     );
     let structural = finish_structural(&mut session);
     let historical = finish_historical(&mut session);
@@ -664,17 +668,19 @@ fn fresh_full_startup_completes_its_captured_locator_owner_before_writes() {
         .unwrap();
 }
 
-#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
-// req: STO-023, PERF-019
+/// A graceful close still writes its exact CLEAN certificate, and the next
+/// startup consumes it to DIRTY before activation. No startup reuses it
+/// (ADR-0399): the reopen takes the ADR-0182 bounded dirty path and names
+/// the intact record `clean_startup_unsupported`.
+// req: STO-023, PERF-019, REC-004
 #[test]
-fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activation() {
+fn graceful_clean_close_is_consumed_before_activation_by_bounded_dirty_startup() {
     let path = TestDatabasePath::new("clean-close-bounded-startup");
     let id = database_id(0x12);
-    let store = initialized_store(&path, id);
+    let store = fresh_store(&path, id);
     let mut first = store
         .begin_structural_evidence(inputs())
         .expect("begin predecessor full validation");
-    assert!(!first.scan.clean_close_fast);
     // The open that CREATED this database necessarily rebuilt allocator
     // state for a file that did not exist, so redb reports a repair and the
     // gate declines on that alone. The declined open must name which
@@ -683,8 +689,9 @@ fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activatio
     // whose previous close left no allocator state.
     assert_eq!(
         first.clean_close_declined_reason(),
-        Some("engine_initialized_at_open")
+        "engine_initialized_at_open"
     );
+    assert!(!first.bounded_dirty_startup_path());
     let structural_end = finish_structural(&mut first);
     let historical_end = finish_historical(&mut first);
     let opened = first
@@ -694,7 +701,7 @@ fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activatio
     let ports = dormant
         .into_operational_after_catalog_validation()
         .expect("activate full-validation ports");
-    assert!(!ports.clean_close_fast_startup());
+    assert!(!ports.bounded_startup());
     ports
         .write_clean_close_lifecycle()
         .expect("write final clean lifecycle");
@@ -761,9 +768,12 @@ fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activatio
     drop(proof_read);
     let mut bounded = reopened
         .begin_structural_evidence(inputs())
-        .expect("begin bounded clean startup");
-    assert!(bounded.scan.clean_close_fast);
-    assert_eq!(bounded.clean_close_declined_reason(), None);
+        .expect("begin bounded dirty startup");
+    assert!(bounded.bounded_dirty_startup_path());
+    assert_eq!(
+        bounded.clean_close_declined_reason(),
+        "clean_startup_unsupported"
+    );
     assert_eq!(
         bounded.scan.structural_counts[3..],
         [0; STRUCTURAL_TABLE_COUNT - 3]
@@ -781,7 +791,7 @@ fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activatio
     let ports = dormant
         .into_operational_after_catalog_validation()
         .expect("activate bounded ports");
-    assert!(ports.clean_close_fast_startup());
+    assert!(ports.bounded_startup());
 
     let read = ports.shared.database.begin_read().expect("read lifecycle");
     let meta = read.open_table(META).expect("meta table");
@@ -801,7 +811,7 @@ fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activatio
     drop(read);
 
     // A bounded-generation write does not grant permission to rebuild the
-    // population proof at close. The clean selector deliberately leaves
+    // population proof at close. The bounded selector deliberately leaves
     // `startup_validation_clean` false, so this call returns its closed
     // skipped value before the journal barrier or proof builder can run.
     ports
@@ -948,13 +958,13 @@ fn sealed_offline_scrub_is_exact_end_idempotent_and_byte_read_only() {
     let session = retained
         .begin_structural_evidence(inputs())
         .expect("inspect retained clean eligibility");
-    // A catalog V3 certificate never grants bounded clean startup (ADR-0260
-    // decision 5). The gate checks the bounded roots only after the record is
-    // present, decodes, binds this identity and incarnation, and is still
-    // CLEAN, so this reason proves the scrub retained the certificate.
+    // No startup reuses a clean certificate (ADR-0399). This reason is
+    // reported only for a record that is present, decodes, binds this
+    // identity and incarnation, and is still CLEAN, so it proves the scrub
+    // retained the certificate.
     assert_eq!(
         session.clean_close_declined_reason(),
-        Some("bounded_roots_unavailable")
+        "clean_startup_unsupported"
     );
 }
 
@@ -1063,25 +1073,6 @@ fn sealed_offline_scrub_refuses_exclusive_owner_and_corruption_without_mutation(
     );
 }
 
-#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
-// req: STO-023, REC-004
-#[test]
-fn retention_hold_makes_prior_clean_certificate_ineligible() {
-    let held = TestDatabasePath::new("clean-lifecycle-retention-hold");
-    certify_clean_close(initialized_store(&held, database_id(0x7d)));
-    crate::RedbOfflineRetention::bind(&held.0)
-        .add_hold("bounded-hold", 0, "compatibility proof")
-        .expect("add retention hold");
-    let held_store = RedbStore::open(&held.0).expect("reopen held lifecycle");
-    let held_session = held_store
-        .begin_structural_evidence(inputs())
-        .expect("select held lifecycle mode");
-    assert!(
-        !held_session.clean_close_fast_path(),
-        "retention-hold mutation must invalidate the prior binding"
-    );
-}
-
 /// Drives one initialized store through a full validation pass and
 /// activates its ports, then closes WITHOUT certifying — what a killed
 /// daemon leaves behind. Activation consumes the certificate to DIRTY.
@@ -1102,7 +1093,6 @@ fn activate_without_certifying(store: RedbStore) {
     );
 }
 
-#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
 /// ADR-0311 permits four borrowed first-row probes to prove an empty directory
 /// during bounded activation. Derived reads then use that complete proof; they
 /// cannot trigger a hidden synchronous population walk.
@@ -1115,25 +1105,25 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
 
     let path = TestDatabasePath::new("clean-close-cold-caches");
     let id = database_id(0x76);
-    certify_clean_close(initialized_store(&path, id));
+    certify_clean_close(fresh_store(&path, id));
 
     let reopened = RedbStore::open(&path.0).expect("reopen certified database");
     let mut bounded = reopened
         .begin_structural_evidence(inputs())
-        .expect("begin bounded clean startup");
-    assert!(bounded.scan.clean_close_fast);
+        .expect("begin bounded dirty startup");
+    assert!(bounded.bounded_dirty_startup_path());
     let structural_end = finish_structural(&mut bounded);
     let historical_end = finish_historical(&mut bounded);
     let opened = bounded
         .finish(structural_end, historical_end)
-        .expect("finish bounded clean startup");
+        .expect("finish bounded dirty startup");
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant
         .into_operational_after_catalog_validation()
         .expect("activate bounded ports");
 
     // Activation proved empty membership without a population rebuild.
-    assert!(ports.clean_close_fast_startup());
+    assert!(ports.bounded_startup());
     assert_eq!(ports.transient_index_rebuilds(), 0);
     assert_eq!(ports.transient_index_commit_rows(), 0);
 
@@ -1165,23 +1155,21 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
     assert_eq!(ports.transient_index_rebuilds(), 0);
 }
 
-#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
-/// A positively observed in-flight `Delivering` entry contradicts a clean
-/// certificate, and the contradiction takes the complete path.
+/// A positively observed in-flight `Delivering` entry is never proven absent.
 ///
 /// This is the fail-closed property that licenses skipping outbox
 /// normalization on the readiness path at all. Skipping is justified only by
-/// "there is nothing in `Delivering` to normalize"; if that is false the
-/// certificate is describing a state the database is not in, and ADR-0156's
-/// existing rule for contradictory state applies — complete validation,
-/// named, never a fast readiness.
+/// "there is nothing in `Delivering` to normalize"; the bounded dirty startup
+/// probes the outbox status rows, and a positive observation must leave the
+/// proof unset so normalization runs.
 ///
 /// The planted row deliberately does NOT disturb the bounded-state binding:
-/// `OUTBOX_STATUS` is outside the certificate's bounded roots, so this start
-/// would otherwise verify and be admitted. That is what makes the assertion
-/// load-bearing rather than incidental.
+/// `OUTBOX_STATUS` is outside the bounded roots, so the bounded dirty path is
+/// still admitted. That is what makes the assertion load-bearing rather than
+/// incidental.
+// req: REC-004
 #[test]
-fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_complete_path() {
+fn an_in_flight_delivering_entry_is_never_proven_absent_on_bounded_startup() {
     use riffdb_storage_api::{
         OutboxDestinationIdV1, StoredOutboxStatusV1, encode_outbox_status_v1,
     };
@@ -1189,7 +1177,7 @@ fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_compl
 
     let path = TestDatabasePath::new("clean-close-delivering-contradiction");
     let id = database_id(0x77);
-    certify_clean_close(initialized_store(&path, id));
+    certify_clean_close(fresh_store(&path, id));
 
     // Plant one in-flight attempt, as a killed delivery worker would leave.
     {
@@ -1228,25 +1216,14 @@ fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_compl
     let handle = reopened.reopen_for_test();
     let session = reopened
         .begin_structural_evidence(inputs())
-        .expect("begin startup over a contradicted certificate");
-    assert!(
-        !session.clean_close_fast_path(),
-        "an in-flight Delivering entry must not reach a bounded readiness"
-    );
+        .expect("begin startup over an in-flight attempt");
+    assert!(session.bounded_dirty_startup_path());
     assert_eq!(
         session.clean_close_declined_reason(),
-        Some("outbox_delivering_observed")
-    );
-    assert_eq!(
-        handle
-            .clean_close_decline_counts()
-            .iter()
-            .find(|(reason, _)| *reason == "outbox_delivering_observed")
-            .map(|(_, count)| *count),
-        Some(1)
+        "clean_startup_unsupported"
     );
     drop(session);
-    // Never proof after a contradiction: a caller must not skip
+    // Never proof after a positive observation: a caller must not skip
     // normalization on the strength of this flag here.
     assert!(!handle.shared.outbox_delivering_proven_absent());
 }
@@ -1262,10 +1239,10 @@ fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_compl
 /// the store. Fail-closed behavior is unchanged: every case below still
 /// takes the complete pass.
 ///
-/// On a Fresh V3 store the catalog-V1-only clean-close fast path is gone
-/// (ADR-0399, WP-978): an intact Clean certificate passes every record check
-/// and then declines as `bounded_roots_unavailable`, so the record
-/// preconditions ahead of that check are the ones that still decline by name.
+/// No startup reuses a clean certificate (ADR-0399): an intact Clean
+/// certificate passes every record check and then declines as
+/// `clean_startup_unsupported`, and the record preconditions ahead of that
+/// still decline by name.
 #[test]
 fn declined_bounded_startup_names_and_counts_its_precondition() {
     fn decline_count(store: &RedbStore, reason: &str) -> u64 {
@@ -1319,16 +1296,14 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
     /// Opens `path`, begins startup and returns the named decline with the
     /// store's count for it, asserting the complete path is taken and no
     /// other reason was counted.
-    fn decline(path: &TestDatabasePath) -> (Option<&'static str>, u64) {
+    fn decline(path: &TestDatabasePath) -> (&'static str, u64) {
         let reopened = RedbStore::open(&path.0).expect("reopen for startup");
         let handle = reopened.reopen_for_test();
         let session = reopened
             .begin_structural_evidence(inputs())
             .expect("begin startup");
-        assert!(!session.clean_close_fast_path());
-        let reason = session.clean_close_declined_reason();
+        let named = session.clean_close_declined_reason();
         drop(session);
-        let named = reason.expect("a declined startup names its precondition");
         let counts = handle.clean_close_decline_counts();
         assert!(
             counts
@@ -1336,11 +1311,11 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
                 .all(|(other, count)| *other == named || *count == 0),
             "only the named decline is counted: {counts:?}"
         );
-        (reason, decline_count(&handle, named))
+        (named, decline_count(&handle, named))
     }
 
     // (1) An intact Clean certificate: every record precondition passes and
-    // the V3 catalog declines only at the bounded roots, counted once.
+    // it declines only because no startup reuses it, counted once.
     let clean_path = TestDatabasePath::new("clean-close-reason-clean");
     let clean_id = database_id(0x71);
     certify_clean_close(fresh_store(&clean_path, clean_id));
@@ -1350,7 +1325,7 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
         crate::clean_close::CleanCloseState::Clean(_)
     ));
     assert_eq!(certificate.database_id(), clean_id);
-    assert_eq!(decline(&clean_path), (Some("bounded_roots_unavailable"), 1));
+    assert_eq!(decline(&clean_path), ("clean_startup_unsupported", 1));
 
     // (2) The certificate was consumed to DIRTY by an earlier activation
     // and no clean close replaced it. This is what a killed daemon leaves,
@@ -1358,13 +1333,13 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
     // graceful shutdown leaves behind.
     let dirty_path = TestDatabasePath::new("clean-close-reason-dirty");
     activate_without_certifying(fresh_store(&dirty_path, database_id(0x72)));
-    assert_eq!(decline(&dirty_path), (Some("state_not_clean"), 1));
+    assert_eq!(decline(&dirty_path), ("state_not_clean", 1));
 
     // (3) No certificate row at all.
     let absent_path = TestDatabasePath::new("clean-close-reason-absent");
     certify_clean_close(fresh_store(&absent_path, database_id(0x73)));
     replace_certificate(&absent_path, None);
-    assert_eq!(decline(&absent_path), (Some("record_absent"), 1));
+    assert_eq!(decline(&absent_path), ("record_absent", 1));
 
     // (4) A certificate row that does not decode.
     let undecodable_path = TestDatabasePath::new("clean-close-reason-undecodable");
@@ -1373,10 +1348,7 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
         &undecodable_path,
         Some(b"not a clean-close lifecycle".as_slice()),
     );
-    assert_eq!(
-        decline(&undecodable_path),
-        (Some("record_decode_failed"), 1)
-    );
+    assert_eq!(decline(&undecodable_path), ("record_decode_failed", 1));
 
     // (5) An otherwise intact Clean certificate naming another database.
     let foreign_path = TestDatabasePath::new("clean-close-reason-foreign-database");
@@ -1396,7 +1368,7 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
     .encode()
     .expect("encode foreign-database certificate");
     replace_certificate(&foreign_path, Some(foreign.as_slice()));
-    assert_eq!(decline(&foreign_path), (Some("database_id_mismatch"), 1));
+    assert_eq!(decline(&foreign_path), ("database_id_mismatch", 1));
 
     // (6) An otherwise intact Clean certificate naming another incarnation.
     let incarnation_path = TestDatabasePath::new("clean-close-reason-incarnation");
@@ -1416,10 +1388,7 @@ fn declined_bounded_startup_names_and_counts_its_precondition() {
     .encode()
     .expect("encode other-incarnation certificate");
     replace_certificate(&incarnation_path, Some(stale.as_slice()));
-    assert_eq!(
-        decline(&incarnation_path),
-        (Some("incarnation_mismatch"), 1)
-    );
+    assert_eq!(decline(&incarnation_path), ("incarnation_mismatch", 1));
 }
 
 #[test]
@@ -2357,7 +2326,7 @@ fn intact_two_entity_fixture(
 ) {
     let path = TestDatabasePath::new(label);
     let id = database_id(id_seed);
-    let store = initialized_store(&path, id);
+    let store = raw_row_structural_store(&path, id);
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2573,7 +2542,7 @@ fn entity_history_differential_oracle_agrees_on_populated_and_corrupted_historie
 
     for (index, (label, entities, commits, expected)) in cases.into_iter().enumerate() {
         let path = TestDatabasePath::new(&format!("entity-oracle-{index}"));
-        let store = initialized_store(&path, database_id(0x81 + index as u8));
+        let store = raw_row_structural_store(&path, database_id(0x81 + index as u8));
         write_entities_and_commits(
             &store,
             database_id(0x81 + index as u8),
@@ -2642,7 +2611,7 @@ fn entity_history_differential_oracle_agrees_on_populated_and_corrupted_historie
 #[test]
 fn entity_chain_broken_version_gap_via_structural_session() {
     let path = TestDatabasePath::new("entity-gap");
-    let store = initialized_store(&path, database_id(0x91));
+    let store = raw_row_structural_store(&path, database_id(0x91));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2697,7 +2666,7 @@ fn entity_chain_broken_version_gap_via_structural_session() {
 #[test]
 fn entity_chain_fabricated_terminal_hash_via_structural_session() {
     let path = TestDatabasePath::new("entity-fab-hash");
-    let store = initialized_store(&path, database_id(0x92));
+    let store = raw_row_structural_store(&path, database_id(0x92));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2737,7 +2706,7 @@ fn entity_chain_fabricated_terminal_hash_via_structural_session() {
 #[test]
 fn entity_chain_duplicate_target_in_one_commit_via_structural_session() {
     let path = TestDatabasePath::new("entity-dup-target");
-    let store = initialized_store(&path, database_id(0x93));
+    let store = raw_row_structural_store(&path, database_id(0x93));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2805,7 +2774,7 @@ fn entity_chain_duplicate_target_in_one_commit_via_structural_session() {
 #[test]
 fn entity_chain_orphan_overflow_via_structural_session() {
     let path = TestDatabasePath::new("entity-orphan-overflow");
-    let store = initialized_store(&path, database_id(0x94));
+    let store = raw_row_structural_store(&path, database_id(0x94));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2854,7 +2823,7 @@ fn entity_chain_exact_count_masking_counterexample_reports_orphan() {
     // entities {E1,E2}, E2 never referenced, one commit references fabricated X
     // → len==2==count without the consumption/orphan fix would hide X.
     let path = TestDatabasePath::new("entity-masking");
-    let store = initialized_store(&path, database_id(0x95));
+    let store = raw_row_structural_store(&path, database_id(0x95));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2914,7 +2883,7 @@ fn entity_chain_exact_count_masking_counterexample_reports_orphan() {
 #[test]
 fn entity_chain_empty_entities_with_referencing_commit_reports_orphan() {
     let path = TestDatabasePath::new("entity-empty-ents");
-    let store = initialized_store(&path, database_id(0x96));
+    let store = raw_row_structural_store(&path, database_id(0x96));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2945,7 +2914,7 @@ fn entity_chain_missing_bundle_marks_row_not_orphan() {
     // row finding is MissingCrossLink and must NOT also orphan.
     let path = TestDatabasePath::new("entity-missing-bundle");
     let id = database_id(0x97);
-    let store = initialized_store(&path, id);
+    let store = raw_row_structural_store(&path, id);
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -3010,7 +2979,7 @@ fn entity_orphan_drain_on_single_finishing_page() {
     // NEW-1(a): empty-ENTITIES orphan, limit=256, structural_total < 239 →
     // single finishing page executes the reserved orphan drain.
     let path = TestDatabasePath::new("entity-orphan-finish");
-    let store = initialized_store(&path, database_id(0x98));
+    let store = raw_row_structural_store(&path, database_id(0x98));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -4231,7 +4200,7 @@ fn historical_plan_sequence_self_oracle_commit_plans() {
 #[test]
 fn service_audit_without_request_index_reports_missing_cross_link() {
     let path = TestDatabasePath::new("missing-audit-request-index");
-    let store = initialized_store(&path, database_id(0x84));
+    let store = raw_row_structural_store(&path, database_id(0x84));
     let record = StoredServiceAuditRecordV1::from_stored_parts(
         AdministrationSequence::first(),
         request_id(0x71),
@@ -4296,7 +4265,7 @@ fn service_audit_without_request_index_reports_missing_cross_link() {
 #[test]
 fn a_durable_linkless_reactive_publication_success_still_opens_clean() {
     let path = TestDatabasePath::new("linkless-reactive-success");
-    let store = initialized_store(&path, database_id(0x85));
+    let store = raw_row_structural_store(&path, database_id(0x85));
     let request = request_id(0x73);
     let principal = audit_principal(0x74);
     let started = StoredServiceAuditRecordV1::from_stored_parts(
@@ -5057,7 +5026,7 @@ fn checkpoint_counts_from_durable_lengths_are_byte_identical_to_the_walk() {
 
         let path = TestDatabasePath::new("checkpoint-count-shape");
         let id = database_id(0x9a);
-        let store = initialized_store(&path, id);
+        let store = raw_row_structural_store(&path, id);
         let bundle = stored_bundle("checkpoint-counts", 1, b"checkpoint-counts-bundle");
         write_checkpoint_count_shape(&store, id, &bundle, &shape);
         let (walked, derived, derived_rows) =
@@ -5162,7 +5131,7 @@ fn checkpointable_history_store(
     id: DatabaseId,
     commits: u64,
 ) -> (RedbStore, StoredContractBundleV1) {
-    let store = initialized_store(path, id);
+    let store = raw_row_structural_store(path, id);
     let (bundle, entities, records) = checkpointable_history_rows(commits);
     write_entities_and_commits(&store, id, &bundle, &entities, &records);
     (store, bundle)

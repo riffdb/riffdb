@@ -35,7 +35,7 @@ fn graceful_close_drains_locator_builder_source_before_final_clean() {
     let ports = open_cleanly(
         RedbStore::open_with_test_controller(&path.0, controller).expect("bounded reopen"),
     );
-    assert!(ports.clean_close_fast_startup());
+    assert!(ports.bounded_startup());
     schedule.wait(RedbCheckpointTestPoint::BeforeLocatorJobSourceRelease);
     let capability = {
         let access = ports.begin_composite_read().expect("original source");
@@ -414,7 +414,7 @@ fn graceful_close_leaves_unusable_checkpoint_state_unchanged() {
     );
     drop(stale_ports);
     let stale_ports = open_cleanly(RedbStore::open(&stale_path.0).expect("bounded reopen"));
-    assert!(stale_ports.clean_close_fast_startup());
+    assert!(stale_ports.bounded_startup());
     let stale_before = checkpoint_storage_bytes(&stale_ports);
     let stale = stale_ports.complete_graceful_close();
     assert_eq!(
@@ -496,7 +496,6 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
         let mut session = reopened
             .begin_structural_evidence(inputs())
             .expect("dirty stage-failure session");
-        assert!(!session.clean_close_fast_path());
         let structural_end = finish_structural(&mut session);
         let historical_end = drain_historical(&mut session);
         drop(session
@@ -531,7 +530,6 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
     let mut session = reopened
         .begin_structural_evidence(inputs())
         .expect("dirty fallback session");
-    assert!(!session.clean_close_fast_path());
     // The failed graceful close left no clean certificate, so this reopen is
     // the ADR-0182 bounded dirty path: it admits only because the active
     // validated-prefix checkpoint verified at load, and it still reaches
@@ -570,13 +568,13 @@ fn graceful_checkpoint_close_crash_matrix_preserves_dirty_fallback() {
     let mut session = reopened
         .begin_structural_evidence(inputs())
         .expect("bounded successor session");
-    // A catalog V3 certificate never grants bounded clean startup (ADR-0260
-    // decision 5). The gate checks the bounded roots only after the record is
-    // present, decodes, binds this identity and incarnation, and is CLEAN, so
-    // this reason proves the uncertain commit durably wrote CLEAN.
+    // No startup reuses a clean certificate (ADR-0399). This reason is
+    // reported only for a record that is present, decodes, binds this
+    // identity and incarnation, and is CLEAN, so it proves the uncertain
+    // commit durably wrote CLEAN.
     assert_eq!(
         session.clean_close_declined_reason(),
-        Some("bounded_roots_unavailable")
+        "clean_startup_unsupported"
     );
     let structural_end = finish_structural(&mut session);
     let historical_end = drain_historical(&mut session);
@@ -712,7 +710,6 @@ fn assert_dirty_reopen_reaches_exact_ends(path: &TestDatabasePath) {
     let mut session = reopened
         .begin_structural_evidence(inputs())
         .expect("begin dirty exact fallback");
-    assert!(!session.clean_close_fast_path());
     let structural_end = finish_structural(&mut session);
     let historical_end = drain_historical(&mut session);
     drop(session

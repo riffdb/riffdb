@@ -2335,7 +2335,7 @@ fn engine_repair_run_by_the_target_probe_is_attributed_to_the_store_open() {
         .expect("startup evidence after the probe");
     assert_eq!(
         session.clean_close_declined_reason(),
-        Some("engine_repaired_at_open"),
+        "engine_repaired_at_open",
         "the probe's repair is the store open's repair"
     );
 }
@@ -4227,7 +4227,7 @@ fn crash_after_validated_prefix_checkpoint_commit_reopens_fast_path() {
     strip_checkpoint_meta(&path.0);
     run_crashing_child("after-validated-prefix-checkpoint-commit", &path.0);
 
-    let (_, bounded_dirty) = startup_path_observation(&path.0);
+    let bounded_dirty = startup_path_observation(&path.0);
     assert!(
         bounded_dirty,
         "the checkpoint committed before the crash must admit the bounded dirty path"
@@ -4446,7 +4446,7 @@ fn delete_aware_checkpoint_rejects_each_substituted_head_summary() {
         // A state-inexact checkpoint is not a record that a complete walk
         // validated this state, so it must not admit the ADR-0182 bounded
         // dirty path either.
-        let (_, bounded_dirty) = startup_path_observation(&path.0);
+        let bounded_dirty = startup_path_observation(&path.0);
         assert!(
             !bounded_dirty,
             "{name} substitution must not admit the bounded dirty path"
@@ -4592,7 +4592,7 @@ fn checkpoint_meta_present(path: &Path) -> bool {
 }
 
 /// Returns (clean-certificate path, bounded dirty path) for one startup open.
-fn startup_path_observation(path: &Path) -> (bool, bool) {
+fn startup_path_observation(path: &Path) -> bool {
     let store = RedbStore::open(path).expect("open for startup path observation");
     let inputs = StartupValidationInputs::new(
         Timestamp::new(1_700_000_000, 0).expect("startup timestamp"),
@@ -4608,22 +4608,18 @@ fn startup_path_observation(path: &Path) -> (bool, bool) {
     let session = store
         .begin_structural_evidence(inputs)
         .expect("begin startup observation");
-    // The second flag is the ADR-0182 bounded dirty path, whose admission
-    // loads and verifies the retained validated-prefix checkpoint.
-    (
-        session.clean_close_fast_path(),
-        session.bounded_dirty_startup_path(),
-    )
+    // The ADR-0182 bounded dirty path, whose admission loads and verifies the
+    // retained validated-prefix checkpoint.
+    session.bounded_dirty_startup_path()
 }
 
 /// Why the clean-close certificate on `path` did not admit the fast path.
 ///
-/// Every source this release opens declares an admission-governed catalog, so
-/// a verified CLEAN record still declines at `bounded_roots_unavailable` and
-/// startup takes the bounded dirty path. The reason therefore discriminates a
-/// DIRTY lifecycle (`state_not_clean`) from an intact CLEAN one, which
-/// `clean_close_fast_path` alone no longer does.
-fn startup_clean_close_decline(path: &Path) -> Option<&'static str> {
+/// This release has no clean-certificate startup (ADR-0399), so an intact
+/// CLEAN record declines at `clean_startup_unsupported` and startup takes the
+/// bounded dirty path. The reason therefore discriminates a DIRTY lifecycle
+/// (`state_not_clean`) from an intact CLEAN one.
+fn startup_clean_close_decline(path: &Path) -> &'static str {
     RedbStore::open(path)
         .expect("open for clean-close decline observation")
         .begin_structural_evidence(startup_inputs())
@@ -4792,7 +4788,7 @@ fn a_committed_command_is_still_recognised_with_the_population_index_dormant() {
 
     let ports = open_operational(RedbStore::open(&path.0).expect("bounded reopen"));
     assert!(
-        ports.clean_close_fast_startup(),
+        ports.bounded_startup(),
         "the certified database must take the bounded path"
     );
     assert_eq!(
@@ -4848,7 +4844,7 @@ fn a_write_after_a_bounded_start_validates_the_command_owned_audit_tail() {
 
     let ports = open_operational(RedbStore::open(&path.0).expect("bounded reopen"));
     assert!(
-        ports.clean_close_fast_startup(),
+        ports.bounded_startup(),
         "the certified database must take the bounded path"
     );
     assert_eq!(ports.transient_index_rebuilds(), 0);
@@ -4934,7 +4930,7 @@ fn a_missing_or_mismatched_locator_is_corruption_not_absence() {
     drop(ports);
 
     let ports = open_operational(RedbStore::open(&path.0).expect("bounded reopen"));
-    assert!(ports.clean_close_fast_startup());
+    assert!(ports.bounded_startup());
     assert_eq!(ports.transient_index_rebuilds(), 0);
     assert_eq!(ports.transient_index_commit_rows(), 0);
     complete_fixture_locators(&ports);
@@ -5049,7 +5045,7 @@ fn fresh_locator_miss_preserves_prior_identity_and_rejects_malformed_locators() 
         .expect("certify bounded locator-only reopen");
     drop(ports);
     let ports = open_operational(RedbStore::open(&prior_path.0).expect("bounded reopen"));
-    assert!(ports.clean_close_fast_startup());
+    assert!(ports.bounded_startup());
     assert_eq!(ports.transient_index_rebuilds(), 0);
     complete_fixture_locators(&ports);
     for fixture in [&first, &second] {
@@ -5172,7 +5168,7 @@ fn readmission_is_corrupt(path: &Path, fixture: &CommandFixture) -> bool {
         .expect("write clean-close certificate");
     drop(ports);
     let ports = open_operational_completed_fixture(RedbStore::open(path).expect("bounded reopen"));
-    assert!(ports.clean_close_fast_startup());
+    assert!(ports.bounded_startup());
     let batch = match ports.begin_empty_batch() {
         Ok(batch) => batch,
         Err(error) => return error.kind() == riffdb_storage_api::StorageErrorKind::CorruptData,
@@ -5678,10 +5674,6 @@ fn retention_prune_populated_roundtrip_reopens_clean_and_types_pruned_reads() {
         .expect("open after retention hold")
         .begin_structural_evidence(validation_inputs(1_700_000_000))
         .expect("select post-hold startup mode");
-    assert!(
-        !held.clean_close_fast_path(),
-        "retention hold mutation must invalidate the prior certificate"
-    );
     drop(held);
     let status = maintenance.prune_to(1).expect("prune populated range");
     assert_eq!(status.watermark_sequence, 1);
@@ -5691,10 +5683,6 @@ fn retention_prune_populated_roundtrip_reopens_clean_and_types_pruned_reads() {
         .expect("open after retention prune")
         .begin_structural_evidence(validation_inputs(1_700_000_001))
         .expect("select post-prune startup mode");
-    assert!(
-        !pruned.clean_close_fast_path(),
-        "retention prune must keep the old certificate invalid"
-    );
     drop(pruned);
 
     assert!(!retention_raw_row_present(
@@ -7692,13 +7680,9 @@ fn bounded_dirty_startup_resolves_command_owned_audit_members() {
         RedbStore::open(&path.0).expect("reopen the cleanly closed database"),
     );
     assert!(
-        ports.clean_close_fast_startup(),
+        ports.bounded_startup(),
         "the reopen must take a bounded path; without it this arm would not \
          cover a cold command-derived index"
-    );
-    assert!(
-        !ports.clean_certificate_startup(),
-        "on catalog V3 the bounded path is the dirty one, never a certificate"
     );
     assert_eq!(
         command_audit_phases(&ports),
@@ -7742,12 +7726,8 @@ fn bounded_dirty_startup_warms_under_a_live_catalog_read() {
         RedbStore::open(&path.0).expect("reopen the cleanly closed database"),
     );
     assert!(
-        ports.clean_close_fast_startup(),
+        ports.bounded_startup(),
         "the reopen must take a bounded path, leaving the index cold"
-    );
-    assert!(
-        !ports.clean_certificate_startup(),
-        "on catalog V3 the bounded path is the dirty one, never a certificate"
     );
     let active = riffdb_storage_api::CatalogRepository::read_active_catalog(&ports)
         .expect("an ordinary catalog read must answer on a cleanly closed database");

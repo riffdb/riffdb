@@ -694,8 +694,7 @@ impl RedbStore {
                     | initialize_marker_witness.is_some()
                     | (!refuse_repair && take_engine_repaired_by_prior_open(path)),
                 engine_initialized_at_open: initialize_marker_witness.is_some(),
-                bounded_clean_startup: AtomicBool::new(false),
-                clean_certificate_startup: AtomicBool::new(false),
+                bounded_startup: AtomicBool::new(false),
                 durable_commit_epoch: AtomicU64::new(0),
                 source_continuation_epoch: AtomicU64::new(0),
                 source_control_owner: Mutex::new(std::sync::Weak::new()),
@@ -726,7 +725,7 @@ impl RedbStore {
                 checkpoint_write_failures: AtomicU64::new(0),
                 checkpoint_ignored: [(); 10].map(|()| AtomicU64::new(0)),
                 clean_close_write_failures: AtomicU64::new(0),
-                clean_close_declined: [(); 11].map(|()| AtomicU64::new(0)),
+                clean_close_declined: [(); 8].map(|()| AtomicU64::new(0)),
                 outbox_delivering_proven_absent: AtomicBool::new(false),
                 transient_index_rebuilds: AtomicU64::new(0),
                 transient_index_commit_rows: AtomicU64::new(0),

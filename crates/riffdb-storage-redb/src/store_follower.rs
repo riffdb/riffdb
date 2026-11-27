@@ -233,7 +233,7 @@ impl RedbDormantPorts {
         if self.shared.open_mode != OpenMode::Follower
             || self.pending_v3_activation.is_some()
             || !self.shared.startup_validation_clean()
-            || self.shared.bounded_clean_startup.load(Ordering::Acquire)
+            || self.shared.bounded_startup.load(Ordering::Acquire)
         {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }

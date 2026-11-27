@@ -81,8 +81,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         if !matches!(
             self.purpose,
             EvidenceOpenPurpose::OfflineIntegrityScrub | EvidenceOpenPurpose::Startup
-        ) || self.clean_close_fast
-            || self.bounded_dirty_startup
+        ) || self.bounded_dirty_startup
             || self.checkpoint.is_some()
         {
             return Ok(None);

@@ -661,7 +661,7 @@ impl RedbSharedPorts {
     ) -> Result<Option<(ActiveCatalogPointerV1, StoredContractBundleV1)>, StorageError> {
         if !self
             .0
-            .bounded_clean_startup
+            .bounded_startup
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(StorageError::new(

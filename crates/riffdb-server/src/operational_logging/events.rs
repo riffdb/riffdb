@@ -333,7 +333,7 @@ impl OperationalEvent<'_> {
                 json!({"evidence": format!("riffdb-shutdown-progress-v1\tstage=graph_storage_release\tphase={phase}\telapsed_us={elapsed_us}")})
             }
             Self::StartupSelection(session) => {
-                json!({"bounded_dirty": session.bounded_dirty_startup_path(), "clean_close_fast": !session.bounded_dirty_startup_path() && session.clean_close_declined_reason().is_none(), "decline": session.clean_close_declined_reason().map(|reason|reason.to_string())})
+                json!({"bounded_dirty": session.bounded_dirty_startup_path(), "decline": session.clean_close_declined_reason()})
             }
             Self::TransportReloadRejected { material } => {
                 json!({"cause": if *material { "tls_material" } else { "tls_configuration" }, "retained_previous": true, "fix": "correct_protected_tls_configuration"})

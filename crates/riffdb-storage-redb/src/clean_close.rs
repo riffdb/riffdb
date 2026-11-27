@@ -49,17 +49,17 @@ pub(crate) enum CleanCloseCodecError {
     GenerationExhausted,
 }
 
-/// Why the ADR-0157 clean-close certificate did not admit bounded startup.
+/// Why a startup did not reuse the ADR-0157 clean-close certificate.
 ///
-/// Every variant costs exactly one thing — the next open takes the complete
-/// validation pass — and every variant used to produce that outcome silently.
-/// On a large database the complete pass is tens of minutes of SHA-256 and
-/// record decoding, so "slow start" was the only observable and every
-/// precondition was indistinguishable from outside the engine. This enum
-/// carries no path, key, value, or identity, so naming it leaks nothing.
+/// No startup of this release reuses one: the catalog-V1-only clean-close
+/// fast path is removed (ADR-0399, ADR-0384 decision 19), so every startup
+/// takes the ADR-0182 bounded dirty path or the complete path and consumes
+/// the record to DIRTY before any writer activates (REC-004). The reason
+/// still says what the record held, so a DIRTY record left by a crash stays
+/// distinguishable from an intact CLEAN one. This enum carries no path, key,
+/// value, or identity, so naming it leaks nothing.
 ///
-/// Observability only: declining still means full validation, and nothing here
-/// may widen what bounded startup accepts.
+/// Observability only: nothing here selects or widens a startup path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CleanCloseDeclineReason {
     /// This open created the durable unit, so redb necessarily rebuilt
@@ -73,10 +73,6 @@ pub(crate) enum CleanCloseDeclineReason {
     /// redb ran its own repair pass at open over a pre-existing file; no prior
     /// certificate can bind the repaired roots.
     ///
-    /// This is the one decline whose cost is doubled: redb's repair rebuilds
-    /// allocator state over the whole file (up to three full scans) and THEN
-    /// the complete RiffDB validation pass runs. Both are silent.
-    ///
     /// In redb 4.2.0 the repair is skipped only when the open finds a persisted
     /// `allocator_state` system table, which is written by `close_database`
     /// from `redb::Database::drop` under `quick_repair`. RiffDB never enables
@@ -88,8 +84,7 @@ pub(crate) enum CleanCloseDeclineReason {
     ///
     /// redb's repair has two branches: one that only rebuilds in-memory
     /// allocator state over unchanged roots, and one that rolls back a
-    /// partially committed transaction. They are not distinguished here, so
-    /// this declines for both.
+    /// partially committed transaction. They are not distinguished here.
     EngineRepairedAtOpen,
     /// No lifecycle record at all (never gracefully closed, or a shutdown that
     /// failed to write it — the write side is `let _ =` at its call site).
@@ -103,32 +98,15 @@ pub(crate) enum CleanCloseDeclineReason {
     /// The record decodes and matches identity, but its state is `Dirty` — an
     /// open consumed the certificate and no clean close replaced it.
     StateNotClean,
-    /// The final journal boundary did not verify: a non-authoritative extent
-    /// name is present, the active extent is missing, its header disagrees with
-    /// the durable application/administration frontier, or its tail is not the
-    /// empty clean-close tail.
-    JournalBoundaryUnverified,
-    /// The bounded meta/catalog/query-module roots could not be re-hashed
-    /// (corrupt row or a bound exceeded).
-    BoundedRootsUnavailable,
-    /// Everything decoded and verified, but the recomputed bounded-state
-    /// binding differs from the one the certificate recorded.
-    BindingMismatch,
-    /// The certificate verified, but an in-flight `Delivering` outbox entry was
-    /// positively observed.
-    ///
-    /// A clean close means every writer and delivery lane stopped, so no
-    /// delivery attempt can still hold a lease. Observing one contradicts the
-    /// certificate about state the certificate does not cover, which is exactly
-    /// the case ADR-0156 resolves by taking the complete path. Distinguished
-    /// from "could not tell": the probe reports ignorance separately and
-    /// ignorance does not decline.
-    OutboxDeliveringObserved,
+    /// The record is an intact CLEAN certificate for this database and
+    /// incarnation, and this release offers no clean-certificate startup
+    /// (ADR-0399). The certificate is consumed like any other.
+    CleanStartupUnsupported,
 }
 
 impl CleanCloseDeclineReason {
     /// Every reason, in counter-index order (see [`Self::index`]).
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::EngineInitializedAtOpen,
         Self::EngineRepairedAtOpen,
         Self::RecordAbsent,
@@ -136,10 +114,7 @@ impl CleanCloseDeclineReason {
         Self::DatabaseIdMismatch,
         Self::IncarnationMismatch,
         Self::StateNotClean,
-        Self::JournalBoundaryUnverified,
-        Self::BoundedRootsUnavailable,
-        Self::BindingMismatch,
-        Self::OutboxDeliveringObserved,
+        Self::CleanStartupUnsupported,
     ];
 
     /// Stable counter index for per-store decline-reason counting.
@@ -153,10 +128,7 @@ impl CleanCloseDeclineReason {
             Self::DatabaseIdMismatch => 4,
             Self::IncarnationMismatch => 5,
             Self::StateNotClean => 6,
-            Self::JournalBoundaryUnverified => 7,
-            Self::BoundedRootsUnavailable => 8,
-            Self::BindingMismatch => 9,
-            Self::OutboxDeliveringObserved => 10,
+            Self::CleanStartupUnsupported => 7,
         }
     }
 
@@ -170,42 +142,7 @@ impl CleanCloseDeclineReason {
             Self::DatabaseIdMismatch => "database_id_mismatch",
             Self::IncarnationMismatch => "incarnation_mismatch",
             Self::StateNotClean => "state_not_clean",
-            Self::JournalBoundaryUnverified => "journal_boundary_unverified",
-            Self::BoundedRootsUnavailable => "bounded_roots_unavailable",
-            Self::BindingMismatch => "binding_mismatch",
-            Self::OutboxDeliveringObserved => "outbox_delivering_observed",
-        }
-    }
-}
-
-/// The one closed answer to "may this open take the bounded path?".
-///
-/// Replaces an `Option` whose `None` collapsed every distinct precondition
-/// into one anonymous answer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CleanCloseVerdict {
-    /// The certificate verified; bounded startup is admitted.
-    Verified(CleanCloseLifecycle),
-    /// The certificate did not verify; full validation is required.
-    Declined(CleanCloseDeclineReason),
-}
-
-impl CleanCloseVerdict {
-    /// The verified certificate, or `None` when bounded startup was declined.
-    #[must_use]
-    pub(crate) const fn verified(self) -> Option<CleanCloseLifecycle> {
-        match self {
-            Self::Verified(lifecycle) => Some(lifecycle),
-            Self::Declined(_) => None,
-        }
-    }
-
-    /// Why bounded startup was declined, or `None` when it was admitted.
-    #[must_use]
-    pub(crate) const fn declined(self) -> Option<CleanCloseDeclineReason> {
-        match self {
-            Self::Verified(_) => None,
-            Self::Declined(reason) => Some(reason),
+            Self::CleanStartupUnsupported => "clean_startup_unsupported",
         }
     }
 }

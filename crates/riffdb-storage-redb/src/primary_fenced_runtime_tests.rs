@@ -363,7 +363,6 @@ fn fenced_v2_clean_reopen_validates_retained_admission_without_repair() {
                 // ADR-0156 Amendment 6: the V2 source declines the V1 clean
                 // certificate; per ADR-0260 the reopen takes the ADR-0182
                 // bounded dirty path, so no clean CERTIFICATE was trusted.
-                assert!(!ports.clean_certificate_startup());
                 assert_eq!(
                     ports.read_replication_primary_admission().unwrap().fence(),
                     Some(&fence)

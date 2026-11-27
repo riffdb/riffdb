@@ -462,7 +462,6 @@ fn native_publication_startup_consumed_valid_native_writes_require_complete_curr
             Arc::new(NoChangelogPublicationPort),
         )
         .unwrap();
-    assert!(!session.clean_close_fast_path());
     assert!(!session.bounded_dirty_startup_path());
     assert!(!session.checkpoint_verified());
     assert!(crate::startup::POPULATION_COUNTS.with(|count| count.get()) > 0);
@@ -525,7 +524,6 @@ fn native_publication_startup_consumed_corruption_cannot_take_bounded_readiness(
             Arc::new(NoChangelogPublicationPort),
         )
         .unwrap();
-    assert!(!session.clean_close_fast_path());
     assert!(!session.bounded_dirty_startup_path());
     assert!(!session.checkpoint_verified());
     let limit = EvidencePageLimit::new(64).unwrap();
@@ -715,7 +713,6 @@ fn assert_startup_process_cuts(original: bool) {
             .unwrap();
         if was_consumed {
             assert!(!session.bounded_dirty_startup_path());
-            assert!(!session.clean_close_fast_path());
             assert!(!session.checkpoint_verified());
         }
         assert_eq!(
@@ -772,7 +769,6 @@ fn assert_interrupted_engine_open(original: bool) {
     );
     let session = session.unwrap();
     assert!(!session.bounded_dirty_startup_path());
-    assert!(!session.clean_close_fast_path());
     assert!(!session.checkpoint_verified());
     drop(session);
 }
@@ -859,7 +855,6 @@ fn native_publication_startup_interrupted_dirty_generation_recovers_the_consumed
     );
     let session = session.unwrap();
     assert!(!session.bounded_dirty_startup_path());
-    assert!(!session.clean_close_fast_path());
     assert!(!session.checkpoint_verified());
     drop(finish_native_session(session));
     assert_eq!(
@@ -917,7 +912,6 @@ fn native_publication_startup_diagnostic_ordinary_engine_recovery_validates_the_
         .unwrap();
     assert_eq!(session.database_id(), intent.manifest.database_id());
     assert!(!session.bounded_dirty_startup_path());
-    assert!(!session.clean_close_fast_path());
     assert!(!session.checkpoint_verified());
     let current_metadata = fs::metadata(&storage.database_file).unwrap();
     assert_eq!(

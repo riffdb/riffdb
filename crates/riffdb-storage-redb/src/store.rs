@@ -508,13 +508,9 @@ pub(crate) struct SharedRedb {
     /// allocator state, so `engine_repaired_at_open` is always true here and
     /// says nothing about a previous close.
     engine_initialized_at_open: bool,
-    /// Set only by the verified ADR-0157 startup handoff. Operational
+    /// Set only by the ADR-0182 bounded dirty startup handoff. Operational
     /// composition uses it to keep rebuildable population accelerators cold.
-    pub(crate) bounded_clean_startup: AtomicBool,
-    /// True only for the ADR-0157 verified clean-certificate startup (the
-    /// closed health mode `clean_certificate`); false on the ADR-0182 bounded
-    /// dirty path, which reports `complete_validation`.
-    pub(crate) clean_certificate_startup: AtomicBool,
+    pub(crate) bounded_startup: AtomicBool,
     durable_commit_epoch: AtomicU64,
     pub(crate) source_continuation_epoch: AtomicU64,
     /// Graph handles share one source-proof owner. A weak link avoids retaining
@@ -592,7 +588,7 @@ pub(crate) struct SharedRedb {
     clean_close_write_failures: AtomicU64,
     /// Per-reason counts of declined ADR-0157 bounded startups
     /// (index = `CleanCloseDeclineReason::index`).
-    clean_close_declined: [AtomicU64; 11],
+    clean_close_declined: [AtomicU64; 8],
     /// True only when a bounded start PROVED no in-flight `Delivering` outbox
     /// entry exists. Never set optimistically: an inconclusive probe leaves it
     /// false, so a caller that skips normalization on the strength of this flag
@@ -1030,7 +1026,7 @@ impl SharedRedb {
             .load(Ordering::Relaxed)
     }
 
-    pub(crate) fn clean_close_decline_counts(&self) -> [(&'static str, u64); 11] {
+    pub(crate) fn clean_close_decline_counts(&self) -> [(&'static str, u64); 8] {
         crate::clean_close::CleanCloseDeclineReason::ALL.map(|reason| {
             (
                 reason.as_str(),
@@ -1088,25 +1084,25 @@ impl SharedRedb {
         })
     }
 
-    /// Verifies the ADR-0157 clean-close certificate, naming the precondition
-    /// that declined bounded startup.
+    /// Classifies the ADR-0157 clean-close lifecycle record this startup will
+    /// consume, naming why it is not reused.
     ///
-    /// Every decline selects complete validation. V2 source roots always
-    /// decline under ADR-0156 Amendment 6 because the V1 binding excludes
-    /// primary admission. The closed reason is counted on the store and
-    /// readable from the startup session without exposing stored identities.
-    pub(crate) fn verified_clean_close_lifecycle(
+    /// No startup of this release reuses a clean certificate: the
+    /// catalog-V1-only clean-close fast path is removed (ADR-0399), so every
+    /// record declines, and an intact CLEAN one declines as
+    /// `clean_startup_unsupported`. The closed reason is counted on the store
+    /// and readable from the startup session without exposing stored
+    /// identities.
+    pub(crate) fn clean_close_decline_reason(
         &self,
         transaction: &ReadTransaction,
         database_id: DatabaseId,
         history_incarnation: u64,
-    ) -> Result<crate::clean_close::CleanCloseVerdict, StorageError> {
-        let verdict =
-            self.verify_clean_close_lifecycle_inner(transaction, database_id, history_incarnation)?;
-        if let Some(reason) = verdict.declined() {
-            self.note_clean_close_declined(reason);
-        }
-        Ok(verdict)
+    ) -> Result<crate::clean_close::CleanCloseDeclineReason, StorageError> {
+        let reason =
+            self.classify_clean_close_lifecycle(transaction, database_id, history_incarnation)?;
+        self.note_clean_close_declined(reason);
+        Ok(reason)
     }
 
     /// ADR-0182 bounded dirty startup: re-validate the same bounded roots the
@@ -1144,125 +1140,46 @@ impl SharedRedb {
         Ok(())
     }
 
-    fn verify_clean_close_lifecycle_inner(
+    fn classify_clean_close_lifecycle(
         &self,
         transaction: &ReadTransaction,
         database_id: DatabaseId,
         history_incarnation: u64,
-    ) -> Result<crate::clean_close::CleanCloseVerdict, StorageError> {
-        use crate::clean_close::{CleanCloseDeclineReason, CleanCloseVerdict};
+    ) -> Result<crate::clean_close::CleanCloseDeclineReason, StorageError> {
+        use crate::clean_close::CleanCloseDeclineReason;
 
         if self.engine_repaired_at_open {
-            // Both decline, exactly as before; the split only says whether the
-            // rebuild was the unavoidable cost of creating the durable unit or
-            // the consequence of a previous close that left no allocator state.
-            return Ok(CleanCloseVerdict::Declined(
-                if self.engine_initialized_at_open {
-                    CleanCloseDeclineReason::EngineInitializedAtOpen
-                } else {
-                    CleanCloseDeclineReason::EngineRepairedAtOpen
-                },
-            ));
+            // The split only says whether the rebuild was the unavoidable cost
+            // of creating the durable unit or the consequence of a previous
+            // close that left no allocator state.
+            return Ok(if self.engine_initialized_at_open {
+                CleanCloseDeclineReason::EngineInitializedAtOpen
+            } else {
+                CleanCloseDeclineReason::EngineRepairedAtOpen
+            });
         }
         let meta = transaction.open_table(META).map_err(table_error)?;
         let Some(encoded) = meta
             .get(META_CLEAN_CLOSE_LIFECYCLE)
             .map_err(precommit_storage_error)?
         else {
-            return Ok(CleanCloseVerdict::Declined(
-                CleanCloseDeclineReason::RecordAbsent,
-            ));
+            return Ok(CleanCloseDeclineReason::RecordAbsent);
         };
         let Ok(lifecycle) = crate::clean_close::CleanCloseLifecycle::decode(encoded.value()) else {
-            return Ok(CleanCloseVerdict::Declined(
-                CleanCloseDeclineReason::RecordDecodeFailed,
-            ));
+            return Ok(CleanCloseDeclineReason::RecordDecodeFailed);
         };
-        if lifecycle.database_id() != database_id {
-            return Ok(CleanCloseVerdict::Declined(
-                CleanCloseDeclineReason::DatabaseIdMismatch,
-            ));
-        }
-        if lifecycle.history_incarnation() != history_incarnation {
-            return Ok(CleanCloseVerdict::Declined(
-                CleanCloseDeclineReason::IncarnationMismatch,
-            ));
-        }
-        if !matches!(
+        Ok(if lifecycle.database_id() != database_id {
+            CleanCloseDeclineReason::DatabaseIdMismatch
+        } else if lifecycle.history_incarnation() != history_incarnation {
+            CleanCloseDeclineReason::IncarnationMismatch
+        } else if !matches!(
             lifecycle.state(),
             crate::clean_close::CleanCloseState::Clean(_)
         ) {
-            return Ok(CleanCloseVerdict::Declined(
-                CleanCloseDeclineReason::StateNotClean,
-            ));
-        }
-        drop(encoded);
-        drop(meta);
-        if !changelog_lifecycle::clean_roots_available(transaction)? {
-            return Ok(CleanCloseVerdict::Declined(
-                CleanCloseDeclineReason::BoundedRootsUnavailable,
-            ));
-        }
-        let application_frontier = read_commit_tail(transaction)?;
-        let administration_frontier = read_administration_tail(transaction)?;
-        let header_digest = match crate::journal::verify_clean_close_header_digest_with_media(
-            self.journal_media.as_ref(),
-            &self.path,
-            database_id,
-            application_frontier,
-            administration_frontier,
-        ) {
-            Ok(digest) => digest,
-            Err(crate::journal::JournalIoError::Corrupt) => {
-                return Ok(CleanCloseVerdict::Declined(
-                    CleanCloseDeclineReason::JournalBoundaryUnverified,
-                ));
-            }
-            Err(error) => return Err(recovery_journal_error(error)),
-        };
-        let binding =
-            match crate::clean_close::bounded_state_binding_hash(transaction, header_digest) {
-                Ok(binding) => binding,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        StorageErrorKind::CorruptData | StorageErrorKind::LimitExceeded
-                    ) =>
-                {
-                    return Ok(CleanCloseVerdict::Declined(
-                        CleanCloseDeclineReason::BoundedRootsUnavailable,
-                    ));
-                }
-                Err(error) => return Err(error),
-            };
-        if lifecycle.state() != crate::clean_close::CleanCloseState::Clean(binding) {
-            return Ok(CleanCloseVerdict::Declined(
-                CleanCloseDeclineReason::BindingMismatch,
-            ));
-        }
-        // The certificate covers bounded roots, not delivery lane state. A
-        // clean close stopped every writer and delivery lane, so no attempt can
-        // still hold a lease; assert that rather than assume it, with a probe
-        // that cannot reach the population indexes. Only a positive observation
-        // declines — ignorance is recorded and resolved by normalizing.
-        match self.probe_outbox_delivering(transaction)? {
-            OutboxDeliveringProbe::Observed => {
-                self.outbox_delivering_proven_absent
-                    .store(false, Ordering::Release);
-                return Ok(CleanCloseVerdict::Declined(
-                    CleanCloseDeclineReason::OutboxDeliveringObserved,
-                ));
-            }
-            OutboxDeliveringProbe::NoneObserved => {
-                self.outbox_delivering_proven_absent
-                    .store(true, Ordering::Release);
-            }
-            OutboxDeliveringProbe::Inconclusive => {
-                self.outbox_delivering_proven_absent
-                    .store(false, Ordering::Release);
-            }
-        }
-        Ok(CleanCloseVerdict::Verified(lifecycle))
+            CleanCloseDeclineReason::StateNotClean
+        } else {
+            CleanCloseDeclineReason::CleanStartupUnsupported
+        })
     }
 
     /// Bounded probe for any in-flight `Delivering` outbox entry.
@@ -1318,7 +1235,6 @@ impl SharedRedb {
         &self,
         database_id: DatabaseId,
         history_incarnation: u64,
-        verified_clean: Option<crate::clean_close::CleanCloseLifecycle>,
     ) -> Result<(), StorageError> {
         let read = self.database.begin_read().map_err(transaction_error)?;
         if crate::follower_lifecycle::preserve_attached_lifecycle(
@@ -1326,9 +1242,6 @@ impl SharedRedb {
             database_id,
             history_incarnation,
         )? {
-            if verified_clean.is_some() {
-                return Err(storage_error(StorageErrorKind::CorruptData));
-            }
             return Ok(());
         }
         drop(read);
@@ -1348,21 +1261,14 @@ impl SharedRedb {
             .get(META_CLEAN_CLOSE_LIFECYCLE)
             .map_err(precommit_storage_error)?
             .map(|encoded| crate::clean_close::CleanCloseLifecycle::decode(encoded.value()));
-        let next = match (verified_clean, current) {
-            (Some(expected), Some(Ok(observed))) if expected == observed => {
-                expected.successor_dirty()
-            }
-            (Some(_), _) => return Err(storage_error(StorageErrorKind::CorruptData)),
-            (None, Some(Ok(observed)))
+        let next = match current {
+            Some(Ok(observed))
                 if observed.database_id() == database_id
                     && observed.history_incarnation() == history_incarnation =>
             {
                 observed.successor_dirty()
             }
-            (None, None | Some(Err(_))) => {
-                crate::clean_close::CleanCloseLifecycle::dirty(database_id, history_incarnation, 1)
-            }
-            (None, Some(Ok(_))) => {
+            None | Some(Err(_)) | Some(Ok(_)) => {
                 crate::clean_close::CleanCloseLifecycle::dirty(database_id, history_incarnation, 1)
             }
         }
@@ -3175,7 +3081,7 @@ impl RedbStore {
     /// Per-reason counts of declined ADR-0157 bounded startups on this handle.
     #[doc(hidden)]
     #[must_use]
-    pub fn clean_close_decline_counts(&self) -> [(&'static str, u64); 11] {
+    pub fn clean_close_decline_counts(&self) -> [(&'static str, u64); 8] {
         self.shared.clean_close_decline_counts()
     }
 
@@ -3325,7 +3231,7 @@ fn activate_operational_ports(
             crate::primary_admission_roots::read_source_admission(&read)?;
         }
     }
-    if shared.bounded_clean_startup.load(Ordering::Acquire) {
+    if shared.bounded_startup.load(Ordering::Acquire) {
         let state = shared
             .transient_indexes
             .read()
@@ -3443,21 +3349,11 @@ impl RedbOperationalPorts {
         )))
     }
 
-    /// True when this handle reached readiness through verified bounded
-    /// clean-close startup and intentionally left population caches cold.
+    /// True when this handle reached readiness through the ADR-0182 bounded
+    /// dirty startup and intentionally left population caches cold.
     #[doc(hidden)]
-    pub fn clean_close_fast_startup(&self) -> bool {
-        self.shared.bounded_clean_startup.load(Ordering::Acquire)
-    }
-
-    /// True only when readiness came from a verified clean-close certificate
-    /// (the closed health mode `clean_certificate`); the ADR-0182 bounded
-    /// dirty path reports `complete_validation` instead.
-    #[doc(hidden)]
-    pub fn clean_certificate_startup(&self) -> bool {
-        self.shared
-            .clean_certificate_startup
-            .load(Ordering::Acquire)
+    pub fn bounded_startup(&self) -> bool {
+        self.shared.bounded_startup.load(Ordering::Acquire)
     }
 
     pub(crate) fn standard_writer_journal_enabled(&self) -> bool {
@@ -3568,7 +3464,7 @@ impl RedbOperationalPorts {
     /// validation pass, naming which precondition closed the bounded gate.
     #[doc(hidden)]
     #[must_use]
-    pub fn clean_close_decline_counts(&self) -> [(&'static str, u64); 11] {
+    pub fn clean_close_decline_counts(&self) -> [(&'static str, u64); 8] {
         self.shared.clean_close_decline_counts()
     }
 
@@ -4149,7 +4045,7 @@ impl RedbOperationalPorts {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         drop(state);
-        if !self.shared.bounded_clean_startup.load(Ordering::Acquire) {
+        if !self.shared.bounded_startup.load(Ordering::Acquire) {
             // Dormant low-level conformance handles retain the historical
             // private exact-view behavior; only a verified clean operational
             // handle installs a deferred shared accelerator.
@@ -7412,7 +7308,7 @@ fn frame_changelog_binding(
 
 impl Drop for SharedRedb {
     fn drop(&mut self) {
-        if self.bounded_clean_startup.load(Ordering::Acquire) {
+        if self.bounded_startup.load(Ordering::Acquire) {
             let _ = self.drain_locator_builders_before_close(Instant::now());
         }
         drop(

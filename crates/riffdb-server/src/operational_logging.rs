@@ -510,11 +510,12 @@ impl<S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>> Layer
                         .to_owned()
                 } else if value["event_code"] == "RDB-LOG-0500" {
                     let a = &value["attributes"];
+                    // The line keeps its established shape for log consumers
+                    // that match it; no startup of this release takes the
+                    // clean-close fast path, so the token is always false.
                     if a["bounded_dirty"] == true {
                         "[riffdbd-diag] trigger=startup clean_close_fast=false bounded_dirty=true"
                             .to_owned()
-                    } else if a["clean_close_fast"] == true {
-                        "[riffdbd-diag] trigger=startup clean_close_fast=true".to_owned()
                     } else {
                         format!(
                             "[riffdbd-diag] trigger=startup clean_close_fast=false decline={} (full validation pass; cost scales with retained history)",

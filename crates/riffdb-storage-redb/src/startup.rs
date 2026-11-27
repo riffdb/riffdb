@@ -1051,97 +1051,15 @@ impl RedbStore {
                 transaction,
             )?;
         }
-        let verified_clean_lifecycle = self.shared.verified_clean_close_lifecycle(
+        // ADR-0399: no startup reuses a clean-close certificate. The record is
+        // only classified for observability and is consumed to DIRTY before
+        // activation like any other.
+        let clean_close_declined_reason = self.shared.clean_close_decline_reason(
             transaction,
             database_id,
             snapshot.retained_metadata.history_incarnation(),
         )?;
-        let clean_close_declined_reason = verified_clean_lifecycle.declined();
-        if purpose == EvidenceOpenPurpose::Startup
-            && v3_active
-            && let Some(lifecycle) = verified_clean_lifecycle.verified()
-        {
-            // The binding verifier already checked every fixed meta/catalog
-            // root plus every active query-module pointer and body. The
-            // remaining startup proof walks only the bounded contract catalog;
-            // population rows are validated locally when read.
-            self.shared.set_startup_validation_clean(false);
-            structural_counts = [0; STRUCTURAL_TABLE_COUNT];
-            structural_counts[0] = full_structural_counts[0];
-            structural_counts[1] = full_structural_counts[1];
-            structural_counts[2] = full_structural_counts[2];
-            let additive_structural_counts = [0; ADDITIVE_STRUCTURAL_TABLE_COUNT];
-            structural_total = structural_counts.iter().try_fold(1_u64, |total, count| {
-                total.checked_add(*count).ok_or_else(limit_exceeded)
-            })?;
-            #[expect(
-                clippy::mutable_key_type,
-                reason = "Schema identity ordering uses immutable lineage text, version and bundle hash; accounting is nonsemantic."
-            )]
-            let binding_bundles = collect_bundle_bindings(transaction)?;
-            let validation_read = origin_observation.into_read()?;
-            return Ok(RedbStructuralEvidenceSession {
-                scan: EvidenceScanCoreV1 {
-                    source_components: None,
-                    source_component_start: structural_total,
-                    catalog_validation_complete: false,
-                    shared: Arc::clone(&self.shared),
-                    lease,
-                    purpose: EvidenceOpenPurpose::Startup,
-                    durable_commit_epoch,
-                    database_id,
-                    open_session_id,
-                    retained_metadata: snapshot.retained_metadata,
-                    inputs,
-                    v3_activation_required: false,
-                    clean_close_fast: true,
-                    bounded_dirty_startup: false,
-                    verified_clean_lifecycle: Some(lifecycle),
-                    clean_close_declined_reason: None,
-                    structural_counts,
-                    full_structural_counts,
-                    additive_structural_counts,
-                    structural_total,
-                    next_structural: StructuralEvidenceCursor::start(database_id, open_session_id),
-                    next_historical: HistoricalEvidenceCursor::start(database_id, open_session_id),
-                    last_historical_key: None,
-                    structural_finished: false,
-                    historical_finished: false,
-                    authoritative_finding_seen: false,
-                    cancellation: None,
-                    any_finding_seen: false,
-                    saw_v1_index: false,
-                    validation_read: Some(validation_read),
-                    historical_tables: None,
-                    structural_cursors: None,
-                    command_history: command_history::CommandHistory::empty(),
-                    command_audit_bytes: 0,
-                    command_cache_built: false,
-                    command_history_rows_decoded: 0,
-                    recovery_owned_peak_bytes: 0,
-                    admission_governed_source,
-                    publication_audits: None,
-                    binding_bundles,
-                    entity_chains: None,
-                    prebuilt_entity_chains: None,
-                    prebuilt_commit_plans: None,
-                    reactive_publication_audit_decodes: 0,
-                    pending_entity_orphan_findings: VecDeque::new(),
-                    historical_plan: None,
-                    checkpoint: None,
-                    sampled_window_rows_inspected: 0,
-                    checkpoint_verified: false,
-                    checkpoint_ignored_reason: None,
-                    walked_suffix_counts: [0; STRUCTURAL_TABLE_COUNT],
-                    walked_prefix_counts: [0; STRUCTURAL_TABLE_COUNT],
-                    terminal_execution_failure_rows: 0,
-                    segments: SegmentMemo::default(),
-                    bundles: crate::command_prefix::BundleMemo::default(),
-                },
-            });
-        }
-        // ADR-0182 Decision 1: a startup without a valid clean-close
-        // certificate is journal-suffix replay (already reconciled at engine
+        // ADR-0182 Decision 1: a startup is journal-suffix replay (already reconciled at engine
         // open) plus the SAME bounded-root validation the clean path performs,
         // then dirty-generation consumption and readiness. No population-sized
         // table is enumerated before readiness and the complete exact-end
@@ -1149,8 +1067,8 @@ impl RedbStore {
         // scrub and the explicit complete path own it. The bounded roots are
         // re-validated here directly — the fixed meta roots, the singleton
         // active catalog, and every active query-module pointer and body —
-        // through the same bounded binding computation the clean path's
-        // verifier used, without comparing it against any certificate.
+        // through the bounded binding computation, without comparing it
+        // against any certificate.
         // A follower open never takes this branch: ADR-0093/ADR-0182 require a
         // bootstrapped follower to pass primary startup validation (the
         // complete walk) at its applied head, and the follower applier handoff
@@ -1268,9 +1186,7 @@ impl RedbStore {
                     retained_metadata: snapshot.retained_metadata,
                     inputs,
                     v3_activation_required: false,
-                    clean_close_fast: false,
                     bounded_dirty_startup: true,
-                    verified_clean_lifecycle: None,
                     clean_close_declined_reason,
                     structural_counts,
                     full_structural_counts,
@@ -1480,9 +1396,7 @@ impl RedbStore {
                 retained_metadata: snapshot.retained_metadata,
                 inputs,
                 v3_activation_required: !v3_active,
-                clean_close_fast: false,
                 bounded_dirty_startup: false,
-                verified_clean_lifecycle: None,
                 clean_close_declined_reason,
                 structural_counts,
                 full_structural_counts,
@@ -1626,10 +1540,7 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
             ))
         } else {
             if self.scan.v3_activation_required {
-                if self.scan.clean_close_fast
-                    || self.scan.checkpoint_verified
-                    || self.scan.any_finding_seen
-                {
+                if self.scan.checkpoint_verified || self.scan.any_finding_seen {
                     return Err(corrupt());
                 }
                 let pending = PendingV3Activation::from_finished_session(
@@ -1657,10 +1568,7 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
             // ADR-0182 bounded dirty session writes no checkpoint either: it
             // performed no complete validation, so there is no exact census to
             // seed and no prefix proven safe to skip.
-            if !self.scan.clean_close_fast
-                && !self.scan.bounded_dirty_startup
-                && !self.scan.any_finding_seen
-            {
+            if !self.scan.bounded_dirty_startup && !self.scan.any_finding_seen {
                 // Seed the terminal execution-failure census from THIS walk
                 // before the gate opens. The census and the write permission are
                 // established by the same statement pair, so no checkpoint can
@@ -1694,16 +1602,11 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
             self.scan.shared.advance_dirty_lifecycle_before_activation(
                 self.scan.database_id,
                 self.scan.retained_metadata.history_incarnation(),
-                self.scan.verified_clean_lifecycle.take(),
             )?;
-            self.scan.shared.bounded_clean_startup.store(
-                self.scan.clean_close_fast || self.scan.bounded_dirty_startup,
-                Ordering::Release,
-            );
             self.scan
                 .shared
-                .clean_certificate_startup
-                .store(self.scan.clean_close_fast, Ordering::Release);
+                .bounded_startup
+                .store(self.scan.bounded_dirty_startup, Ordering::Release);
             drop(lease);
             Ok(StructurallyOpened::from_finished_session(
                 self.scan.database_id,
@@ -1761,7 +1664,6 @@ impl RedbStructuralEvidenceSession {
             || !self.scan.structural_finished
             || !self.scan.historical_finished
             || !self.scan.catalog_validation_complete
-            || self.scan.clean_close_fast
             || self.scan.bounded_dirty_startup
             || self.scan.checkpoint_verified
             || self.scan.any_finding_seen
@@ -1810,7 +1712,6 @@ impl RedbStructuralEvidenceSession {
     ) -> Result<(), StorageError> {
         self.check_cancellation()?;
         if !self.scan.shared.is_follower_mode()
-            || self.scan.clean_close_fast
             || self.scan.checkpoint_verified
             || !self.scan.historical_finished
             || historical_end.cursor != self.scan.next_historical
@@ -1831,7 +1732,6 @@ impl RedbStructuralEvidenceSession {
     ) -> Result<CompletedLogicalSnapshot, StorageError> {
         self.check_cancellation()?;
         if self.scan.purpose != EvidenceOpenPurpose::OfflineIntegrityScrub
-            || self.scan.clean_close_fast
             || self.scan.bounded_dirty_startup
             || self.scan.checkpoint_verified
             || !self.scan.structural_finished
@@ -1894,7 +1794,6 @@ impl RedbStructuralEvidenceSession {
         self.check_cancellation()?;
         if self.scan.purpose != EvidenceOpenPurpose::BackgroundScrub
             || self.scan.lease.is_some()
-            || self.scan.clean_close_fast
             || self.scan.bounded_dirty_startup
             || self.scan.checkpoint_verified
             || !self.scan.structural_finished
@@ -1926,15 +1825,6 @@ impl RedbStructuralEvidenceSession {
     #[must_use]
     pub fn checkpoint_verified(&self) -> bool {
         self.scan.checkpoint_verified()
-    }
-
-    /// Test/benchmark observability: whether a verified clean-close lifecycle
-    /// selected the bounded readiness path. This is observation only and cannot
-    /// select startup behavior.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn clean_close_fast_path(&self) -> bool {
-        self.scan.clean_close_fast_path()
     }
 
     /// Test/benchmark observability: whether this open took the ADR-0182
@@ -1985,16 +1875,13 @@ impl RedbStructuralEvidenceSession {
         self.scan.recovery_owned_peak_bytes()
     }
 
-    /// Test/operator observability: which precondition declined the ADR-0157
-    /// bounded path on this open, or `None` when the bounded path was admitted.
-    ///
-    /// Answers "why is this start slow?" from the session itself, before the
-    /// complete validation pass runs. Nine preconditions previously shared one
-    /// observable — a very slow start — which is how this cost was misdiagnosed
-    /// twice. This is observation only and cannot select startup behavior.
+    /// Test/operator observability: what the ADR-0157 clean-close record held
+    /// on this open, which no open of this release reuses (ADR-0399): an
+    /// intact CLEAN record reads `clean_startup_unsupported`, a DIRTY one
+    /// `state_not_clean`. Observation only; it cannot select startup behavior.
     #[doc(hidden)]
     #[must_use]
-    pub fn clean_close_declined_reason(&self) -> Option<&'static str> {
+    pub fn clean_close_declined_reason(&self) -> &'static str {
         self.scan.clean_close_declined_reason()
     }
 

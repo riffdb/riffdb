@@ -1162,7 +1162,7 @@ extent_profile = "compact"
         .expect("reopen deprovisioned beta database immediately without lock contention");
         let (_id, _retained, _history, _lifecycle, _capacity, ports) = reopened_beta.into_parts();
         assert!(
-            ports.clean_close_fast_startup(),
+            ports.bounded_startup(),
             "deprovisioned database must record CleanCloseState::Clean"
         );
         let _ = ports.complete_graceful_close();

@@ -105,10 +105,6 @@ fn v2_clean_root_admission_rollback_must_not_reuse_v1_binding() {
         "the accepted V1 binding must stay frozen"
     );
     assert!(crate::changelog_v3_roots::read_checkpoint_roots(&read).is_ok());
-    assert!(
-        !crate::store::changelog_lifecycle::clean_roots_available(&read).unwrap(),
-        "V2 must decline the V1 certificate even when bounded roots accept stale Active"
-    );
 }
 
 #[test]

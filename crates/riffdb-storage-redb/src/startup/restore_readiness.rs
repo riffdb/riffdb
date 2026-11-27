@@ -100,7 +100,6 @@ pub(crate) fn validate_private_restore_readiness_with_history(
     session.check_cancellation()?;
     if session.scan.purpose != EvidenceOpenPurpose::PrivateRestoreReadiness
         || !session.scan.bounded_dirty_startup
-        || session.scan.clean_close_fast
         || session.scan.checkpoint_verified
         || session.scan.v3_activation_required
         || !session.scan.structural_finished

@@ -206,22 +206,23 @@ Rows in an encoding this release does not read are refused, never rewritten:
 In each case the store's logical content and format markers are unchanged.
 Downgrade remains unsupported.
 
-A matching clean lifecycle record is eligible only under this release's
-registry digest. Clean-close compatibility is exact rather than best effort:
+No startup of this release reuses a clean lifecycle record: every start
+validates as a dirty start and consumes the record into its next dirty
+generation before readiness. The table states what each offline operation does
+to the record's bytes:
 
 | Offline operation | Certificate bytes | Next startup decision |
 |---|---|---|
 | Immutable named backup creation | Preserved in the verified artifact | Private restore staging first runs complete exact-end validation; the later staged-authorization open consumes matching CLEAN into DIRTY before publication |
 | Destructive restore or maintenance replacement | May be copied as source bytes | Invalidated by the new history incarnation; dirty startup |
-| Complete stopped lifecycle-unit copy | Preserved with its matching journal and format marker | Preserved while every bound root and identity remains exact |
-| Bare database-file copy | May be copied | Ineligible without the matching journal, marker, and lifecycle unit; dirty startup |
+| Complete stopped lifecycle-unit copy | Preserved with its matching journal and format marker | Consumed by the next startup like any other record |
+| Bare database-file copy | May be copied | Consumed by the next startup like any other record |
 | Another release's registry or incompatible internal format | Not read | Refused fail-closed before readiness; nothing is changed |
-| History-incarnation rotation | Preserved until ordinary lifecycle replacement | Invalidated; dirty startup |
-| Retention hold change or prune | Preserved until ordinary lifecycle replacement | Invalidated by changed retention roots; dirty startup |
+| History-incarnation rotation | Removed by the rotation | Dirty startup writes a fresh dirty generation |
+| Retention hold change or prune | Preserved until ordinary lifecycle replacement | Consumed by the next startup like any other record |
 | Offline storage scrub (`riffdb storage scrub`) | Engine repair or journal recovery may physically change bytes | Complete validation fails closed as applicable, creates no eligibility, and makes no new semantic application-authority mutation; the reopen is an ordinary startup |
 
-Only an unchanged, completely and gracefully stopped lifecycle unit can reuse a
-matching record. A dirty startup recovers the journal suffix and validates the
+Startup recovers the journal suffix and validates the
 bounded roots without a population walk when a validated-prefix checkpoint
 loads or an exact Completed registry binding is present, and otherwise
 performs complete validation; see [Startup

@@ -892,7 +892,7 @@ idle_hibernate_seconds = 10
         .expect("hibernated database must release the exclusive redb lock cleanly");
         let (_id, _retained, _history, _lifecycle, _capacity, ports) = reopened.into_parts();
         assert!(
-            ports.clean_close_fast_startup(),
+            ports.bounded_startup(),
             "hibernation must commit a clean close state so wake uses bounded startup"
         );
         let close_receipt = ports.complete_graceful_close();

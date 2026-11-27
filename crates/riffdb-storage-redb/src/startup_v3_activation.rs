@@ -57,9 +57,8 @@ impl PendingV3Activation {
         shared.advance_dirty_lifecycle_before_activation(
             self.retained.database_id(),
             self.retained.history_incarnation(),
-            None,
         )?;
-        shared.bounded_clean_startup.store(false, Ordering::Release);
+        shared.bounded_startup.store(false, Ordering::Release);
         Ok(self.lease)
     }
     /// The existing first transaction only; no operational activation follows.

@@ -366,7 +366,6 @@ fn pruned_v2_startup_uses_registry_completion_without_population_walk() {
         );
     }
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
-    assert!(!session.clean_close_fast_path());
     assert!(
         session.bounded_dirty_startup_path(),
         "online prune must preserve completed registry eligibility after deleting the prefix checkpoint"

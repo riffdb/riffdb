@@ -59,43 +59,35 @@ fn fresh_source_handoff_installs_active_v2_before_granting_operational_ports() {
 }
 
 #[test]
-fn coordinator_admission_read_refuses_legacy_or_lost_source_state_without_repair() {
+fn coordinator_admission_read_refuses_lost_source_state_without_repair() {
     use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort;
-    for legacy in [false, true] {
-        let path = TestDatabasePath::new("v2-coordinator-admission-refusal");
-        let mut store = RedbStore::open(&path.0).unwrap();
-        if legacy {
-            store.initialize_legacy_fixture(database_id(0xe2)).unwrap();
-        } else {
-            store.initialize_database(database_id(0xe2)).unwrap();
-        }
-        let shared = Arc::clone(&store.shared);
-        let ports = finish_source(store);
-        if !legacy {
-            let write = shared.database.begin_write().unwrap();
-            write
-                .open_table(META)
-                .unwrap()
-                .remove(crate::primary_admission_roots::key().unwrap())
-                .unwrap();
-            write.commit().unwrap();
-        }
-        assert!(ports.read_replication_primary_admission().is_err());
-        assert!(
-            ports
-                .shared_ports()
-                .read_replication_primary_admission()
-                .is_err()
-        );
-        let read = shared.database.begin_read().unwrap();
-        assert!(
-            read.open_table(META)
-                .unwrap()
-                .get(crate::primary_admission_roots::key().unwrap())
-                .unwrap()
-                .is_none()
-        );
-    }
+    let path = TestDatabasePath::new("v2-coordinator-admission-refusal");
+    let mut store = RedbStore::open(&path.0).unwrap();
+    store.initialize_database(database_id(0xe2)).unwrap();
+    let shared = Arc::clone(&store.shared);
+    let ports = finish_source(store);
+    let write = shared.database.begin_write().unwrap();
+    write
+        .open_table(META)
+        .unwrap()
+        .remove(crate::primary_admission_roots::key().unwrap())
+        .unwrap();
+    write.commit().unwrap();
+    assert!(ports.read_replication_primary_admission().is_err());
+    assert!(
+        ports
+            .shared_ports()
+            .read_replication_primary_admission()
+            .is_err()
+    );
+    let read = shared.database.begin_read().unwrap();
+    assert!(
+        read.open_table(META)
+            .unwrap()
+            .get(crate::primary_admission_roots::key().unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn finish_source(store: RedbStore) -> crate::RedbOperationalPorts {
@@ -237,7 +229,6 @@ fn restored_incarnation_requires_full_proof_before_registry_completion_renewal()
     drop(read);
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
     assert!(!session.bounded_dirty_startup_path());
-    assert!(!session.clean_close_fast_path());
     let structural_end = finish_structural(&mut session);
     let (_catalog, historical_end) = session
         .validate_startup_catalog_history()
@@ -380,7 +371,6 @@ fn registry_completion_requires_exact_end_and_survives_only_compatible_writes() 
         .begin_structural_evidence(inputs())
         .unwrap();
     assert!(!session.bounded_dirty_startup_path());
-    assert!(!session.clean_close_fast_path());
 }
 
 // req: REC-005, REC-006, REC-007, STO-032, END-008
@@ -635,28 +625,19 @@ fn v2_clean_close_requires_complete_startup_and_keeps_lifecycle_bytes() {
 
     let store = RedbStore::open(&path.0).unwrap();
     let mut session = store.begin_structural_evidence(inputs()).unwrap();
-    assert!(
-        !session.clean_close_fast_path(),
-        "CLEAN is insufficient for V2 authority"
-    );
     assert_eq!(
         session.clean_close_declined_reason(),
-        Some("bounded_roots_unavailable")
+        "clean_startup_unsupported"
     );
-    // ADR-0260: the declined certificate routes this V2 reopen to the
-    // ADR-0182 bounded dirty path (its admission and any referenced fence are
-    // point-validated at open), never to the clean-certificate fast path.
+    // The declined certificate routes this reopen to the ADR-0182 bounded
+    // dirty path (its admission and any referenced fence are point-validated
+    // at open); no startup reuses a clean certificate (ADR-0399).
     assert!(session.bounded_dirty_startup_path());
     let structural_end = finish_structural(&mut session);
     let (_catalog, historical_end) = validate_catalog_history(&mut session).unwrap().into_parts();
     let opened = session.finish(structural_end, historical_end).unwrap();
     let (_, _, _, dormant) = opened.into_parts();
     let ports = dormant.into_operational_after_catalog_validation().unwrap();
-    // The ports-level `clean_close_fast_startup` flag now covers both bounded
-    // paths (clean certificate OR ADR-0182 bounded dirty); the precise claim —
-    // no clean CERTIFICATE was trusted for V2 authority — is the closed health
-    // mode flag below.
-    assert!(!ports.clean_certificate_startup());
     use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort;
     assert!(
         ports

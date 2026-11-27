@@ -1010,7 +1010,7 @@ fn checkpoint_two_phase_commit_dirty_restart_child() {
     store.initialize_fresh_v3_fixture(database_id).unwrap();
     store
         .shared
-        .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+        .advance_dirty_lifecycle_before_activation(database_id, 1)
         .unwrap();
     let current_history = crate::changelog_v3_roots::validate_retained_history(
         &store.shared.database.begin_read().unwrap(),

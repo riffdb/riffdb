@@ -62,37 +62,3 @@ pub(super) fn prepare(
     .map_err(value_error)?;
     PreparedHistoryAdvance::prepare(transaction, &receipt).map(Some)
 }
-
-/// Checks bounded-start eligibility without granting authority. ADR-0156
-/// Amendment 6 requires complete validation for V2: the frozen V1 binding does
-/// not cover source admission. No history scan or lifecycle byte changes here.
-pub(crate) fn clean_roots_available(transaction: &ReadTransaction) -> Result<bool, StorageError> {
-    if !crate::changelog_v3_journal::has_recovery_roots(transaction)? {
-        return Ok(true); // Transitional legacy lane; final activation closes it.
-    }
-    let validate = || -> Result<bool, StorageError> {
-        let history = crate::changelog_v3_roots::read_checkpoint_roots(transaction)?
-            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-        history
-            .expected_allocator()
-            .allocate_one()
-            .map_err(value_error)?;
-        Ok(history.lineage().catalog_digest()
-            == riffdb_storage_api::AuthoritativeStateCatalogV1.digest())
-    };
-    match validate() {
-        Ok(eligible) => Ok(eligible),
-        Err(error)
-            if matches!(
-                error.kind(),
-                StorageErrorKind::CorruptData
-                    | StorageErrorKind::IncompatibleFormat
-                    | StorageErrorKind::SequenceExhausted
-                    | StorageErrorKind::LimitExceeded
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}

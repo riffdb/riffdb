@@ -13,7 +13,7 @@ fn fixture(
     let mut store = RedbStore::open(scope.join("db.redb")).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1700000000000, [seed; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
+    store.initialize_fresh_v3_fixture(database_id).unwrap();
     let key = ReadableDigestKey::v1(DigestKeyId::new(1).unwrap());
     let inputs = StartupValidationInputs::new(
         Timestamp::new(1, 0).unwrap(),

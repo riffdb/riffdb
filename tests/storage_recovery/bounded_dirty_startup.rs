@@ -27,7 +27,6 @@ fn dirty_startup_reaches_readiness_without_a_population_walk() {
             session.bounded_dirty_startup_path(),
             "a V3-active database without a valid clean-close certificate must take the ADR-0182 bounded dirty path"
         );
-        assert!(!session.clean_close_fast_path());
         // The pinned zero population-walk count: the session's structural
         // walk total is the bounded catalog total, not the population total.
         // The population tables (entities, indexes, events, audit,
@@ -61,7 +60,7 @@ fn dirty_startup_reaches_readiness_without_a_population_walk() {
             "the bounded dirty path must not rebuild population indexes before readiness"
         );
         assert!(
-            ports.clean_close_fast_startup(),
+            ports.bounded_startup(),
             "the bounded dirty path leaves population caches cold like the clean path"
         );
         complete_fixture_locators(&ports);

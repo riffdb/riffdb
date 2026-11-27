@@ -855,7 +855,10 @@ fn raw_meta(path: &Path, key: &str) -> Option<Vec<u8>> {
         .map(|value| value.value().to_vec())
 }
 
-fn clean_mode_selected(path: &Path) -> bool {
+/// What the clean-close record held at the next startup. No startup reuses
+/// one (ADR-0399), so this names why: an intact CLEAN record for this
+/// identity and incarnation reads `clean_startup_unsupported`.
+fn clean_close_decline(path: &Path) -> &'static str {
     let key = DigestKeyId::new(1).expect("digest key ID");
     let inputs = StartupValidationInputs::new(
         Timestamp::new(1_700_000_000, 0).expect("startup timestamp"),
@@ -868,7 +871,7 @@ fn clean_mode_selected(path: &Path) -> bool {
         .expect("open compatibility database")
         .begin_structural_evidence(inputs)
         .expect("begin compatibility evidence");
-    session.clean_close_fast_path()
+    session.clean_close_declined_reason()
 }
 
 // req: STO-023, REC-004, END-004
@@ -905,9 +908,10 @@ fn maintenance_and_copy_transitions_have_exact_clean_certificate_behavior() {
         riffdb_storage_redb::durable_format_marker_path(&copy),
     )
     .expect("copy exact format marker");
-    assert!(
-        !clean_mode_selected(&copy),
-        "a bare database-file copy lacks the complete journal/engine lifecycle unit and must fall back"
+    assert_eq!(
+        clean_close_decline(&copy),
+        "clean_startup_unsupported",
+        "a bare database-file copy keeps the certificate bytes, and no startup reuses them"
     );
 
     riffdb_storage_redb::stamp_history_incarnation(
@@ -916,9 +920,10 @@ fn maintenance_and_copy_transitions_have_exact_clean_certificate_behavior() {
         riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
     )
     .expect("rotate copied history incarnation");
-    assert!(
-        !clean_mode_selected(&copy),
-        "history-incarnation rotation must invalidate the copied certificate"
+    assert_eq!(
+        clean_close_decline(&copy),
+        "record_absent",
+        "history-incarnation rotation must remove the copied certificate"
     );
 
     let mut restore = receipt(0x62, OfflineMaintenanceOperationKind::RestoreBackup);
@@ -970,9 +975,10 @@ fn maintenance_and_copy_transitions_have_exact_clean_certificate_behavior() {
         riffdb_storage_api::OfflineRestoreResultV1::Restored { .. }
     ));
     drop(maintenance);
-    assert!(
-        !clean_mode_selected(&source),
-        "restore/maintenance replacement must invalidate the preserved certificate into complete validation"
+    assert_ne!(
+        clean_close_decline(&source),
+        "clean_startup_unsupported",
+        "restore/maintenance replacement must invalidate the preserved certificate"
     );
 }
 

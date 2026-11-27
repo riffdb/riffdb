@@ -35,54 +35,6 @@ fn finish_v3(mut session: RedbStructuralEvidenceSession) -> crate::RedbOperation
     dormant.into_operational_after_catalog_validation().unwrap()
 }
 
-#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
-#[test]
-fn fresh_v3_activation_waits_for_catalog_join_and_cancelled_handoff_is_read_only() {
-    let metadata = |shared: &crate::store::SharedRedb| {
-        shared
-            .database
-            .begin_read()
-            .unwrap()
-            .open_table(META)
-            .unwrap()
-            .iter()
-            .unwrap()
-            .map(|row| {
-                let (key, value) = row.unwrap();
-                (key.value().to_owned(), value.value().to_vec())
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let path = TestDatabasePath::new("v3-startup-catalog-handoff");
-    let store = initialized_store(&path, database_id(0xd2));
-    let shared = Arc::clone(&store.shared);
-    let before = metadata(&shared);
-    let epoch = shared.durable_commit_epoch();
-    let mut session = store.begin_structural_evidence(inputs()).unwrap();
-    assert!(!session.scan.clean_close_fast);
-    assert!(!session.scan.checkpoint_verified);
-    let structural_end = finish_structural(&mut session);
-    let historical_end = finish_historical(&mut session);
-    let opened = session.finish(structural_end, historical_end).unwrap();
-    assert_eq!(shared.durable_commit_epoch(), epoch);
-    assert_eq!(metadata(&shared), before);
-    assert!(opened.into_parts().3.pending_v3_activation.is_some());
-    // A cancelled catalog join must release its lease even while a diagnostic
-    // reader retains SharedRedb. Re-entering the session is the deterministic
-    // cancellation check; no sleeps or timing assumptions.
-    let store = RedbStore {
-        shared: Arc::clone(&shared),
-    };
-    let ports = finish_v3(store.begin_structural_evidence(inputs()).unwrap());
-    let after = receipts(&shared);
-    assert_eq!(after.len(), 3);
-    assert_eq!(after[0].attribution(), A::V3Activation);
-    assert_eq!(after[0].binding().sequence.get(), 1);
-    assert_eq!(after.last().unwrap().attribution(), A::DirtyActivation);
-    assert_eq!(shared.durable_commit_epoch(), epoch + 3);
-    drop(ports);
-}
-
 #[test]
 fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     let path = TestDatabasePath::new("v3-startup-full-bounded");
@@ -92,7 +44,6 @@ fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     let session = store
         .begin_structural_evidence(inputs())
         .expect("V3 structural session");
-    assert!(!session.scan.clean_close_fast);
     // This is the database's FIRST open under the current record registry, so
     // it takes the complete path and WRITES the validated-prefix checkpoint
     // (ADR-0182 bounded-dirty preconditions): the receipt set is exactly the
@@ -120,7 +71,6 @@ fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     // the epoch once.
     let store = RedbStore::open(&path.0).unwrap();
     let session = store.begin_structural_evidence(inputs()).unwrap();
-    assert!(!session.scan.clean_close_fast);
     assert!(session.bounded_dirty_startup_path());
     let ports = finish_v3(session);
     assert_eq!(
@@ -143,17 +93,15 @@ fn actual_v3_bounded_dirty_and_clean_consumption_keep_exact_receipts() {
     for expected_len in [6, 8] {
         let store = RedbStore::open(&path.0).unwrap();
         let session = store.begin_structural_evidence(inputs()).unwrap();
-        // ADR-0260 decision 5, extended to catalog V3 by ADR-0384 decision 3:
-        // an admission-governed source declines its clean certificate for
-        // bounded clean startup (`clean_roots_available` admits catalog V1
-        // only), consumes it, and takes the bounded dirty path instead.
+        // No startup reuses a clean certificate (ADR-0399): the source
+        // consumes it and takes the bounded dirty path.
         assert!(
-            !session.scan.clean_close_fast && session.bounded_dirty_startup_path(),
-            "a catalog V3 clean certificate is declined for the bounded dirty path"
+            session.bounded_dirty_startup_path(),
+            "a clean certificate is consumed on the bounded dirty path"
         );
         assert_eq!(
             session.scan.clean_close_declined_reason,
-            Some(crate::clean_close::CleanCloseDeclineReason::BoundedRootsUnavailable)
+            crate::clean_close::CleanCloseDeclineReason::CleanStartupUnsupported
         );
         assert_eq!(
             session.scan.structural_counts[3..],
@@ -760,7 +708,6 @@ fn follower_uses_existing_structural_and_catalog_validators_without_local_receip
             let follower = crate::RedbFollowerStore::open(&path.0).unwrap();
             let mut session = follower.begin_structural_evidence(inputs()).unwrap();
             let shared = Arc::clone(&session.scan.shared);
-            assert!(!session.scan.clean_close_fast);
             let structural = finish_structural(&mut session);
             assert_eq!(session.scan.checkpoint_verified, prefix);
             let (catalog, historical) =

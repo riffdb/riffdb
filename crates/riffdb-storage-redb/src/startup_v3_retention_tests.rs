@@ -142,7 +142,7 @@ fn actual_offline_prune_receipts_preserve_exact_deletions_and_watermark_atomicit
     // open has no active checkpoint and takes the complete path again (no
     // clean-certificate fast path, no bounded dirty path).
     let ports = open_cleanly(RedbStore::open(&path.0).unwrap());
-    assert!(!ports.clean_close_fast_startup());
+    assert!(!ports.bounded_startup());
 }
 
 #[test]

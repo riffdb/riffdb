@@ -156,7 +156,7 @@ fn under_reported_checkpoint_counts_fail_closed_on_the_complete_walk_only() {
         RedbStore::open(&primary.0).expect("write the S=head checkpoint"),
     ));
     super::super::super::rewrite_checkpoint(&primary.0, under_report);
-    let (_, bounded_dirty) = super::super::super::startup_path_observation(&primary.0);
+    let bounded_dirty = super::super::super::startup_path_observation(&primary.0);
     assert!(
         bounded_dirty,
         "{name}: a possible count admits the bounded dirty path, which does not consume it"

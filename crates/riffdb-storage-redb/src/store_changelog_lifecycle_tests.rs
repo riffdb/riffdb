@@ -19,7 +19,7 @@ fn follower_restart_lifecycle_must_preserve_the_exact_upstream_successor() {
     let epoch = store.shared.durable_commit_epoch();
     store
         .shared
-        .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+        .advance_dirty_lifecycle_before_activation(database_id, 1)
         .unwrap();
     let observed = crate::changelog_v3_roots::validate_retained_history(
         &store.shared.database.begin_read().unwrap(),
@@ -88,7 +88,7 @@ fn follower_restart_lifecycle_must_preserve_the_exact_upstream_successor() {
     assert_eq!(
         store
             .shared
-            .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+            .advance_dirty_lifecycle_before_activation(database_id, 1)
             .unwrap_err()
             .kind(),
         StorageErrorKind::CorruptData,
@@ -119,7 +119,7 @@ fn dirty_clean_and_consumption_each_commit_one_non_recursive_v3_receipt() {
     let initial_epoch = store.shared.durable_commit_epoch();
     store
         .shared
-        .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+        .advance_dirty_lifecycle_before_activation(database_id, 1)
         .unwrap();
     assert_eq!(store.shared.durable_commit_epoch(), initial_epoch + 1);
     assert_receipt(&store.shared, 2, ChangelogAttributionV3::DirtyActivation);
@@ -139,21 +139,21 @@ fn dirty_clean_and_consumption_each_commit_one_non_recursive_v3_receipt() {
         clean
     };
     // This explicit next activation is a new lifecycle, not a write performed
-    // by the final close. Consume the exact verified predecessor once.
+    // by the final close. It consumes the CLEAN predecessor to its DIRTY
+    // successor; no startup reuses the certificate (ADR-0399).
     store
         .shared
-        .advance_dirty_lifecycle_before_activation(database_id, 1, Some(clean))
+        .advance_dirty_lifecycle_before_activation(database_id, 1)
         .unwrap();
     assert_eq!(store.shared.durable_commit_epoch(), initial_epoch + 3);
     assert_receipt(&store.shared, 4, ChangelogAttributionV3::DirtyActivation);
-    assert!(
-        store
-            .shared
-            .advance_dirty_lifecycle_before_activation(database_id, 1, Some(clean))
-            .is_err()
-    );
-    assert_eq!(store.shared.durable_commit_epoch(), initial_epoch + 3);
-    assert_receipt(&store.shared, 4, ChangelogAttributionV3::DirtyActivation);
+    let consumed = {
+        let read = store.shared.database.begin_read().unwrap();
+        let meta = read.open_table(META).unwrap();
+        let row = meta.get(META_CLEAN_CLOSE_LIFECYCLE).unwrap().unwrap();
+        crate::clean_close::CleanCloseLifecycle::decode(row.value()).unwrap()
+    };
+    assert_eq!(consumed, clean.successor_dirty().unwrap());
 }
 
 fn assert_receipt(shared: &SharedRedb, sequence: u64, attribution: ChangelogAttributionV3) {
@@ -200,7 +200,7 @@ fn lifecycle_receipt_process_child() {
     .unwrap();
     store
         .shared
-        .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+        .advance_dirty_lifecycle_before_activation(database_id, 1)
         .unwrap();
     let _close = store.shared.complete_graceful_close();
     panic!("the requested lifecycle crash edge was not reached");
@@ -299,11 +299,9 @@ fn malformed_lifecycle_history_declines_clean_roots_and_refuses_dirty_before_mut
     .unwrap();
     store
         .shared
-        .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+        .advance_dirty_lifecycle_before_activation(database_id, 1)
         .unwrap();
     let _close = store.shared.complete_graceful_close();
-    let pinned = store.shared.database.begin_read().unwrap();
-    assert!(changelog_lifecycle::clean_roots_available(&pinned).unwrap());
     let transaction = store.shared.database.begin_write().unwrap();
     transaction
         .open_table(crate::changelog_v3_activation::HISTORY)
@@ -312,8 +310,6 @@ fn malformed_lifecycle_history_declines_clean_roots_and_refuses_dirty_before_mut
         .unwrap();
     transaction.commit().unwrap();
     let current = store.shared.database.begin_read().unwrap();
-    assert!(!changelog_lifecycle::clean_roots_available(&current).unwrap());
-    assert!(changelog_lifecycle::clean_roots_available(&pinned).unwrap());
     let lifecycle = current
         .open_table(META)
         .unwrap()
@@ -326,7 +322,7 @@ fn malformed_lifecycle_history_declines_clean_roots_and_refuses_dirty_before_mut
     assert_eq!(
         store
             .shared
-            .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+            .advance_dirty_lifecycle_before_activation(database_id, 1)
             .unwrap_err()
             .kind(),
         StorageErrorKind::CorruptData
@@ -366,7 +362,7 @@ fn initial_verified_dirty_producer_preserves_open_captured_construction() {
     let before = store.shared.durable_commit_epoch();
     store
         .shared
-        .advance_dirty_lifecycle_before_activation(database_id, 1, None)
+        .advance_dirty_lifecycle_before_activation(database_id, 1)
         .unwrap();
     assert_eq!(store.shared.durable_commit_epoch(), before + 1);
     assert!(!domain.is_cancelled());

@@ -437,7 +437,7 @@ fn walk_catalog_reuse_keeps_every_command_plan_validation_and_evicts_exact_bindi
 fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
     for corruption in 0..5 {
         let path = TestDatabasePath::new("offline-parallel-audit-oracle");
-        let store = initialized_store(&path, database_id(0xb7));
+        let store = raw_row_structural_store(&path, database_id(0xb7));
         let write = store.shared.database.begin_write().unwrap();
         {
             let mut audit = write.open_table(AUDIT).unwrap();

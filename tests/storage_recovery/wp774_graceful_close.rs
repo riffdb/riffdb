@@ -19,11 +19,10 @@ fn crash_before_graceful_clean_commit_preserves_checkpoint_and_dirty_fallback() 
         "pre-CLEAN crash must not create, refresh, or delete checkpoint bytes"
     );
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
-    let (clean_fast, bounded_dirty) = startup_path_observation(&path.0);
-    assert!(!clean_fast, "pre-CLEAN crash must leave lifecycle DIRTY");
+    let bounded_dirty = startup_path_observation(&path.0);
     assert_eq!(
         startup_clean_close_decline(&path.0),
-        Some("state_not_clean"),
+        "state_not_clean",
         "pre-CLEAN crash must leave lifecycle DIRTY"
     );
     assert!(
@@ -59,11 +58,11 @@ fn crash_after_graceful_clean_commit_preserves_checkpoint_and_atomic_clean() {
     );
     assert_eq!(allocator_metadata_bytes(&path.0), allocators);
     // The complete CLEAN successor survives: its record, identity,
-    // incarnation and Clean state all verify, and only the catalog V1
-    // bounded-roots gate then declines it on a catalog V3 source.
+    // incarnation and Clean state all verify. This release has no clean
+    // certificate startup (ADR-0399), so the decline names exactly that.
     assert_eq!(
         startup_clean_close_decline(&path.0),
-        Some("bounded_roots_unavailable"),
+        "clean_startup_unsupported",
         "post-commit crash must expose the complete CLEAN successor"
     );
     let store = RedbStore::open(&path.0).expect("reopen complete CLEAN successor");
@@ -171,14 +170,10 @@ fn process_graceful_checkpoint_close_crash_matrix_reaches_exact_dirty_ends() {
                 "the deliberately acknowledged deferred command must advance authority"
             );
         }
-        let (clean_fast, bounded_dirty) = startup_path_observation(&path.0);
-        assert!(
-            !clean_fast,
-            "every pre-CLEAN crash must leave lifecycle DIRTY"
-        );
+        let bounded_dirty = startup_path_observation(&path.0);
         assert_eq!(
             startup_clean_close_decline(&path.0),
-            Some("state_not_clean"),
+            "state_not_clean",
             "{mode}: every pre-CLEAN crash must leave lifecycle DIRTY"
         );
         assert!(

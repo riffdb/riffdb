@@ -872,7 +872,7 @@ fn catalog_v3_store_with_a_sagalog_refuses_start_as_an_unsupported_format() -> T
 fn startup_census_observer_waits_after_readiness_for_stderr_delivery() -> TestResult<()> {
     let (ready_sender, ready) = mpsc::sync_channel(1);
     let (startup_census_sender, startup_census) = mpsc::sync_channel(0);
-    let expected = "riffdb-startup-stages-v1\tmode=clean_certificate".to_owned();
+    let expected = "riffdb-startup-stages-v1\tmode=complete_validation".to_owned();
     let produced = expected.clone();
 
     let observer = thread::spawn(move || -> TestResult<String> {
@@ -3458,13 +3458,11 @@ fn assert_graceful_shutdown_preserves_pre_command_checkpoint(
     let session = store
         .begin_structural_evidence(daemon_startup_inputs())
         .map_err(|error| test_failure(format!("evidence session failed: {error:?}")))?;
-    assert!(
-        !session.clean_close_fast_path(),
-        "V2 cannot reuse a V1 CLEAN certificate"
-    );
+    // No startup reuses a clean certificate (ADR-0399); the intact record is
+    // named, and the reopen consumes it.
     assert_eq!(
         session.clean_close_declined_reason(),
-        Some("bounded_roots_unavailable")
+        "clean_startup_unsupported"
     );
     Ok(())
 }

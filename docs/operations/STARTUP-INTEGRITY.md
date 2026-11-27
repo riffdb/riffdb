@@ -23,16 +23,17 @@ as the final authoritative database mutation. The record binds the database
 identity and history incarnation, durable-format registry, exact application
 and administration frontiers, selected journal header, fixed metadata roots,
 active contract catalog, active query modules, and initial authority roots.
-The next process may use bounded startup validation only when all of those
-facts still match and the storage engine reports no repair. Before any writer,
-worker, maintenance task, or public service becomes active, RiffDB durably
-replaces that clean state with its next dirty generation. A crash after
-readiness therefore cannot leave reusable clean evidence.
+This release never reuses the record to skip startup validation: every start,
+after a graceful shutdown or a crash, validates exactly as a dirty start does.
+Before any writer, worker, maintenance task, or public service becomes active,
+RiffDB durably replaces the record with its next dirty generation, so a crash
+after readiness cannot leave clean evidence behind.
 
-Missing, dirty, malformed, stale, copied, or contradictory lifecycle evidence
-does not select a population walk. Such a startup opens the storage engine,
-checks the durable-format identity, recovers the complete journal suffix,
-validates the same bounded roots the clean path verifies, admits the current
+Whatever the lifecycle record holds (clean, dirty, missing, malformed, stale,
+copied, or contradictory), startup does not walk the population. It opens the
+storage engine, checks the durable-format identity, recovers the complete
+journal suffix, validates the bounded fixed metadata, catalog, and query-module
+roots, admits the current
 registry through a retained checkpoint or exact Completed binding, consumes
 the dirty generation, and only then
 publishes readiness. It does not enumerate entity, index, history, event,
@@ -269,16 +270,14 @@ reads do not verify every traversed engine page checksum. Bounded readiness
 and the background semantic scrub therefore do not certify the entire physical
 engine tree; explicit physical verification belongs to the offline scrub.
 
-Databases created by current binaries carry the V2 authoritative state
-catalog. A V2 database never takes the clean-certificate fast path; each of its
-restarts that meets the preconditions above uses the bounded recovery path,
-so a graceful restart and a crash restart pay the same bounded cost. Before
+Databases created by this release carry the V3 authoritative state catalog.
+Each restart that meets the preconditions above uses the bounded recovery
+path, so a graceful restart and a crash restart pay the same bounded cost.
+Before
 readiness, RiffDB point-validates the database's source admission and, when it
 is fenced, the referenced fence record and its exact receipt; a missing or
 contradictory record refuses startup. The exhaustive search for a fence row
 written outside any transaction belongs to the scrubs described below.
-V1-catalog databases retain the bounded clean-certificate path exactly as
-documented above.
 
 ## Background and offline scrubs
 

@@ -166,7 +166,6 @@ fn native_publication_success_cleanup_process_cuts_preserve_the_actual_target_an
                 .begin_native_published_restore_recovery(inputs())
                 .unwrap();
             assert_eq!(session.database_id(), backup.0.database_id());
-            assert!(!session.clean_close_fast_path());
             assert!(!session.bounded_dirty_startup_path());
             assert!(!session.checkpoint_verified());
             drop(finish_native_session(session));

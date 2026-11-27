@@ -468,7 +468,6 @@ fn source_accounting_covers_pre_activation_checkpoint_tail_on_dirty_activation()
         .advance_dirty_lifecycle_before_activation(
             lineage.database_id(),
             lineage.history_incarnation(),
-            None,
         )
         .unwrap();
     let mut control = ports.replication_source_control();

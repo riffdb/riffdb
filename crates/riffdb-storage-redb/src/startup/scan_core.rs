@@ -16,19 +16,15 @@ pub(super) struct EvidenceScanCoreV1<O: EvidenceScanReadOwnerV1 = Arc<SharedRedb
     pub(super) inputs: StartupValidationInputs,
     /// Exact inactive predecessor; complete validation must precede migration.
     pub(super) v3_activation_required: bool,
-    /// True only for an ADR-0157 verified clean-close bounded startup.
-    pub(super) clean_close_fast: bool,
     /// True only for an ADR-0182 bounded dirty startup: journal-suffix
     /// recovery plus bounded-root validation with no population walk.
     pub(super) bounded_dirty_startup: bool,
     /// Why this session opened; the background scrub is lease-free and its
     /// continuity checks tolerate a live writer.
     pub(super) purpose: EvidenceOpenPurpose,
-    /// Exact clean lifecycle consumed to DIRTY immediately before activation.
-    pub(super) verified_clean_lifecycle: Option<crate::clean_close::CleanCloseLifecycle>,
-    /// Which precondition declined the ADR-0157 bounded path, if it declined.
-    /// `None` exactly when `clean_close_fast` is true.
-    pub(super) clean_close_declined_reason: Option<crate::clean_close::CleanCloseDeclineReason>,
+    /// Why this open did not reuse the ADR-0157 clean-close record; no open
+    /// of this release reuses one (ADR-0399).
+    pub(super) clean_close_declined_reason: crate::clean_close::CleanCloseDeclineReason,
     /// Walk plan counts (full or suffix-adjusted under a verified checkpoint).
     pub(super) structural_counts: [u64; STRUCTURAL_TABLE_COUNT],
     /// Full table lens from the immutable snapshot (for below-S count verification).
@@ -171,7 +167,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 return Err(invariant());
             }
             self.verify_checkpoint_prefix_counts()?;
-            if !self.clean_close_fast && !self.bounded_dirty_startup {
+            if !self.bounded_dirty_startup {
                 self.verify_source_commitment_work_end()?;
                 source_validation::finish(
                     &self.additive_structural_counts[EXISTING_ADDITIVE_STRUCTURAL_TABLE_COUNT..],
@@ -297,8 +293,8 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         self.ensure_historical_read()?;
         if self.historical_plan.is_none() {
             let transaction = self.validation_read.as_ref().ok_or_else(invariant)?;
-            let plan = if self.clean_close_fast || self.bounded_dirty_startup {
-                // Both bounded startup paths walk only the bounded historical
+            let plan = if self.bounded_dirty_startup {
+                // The bounded startup path walks only the bounded historical
                 // locators (bundles, migration edges, the active catalog); the
                 // full evidence plan is the scrub's and the explicit complete
                 // path's.
@@ -646,7 +642,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         if counts != self.full_structural_counts {
             return Err(corrupt());
         }
-        if self.clean_close_fast || self.bounded_dirty_startup {
+        if self.bounded_dirty_startup {
             // Redb table lengths are metadata reads. They prove the immutable
             // snapshot did not change without walking any population table.
             return Ok(());
@@ -741,15 +737,6 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         self.checkpoint_verified
     }
 
-    /// Test/benchmark observability: whether a verified clean-close lifecycle
-    /// selected the bounded readiness path. This is observation only and cannot
-    /// select startup behavior.
-    #[doc(hidden)]
-    #[must_use]
-    pub(super) fn clean_close_fast_path(&self) -> bool {
-        self.clean_close_fast
-    }
-
     /// Test/benchmark observability: whether this open took the ADR-0182
     /// bounded dirty path (journal-suffix replay plus bounded-root validation,
     /// no population walk). Observation only; it cannot select startup
@@ -807,18 +794,17 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         self.recovery_owned_peak_bytes = self.recovery_owned_peak_bytes.max(held);
     }
 
-    /// Test/operator observability: which precondition declined the ADR-0157
-    /// bounded path on this open, or `None` when the bounded path was admitted.
+    /// Test/operator observability: what the ADR-0157 clean-close record held
+    /// on this open, which no open of this release reuses (ADR-0399).
     ///
-    /// Answers "why is this start slow?" from the session itself, before the
-    /// complete validation pass runs. Nine preconditions previously shared one
-    /// observable — a very slow start — which is how this cost was misdiagnosed
-    /// twice. This is observation only and cannot select startup behavior.
+    /// Distinguishes an intact CLEAN record (`clean_startup_unsupported`) from
+    /// a DIRTY one left by a crash (`state_not_clean`) and from an absent,
+    /// foreign or undecodable record. This is observation only and cannot
+    /// select startup behavior.
     #[doc(hidden)]
     #[must_use]
-    pub(super) fn clean_close_declined_reason(&self) -> Option<&'static str> {
-        self.clean_close_declined_reason
-            .map(crate::clean_close::CleanCloseDeclineReason::as_str)
+    pub(super) fn clean_close_declined_reason(&self) -> &'static str {
+        self.clean_close_declined_reason.as_str()
     }
 
     /// Test observability: rows actually inspected by deterministic sample windows.
@@ -911,9 +897,6 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         }
         // Positions are always requested in strictly ascending order by the page loop.
         if position == 0 {
-            if self.clean_close_fast {
-                return Ok(None);
-            }
             if self.bounded_dirty_startup {
                 // ADR-0182 Decision 1: no population-sized table is enumerated
                 // before readiness, so the dirty header proves only the bounded
@@ -987,14 +970,13 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 .shared
                 .inspect_scan_meta_row(key, value, self.database_id));
         }
-        // Both bounded startup paths inspect the catalog rows self-contained;
+        // The bounded startup path inspects the catalog rows self-contained;
         // the activation-audit reciprocity is the complete path's and the
         // scrub's, since it reads the whole administration stream.
-        let bounded = self.clean_close_fast || self.bounded_dirty_startup;
-        if bounded && phase == 1 {
+        if self.bounded_dirty_startup && phase == 1 {
             return inspect_clean_close_bundle_row(key, value);
         }
-        if bounded && phase == 2 {
+        if self.bounded_dirty_startup && phase == 2 {
             return inspect_clean_close_active_catalog_row(
                 self.validation_read.as_ref().ok_or_else(invariant)?,
                 key,
@@ -1177,7 +1159,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         &mut self,
         floor: u64,
     ) -> Result<command_history::CommandHistory, StorageError> {
-        let bounded = self.clean_close_fast || self.bounded_dirty_startup;
+        let bounded = self.bounded_dirty_startup;
         let collect_plans = !bounded && self.historical_plan.is_none();
         // The checkpoint seed is consumed once, exactly as the ENTITIES-phase
         // build would consume it; without it that build reports the invariant.
@@ -1447,9 +1429,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
                 .nth(phase)
                 .copied()
                 .ok_or_else(invariant)?;
-            if (self.clean_close_fast || phase >= source_validation::FIRST_PHASE)
-                && configured_count == 0
-            {
+            if phase >= source_validation::FIRST_PHASE && configured_count == 0 {
                 let cursors = self.structural_cursors.as_mut().ok_or_else(invariant)?;
                 cursors.meta = None;
                 cursors.bytes = None;

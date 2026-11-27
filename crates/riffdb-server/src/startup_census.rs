@@ -161,41 +161,27 @@ static COLUMNAR_POPULATION_PASSES: AtomicU64 = AtomicU64::new(0);
 /// Peak bytes held by the startup evidence session's recovery-owned
 /// structures (ADR-0182 Decision 5; the dirty path's ceiling is 64 MiB).
 static RECOVERY_OWNED_BYTES: AtomicU64 = AtomicU64::new(0);
-static CLEAN_CERTIFICATE_MODE: AtomicBool = AtomicBool::new(false);
 static BOUNDED_POPULATION_WALK: AtomicBool = AtomicBool::new(false);
 
-/// Records the closed startup mode selected by storage evidence.
-pub(crate) fn record_mode(clean_certificate: bool) {
-    CLEAN_CERTIFICATE_MODE.store(clean_certificate, Ordering::Relaxed);
-}
+/// The closed startup mode. No startup of this release reuses a clean-close
+/// certificate (ADR-0399), so every startup validates: completely, or by the
+/// ADR-0182 bounded dirty path, which the walk class distinguishes.
+const STARTUP_MODE: &str = "complete_validation";
 
-/// Records that this startup excluded the population walk by a bounded
-/// selector: the verified clean certificate OR the ADR-0182 bounded dirty
-/// path (journal-suffix replay plus bounded-root validation).
+/// Records that this startup excluded the population walk by the ADR-0182
+/// bounded dirty path (journal-suffix replay plus bounded-root validation).
 pub(crate) fn record_bounded_population_walk(bounded: bool) {
     BOUNDED_POPULATION_WALK.store(bounded, Ordering::Relaxed);
 }
 
-const fn startup_mode_label(clean_certificate: bool) -> &'static str {
-    if clean_certificate {
-        "clean_certificate"
-    } else {
-        "complete_validation"
-    }
-}
-
-const fn population_walk_label(
-    clean_certificate: bool,
-    transient_commit_rows: u64,
-) -> &'static str {
+const fn population_walk_label(bounded: bool, transient_commit_rows: u64) -> &'static str {
     // `none` is a proof classification, not an inference from one zero counter:
-    // only a bounded startup selector (the verified clean certificate or the
-    // ADR-0182 bounded dirty path) excludes the complete evidence plan, and
-    // the independent transient counter excludes a derived COMMITS rebuild.
-    // Every other state reports the conservative closed value. The bounded
-    // dirty path reports mode=complete_validation with walk=none: the mode
-    // names the path, the walk class names the proof.
-    if clean_certificate && transient_commit_rows == 0 {
+    // only the ADR-0182 bounded dirty path excludes the complete evidence
+    // plan, and the independent transient counter excludes a derived COMMITS
+    // rebuild. Every other state reports the conservative closed value. The
+    // bounded dirty path reports mode=complete_validation with walk=none: the
+    // mode names the path, the walk class names the proof.
+    if bounded && transient_commit_rows == 0 {
         "none"
     } else {
         "observed"
@@ -279,9 +265,7 @@ pub(crate) fn format_v1_line() -> String {
     refresh_transient_index_census();
     let mut line = String::from("riffdb-startup-stages-v1");
     line.push_str("\tmode=");
-    line.push_str(startup_mode_label(
-        CLEAN_CERTIFICATE_MODE.load(Ordering::Relaxed),
-    ));
+    line.push_str(STARTUP_MODE);
     for stage in StartupStage::ALL {
         line.push('\t');
         line.push_str(stage.as_str());
@@ -296,8 +280,7 @@ pub(crate) fn format_v1_line() -> String {
     line.push_str(&TRANSIENT_REBUILDS.load(Ordering::Relaxed).to_string());
     line.push_str("\tpopulation_table_walk=");
     line.push_str(population_walk_label(
-        CLEAN_CERTIFICATE_MODE.load(Ordering::Relaxed)
-            || BOUNDED_POPULATION_WALK.load(Ordering::Relaxed),
+        BOUNDED_POPULATION_WALK.load(Ordering::Relaxed),
         TRANSIENT_COMMIT_ROWS.load(Ordering::Relaxed),
     ));
     line.push_str("\trecovery_owned_bytes=");
@@ -313,7 +296,7 @@ pub(crate) fn format_v1_line() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{StartupStage, format_v1_line, population_walk_label, startup_mode_label};
+    use super::{StartupStage, format_v1_line, population_walk_label};
 
     #[test]
     fn stage_indices_are_unique_and_dense() {
@@ -330,12 +313,7 @@ mod tests {
     fn every_stage_appears_in_the_rendered_line() {
         let line = format_v1_line();
         assert!(line.starts_with("riffdb-startup-stages-v1\t"));
-        assert_eq!(startup_mode_label(false), "complete_validation");
-        assert_eq!(startup_mode_label(true), "clean_certificate");
-        assert!(
-            line.contains("\tmode=complete_validation")
-                || line.contains("\tmode=clean_certificate")
-        );
+        assert!(line.contains("\tmode=complete_validation"));
         for stage in StartupStage::ALL {
             assert!(
                 line.contains(&format!("\t{}=", stage.as_str())),

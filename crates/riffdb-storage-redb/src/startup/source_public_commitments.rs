@@ -61,10 +61,7 @@ impl<O: EvidenceScanReadOwnerV1> EvidenceScanCoreV1<O> {
         &mut self,
         position: u64,
     ) -> Result<Option<StructuralFinding>, StorageError> {
-        if self.clean_close_fast
-            || self.bounded_dirty_startup
-            || self.source_component_start == self.structural_total
-        {
+        if self.bounded_dirty_startup || self.source_component_start == self.structural_total {
             return Err(invariant());
         }
         let relative = position

@@ -99,10 +99,11 @@ fn v3_startup_streams_retained_history_only_after_the_bounded_clean_return() {
         .split_once("impl StructuralEvidenceSession")
         .unwrap()
         .0;
-    // Both bounded returns (the clean certificate and the ADR-0182 bounded
-    // dirty path) precede the complete retained-history walk, and the full
-    // session's retention validation follows it. The bounded dirty branch
-    // re-validates the retention bindings itself before its own return.
+    // The one bounded return (the ADR-0182 bounded dirty path; no startup
+    // reuses a clean certificate, ADR-0399) precedes the complete
+    // retained-history walk, and the full session's retention validation
+    // follows it. The bounded dirty branch re-validates the retention
+    // bindings itself before its own return.
     let bounded = begin
         .rfind("return Ok(RedbStructuralEvidenceSession")
         .unwrap();
@@ -110,7 +111,7 @@ fn v3_startup_streams_retained_history_only_after_the_bounded_clean_return() {
         begin
             .matches("return Ok(RedbStructuralEvidenceSession")
             .count(),
-        2
+        1
     );
     let full = begin
         .find("validate_retained_history(transaction)")
@@ -245,8 +246,8 @@ fn v3_lifecycle_receipts_use_the_existing_final_transaction_without_recursive_ro
     assert!(helper.contains("ChangelogAttributionV3::CleanClose"));
     assert!(helper.contains("ChangelogAttributionV3::DirtyActivation"));
     assert!(helper.contains("Vec::new()"));
-    assert!(helper.contains("read_checkpoint_roots(transaction)"));
-    assert!(helper.contains("expected_allocator().allocate_one()"));
+    assert!(helper.contains("read_checkpoint_roots_for_write(transaction)"));
+    assert!(helper.contains(".allocate_one()"));
     let store = without_whitespace(&production_source(crate_root().join("src/store.rs")));
     let dirty = store
         .split_once("pub(crate)fnadvance_dirty_lifecycle_before_activation(")

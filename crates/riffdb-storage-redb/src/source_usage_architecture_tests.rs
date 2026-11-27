@@ -618,16 +618,21 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["fd91a091d44a2ed0aab94b0675ea6f213a171331c2a92c996284afcf928905e8"],
     ),
     (
+        // Renewed for WP-978 (ADR-0399): the test's file lost the removed
+        // catalog-V1 activation test; its own body and writer are unchanged.
         "startup_v3_tests.rs",
         "follower_uses_existing_structural_and_catalog_validators_without_local_receipts",
         1,
-        &["4f6b7ab7e023255d6fdb125e77b2bbadf8c5ff1e4119e796f94eebe489f504b5"],
+        &["883897d75af0553d675d1b8fc08c64c3524fb58a3e0c9a87ee6783f323119740"],
     ),
     (
+        // Renewed for WP-978 (ADR-0399): the verified-CLEAN predecessor
+        // argument is gone with the clean-close fast startup; the DIRTY
+        // successor write and its Source absence argument are unchanged.
         "store.rs",
         "advance_dirty_lifecycle_before_activation",
         1,
-        &["7237beabf1a040311850893897f5bf7b2626b70d23689aca09cad3104111722a"],
+        &["2a114197b70f9d981059cf788ef13a2ce2199fe6b2ca015fd44c3811b0d9507c"],
     ),
     (
         "store.rs",
@@ -672,10 +677,12 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["4000449dd2f9f1253e080c49d857bbf78399c5f9196e65127cfe55f9c961c395"],
     ),
     (
+        // Renewed for WP-978 (ADR-0399): only the removed verified-CLEAN
+        // argument left its lifecycle calls.
         "store_changelog_lifecycle_tests.rs",
         "follower_restart_lifecycle_must_preserve_the_exact_upstream_successor",
         1,
-        &["7fddc8ab0c1351113148827fbcb7055ba9c28db1ff55b7a080d0a070bc79704a"],
+        &["f363333e8c3f073265cf0083da7d050a5898581f8b2c18f57e310332811b59fb"],
     ),
     (
         "store_graceful_close.rs",
@@ -751,8 +758,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "e1b18a34c5c0475ddbcfbc05127abca37b639929adfdc3570b7a8cc20ecc637a",
     ),
     (
+        // Renewed for WP-978 (ADR-0399): the DIRTY lifecycle call lost its
+        // verified-CLEAN argument; no table recipe changed.
         "startup_v3_activation.rs",
-        "ed58bd97d834feae0fe1ea7018285a2d06b5588f76616517f3cb1b3a1e4f69e7",
+        "7ced80c04f18c37e8b2a0558986acfe363c5c9310047ebf0b457fa1f59cb3a38",
     ),
     (
         // Renewed for `RedbWriteAccess::require_catalog_v3_saga_rows`
@@ -761,8 +770,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // admission (WP-969), which adds no durable write. Renewed for WP-998
         // (ADR-0399): every open-time registry migration writer is deleted and
         // `ensure_current_storage_format` now only reads and refuses.
+        // Renewed for WP-978 (ADR-0399): the clean-close fast startup's
+        // certificate verifier is reduced to a read-only record
+        // classification, and the DIRTY lifecycle writer lost its
+        // verified-CLEAN argument; no table recipe changed.
         "store.rs",
-        "77e182f4cb21fae501299afa559f7ec52b9539f1d7d286c55868cb1c4fb3f72e",
+        "b73c4e7522909a589fc92a7965e2ca7f25de703320d9024466c7f6a58225b4f4",
     ),
     (
         "store/initialization.rs",
