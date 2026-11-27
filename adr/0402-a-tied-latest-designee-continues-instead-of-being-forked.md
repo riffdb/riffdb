@@ -1,11 +1,11 @@
 ---
 adr: "0402"
 title: A Tied Latest Designee Continues Instead Of Being Forked
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-27
-accepted: null
-acceptance: null
+accepted: 2026-11-27
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 0a5c59f81'
 requires: [ADR-0387]
 amends:
   - ADR-0387 decision 6(c) and annex 4.2, by permitting one transfer to the latest designee when its report ties the leader's at the top of the ranking, so that it can designate itself by `Continue`. Every other ranking, lineage, transfer and fork rule stands.
