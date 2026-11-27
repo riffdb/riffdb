@@ -20,10 +20,6 @@ obligations:
     package: WP-825
     proof: journaled_source_reclamation_crashes_preserve_atomic_floor_and_receipt
     says: Process kills before acknowledgement, after durable append and during checkpoint materialization preserve acknowledged work, the exact source floor and receipt, and recover without process-local certificates.
-  - id: OBL-0278-3
-    package: WP-825
-    proof: source_reclamation_writer_upgrade_refuses_predecessor_before_mutation
-    says: Exact backup-bound writer-3 to writer-4 upgrades retain old fixtures and acknowledged data, and old binaries refuse the successor before engine open or replay.
 review_triggers:
   - A cut omits current fencing, complete source validation, exact preimages or independent checkpoint licensing.
   - Journaled reclamation exceeds row, byte, proof, pin, allocation or writer-rest bounds, or adds writer priority.

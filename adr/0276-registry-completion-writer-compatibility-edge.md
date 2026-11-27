@@ -11,11 +11,7 @@ amends: [ADR-0275 compatibility transition, ADR-0263 Amendment 5 release graph]
 supersedes: []
 requirements: [AFC-001, AFC-002, REC-005, REC-006, REC-007, STO-032, END-008]
 packages: [WP-825]
-obligations:
-  - id: OBL-0276-1
-    package: WP-825
-    proof: registry_completion_writer_upgrade_preserves_predecessor_and_refuses_old_binary
-    says: Exact predecessor markers require the existing backup-bound offline upgrade; unsupported combinations refuse before mutation and successor markers refuse older binaries.
+obligations: []
 review_triggers:
   - A predecessor marker is accepted without its exact registry and compatibility corpus, or source-free preflight is bypassed.
   - Ordinary startup silently upgrades an old marker, the format epoch changes, or backup, free-space, receipt or retry requirements weaken.

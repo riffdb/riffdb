@@ -4,7 +4,6 @@
 - **Obligations (WP-758):**
   - `OBL-0039-1` Source: `83b5de716e8dda5ae79b2f854c1594c1afe6dca9262743bfbabe07d5ea4aacd5`. Proof: `one_maximum_valid_row_and_replacement_fit_the_migration_page_bound`.
   - `OBL-0039-2` Source: `7f8639b9289fa53b0d79d83a4b237d7977a89754fd33b5bdab3709cd3462b194`. Proof: `service_comparison_matches_the_shared_semantic_oracle`, `service_comparison_preflight_proves_replay_mismatch_and_shared_authorization`.
-  - `OBL-0039-3` Source: `d8155e3692467a96eb879b069a1ce14ac67f5c54760891f112b3b5d2807faf16`. Proof: `migration_evidence_and_cursor_retain_neutral_bounds_and_identity`, `skipped_repeated_reordered_cross_session_and_truncated_streams_fail_closed`, `redb_driver_rejects_a_port_from_another_migration_session`, `crossed_catalog_and_storage_startup_outcomes_fail_closed`, `startup_migration_port_exposes_identity_but_no_catalog_authority`.
   - `OBL-0039-4` Source: `8986cc3924eac55e745365b3c1532d38c98464a8da74093095fb3dc14c91456a`. Proof: `service_comparison_matches_the_shared_semantic_oracle`, `service_comparison_preflight_proves_replay_mismatch_and_shared_authorization`.
 
 - **Struck obligations (WP-758):**
@@ -14,6 +13,7 @@
   - Source: `1a1732528bb9f61f08ca47bd7adf2c252f95f70ef8d51de3265647e61492e27b`. Reason: The extractor joined package cross-references to a decision-deadline or adjacent section; this is record-navigation or acceptance-order text, not an unimplemented obligation.
   - Source: `7f05cee9dee8703d2dabe4d5ef304c89b1c66278ad27f613cd4c7cae36c4602b`. Reason: Historical prerequisite or allocation checkpoint for an already implemented package; the original ordering instruction remains in the decision history and is not unfinished implementation work. Current identity and scope rules remain mandatory.
   - Source: `d7bce30af0eba3ca916e0dfa4395093e8f52b40138f27dc0b0606ec894eb4187`. Reason: Historical prerequisite or allocation checkpoint for an already implemented package; the original ordering instruction remains in the decision history and is not unfinished implementation work. Current identity and scope rules remain mandatory.
+  - Source: `d8155e3692467a96eb879b069a1ce14ac67f5c54760891f112b3b5d2807faf16`. Reason: Withdrawn by ADR-0400: open-time index migration removed by ADR-0399.
 
 - **Direction approved:** 2026-07-22
 - **Exact text accepted:** 2026-07-22

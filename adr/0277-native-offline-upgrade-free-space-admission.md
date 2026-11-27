@@ -11,11 +11,7 @@ amends: []
 supersedes: []
 requirements: [AFC-001, AFC-002, REC-001, STO-032, END-008]
 packages: [WP-825]
-obligations:
-  - id: OBL-0277-1
-    package: WP-825
-    proof: offline_format_upgrade_refuses_insufficient_space_before_any_mutation
-    says: Initial and resumed upgrades enforce the declared free-space floor with checked bounded source accounting and typed refusal before engine, receipt, journal or marker mutation.
+obligations: []
 review_triggers:
   - The exact rustix pin, default-feature posture, fs/std feature set or dependency graph changes.
   - Space refusal becomes advisory, gains an override, follows ambiguous source inventory, or stops covering retry.

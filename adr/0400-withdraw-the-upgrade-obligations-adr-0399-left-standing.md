@@ -1,11 +1,11 @@
 ---
 adr: "0400"
 title: Withdraw The Upgrade Obligations ADR-0399 Left Standing
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-26
-accepted: null
-acceptance: null
+accepted: 2026-11-27
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at dfbcd7c55'
 requires: [ADR-0399]
 amends:
   - ADR-0039 by withdrawing OBL-0039-3 (the startup-only migration port and its session binding), whose subject, the open-time V1-to-V2 index migration, no longer exists.
@@ -15,6 +15,8 @@ amends:
 supersedes: []
 requirements: []
 packages: [WP-998]
+struck_obligations:
+  d6baeb5d8815ae8f2ec6fc4d70d7fb1d0994673c1354f39f819abb8ce542736b: Context sentence citing ADR-0376 f68, which ADR-0376 owns and WP-998 proves; not an obligation of this record.
 obligations: []
 review_triggers:
   - A withdrawn obligation's subject (open-time index migration or an offline writer upgrade) is reintroduced before 1.0.0.
