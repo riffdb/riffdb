@@ -17,6 +17,7 @@ default = []
 test-fixtures = [
     "riffdb-commit/test-fixtures",
     "riffdb-policy/test-fixtures",
+    "riffdb-replication/test-fixtures",
     "riffdb-storage-redb/test-fixtures",
     "riffdb-service/test-fixtures",
 ]

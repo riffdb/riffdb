@@ -89,6 +89,15 @@ impl BootstrapReceiverJobs {
         if let Some(manifest) = expected {
             match validate_manifest(&request, manifest) {
                 Ok(()) => {
+                    // A resumed transfer names the epoch of the state it
+                    // installs, which a step may have raised (ADR-0403
+                    // decision 6).
+                    request.leadership_epoch = manifest
+                        .fence()
+                        .history()
+                        .lineage()
+                        .leadership_epoch()
+                        .get();
                     request.phase = ReplicationPhase::Bootstrap {
                         hold_id: *manifest.fence().hold_id().as_bytes(),
                         resume_manifest: manifest.encode().map_err(|_| corrupt())?,
@@ -246,7 +255,15 @@ pub(super) fn validate_manifest(
     {
         return Err(Failure::Source(R::ForeignLineage));
     }
-    if history.lineage().leadership_epoch() != lineage.leadership_epoch() {
+    // A bootstrap installs the source's current state, at an epoch a
+    // continued designation stepped to since this receiver's lineage was
+    // configured, never below that lineage or this member's vote (ADR-0403
+    // decision 6, as Raft's InstallSnapshot carries its term).
+    let epoch = history.lineage().leadership_epoch();
+    if epoch < lineage.leadership_epoch()
+        || crate::control_plane_host::vote_cell()
+            .is_some_and(|vote| !vote.admits_frame_epoch(epoch))
+    {
         return Err(Failure::Source(R::StaleEpoch));
     }
     if history.lineage().catalog_digest() != lineage.catalog_digest() {

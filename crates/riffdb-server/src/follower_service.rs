@@ -292,6 +292,7 @@ impl RunningFollowerService {
                 &lifecycle,
                 policy.clone(),
                 Arc::new(move || reads.latest().ok().map(|view| view.history())),
+                None,
             );
         }
         if let Some(controller) = promotion {

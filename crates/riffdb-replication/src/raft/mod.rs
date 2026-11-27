@@ -563,6 +563,28 @@ impl Binding {
         self.attempts.subscribe()
     }
 
+    /// Whether, on the leader, every member of the effective membership,
+    /// learners included, holds the leader's whole log.
+    #[cfg(feature = "test-fixtures")]
+    pub(crate) fn members_caught_up(&self) -> bool {
+        let Ok(metrics) = self.leader_metrics() else {
+            return false;
+        };
+        let replicated = metrics.replication.clone().unwrap_or_default();
+        metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .all(|(node, _)| {
+                *node == self.me
+                    || replicated
+                        .get(node)
+                        .and_then(|matched| matched.as_ref())
+                        .map(|matched| matched.index)
+                        == metrics.last_log_index
+            })
+    }
+
     /// Appends a replication policy entry on the leader, unchecked: the
     /// audited `cluster policy` surface and its K range check are WP-984's.
     #[cfg(feature = "test-fixtures")]

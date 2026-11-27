@@ -62,7 +62,7 @@ impl PublishedReplicationSource {
         } else {
             let manifest = Manifest::decode(resume_manifest).map_err(|_| invalid())?;
             if manifest.fence().hold_id() != id
-                || manifest.fence().history().lineage() != lineage
+                || !lineage.continues_into(manifest.fence().history().lineage())
                 || *after_page > manifest.page_count()
             {
                 return Err(invalid());
@@ -97,8 +97,12 @@ impl PublishedReplicationSource {
         while !build.advance().await.map_err(storage_failure)? {}
         let mut held = build.finish().await.map_err(storage_failure)?;
         let manifest = held.manifest().await.map_err(storage_failure)?;
+        // A bootstrap installs the source's current state, including an epoch
+        // its continued designation stepped to since the receiver's lineage
+        // was configured (ADR-0403 decision 6): the receiver's lineage must
+        // continue into the artifact's.
         if expected.is_some_and(|expected| expected != manifest)
-            || manifest.fence().history().lineage() != lineage
+            || !lineage.continues_into(manifest.fence().history().lineage())
             || *after_page > manifest.page_count()
         {
             return Err(invalid());

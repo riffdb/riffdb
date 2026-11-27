@@ -11,6 +11,10 @@ use riffdb_storage_api::{ChangelogFrameV3, MAX_CHANGELOG_FRAME_BYTES, MAX_STAGED
 use riffdb_storage_redb::RedbBootstrapReceiverRepository;
 use riffdb_types::DualFrontier;
 
+/// Backoff bounds while a follower's source is unavailable at start.
+const OPEN_RETRY_INITIAL: Duration = Duration::from_millis(100);
+const OPEN_RETRY_MAXIMUM: Duration = Duration::from_secs(2);
+
 /// A follower generation belongs to the same per-database daemon owner as a source.
 /// Transport admission closes before this value drains the applier and readers.
 pub(super) struct RunningFollowerGeneration {
@@ -140,47 +144,77 @@ async fn start_inner(
             .await
             .map_err(DaemonError::Replication)?
     };
-    let root = database.replication_receiver_root();
-    let repository =
-        tokio::task::spawn_blocking(move || RedbBootstrapReceiverRepository::open(&root))
-            .await
-            .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
-            .map_err(|error| DaemonError::Replication(storage(error)))?;
-    let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
     let store_instance = bootstrap_store_instance(database).map_err(DaemonError::Replication)?;
-    let opening = open_managed_with_maintenance(
-        &jobs,
-        repository,
-        peer.as_ref(),
-        database.database_path().to_path_buf(),
-        inputs,
-        source,
-        Some(&maintenance_storage),
-        store_instance,
-    );
-    let opened = if let Some(sig) = signal {
-        tokio::select! {
-            biased;
-            result = sig.received() => result.map(|()| None).map_err(DaemonError::ShutdownSignal),
-            result = opening => result.map(Some).map_err(DaemonError::Replication),
-        }
-    } else {
-        opening.await.map(Some).map_err(DaemonError::Replication)
-    };
-    let mut receiver = match opened {
-        Ok(Some(receiver)) => receiver,
-        Ok(None) => {
-            jobs.drain()
+    // A source that is unavailable for now, such as a primary whose control
+    // plane has not yet designated it and so refuses every write, including
+    // the stream's own audit, is retried at a bounded backoff until it serves
+    // or the process is told to stop. Every other refusal ends the start.
+    let mut retry = OPEN_RETRY_INITIAL;
+    let mut receiver = loop {
+        let root = database.replication_receiver_root();
+        let repository =
+            tokio::task::spawn_blocking(move || RedbBootstrapReceiverRepository::open(&root))
                 .await
+                .map_err(|_| DaemonError::Replication(ReplicationFailure::Unavailable))?
                 .map_err(|error| DaemonError::Replication(storage(error)))?;
-            return Ok(None);
+        let jobs = BootstrapReceiverJobs::from_repository(repository.clone());
+        let opening = open_managed_with_maintenance(
+            &jobs,
+            repository,
+            peer.as_ref(),
+            database.database_path().to_path_buf(),
+            inputs.clone(),
+            source,
+            Some(&maintenance_storage),
+            store_instance,
+        );
+        let opened = if let Some(sig) = signal.as_deref_mut() {
+            tokio::select! {
+                biased;
+                result = sig.received() => result.map(|()| None).map_err(DaemonError::ShutdownSignal),
+                result = opening => result.map(Some).map_err(DaemonError::Replication),
+            }
+        } else {
+            opening.await.map(Some).map_err(DaemonError::Replication)
+        };
+        match opened {
+            Ok(Some(receiver)) => break receiver,
+            Ok(None) => {
+                jobs.drain()
+                    .await
+                    .map_err(|error| DaemonError::Replication(storage(error)))?;
+                return Ok(None);
+            }
+            Err(error) => {
+                jobs.drain()
+                    .await
+                    .map_err(|error| DaemonError::Replication(storage(error)))?;
+                if !matches!(
+                    error,
+                    DaemonError::Replication(
+                        ReplicationFailure::Unavailable
+                            | ReplicationFailure::Source(
+                                riffdb_service::ReplicationStreamErrorV3::Unavailable
+                            )
+                    )
+                ) {
+                    return Err(error);
+                }
+            }
         }
-        Err(error) => {
-            jobs.drain()
-                .await
-                .map_err(|error| DaemonError::Replication(storage(error)))?;
-            return Err(error);
+        if let Some(sig) = signal.as_deref_mut() {
+            tokio::select! {
+                biased;
+                result = sig.received() => {
+                    result.map_err(DaemonError::ShutdownSignal)?;
+                    return Ok(None);
+                }
+                () = tokio::time::sleep(retry) => {}
+            }
+        } else {
+            tokio::time::sleep(retry).await;
         }
+        retry = retry.saturating_mul(2).min(OPEN_RETRY_MAXIMUM);
     };
     receiver.set_control_vote(crate::control_plane_host::vote_cell());
     let prepared = receiver.prepare_service().await;

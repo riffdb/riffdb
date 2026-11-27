@@ -454,7 +454,6 @@ impl ProductionGraphBuilder {
         // This actual engine owner has no SharedRedb/worker backreference.
         let archive_engine_custody = operational_ports.archive_job_engine_custody_v1();
         let replication_observations = replication_publications.clone();
-        let control_publications = replication_publications.clone();
         let replication_source = replication_publications
             .map(|publications| {
                 let repository = operational_ports
@@ -772,6 +771,32 @@ impl ProductionGraphBuilder {
                 .ok()
                 .map(|progress| progress.history().lineage().leadership_epoch()),
         );
+        // Bound at the writer before any executor is handed out: every
+        // mutation of every caller is admitted there (ADR-0387 decision 5).
+        if let Some(admission) = &control_admission {
+            let _first = coordinator.bind_control_admission(Arc::clone(admission));
+        }
+        // The epoch step of this node's own `Continue` designation, written
+        // through the coordinator and then admitted (ADR-0403 decision 3).
+        let control_stepper = control_admission.clone().map(|admission| {
+            let executor = coordinator.control_plane_executor();
+            let stepper: crate::control_plane_host::EpochStepper = Arc::new(move |request| {
+                let executor = executor.clone();
+                let admission = Arc::clone(&admission);
+                Box::pin(async move {
+                    let receipt = executor
+                        .reserve_capacity()
+                        .await
+                        .ok()?
+                        .submit_epoch_step(request, Arc::clone(&admission))
+                        .ok()?;
+                    let epoch = receipt.completion().await.ok()?.stepped_epoch()?;
+                    admission.set_data_epoch(epoch);
+                    Some(epoch)
+                })
+            });
+            stepper
+        });
         let replication_source = replication_source
             .map(|source| source.with_coordinator(coordinator.control_plane_executor()));
         let empty_projection_registry = ProjectionSchemaRegistry::new(Vec::new())
@@ -1214,15 +1239,20 @@ impl ProductionGraphBuilder {
             );
             return Err(ProductionGraphBuildError::Activation { source, cleanup });
         }
-        // The control plane reports the newest published durable history.
+        // The control plane reports the store's durable history itself: a
+        // designation's anchor must be the tail its epoch step succeeds,
+        // which a publication can trail (ADR-0403 decision 3).
+        let control_reads = storage.shared_read_ports();
         crate::control_plane_host::attach(
             &lifecycle,
             control_policy,
             Arc::new(move || {
-                let mut publications = control_publications.clone()?;
-                let snapshot = publications.latest().ok()??;
-                Some(snapshot.replication_source_progress_v3().ok()?.history())
+                control_reads
+                    .observe_replication_source_progress_v3()
+                    .ok()
+                    .map(|progress| progress.history())
             }),
+            control_stepper,
         );
         let lifecycle_for_hosted: Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute> = lifecycle.clone();
         let hosted_service: Arc<dyn ApplicationService> =

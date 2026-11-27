@@ -311,6 +311,35 @@ fn expect_line(process: &ChildProcessController, wanted: &str, deadline: Instant
     }
 }
 
+/// Waits until `seed` forms its group of `voters` and its control plane has
+/// designated it. A primary under a control plane admits writes only once
+/// designated, and a `Continue` designation only once its store stepped to
+/// the designated epoch. Returns whether the designation came first.
+fn expect_formed_and_designated(
+    seed: &ChildProcessController,
+    voters: usize,
+    deadline: Instant,
+) -> bool {
+    let formed_line = format!("{OBSERVED}\tformed\t{voters}");
+    let (mut formed, mut designated, mut first) = (false, false, false);
+    while !(formed && designated) {
+        let line = expect_line(seed, OBSERVED, deadline);
+        assert!(
+            !line.ends_with("\tfailed") && !line.ends_with("\tform-failed"),
+            "{line}"
+        );
+        if line == formed_line {
+            formed = true;
+        } else if line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+            && line.ends_with("\tDesignated")
+        {
+            first |= !formed;
+            designated = true;
+        }
+    }
+    first
+}
+
 /// Whether `process` printed a line starting with `wanted` within `slice`.
 fn printed_within(process: &ChildProcessController, wanted: &str, slice: Duration) -> bool {
     match process.wait_for_readiness("riffdb", slice) {
@@ -1072,19 +1101,34 @@ async fn await_quorum_acknowledged_write(
     application: &riffdb_client_rust::CallMetadata,
     deadline: Instant,
 ) {
+    await_quorum_acknowledged_probe(fixture, application, 0x5a, deadline).await;
+}
+
+/// As `await_quorum_acknowledged_write`, with a fresh write per `probe`.
+async fn await_quorum_acknowledged_probe(
+    fixture: &Fixture,
+    application: &riffdb_client_rust::CallMetadata,
+    probe: u8,
+    deadline: Instant,
+) {
     use riffdb_ticketdesk::*;
     let mut client = TicketDeskClient::new(
         fixture.application_client().await,
         application.clone(),
         riffdb_client_rust::AttemptBudget::new(2).unwrap(),
     );
-    let organization_id = riffdb_app_baseline_core::format_uuid([0x5a; 16]);
+    let organization_id = riffdb_app_baseline_core::format_uuid([probe; 16]);
+    let idempotency_key = if probe == 0x5a {
+        "acknowledgement-probe".to_owned()
+    } else {
+        format!("acknowledgement-probe-{probe:02x}")
+    };
     loop {
         let attempt = client
             .create_organization(CreateOrganizationInput {
                 name: "acknowledgement probe".into(),
                 organization_id: organization_id.clone(),
-                idempotency_key: "acknowledgement-probe".into(),
+                idempotency_key: idempotency_key.clone(),
             })
             .await;
         match attempt {
@@ -1105,12 +1149,18 @@ async fn await_quorum_acknowledged_write(
                                 riffdb_errors::PublicErrorKind::OutcomeUnknown
                                     | riffdb_errors::PublicErrorKind::StorageUnavailable
                             )
+                        ) || matches!(
+                            client.application_error().map(|error| error.code()),
+                            Some(
+                                riffdb_errors::ApplicationErrorCode::OutcomeUnknown
+                                    | riffdb_errors::ApplicationErrorCode::StorageUnavailable
+                            )
                         )
                 ),
                 "unexpected probe failure: {error:?}"
             ),
         }
-        assert!(Instant::now() < deadline, "the voter never acknowledged");
+        assert!(Instant::now() < deadline, "the write was never released");
     }
 }
 
@@ -1290,8 +1340,12 @@ async fn operational_health_counts_degraded_registrations_over_the_configured_vo
         .unwrap(),
     )
     .unwrap();
-    expect_line(&seed, &format!("{OBSERVED}\tformed\t2"), deadline);
+    expect_formed_and_designated(&seed, 2, deadline);
     expect_line(&follower, &format!("{OBSERVED}\tmember\t2"), deadline);
+    // The seed's designation stepped its epoch after the voter last
+    // acknowledged; a write released under the quorum of one proves the voter
+    // acknowledged the stepped tail before these reads.
+    await_quorum_acknowledged_probe(&fixture, &application, 0x5b, deadline).await;
 
     let mut client = fixture.client("primary").await;
     let (component, registered) = replication_health_and_statistics(&mut client, &admin).await;
@@ -1333,6 +1387,136 @@ async fn operational_health_counts_degraded_registrations_over_the_configured_vo
     drop(client);
     stop(&mut follower);
     stop(&mut seed);
+}
+
+/// ADR-0403 decisions 3 and 5: a fresh cluster's seed, the only voter,
+/// designates itself `Continue` at the epoch base plus its first term, steps
+/// its store to that epoch with one receipt at the designation's anchor, and
+/// only then admits a write, which commits at that epoch.
+// req: CPC-027
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_init_admits_the_first_write_at_base_plus_one() {
+    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let port = fixture.reserve_port();
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    // The control plane's peers authenticate with the replication credential.
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    workload::deploy(&mut client, &admin).await;
+    let application = riffdb_client_rust::CallMetadata::authenticated(
+        riffdb_client_rust::BearerCredential::new(
+            &workload::authority_token_with_seed(&mut client, &admin, 42).await,
+        )
+        .unwrap(),
+    );
+    drop(client);
+    stop(&mut primary);
+
+    let database = hex(lineage.database_id().as_bytes());
+    let members = format!("1@https://127.0.0.1:{}", port.port());
+    let mut seed = spawn(
+        &fixture,
+        &certificates,
+        &certificates.nodes[0],
+        "primary",
+        1,
+        port.port(),
+        None,
+        Some((database.as_str(), members.as_str())),
+        None,
+    );
+    expect_line(&seed, &format!("{OBSERVED}\tformed\t1"), deadline);
+    // Refused until the step: then admitted and committed.
+    await_quorum_acknowledged_write(&fixture, &application, deadline).await;
+    stop(&mut seed);
+
+    // The fixture's epoch base is 1 and a fresh group's first term is 1.
+    let stepped = open_primary(&fixture.database("primary"))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    assert_eq!(lineage.leadership_epoch().get(), 1);
+    assert_eq!(stepped.leadership_epoch().get(), 2, "base plus one");
+    assert!(
+        lineage.continues_into(stepped),
+        "the step keeps the incarnation"
+    );
+}
+
+/// A seed, its group's only voter, designates itself and admits writes before
+/// its group forms: its other member never starts, so formation never
+/// promotes it, yet the seed's first term designates the seed `Continue`,
+/// steps its store and releases a write (ADR-0403 decisions 3 and 4).
+// req: CPC-027
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seed_is_designated_and_admits_writes_before_its_group_forms() {
+    use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let ports = [fixture.reserve_port(), fixture.reserve_port()];
+    let deadline = Instant::now() + GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    workload::deploy(&mut client, &admin).await;
+    let application = riffdb_client_rust::CallMetadata::authenticated(
+        riffdb_client_rust::BearerCredential::new(
+            &workload::authority_token_with_seed(&mut client, &admin, 43).await,
+        )
+        .unwrap(),
+    );
+    drop(client);
+    stop(&mut primary);
+
+    let database = hex(lineage.database_id().as_bytes());
+    let members = format!(
+        "1@https://127.0.0.1:{},2@https://127.0.0.1:{}",
+        ports[0].port(),
+        ports[1].port()
+    );
+    let mut seed = spawn(
+        &fixture,
+        &certificates,
+        &certificates.nodes[0],
+        "primary",
+        1,
+        ports[0].port(),
+        None,
+        Some((database.as_str(), members.as_str())),
+        None,
+    );
+    loop {
+        let line = expect_line(&seed, OBSERVED, deadline);
+        assert!(
+            !line.starts_with(&format!("{OBSERVED}\tformed")),
+            "the group formed without its second member: {line}"
+        );
+        if line == format!("{OBSERVED}\tdesignation\t1\tDesignated") {
+            break;
+        }
+    }
+    await_quorum_acknowledged_probe(&fixture, &application, 0x5c, deadline).await;
+    stop(&mut seed);
+    let stepped = open_primary(&fixture.database("primary"))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    assert_eq!(
+        stepped.leadership_epoch().get(),
+        2,
+        "base plus the first term"
+    );
 }
 
 /// A deployment without a control plane has no control store, Raft task or

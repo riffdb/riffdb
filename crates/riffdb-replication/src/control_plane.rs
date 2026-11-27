@@ -419,6 +419,15 @@ impl ControlPlane {
         self.binding.designation_attempts()
     }
 
+    /// Whether, on the leader, every member, learners included, holds the
+    /// leader's whole log: a learner may then be promoted without stalling
+    /// the voters' quorum. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn members_caught_up(&self) -> bool {
+        self.binding.members_caught_up()
+    }
+
     /// Appends a replication policy on the leader, without the range checks
     /// of the audited `cluster policy` surface. Test-only.
     #[cfg(feature = "test-fixtures")]

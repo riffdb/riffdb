@@ -327,6 +327,17 @@ pub(crate) fn open_store(
 /// Reads the durable history a frontier report describes.
 pub(crate) type HistoryReader = Arc<dyn Fn() -> Option<ChangelogHistoryStateV3> + Send + Sync>;
 
+/// Writes one epoch step through the coordinator, with admission closed, and
+/// returns the store's lineage epoch when it reached the requested one
+/// (ADR-0403 decision 3). A primary's only; a follower has none.
+pub(crate) type EpochStepper = Arc<
+    dyn Fn(
+            riffdb_storage_api::EpochStepRequestV1,
+        ) -> Pin<Box<dyn Future<Output = Option<riffdb_types::LeadershipEpochV1>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Starts the configured control plane over the opened store and installs
 /// its endpoint into `lifecycle` once it runs. Without a configured plane
 /// this does nothing, and the endpoint keeps refusing as not ready.
@@ -334,6 +345,7 @@ pub(crate) fn attach(
     lifecycle: &Arc<ProductionLifecycleRoute>,
     policy: Arc<dyn CurrentPolicyPort>,
     history: HistoryReader,
+    stepper: Option<EpochStepper>,
 ) {
     let Some(settings) = SETTINGS.get() else {
         return;
@@ -346,7 +358,7 @@ pub(crate) fn attach(
     };
     let lifecycle = Arc::clone(lifecycle);
     runtime.spawn(async move {
-        let started = start(settings, store, &lifecycle, policy, history).await;
+        let started = start(settings, store, &lifecycle, policy, history, stepper).await;
         #[cfg(feature = "test-fixtures")]
         fixture::drive(&settings.driver, started).await;
         #[cfg(not(feature = "test-fixtures"))]
@@ -360,6 +372,7 @@ async fn start(
     lifecycle: &ProductionLifecycleRoute,
     policy: Arc<dyn CurrentPolicyPort>,
     history: HistoryReader,
+    stepper: Option<EpochStepper>,
 ) -> Option<Arc<ControlPlane>> {
     let transport = GrpcControlTransport::load(settings).await?;
     let tls = Arc::clone(&transport.tls);
@@ -387,7 +400,9 @@ async fn start(
             .await
             .ok()?,
     );
-    plane.attach_frontier_source(Arc::new(HistoryFrontier { history, vote }));
+    let frontier = Arc::new(HistoryFrontier { history, vote });
+    plane.attach_frontier_source(frontier.clone());
+    plane.start_designation(Arc::new(StoreDesignee { frontier, stepper }));
     *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
     lifecycle
         .install_control_plane(Arc::new(ControlPlaneEndpoint {
@@ -422,6 +437,53 @@ impl ControlFrontierSource for HistoryFrontier {
             history_incarnation: lineage.history_incarnation(),
             history_hash: tail.history_hash(),
             prepared_cutover: None,
+        })
+    }
+}
+
+/// The data plane the designation driver acts on (ADR-0387 decision 6,
+/// ADR-0403 decision 3).
+struct StoreDesignee {
+    frontier: Arc<HistoryFrontier>,
+    stepper: Option<EpochStepper>,
+}
+
+impl riffdb_replication::ControlDesignee for StoreDesignee {
+    /// The store's durable head. The follower receiver applies each frame it
+    /// receives before reporting it durable, so nothing it reported remains
+    /// to apply; a primary admits no write before its designation.
+    fn drain(&self) -> Pin<Box<dyn Future<Output = Option<ControlFrontierPosition>> + Send + '_>> {
+        Box::pin(async move { self.frontier.frontier() })
+    }
+
+    fn step(
+        &self,
+        cluster_id: ControlClusterIdV1,
+        designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let Some(stepper) = &self.stepper else {
+                return false;
+            };
+            let anchor = designation.anchor;
+            let Some(anchor_sequence) =
+                riffdb_storage_api::ChangelogTransactionSequence::new(anchor.transaction_sequence)
+            else {
+                return false;
+            };
+            let request = riffdb_storage_api::EpochStepRequestV1 {
+                to_epoch: designation.epoch,
+                history_incarnation: anchor.history_incarnation,
+                anchor_sequence,
+                anchor_hash: anchor.history_hash,
+                designation_digest: riffdb_storage_api::epoch_step_designation_digest_v1(
+                    cluster_id,
+                    designation.epoch,
+                    &anchor,
+                    &designation.reports_digest,
+                ),
+            };
+            stepper(request).await == Some(designation.epoch)
         })
     }
 }
@@ -837,11 +899,21 @@ pub(crate) mod fixture {
             .collect::<BTreeSet<_>>();
         let members = driver.members.iter().cloned().collect::<BTreeMap<_, _>>();
         let me = BTreeSet::from([plane.node_id()]);
-        for configurations in [
+        for (phase, configurations) in [
             vec![me.clone()],
             vec![me.clone(), ids.clone()],
             vec![ids.clone()],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Learners are promoted only once they hold the leader's log, as
+            // etcd's promote requires: a joint configuration naming voters
+            // that are not yet running would stall the quorum the lease and
+            // so every write depends on, and a new member's bootstrap is one.
+            if phase == 1 && !caught_up(plane).await {
+                return false;
+            }
             let Ok(proposed) = ControlMembershipV1::new(configurations, members.clone()) else {
                 return false;
             };
@@ -852,6 +924,30 @@ pub(crate) mod fixture {
         true
     }
 
+    /// Waits, bounded, until every learner holds the leader's log. False
+    /// when it never does or this node stops leading.
+    async fn caught_up(plane: &ControlPlane) -> bool {
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        for _ in 0..12_000 {
+            if !plane.is_leader() {
+                return false;
+            }
+            if plane.members_caught_up() {
+                return true;
+            }
+            tick.tick().await;
+        }
+        false
+    }
+
+    /// Aborts its task when the drive ends.
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
     pub(crate) async fn drive(driver: &Driver, plane: Option<Arc<ControlPlane>>) {
         let observe = driver.observe;
         let Some(plane) = plane else {
@@ -860,6 +956,18 @@ pub(crate) mod fixture {
         };
         let id = plane.node_id().get();
         observe(&format!("{PREFIX}\tstarted\t{id}"));
+        // Each designation attempt's outcome, as the driver records it, also
+        // while formation waits for its learners.
+        let mut attempts = plane.designation_attempts();
+        let attempts = tokio::spawn(async move {
+            while attempts.changed().await.is_ok() {
+                let attempt = *attempts.borrow_and_update();
+                if let Some((term, attempt)) = attempt {
+                    observe(&format!("{PREFIX}\tdesignation\t{term}\t{attempt:?}"));
+                }
+            }
+        });
+        let _attempts = AbortOnDrop(attempts);
         let mut formed = driver.members.is_empty();
         let mut leading = false;
         let mut joining = true;
