@@ -170,7 +170,6 @@ fn follower_handle_refuses_source_state_and_never_exposes_source_activation() {
     assert_eq!(follower.0.shared.durable_commit_epoch(), 0);
     let dormant = RedbDormantPorts {
         shared: follower.0.shared,
-        pending_v3_activation: None,
     };
     assert!(dormant.into_operational_after_catalog_validation().is_err());
 }

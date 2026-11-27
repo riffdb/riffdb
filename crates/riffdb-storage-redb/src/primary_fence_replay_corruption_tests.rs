@@ -39,7 +39,7 @@ fn fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evi
                     .unwrap()
                     .insert(
                         admission_key,
-                        encode_replication_primary_admission_v1(&f.admission)
+                        encode_replication_primary_admission(&f.admission)
                             .unwrap()
                             .as_bytes(),
                     )
@@ -115,7 +115,7 @@ fn fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evi
                     .unwrap()
                     .insert(
                         admission_key,
-                        encode_replication_primary_admission_v1(&Admission::fenced(substituted))
+                        encode_replication_primary_admission(&Admission::fenced(substituted))
                             .unwrap()
                             .as_bytes(),
                     )
@@ -140,7 +140,7 @@ fn fence_replay_refuses_missing_contradictory_or_checksum_correct_incomplete_evi
                     .unwrap()
                     .insert(
                         crate::keys::encode_audit_key(other.administration_sequence()).as_slice(),
-                        encode_primary_fence_administration_v1(&other)
+                        encode_primary_fence_administration(&other)
                             .unwrap()
                             .as_bytes(),
                     )

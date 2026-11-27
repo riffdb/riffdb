@@ -368,41 +368,6 @@ fn source_accounting_refuses_changed_or_incomplete_floor_evidence() {
 }
 
 #[test]
-fn source_accounting_keeps_exact_legacy_inactivity_unknown_without_spinning() {
-    let scope = crate::test_path::ScopedDirectory::new("legacy-source-accounting");
-    let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
-    let database =
-        riffdb_types::DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x76; 10])
-            .unwrap();
-    store.initialize_legacy_fixture(database).unwrap();
-    let ports = RedbOperationalPorts {
-        shared: Arc::clone(&store.shared),
-    };
-    assert!(
-        ports
-            .shared
-            .capture_source_validation_pin()
-            .unwrap()
-            .history()
-            .unwrap()
-            .is_none()
-    );
-    let mut control = ports.replication_source_control();
-    assert!(control.source_accounting_ready().unwrap());
-    control.tick_source_accounting().unwrap();
-    assert!(!control.source_accounting_ready().unwrap());
-    assert!(!control.accounting.has_pin());
-    assert!(
-        !control
-            .eligible_bytes
-            .sample_available(std::time::Instant::now())
-    );
-    assert!(!control.eligible_bytes.pending());
-    assert!(control.online_license.is_none());
-    assert!(control.observed.is_none());
-}
-
-#[test]
 fn source_accounting_requalifies_checkpoint_coverage_after_epoch_invalidation() {
     let (_scope, mut ports, _) = stored_registration();
     for ordinal in 0..260 {

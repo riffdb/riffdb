@@ -3,9 +3,8 @@
 
 use redb::{ReadableDatabase, ReadableTable};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV2, AuthoritativeStateCatalogV1, ChangelogHistoryStateV3,
-    DurableCodecErrorKind, ReplicationPrimaryAdmissionV1, StorageError, StorageErrorKind,
-    proto_codec::*,
+    AuthoritativeNamespaceV2, ChangelogHistoryStateV3, DurableCodecErrorKind,
+    ReplicationPrimaryAdmissionV1, StorageError, StorageErrorKind, proto_codec::*,
 };
 
 use crate::error::{codec_error, precommit_storage_error, storage_error};
@@ -47,20 +46,14 @@ pub(crate) fn key() -> Result<&'static str, StorageError> {
         .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
 }
 
+/// Reads the declared catalog root. Only the catalog V3 record is read
+/// (ADR-0399); a reserved catalog V1 or V2 root in an opened store is
+/// corrupt data, never decoded.
 pub(crate) fn catalog_digest(bytes: &[u8]) -> Result<[u8; 32], StorageError> {
-    match decode_authoritative_state_catalog_v1(bytes) {
+    match decode_authoritative_state_catalog_v3(bytes) {
         Ok(catalog) => Ok(catalog.value().digest()),
         Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
-            match decode_authoritative_state_catalog_v2(bytes) {
-                Ok(catalog) => Ok(catalog.value().digest()),
-                Err(error) if error.kind() == DurableCodecErrorKind::UnexpectedRecordType => {
-                    Ok(decode_authoritative_state_catalog_v3(bytes)
-                        .map_err(codec_error)?
-                        .value()
-                        .digest())
-                }
-                Err(error) => Err(codec_error(error)),
-            }
+            Err(storage_error(StorageErrorKind::CorruptData))
         }
         Err(error) => Err(codec_error(error)),
     }
@@ -220,7 +213,7 @@ fn validate_admission_presence(
     audit_present: bool,
 ) -> Result<Option<ReplicationPrimaryAdmissionV1>, StorageError> {
     let corrupt = || storage_error(StorageErrorKind::CorruptData);
-    if history.lineage().catalog_digest() == AuthoritativeStateCatalogV1.digest() || attached {
+    if attached {
         return if admission.is_none() {
             Ok(None)
         } else {

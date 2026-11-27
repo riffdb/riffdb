@@ -7,9 +7,8 @@ use crate::store::{RedbCommitProfile, RedbDormantPorts, RedbOperationalPorts, Re
 use redb::ReadableDatabase;
 use riffdb_storage_api::{
     AuthoritativeStateStepV3, ChangelogAttributionV3 as Source, ChangelogHistoryStateV3,
-    ChangelogLineageV3, LeadershipEpochV1, PublishedDurableSnapshot, PublishedFrontierAdvancement,
-    ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1 as Kind,
-    ReplicationSourceHoldV1 as Hold,
+    PublishedDurableSnapshot, PublishedFrontierAdvancement, ReplicationSourceHoldIdV1,
+    ReplicationSourceHoldKindV1 as Kind, ReplicationSourceHoldV1 as Hold,
 };
 use std::sync::{Arc, mpsc};
 
@@ -41,22 +40,11 @@ fn control_only_publication_pins_exact_history_without_advancing_application_fro
         Arc::new(V3Observer(sender)),
     )
     .unwrap();
-    store
-        .initialize_legacy_fixture(super::tests::database_id())
+    let anchor = store
+        .initialize_fresh_v3_fixture(super::tests::database_id())
         .unwrap();
-    let lineage =
-        ChangelogLineageV3::new(super::tests::database_id(), 1, LeadershipEpochV1::initial())
-            .unwrap();
-    let mut transaction = store.shared.database.begin_write().unwrap();
-    let anchor = crate::changelog_v3_activation::stage_validated(
-        &mut transaction,
-        lineage,
-        riffdb_types::DualFrontier::INITIAL,
-    )
-    .unwrap();
-    store.shared.commit_durable(transaction).unwrap();
+    let lineage = anchor.lineage();
     let ports = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
@@ -171,7 +159,6 @@ fn changelog_history_reclamation_respects_checkpoint_and_fences() {
         .unwrap();
     let lineage = anchor.lineage();
     let mut ports = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
@@ -290,7 +277,6 @@ fn changelog_history_reclamation_respects_checkpoint_and_fences() {
     for _ in 0..2 {
         let store = RedbStore::open(&path).unwrap();
         let ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()

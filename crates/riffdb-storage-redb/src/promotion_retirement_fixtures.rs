@@ -3,9 +3,8 @@
 //! catalog V3 store with no journal sidecar.
 //!
 //! The store must already be at a later incarnation than its first. The
-//! planted promotion is a catalog V2 promotion of this store's database in an
-//! earlier incarnation, so it is historical, as in a store converted by
-//! ADR-0384 and later restored. Its rows enter at the tail through complete
+//! planted promotion is a catalog V3 promotion of this store's database in an
+//! earlier incarnation, so it is historical. Its rows enter at the tail through complete
 //! receipts of the store's current lineage, so the retained history stays
 //! exact. Every planted retirement is a refusal case: no store built without a
 //! catalog V3 promotion (WP-968) can hold a valid retirement, since a fresh or
@@ -16,14 +15,14 @@ use std::path::Path;
 use redb::{Database, Durability, ReadableDatabase};
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, AuditPrincipalV1, AuthoritativeMutationV3 as Mutation,
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV2, AuthoritativeTransactionBindingV3,
-    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3,
-    ChangelogHistoryStateV3, ChangelogLineageV3, ChangelogTransactionSequence,
-    PrimaryFenceSourceEvidenceV1, PromotionReceiptEvidenceV1, ReplicationFollowerStateV3,
-    ReplicationPromotionPhaseV1, ReplicationPromotionReceiptV1, ReplicationPromotionRequestV1,
-    ReplicationPromotionSelectionV1, ReplicationPromotionStepV1, StorageError, StorageErrorKind,
-    StoredPrimaryFenceAdministrationV1, StoredPromotionAdministrationV1,
-    StoredPromotionRetirementAdministrationV1, StoredServiceAuditRequestIndexV1, proto_codec::*,
+    AuthoritativeNamespaceV1 as N, AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3,
+    ChangelogAttributionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
+    ChangelogTransactionSequence, PrimaryFenceSourceEvidenceV1, PromotionReceiptEvidenceV1,
+    ReplicationFollowerStateV3, ReplicationPromotionPhaseV1, ReplicationPromotionReceiptV1,
+    ReplicationPromotionRequestV1, ReplicationPromotionSelectionV1, ReplicationPromotionStepV1,
+    StorageError, StorageErrorKind, StoredPrimaryFenceAdministrationV1,
+    StoredPromotionAdministrationV1, StoredPromotionRetirementAdministrationV1,
+    StoredServiceAuditRequestIndexV1, proto_codec::*,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, CapabilityId, DualFrontier, LeadershipEpochV1,
@@ -97,7 +96,7 @@ pub fn plant_promotion_retirement_fixture(
     {
         return Err(invalid());
     }
-    // A catalog V2 promotion publishes at the next incarnation, one epoch up:
+    // A promotion publishes at the next incarnation, one epoch up:
     // from two incarnations back it is historical, from one back it is of a
     // future epoch of the store's incarnation.
     let future = plant == PromotionRetirementPlantFixture::FutureEpoch;
@@ -298,7 +297,7 @@ fn plant_control(
     Ok((control, encoded_control, history))
 }
 
-/// A catalog V2 promotion of this database from `back` incarnations before
+/// A catalog V3 promotion of this database from `back` incarnations before
 /// the store's, published in the next incarnation one epoch above the store's
 /// lineage, whose audits follow the store's administration head.
 fn synthetic_control(
@@ -316,7 +315,7 @@ fn synthetic_control(
             .filter(|i| *i > 0)
             .ok_or_else(invalid)?,
         store.leadership_epoch(),
-        AuthoritativeStateCatalogV2.digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
     )
     .map_err(|_| invalid())?;
     let point = |sequence: u64, administration: u64| {
@@ -354,7 +353,8 @@ fn synthetic_control(
         CapabilityId::from_bytes(uuid(0x53)).map_err(|_| invalid())?,
         std::num::NonZeroU64::MIN,
     );
-    let fence = StoredPrimaryFenceAdministrationV1::new(
+    let fence = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        source,
         AdministrationSequence::new(head_admin + 2).ok_or_else(invalid)?,
         Timestamp::new(1234, 0).map_err(|_| invalid())?,
         fence_id,

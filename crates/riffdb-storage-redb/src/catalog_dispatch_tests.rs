@@ -9,29 +9,24 @@ fn native_catalog_dispatch_preserves_old_inventory_and_excludes_derived_only_bas
         .into_iter()
         .map(N::from)
         .collect();
+    // The reserved catalogs are refused, never dispatched (ADR-0399).
     for catalog in [
-        AuthoritativeStateCatalogV1.digest(),
-        AuthoritativeStateCatalogV2.digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV1.digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV2.digest(),
     ] {
-        let selected: Vec<_> = namespaces(catalog)
-            .unwrap()
-            .filter(|n| n.as_v1().is_some())
-            .collect();
-        assert_eq!(selected, old);
-        assert!(
-            lookup(catalog, "projection_source_rows/v1", b"synthetic-key")
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            lookup(catalog, "meta", b"projection_checkpoint_ordinal/v1")
-                .unwrap()
-                .is_none()
-        );
+        assert!(namespaces(catalog).is_err());
+        assert!(lookup(catalog, "meta", b"projection_checkpoint_ordinal/v1").is_err());
     }
     let current: Vec<_> = namespaces(AuthoritativeStateCatalogV3.digest())
         .unwrap()
         .collect();
+    // Catalog V3 keeps every base namespace, in the same order.
+    let selected: Vec<_> = current
+        .iter()
+        .copied()
+        .filter(|n| n.as_v1().is_some())
+        .collect();
+    assert_eq!(selected, old);
     let primary: BTreeSet<_> = current
         .iter()
         .copied()
@@ -63,21 +58,12 @@ fn physical_catalog_selection_refuses_source_injection_and_missing_authority() {
         .map(|namespace| namespace.table().to_owned())
         .collect();
     let none = BTreeSet::new();
+    // A reserved catalog selects no physical layout, even its own.
     for catalog in [
-        AuthoritativeStateCatalogV1.digest(),
-        AuthoritativeStateCatalogV2.digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV1.digest(),
+        riffdb_storage_api::AuthoritativeStateCatalogV2.digest(),
     ] {
-        assert!(exact_physical_tables(catalog, &legacy, &none).is_ok());
-        for source in [
-            N::ProjectionSourceRows,
-            N::ProjectionSourceObjects,
-            N::ProjectionSourceRoots,
-            N::ProjectionSourceMaintenance,
-        ] {
-            let mut injected = legacy.clone();
-            injected.insert(source.table().to_owned());
-            assert!(exact_physical_tables(catalog, &injected, &none).is_err());
-        }
+        assert!(exact_physical_tables(catalog, &legacy, &none).is_err());
     }
     let current: BTreeSet<String> = namespaces(AuthoritativeStateCatalogV3.digest())
         .unwrap()
@@ -156,8 +142,8 @@ fn inactive_table_probe_never_creates_metadata_or_accepts_source_authority() {
         .unwrap();
     {
         let mut meta = transaction.open_table(crate::layout::META).unwrap();
-        let encoded = riffdb_storage_api::proto_codec::encode_authoritative_state_catalog_v1(
-            AuthoritativeStateCatalogV1,
+        let encoded = riffdb_storage_api::proto_codec::encode_authoritative_state_catalog_v3(
+            AuthoritativeStateCatalogV3,
         )
         .unwrap();
         meta.insert(catalog_key, encoded.as_bytes()).unwrap();
@@ -184,8 +170,14 @@ fn inactive_table_probe_never_creates_metadata_or_accepts_source_authority() {
 // req: STO-012, REP-005
 #[test]
 fn successor_catalog_inherits_required_primary_admission_and_unknown_refuses() {
-    assert!(!requires_primary_admission(AuthoritativeStateCatalogV1.digest()).unwrap());
-    assert!(requires_primary_admission(AuthoritativeStateCatalogV2.digest()).unwrap());
+    assert!(
+        requires_primary_admission(riffdb_storage_api::AuthoritativeStateCatalogV1.digest())
+            .is_err()
+    );
+    assert!(
+        requires_primary_admission(riffdb_storage_api::AuthoritativeStateCatalogV2.digest())
+            .is_err()
+    );
     assert!(requires_primary_admission(AuthoritativeStateCatalogV3.digest()).unwrap());
     assert!(requires_primary_admission([0xFF; 32]).is_err());
 }

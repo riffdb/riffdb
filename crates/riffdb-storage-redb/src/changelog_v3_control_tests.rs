@@ -8,7 +8,7 @@ use riffdb_storage_api::{
     ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1 as Kind,
     ReplicationSourceHoldV1 as Hold,
 };
-use riffdb_types::{DatabaseId, DualFrontier};
+use riffdb_types::DatabaseId;
 
 use crate::{RedbOperationalPorts, RedbStore};
 
@@ -90,23 +90,12 @@ pub(crate) fn fixture_with_controller(
     (scope, ports, states)
 }
 
-fn initialize_store(mut store: RedbStore) -> (RedbOperationalPorts, Vec<ChangelogHistoryStateV3>) {
-    let database =
-        DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x73; 10]).unwrap();
-    store.initialize_legacy_fixture(database).unwrap();
-    let mut transaction = store.shared.database.begin_write().unwrap();
-    let anchor = crate::changelog_v3_activation::stage_validated(
-        &mut transaction,
-        ChangelogLineageV3::new(database, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
-    store.shared.commit_durable(transaction).unwrap();
-    populate(store, anchor)
+fn initialize_store(store: RedbStore) -> (RedbOperationalPorts, Vec<ChangelogHistoryStateV3>) {
+    initialize_fresh_store(store)
 }
 
-/// The same six-receipt source population over a Fresh V3 store, for tests
-/// whose subject reopens the store and so needs this release's format.
+/// The six-receipt source population over a Fresh V3 store, the only
+/// source a release creates.
 pub(crate) fn fresh_fixture() -> (
     crate::test_path::ScopedDirectory,
     RedbOperationalPorts,

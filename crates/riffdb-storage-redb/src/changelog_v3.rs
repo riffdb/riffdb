@@ -7,12 +7,11 @@ use riffdb_storage_api::proto_codec::{
 };
 use riffdb_storage_api::{
     AuthoritativeMutationAccumulatorV3, AuthoritativeMutationV3, AuthoritativeNamespaceV1,
-    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2,
-    AuthoritativeStateCatalogV3, AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3,
-    ChangelogAttributionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3,
-    ChangelogTransactionAllocator, ChangelogTransactionSequence, ChangelogV3Error,
-    CompositeMutationV1, CompositeTableV1, MAX_CHANGELOG_FRAME_BYTES, MAX_CHANGELOG_FRAME_ENTRIES,
-    ReplicationAuthorityClassV1,
+    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV3, AuthoritativeTransactionBindingV3,
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3,
+    ChangelogHistoryStateV3, ChangelogTransactionAllocator, ChangelogTransactionSequence,
+    ChangelogV3Error, CompositeMutationV1, CompositeTableV1, MAX_CHANGELOG_FRAME_BYTES,
+    MAX_CHANGELOG_FRAME_ENTRIES, ReplicationAuthorityClassV1,
 };
 use riffdb_types::DualFrontier;
 use sha2::{Digest, Sha256};
@@ -24,7 +23,6 @@ const RECEIPT_HEADER_BYTES: usize = 128;
 const RECEIPT_CHECKSUM_BYTES: usize = 32;
 const DELETE_VALUE_LENGTH: u32 = u32::MAX;
 const ORIGINAL_SOURCE_COUNT: usize = 33;
-const SOURCE_COUNT: usize = 34;
 // ADR-0384 decision 3: catalog V3 admits attribution 36 (PromotionRetirement).
 const PROJECTION_SOURCE_COUNT: usize = 36;
 const FRAME_FOOTER_BYTES: usize = 48;
@@ -35,15 +33,11 @@ fn catalog_max_receipt_bytes(
     catalog: [u8; 32],
     attribution: ChangelogAttributionV3,
 ) -> Result<usize, ChangelogV3Error> {
-    let count = if catalog == AuthoritativeStateCatalogV1.digest() {
-        ORIGINAL_SOURCE_COUNT
-    } else if catalog == AuthoritativeStateCatalogV2.digest() {
-        SOURCE_COUNT
-    } else if catalog == AuthoritativeStateCatalogV3.digest() {
-        PROJECTION_SOURCE_COUNT
-    } else {
+    // Only catalog V3 frames are formed (ADR-0399).
+    if catalog != AuthoritativeStateCatalogV3.digest() {
         return Err(ChangelogV3Error::InvalidEncoding);
-    };
+    }
+    let count = PROJECTION_SOURCE_COUNT;
     if attribution as usize > count {
         return Err(ChangelogV3Error::InvalidEncoding);
     }
@@ -532,7 +526,7 @@ fn allocator_assignment(
         return Err(ChangelogV3Error::InvalidEncoding);
     };
     if table != JournalTable::Meta
-        || AuthoritativeStateCatalogV1.lookup(table.label(), key)
+        || AuthoritativeStateCatalogV3.lookup_base(table.label(), key)
             != Some(AuthoritativeNamespaceV1::NextChangelogTransaction)
     {
         return Err(ChangelogV3Error::InvalidNamespace);
@@ -630,8 +624,8 @@ fn receipt_from_sources<'a, T>(
     let mut allocator_seen = false;
     for mutation in mutations {
         let (table, key, expected_hash, value) = get(mutation)?;
-        let namespace = AuthoritativeStateCatalogV1
-            .lookup(table.label(), key)
+        let namespace = AuthoritativeStateCatalogV3
+            .lookup_base(table.label(), key)
             .ok_or(ChangelogV3Error::InvalidNamespace)?;
         if namespace == AuthoritativeNamespaceV1::NextChangelogTransaction {
             if allocator_seen {
@@ -661,8 +655,8 @@ fn receipt_from_sources<'a, T>(
     let changes =
         AuthoritativeMutationAccumulatorV3::fold_borrowed_indexed_v1(mutations.len(), |index| {
             let (table, key, expected, value) = get(&mutations[index])?;
-            let namespace = AuthoritativeStateCatalogV1
-                .lookup(table.label(), key)
+            let namespace = AuthoritativeStateCatalogV3
+                .lookup_base(table.label(), key)
                 .ok_or(ChangelogV3Error::InvalidNamespace)?;
             Ok(
                 (namespace != AuthoritativeNamespaceV1::NextChangelogTransaction)
@@ -784,8 +778,8 @@ fn fold_borrowed_sources<'a>(
     let mut changes = BorrowedMutationAccumulatorV3::default();
     for mutation in mutations {
         let (table, key, expected_hash, value) = mutation?;
-        let namespace = AuthoritativeStateCatalogV1
-            .lookup(table.label(), key)
+        let namespace = AuthoritativeStateCatalogV3
+            .lookup_base(table.label(), key)
             .ok_or(ChangelogV3Error::InvalidNamespace)?;
         if namespace == AuthoritativeNamespaceV1::NextChangelogTransaction {
             if allocator_seen {
@@ -816,13 +810,13 @@ fn fold_borrowed_sources<'a>(
     Ok(changes)
 }
 
-// Frozen V1 fixture entry points; production always passes its checked lineage.
+// Catalog V3 test entry points; production always passes its checked lineage.
 #[cfg(test)]
 pub(crate) fn receipt_from_journal(
     frame: &JournalFrame,
     binding: AuthoritativeTransactionBindingV3,
 ) -> Result<AuthoritativeTransactionV3, ChangelogV3Error> {
-    receipt_from_journal_for_catalog(frame, binding, AuthoritativeStateCatalogV1.digest())
+    receipt_from_journal_for_catalog(frame, binding, AuthoritativeStateCatalogV3.digest())
 }
 
 #[cfg(test)]
@@ -835,7 +829,7 @@ pub(crate) fn receipt_from_validated_mutations(
         binding,
         source,
         mutations,
-        AuthoritativeStateCatalogV1.digest(),
+        AuthoritativeStateCatalogV3.digest(),
     )
 }
 
@@ -973,7 +967,7 @@ mod tests {
             binding(),
             riffdb_storage_api::ChangelogAttributionV3::JournaledApplicationGroup,
             &retained,
-            riffdb_storage_api::AuthoritativeStateCatalogV1.digest(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
         )
         .unwrap();
         assert_eq!(summary.history_hash(), receipt.history_hash().unwrap());
@@ -1222,7 +1216,7 @@ mod tests {
         }
         let source = frame(mutations);
         crate::journal::admit_native_recovery_frame(&source).unwrap();
-        let catalog = riffdb_storage_api::AuthoritativeStateCatalogV1.digest();
+        let catalog = riffdb_storage_api::AuthoritativeStateCatalogV3.digest();
         let receipt = super::receipt_from_journal_for_catalog(&source, binding(), catalog).unwrap();
         let encoded = receipt.encode().unwrap();
         let summary = super::summary_from_journal_for_catalog(&source, binding(), catalog).unwrap();
@@ -1244,7 +1238,7 @@ mod tests {
             .iter()
             .map(|mutation| mutation.composite().unwrap())
             .collect();
-        let catalog = riffdb_storage_api::AuthoritativeStateCatalogV1.digest();
+        let catalog = riffdb_storage_api::AuthoritativeStateCatalogV3.digest();
         let receipt =
             super::receipt_from_journal_for_catalog(&decoded, binding(), catalog).unwrap();
         let encoded_receipt = receipt.encode().unwrap();

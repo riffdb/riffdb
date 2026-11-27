@@ -6,10 +6,9 @@ use crate::journal::{JournalFrame, JournalMutation, JournalTable};
 use crate::store::{RedbStore, ValidatedCheckpointFrame};
 use redb::ReadableDatabase;
 use riffdb_storage_api::{
-    AdministrationSequenceAllocator, AuthoritativeNamespaceV1 as N, ChangelogLineageV3,
-    LeadershipEpochV1, proto_codec::*,
+    AdministrationSequenceAllocator, AuthoritativeNamespaceV1 as N, proto_codec::*,
 };
-use riffdb_types::{AdministrationSequence, DatabaseId, DualFrontier};
+use riffdb_types::{AdministrationSequence, DatabaseId};
 use std::sync::{Arc, atomic::Ordering};
 
 #[test]
@@ -21,19 +20,14 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
     let mut store = RedbStore::open(&path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap();
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        lineage,
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
-    let sequence = AdministrationSequence::new(1).unwrap();
+    let history = store.initialize_fresh_v3_fixture(database_id).unwrap();
+    // A Fresh V3 store's catalog origin occupies administration sequence 1.
+    let origin = AdministrationSequence::first();
+    let sequence = origin.checked_next().unwrap();
     let source = JournalFrame::service_audit(
         database_id,
         None,
-        None,
+        Some(origin),
         Some(sequence),
         1,
         [0x42; 32],
@@ -47,13 +41,13 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
             JournalMutation::replace(
                 JournalTable::Meta,
                 crate::layout::META_ADMINISTRATION_SEQUENCE.as_bytes(),
-                encode_administration_sequence_allocator_v1(
-                    AdministrationSequenceAllocator::initial(),
-                )
+                encode_administration_sequence_allocator_v1(AdministrationSequenceAllocator::Next(
+                    sequence,
+                ))
                 .unwrap()
                 .as_bytes(),
                 encode_administration_sequence_allocator_v1(AdministrationSequenceAllocator::Next(
-                    AdministrationSequence::new(2).unwrap(),
+                    sequence.checked_next().unwrap(),
                 ))
                 .unwrap()
                 .into_bytes(),
@@ -88,7 +82,7 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
         &crate::journal::JournalFileHeader::with_frontiers(
             database_id,
             None,
-            None,
+            Some(origin),
             source.previous_hash(),
         ),
     )
@@ -105,7 +99,7 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
         database_id,
         predecessor_sequence: None,
         covered_sequence: None,
-        predecessor_administration_sequence: None,
+        predecessor_administration_sequence: Some(origin),
         covered_administration_sequence: Some(sequence),
         previous_hash: source.previous_hash(),
         frame_hash: encoded.frame_hash(),
@@ -126,7 +120,7 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
     let batch = JournalCheckpointBatch {
         database_id,
         checkpoint_sequence: None,
-        checkpoint_administration_sequence: None,
+        checkpoint_administration_sequence: Some(origin),
         checkpoint_hash: source.previous_hash(),
         last_sequence: None,
         last_administration_sequence: Some(sequence),
@@ -146,7 +140,7 @@ fn live_checkpoint_materializes_the_original_v3_receipt_with_one_existing_commit
                 &crate::journal::JournalFileHeader::with_frontiers(
                     database_id,
                     None,
-                    None,
+                    Some(origin),
                     source.previous_hash(),
                 ),
             )
@@ -547,14 +541,7 @@ fn multi_frame_checkpoint_validates_roots_once_per_batch_and_matches_sequential_
     let mut store = RedbStore::open(&path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x72; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap();
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        lineage,
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let history = store.initialize_fresh_v3_fixture(database_id).unwrap();
     let (batch, sources, expected) = chained_audit_batch(&store, &path, database_id, history, 3);
     let epoch = store.shared.durable_commit_epoch.load(Ordering::Acquire);
 
@@ -619,14 +606,7 @@ fn chained_checkpoint_carries_a_source_cut_floor_into_later_audit_frames() {
     let mut store = RedbStore::open(&path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x73; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap();
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        lineage,
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let history = store.initialize_fresh_v3_fixture(database_id).unwrap();
     let (batch, sources, receipts) =
         chained_audit_batch_with_source_cut(&store, &path, database_id, history, 3, true);
     assert_eq!(sources.len(), 4);
@@ -705,14 +685,7 @@ fn store_with_three_journaled_frames(
     let mut store = RedbStore::open(&path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x73; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap();
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        lineage,
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let history = store.initialize_fresh_v3_fixture(database_id).unwrap();
     let (batch, sources, expected) = chained_audit_batch(&store, &path, database_id, history, 3);
     (
         scope,
@@ -853,14 +826,7 @@ fn store_with_journaled_source_cut(
     let mut store = RedbStore::open(&path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x73; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap();
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        lineage,
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    let history = store.initialize_fresh_v3_fixture(database_id).unwrap();
     let (batch, sources, expected) =
         chained_audit_batch_with_source_cut(&store, &path, database_id, history, 3, true);
     (

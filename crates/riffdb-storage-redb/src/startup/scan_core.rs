@@ -15,7 +15,6 @@ pub(super) struct EvidenceScanCoreV1<O: EvidenceScanReadOwnerV1 = Arc<SharedRedb
     pub(super) retained_metadata: RetainedMetadataV1,
     pub(super) inputs: StartupValidationInputs,
     /// Exact inactive predecessor; complete validation must precede migration.
-    pub(super) v3_activation_required: bool,
     /// True only for an ADR-0182 bounded dirty startup: journal-suffix
     /// recovery plus bounded-root validation with no population walk.
     pub(super) bounded_dirty_startup: bool,

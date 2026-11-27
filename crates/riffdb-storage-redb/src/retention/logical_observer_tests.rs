@@ -10,7 +10,7 @@ fn fixture() -> (
     let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
     let database =
         riffdb_types::DatabaseId::from_unix_milliseconds_and_random(19, [0x67; 10]).unwrap();
-    store.initialize_legacy_fixture(database).unwrap();
+    store.initialize_database(database).unwrap();
     (
         scope,
         crate::store::RedbOperationalPorts {

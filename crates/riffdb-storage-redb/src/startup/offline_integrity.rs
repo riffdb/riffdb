@@ -154,7 +154,6 @@ impl CompleteLogicalValidation {
             cancellation,
             inputs: _,
             registry_completion: _,
-            v3_activation_required: _,
             terminal_execution_failure_rows: _,
         } = snapshot;
         let root = crate::checkpoint_root::CheckpointRootOwner::new(
@@ -184,11 +183,10 @@ impl CompleteLogicalValidation {
         if self.snapshot.shared.restore_integrity.is_none() {
             return Err(invariant());
         }
-        Ok(self.snapshot.v3_activation_required
-            || match self.snapshot.registry_completion.as_ref() {
-                Some(proof) => !proof.is_already_completed()?,
-                None => false,
-            })
+        Ok(match self.snapshot.registry_completion.as_ref() {
+            Some(proof) => !proof.is_already_completed()?,
+            None => false,
+        })
     }
 
     fn complete_required_native_compatibility(
@@ -201,12 +199,11 @@ impl CompleteLogicalValidation {
             read,
             _lease,
             mut shared,
-            durable_commit_epoch,
+            durable_commit_epoch: _,
             retained_metadata,
             cancellation: _,
             inputs,
             registry_completion,
-            v3_activation_required,
             terminal_execution_failure_rows,
             database_id: _,
             open_session_id: _,
@@ -220,14 +217,7 @@ impl CompleteLogicalValidation {
             .as_mut()
             .ok_or_else(invariant)?
             .begin_controlled_preparation()?;
-        if v3_activation_required {
-            PendingV3Activation::install_compatible_history(
-                &shared,
-                durable_commit_epoch,
-                &retained_metadata,
-                registry_completion.as_ref(),
-            )?;
-        } else {
+        {
             let proof = registry_completion.ok_or_else(invariant)?;
             shared.seed_terminal_execution_failure_rows(terminal_execution_failure_rows);
             shared.set_startup_validation_clean(true);

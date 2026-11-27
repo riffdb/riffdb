@@ -9,12 +9,12 @@ use crate::{
 };
 use redb::{Durability, ReadableTable};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2,
-    AuthoritativeStateCatalogV3, ChangelogHistoryStateV3, NativeTransitionEnvelopeBytesV1,
-    ReplicationAuthorityClassV1, ReplicationPrimaryAdmissionV1, ReplicationPromotionReceiptV1,
-    ReplicationTransferV1, SourceInheritanceAdministrationPartsV1,
-    SourceInheritanceAdministrationV1, SourceInheritanceCauseV1,
-    SourceInheritancePredecessorScalarsV1, StoredPromotionAdministrationV1, proto_codec::*,
+    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeStateCatalogV3,
+    ChangelogHistoryStateV3, NativeTransitionEnvelopeBytesV1, ReplicationAuthorityClassV1,
+    ReplicationPrimaryAdmissionV1, ReplicationPromotionReceiptV1, ReplicationTransferV1,
+    SourceInheritanceAdministrationPartsV1, SourceInheritanceAdministrationV1,
+    SourceInheritanceCauseV1, SourceInheritancePredecessorScalarsV1,
+    StoredPromotionAdministrationV1, proto_codec::*,
 };
 use riffdb_types::{ProjectionSourceWorkingBudgetV1, ServiceIngressKindV1, Timestamp};
 
@@ -155,7 +155,10 @@ impl RedbMaintenanceStorage {
         let receipt = receipt_with(record, fact.as_deref())?;
         edge("receipt-built");
         let after = history_of(record, &receipt)?;
-        let catalog_v3 = after.lineage().catalog_digest() == AuthoritativeStateCatalogV3.digest();
+        // Only a catalog V3 store is promoted (ADR-0399).
+        if after.lineage().catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+            return Err(corrupt());
+        }
         // Predecessor checks stay with the writes they guard.
         for mutation in receipt.mutations() {
             if !tables.contains(mutation.namespace().table()) {
@@ -174,16 +177,10 @@ impl RedbMaintenanceStorage {
         )
         .map_err(codec_error)?;
         // Catalog V3 writes Active admission revision 2 (ADR-0325 decision 9).
-        let admission = if catalog_v3 {
-            encode_replication_primary_admission(
-                &ReplicationPrimaryAdmissionV1::active_catalog_bound(after.lineage())
-                    .map_err(|_| corrupt())?,
-            )
-        } else {
-            encode_replication_primary_admission_v1(
-                &ReplicationPrimaryAdmissionV1::active(after.lineage()).map_err(|_| corrupt())?,
-            )
-        }
+        let admission = encode_replication_primary_admission(
+            &ReplicationPrimaryAdmissionV1::active_catalog_bound(after.lineage())
+                .map_err(|_| corrupt())?,
+        )
         .map_err(codec_error)?;
         let epoch =
             encode_leadership_epoch_v1(after.lineage().leadership_epoch()).map_err(codec_error)?;
@@ -192,12 +189,6 @@ impl RedbMaintenanceStorage {
         // mutations: a promotion that mints an incarnation carries the
         // incarnation, source allocator and watermark stamps, and a lossless
         // switchover changes none (ADR-0395 decision 2).
-        if !catalog_v3 {
-            crate::backup::stamp_incarnation_metadata(
-                &transaction,
-                after.lineage().history_incarnation(),
-            )?;
-        }
         edge("incarnation");
         for mutation in receipt.mutations() {
             apply_mutation(&transaction, mutation)?;
@@ -297,14 +288,11 @@ fn inspect_cutover(
     let catalog = before.lineage().catalog_digest();
     if before.lineage() != selected.evidence().source_history().lineage()
         || before.tail() != selected.applied()
-        || (catalog != AuthoritativeStateCatalogV2.digest()
-            && catalog != AuthoritativeStateCatalogV3.digest())
+        || catalog != AuthoritativeStateCatalogV3.digest()
     {
         return Err(corrupt());
     }
-    let fact = if catalog != AuthoritativeStateCatalogV3.digest() {
-        None
-    } else if selected.is_lossless_switchover() {
+    let fact = if selected.is_lossless_switchover() {
         // The reference is copied or derived from the predecessor anchor and
         // its target read and checked here; a decoded reference alone confers
         // nothing (ADR-0395 decision 3).

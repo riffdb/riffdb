@@ -45,8 +45,6 @@ enum SourceCreation {
     FreshV3,
     #[cfg(any(test, feature = "test-fixtures"))]
     ProjectionSourceFixtureV3,
-    #[cfg(any(test, feature = "test-fixtures"))]
-    LegacyFixture,
 }
 
 impl SourceCreation {
@@ -58,7 +56,7 @@ impl SourceCreation {
         match self {
             Self::FreshV3 => true,
             #[cfg(any(test, feature = "test-fixtures"))]
-            Self::ProjectionSourceFixtureV3 | Self::LegacyFixture => false,
+            Self::ProjectionSourceFixtureV3 => false,
         }
     }
 }
@@ -97,21 +95,6 @@ impl RedbStore {
             candidate,
             fixture_store_instance_id(candidate, &self.shared.path)?,
             SourceCreation::ProjectionSourceFixtureV3,
-        )
-    }
-
-    /// Explicit frozen pre-V3 fixture construction, never openable by a
-    /// release (ADR-0399 decision 2). Production initialization has no
-    /// catalog selector and always creates a Fresh V3 source.
-    #[cfg(any(test, feature = "test-fixtures"))]
-    pub(crate) fn initialize_legacy_fixture(
-        &mut self,
-        candidate: DatabaseId,
-    ) -> Result<DatabaseInitializationResult, StorageError> {
-        self.initialize_source(
-            candidate,
-            fixture_store_instance_id(candidate, &self.shared.path)?,
-            SourceCreation::LegacyFixture,
         )
     }
 
@@ -164,13 +147,6 @@ impl RedbStore {
             LayoutState::Empty => {
                 let fresh_source: Option<crate::native_source_fresh::StagedEmptyV3<'_>> =
                     match creation {
-                        #[cfg(any(test, feature = "test-fixtures"))]
-                        SourceCreation::LegacyFixture => {
-                            let _ = store_instance;
-                            create_all_tables(&transaction).map_err(table_error)?;
-                            write_initial_metadata(&transaction, candidate)?;
-                            None
-                        }
                         SourceCreation::FreshV3 => {
                             let empty = ProvenEmptyInitializationV1 {
                                 owner: &self.shared.database,
@@ -214,65 +190,4 @@ impl RedbStore {
             }
         }
     }
-}
-
-#[cfg(any(test, feature = "test-fixtures"))]
-fn write_initial_metadata(
-    transaction: &redb::WriteTransaction,
-    database_id: DatabaseId,
-) -> Result<(), StorageError> {
-    let format = encode_storage_format_version_v1(StorageFormatVersion::V2)
-        .map_err(crate::error::codec_error)?;
-    // This predecessor exists only inside the initial transaction. The Empty
-    // owner installs explicit V2 source admission and the current registry before
-    // committing; reopening never infers admission from this predecessor.
-    let registry = encode_record_registry_v2(crate::changelog_v3_activation::PRE_V3_REGISTRY)
-        .map_err(crate::error::codec_error)?;
-    let identity = encode_database_identity_v1(database_id).map_err(crate::error::codec_error)?;
-    let application =
-        encode_application_sequence_allocator_v1(ApplicationSequenceAllocator::initial())
-            .map_err(crate::error::codec_error)?;
-    let administration = encode_administration_sequence_allocator_v1(
-        riffdb_storage_api::AdministrationSequenceAllocator::initial(),
-    )
-    .map_err(crate::error::codec_error)?;
-    let history = encode_history_incarnation_v1(HISTORY_INCARNATION_INITIAL)
-        .map_err(crate::error::codec_error)?;
-    let rotation = riffdb_storage_api::ChangelogV2RotationReceipt::new(
-        database_id,
-        HISTORY_INCARNATION_INITIAL,
-        DualFrontier::INITIAL,
-        [0; 32],
-    )
-    .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
-    let rotation = riffdb_storage_api::encode_changelog_v2_rotation_receipt_v1(rotation)
-        .map_err(crate::error::codec_error)?;
-
-    let mut table = transaction.open_table(META).map_err(table_error)?;
-    table
-        .insert(META_FORMAT_VERSION, format.as_bytes())
-        .map_err(precommit_storage_error)?;
-    table
-        .insert(META_DATABASE_ID, identity.as_bytes())
-        .map_err(precommit_storage_error)?;
-    table
-        .insert(META_APPLICATION_SEQUENCE, application.as_bytes())
-        .map_err(precommit_storage_error)?;
-    table
-        .insert(META_ADMINISTRATION_SEQUENCE, administration.as_bytes())
-        .map_err(precommit_storage_error)?;
-    table
-        .insert(META_RECORD_REGISTRY, registry.as_bytes())
-        .map_err(precommit_storage_error)?;
-    table
-        .insert(META_HISTORY_INCARNATION, history.as_bytes())
-        .map_err(precommit_storage_error)?;
-    table
-        .insert(META_CHANGELOG_V2_ROTATION_RECEIPT, rotation.as_bytes())
-        .map_err(precommit_storage_error)?;
-    // Fresh databases never hold legacy INDEX_EPOCHS rows.
-    table
-        .insert(META_INDEX_EPOCH_ROWS_REPAIRED, [1u8].as_slice())
-        .map_err(precommit_storage_error)?;
-    Ok(())
 }

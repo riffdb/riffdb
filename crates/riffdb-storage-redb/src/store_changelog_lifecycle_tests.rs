@@ -1,9 +1,7 @@
 //! Actual lifecycle writers with isolated V3 activation, not startup activation.
 // req: REP-003, REC-001, STO-012
 use super::*;
-use riffdb_storage_api::{
-    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogLineageV3, LeadershipEpochV1,
-};
+use riffdb_storage_api::{AuthoritativeTransactionV3, ChangelogAttributionV3};
 
 #[test]
 // req: REP-002, REP-003
@@ -109,13 +107,7 @@ fn dirty_clean_and_consumption_each_commit_one_non_recursive_v3_receipt() {
     let mut store = RedbStore::open(scope.join("db.redb")).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x72; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(database_id).unwrap();
     let initial_epoch = store.shared.durable_commit_epoch();
     store
         .shared
@@ -191,13 +183,7 @@ fn lifecycle_receipt_process_child() {
     let mut store = RedbStore::open(path).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x72; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(database_id).unwrap();
     store
         .shared
         .advance_dirty_lifecycle_before_activation(database_id, 1)
@@ -290,13 +276,7 @@ fn malformed_lifecycle_history_declines_clean_roots_and_refuses_dirty_before_mut
     let mut store = RedbStore::open(scope.join("db.redb")).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x72; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(database_id).unwrap();
     store
         .shared
         .advance_dirty_lifecycle_before_activation(database_id, 1)
@@ -348,13 +328,7 @@ fn initial_verified_dirty_producer_preserves_open_captured_construction() {
     let mut store = RedbStore::open(scope.join("db.redb")).unwrap();
     let database_id =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x72; 10]).unwrap();
-    store.initialize_legacy_fixture(database_id).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(database_id).unwrap();
     let source = store.shared.capture_checkpoint_root().unwrap();
     let domain = store.shared.database.locator_build_domain().clone();
     let registration = domain.register().unwrap();

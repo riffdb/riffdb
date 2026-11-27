@@ -3,7 +3,7 @@
 
 use redb::{ReadTransaction, ReadableTable, TableHandle, WriteTransaction};
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV1, AuthoritativeTransactionBindingV3,
+    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV3, AuthoritativeTransactionBindingV3,
     AuthoritativeTransactionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3,
     ChangelogTransactionSequence, MAX_CHANGELOG_FRAME_BYTES, StorageError, StorageErrorKind,
 };
@@ -106,7 +106,7 @@ fn has_metadata_roots(
 
 pub(crate) fn has_receipt_source(frame: &JournalFrame) -> bool {
     frame.mutations().iter().any(|mutation| {
-        AuthoritativeStateCatalogV1.lookup(mutation.table().label(), mutation.key())
+        AuthoritativeStateCatalogV3.lookup_base(mutation.table().label(), mutation.key())
             == Some(N::NextChangelogTransaction)
     })
 }
@@ -174,7 +174,7 @@ impl<'a> RecoveryWalk<'a> {
         crate::journal::admit_native_recovery_frame(frame)?;
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
         let mut assignments = frame.mutations().iter().filter(|mutation| {
-            AuthoritativeStateCatalogV1.lookup(mutation.table().label(), mutation.key())
+            AuthoritativeStateCatalogV3.lookup_base(mutation.table().label(), mutation.key())
                 == Some(N::NextChangelogTransaction)
         });
         let sequence = journal_allocator_assignment(assignments.next().ok_or_else(corrupt)?)
@@ -478,7 +478,7 @@ fn materialize_native_frame(
         crate::source_continuation::SourceContinuationFootprint::unknown()
     };
     for mutation in frame.mutations() {
-        if AuthoritativeStateCatalogV1.lookup(mutation.table().label(), mutation.key())
+        if AuthoritativeStateCatalogV3.lookup_base(mutation.table().label(), mutation.key())
             == Some(N::NextChangelogTransaction)
         {
             // Source conversion proved exactly one checked allocation against
@@ -545,7 +545,7 @@ fn verify_materialized_frame_with_roots(
         .mutations()
         .iter()
         .find(|mutation| {
-            AuthoritativeStateCatalogV1.lookup(mutation.table().label(), mutation.key())
+            AuthoritativeStateCatalogV3.lookup_base(mutation.table().label(), mutation.key())
                 == Some(N::NextChangelogTransaction)
         })
         .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;

@@ -98,7 +98,6 @@ fn apply_through(
 fn reopen(path: &TestDatabasePath) -> RedbOperationalPorts {
     let store = RedbStore::open(&path.0).unwrap();
     crate::store::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()

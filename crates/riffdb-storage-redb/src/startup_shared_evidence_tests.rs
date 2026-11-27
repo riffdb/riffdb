@@ -437,13 +437,12 @@ fn walk_catalog_reuse_keeps_every_command_plan_validation_and_evicts_exact_bindi
 fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
     for corruption in 0..5 {
         let path = TestDatabasePath::new("offline-parallel-audit-oracle");
-        let store = raw_row_structural_store(&path, database_id(0xb7));
-        let write = store.shared.database.begin_write().unwrap();
-        {
-            let mut audit = write.open_table(AUDIT).unwrap();
-            let mut indexes = write.open_table(AUDIT_BY_REQUEST).unwrap();
+        let store = fresh_store(&path, database_id(0xb7));
+        // The FreshV3 catalog origin holds administration sequence 1; the
+        // audits follow it under one direct receipt.
+        plant_receipted(&store, |write| {
             for ordinal in 1..=96_u8 {
-                let sequence = AdministrationSequence::new(u64::from(ordinal)).unwrap();
+                let sequence = AdministrationSequence::new(u64::from(ordinal) + 1).unwrap();
                 let request = request_id(if corruption == 4 && ordinal == 16 {
                     15
                 } else {
@@ -468,9 +467,9 @@ fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
                 .unwrap();
                 let key = keys::encode_audit_key(sequence);
                 if corruption == 1 && ordinal == 19 {
-                    audit.insert(key.as_slice(), &[0xff_u8][..]).unwrap();
+                    write.put(AUDIT, key.as_slice(), &[0xff_u8][..]);
                 } else {
-                    audit.insert(key.as_slice(), encoded.as_bytes()).unwrap();
+                    write.put(AUDIT, key.as_slice(), encoded.as_bytes());
                 }
                 if corruption == 2 && ordinal == 23 {
                     continue;
@@ -487,24 +486,18 @@ fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
                     ),
                 )
                 .unwrap();
-                indexes
-                    .insert(
-                        keys::encode_audit_by_request_key(request, sequence).as_slice(),
-                        index.as_bytes(),
-                    )
-                    .unwrap();
+                write.put(
+                    AUDIT_BY_REQUEST,
+                    keys::encode_audit_by_request_key(request, sequence).as_slice(),
+                    index.as_bytes(),
+                );
             }
             let allocator = codec::encode_administration_sequence_allocator_v1(
-                AdministrationSequenceAllocator::next(AdministrationSequence::new(97).unwrap()),
+                AdministrationSequenceAllocator::next(AdministrationSequence::new(98).unwrap()),
             )
             .unwrap();
-            write
-                .open_table(META)
-                .unwrap()
-                .insert(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes())
-                .unwrap();
-        }
-        write.commit().unwrap();
+            write.put_meta(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes());
+        });
         let shared = Arc::clone(&store.shared);
         drop(store);
         let inspect = |purpose| {

@@ -13,7 +13,6 @@ fn setup(path: &std::path::Path) -> (ChangelogHistoryStateV3, StoredProjectionCo
         RedbStore::open_with_commit_profile(path, crate::RedbCommitProfile::Hardened).unwrap();
     store.initialize_fresh_v3_fixture(database_id()).unwrap();
     let ports = crate::store::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()

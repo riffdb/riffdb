@@ -1567,7 +1567,6 @@ mod tests {
             .initialize_database(DatabaseId::from_bytes(uuid(1)).expect("database"))
             .expect("initialize");
         let mut ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -1703,7 +1702,6 @@ mod tests {
             let mut store = RedbStore::open(&path.0).expect("open");
             store.initialize_database(db_id).expect("initialize");
             let ports = RedbDormantPorts {
-                pending_v3_activation: None,
                 shared: store.shared,
             }
             .into_operational_after_catalog_validation()
@@ -1895,7 +1893,6 @@ mod tests {
         let restored_db_path = restored_dir.join(crate::backup::DATABASE_ARTIFACT_FILE_NAME);
         let restored_store = RedbStore::open(&restored_db_path).expect("open restored backup");
         let restored_ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: restored_store.shared,
         }
         .into_operational_after_catalog_validation()

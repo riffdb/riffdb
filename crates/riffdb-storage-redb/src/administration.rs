@@ -5161,26 +5161,15 @@ mod tests {
     }
 
     fn initialized_ports(label: &str) -> (TestPath, RedbOperationalPorts) {
-        initialized_ports_for_fixture(label, false)
-    }
-
-    fn initialized_ports_for_fixture(
-        label: &str,
-        legacy: bool,
-    ) -> (TestPath, RedbOperationalPorts) {
         let path = TestPath::new(label);
         let mut store = RedbStore::open(&path.0).expect("open test database");
         assert_eq!(
-            if legacy {
-                store.initialize_legacy_fixture(database_id())
-            } else {
-                store.initialize_database(database_id())
-            }
-            .expect("initialize test database"),
+            store
+                .initialize_database(database_id())
+                .expect("initialize test database"),
             DatabaseInitializationResult::Installed(database_id())
         );
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let ports = dormant
@@ -5408,20 +5397,8 @@ mod tests {
         let mut store =
             RedbStore::open_with_commit_profile(&path.0, crate::store::RedbCommitProfile::Hardened)
                 .unwrap();
-        store.initialize_legacy_fixture(database_id()).unwrap();
-        let anchor = crate::changelog_v3_activation::activate_validated(
-            store.shared.database.begin_write().unwrap(),
-            riffdb_storage_api::ChangelogLineageV3::new(
-                database_id(),
-                1,
-                riffdb_storage_api::LeadershipEpochV1::initial(),
-            )
-            .unwrap(),
-            riffdb_types::DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let anchor = store.initialize_fresh_v3_fixture(database_id()).unwrap();
         let mut ports = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -5518,20 +5495,8 @@ mod tests {
     fn direct_capture_abort_restores_drained_journal_source_before_exact_retry() {
         let path = TestPath::new("v3-direct-abort-drained-source");
         let mut store = RedbStore::open(&path.0).unwrap();
-        store.initialize_legacy_fixture(database_id()).unwrap();
-        let anchor = crate::changelog_v3_activation::activate_validated(
-            store.shared.database.begin_write().unwrap(),
-            riffdb_storage_api::ChangelogLineageV3::new(
-                database_id(),
-                1,
-                riffdb_storage_api::LeadershipEpochV1::initial(),
-            )
-            .unwrap(),
-            riffdb_types::DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let anchor = store.initialize_fresh_v3_fixture(database_id()).unwrap();
         let mut ports = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -5663,20 +5628,8 @@ mod tests {
         let mut store =
             RedbStore::open_with_commit_profile(path, crate::store::RedbCommitProfile::Hardened)
                 .unwrap();
-        store.initialize_legacy_fixture(database_id()).unwrap();
-        crate::changelog_v3_activation::activate_validated(
-            store.shared.database.begin_write().unwrap(),
-            riffdb_storage_api::ChangelogLineageV3::new(
-                database_id(),
-                1,
-                riffdb_storage_api::LeadershipEpochV1::initial(),
-            )
-            .unwrap(),
-            riffdb_types::DualFrontier::INITIAL,
-        )
-        .unwrap();
+        store.initialize_fresh_v3_fixture(database_id()).unwrap();
         let mut ports = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -5755,20 +5708,8 @@ mod tests {
     fn submitted_service_audit_allocates_one_v3_source_before_publication() {
         let path = TestPath::new("v3-real-service-audit-source");
         let mut store = RedbStore::open(&path.0).unwrap();
-        store.initialize_legacy_fixture(database_id()).unwrap();
-        let history = crate::changelog_v3_activation::activate_validated(
-            store.shared.database.begin_write().unwrap(),
-            riffdb_storage_api::ChangelogLineageV3::new(
-                database_id(),
-                1,
-                riffdb_storage_api::LeadershipEpochV1::initial(),
-            )
-            .unwrap(),
-            riffdb_types::DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let history = store.initialize_fresh_v3_fixture(database_id()).unwrap();
         let mut ports = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -5891,20 +5832,8 @@ mod tests {
         for fault in 0..3 {
             let path = TestPath::new("v3-service-audit-metadata-refusal");
             let mut store = RedbStore::open(&path.0).unwrap();
-            store.initialize_legacy_fixture(database_id()).unwrap();
-            crate::changelog_v3_activation::activate_validated(
-                store.shared.database.begin_write().unwrap(),
-                riffdb_storage_api::ChangelogLineageV3::new(
-                    database_id(),
-                    1,
-                    riffdb_storage_api::LeadershipEpochV1::initial(),
-                )
-                .unwrap(),
-                riffdb_types::DualFrontier::INITIAL,
-            )
-            .unwrap();
+            store.initialize_fresh_v3_fixture(database_id()).unwrap();
             let mut ports = crate::store::RedbDormantPorts {
-                pending_v3_activation: None,
                 shared: store.shared,
             }
             .into_operational_after_catalog_validation()
@@ -5988,21 +5917,9 @@ mod tests {
             std::sync::Arc::new(Observer(sender)),
         )
         .unwrap();
-        store.initialize_legacy_fixture(database_id()).unwrap();
-        let lineage = riffdb_storage_api::ChangelogLineageV3::new(
-            database_id(),
-            1,
-            riffdb_storage_api::LeadershipEpochV1::initial(),
-        )
-        .unwrap();
-        let anchor = crate::changelog_v3_activation::activate_validated(
-            store.shared.database.begin_write().unwrap(),
-            lineage,
-            riffdb_types::DualFrontier::INITIAL,
-        )
-        .unwrap();
+        let anchor = store.initialize_fresh_v3_fixture(database_id()).unwrap();
+        let lineage = anchor.lineage();
         let mut ports = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -6228,7 +6145,6 @@ mod tests {
 
         let store = RedbStore::open(&path.0).expect("recover journal suffix");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let reopened = dormant
@@ -6277,7 +6193,6 @@ mod tests {
             .initialize_database(database_id())
             .expect("initialize");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let ports = dormant
@@ -6316,7 +6231,6 @@ mod tests {
             .initialize_database(database_id())
             .expect("initialize");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let mut ports = dormant
@@ -6614,7 +6528,6 @@ mod tests {
         drop(ports);
         let store = RedbStore::open(&path.0).expect("reopen database");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let reopened = dormant
@@ -6928,7 +6841,6 @@ mod tests {
             .initialize_database(database_id())
             .expect("initialize controlled database");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let mut ports = dormant

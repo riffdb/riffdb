@@ -423,7 +423,7 @@ mod tests {
         // command authority directly; it must not claim a V3 receipt chain
         // whose tail still describes an empty database.
         store
-            .initialize_legacy_fixture(base_segment.database_id())
+            .initialize_database(base_segment.database_id())
             .unwrap();
         let write = store.shared.database.begin_write().unwrap();
         write

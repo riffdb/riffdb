@@ -1,19 +1,25 @@
-//! Atomic installation primitive for ADR-0186. Production startup must supply
-//! complete structural/catalog validation before upgrading an existing inactive
-//! store. Fresh V2 creation belongs only to the transaction that proved Empty;
-//! ordinary startup still validates every root before granting operational ports.
+//! The changelog history and source-hold table definitions every V3 store
+//! holds. No production path activates V3 on an earlier store (ADR-0399):
+//! the ADR-0186 activation primitive below is compiled only for tests.
 
-use redb::{Durability, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
+use redb::TableDefinition;
+#[cfg(test)]
+use redb::{Durability, ReadableTable, TableHandle, WriteTransaction};
+use riffdb_storage_api::AuthoritativeNamespaceV1 as N;
+#[cfg(test)]
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, ApplicationSequenceAllocator, AuthoritativeMutationV3,
-    AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2,
-    AuthoritativeTransactionBindingV3, AuthoritativeTransactionV3, ChangelogAttributionV3,
-    ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
-    ChangelogTransactionAllocator, ReplicationFollowerStateV3, ReplicationPrimaryAdmissionV1,
-    StorageError, StorageErrorKind, proto_codec::*,
+    AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2, AuthoritativeTransactionBindingV3,
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3,
+    ChangelogHistoryStateV3, ChangelogLineageV3, ChangelogTransactionAllocator,
+    ReplicationFollowerStateV3, ReplicationPrimaryAdmissionV1, StorageError, StorageErrorKind,
+    proto_codec::*,
 };
-use riffdb_types::{AdministrationSequence, CommitSequence, DualFrontier, SchemaHash};
+use riffdb_types::SchemaHash;
+#[cfg(test)]
+use riffdb_types::{AdministrationSequence, CommitSequence, DualFrontier};
 
+#[cfg(test)]
 use crate::{
     error::{codec_error, precommit_storage_error, storage_error, table_error},
     layout::*,
@@ -30,6 +36,7 @@ pub(crate) const HISTORY: TableDefinition<&[u8], &[u8]> =
 pub(crate) const SOURCE_HOLDS: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new(N::ReplicationSourceHolds.table());
 
+#[cfg(test)]
 fn key(namespace: N) -> Result<&'static str, StorageError> {
     namespace
         .metadata_key()
@@ -53,6 +60,7 @@ pub(crate) fn stage_validated(
 
 /// [`stage_validated`] for the store at `store`, whose file name a test
 /// build's activation identity is derived from.
+#[cfg(test)]
 pub(crate) fn stage_validated_at(
     transaction: &mut WriteTransaction,
     lineage: ChangelogLineageV3,
@@ -73,6 +81,7 @@ pub(crate) fn stage_validated_at(
 /// for it: such a store was written before ADR-0398 and is refused, as every
 /// store without an instance identity is. Only the frozen pre-V3 fixtures of
 /// the test build, which no release writes, activate with a fixture identity.
+#[cfg(test)]
 fn activated_store_instance(
     lineage: ChangelogLineageV3,
     store: &std::path::Path,
@@ -88,20 +97,7 @@ fn activated_store_instance(
     }
 }
 
-pub(crate) fn stage_validated_completed(
-    transaction: &mut WriteTransaction,
-    lineage: ChangelogLineageV3,
-    frontier: DualFrontier,
-    proof: &crate::startup::CompleteRegistryValidation,
-    store: &std::path::Path,
-) -> Result<ChangelogHistoryStateV3, StorageError> {
-    if lineage.catalog_digest() != AuthoritativeStateCatalogV1.digest() {
-        return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-    }
-    let store_instance = activated_store_instance(lineage, store)?;
-    stage(transaction, lineage, frontier, Some(proof), store_instance)
-}
-
+#[cfg(test)]
 fn stage(
     transaction: &mut WriteTransaction,
     lineage: ChangelogLineageV3,

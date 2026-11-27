@@ -22,13 +22,7 @@ fn private_root_fixture(
     if v2 {
         store.initialize_database(id).unwrap();
     } else {
-        store.initialize_legacy_fixture(id).unwrap();
-        crate::changelog_v3_activation::activate_validated(
-            store.shared.database.begin_write().unwrap(),
-            ChangelogLineageV3::new(id, 1, LeadershipEpochV1::initial()).unwrap(),
-            DualFrontier::INITIAL,
-        )
-        .unwrap();
+        store.initialize_fresh_v3_fixture(id).unwrap();
     }
     let read = store.shared.database.begin_read().unwrap();
     let history = crate::changelog_v3_roots::validate_retained_history(&read)

@@ -208,58 +208,6 @@ fn retired_join_refuses_a_contradictory_receipt_and_revokes_the_join() {
 }
 
 #[test]
-fn conversion_receipt_evidence_refuses_another_requests_success() {
-    let scope = crate::test_path::ScopedDirectory::new("conversion-other-success");
-    let (mut owner, record, _) = retired(&scope);
-    assert_eq!(
-        owner.conversion_receipt_evidence(&record, false).unwrap(),
-        PromotionReceiptEvidenceV1::Joined
-    );
-    assert!(
-        owner.conversion_receipt_evidence(&record, true).is_err(),
-        "a present receipt is never waived"
-    );
-    let original = record.attempt();
-    let initial = ReplicationPromotionReceiptV1::attempted(
-        original.request(),
-        RequestId::from_unix_milliseconds_and_random(1234, [0x68; 10]).unwrap(),
-        original.principal().clone(),
-        original.approval_id().cloned(),
-        original.timestamp(),
-    );
-    owner.persist_promotion_receipt(&initial).unwrap();
-    let mut other = ReplicationPromotionReceiptV1::from_canonical_parts(
-        initial.request(),
-        initial.request_id(),
-        initial.principal().clone(),
-        initial.approval_id().cloned(),
-        initial.timestamp(),
-        original.selection().cloned(),
-        original.steps().to_vec(),
-    )
-    .unwrap();
-    for phase in [
-        ReplicationPromotionPhaseV1::CutoverCommitted,
-        ReplicationPromotionPhaseV1::Validated,
-        ReplicationPromotionPhaseV1::Succeeded,
-    ] {
-        other
-            .advance(ReplicationPromotionStepV1::Phase(phase))
-            .unwrap();
-    }
-    owner.persist_promotion_receipt(&other).unwrap();
-    assert_eq!(other.phase(), ReplicationPromotionPhaseV1::Succeeded);
-    assert_eq!(
-        owner
-            .conversion_receipt_evidence(&record, false)
-            .err()
-            .map(|error| error.kind()),
-        Some(StorageErrorKind::CorruptData),
-        "another request's success is unreconciled against this store"
-    );
-}
-
-#[test]
 fn receipt_loss_acknowledgement_frame_round_trips_and_refuses_torn_or_foreign_files() {
     let scope = crate::test_path::ScopedDirectory::new("receipt-loss-acknowledgement");
     let (owner, _, retirement) = retired(&scope);

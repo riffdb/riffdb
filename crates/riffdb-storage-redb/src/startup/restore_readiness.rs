@@ -101,7 +101,6 @@ pub(crate) fn validate_private_restore_readiness_with_history(
     if session.scan.purpose != EvidenceOpenPurpose::PrivateRestoreReadiness
         || !session.scan.bounded_dirty_startup
         || session.scan.checkpoint_verified
-        || session.scan.v3_activation_required
         || !session.scan.structural_finished
         || !session.scan.historical_finished
         || !session.scan.catalog_validation_complete

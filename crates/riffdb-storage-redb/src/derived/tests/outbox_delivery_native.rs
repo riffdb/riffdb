@@ -46,7 +46,6 @@ fn open_ports(
     }
     .unwrap();
     crate::store::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()

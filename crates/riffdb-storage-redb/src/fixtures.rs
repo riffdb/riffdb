@@ -588,16 +588,6 @@ pub fn plant_unreadable_projection_frontier_fixture(path: &Path) -> Result<(), S
     Ok(())
 }
 
-/// Constructs a frozen predecessor for V1 compatibility tests only. The normal
-/// initialization port always creates current V2 source state.
-#[doc(hidden)]
-pub fn initialize_legacy_database_fixture(
-    store: &mut crate::RedbStore,
-    candidate: riffdb_types::DatabaseId,
-) -> Result<riffdb_storage_api::DatabaseInitializationResult, StorageError> {
-    store.initialize_legacy_fixture(candidate)
-}
-
 /// One sealed, retained journal extent as its verified footer describes it:
 /// generation, frame count, and the first and last covered commit sequences.
 #[doc(hidden)]

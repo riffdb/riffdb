@@ -2336,20 +2336,16 @@ mod tests {
     }
 
     pub(crate) fn operational(label: &str) -> (TestDatabasePath, RedbOperationalPorts) {
-        operational_fixture(label, false)
+        operational_fixture(label)
     }
 
-    fn operational_fixture(label: &str, legacy: bool) -> (TestDatabasePath, RedbOperationalPorts) {
+    fn operational_fixture(label: &str) -> (TestDatabasePath, RedbOperationalPorts) {
         let path = TestDatabasePath::new(label);
         let mut store = RedbStore::open(&path.0).expect("open store");
-        if legacy {
-            store.initialize_legacy_fixture(database_id())
-        } else {
-            store.initialize_database(database_id())
-        }
-        .expect("initialize store");
+        store
+            .initialize_database(database_id())
+            .expect("initialize store");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let ports = dormant
@@ -2598,7 +2594,6 @@ contract Recovery version 1 {
             .expect("insert pre-activation control");
         transaction.commit().expect("commit pre-activation setup");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let mut ports = dormant
@@ -2794,7 +2789,6 @@ contract Recovery version 1 {
 
         let store = RedbStore::open(&path.0).expect("reopen store");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let reopened = dormant
@@ -2859,7 +2853,6 @@ contract Recovery version 1 {
 
         let store = RedbStore::open(&path.0).expect("reopen store");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let reopened = dormant
@@ -3078,7 +3071,6 @@ contract Recovery version 1 {
 
         let store = RedbStore::open(&path.0).expect("reopen store");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let reopened = dormant
@@ -3327,7 +3319,6 @@ contract Recovery version 1 {
 
         let store = RedbStore::open(&path.0).expect("reopen store after derived wipe");
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let mut reopened = dormant

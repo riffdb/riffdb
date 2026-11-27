@@ -215,10 +215,6 @@ impl RedbOperationalPorts {
                 return Err(storage_error(StorageErrorKind::Unavailable));
             }
             Some(read.tentative_locator(history)?)
-        } else if catalog == riffdb_storage_api::AuthoritativeStateCatalogV1.digest()
-            || catalog == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-        {
-            None
         } else {
             return Err(storage_error(StorageErrorKind::Unavailable));
         };

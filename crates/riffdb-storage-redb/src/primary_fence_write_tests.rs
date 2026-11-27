@@ -1,13 +1,13 @@
-//! Isolated V2 transaction fixtures, never a production V1 upgrade path.
+//! Isolated catalog V3 transaction fixtures.
 // req: REP-005, REC-001, STO-012
 use super::*;
 use riffdb_storage_api::{
     AdministrationSequenceAllocator as Allocator, AuditPrincipalV1,
     AuthoritativeMutationV3 as Mutation, AuthoritativeNamespaceV1 as N,
-    AuthoritativeStateCatalogV2, AuthoritativeTransactionBindingV3 as Binding,
-    AuthoritativeTransactionV3 as Receipt, ChangelogAttributionV3 as Source,
-    ChangelogHistoryPointV3 as Point, ChangelogHistoryStateV3 as History,
-    ChangelogLineageV3 as Lineage, ChangelogTransactionSequence as Sequence, FollowerHoldBudget,
+    AuthoritativeTransactionBindingV3 as Binding, AuthoritativeTransactionV3 as Receipt,
+    ChangelogAttributionV3 as Source, ChangelogHistoryPointV3 as Point,
+    ChangelogHistoryStateV3 as History, ChangelogLineageV3 as Lineage,
+    ChangelogTransactionSequence as Sequence, FollowerHoldBudget,
     FollowerRegistrationPhaseV1 as Phase, PrimaryFenceRequestV1 as Request,
     ReplicationAdministrationActionV1 as Action, ReplicationAdministrationOriginV1 as Origin,
     ReplicationPrimaryAdmissionV1 as Admission, ReplicationSourceHoldKindV1 as Kind,
@@ -48,7 +48,7 @@ impl Fixture {
             DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap(),
             2,
             LeadershipEpochV1::new(3).unwrap(),
-            AuthoritativeStateCatalogV2.digest(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
         )
         .unwrap();
         let principal = AuditPrincipalV1::new(
@@ -173,7 +173,7 @@ impl Fixture {
         let history = History::new(lineage, anchor, tail, registered_at).unwrap();
         Self {
             history,
-            admission: Admission::active(lineage).unwrap(),
+            admission: Admission::active_catalog_bound(lineage).unwrap(),
             policy,
             request,
             principal,
@@ -245,7 +245,7 @@ fn fence_plan_keeps_application_head_and_binds_exact_control_receipt() {
             .find(|m| m.namespace() == N::Audit)
             .unwrap();
         assert_eq!(
-            decode_primary_fence_administration_v1(audit.value().unwrap())
+            decode_primary_fence_administration(audit.value().unwrap())
                 .unwrap()
                 .value(),
             &plan.record
@@ -532,7 +532,7 @@ impl Fixture {
         assert_eq!(record.is_some(), fenced);
         assert_eq!(receipt.is_some(), fenced);
         if fenced {
-            let record = decode_primary_fence_administration_v1(record.unwrap().value()).unwrap();
+            let record = decode_primary_fence_administration(record.unwrap().value()).unwrap();
             assert_eq!(record.value(), &plan.record);
             assert_eq!(record.value().principal(), &self.principal);
             assert_eq!(record.value().request_id(), self.request.request_id());
@@ -594,7 +594,7 @@ fn fence_transaction_refuses_changed_or_missing_evidence_without_mutation() {
             }
             1 => {
                 let bytes =
-                    encode_replication_primary_admission_v1(&f.plan().unwrap().admission).unwrap();
+                    encode_replication_primary_admission(&f.plan().unwrap().admission).unwrap();
                 write
                     .open_table(META)
                     .unwrap()
@@ -653,7 +653,7 @@ fn fence_transaction_refuses_changed_or_missing_evidence_without_mutation() {
             }
             6 => {
                 let plan = f.plan().unwrap();
-                let bytes = encode_primary_fence_administration_v1(&plan.record).unwrap();
+                let bytes = encode_primary_fence_administration(&plan.record).unwrap();
                 write
                     .open_table(AUDIT)
                     .unwrap()
@@ -788,8 +788,8 @@ fn retained_fence_refuses_replaced_active_metadata_and_a_second_fence() {
     let successor = plan.successor;
     let next_administration = plan.next_administration;
     plan.stage(&database).unwrap().commit_for_test().unwrap();
-    let active = Admission::active(successor.lineage()).unwrap();
-    let bytes = encode_replication_primary_admission_v1(&active).unwrap();
+    let active = Admission::active_catalog_bound(successor.lineage()).unwrap();
+    let bytes = encode_replication_primary_admission(&active).unwrap();
     let write = database.begin_write().unwrap();
     write
         .open_table(META)

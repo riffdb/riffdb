@@ -85,10 +85,9 @@ pub use store::{
     RedbMigrationDiskReservation,
 };
 pub use store::{
-    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,
-    PromotionReceiptLossAcknowledgementFailureV1, PromotionReceiptLossAcknowledgementModeV1,
-    PromotionReceiptLossAcknowledgementV1, PromotionRetirementOutcomeV1,
-    ReadyPromotionConversionV1, RetiredPromotionJoinV1, RetiredPromotionReceiptV1,
+    PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementFailureV1,
+    PromotionReceiptLossAcknowledgementModeV1, PromotionReceiptLossAcknowledgementV1,
+    PromotionRetirementOutcomeV1, RetiredPromotionJoinV1, RetiredPromotionReceiptV1,
     RetiredPromotionV1, ValidatedPromotionSourceV1,
 };
 

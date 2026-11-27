@@ -129,7 +129,7 @@ impl PreparedRestoreAnchor {
     ) -> Result<(), StorageError> {
         use crate::native_source_fresh::inheritance as recipe;
         if current.lineage().catalog_digest() != AuthoritativeStateCatalogV3.digest() {
-            return Ok(());
+            return Err(storage_error(StorageErrorKind::CorruptData));
         }
         let audit = transaction
             .open_table(crate::layout::AUDIT)
@@ -195,63 +195,18 @@ impl PreparedRestoreAnchor {
             predecessor.lineage().catalog_digest(),
         )
         .map_err(|_| corrupt())?;
-        if lineage.catalog_digest() == AuthoritativeStateCatalogV3.digest() {
-            return Self::native_at_frontier(
-                transaction,
-                predecessor,
-                frontier,
-                lineage,
-                selection,
-                store_instance,
-            );
+        // Only a catalog V3 store is restored (ADR-0399).
+        if lineage.catalog_digest() != AuthoritativeStateCatalogV3.digest() {
+            return Err(corrupt());
         }
-        let (sequence, allocator) = ChangelogTransactionAllocator::initial()
-            .allocate_one()
-            .map_err(|_| storage_error(StorageErrorKind::SequenceExhausted))?;
-        let receipt = AuthoritativeTransactionV3::new_for_catalog(
-            AuthoritativeTransactionBindingV3 {
-                database_id: lineage.database_id(),
-                history_incarnation: incarnation,
-                predecessor: None,
-                sequence,
-                predecessor_frontier: frontier,
-                covered_frontier: frontier,
-                prior_history_hash: [0; 32],
-            },
-            ChangelogAttributionV3::RestoreAnchor,
-            vec![],
-            lineage.catalog_digest(),
-        )
-        .map_err(|_| corrupt())?;
-        let point = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt())?;
-        let successor =
-            ChangelogHistoryStateV3::new(lineage, point, point, point).map_err(|_| corrupt())?;
-        Ok(Self {
+        Self::native_at_frontier(
+            transaction,
             predecessor,
-            successor,
-            history: encode_changelog_history_state_v3(successor).map_err(codec_error)?,
-            allocator: encode_changelog_transaction_allocator_v3(allocator).map_err(codec_error)?,
-            // A restored store is a new store (ADR-0398 decision 3).
-            follower: encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached(
-                store_instance,
-            ))
-            .map_err(codec_error)?,
-            admission: if lineage.catalog_digest()
-                == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-            {
-                Some(
-                    encode_replication_primary_admission_v1(
-                        &riffdb_storage_api::ReplicationPrimaryAdmissionV1::active(lineage)
-                            .map_err(|_| corrupt())?,
-                    )
-                    .map_err(codec_error)?,
-                )
-            } else {
-                None
-            },
-            receipt: receipt.encode().map_err(|_| corrupt())?,
-            native: None,
-        })
+            frontier,
+            lineage,
+            selection,
+            store_instance,
+        )
     }
 
     /// Catalog V3 RestoreAnchor (ADR-0326 decision 14, ADR-0384 decision 5):

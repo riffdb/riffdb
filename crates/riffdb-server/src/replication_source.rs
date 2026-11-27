@@ -157,16 +157,21 @@ pub(crate) fn request_lineage(
 ) -> Result<ChangelogLineageV3, ReplicationFailure> {
     let invalid =
         || ReplicationFailure::Source(riffdb_errors::ReplicationStreamErrorV3::InvalidPosition);
-    let coordinates = ChangelogLineageV3::new(
+    let epoch = LeadershipEpochV1::new(request.leadership_epoch).ok_or_else(invalid)?;
+    if request.history_incarnation == 0 {
+        return Err(invalid());
+    }
+    // Only catalog V3 is served (ADR-0399); a reserved catalog V1 or V2
+    // identity is the typed unsupported-catalog refusal.
+    if request.catalog_digest != riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
+        return Err(ReplicationFailure::Source(
+            riffdb_errors::ReplicationStreamErrorV3::UnsupportedCatalog,
+        ));
+    }
+    ChangelogLineageV3::new_with_catalog(
         request.database_id,
         request.history_incarnation,
-        LeadershipEpochV1::new(request.leadership_epoch).ok_or_else(invalid)?,
-    )
-    .map_err(|_| invalid())?;
-    ChangelogLineageV3::new_with_catalog(
-        coordinates.database_id(),
-        coordinates.history_incarnation(),
-        coordinates.leadership_epoch(),
+        epoch,
         request.catalog_digest,
     )
     .map_err(|_| {

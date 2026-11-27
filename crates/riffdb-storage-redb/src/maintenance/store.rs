@@ -65,10 +65,7 @@ pub use promotion_reconciliation::{
 };
 #[path = "promotion_retirement_store.rs"]
 mod promotion_retirement;
-pub use promotion_retirement::{
-    PreparedPromotionConversionV1, PromotionRetirementOutcomeV1, ReadyPromotionConversionV1,
-    ValidatedPromotionSourceV1,
-};
+pub use promotion_retirement::{PromotionRetirementOutcomeV1, ValidatedPromotionSourceV1};
 #[path = "promotion_receipt_store.rs"]
 mod promotion_receipts;
 use promotion_receipts::AcknowledgementWriteFailure;

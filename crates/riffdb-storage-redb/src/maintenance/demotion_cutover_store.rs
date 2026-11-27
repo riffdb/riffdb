@@ -25,10 +25,9 @@ use crate::{
 use redb::{Durability, ReadTransaction, ReadableTable, WriteTransaction};
 use riffdb_storage_api::{
     AdministrationSequenceAllocator, AuthoritativeMutationV3, AuthoritativeNamespaceV1 as N,
-    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3,
-    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3,
-    ChangelogHistoryStateV3, ChangelogLineageV3, ReplicationAuthorityClassV1,
-    ReplicationSourceHoldIdV1, ReplicationTransferV1, proto_codec::*,
+    AuthoritativeNamespaceV3, AuthoritativeStateCatalogV3, AuthoritativeTransactionV3,
+    ChangelogAttributionV3, ChangelogHistoryPointV3, ChangelogHistoryStateV3, ChangelogLineageV3,
+    ReplicationAuthorityClassV1, ReplicationSourceHoldIdV1, ReplicationTransferV1, proto_codec::*,
 };
 
 impl RedbMaintenanceStorage {
@@ -474,9 +473,7 @@ struct SwitchoverAnchor {
 impl SwitchoverAnchor {
     fn decode(new_lineage: ChangelogLineageV3, encoded: &[u8]) -> Result<Self, StorageError> {
         let catalog = new_lineage.catalog_digest();
-        if catalog != AuthoritativeStateCatalogV2.digest()
-            && catalog != AuthoritativeStateCatalogV3.digest()
-        {
+        if catalog != AuthoritativeStateCatalogV3.digest() {
             return Err(corrupt());
         }
         let receipt = AuthoritativeTransactionV3::decode(encoded).map_err(|_| corrupt())?;

@@ -108,7 +108,6 @@ fn production_audit_writer_selects_v3_only_for_follower_targets_and_recovers_mix
     drop(ports);
     let store = RedbStore::open(&path.0).unwrap();
     let reopened = crate::store::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
@@ -186,16 +185,8 @@ fn follower_audit_generation_crash_child() {
     let mut store =
         RedbStore::open_with_commit_profile(path, crate::store::RedbCommitProfile::Hardened)
             .unwrap();
-    store.initialize_legacy_fixture(database_id()).unwrap();
-    crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        riffdb_storage_api::ChangelogLineageV3::new(database_id(), 1, LeadershipEpochV1::initial())
-            .unwrap(),
-        riffdb_types::DualFrontier::INITIAL,
-    )
-    .unwrap();
+    store.initialize_fresh_v3_fixture(database_id()).unwrap();
     let mut ports = crate::store::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()

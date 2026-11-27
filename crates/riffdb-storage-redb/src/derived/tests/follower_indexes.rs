@@ -679,7 +679,7 @@ fn segment_for_mismatch(
 // req: REP-002, REP-003, PERF-007
 #[test]
 fn pinned_payload_resolution_releases_the_index_publication_guard_before_storage_io() {
-    let (_path, ports) = operational_fixture("payload-publication-custody", true);
+    let (_path, ports) = operational_fixture("payload-publication-custody");
     let (segment, encoded) = segment(vec![capsule(CommitSequence::first())], None);
     ports.assert_payload_io_releases_publication(Arc::new(segment), encoded.as_bytes());
 }
@@ -687,7 +687,7 @@ fn pinned_payload_resolution_releases_the_index_publication_guard_before_storage
 // req: REP-002, REP-003
 #[test]
 fn captured_payload_keeps_its_authority_and_does_not_repopulate_a_replaced_index() {
-    let (_path, ports) = operational_fixture("payload-replaced-index", true);
+    let (_path, ports) = operational_fixture("payload-replaced-index");
     let (segment, encoded) = segment(vec![capsule(CommitSequence::first())], None);
     ports.assert_payload_keeps_captured_authority(Arc::new(segment), encoded.as_bytes(), true);
 }
@@ -695,7 +695,7 @@ fn captured_payload_keeps_its_authority_and_does_not_repopulate_a_replaced_index
 // req: REP-002, REP-003, REC-005
 #[test]
 fn captured_payload_reads_its_original_row_and_refuses_a_corrupt_successor_even_when_cached() {
-    let (_path, ports) = operational_fixture("payload-corrupt-successor", true);
+    let (_path, ports) = operational_fixture("payload-corrupt-successor");
     let (segment, encoded) = segment(vec![capsule(CommitSequence::first())], None);
     ports.assert_payload_keeps_captured_authority(Arc::new(segment), encoded.as_bytes(), false);
 }
@@ -831,7 +831,7 @@ fn an_evicted_captured_payload_reenters_only_after_authority_validation() {
 // req: REP-002, REP-003
 #[test]
 fn newest_private_command_segment_keeps_non_tail_audit_records_resolvable() {
-    let (_path, ports) = operational_fixture("private-command-audit-members", true);
+    let (_path, ports) = operational_fixture("private-command-audit-members");
     let (published, encoded) = segment(vec![capsule(CommitSequence::first())], None);
     let (staged, _) = segment(
         vec![

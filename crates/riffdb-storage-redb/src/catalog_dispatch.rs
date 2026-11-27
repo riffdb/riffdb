@@ -1,48 +1,29 @@
 //! Exact closed catalog dispatch for native physical/state inventories.
-//! New source domains cannot enter a predecessor catalog by table-name guess.
+//! This release reads only catalog V3 (ADR-0399): a reserved catalog V1 or V2
+//! identity in a store this binary opened is corrupt data, never dispatched.
 
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV3 as N, AuthoritativeStateCatalogV1, AuthoritativeStateCatalogV2,
-    AuthoritativeStateCatalogV3, StorageError, StorageErrorKind,
+    AuthoritativeNamespaceV3 as N, AuthoritativeStateCatalogV3, StorageError, StorageErrorKind,
 };
 
-pub(crate) fn namespaces(catalog: [u8; 32]) -> Result<impl Iterator<Item = N>, StorageError> {
-    if catalog != AuthoritativeStateCatalogV1.digest()
-        && catalog != AuthoritativeStateCatalogV2.digest()
-        && catalog != AuthoritativeStateCatalogV3.digest()
-    {
-        return Err(crate::error::storage_error(StorageErrorKind::CorruptData));
+/// Refuses every catalog but V3 as corrupt data in an opened store.
+pub(crate) fn require_catalog_v3(catalog: [u8; 32]) -> Result<(), StorageError> {
+    if catalog == AuthoritativeStateCatalogV3.digest() {
+        Ok(())
+    } else {
+        Err(crate::error::storage_error(StorageErrorKind::CorruptData))
     }
-    Ok(AuthoritativeStateCatalogV3
-        .namespaces()
-        .filter(move |namespace| {
-            let selected = if catalog == AuthoritativeStateCatalogV1.digest() {
-                AuthoritativeStateCatalogV1
-                    .by_tag(namespace.tag())
-                    .map(N::from)
-            } else if catalog == AuthoritativeStateCatalogV2.digest() {
-                AuthoritativeStateCatalogV2
-                    .by_tag(namespace.tag())
-                    .map(N::from)
-            } else {
-                AuthoritativeStateCatalogV3.by_tag(namespace.tag())
-            };
-            selected == Some(*namespace)
-        }))
 }
 
+pub(crate) fn namespaces(catalog: [u8; 32]) -> Result<impl Iterator<Item = N>, StorageError> {
+    require_catalog_v3(catalog)?;
+    Ok(AuthoritativeStateCatalogV3.namespaces())
+}
+
+/// Catalog V3 always governs primary admission; any other catalog refuses.
 pub(crate) fn requires_primary_admission(catalog: [u8; 32]) -> Result<bool, StorageError> {
-    if catalog == AuthoritativeStateCatalogV1.digest() {
-        Ok(false)
-    } else if catalog == AuthoritativeStateCatalogV2.digest()
-        || catalog == AuthoritativeStateCatalogV3.digest()
-    {
-        Ok(true)
-    } else {
-        Err(crate::error::storage_error(
-            StorageErrorKind::IncompatibleFormat,
-        ))
-    }
+    require_catalog_v3(catalog)?;
+    Ok(true)
 }
 
 pub(crate) fn lookup(
@@ -62,19 +43,10 @@ pub(crate) fn lookup(
 pub(crate) fn encode_catalog_root(
     catalog: [u8; 32],
 ) -> Result<riffdb_storage_api::CanonicalStoredEnvelopeV1, StorageError> {
-    use riffdb_storage_api::proto_codec::{
-        encode_authoritative_state_catalog_v1, encode_authoritative_state_catalog_v2,
-        encode_authoritative_state_catalog_v3,
-    };
-    if catalog == AuthoritativeStateCatalogV1.digest() {
-        encode_authoritative_state_catalog_v1(AuthoritativeStateCatalogV1)
-    } else if catalog == AuthoritativeStateCatalogV2.digest() {
-        encode_authoritative_state_catalog_v2(AuthoritativeStateCatalogV2)
-    } else if catalog == AuthoritativeStateCatalogV3.digest() {
-        encode_authoritative_state_catalog_v3(AuthoritativeStateCatalogV3)
-    } else {
-        return Err(crate::error::storage_error(StorageErrorKind::CorruptData));
-    }
+    require_catalog_v3(catalog)?;
+    riffdb_storage_api::proto_codec::encode_authoritative_state_catalog_v3(
+        AuthoritativeStateCatalogV3,
+    )
     .map_err(crate::error::codec_error)
 }
 
@@ -88,15 +60,12 @@ const V3_SOURCE_NAMESPACES: [N; 4] = [
     N::ProjectionSourceMaintenance,
 ];
 
-/// Opens exactly the catalog's source tables; nothing for V1 or V2.
+/// Opens exactly the catalog V3 source tables.
 pub(crate) fn open_source_tables(
     transaction: &redb::WriteTransaction,
     catalog: [u8; 32],
 ) -> Result<(), StorageError> {
-    if catalog != AuthoritativeStateCatalogV3.digest() {
-        drop(namespaces(catalog)?);
-        return Ok(());
-    }
+    require_catalog_v3(catalog)?;
     for source in V3_SOURCE_NAMESPACES {
         let definition: redb::TableDefinition<&[u8], &[u8]> =
             redb::TableDefinition::new(source.table());

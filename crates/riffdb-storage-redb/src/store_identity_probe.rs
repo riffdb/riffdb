@@ -328,9 +328,7 @@ mod tests {
 
         let stored = database_id(31);
         let mut store = crate::RedbStore::open(&database).expect("open store");
-        store
-            .initialize_legacy_fixture(stored)
-            .expect("initialize store");
+        store.initialize_database(stored).expect("initialize store");
         drop(store);
         remove_journals(&database);
         assert_eq!(probe_store_database_id(&database).unwrap(), Some(stored));
@@ -360,9 +358,7 @@ mod tests {
         let clean = scratch.join("clean.redb");
         let stored = database_id(33);
         let mut store = crate::RedbStore::open(&clean).expect("open store");
-        store
-            .initialize_legacy_fixture(stored)
-            .expect("initialize store");
+        store.initialize_database(stored).expect("initialize store");
         drop(store);
         // An image of the engine taken while a writer holds it open and has
         // committed since opening is what a crash leaves behind.

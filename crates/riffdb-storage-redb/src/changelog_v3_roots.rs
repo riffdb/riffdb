@@ -901,7 +901,6 @@ fn validate_root_evidence(
     // remains mandatory for every source and physical source-history image.
     if let Some((attached, applied, _)) = follower.attached_state()
         && (reader.history_empty()?
-            || catalog == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
             || catalog == riffdb_storage_api::AuthoritativeStateCatalogV3.digest())
     {
         if attached != lineage

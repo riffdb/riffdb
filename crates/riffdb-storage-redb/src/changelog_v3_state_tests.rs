@@ -7,10 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
 use riffdb_storage_api::{
     AuthoritativeNamespaceV1 as N, AuthoritativeStateCatalogV1, AuthoritativeStateStepV3,
-    ChangelogHistoryStateV3, ChangelogLineageV3, LeadershipEpochV1, PublishedDurableSnapshot,
-    ReplicationAuthorityClassV1 as Class,
+    ChangelogHistoryStateV3, PublishedDurableSnapshot, ReplicationAuthorityClassV1 as Class,
 };
-use riffdb_types::{DatabaseId, DualFrontier};
+use riffdb_types::DatabaseId;
 
 use super::RedbPublishedSnapshot;
 use crate::{checkpoint_root::CheckpointRoot, layout::META, store::RedbReadAccess};
@@ -27,10 +26,11 @@ fn inventory_fixture() -> (
     let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
     let database =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x75; 10]).unwrap();
-    store.initialize_legacy_fixture(database).unwrap();
-    // Populate every pre-activation domain before the isolated fixture anchor.
-    // Retain actual core metadata; arbitrary payloads prove transport custody,
-    // not catalog semantics or a serving database's readiness.
+    let history = store.initialize_fresh_v3_fixture(database).unwrap();
+    // Populate every base domain beside the Fresh V3 anchor, without a
+    // receipt: the inventory reads state, and arbitrary payloads prove
+    // transport custody, not catalog semantics or a serving database's
+    // readiness. Actual core metadata is retained.
     let transaction = store.shared.database.begin_write().unwrap();
     for namespace in N::ALL {
         if namespace.requires_v3_activation() || namespace.is_retired_locator_table() {
@@ -56,12 +56,6 @@ fn inventory_fixture() -> (
         }
     }
     transaction.commit().unwrap();
-    let history = crate::changelog_v3_activation::activate_validated(
-        store.shared.database.begin_write().unwrap(),
-        ChangelogLineageV3::new(database, 1, LeadershipEpochV1::initial()).unwrap(),
-        DualFrontier::INITIAL,
-    )
-    .unwrap();
     let pin = store.shared.database.begin_read().unwrap();
     let mut expected = Rows::new();
     for namespace in N::ALL {
@@ -271,27 +265,6 @@ fn authoritative_inventory_row_failure_is_fused_and_redacted() {
         assert_eq!(cursor.next_item().unwrap_err(), failure);
         assert!(!format!("{failure:?} {failure}").contains("private-value"));
     }
-}
-
-#[test]
-fn authoritative_inventory_never_falls_back_to_an_inactive_partial_catalog() {
-    let scope = crate::test_path::ScopedDirectory::new("v3-inactive-state-cursor");
-    let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
-    let database =
-        DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x76; 10]).unwrap();
-    store.initialize_legacy_fixture(database).unwrap();
-    for _ in 0..2 {
-        assert!(matches!(published(&store).authoritative_state_v3(),
-            Err(riffdb_storage_api::ChangelogCursorErrorV3::Storage(error))
-                if error.kind() == riffdb_storage_api::StorageErrorKind::IncompatibleFormat));
-    }
-    assert!(
-        crate::changelog_v3_roots::read_checkpoint_roots(
-            &store.shared.database.begin_read().unwrap()
-        )
-        .unwrap()
-        .is_none()
-    );
 }
 
 #[test]

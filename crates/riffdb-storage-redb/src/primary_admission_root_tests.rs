@@ -1,11 +1,11 @@
-//! Real root readers must understand explicit V2 source evidence.
+//! Real root readers understand catalog V3 source evidence only.
 // req: REP-005, REC-001, STO-012
 use super::*;
 
 #[test]
 fn primary_fence_audit_dispatch_preserves_canonical_bytes_and_sequence() {
     let record = Fixture::new(5).plan().unwrap().record;
-    let canonical = encode_primary_fence_administration_v1(&record).unwrap();
+    let canonical = encode_primary_fence_administration(&record).unwrap();
     let decoded =
         crate::codec::decode_administration_audit_record_v1(canonical.as_bytes()).unwrap();
     assert_eq!(
@@ -26,7 +26,7 @@ fn primary_fence_audit_dispatch_preserves_canonical_bytes_and_sequence() {
 fn v2_partial_admission_routes_to_strict_recovery_without_repairing_roots() {
     let f = Fixture::new(5);
     for value in [
-        encode_replication_primary_admission_v1(&f.admission)
+        encode_replication_primary_admission(&f.admission)
             .unwrap()
             .into_bytes(),
         vec![0xff],
@@ -90,7 +90,7 @@ fn v2_clean_root_admission_rollback_must_not_reuse_v1_binding() {
         .unwrap()
         .insert(
             crate::primary_admission_roots::key().unwrap(),
-            encode_replication_primary_admission_v1(&f.admission)
+            encode_replication_primary_admission(&f.admission)
                 .unwrap()
                 .as_bytes(),
         )

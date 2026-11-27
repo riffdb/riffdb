@@ -810,29 +810,17 @@ pub(crate) fn decode_administration_audit_record_v1(
                 })
                 .map_err(codec_error)
         }
-        "riffdb.storage.v1.StoredPrimaryFenceAdministrationV1" => {
-            decode_audit_variant(encoded, storage::decode_primary_fence_administration_v1)
-                .map(|item| {
-                    map_item(item, |record| {
-                        storage::StoredAdministrationAuditRecordV1::PrimaryFence(Box::new(record))
-                    })
-                })
-                .map_err(codec_error)
+        // Revision-1 fence and promotion records belong to the reserved
+        // catalog V2 (ADR-0399): an opened store holding one is corrupt.
+        "riffdb.storage.v1.StoredPrimaryFenceAdministrationV1"
+        | "riffdb.storage.v1.StoredPromotionAdministrationV1" => {
+            Err(storage_error(storage::StorageErrorKind::CorruptData))
         }
         "riffdb.storage.v1.StoredPrimaryFenceAdministrationV2" => {
             decode_audit_variant(encoded, storage::decode_primary_fence_administration_v2)
                 .map(|item| {
                     map_item(item, |record| {
                         storage::StoredAdministrationAuditRecordV1::PrimaryFence(Box::new(record))
-                    })
-                })
-                .map_err(codec_error)
-        }
-        "riffdb.storage.v1.StoredPromotionAdministrationV1" => {
-            decode_audit_variant(encoded, storage::decode_promotion_administration_v1)
-                .map(|item| {
-                    map_item(item, |record| {
-                        storage::StoredAdministrationAuditRecordV1::Promotion(Box::new(record))
                     })
                 })
                 .map_err(codec_error)
@@ -947,26 +935,6 @@ fn decode_administration_audit_record_compat(
         Ok(item) => {
             return Ok(map_item(item, |record| {
                 storage::StoredAdministrationAuditRecordV1::Replication(Box::new(record))
-            }));
-        }
-        Err(error) if error.kind() == storage::DurableCodecErrorKind::UnexpectedRecordType => {}
-        Err(error) => return Err(codec_error(error)),
-    }
-
-    match decode_audit_variant(encoded, storage::decode_primary_fence_administration_v1) {
-        Ok(item) => {
-            return Ok(map_item(item, |record| {
-                storage::StoredAdministrationAuditRecordV1::PrimaryFence(Box::new(record))
-            }));
-        }
-        Err(error) if error.kind() == storage::DurableCodecErrorKind::UnexpectedRecordType => {}
-        Err(error) => return Err(codec_error(error)),
-    }
-
-    match decode_audit_variant(encoded, storage::decode_promotion_administration_v1) {
-        Ok(item) => {
-            return Ok(map_item(item, |record| {
-                storage::StoredAdministrationAuditRecordV1::Promotion(Box::new(record))
             }));
         }
         Err(error) if error.kind() == storage::DurableCodecErrorKind::UnexpectedRecordType => {}

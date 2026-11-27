@@ -27,7 +27,6 @@ fn compact_export_crash_and_unknown_outcome_keep_complete_head_page_pairs() {
         };
         let store = RedbStore::open_with_test_controller(&path, controller).unwrap();
         let mut ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -319,7 +318,6 @@ fn open(path: &std::path::Path) -> RedbOperationalPorts {
         store.shared.commit_durable(transaction).unwrap();
     }
     RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()

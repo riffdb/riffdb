@@ -32,10 +32,6 @@ pub(crate) use promotion::{validate_committed_promotion, validate_reconciled_pro
 mod archive_follower;
 pub(crate) use archive_follower::{open_validated_archive_follower, validate_archive_follower};
 
-#[path = "startup_v3_activation.rs"]
-mod v3_activation;
-pub(crate) use v3_activation::PendingV3Activation;
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -163,7 +159,6 @@ struct CompletedLogicalSnapshot {
     cancellation: Option<Arc<AtomicBool>>,
     inputs: StartupValidationInputs,
     registry_completion: Option<CompleteRegistryValidation>,
-    v3_activation_required: bool,
     terminal_execution_failure_rows: u64,
 }
 
@@ -628,6 +623,7 @@ impl CompleteRegistryValidation {
             && prior.history_incarnation() < history_incarnation
     }
 
+    #[cfg(test)]
     pub(crate) fn activation_registry(
         &self,
         before_registry: &[u8],
@@ -1002,6 +998,11 @@ impl RedbStore {
         };
         // The private inventory check proved the distinct reconstruction roots.
         let v3_active = private.is_some() || v3_history.is_some();
+        // Every store this release opens is a Fresh V3 store with retained V3
+        // history; nothing activates V3 on an earlier store (ADR-0399).
+        if !v3_active {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
         // ADR-0260: a source whose catalog carries primary admission (V2,
         // and V3 by ADR-0384 decision 3) had its admission and referenced
         // fence point-validated by read_checkpoint_roots above; the
@@ -1185,7 +1186,6 @@ impl RedbStore {
                     open_session_id,
                     retained_metadata: snapshot.retained_metadata,
                     inputs,
-                    v3_activation_required: false,
                     bounded_dirty_startup: true,
                     clean_close_declined_reason,
                     structural_counts,
@@ -1395,7 +1395,6 @@ impl RedbStore {
                 open_session_id,
                 retained_metadata: snapshot.retained_metadata,
                 inputs,
-                v3_activation_required: !v3_active,
                 bounded_dirty_startup: false,
                 clean_close_declined_reason,
                 structural_counts,
@@ -1539,28 +1538,6 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
                 riffdb_storage_api::FormatRefusalCause::EarlierIndexRowEncoding,
             ))
         } else {
-            if self.scan.v3_activation_required {
-                if self.scan.checkpoint_verified || self.scan.any_finding_seen {
-                    return Err(corrupt());
-                }
-                let pending = PendingV3Activation::from_finished_session(
-                    lease,
-                    self.scan.durable_commit_epoch,
-                    self.scan.retained_metadata.clone(),
-                    self.scan.terminal_execution_failure_rows,
-                    registry_completion,
-                );
-                return Ok(StructurallyOpened::from_finished_session(
-                    self.scan.database_id,
-                    self.scan.open_session_id,
-                    self.scan.retained_metadata,
-                    RedbDormantPorts {
-                        shared: Arc::clone(&self.scan.shared),
-                        pending_v3_activation: Some(Box::new(pending)),
-                    },
-                    RedbCompletionAuthority { _private: () },
-                ));
-            }
             // ADR-0019 A1 write gate: the checkpoint is written ONLY when this
             // validation session produced ZERO findings of ANY scope. A finding
             // of any severity (authoritative, outbox, projection, sampled)
@@ -1614,7 +1591,6 @@ impl StructuralEvidenceSession for RedbStructuralEvidenceSession {
                 self.scan.retained_metadata,
                 RedbDormantPorts {
                     shared: Arc::clone(&self.scan.shared),
-                    pending_v3_activation: None,
                 },
                 RedbCompletionAuthority { _private: () },
             ))
@@ -1684,10 +1660,7 @@ impl RedbStructuralEvidenceSession {
         };
         let registry = riffdb_storage_api::decode_record_registry(prior.value())
             .map_err(crate::error::codec_error)?;
-        if registry.value().digest() != riffdb_storage_api::current_record_registry_digest()
-            && !(self.scan.v3_activation_required
-                && registry.value().digest() == crate::changelog_v3_activation::PRE_V3_REGISTRY)
-        {
+        if registry.value().digest() != riffdb_storage_api::current_record_registry_digest() {
             return Err(corrupt());
         }
         Ok(Some(CompleteRegistryValidation {
@@ -1765,7 +1738,6 @@ impl RedbStructuralEvidenceSession {
             cancellation: self.scan.cancellation,
             inputs: self.scan.inputs,
             registry_completion,
-            v3_activation_required: self.scan.v3_activation_required,
             terminal_execution_failure_rows: self.scan.terminal_execution_failure_rows,
         })
     }

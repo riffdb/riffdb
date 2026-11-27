@@ -16,10 +16,6 @@ use riffdb_storage_api::{
     ReplicationPromotionPhaseV1 as Phase, StoredPromotionAdministrationV1 as Record,
     StoredPromotionRetirementAdministrationV1 as Retirement, proto_codec::*,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 
 /// What a retirement step found and did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,8 +42,6 @@ pub(in crate::maintenance) enum Placement {
     /// Writer one: the roots are exactly the promotion's initial cutover state,
     /// so the retirement is the first transaction after the anchor.
     InitialCutover,
-    /// Writer two: at the tail of the converted catalog V3 lineage.
-    Tail,
 }
 
 impl RedbMaintenanceStorage {
@@ -58,8 +52,8 @@ impl RedbMaintenanceStorage {
     /// row, the binding must validate, the roots must still be exactly the
     /// initial cutover state with no journal file, and path custody must hold.
     /// An exact existing retirement is reported unchanged, so a retry never
-    /// writes a second record. A catalog V2 promotion is refused: it keeps its
-    /// earlier behaviour until ADR-0384's conversion retires it.
+    /// writes a second record. Only a catalog V3 promotion is retired
+    /// (ADR-0399).
     pub fn retire_validated_promotion(
         &mut self,
         validated: ValidatedPromotionSourceV1,
@@ -241,226 +235,6 @@ pub(in crate::maintenance) fn commit_promotion_retirement(
     retirement_edge("committed");
     verify()?;
     Ok((retirement, PromotionRetirementOutcomeV1::Retired))
-}
-
-/// What the pre-cut promotion step of ADR-0384's conversion found.
-pub enum PreparedPromotionConversionV1 {
-    /// No database exists, the store is an attached follower, or its lineage
-    /// was not created by a promotion: there is nothing to retire.
-    NotApplicable,
-    /// The current promotion already holds its exact retirement.
-    AlreadyRetired,
-    /// Joined (or accepted as lost) and completely validated in this process;
-    /// ready for its retirement after the cut.
-    Ready(Box<ReadyPromotionConversionV1>),
-}
-
-/// A catalog V2 promotion that passed the complete source validation in this
-/// owner and whose receipt evidence was established before the cut. Held only
-/// between the conversion's preparation and its post-cut commit; never
-/// constructed outside this crate.
-pub struct ReadyPromotionConversionV1 {
-    record: Record,
-    evidence: PromotionReceiptEvidenceV1,
-}
-
-impl ReadyPromotionConversionV1 {
-    /// How the external receipt was established before the cut.
-    #[must_use]
-    pub const fn receipt_evidence(&self) -> PromotionReceiptEvidenceV1 {
-        self.evidence
-    }
-}
-
-impl RedbMaintenanceStorage {
-    /// The pre-cut promotion step of ADR-0384's offline conversion (`ADR-0379`
-    /// decisions 12 and 13). The node is stopped and this is its exclusive
-    /// maintenance owner. Writes no logical row and no marker.
-    ///
-    /// For an unretired catalog V2 promotion it joins the exact `Succeeded`
-    /// receipt, or, only when `accept_missing_receipt` is the operator's
-    /// explicit acceptance and no promotion receipt of any kind is present,
-    /// records the evidence as `AbsentAccepted`. It then runs the complete
-    /// source validation itself, in this process, whatever phase the receipt
-    /// names. A present receipt is joined or it refuses; it is never ignored.
-    pub fn prepare_promotion_conversion(
-        &mut self,
-        inputs: StartupValidationInputs,
-        cancellation: Arc<AtomicBool>,
-        accept_missing_receipt: bool,
-    ) -> Result<PreparedPromotionConversionV1, StorageError> {
-        use crate::promotion_cutover::CurrentPromotion;
-        self.reconciled_promotion = None;
-        self.verify_path_custody()?;
-        match fs::symlink_metadata(&self.database_file) {
-            Ok(metadata) if metadata.file_type().is_file() && metadata.len() > 0 => {}
-            Ok(metadata) if metadata.file_type().is_file() => {
-                return Ok(PreparedPromotionConversionV1::NotApplicable);
-            }
-            Ok(_) => return Err(corrupt()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(PreparedPromotionConversionV1::NotApplicable);
-            }
-            Err(error) => return Err(io_unavailable(error)),
-        }
-        let publication =
-            super::native_publication::IntentInventory::read(&self.receipts_directory_guard)?;
-        if publication.current.is_some() || publication.temporary_name().is_some() {
-            // An unfinished native publication owns the next engine open.
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        if !matches!(
-            crate::format_preflight::preflight_durable_format_path(&self.database_file),
-            Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
-        ) {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-        }
-        let (file, marker) = self.open_admissible_promotion_files()?;
-        let record = {
-            let database = InspectionEngine::open(&file)?;
-            self.verify_admissible_promotion_files(&file, &marker)?;
-            let read = database.begin_read()?;
-            let _resolver =
-                crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
-            if crate::follower_lifecycle::is_attached(&read)? {
-                return Ok(PreparedPromotionConversionV1::NotApplicable);
-            }
-            let record = match crate::promotion_cutover::current_promotion(&read)? {
-                CurrentPromotion::None => {
-                    return Ok(PreparedPromotionConversionV1::NotApplicable);
-                }
-                CurrentPromotion::Retired(..) => {
-                    return Ok(PreparedPromotionConversionV1::AlreadyRetired);
-                }
-                CurrentPromotion::Unretired(record) => record,
-            };
-            // An unretired catalog V3 promotion is completed by its own
-            // writer, never by a conversion.
-            if record
-                .attempt()
-                .selection()
-                .ok_or_else(corrupt)?
-                .published_lineage()
-                .catalog_digest()
-                != riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-            {
-                return Err(storage_error(StorageErrorKind::Unavailable));
-            }
-            PromotionValidationBinding {
-                record: record.clone(),
-            }
-            .validate(&read)?;
-            record
-        };
-        self.verify_admissible_promotion_files(&file, &marker)?;
-        let evidence = self.conversion_receipt_evidence(&record, accept_missing_receipt)?;
-        if cancellation.load(Ordering::Acquire) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        // The complete source validation, in this process, while the store
-        // stays privately bound to its promotion (`ADR-0379` decision 12).
-        {
-            let binding = Arc::new(PromotionValidationBinding {
-                record: record.clone(),
-            });
-            let store = crate::RedbStore::open_reconciled_promotion(
-                &self.database_file,
-                &file,
-                binding,
-                crate::RedbCommitProfile::Hardened,
-                crate::store::default_changelog_port(),
-            )?;
-            drop(crate::startup::validate_reconciled_promotion(
-                store,
-                inputs,
-                Arc::clone(&cancellation),
-            )?);
-        }
-        self.verify_admissible_promotion_files(&file, &marker)?;
-        if cancellation.load(Ordering::Acquire) {
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        Ok(PreparedPromotionConversionV1::Ready(Box::new(
-            ReadyPromotionConversionV1 { record, evidence },
-        )))
-    }
-
-    /// The post-cut promotion step of ADR-0384's conversion: writes the
-    /// retirement of a prepared promotion at the tail of the converted catalog
-    /// V3 lineage, which must equal the promotion's lineage with the catalog V3
-    /// digest. The receipt evidence established before the cut must still
-    /// hold. For `AbsentAccepted` the loss acknowledgement is then written.
-    /// The format marker must be current. A repeated call reports
-    /// `AlreadyRetired` and completes the acknowledgement.
-    pub fn commit_promotion_conversion(
-        &mut self,
-        prepared: ReadyPromotionConversionV1,
-    ) -> Result<PromotionRetirementOutcomeV1, StorageError> {
-        self.verify_path_custody()?;
-        if !matches!(
-            crate::format_preflight::preflight_durable_format_path(&self.database_file),
-            Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
-        ) {
-            return Err(storage_error(StorageErrorKind::IncompatibleFormat));
-        }
-        if self.conversion_receipt_evidence(
-            &prepared.record,
-            prepared.evidence == PromotionReceiptEvidenceV1::AbsentAccepted,
-        )? != prepared.evidence
-        {
-            return Err(corrupt());
-        }
-        let (retirement, outcome) =
-            self.write_promotion_retirement(&prepared.record, prepared.evidence, Placement::Tail)?;
-        if retirement.receipt_evidence() == PromotionReceiptEvidenceV1::AbsentAccepted {
-            self.write_receipt_loss_acknowledgement(&retirement)?;
-        }
-        Ok(outcome)
-    }
-
-    /// The receipt evidence of a conversion: the exact `Succeeded` receipt
-    /// joined, or, only on explicit acceptance with no promotion receipt of
-    /// any kind present, `AbsentAccepted`. Anything else refuses.
-    pub(in crate::maintenance) fn conversion_receipt_evidence(
-        &self,
-        record: &Record,
-        accept_missing_receipt: bool,
-    ) -> Result<PromotionReceiptEvidenceV1, StorageError> {
-        let inventory = self.promotion_receipts()?;
-        if inventory.receipts().is_empty() {
-            return if accept_missing_receipt {
-                Ok(PromotionReceiptEvidenceV1::AbsentAccepted)
-            } else {
-                Err(corrupt())
-            };
-        }
-        if accept_missing_receipt {
-            // A present receipt is joined or it fences; it is never waived.
-            return Err(invariant());
-        }
-        let attempt = inventory
-            .receipts()
-            .iter()
-            .find(|receipt| receipt.request_id() == record.attempt().request_id())
-            .filter(|receipt| receipt.monotonically_extends(record.attempt()))
-            .ok_or_else(corrupt)?;
-        // Every other attempt must be terminal, and none may be another
-        // promotion's success: that promotion is unreconciled against this
-        // store, which the conversion host (WP-956) does not check itself.
-        if inventory.receipts().iter().any(|other| {
-            !other.is_terminal()
-                || (other.request_id() != record.attempt().request_id()
-                    && other.phase() == Phase::Succeeded)
-        }) {
-            return Err(corrupt());
-        }
-        if attempt.phase() != Phase::Succeeded {
-            // An interrupted promotion is finished by the earlier release's
-            // own recovery, which publishes the remaining external phases.
-            return Err(storage_error(StorageErrorKind::Unavailable));
-        }
-        Ok(PromotionReceiptEvidenceV1::Joined)
-    }
 }
 
 fn retirement_edge(_name: &str) {

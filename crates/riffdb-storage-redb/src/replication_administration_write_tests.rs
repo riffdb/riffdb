@@ -13,7 +13,6 @@ use riffdb_types::ReplicationFollowerAuditTargetV1;
 fn reopen_operational(path: &std::path::Path) -> RedbOperationalPorts {
     let store = crate::RedbStore::open(path).unwrap();
     crate::store::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
@@ -125,7 +124,7 @@ fn fixture() -> (
     ReplicationFollowerAuditTargetV1,
 ) {
     // A Fresh V3 source records the capability bootstrap in its history.
-    let (path, mut ports) = initialized_ports_for_fixture("follower-lifecycle-writes", false);
+    let (path, mut ports) = initialized_ports("follower-lifecycle-writes");
     ports
         .bootstrap_capability(&bootstrap_intent(20, capability_id(3), digest(1), 10))
         .unwrap();

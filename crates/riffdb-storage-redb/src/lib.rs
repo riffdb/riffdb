@@ -408,9 +408,8 @@ pub use fixtures::{
     SourceHistoryReclamationFixture, append_columnar_worker_commit_fixture,
     append_columnar_worker_commit_with_crosslinks_fixture, create_compatible_backup_fixture,
     downgrade_all_index_rows_to_v1_fixture, history_stub_census_fixture,
-    hydrate_history_stubs_fixture, initialize_legacy_database_fixture,
-    initialize_projection_source_database_fixture, join_extent_sealing_fixture,
-    occupy_source_working_capacity_fixture, overlay_commits_fixture,
+    hydrate_history_stubs_fixture, initialize_projection_source_database_fixture,
+    join_extent_sealing_fixture, occupy_source_working_capacity_fixture, overlay_commits_fixture,
     plant_malformed_population_row_fixture, plant_unreadable_projection_frontier_fixture,
     read_malformed_population_row_fixture, read_validated_prefix_checkpoint_bytes_fixture,
     read_validated_prefix_checkpoint_commit_sequence_fixture,
@@ -454,10 +453,9 @@ pub use maintenance::{
     RedbValidatedPrivateArchiveRestore, RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
 };
 pub use maintenance::{
-    PreparedPromotionConversionV1, PromotionDiscoveryV1, PromotionReceiptFindingV1,
-    PromotionReceiptLossAcknowledgementFailureV1, PromotionReceiptLossAcknowledgementModeV1,
-    PromotionReceiptLossAcknowledgementV1, PromotionRetirementOutcomeV1,
-    ReadyPromotionConversionV1, RetiredPromotionJoinV1, RetiredPromotionReceiptV1,
+    PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementFailureV1,
+    PromotionReceiptLossAcknowledgementModeV1, PromotionReceiptLossAcknowledgementV1,
+    PromotionRetirementOutcomeV1, RetiredPromotionJoinV1, RetiredPromotionReceiptV1,
     RetiredPromotionV1, ValidatedPromotionSourceV1,
 };
 #[doc(hidden)]

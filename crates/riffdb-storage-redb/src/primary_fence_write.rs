@@ -99,17 +99,13 @@ fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)
 }
 
-/// The fence owner serves exactly the admission-governed catalogs. Each writes
-/// its own record revision: catalog V2 revision 1, catalog V3 revision 2
-/// (ADR-0325 decision 2, ADR-0384 decision 3); no caller selects one.
+/// The fence owner serves exactly the admission-governed catalog V3 and writes
+/// its revision-2 record (ADR-0325 decision 2, ADR-0384 decision 3, ADR-0399);
+/// no caller selects one.
 pub(crate) fn admission_governed(
     lineage: riffdb_storage_api::ChangelogLineageV3,
 ) -> Result<bool, StorageError> {
-    let catalog = lineage.catalog_digest();
-    Ok(
-        catalog != riffdb_storage_api::AuthoritativeStateCatalogV1.digest()
-            && crate::catalog_dispatch::requires_primary_admission(catalog)?,
-    )
+    crate::catalog_dispatch::requires_primary_admission(lineage.catalog_digest())
 }
 
 /// Both fence record revisions share one compact-type check for Audit scans.
@@ -131,34 +127,19 @@ fn fence_record(
     principal: AuditPrincipalV1,
     observed: riffdb_storage_api::ChangelogHistoryPointV3,
 ) -> Result<StoredPrimaryFenceAdministrationV1, StorageError> {
-    let record =
-        if lineage.catalog_digest() == riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
-            StoredPrimaryFenceAdministrationV1::new_catalog_bound(
-                lineage,
-                administration_sequence,
-                timestamp,
-                request.operation_id(),
-                request.request_id(),
-                principal,
-                None,
-                request.target(),
-                request.generation(),
-                observed,
-            )
-        } else {
-            StoredPrimaryFenceAdministrationV1::new(
-                administration_sequence,
-                timestamp,
-                request.operation_id(),
-                request.request_id(),
-                principal,
-                None,
-                request.target(),
-                request.generation(),
-                observed,
-            )
-        }
-        .map_err(|_| corrupt())?;
+    let record = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        lineage,
+        administration_sequence,
+        timestamp,
+        request.operation_id(),
+        request.request_id(),
+        principal,
+        None,
+        request.target(),
+        request.generation(),
+        observed,
+    )
+    .map_err(|_| corrupt())?;
     if record.lineage() != lineage {
         return Err(corrupt());
     }

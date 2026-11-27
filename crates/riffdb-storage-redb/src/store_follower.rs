@@ -231,7 +231,6 @@ impl RedbDormantPorts {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         if self.shared.open_mode != OpenMode::Follower
-            || self.pending_v3_activation.is_some()
             || !self.shared.startup_validation_clean()
             || self.shared.bounded_startup.load(Ordering::Acquire)
         {

@@ -1530,7 +1530,6 @@ mod tests {
         drop(store);
         let store = RedbStore::open(&path.0).expect("reopen fresh process");
         let ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -1555,7 +1554,6 @@ mod tests {
         let mut store = RedbStore::open(&path.0).unwrap();
         store.initialize_database(test_database_id()).unwrap();
         let ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()

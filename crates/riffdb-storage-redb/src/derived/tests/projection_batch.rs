@@ -506,7 +506,6 @@ fn projection_batch_crash_and_unknown_outcome_recover_only_complete_prefixes() {
         };
         let store = RedbStore::open_with_test_controller(path, controller).unwrap();
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let ports = dormant.into_operational_after_catalog_validation().unwrap();
@@ -554,7 +553,6 @@ fn projection_batch_crash_and_unknown_outcome_recover_only_complete_prefixes() {
         }
         let store = RedbStore::open(&path.0).unwrap();
         let dormant = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         };
         let ports = dormant.into_operational_after_catalog_validation().unwrap();

@@ -135,9 +135,7 @@ fn prune_overlay_checks_canonical_before_images_without_changing_receipt_hashes(
         let scope = crate::test_path::ScopedDirectory::new("canonical-prune-overlay");
         let path = scope.join("db.redb");
         let mut store = crate::store::RedbStore::open(&path).expect("open");
-        store
-            .initialize_legacy_fixture(database_id)
-            .expect("initialize");
+        store.initialize_database(database_id).expect("initialize");
         let resolver = crate::history_stub::HistoryResolver::register(
             database_id,
             &path,

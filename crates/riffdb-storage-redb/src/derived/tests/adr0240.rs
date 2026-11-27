@@ -181,7 +181,6 @@ fn derived_state_stale_torn_absent_or_ahead_after_restart_is_rebuilt() {
         drop(ports);
         let store = RedbStore::open(&path.0).unwrap();
         let ports = crate::store::RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -327,7 +326,6 @@ fn restore_leaves_no_derived_state_from_the_replaced_timeline() {
     crate::store::discard_replaced_derived_sidecar(&path.0).unwrap();
     let store = RedbStore::open(&path.0).unwrap();
     let ports = crate::store::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()

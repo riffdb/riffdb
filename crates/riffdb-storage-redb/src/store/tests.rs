@@ -215,7 +215,6 @@ fn dropping_pristine_durability_epoch_is_a_proven_safe_cancellation() {
         .initialize_database(database_id(0x31))
         .expect("initialize store");
     let ports = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
@@ -247,7 +246,6 @@ fn dropping_nonempty_durability_epoch_remains_fail_closed() {
         .initialize_database(database_id(0x32))
         .expect("initialize store");
     let ports = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()
@@ -484,7 +482,6 @@ fn postcommit_accelerator_failure_preserves_known_success_and_does_not_fence_cor
         .initialize_database(database_id(0x77))
         .expect("initialize store");
     let dormant = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     };
     let ports = dormant
@@ -533,7 +530,6 @@ fn empty_armed_ports(
         None => RedbStore::open(&path.0).expect("reopen fresh process"),
     };
     let ports = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: store.shared,
     }
     .into_operational_after_catalog_validation()

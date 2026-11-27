@@ -29,7 +29,7 @@ mod tests {
         use riffdb_storage_api::{
             ChangelogLineageV3, LeadershipEpochV1, ReplicationSourceHoldIdV1,
         };
-        let (path, mut ports) = operational_fixture("bootstrap-projection-rebuild", true);
+        let (path, mut ports) = operational_fixture("bootstrap-projection-rebuild");
         for n in 1..=2 {
             seed_command(&ports, CommitSequence::new(n).unwrap(), 0);
         }
@@ -482,7 +482,7 @@ contract ProjectionEvaluation version 1 {
             ChangelogLineageV3, LeadershipEpochV1, ReplicationSourceHoldIdV1,
         };
         let fixture = evaluator_fixture();
-        let (path, mut ports) = operational_fixture("bootstrap-projection-events", true);
+        let (path, mut ports) = operational_fixture("bootstrap-projection-events");
         let generation = ProjectionGeneration::first();
         let initial = StoredProjectionControlV1::new(
             fixture.schema.identity().clone(),
@@ -1068,7 +1068,7 @@ contract TraceRollupContract version 1 {
         let recorded_at_field = field("recorded_at");
         let latency_field = field("latency_ms");
 
-        let (_path, mut ports) = operational_fixture("event-projection-rollup-range", true);
+        let (_path, mut ports) = operational_fixture("event-projection-rollup-range");
         let generation = ProjectionGeneration::first();
         let initial = StoredProjectionControlV1::new(
             schema.identity().clone(),
@@ -1434,7 +1434,7 @@ contract MeanOnlyRollup version 1 {
         };
 
         let run_scenario = |label: &str, batches: &[&[(i64, i64, i128, i128)]]| {
-            let (_path, mut ports) = operational_fixture(label, true);
+            let (_path, mut ports) = operational_fixture(label);
             let generation = ProjectionGeneration::first();
             let initial = StoredProjectionControlV1::new(
                 schema.identity().clone(),

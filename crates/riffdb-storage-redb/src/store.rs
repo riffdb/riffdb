@@ -151,11 +151,6 @@ use redb::{
     Builder, Database, Durability, MultimapTableHandle, ReadTransaction, ReadableDatabase,
     ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle, WriteTransaction,
 };
-#[cfg(any(test, feature = "test-fixtures"))]
-use riffdb_storage_api::{
-    ApplicationSequenceAllocator,
-    proto_codec::{encode_application_sequence_allocator_v1, encode_database_identity_v1},
-};
 use riffdb_storage_api::{
     CommandSegmentDigestV1, DatabaseIdentityProbe, DatabaseIdentityProbePort,
     DatabaseInitializationPort, DatabaseInitializationResult, DeferredCommandFence, StorageError,
@@ -164,15 +159,6 @@ use riffdb_storage_api::{
         decode_administration_sequence_allocator_v1, decode_application_sequence_allocator_v1,
         decode_database_identity_v1, decode_history_incarnation_v1, decode_record_registry_digest,
         decode_storage_format_version_v1, encode_administration_sequence_allocator_v1,
-    },
-};
-// Only fixture initialization writes a raw initial metadata set (ADR-0399
-// removed every open-time metadata rewrite).
-#[cfg(any(test, feature = "test-fixtures"))]
-use riffdb_storage_api::{
-    HISTORY_INCARNATION_INITIAL,
-    proto_codec::{
-        encode_history_incarnation_v1, encode_record_registry_v2, encode_storage_format_version_v1,
     },
 };
 use riffdb_types::{
@@ -197,8 +183,6 @@ use crate::gate::{ExclusiveGate, ExclusiveLease};
 use crate::hooks::{RedbTestController, RedbTestOperation};
 use crate::journal::JournalTable;
 use crate::keys::{decode_audit_by_request_key, encode_audit_by_request_prefix};
-#[cfg(any(test, feature = "test-fixtures"))]
-use crate::layout::create_all_tables;
 use crate::layout::{
     AUDIT, COLUMNAR_PROJECTION_CONTROLS, COMMITS, EVENTS, META, META_ADMINISTRATION_SEQUENCE,
     META_APPLICATION_SEQUENCE, META_CAPABILITY_BOOTSTRAP, META_CHANGELOG_V2_ROTATION_RECEIPT,
@@ -1773,7 +1757,6 @@ impl RedbOfflineRetentionPreparation<'_> {
 /// is not an operational-readiness proof.
 pub struct RedbDormantPorts {
     pub(crate) shared: Arc<SharedRedb>,
-    pub(crate) pending_v3_activation: Option<Box<crate::startup::PendingV3Activation>>,
 }
 
 /// Activated redb-backed semantic storage ports.
@@ -3158,10 +3141,6 @@ impl RedbDormantPorts {
         if !self.shared.open_mode.is_source() {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let _lease = self
-            .pending_v3_activation
-            .map(|pending| pending.activate(&self.shared))
-            .transpose()?;
         activate_operational_ports(self.shared)
     }
 }

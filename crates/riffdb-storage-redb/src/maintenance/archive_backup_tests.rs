@@ -114,7 +114,7 @@ fn backup_with_pruned_head(
     let source = scope.join("source.redb");
     let mut store = crate::RedbStore::open(&source).unwrap();
     let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x74; 10]).unwrap();
-    store.initialize_legacy_fixture(id).unwrap();
+    store.initialize_database(id).unwrap();
     let frontier = if pruned {
         use riffdb_storage_api::proto_codec::*;
         let first = riffdb_types::CommitSequence::first();

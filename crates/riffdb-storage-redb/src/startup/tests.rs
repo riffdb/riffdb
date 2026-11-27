@@ -158,19 +158,6 @@ fn initialized_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
     fresh_store(path, id)
 }
 
-/// Frozen pre-V3 starting store for the structural validators' raw-row
-/// corruption fixtures. These write entity, commit and audit rows directly,
-/// which a Fresh V3 store's retained history refuses before any structural
-/// finding is reached; the store is used in-process only and never reopened,
-/// since no release opens it (ADR-0399 decision 2).
-fn raw_row_structural_store(path: &TestDatabasePath, id: DatabaseId) -> RedbStore {
-    let mut store = RedbStore::open(&path.0).expect("open store");
-    store
-        .initialize_legacy_fixture(id)
-        .expect("initialize frozen pre-V3 fixture");
-    store
-}
-
 /// Retained metadata of a newly created Fresh V3 store: the initial set,
 /// except that the FreshV3 catalog origin consumed administration sequence 1.
 fn fresh_initial_metadata(id: DatabaseId) -> RetainedMetadataV1 {
@@ -229,7 +216,6 @@ pub(super) fn deployed_restore_readiness_fixture(
 
 fn activate_migration_catalog(store: RedbStore, path: &std::path::Path) -> RedbStore {
     let dormant = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: Arc::clone(&store.shared),
     };
     drop(store);
@@ -2027,32 +2013,8 @@ impl FixtureRowSink for crate::changelog_v3_write::CapturedImmediateWrite {
     }
 }
 
-fn write_entities_and_commits(
-    store: &RedbStore,
-    id: DatabaseId,
-    bundle: &StoredContractBundleV1,
-    entities: &[StoredEntityRecordV1],
-    commits: &[StoredCommitRecordV1],
-) {
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("write history fixture");
-    stage_entities_and_commits(
-        &write,
-        id,
-        bundle,
-        entities,
-        commits,
-        AdministrationSequence::first(),
-    );
-    write.commit().expect("commit history fixture");
-}
-
-/// `write_entities_and_commits` on a Fresh V3 store: the same rows, planted
-/// in one direct receipted transaction so the retained V3 history covers
-/// them. The catalog activation takes the next administration sequence after
+/// Plants entity and commit rows on a Fresh V3 store in one direct
+/// receipted transaction, so the retained V3 history covers them. The catalog activation takes the next administration sequence after
 /// the FreshV3 origin, which holds the first.
 fn plant_entities_and_commits(
     store: &RedbStore,
@@ -2326,7 +2288,7 @@ fn intact_two_entity_fixture(
 ) {
     let path = TestDatabasePath::new(label);
     let id = database_id(id_seed);
-    let store = raw_row_structural_store(&path, id);
+    let store = fresh_store(&path, id);
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2338,7 +2300,7 @@ fn intact_two_entity_fixture(
     let a = history_entity(1, EntityVersion::first(), b"a", &bundle);
     let b = history_entity(2, EntityVersion::first(), b"b", &bundle);
     let commit = history_commit(CommitSequence::first(), plan, &[&a, &b]);
-    write_entities_and_commits(&store, id, &bundle, &[a.clone(), b.clone()], &[commit]);
+    plant_entities_and_commits(&store, id, &bundle, &[a.clone(), b.clone()], &[commit]);
     (path, store, bundle, a, b)
 }
 
@@ -2542,8 +2504,8 @@ fn entity_history_differential_oracle_agrees_on_populated_and_corrupted_historie
 
     for (index, (label, entities, commits, expected)) in cases.into_iter().enumerate() {
         let path = TestDatabasePath::new(&format!("entity-oracle-{index}"));
-        let store = raw_row_structural_store(&path, database_id(0x81 + index as u8));
-        write_entities_and_commits(
+        let store = fresh_store(&path, database_id(0x81 + index as u8));
+        plant_entities_and_commits(
             &store,
             database_id(0x81 + index as u8),
             &bundle,
@@ -2611,7 +2573,7 @@ fn entity_history_differential_oracle_agrees_on_populated_and_corrupted_historie
 #[test]
 fn entity_chain_broken_version_gap_via_structural_session() {
     let path = TestDatabasePath::new("entity-gap");
-    let store = raw_row_structural_store(&path, database_id(0x91));
+    let store = fresh_store(&path, database_id(0x91));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2638,7 +2600,7 @@ fn entity_chain_broken_version_gap_via_structural_session() {
         ),
         history_commit(CommitSequence::new(3).expect("seq"), plan, &[&bad_v3]),
     ];
-    write_entities_and_commits(
+    plant_entities_and_commits(
         &store,
         database_id(0x91),
         &bundle,
@@ -2666,7 +2628,7 @@ fn entity_chain_broken_version_gap_via_structural_session() {
 #[test]
 fn entity_chain_fabricated_terminal_hash_via_structural_session() {
     let path = TestDatabasePath::new("entity-fab-hash");
-    let store = raw_row_structural_store(&path, database_id(0x92));
+    let store = fresh_store(&path, database_id(0x92));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2679,7 +2641,7 @@ fn entity_chain_fabricated_terminal_hash_via_structural_session() {
     let b = history_entity(2, EntityVersion::first(), b"b", &bundle);
     let commit = history_commit(CommitSequence::first(), plan, &[&a, &b]);
     let a_tampered = history_entity(1, EntityVersion::first(), b"TAMPERED", &bundle);
-    write_entities_and_commits(
+    plant_entities_and_commits(
         &store,
         database_id(0x92),
         &bundle,
@@ -2706,7 +2668,7 @@ fn entity_chain_fabricated_terminal_hash_via_structural_session() {
 #[test]
 fn entity_chain_duplicate_target_in_one_commit_via_structural_session() {
     let path = TestDatabasePath::new("entity-dup-target");
-    let store = raw_row_structural_store(&path, database_id(0x93));
+    let store = fresh_store(&path, database_id(0x93));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2720,27 +2682,20 @@ fn entity_chain_duplicate_target_in_one_commit_via_structural_session() {
     let commit = history_commit(CommitSequence::first(), plan, &[&a, &b]);
     // Write a clean graph first (outcomes/provenance/allocators), then corrupt
     // the commit wire with a duplicate entity reference.
-    write_entities_and_commits(
+    plant_entities_and_commits(
         &store,
         database_id(0x93),
         &bundle,
         &[a.clone(), b.clone()],
         std::slice::from_ref(&commit),
     );
-    let write = store.shared.database.begin_write().expect("write");
-    {
-        let encoded = codec::encode_commit_record_v1(&commit).expect("encode");
-        let corrupted =
-            riffdb_storage_api::inject_duplicate_entity_reference_v3(encoded.as_bytes())
-                .expect("inject duplicate");
-        let key = keys::encode_application_sequence_key(CommitSequence::first());
-        write
-            .open_table(COMMITS)
-            .expect("commits")
-            .insert(key.as_slice(), corrupted.as_bytes())
-            .expect("insert");
-    }
-    write.commit().expect("commit");
+    let encoded = codec::encode_commit_record_v1(&commit).expect("encode");
+    let corrupted = riffdb_storage_api::inject_duplicate_entity_reference_v3(encoded.as_bytes())
+        .expect("inject duplicate");
+    let key = keys::encode_application_sequence_key(CommitSequence::first());
+    plant_receipted(&store, |write| {
+        write.put(COMMITS, key.as_slice(), corrupted.as_bytes());
+    });
 
     let transaction = store.shared.database.begin_read().expect("read");
     let chains = build_entity_chains(&transaction, 2, None).expect("chains");
@@ -2774,7 +2729,7 @@ fn entity_chain_duplicate_target_in_one_commit_via_structural_session() {
 #[test]
 fn entity_chain_orphan_overflow_via_structural_session() {
     let path = TestDatabasePath::new("entity-orphan-overflow");
-    let store = raw_row_structural_store(&path, database_id(0x94));
+    let store = fresh_store(&path, database_id(0x94));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2786,7 +2741,7 @@ fn entity_chain_orphan_overflow_via_structural_session() {
     let real = history_entity(1, EntityVersion::first(), b"real", &bundle);
     let ghost = history_entity(99, EntityVersion::first(), b"ghost", &bundle);
     let commit = history_commit(CommitSequence::first(), plan, &[&real, &ghost]);
-    write_entities_and_commits(
+    plant_entities_and_commits(
         &store,
         database_id(0x94),
         &bundle,
@@ -2823,7 +2778,7 @@ fn entity_chain_exact_count_masking_counterexample_reports_orphan() {
     // entities {E1,E2}, E2 never referenced, one commit references fabricated X
     // → len==2==count without the consumption/orphan fix would hide X.
     let path = TestDatabasePath::new("entity-masking");
-    let store = raw_row_structural_store(&path, database_id(0x95));
+    let store = fresh_store(&path, database_id(0x95));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2837,7 +2792,7 @@ fn entity_chain_exact_count_masking_counterexample_reports_orphan() {
     let fabricated = history_entity(77, EntityVersion::first(), b"fab", &bundle);
     // Commit references E1 and fabricated X — not E2.
     let commit = history_commit(CommitSequence::first(), plan, &[&e1, &fabricated]);
-    write_entities_and_commits(
+    plant_entities_and_commits(
         &store,
         database_id(0x95),
         &bundle,
@@ -2883,7 +2838,7 @@ fn entity_chain_exact_count_masking_counterexample_reports_orphan() {
 #[test]
 fn entity_chain_empty_entities_with_referencing_commit_reports_orphan() {
     let path = TestDatabasePath::new("entity-empty-ents");
-    let store = raw_row_structural_store(&path, database_id(0x96));
+    let store = fresh_store(&path, database_id(0x96));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2895,7 +2850,7 @@ fn entity_chain_empty_entities_with_referencing_commit_reports_orphan() {
     let ghost = history_entity(1, EntityVersion::first(), b"ghost", &bundle);
     let commit = history_commit(CommitSequence::first(), plan, &[&ghost]);
     // Zero ENTITIES rows; commit still references an entity.
-    write_entities_and_commits(&store, database_id(0x96), &bundle, &[], &[commit]);
+    plant_entities_and_commits(&store, database_id(0x96), &bundle, &[], &[commit]);
 
     let mut session = store
         .begin_structural_evidence(inputs())
@@ -2914,7 +2869,7 @@ fn entity_chain_missing_bundle_marks_row_not_orphan() {
     // row finding is MissingCrossLink and must NOT also orphan.
     let path = TestDatabasePath::new("entity-missing-bundle");
     let id = database_id(0x97);
-    let store = raw_row_structural_store(&path, id);
+    let store = fresh_store(&path, id);
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2949,7 +2904,7 @@ fn entity_chain_missing_bundle_marks_row_not_orphan() {
     )
     .expect("entity");
     let commit = history_commit(CommitSequence::first(), plan, &[&missing_binding_entity]);
-    write_entities_and_commits(
+    plant_entities_and_commits(
         &store,
         id,
         &bundle,
@@ -2979,7 +2934,7 @@ fn entity_orphan_drain_on_single_finishing_page() {
     // NEW-1(a): empty-ENTITIES orphan, limit=256, structural_total < 239 →
     // single finishing page executes the reserved orphan drain.
     let path = TestDatabasePath::new("entity-orphan-finish");
-    let store = raw_row_structural_store(&path, database_id(0x98));
+    let store = fresh_store(&path, database_id(0x98));
     let bundle = stored_bundle("entity-history", 1, b"entity-history-bundle");
     let plan = ExecutablePlanRef::new(
         bundle.lineage().clone(),
@@ -2990,7 +2945,7 @@ fn entity_orphan_drain_on_single_finishing_page() {
     );
     let ghost = history_entity(1, EntityVersion::first(), b"ghost", &bundle);
     let commit = history_commit(CommitSequence::first(), plan, &[&ghost]);
-    write_entities_and_commits(&store, database_id(0x98), &bundle, &[], &[commit]);
+    plant_entities_and_commits(&store, database_id(0x98), &bundle, &[], &[commit]);
 
     let mut session = store
         .begin_structural_evidence(inputs())
@@ -4200,9 +4155,11 @@ fn historical_plan_sequence_self_oracle_commit_plans() {
 #[test]
 fn service_audit_without_request_index_reports_missing_cross_link() {
     let path = TestDatabasePath::new("missing-audit-request-index");
-    let store = raw_row_structural_store(&path, database_id(0x84));
+    let store = fresh_store(&path, database_id(0x84));
+    // The FreshV3 catalog origin holds administration sequence 1.
+    let sequence = AdministrationSequence::new(2).expect("sequence after the origin");
     let record = StoredServiceAuditRecordV1::from_stored_parts(
-        AdministrationSequence::first(),
+        sequence,
         request_id(0x71),
         Timestamp::new(1, 0).expect("timestamp"),
         ServiceOperationV1::GetHealth,
@@ -4220,30 +4177,18 @@ fn service_audit_without_request_index_reports_missing_cross_link() {
     .expect("encode service audit");
     let allocator =
         codec::encode_administration_sequence_allocator_v1(AdministrationSequenceAllocator::next(
-            AdministrationSequence::new(2).expect("allocator sequence"),
+            AdministrationSequence::new(3).expect("allocator sequence"),
         ))
         .expect("encode allocator");
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("write corrupt fixture");
-    {
-        let mut audit = write.open_table(AUDIT).expect("audit table");
-        audit
-            .insert(
-                keys::encode_audit_key(AdministrationSequence::first()).as_slice(),
-                encoded.as_bytes(),
-            )
-            .expect("insert service audit without index peer");
-    }
-    {
-        let mut meta = write.open_table(META).expect("metadata table");
-        meta.insert(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes())
-            .expect("advance allocator");
-    }
-    // Deliberately omit AUDIT_BY_REQUEST — reciprocity must fail closed.
-    write.commit().expect("commit corrupt fixture");
+    plant_receipted(&store, |write| {
+        write.put(
+            AUDIT,
+            keys::encode_audit_key(sequence).as_slice(),
+            encoded.as_bytes(),
+        );
+        write.put_meta(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes());
+        // Deliberately omit AUDIT_BY_REQUEST — reciprocity must fail closed.
+    });
 
     let mut session = store
         .begin_structural_evidence(inputs())
@@ -4265,11 +4210,12 @@ fn service_audit_without_request_index_reports_missing_cross_link() {
 #[test]
 fn a_durable_linkless_reactive_publication_success_still_opens_clean() {
     let path = TestDatabasePath::new("linkless-reactive-success");
-    let store = raw_row_structural_store(&path, database_id(0x85));
+    let store = fresh_store(&path, database_id(0x85));
     let request = request_id(0x73);
     let principal = audit_principal(0x74);
+    // The FreshV3 catalog origin holds administration sequence 1.
     let started = StoredServiceAuditRecordV1::from_stored_parts(
-        AdministrationSequence::first(),
+        AdministrationSequence::new(2).expect("started sequence"),
         request,
         Timestamp::new(1, 0).expect("timestamp"),
         ServiceOperationV1::DeployReactiveModule,
@@ -4284,7 +4230,7 @@ fn a_durable_linkless_reactive_publication_success_still_opens_clean() {
     // The exact shape `ServiceAuditAppendIntentV1::new` now refuses. It must
     // still reconstruct, and this structural pass must still accept it.
     let terminal = StoredServiceAuditRecordV1::from_stored_parts(
-        AdministrationSequence::new(2).expect("terminal sequence"),
+        AdministrationSequence::new(3).expect("terminal sequence"),
         request,
         Timestamp::new(2, 0).expect("timestamp"),
         ServiceOperationV1::DeployReactiveModule,
@@ -4298,49 +4244,33 @@ fn a_durable_linkless_reactive_publication_success_still_opens_clean() {
     .expect("a durable linkless success must reconstruct");
     let allocator =
         codec::encode_administration_sequence_allocator_v1(AdministrationSequenceAllocator::next(
-            AdministrationSequence::new(3).expect("allocator sequence"),
+            AdministrationSequence::new(4).expect("allocator sequence"),
         ))
         .expect("encode allocator");
-    let write = store
-        .shared
-        .database
-        .begin_write()
-        .expect("write historical fixture");
-    {
-        let mut audit = write.open_table(AUDIT).expect("audit table");
-        let mut index = write
-            .open_table(AUDIT_BY_REQUEST)
-            .expect("audit-by-request table");
+    plant_receipted(&store, |write| {
         for record in [started, terminal] {
             let sequence = record.administration_sequence();
             let encoded = codec::encode_administration_audit_record_v1(
                 &StoredAdministrationAuditRecordV1::Service(record),
             )
             .expect("encode service audit");
-            audit
-                .insert(
-                    keys::encode_audit_key(sequence).as_slice(),
-                    encoded.as_bytes(),
-                )
-                .expect("insert service audit");
+            write.put(
+                AUDIT,
+                keys::encode_audit_key(sequence).as_slice(),
+                encoded.as_bytes(),
+            );
             let index_value = codec::encode_service_audit_request_index_v1(
                 riffdb_storage_api::StoredServiceAuditRequestIndexV1::new(request, sequence),
             )
             .expect("encode index");
-            index
-                .insert(
-                    keys::encode_audit_by_request_key(request, sequence).as_slice(),
-                    index_value.as_bytes(),
-                )
-                .expect("insert index row");
+            write.put(
+                AUDIT_BY_REQUEST,
+                keys::encode_audit_by_request_key(request, sequence).as_slice(),
+                index_value.as_bytes(),
+            );
         }
-    }
-    {
-        let mut meta = write.open_table(META).expect("metadata table");
-        meta.insert(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes())
-            .expect("advance allocator");
-    }
-    write.commit().expect("commit historical fixture");
+        write.put_meta(META_ADMINISTRATION_SEQUENCE, allocator.as_bytes());
+    });
 
     let mut session = store
         .begin_structural_evidence(inputs())
@@ -4387,7 +4317,6 @@ fn published_reactive_module_store(
 ) -> RedbStore {
     let store = fresh_deployed_migration_store(path, id);
     let dormant = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: Arc::clone(&store.shared),
     };
     drop(store);
@@ -5026,7 +4955,7 @@ fn checkpoint_counts_from_durable_lengths_are_byte_identical_to_the_walk() {
 
         let path = TestDatabasePath::new("checkpoint-count-shape");
         let id = database_id(0x9a);
-        let store = raw_row_structural_store(&path, id);
+        let store = fresh_store(&path, id);
         let bundle = stored_bundle("checkpoint-counts", 1, b"checkpoint-counts-bundle");
         write_checkpoint_count_shape(&store, id, &bundle, &shape);
         let (walked, derived, derived_rows) =
@@ -5131,9 +5060,9 @@ fn checkpointable_history_store(
     id: DatabaseId,
     commits: u64,
 ) -> (RedbStore, StoredContractBundleV1) {
-    let store = raw_row_structural_store(path, id);
+    let store = fresh_store(path, id);
     let (bundle, entities, records) = checkpointable_history_rows(commits);
-    write_entities_and_commits(&store, id, &bundle, &entities, &records);
+    plant_entities_and_commits(&store, id, &bundle, &entities, &records);
     (store, bundle)
 }
 
@@ -5207,7 +5136,6 @@ fn fresh_checkpointable_history_store(
         .initialize_fresh_v3_fixture(command_fixture_database_id())
         .expect("initialize Fresh V3 store");
     let dormant = RedbDormantPorts {
-        pending_v3_activation: None,
         shared: Arc::clone(&store.shared),
     };
     drop(store);

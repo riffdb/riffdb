@@ -981,8 +981,8 @@ pub(crate) fn table_inventory(
     } else {
         None
     };
-    let selected =
-        declared.unwrap_or_else(|| riffdb_storage_api::AuthoritativeStateCatalogV1.digest());
+    // Every store this release opens declares catalog V3 (ADR-0399).
+    let selected = declared.ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
     for table in &tables {
         if !crate::catalog_dispatch::namespaces(selected)?
             .filter(|namespace| crate::catalog_dispatch::primary_physical_namespace(*namespace))

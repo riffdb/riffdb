@@ -510,21 +510,6 @@ mod tests {
     }
 
     fn ports(label: &str, controller: RedbTestController) -> (TestPath, RedbOperationalPorts) {
-        ports_fixture(label, controller, false)
-    }
-
-    fn legacy_ports(
-        label: &str,
-        controller: RedbTestController,
-    ) -> (TestPath, RedbOperationalPorts) {
-        ports_fixture(label, controller, true)
-    }
-
-    fn ports_fixture(
-        label: &str,
-        controller: RedbTestController,
-        legacy: bool,
-    ) -> (TestPath, RedbOperationalPorts) {
         let scope = crate::test_path::ScopedDirectory::new(label);
         let path = TestPath(scope.join("db.redb"), scope);
         let mut store = RedbStore::open_with_test_controller(&path.0, controller).expect("open");
@@ -533,16 +518,10 @@ mod tests {
         database[8] = 0x84;
         let database = DatabaseId::from_bytes(database).expect("database");
         assert!(matches!(
-            if legacy {
-                store.initialize_legacy_fixture(database)
-            } else {
-                store.initialize_database(database)
-            }
-            .expect("initialize"),
+            store.initialize_database(database).expect("initialize"),
             DatabaseInitializationResult::Installed(_)
         ));
         let ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -554,7 +533,7 @@ mod tests {
     #[test]
     fn follower_columnar_controls_are_complete_and_pinned_without_writer_admission() {
         use riffdb_storage_api::OwnedSnapshotReader;
-        let (_path, ports) = legacy_ports("columnar-read-pin", RedbTestController::observing());
+        let (_path, ports) = ports("columnar-read-pin", RedbTestController::observing());
         let (source, definition) = source();
         let fresh = FreshColumnarProjectionControlV1::new(
             source,
@@ -688,7 +667,7 @@ mod tests {
     // req: REC-001, PRJ-004, PRJ-006, PRJ-008, PRJ-009, PRJ-010
     #[test]
     fn columnar_history_reset_uses_transaction_current_incarnation() {
-        let (_path, ports) = legacy_ports(
+        let (_path, ports) = ports(
             "columnar-history-reset-current",
             RedbTestController::observing(),
         );
@@ -787,7 +766,6 @@ mod tests {
         .expect("restore stamp");
         let store = RedbStore::open_with_test_controller(&path.0, controller).expect("reopen");
         let ports = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()
@@ -808,7 +786,6 @@ mod tests {
         drop(ports);
         let store = RedbStore::open(&path.0).expect("reopen after uncertain reset");
         let reopened = RedbDormantPorts {
-            pending_v3_activation: None,
             shared: store.shared,
         }
         .into_operational_after_catalog_validation()

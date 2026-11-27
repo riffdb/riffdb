@@ -145,31 +145,6 @@ impl RegistrationLinksValidation {
         // permanent database ID. It grants no current hold. A future incarnation
         // or another epoch of this incarnation is conflicting source evidence.
         if source != history.lineage() {
-            // A converted store keeps the audit facts of the registrations its
-            // `V2ToV3` cut removed as validated Retired policies (`ADR-0384`
-            // decision 11); their lineage is the predecessor's, which differs
-            // from the converted one only in the catalog digest. Like older
-            // lineage evidence, they grant no current hold. Each lies below the
-            // cut fact, at the anchor's administration sequence; one at or
-            // above it falls through and is refused as conflicting evidence.
-            if source.catalog_digest() == riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-                && history
-                    .anchor()
-                    .frontier()
-                    .administration()
-                    .is_some_and(|cut| record.administration_sequence() < cut)
-                && history.lineage().catalog_digest()
-                    == riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-                && riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
-                    source.database_id(),
-                    source.history_incarnation(),
-                    source.leadership_epoch(),
-                    history.lineage().catalog_digest(),
-                )
-                .is_ok_and(|converted| converted == history.lineage())
-            {
-                return Ok(());
-            }
             if (source.history_incarnation(), source.leadership_epoch())
                 >= (
                     history.lineage().history_incarnation(),

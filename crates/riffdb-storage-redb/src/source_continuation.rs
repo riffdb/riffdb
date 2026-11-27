@@ -69,8 +69,8 @@ impl SourceContinuationFootprint {
                                 .metadata_key()
                                 .map(str::as_bytes)
                                 .unwrap_or_default()
-                            || riffdb_storage_api::AuthoritativeStateCatalogV1
-                                .lookup("meta", mutation.key())
+                            || riffdb_storage_api::AuthoritativeStateCatalogV3
+                                .lookup_base("meta", mutation.key())
                                 .is_some_and(|namespace| {
                                     unchanged_source_or_append(
                                         namespace,

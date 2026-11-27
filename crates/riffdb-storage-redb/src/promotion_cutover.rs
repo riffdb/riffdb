@@ -213,9 +213,7 @@ fn current_record_and_lineage(
         .map_err(codec_error)?
         .value();
     let catalog = current.lineage().catalog_digest();
-    if catalog != riffdb_storage_api::AuthoritativeStateCatalogV2.digest()
-        && catalog != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-    {
+    if catalog != riffdb_storage_api::AuthoritativeStateCatalogV3.digest() {
         return Ok(None);
     }
     let audit = transaction.open_table(AUDIT).map_err(table_error)?;

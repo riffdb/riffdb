@@ -66,8 +66,8 @@ impl CommandMutationCapture {
         };
         let result = (|| {
             use riffdb_storage_api::{AuthoritativeMutationV3 as M, ChangelogV3Error as E};
-            let namespace = riffdb_storage_api::AuthoritativeStateCatalogV1
-                .lookup(mutation.table().label(), mutation.key())
+            let namespace = riffdb_storage_api::AuthoritativeStateCatalogV3
+                .lookup_base(mutation.table().label(), mutation.key())
                 .ok_or(E::InvalidNamespace)?;
             if !riffdb_storage_api::CommandPrefixEvidenceV1::supports_namespace(namespace) {
                 return Err(E::InvalidNamespace);

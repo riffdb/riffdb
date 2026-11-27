@@ -38,10 +38,13 @@ fn direct_command_receipt_fixture() -> (
         .unwrap();
     {
         let mut metadata = write.open_table(META).unwrap();
-        let application = encode_application_sequence_allocator_v1(
-            riffdb_storage_api::ApplicationSequenceAllocator::Next(CommitSequence::new(2).unwrap()),
-        )
-        .unwrap();
+        let application =
+            riffdb_storage_api::proto_codec::encode_application_sequence_allocator_v1(
+                riffdb_storage_api::ApplicationSequenceAllocator::Next(
+                    CommitSequence::new(2).unwrap(),
+                ),
+            )
+            .unwrap();
         metadata
             .insert(META_APPLICATION_SEQUENCE, application.as_bytes())
             .unwrap();

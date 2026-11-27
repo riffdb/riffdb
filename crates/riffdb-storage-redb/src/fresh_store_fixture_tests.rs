@@ -136,7 +136,6 @@ pub(crate) fn fresh_deployed_store(
         .initialize_fresh_v3_fixture(id)
         .expect("initialize fresh deployed store");
     let dormant = crate::RedbDormantPorts {
-        pending_v3_activation: None,
         shared: std::sync::Arc::clone(&store.shared),
     };
     drop(store);

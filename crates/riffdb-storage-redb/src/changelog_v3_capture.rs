@@ -4,9 +4,9 @@
 use crate::{changelog_v3_write::value_error, error::storage_error};
 use redb::{AccessGuard, Key, ReadableTable, Table, TableHandle};
 use riffdb_storage_api::{
-    AuthoritativeMutationAccumulatorV3, AuthoritativeMutationV3, AuthoritativeStateCatalogV1,
-    AuthoritativeStateCatalogV2, AuthoritativeStateCatalogV3, ChangelogV3Error,
-    MAX_CHANGELOG_FRAME_BYTES, ReplicationAuthorityClassV1, StorageError, StorageErrorKind,
+    AuthoritativeMutationAccumulatorV3, AuthoritativeMutationV3, AuthoritativeStateCatalogV3,
+    ChangelogV3Error, MAX_CHANGELOG_FRAME_BYTES, ReplicationAuthorityClassV1, StorageError,
+    StorageErrorKind,
 };
 use std::{
     borrow::Borrow,
@@ -27,7 +27,7 @@ impl Default for MutationCapture {
             changes: RefCell::default(),
             failure: Cell::new(None),
             inactive_legacy: false,
-            catalog: AuthoritativeStateCatalogV1.digest(),
+            catalog: AuthoritativeStateCatalogV3.digest(),
         }
     }
 }
@@ -36,13 +36,8 @@ impl MutationCapture {
     // Only the transaction owner selects this from its exact captured history.
     // A newer catalog is never inferred from an old table/key or writer version.
     pub(crate) fn for_active_catalog(catalog: [u8; 32]) -> Result<Self, StorageError> {
-        if ![
-            AuthoritativeStateCatalogV1.digest(),
-            AuthoritativeStateCatalogV2.digest(),
-            AuthoritativeStateCatalogV3.digest(),
-        ]
-        .contains(&catalog)
-        {
+        // Only catalog V3 is captured (ADR-0399).
+        if catalog != AuthoritativeStateCatalogV3.digest() {
             return Err(storage_error(StorageErrorKind::IncompatibleFormat));
         }
         Ok(Self {
@@ -138,15 +133,7 @@ impl MutationCapture {
         };
         let before = resolved_before.as_deref();
         let result = (|| {
-            let namespace = if self.catalog == AuthoritativeStateCatalogV1.digest() {
-                AuthoritativeStateCatalogV1
-                    .lookup(table, key)
-                    .map(Into::into)
-            } else if self.catalog == AuthoritativeStateCatalogV2.digest() {
-                AuthoritativeStateCatalogV2
-                    .lookup(table, key)
-                    .map(Into::into)
-            } else if self.catalog == AuthoritativeStateCatalogV3.digest() {
+            let namespace = if self.catalog == AuthoritativeStateCatalogV3.digest() {
                 AuthoritativeStateCatalogV3.lookup(table, key)
             } else {
                 None
