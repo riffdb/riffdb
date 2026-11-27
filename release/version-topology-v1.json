@@ -468,7 +468,7 @@
         "epoch-2/writer-4"
       ],
       "writer_policy": "single_current",
-      "compatibility_rule": "A store opens only when its v1 fence marker and v2 marker equal this release's exact pair (epoch 2, layout 1, writer 4, minimum reader 4) and its catalog is V3 with a FreshV3 origin; every other inventory is refused before any engine open as unsupported_format with the action create_new_database, and nothing is changed (ADR-0399).",
+      "compatibility_rule": "A store opens only when its v1 fence marker and v2 marker equal this release's exact pair (epoch 2, layout 1, writer 4, minimum reader 4) and its catalog is V3 with a FreshV3 origin; every inventory carrying another release's or build's markers, or no marker, is refused before any engine open as unsupported_format with the action create_new_database; this release's own markers without the full pair, as an interrupted restore leaves them, are refused as an ambiguous inventory whose action is a rerun or operator review (AFC-003); nothing is changed (ADR-0399).",
       "breaking_when": "Any change to the epoch, layout, writer or minimum reader of the marker pair. Before 1.0.0 such a release refuses every earlier store and provides no upgrade (ADR-0399 decision 13).",
       "supported_release_posture": "Only epoch-2 writer 4 is readable. Stores, backups and archives written by 0.2.5 or any earlier build are refused typed and unchanged; no conversion, online advance or offline upgrade exists.",
       "lifecycle": {
@@ -538,7 +538,7 @@
         "epoch-1/writer-5": {
           "no_supported_writer": "ADR-0353 resets the pre-production baseline to StorageFormatEpoch(2) / FormatWriter(1); no supported release emits epoch-1.",
           "prior_release_notice": "ADR-0181 pre-external window and ADR-0353 Decision 1 explicitly retire pre-release epoch-1 writer shims.",
-          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and riffdb storage upgrade --online stage epoch-1 -> epoch-2 online.",
+          "upgrade_export_or_refusal_evidence": "crates/riffdb-storage-api/tests/durable_format_manifest.rs and tests/replication_follower/refused_start.rs refuse a v0.2.5 epoch-1 store before open without changing a byte; ADR-0399 decision 5 retires the epoch-1 decoder and no upgrade exists.",
           "frozen_and_refusal_fixtures": "fixtures/compatibility/release-pairs-v1.json and crates/riffdb-storage-api/tests/durable_format_manifest.rs.",
           "release_notes": "Documented in ADR-0353 and docs/upgrade-removal.md.",
           "identifiers_reserved": "StorageFormatEpoch(1) and writer 0..=5 remain permanently reserved and never reused.",
@@ -762,32 +762,56 @@
           "kind": "literal",
           "path": "proto/riffdb/storage/v1/authoritative_state_catalog_v2.proto",
           "literal": "message StoredAuthoritativeStateCatalogV2 {"
+        },
+        {
+          "kind": "literal",
+          "path": "proto/riffdb/storage/v1/authoritative_state_catalog_v3.proto",
+          "literal": "message StoredAuthoritativeStateCatalogV3 {"
         }
       ],
       "readable_identities": [
-        "tag-69/revision-1",
-        "tag-69/revision-2"
+        "tag-69/revision-3"
       ],
       "writable_identities": [
-        "tag-69/revision-1",
-        "tag-69/revision-2"
+        "tag-69/revision-3"
       ],
       "current_identities": [
-        "tag-69/revision-1",
-        "tag-69/revision-2"
+        "tag-69/revision-3"
       ],
-      "writer_policy": "multi_current",
-      "compatibility_rule": "Each retained-root revision accepts only its exact storage-owned catalog digest. V1 and V2 cannot cross-decode or relabel each other; unknown catalogs refuse without partial authority or diagnostic disclosure.",
-      "breaking_when": "Tag 69, revision 1, its field, or catalog binding changes meaning.",
-      "supported_release_posture": "Fresh sources initialize V2 with explicit checked Active admission. V1 evidence remains readable with its matching registry; no automatic catalog upgrade or inferred admission state. Both catalog codecs preserve exact bytes and reject mismatched catalog identities.",
+      "writer_policy": "single_current",
+      "compatibility_rule": "Each retained-root revision accepts only its exact storage-owned catalog digest. V1, V2 and V3 cannot cross-decode or relabel each other; a store is served only when its catalog is V3 with a FreshV3 origin, and every other catalog is refused without partial authority or diagnostic disclosure (ADR-0399 decision 2).",
+      "breaking_when": "Tag 69, revision 3, its field, or catalog binding changes meaning.",
+      "supported_release_posture": "Fresh sources initialize V3 with a FreshV3 origin and explicit checked Active admission. Catalog V1 and V2 have no writer or runtime reader: a store bound to either is refused typed and unchanged, and no catalog is upgraded or converted (ADR-0399 decisions 1, 2 and 5).",
       "lifecycle": {
         "active": [
-          "tag-69/revision-1",
-          "tag-69/revision-2"
+          "tag-69/revision-3"
         ],
         "read_only": [],
         "retirement_candidate": [],
-        "retired": []
+        "retired": [
+          "tag-69/revision-1",
+          "tag-69/revision-2"
+        ]
+      },
+      "retirement_evidence": {
+        "tag-69/revision-1": {
+          "no_supported_writer": "ADR-0399 decisions 2 and 5: this release initializes only catalog V3, and no released binary writes a catalog V1 store.",
+          "prior_release_notice": "ADR-0399 decision 13 and release/RELEASE_NOTES.md announce that no earlier database is opened or upgraded before 1.0.0.",
+          "upgrade_export_or_refusal_evidence": "tests/replication_follower/refused_start.rs refuses a store whose catalog origin is not FreshV3 without changing a byte; application export remains the supported path out of the earlier release.",
+          "frozen_and_refusal_fixtures": "fixtures/replication/authoritative-state-catalog-v1.hex and crates/riffdb-storage-api/tests/changelog_roots_v3.rs.",
+          "release_notes": "Documented in release/RELEASE_NOTES.md and docs/upgrade-removal.md.",
+          "identifiers_reserved": "Tag 69 revision 1 and its field stay registered as a reserved identity (VER-007) and are never reused.",
+          "atomic_registry_update": "Updated atomically with ADR-0399 decision 5 and crates/riffdb-proto/fixtures/durable-writable-registry.txt."
+        },
+        "tag-69/revision-2": {
+          "no_supported_writer": "ADR-0399 decisions 2 and 5: this release initializes only catalog V3, and no conversion from catalog V2 exists.",
+          "prior_release_notice": "ADR-0399 decision 13 and release/RELEASE_NOTES.md announce that no earlier database is opened or upgraded before 1.0.0.",
+          "upgrade_export_or_refusal_evidence": "tests/replication_follower/refused_start.rs refuses an earlier store and an archive destination bound to catalog V2 without changing a byte; application export remains the supported path out of the earlier release.",
+          "frozen_and_refusal_fixtures": "fixtures/replication/authoritative-state-catalog-v2.hex and fixtures/compatibility/earlier-formats-v1.hex.",
+          "release_notes": "Documented in release/RELEASE_NOTES.md and docs/upgrade-removal.md.",
+          "identifiers_reserved": "Tag 69 revision 2 and its field stay registered as a reserved identity (VER-007) and are never reused.",
+          "atomic_registry_update": "Updated atomically with ADR-0399 decision 5 and crates/riffdb-proto/fixtures/durable-writable-registry.txt."
+        }
       },
       "reserved_identity_policy": "Tag, revision and field number are never reused.",
       "evidence": [
@@ -795,10 +819,15 @@
         "crates/riffdb-storage-api/tests/changelog_roots_v3.rs",
         "fixtures/replication/authoritative-state-catalog-v2.txt",
         "fixtures/replication/authoritative-state-catalog-v2.hex",
+        "fixtures/replication/authoritative-state-catalog-v3.txt",
+        "fixtures/replication/authoritative-state-catalog-v3.hex",
+        "crates/riffdb-storage-api/tests/changelog_catalog_binding.rs",
+        "crates/riffdb-proto/tests/catalog_transition_registry.rs",
         "crates/riffdb-storage-api/tests/fencing_catalog_codec.rs",
         "crates/riffdb-storage-api/tests/authoritative_catalog_v2.rs",
         "crates/riffdb-storage-api/tests/changelog_fencing.rs",
-        "fixtures/replication/changelog-frame-v3-primary-fence.hex"
+        "fixtures/replication/changelog-frame-v3-primary-fence.hex",
+        "tests/replication_follower/refused_start.rs"
       ],
       "checks": [
         "./scripts/check-version-topology",
@@ -806,7 +835,7 @@
       ],
       "last_change": {
         "classification": "new_domain_identity",
-        "decision": "Accepted WP-748 primary-fencing amendment: distinct catalog V2 binding"
+        "decision": "ADR-0399 decisions 2 and 5: fresh sources initialize catalog V3; the catalog V1 and V2 decoders are retired as reserved identities"
       }
     },
     {
