@@ -40832,9 +40832,9 @@ work_packages:
     scale: One comparison of two decoded identities per open.
   human_review_triggers: *id001
   closure:
-    status: reopened
-    completed_at: null
-    requirements_satisfied: [AFC-009, AFC-013, AFC-015]
+    status: complete
+    completed_at: '2026-11-27'
+    requirements_satisfied: [AFC-009, AFC-013, AFC-015, AFC-016]
     evidence: The boundary test
       real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newer_release
       (tests/replication_follower/refused_start.rs) starts a real riffdbd over a newer-epoch
@@ -40875,15 +40875,40 @@ work_packages:
       an_interrupted_demotion_over_a_newer_store_is_refused_before_reconciliation (an
       attachment intent with the target role file published, and with a demoted-standby role
       file) was RED with "role_published=true - the attachment intent was removed or
-      rewritten" and is GREEN, the intent and role file byte-identical.
+      rewritten" and is GREEN, the intent and role file byte-identical. In the ADR-0404
+      reopening, the real-riffdbd boundary test
+      backup_restore_of_another_releases_backup_reports_the_unsupported_format
+      (crates/riffdb-cli/tests/public_process.rs) restores a newer and an earlier backup and
+      checks the CLI (exit 1, RDB-FORMAT-0101 unsupported_format, retained=, binary=, action=,
+      fix=, in order, and the JSON error.details.format_refusal), GetOfflineMaintenanceOperation
+      (class UNSUPPORTED_FORMAT, both identities, the action) and the target and backup root
+      unchanged. It was RED with failure class 3 (artifact_invalid) and CLI exit 0, and is
+      GREEN. a_newer_store_added_by_reload_is_refused_as_newer_before_role_binding
+      (tests/replication_follower/refused_start.rs) runs a multi-database riffdbd whose reload
+      adds a newer store beside a role state of another store; it was RED with
+      "cause":"role_state_of_another_store" and is GREEN with unsupported_format,
+      use_newer_release and both identities, the data directory and backup root unchanged.
+      Frozen vectors offline-maintenance-restore-unsupported-format-receipt-v1.hex and
+      offline-maintenance-archive-unsupported-format-receipt-v3.hex are pinned by
+      unsupported_format_receipt_goldens_preserve_both_identities_and_the_remedy; unit tests
+      cover the payload codec, the scrub codec refusal, the wire validation, the DTO and gRPC
+      conversion, the service mapping and the CLI rendering. ./scripts/acceptance --wp WP-999
+      --base 2722eec5d passed allowed paths, fmt, clippy, version topology, workspace policy,
+      deny, machete, file size, panic allowances and helm; nextest ran 7244 tests with five
+      failures, four riffdb-proto registry counts fixed in e984b5491 (riffdb-proto then
+      passes in full) and zero_downtime_evolution (no tsc); check-generated, the handbook
+      check and check-container-startup stop only at their known TypeScript, Node and
+      release-build steps. check-adr-obligations and check-requirement-coverage pass.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
       database, at primary and follower start, offline maintenance, backup creation and
-      restore of a store or backup. An archive destination keeps create_new_database, and
-      riffdb backup restore refuses a newer backup but reports only a failed restore (no
-      typed surface carries the remedy). Earlier identities and corrupt, ambiguous or
-      undecodable markers keep their refusals.
+      restore of a store or backup, and on an inventory reload that adds such a store. An
+      archive destination keeps create_new_database. A restore, archive replay or archive
+      extension refused from a decoded identity of another release records the
+      unsupported_format class with both identities and the action in its terminal receipt,
+      reported by GetOfflineMaintenanceOperation and the CLI (ADR-0404). Earlier identities and
+      corrupt, ambiguous or undecodable markers keep their refusals.
     decisions_taken:
     - Commits 9e659f993 (classification, remedies, refusal rendering, tests), 04d27676f
       (handbook), 7b6338eb1 (store.rs recipe digest re-pin, approved in review), 3cb4345f9
@@ -40940,23 +40965,39 @@ work_packages:
       create_new_database; a newer backup offered to archive replay or extension is refused
       by the same backup check. The promotion-retirement preflight checks, which never named
       a remedy, are unchanged.
-    - No fixture file was added or changed; the newer markers are constructed in the tests.
+    - No fixture file was added or changed in the ADR-0401 part; the newer markers are
+      constructed in the tests.
+    - ADR-0404 commits 0f83039fc and 2722eec5d (scope edits), b538c6ff0 (refusal through the
+      receipt, service, gRPC and CLI), 014bb6bd0 (fixtures), 752a1d784 (reload format gate),
+      4117e3ea4 (handbook) and e984b5491 (schema registries).
+    - The refusal is recorded where the driver already refused, from
+      StorageError::format_refusal, so it precedes any staging or replacement. A refusal
+      without a decoded identity keeps artifact_invalid.
+    - OfflineMaintenanceReceiptFailureV1::UnsupportedFormat uses tag 0x09 and a fixed 17-byte
+      payload (two big-endian epoch/writer pairs and an action byte). Only restore V1 and
+      archive V3 receipts carry it; retire V2 and scrub V4 codecs refuse it, and
+      outside_restore maps it to artifact_invalid for any non-restore operation. A payload
+      whose action contradicts its identities decodes as corrupt.
+    - A start-path refusal (OfflineMaintenanceStartPortError::UnsupportedFormat) maps to a
+      PublicError validation failure, never integrity, storage or internal; PublicErrorKind is
+      unchanged. The receipt is the channel that carries the identities.
+    - The CLI renders the refusal as the domain error unsupported_format with exit 1 from both
+      backup operation and a terminal backup restore; the detail is rendered only when it is
+      consistent with its class and identities.
+    - The reload gate (startup::foreign_format_refusal) runs on every added store under the
+      directory locks before read_role_states, and InventoryReloadError::UnsupportedFormat
+      carries the startup format failure into the RDB-LOG-0101 event.
     hazards:
     - A newer release's backup whose manifest range does not contain its own marker is
       refused as create_new_database, as before; only a self-consistent newer backup names
       the newer release.
-    - Review D3b is open and needs a decision record; riffdb backup restore maps
-      IncompatibleFormat to OfflineMaintenanceStartPortError::Integrity
-      (maintenance_adapter.rs map_start_read_error, map_receipt_create_error,
-      map_observation_error), which riffdb-service reports as an internal maintenance
-      defect. No existing public error kind, OfflineMaintenanceFailureClass value or
-      OfflineMaintenanceOperation field can carry the identities and remedy, so AFC-009 is
-      not met on that surface.
-    - An inventory reload (own_and_bind_for_reload) still binds an added database's role
-      state, probing its engine, before any format gate; an added store a newer release
-      wrote whose engine the probe cannot read is refused as RoleStateOfAnotherStore. The
-      reload's own open refuses the format later, so nothing is opened, but the reason
-      names the role state, not the newer release.
+    - Review D3b is resolved by ADR-0404 and the reload hazard by the reload format gate.
+    - A foreign fence on the restore target itself (path_guard check_current_fence) also
+      carries a decoded identity, so such a refusal would now be recorded as
+      unsupported_format naming the target's identity as retained. The live target always
+      carries this release's fence, so this needs tampering; it is not separately tested.
+    - The reload rejection event names no database alias for an added database (its alias
+      attribute is the changed retained one); the refusal text carries both identities.
     - Three replication_follower tests fail at da95b746b without the follow-up, each with
       an offline-maintenance gRPC call returning StorageUnavailable -
       store_instance::restored_store_refuses_the_role_state_of_its_source,
