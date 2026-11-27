@@ -38767,6 +38767,17 @@ work_packages:
   human_review_triggers:
   - A frozen vector or a decodable declaration is removed.
   - A catalog V1 or V2 reader survives in any binary.
+  closure:
+    status: complete
+    completed_at: '2026-11-27'
+    requirements_satisfied: [AFC-013, AFC-014, REP-002, REP-003, REP-005, REC-001, REC-004, STO-012, PRJ-004]
+    evidence: ./scripts/acceptance --wp WP-978 --base ee470bb53 (allowed paths, fmt, clippy -D warnings, nextest over the 22 touched and dependent crates, version topology, workspace policy, deny, machete, named artifacts, file-size and panic guards, helm render, container startup on release binaries; the scope widening ee470bb53 precedes every later change and the two earlier commits' paths are in scope); ./scripts/check-no-upgrade-path with its self-test (no production binary reads catalog V1 or V2); ./scripts/check-adr-obligations; ./scripts/check-requirement-coverage; the fixture generators in --check mode (archive manifest, archive receipt, primary fence, durable format manifest); RED then GREEN boundary tests archive_manifest_naming_a_reserved_catalog_is_an_unsupported_format (crates/riffdb-storage-api/tests/archive_manifest.rs) and the reserved-catalog follower frame refusal (tests/storage_recovery/v3_reserved_catalog_frame.rs); the frozen-receipt refusals in crates/riffdb-storage-redb/tests/archive_receipt.rs and promotion_receipt_tests.rs
+    decision: Catalog V3 is the only catalog any binary runs. The catalog_dispatch V1/V2 digests, the changelog_v3 capture and activation V1/V2 namespaces, the promotion_cutover and primary_fence_write revision-1 paths, startup's PendingV3Activation and startup_v3_activation.rs, the storage-api V1/V2 frame codecs and the catalog_fencing_v2 dispatch, SourceCreation::LegacyFixture and initialize_legacy_fixture, the server's V2 restore and archive replay, and the catalog-V1 clean-close fast startup are removed. A reserved digest is refused, never dispatched; in an opened store it is CorruptData, from a peer the typed UnsupportedCatalog or create_new_database format refusal, and in an archive unsupported_format with create_new_database. The V1/V2 declarations, revision-1 records and frozen vectors stay registered and decode under cfg(test) or test-fixtures only (VER-007).
+    decisions_taken:
+    - Frozen vectors are never rewritten; each test that needed a decodable current vector got a new -catalog-v3 fixture beside the frozen one (archive manifests, the selected archive receipt, the succeeded promotion receipt), and the frozen one now asserts its refusal.
+    - riffdb-storage-api depends on itself as a dev-dependency with test-fixtures, so its own tests and the fixture generators that run them without features still compile the frozen-vector codecs; production builds never enable the feature.
+    - On a catalog V3 store an offline scrub or startup opens through the complete retained-root validation, which refuses an undecodable audit row as CorruptData; the bounded background scrub reports the same row as a finding. The offline audit oracle test asserts that split instead of equal findings.
+    - Deleted tests, each covering only removed behaviour - conversion_receipt_evidence_refuses_another_requests_success, source_accounting_keeps_exact_legacy_inactivity_unknown_without_spinning, authoritative_inventory_never_falls_back_to_an_inactive_partial_catalog, and six activation tests of the deleted test-only V3 activation primitive.
 
 - id: WP-979
   name: Catalog V3 handbook, SPEC and release notes
