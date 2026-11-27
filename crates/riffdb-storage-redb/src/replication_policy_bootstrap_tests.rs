@@ -429,3 +429,87 @@ fn registered_bootstrap_crashes_keep_complete_custody_and_policy() {
         }
     }
 }
+
+/// Steps `ports`' store to the next epoch at its tail (ADR-0403 decision 3).
+fn step_epoch(ports: &crate::RedbOperationalPorts) -> History {
+    let before = history(ports);
+    let request = riffdb_storage_api::EpochStepRequestV1 {
+        to_epoch: before.lineage().leadership_epoch().checked_next().unwrap(),
+        history_incarnation: before.lineage().history_incarnation(),
+        anchor_sequence: before.tail().sequence(),
+        anchor_hash: before.tail().history_hash(),
+        designation_digest: [0x5c; 32],
+    };
+    assert!(matches!(
+        ports.step_epoch(request).unwrap(),
+        riffdb_storage_api::EpochStepOutcomeV1::Stepped(_)
+    ));
+    let after = history(ports);
+    assert!(before.lineage().continues_into(after.lineage()));
+    assert_ne!(before.lineage(), after.lineage());
+    after
+}
+
+/// A follower registered before its source stepped its epoch bootstraps the
+/// source's current, stepped state, and its registration attaches there
+/// (ADR-0403 decision 6: a step continues the registered lineage).
+// req: CPC-027
+#[test]
+fn a_registration_from_before_an_epoch_step_bootstraps_the_stepped_state() {
+    let (scope, ports, registration) = stored_registration_fresh();
+    let id = registration.after().hold().id();
+    let stepped = step_epoch(&ports);
+    let mut build = ports
+        .begin_replication_bootstrap_v3(&scope.join("stepped-source"), id)
+        .unwrap();
+    let mut complete = false;
+    for _ in 0..200 {
+        if build.advance().unwrap() {
+            complete = true;
+            break;
+        }
+    }
+    assert!(
+        complete,
+        "bounded fixture must finish within its page ceiling"
+    );
+    let source = build
+        .finish()
+        .expect("a stepped source holds a bootstrap for a registration before the step");
+    let manifest = source.manifest();
+    assert_eq!(manifest.fence().history().lineage(), stepped.lineage());
+    source.verify_private_identity().unwrap();
+    let bootstrap = Hold::new(
+        id,
+        Kind::Bootstrap,
+        stepped.lineage(),
+        manifest.fence().history().tail(),
+    );
+    let mut control = ports.replication_source_control();
+    assert!(control.attach_bootstrap(bootstrap).unwrap());
+    let attached = current(&ports, registration.after().hold());
+    assert_eq!(attached.phase(), Phase::Attached);
+    assert_eq!(attached.hold().lineage(), stepped.lineage());
+}
+
+/// An artifact held before its source stepped its epoch keeps its custody:
+/// the step continues the artifact's lineage, so the follower installs it
+/// and applies the step from the stream (ADR-0403 decision 6).
+// req: CPC-027
+#[test]
+fn a_bootstrap_held_before_an_epoch_step_keeps_its_custody() {
+    let (scope, ports, registration) = stored_registration_fresh();
+    let id = registration.after().hold().id();
+    let mut build = ports
+        .begin_replication_bootstrap_v3(&scope.join("held-before-step"), id)
+        .unwrap();
+    while !build.advance().unwrap() {}
+    let source = build.finish().unwrap();
+    let held = source.manifest().fence().history().lineage();
+    let stepped = step_epoch(&ports);
+    assert!(held.continues_into(stepped.lineage()));
+    source
+        .verify_private_identity()
+        .expect("a step keeps an earlier artifact's custody");
+    source.read_page(1).unwrap();
+}

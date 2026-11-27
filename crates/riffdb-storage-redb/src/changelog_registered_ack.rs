@@ -39,7 +39,9 @@ pub(super) fn permits_bootstrap(prior: Policy, bootstrap: Hold) -> bool {
     prior.phase() == Phase::AwaitingBootstrap
         && bootstrap.kind() == Kind::Bootstrap
         && prior.hold().id() == bootstrap.id()
-        && prior.hold().lineage() == bootstrap.lineage()
+        // A registration made before an epoch step bootstraps the stepped
+        // state: the step continues its lineage (ADR-0403 decision 6).
+        && prior.hold().lineage().continues_into(bootstrap.lineage())
         && prior.registered_at().precedes_or_equals(bootstrap.fence())
 }
 

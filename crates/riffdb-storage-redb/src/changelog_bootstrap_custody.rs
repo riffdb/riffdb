@@ -9,7 +9,11 @@ pub(super) fn validate_hold(
     history: History,
     bootstrap: Hold,
 ) -> Result<(), StorageError> {
-    if bootstrap.kind() != Kind::Bootstrap || bootstrap.lineage() != history.lineage() {
+    // An artifact held before an epoch step keeps its custody: the step
+    // continues its lineage, and the follower applies it from the stream
+    // (ADR-0403 decision 6). A promotion re-anchors and ends it.
+    if bootstrap.kind() != Kind::Bootstrap || !bootstrap.lineage().continues_into(history.lineage())
+    {
         return Err(unavailable());
     }
     let table = source.open_table(SOURCE_HOLDS).map_err(table_error)?;
