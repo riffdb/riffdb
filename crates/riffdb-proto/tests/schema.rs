@@ -320,6 +320,17 @@ fn offline_maintenance_surface_is_exact_and_additive() {
                 ("phase", 5),
                 ("failure", 6),
                 ("archive_restore", 7),
+                ("format_refusal", 8),
+            ],
+        ),
+        (
+            "riffdb.v1.OfflineMaintenanceFormatRefusal",
+            vec![
+                ("retained_epoch", 1),
+                ("retained_writer", 2),
+                ("binary_epoch", 3),
+                ("binary_writer", 4),
+                ("action", 5),
             ],
         ),
         (
@@ -448,6 +459,15 @@ fn offline_maintenance_surface_is_exact_and_additive() {
                 ("OFFLINE_MAINTENANCE_FAILURE_CLASS_VALIDATION_FAILED", 6),
                 ("OFFLINE_MAINTENANCE_FAILURE_CLASS_RECEIPT_UNAVAILABLE", 7),
                 ("OFFLINE_MAINTENANCE_FAILURE_CLASS_INTERNAL_FAILURE", 8),
+                ("OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT", 9),
+            ],
+        ),
+        (
+            "OfflineMaintenanceFormatAction",
+            vec![
+                ("OFFLINE_MAINTENANCE_FORMAT_ACTION_UNSPECIFIED", 0),
+                ("OFFLINE_MAINTENANCE_FORMAT_ACTION_CREATE_NEW_DATABASE", 1),
+                ("OFFLINE_MAINTENANCE_FORMAT_ACTION_USE_NEWER_RELEASE", 2),
             ],
         ),
     ] {
@@ -847,7 +867,7 @@ fn service_inventory_and_completed_phase_zero_messages_are_exact() {
             .keys()
             .filter(|name| name.starts_with("riffdb.v1."))
             .count(),
-        328
+        329
     );
     assert_eq!(
         messages

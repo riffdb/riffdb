@@ -169,7 +169,7 @@ fn every_client_vector_passes_its_strict_public_boundary() {
         }
         count += 1;
     }
-    assert_eq!(count, 182);
+    assert_eq!(count, 183);
     assert_eq!(rpcs.len(), 31);
     assert_eq!(request_rpcs, rpcs);
     assert_eq!(visible_rpcs, rpcs);
@@ -1785,6 +1785,15 @@ fn expected_enum_values() -> BTreeSet<String> {
                 "OFFLINE_MAINTENANCE_FAILURE_CLASS_VALIDATION_FAILED",
                 "OFFLINE_MAINTENANCE_FAILURE_CLASS_RECEIPT_UNAVAILABLE",
                 "OFFLINE_MAINTENANCE_FAILURE_CLASS_INTERNAL_FAILURE",
+                "OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT",
+            ][..],
+        ),
+        (
+            "riffdb.v1.OfflineMaintenanceFormatAction",
+            &[
+                "OFFLINE_MAINTENANCE_FORMAT_ACTION_UNSPECIFIED",
+                "OFFLINE_MAINTENANCE_FORMAT_ACTION_CREATE_NEW_DATABASE",
+                "OFFLINE_MAINTENANCE_FORMAT_ACTION_USE_NEWER_RELEASE",
             ][..],
         ),
         (
@@ -2405,7 +2414,7 @@ fn assert_unspecified_enum_rejected(enumeration: &str, message_type: &str, bytes
 #[test]
 fn wp137_enum_optional_and_page_registry_is_complete() {
     let (vectors, registry) = fixture_sections();
-    assert_eq!(vectors.len(), 182);
+    assert_eq!(vectors.len(), 183);
 
     let expected_enums = expected_enum_values();
     let expected_optionals = expected_optional_registry();
