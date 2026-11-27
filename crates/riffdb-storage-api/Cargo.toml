@@ -20,6 +20,9 @@ sha2 = { version = "=0.11.1", default-features = false }
 
 [dev-dependencies]
 riffdb-contract-compiler = { version = "0.2.5", path = "../riffdb-contract-compiler" }
+# The crate's own tests decode the frozen catalog V1/V2 vectors, whose codecs
+# compile only with test fixtures (ADR-0399); production builds never do.
+riffdb-storage-api = { version = "0.2.5", path = ".", features = ["test-fixtures"] }
 
 [lints]
 workspace = true
