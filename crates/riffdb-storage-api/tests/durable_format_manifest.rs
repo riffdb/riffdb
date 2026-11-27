@@ -124,35 +124,59 @@ fn preflight_is_closed_and_never_offers_force_ignore_or_reset() {
     );
 
     // ADR-0399 decision 2: every other identity, older or newer, is the one
-    // typed unsupported-format refusal whose only action is a new database.
-    for other in [
-        DurableFormatIdentity::new(
-            AlphaFormatEpoch::new(2).unwrap(),
-            DurableFormatWriter::new(0),
+    // typed unsupported-format refusal. An earlier identity's only action is
+    // a new database; a newer one names the newer release (ADR-0401).
+    for (other, newer) in [
+        (
+            DurableFormatIdentity::new(
+                AlphaFormatEpoch::new(2).unwrap(),
+                DurableFormatWriter::new(0),
+            ),
+            false,
         ),
-        DurableFormatIdentity::new(
-            AlphaFormatEpoch::new(2).unwrap(),
-            DurableFormatWriter::new(2),
+        (
+            DurableFormatIdentity::new(
+                AlphaFormatEpoch::new(2).unwrap(),
+                DurableFormatWriter::new(2),
+            ),
+            false,
         ),
-        DurableFormatIdentity::new(
-            AlphaFormatEpoch::new(1).unwrap(),
-            DurableFormatWriter::new(5),
+        (
+            DurableFormatIdentity::new(
+                AlphaFormatEpoch::new(1).unwrap(),
+                DurableFormatWriter::new(5),
+            ),
+            false,
         ),
-        DurableFormatIdentity::new(
-            AlphaFormatEpoch::new(3).unwrap(),
-            DurableFormatWriter::new(1),
+        (
+            DurableFormatIdentity::new(
+                AlphaFormatEpoch::new(3).unwrap(),
+                DurableFormatWriter::new(1),
+            ),
+            true,
         ),
     ] {
         let error = preflight_durable_format(other).unwrap_err();
         assert_eq!(error.current(), other);
         assert_eq!(error.binary(), current);
-        assert_eq!(error.next_command(), SafeFormatCommand::CreateNewDatabase);
+        let (command, action) = if newer {
+            (
+                SafeFormatCommand::UseNewerRelease,
+                "action=use_newer_release",
+            )
+        } else {
+            (
+                SafeFormatCommand::CreateNewDatabase,
+                "action=create_new_database",
+            )
+        };
+        assert_eq!(error.next_command(), command);
         let rendered = format!("{error:?} {error}");
         assert!(rendered.contains("unsupported_format"), "{rendered}");
-        assert!(
-            rendered.contains("action=create_new_database"),
-            "{rendered}"
-        );
+        assert!(rendered.contains(action), "{rendered}");
+        if newer {
+            assert!(!rendered.contains("create"), "{rendered}");
+        }
         for forbidden in ["force", "ignore", "reset", "upgrade"] {
             assert!(!rendered.contains(forbidden), "{rendered}");
         }
@@ -207,7 +231,10 @@ fn same_epoch_writer_bounds_and_downgrade_refusal_remain_enforced() {
         current.epoch(),
         DurableFormatWriter::new(current.writer().get() + 1),
     );
-    assert!(preflight_durable_format(future).is_err());
+    assert_eq!(
+        preflight_durable_format(future).unwrap_err().next_command(),
+        SafeFormatCommand::UseNewerRelease
+    );
 
     let future_writer_marker = DurableFormatMarker::new(
         current.epoch(),

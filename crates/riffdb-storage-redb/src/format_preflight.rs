@@ -575,7 +575,13 @@ mod tests {
                     error.binary_identity(),
                     current_durable_format_manifest().identity()
                 );
-                assert_eq!(error.next_command(), SafeFormatCommand::CreateNewDatabase);
+                // ADR-0401: only the epoch-3 marker is newer than the binary.
+                let expected = if epoch == 3 {
+                    SafeFormatCommand::UseNewerRelease
+                } else {
+                    SafeFormatCommand::CreateNewDatabase
+                };
+                assert_eq!(error.next_command(), expected);
                 assert!(error.to_string().contains("unsupported_format"));
                 assert_eq!(fs::read(&database).unwrap(), database_bytes);
                 assert_eq!(fs::read(&marker_path).unwrap(), other_bytes);
@@ -619,6 +625,177 @@ mod tests {
             preflight_durable_format_path(&database),
             Err(RedbDurableFormatPreflightError::AmbiguousInventory)
         );
+    }
+
+    /// ADR-0401 decision 1: over decoded identities only, an equal identity
+    /// opens (or, with another reader floor, keeps `create_new_database`), an
+    /// earlier one keeps `create_new_database`, and a greater epoch, or an
+    /// equal epoch with a greater writer, names the newer release. Corrupt,
+    /// empty and ambiguous inventories keep their AFC-003 refusals and name
+    /// no identity. No case changes any file.
+    // req: AFC-015, AFC-009, AFC-013
+    #[test]
+    fn newer_than_the_binary_is_classified_only_over_decoded_identities() {
+        use riffdb_storage_api::{FormatRefusalCause, FormatRemedy, NEWER_RELEASE_DIAGNOSTIC};
+        let root = root("newer-matrix");
+        let database = root.join("app.redb");
+        let database_bytes = b"do not mutate this database";
+        fs::write(&database, database_bytes).unwrap();
+        let marker_path = durable_format_marker_path(&database);
+        let fence_path = durable_format_fence_marker_path(&database);
+        fs::write(&fence_path, fence_bytes()).unwrap();
+        let binary = current_durable_format_manifest().identity();
+        let current = current_durable_format_marker();
+        let (epoch, writer) = (binary.epoch().get(), binary.writer().get());
+        let marker = |epoch: u32, writer: u32, min_reader: u32| {
+            DurableFormatMarker::new(
+                AlphaFormatEpoch::new(epoch).unwrap(),
+                REDB_LAYOUT_VERSION,
+                DurableFormatReaderVersion::new(min_reader).unwrap(),
+                DurableFormatWriter::new(writer),
+            )
+        };
+        let reader = current.min_reader_version().get();
+
+        // Equal: the exact pair opens.
+        fs::write(&marker_path, marker_bytes()).unwrap();
+        assert_eq!(
+            preflight_durable_format_path(&database),
+            Ok(RedbDurableFormatPreflight::OpenCurrent)
+        );
+
+        for (case, retained, newer) in [
+            // An equal identity under another reader floor is not newer.
+            ("equal-identity", marker(epoch, writer, reader + 1), false),
+            ("earlier-writer", marker(epoch, writer - 1, reader), false),
+            (
+                "earlier-epoch",
+                marker(epoch - 1, writer + 7, reader),
+                false,
+            ),
+            ("newer-epoch", marker(epoch + 1, 1, reader), true),
+            ("newer-epoch-lower-writer", marker(epoch + 1, 0, 1), true),
+            ("newer-writer", marker(epoch, writer + 1, reader), true),
+        ] {
+            let bytes = encode_durable_format_marker(retained);
+            fs::write(&marker_path, bytes).unwrap();
+            let error = preflight_durable_format_path(&database).expect_err(case);
+            let RedbDurableFormatPreflightError::Unsupported(refusal) = error else {
+                panic!("{case}: {error:?}");
+            };
+            assert_eq!(
+                error.current_identity(),
+                Some(retained.identity()),
+                "{case}"
+            );
+            assert_eq!(error.binary_identity(), binary, "{case}");
+            assert_eq!(refusal.is_newer_release(), newer, "{case}");
+            let storage = crate::store::format_preflight_storage_error(error);
+            let text = error.to_string();
+            if newer {
+                assert_eq!(error.next_command(), SafeFormatCommand::UseNewerRelease);
+                assert_eq!(storage.remedy(), Some(FormatRemedy::UseNewerRelease));
+                assert_eq!(
+                    storage.format_cause(),
+                    Some(FormatRefusalCause::NewerRelease)
+                );
+                assert_eq!(
+                    text,
+                    format!(
+                        "unsupported_format: {NEWER_RELEASE_DIAGNOSTIC}; retained=alpha-{}.{} binary=alpha-{epoch}.{writer}; action=use_newer_release; fix=run_the_newer_release_that_wrote_this_database; next: run the RiffDB release that wrote this database, or a later one",
+                        retained.identity().epoch().get(),
+                        retained.identity().writer().get(),
+                    ),
+                    "{case}"
+                );
+                for forbidden in ["create", "force", "reset", "convert", "downgrade"] {
+                    assert!(!text.contains(forbidden), "{case}: {text}");
+                }
+            } else {
+                assert_eq!(error.next_command(), SafeFormatCommand::CreateNewDatabase);
+                assert_eq!(storage.remedy(), Some(FormatRemedy::CreateNewDatabase));
+                assert_eq!(
+                    storage.format_cause(),
+                    Some(FormatRefusalCause::EarlierRelease)
+                );
+                assert!(text.contains("action=create_new_database"), "{case}");
+                assert!(!text.contains("use_newer_release"), "{case}");
+            }
+            assert_eq!(fs::read(&database).unwrap(), database_bytes, "{case}");
+            assert_eq!(fs::read(&marker_path).unwrap(), bytes, "{case}");
+            assert_eq!(fs::read(&fence_path).unwrap(), fence_bytes(), "{case}");
+        }
+
+        // A newer v1 fence alone names the newer release too; it was decoded.
+        fs::remove_file(&marker_path).unwrap();
+        let newer_fence = DurableFormatMarkerV1::new(
+            DurableFormatIdentity::new(
+                AlphaFormatEpoch::new(epoch + 1).unwrap(),
+                DurableFormatWriter::new(1),
+            ),
+            SchemaHash::from_bytes([0; 32]),
+            CompatibilityFixtureDigest::from_bytes([0; 32]),
+        );
+        fs::write(&fence_path, encode_durable_format_marker_v1(newer_fence)).unwrap();
+        assert_eq!(
+            preflight_durable_format_path(&database)
+                .expect_err("newer fence")
+                .next_command(),
+            SafeFormatCommand::UseNewerRelease
+        );
+        fs::write(&fence_path, fence_bytes()).unwrap();
+
+        // Corrupt, short, unknown-version, empty and partial inventories are
+        // never classified: they keep their AFC-003 refusals and no identity,
+        // even when the corrupt bytes began as a newer marker.
+        let newer_bytes = encode_durable_format_marker(marker(epoch + 1, 1, reader));
+        let mut flipped = newer_bytes;
+        flipped[DURABLE_FORMAT_MARKER_BYTES - 1] ^= 1;
+        let mut unknown = newer_bytes;
+        unknown[8..10].copy_from_slice(&99_u16.to_be_bytes());
+        for (case, bytes, expected) in [
+            (
+                "checksum",
+                flipped.to_vec(),
+                RedbDurableFormatPreflightError::Marker(DurableFormatMarkerError::ChecksumMismatch),
+            ),
+            (
+                "short",
+                newer_bytes[..10].to_vec(),
+                RedbDurableFormatPreflightError::Marker(DurableFormatMarkerError::Malformed),
+            ),
+            (
+                "unknown-version",
+                unknown.to_vec(),
+                RedbDurableFormatPreflightError::Marker(DurableFormatMarkerError::UnknownVersion),
+            ),
+            (
+                "empty",
+                Vec::new(),
+                RedbDurableFormatPreflightError::AmbiguousInventory,
+            ),
+        ] {
+            fs::write(&marker_path, &bytes).unwrap();
+            let error = preflight_durable_format_path(&database).expect_err(case);
+            assert_eq!(error, expected, "{case}");
+            assert_eq!(error.current_identity(), None, "{case}");
+            assert_ne!(error.next_command(), SafeFormatCommand::UseNewerRelease);
+            assert_ne!(
+                crate::store::format_preflight_storage_error(error).remedy(),
+                Some(FormatRemedy::UseNewerRelease),
+                "{case}"
+            );
+            assert!(!error.to_string().contains("newer"), "{case}");
+            assert_eq!(fs::read(&marker_path).unwrap(), bytes, "{case}");
+        }
+        // This release's v2 marker without its fence is ambiguous.
+        fs::write(&marker_path, marker_bytes()).unwrap();
+        fs::remove_file(&fence_path).unwrap();
+        assert_eq!(
+            preflight_durable_format_path(&database),
+            Err(RedbDurableFormatPreflightError::AmbiguousInventory)
+        );
+        assert_eq!(fs::read(&database).unwrap(), database_bytes);
     }
 
     // req: AFC-013, CVT-013

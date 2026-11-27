@@ -57,6 +57,11 @@ pub enum FormatRemedy {
     /// keep the earlier binary to read the old data and create a new
     /// database with this release.
     CreateNewDatabase,
+    /// The store, backup or archive was written by a newer release: its
+    /// decoded retained identity has a greater storage epoch, or the same
+    /// epoch and a greater active writer (`ADR-0401`). The database is
+    /// current; run the release that wrote it, or a later one.
+    UseNewerRelease,
 }
 
 impl FormatRemedy {
@@ -65,6 +70,7 @@ impl FormatRemedy {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::CreateNewDatabase => "create_new_database",
+            Self::UseNewerRelease => "use_newer_release",
         }
     }
 
@@ -74,6 +80,7 @@ impl FormatRemedy {
     pub const fn fix(self) -> &'static str {
         match self {
             Self::CreateNewDatabase => "create_a_new_database_with_this_release",
+            Self::UseNewerRelease => "run_the_newer_release_that_wrote_this_database",
         }
     }
 
@@ -84,17 +91,27 @@ impl FormatRemedy {
             Self::CreateNewDatabase => {
                 "unsupported_format: this release does not open data written by another release; keep the earlier binary to read it and create a new database"
             }
+            Self::UseNewerRelease => NEWER_RELEASE_DIAGNOSTIC,
         }
     }
 }
 
+/// The fixed operator diagnostic of a store, backup or archive written by a
+/// newer release (`ADR-0401` decision 2). It names no path or stored value.
+pub const NEWER_RELEASE_DIAGNOSTIC: &str = "this database was written by a newer RiffDB release; run that release or a later one; this release changed nothing";
+
 /// Why an [`StorageErrorKind::IncompatibleFormat`] refusal was raised
-/// (`ADR-0399` decision 3). The remedy is the same for every cause; the cause
-/// lets an operator-facing refusal name what was actually found.
+/// (`ADR-0399` decision 3, `ADR-0401`). The cause lets an operator-facing
+/// refusal name what was actually found.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FormatRefusalCause {
-    /// Format markers, a backup or an archive of another release or build.
+    /// Format markers, a backup or an archive of an earlier release or of
+    /// another build.
     EarlierRelease,
+    /// Format markers or a backup whose decoded identity is newer than this
+    /// binary's (`ADR-0401`); always paired with
+    /// [`FormatRemedy::UseNewerRelease`].
+    NewerRelease,
     /// The store's markers are this release's but its catalog is not V3 or its
     /// origin is not `FreshV3`.
     UnsupportedOrigin,
@@ -111,6 +128,7 @@ impl FormatRefusalCause {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::EarlierRelease => "earlier_release",
+            Self::NewerRelease => "newer_release",
             Self::UnsupportedOrigin => "unsupported_origin",
             Self::EarlierIndexRowEncoding => "earlier_row_encoding",
             Self::EarlierSagaEncoding => "earlier_saga_encoding",

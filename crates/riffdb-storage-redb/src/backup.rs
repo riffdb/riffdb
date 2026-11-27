@@ -785,11 +785,7 @@ impl OfflineBackupPersistencePort for RedbOfflineBackup {
         let journal_artifact_path = staging.path().join(JOURNAL_ARTIFACT_FILE_NAME);
         let format_marker_artifact_path = staging.path().join(FORMAT_MARKER_ARTIFACT_FILE_NAME);
 
-        if crate::preflight_durable_format_path(&self.source_database)
-            != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
-        {
-            return Err(incompatible());
-        }
+        require_current_source(&self.source_database)?;
 
         let (source_database, source_facts) =
             open_source_database_with_facts(&self.source_database)?;
@@ -864,11 +860,7 @@ pub(crate) fn create_online_snapshot_backup(
     let format_marker_artifact_path = staging.path().join(FORMAT_MARKER_ARTIFACT_FILE_NAME);
 
     let (source_database, checkpoint_root) = shared.pin_online_backup_checkpoint_root()?;
-    if crate::preflight_durable_format_path(&source_database)
-        != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
-    {
-        return Err(incompatible());
-    }
+    require_current_source(&source_database)?;
 
     let source_facts = read_database_facts_from_transaction(&checkpoint_root)?;
     let admin_frontier = crate::store::read_administration_tail(&checkpoint_root)?;
@@ -954,11 +946,7 @@ pub(crate) fn create_online_migration_snapshot_backup(
     let format_marker_artifact_path = staging.path().join(FORMAT_MARKER_ARTIFACT_FILE_NAME);
 
     let (source_database, checkpoint_root) = shared.pin_online_backup_checkpoint_root()?;
-    if crate::preflight_durable_format_path(&source_database)
-        != Ok(crate::RedbDurableFormatPreflight::OpenCurrent)
-    {
-        return Err(incompatible());
-    }
+    require_current_source(&source_database)?;
 
     let history = crate::changelog_v3_roots::validate_retained_history(&checkpoint_root)?
         .ok_or_else(corrupt)?;
@@ -3691,7 +3679,8 @@ fn validate_manifest_format_marker_bytes(
         {
             return Err(incompatible());
         }
-        riffdb_storage_api::preflight_durable_format(v1.identity()).map_err(|_| incompatible())?;
+        riffdb_storage_api::preflight_durable_format(v1.identity())
+            .map_err(riffdb_storage_api::DurableFormatPreflightError::storage_error)?;
         return Ok(());
     }
     if bytes.len() != riffdb_storage_api::DURABLE_FORMAT_MARKER_BYTES {
@@ -3701,7 +3690,8 @@ fn validate_manifest_format_marker_bytes(
     if !range.contains(marker.identity()) {
         return Err(incompatible());
     }
-    riffdb_storage_api::preflight_durable_format_marker(marker).map_err(|_| incompatible())?;
+    riffdb_storage_api::preflight_durable_format_marker(marker)
+        .map_err(|_| retained_identity_refusal(marker.identity()))?;
     Ok(())
 }
 
@@ -5478,6 +5468,25 @@ fn io_unavailable(_error: std::io::Error) -> StorageError {
 
 fn corrupt() -> StorageError {
     storage_error(StorageErrorKind::CorruptData)
+}
+
+/// A backup source must carry this release's exact marker pair. A decoded
+/// identity of another release keeps its own remedy, so a newer source names
+/// the newer release (`ADR-0401`); every other refusal is [`incompatible`].
+fn require_current_source(source_database: &Path) -> Result<(), StorageError> {
+    match crate::preflight_durable_format_path(source_database) {
+        Ok(crate::RedbDurableFormatPreflight::OpenCurrent) => Ok(()),
+        Err(crate::RedbDurableFormatPreflightError::Unsupported(refusal)) => {
+            Err(refusal.storage_error())
+        }
+        Ok(_) | Err(_) => Err(incompatible()),
+    }
+}
+
+/// The refusal of a decoded backup marker that is not this binary's: a newer
+/// identity names the newer release (`ADR-0401`), any other a new database.
+fn retained_identity_refusal(retained: riffdb_storage_api::DurableFormatIdentity) -> StorageError {
+    riffdb_storage_api::DurableFormatPreflightError::unsupported_format(retained).storage_error()
 }
 
 /// Another release's backup or archive: the typed unsupported-format refusal

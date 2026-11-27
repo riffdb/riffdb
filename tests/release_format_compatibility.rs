@@ -118,7 +118,19 @@ fn future_epoch_refuses_before_mutating_any_inventory_member() {
 
     let error = preflight_durable_format_path(&database).expect_err("future epoch must refuse");
     assert_eq!(error.current_identity(), Some(future_identity));
-    assert_eq!(assert_unsupported(error), future_identity);
+    // ADR-0401: a newer identity names the newer release, not a new database.
+    let RedbDurableFormatPreflightError::Unsupported(refusal) = error else {
+        panic!("a newer release's inventory must be refused as unsupported: {error:?}");
+    };
+    assert_eq!(refusal.current(), future_identity);
+    assert_eq!(
+        refusal.binary(),
+        current_durable_format_manifest().identity()
+    );
+    assert_eq!(error.next_command(), SafeFormatCommand::UseNewerRelease);
+    let text = error.to_string();
+    assert!(text.contains("action=use_newer_release"), "{text}");
+    assert!(!text.contains("create"), "{text}");
     assert_eq!(inventory(&root), before, "refusal must be read-only");
 }
 

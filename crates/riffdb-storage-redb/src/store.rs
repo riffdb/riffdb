@@ -2528,12 +2528,10 @@ pub(crate) fn format_preflight_storage_error(
             riffdb_storage_api::DurableFormatMarkerError::UnknownVersion
             | riffdb_storage_api::DurableFormatMarkerError::ManifestMismatch,
         ) => StorageErrorKind::IncompatibleFormat,
-        // ADR-0399 decision 3: another release's store names its only remedy.
-        RedbDurableFormatPreflightError::Unsupported(_) => {
-            return StorageError::incompatible_format(
-                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
-                riffdb_storage_api::FormatRefusalCause::EarlierRelease,
-            );
+        // ADR-0399 decision 3: another release's store names its remedy, a
+        // new database, or the newer release that wrote it (ADR-0401).
+        RedbDurableFormatPreflightError::Unsupported(refusal) => {
+            return refusal.storage_error();
         }
         RedbDurableFormatPreflightError::Unavailable
         | RedbDurableFormatPreflightError::AmbiguousInventory => StorageErrorKind::Unavailable,

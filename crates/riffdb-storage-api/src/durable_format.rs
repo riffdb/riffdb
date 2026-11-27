@@ -8,7 +8,9 @@ use riffdb_proto::envelope::{RecordSchema, STORAGE_FORMAT_VERSION_V1, STORAGE_FO
 use riffdb_types::SchemaHash;
 use sha2::{Digest, Sha256};
 
-use crate::{BackupManifestVersion, StorageFormatVersion};
+use crate::{
+    BackupManifestVersion, FormatRefusalCause, FormatRemedy, StorageError, StorageFormatVersion,
+};
 
 /// Current logical writer-journal frame format.
 /// Version 5 adds closed source reclamation (ADR-0278).
@@ -218,6 +220,15 @@ impl DurableFormatIdentity {
     #[must_use]
     pub const fn writer(self) -> DurableFormatWriter {
         self.writer
+    }
+
+    /// Whether this decoded identity was written by a release newer than
+    /// `binary`: a greater storage epoch, or an equal epoch and a greater
+    /// active writer (`ADR-0401` decision 1).
+    #[must_use]
+    pub const fn is_newer_than(self, binary: Self) -> bool {
+        self.epoch.get() > binary.epoch.get()
+            || (self.epoch.get() == binary.epoch.get() && self.writer.get() > binary.writer.get())
     }
 }
 
@@ -520,6 +531,9 @@ pub enum SafeFormatCommand {
     /// interrupted restore or initialization leaves it (AFC-003): rerun that
     /// operation with this release, or have an operator review the inventory.
     RerunInterruptedOperation,
+    /// A newer release wrote the store, backup or archive (`ADR-0401`): run
+    /// that release or a later one. The data is current; nothing was changed.
+    UseNewerRelease,
 }
 
 impl SafeFormatCommand {
@@ -533,6 +547,9 @@ impl SafeFormatCommand {
             }
             Self::RerunInterruptedOperation => {
                 "rerun the interrupted restore or initialization with this release, or have an operator review the database's marker files"
+            }
+            Self::UseNewerRelease => {
+                "run the RiffDB release that wrote this database, or a later one"
             }
         }
     }
@@ -927,15 +944,53 @@ pub struct DurableFormatPreflightError {
 
 impl DurableFormatPreflightError {
     /// The typed unsupported-format refusal of a store, backup or archive
-    /// whose retained identity `current` is not this binary's (`ADR-0399`
-    /// decision 3). Its only remedy is a new database.
+    /// whose decoded retained identity `current` is not this binary's
+    /// (`ADR-0399` decision 3). A newer identity names the newer release
+    /// (`ADR-0401`); every other identity names a new database.
     #[must_use]
     pub fn unsupported_format(current: DurableFormatIdentity) -> Self {
+        Self::refusal(current, current_durable_format_manifest().identity())
+    }
+
+    fn refusal(current: DurableFormatIdentity, binary: DurableFormatIdentity) -> Self {
         Self {
             current,
-            binary: current_durable_format_manifest().identity(),
-            next_command: SafeFormatCommand::CreateNewDatabase,
+            binary,
+            next_command: if current.is_newer_than(binary) {
+                SafeFormatCommand::UseNewerRelease
+            } else {
+                SafeFormatCommand::CreateNewDatabase
+            },
         }
+    }
+
+    /// Whether a newer release than this binary wrote the retained identity.
+    #[must_use]
+    pub const fn is_newer_release(self) -> bool {
+        matches!(self.next_command, SafeFormatCommand::UseNewerRelease)
+    }
+
+    /// The closed storage remedy this refusal names.
+    #[must_use]
+    pub const fn remedy(self) -> FormatRemedy {
+        if self.is_newer_release() {
+            FormatRemedy::UseNewerRelease
+        } else {
+            FormatRemedy::CreateNewDatabase
+        }
+    }
+
+    /// The typed storage refusal carrying this refusal's remedy and cause.
+    #[must_use]
+    pub const fn storage_error(self) -> StorageError {
+        StorageError::incompatible_format(
+            self.remedy(),
+            if self.is_newer_release() {
+                FormatRefusalCause::NewerRelease
+            } else {
+                FormatRefusalCause::EarlierRelease
+            },
+        )
     }
 
     /// Returns the retained database identity.
@@ -959,15 +1014,32 @@ impl DurableFormatPreflightError {
 
 impl fmt::Display for DurableFormatPreflightError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "unsupported_format: this release does not open data written by another release; retained=alpha-{}.{} binary=alpha-{}.{}; action=create_new_database; next: {}",
-            self.current.epoch().get(),
-            self.current.writer().get(),
-            self.binary.epoch().get(),
-            self.binary.writer().get(),
-            self.next_command.render()
-        )
+        let remedy = self.remedy();
+        if self.is_newer_release() {
+            write!(
+                formatter,
+                "unsupported_format: {}; retained=alpha-{}.{} binary=alpha-{}.{}; action={}; fix={}; next: {}",
+                remedy.safe_message(),
+                self.current.epoch().get(),
+                self.current.writer().get(),
+                self.binary.epoch().get(),
+                self.binary.writer().get(),
+                remedy.as_str(),
+                remedy.fix(),
+                self.next_command.render()
+            )
+        } else {
+            write!(
+                formatter,
+                "unsupported_format: this release does not open data written by another release; retained=alpha-{}.{} binary=alpha-{}.{}; action={}; next: {}",
+                self.current.epoch().get(),
+                self.current.writer().get(),
+                self.binary.epoch().get(),
+                self.binary.writer().get(),
+                remedy.as_str(),
+                self.next_command.render()
+            )
+        }
     }
 }
 
@@ -988,11 +1060,7 @@ fn preflight_for_manifest(
     if current == binary {
         return Ok(DurableFormatAction::OpenCurrent);
     }
-    Err(DurableFormatPreflightError {
-        current,
-        binary,
-        next_command: SafeFormatCommand::CreateNewDatabase,
-    })
+    Err(DurableFormatPreflightError::refusal(current, binary))
 }
 
 #[cfg(test)]
@@ -1053,10 +1121,20 @@ mod format_v2_tests {
             );
             if other.identity() != current.identity() {
                 let error = preflight_durable_format(other.identity()).unwrap_err();
-                assert_eq!(error.next_command(), SafeFormatCommand::CreateNewDatabase);
                 let text = error.to_string();
                 assert!(text.contains("unsupported_format"), "{text}");
-                assert!(text.contains("action=create_new_database"), "{text}");
+                // ADR-0401: (2, 4, 5) and (3, 4, 4) are newer than the binary.
+                let newer = (epoch, writer) == (2, 5) || epoch == 3;
+                if newer {
+                    assert_eq!(error.next_command(), SafeFormatCommand::UseNewerRelease);
+                    assert_eq!(error.remedy(), FormatRemedy::UseNewerRelease);
+                    assert!(text.contains("action=use_newer_release"), "{text}");
+                    assert!(!text.contains("create"), "{text}");
+                } else {
+                    assert_eq!(error.next_command(), SafeFormatCommand::CreateNewDatabase);
+                    assert_eq!(error.remedy(), FormatRemedy::CreateNewDatabase);
+                    assert!(text.contains("action=create_new_database"), "{text}");
+                }
             }
         }
     }

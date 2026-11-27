@@ -222,7 +222,24 @@ impl StartupFormatFailure {
             FormatRefusalCause::UnsupportedOrigin => Some(Self::UnsupportedOrigin),
             FormatRefusalCause::EarlierIndexRowEncoding => Some(Self::EarlierIndexRowEncoding),
             FormatRefusalCause::EarlierSagaEncoding => Some(Self::EarlierSagaEncoding),
-            FormatRefusalCause::EarlierRelease => None,
+            FormatRefusalCause::EarlierRelease | FormatRefusalCause::NewerRelease => None,
+        }
+    }
+
+    /// The closed remedy the structured failure event names for a store a
+    /// newer release wrote (`ADR-0401` decision 2). Every other format
+    /// refusal keeps its existing event, which carries the refusal text.
+    pub(crate) fn newer_release_remedy(&self) -> Option<riffdb_storage_api::FormatRemedy> {
+        match self {
+            Self::Preflight(RedbDurableFormatPreflightError::Unsupported(refusal))
+                if refusal.is_newer_release() =>
+            {
+                Some(refusal.remedy())
+            }
+            Self::Preflight(_)
+            | Self::UnsupportedOrigin
+            | Self::EarlierIndexRowEncoding
+            | Self::EarlierSagaEncoding => None,
         }
     }
 
@@ -1091,6 +1108,75 @@ mod tests {
         assert!(rendered.contains("action=create_new_database"));
         assert!(!rendered.contains("upgrade"), "{rendered}");
         assert!(rendered.ends_with("no data was changed"));
+    }
+
+    /// ADR-0401 decision 2: a store a newer release wrote is refused before
+    /// open with the newer-release remedy on the plain line and the failure
+    /// event, never a new database; an earlier store names no such remedy.
+    // req: AFC-015
+    #[test]
+    fn a_newer_store_is_refused_before_open_naming_the_newer_release() {
+        use riffdb_storage_api::{
+            AlphaFormatEpoch, DurableFormatMarker, DurableFormatWriter, FormatRemedy,
+            NEWER_RELEASE_DIAGNOSTIC, current_durable_format_fence_marker,
+            current_durable_format_marker, encode_durable_format_marker,
+            encode_durable_format_marker_v1,
+        };
+        let (_scope, path) = temporary_database_scope();
+        std::fs::write(&path, b"newer database bytes").expect("write store placeholder");
+        std::fs::write(
+            riffdb_storage_redb::durable_format_fence_marker_path(&path),
+            encode_durable_format_marker_v1(current_durable_format_fence_marker()),
+        )
+        .expect("write fence");
+        let current = current_durable_format_marker();
+        let binary = current.identity();
+        let newer = DurableFormatMarker::new(
+            current.storage_epoch(),
+            current.physical_layout_version(),
+            current.min_reader_version(),
+            DurableFormatWriter::new(binary.writer().get() + 1),
+        );
+        let marker_path = riffdb_storage_redb::durable_format_marker_path(&path);
+        std::fs::write(&marker_path, encode_durable_format_marker(newer)).expect("write marker");
+
+        let error = preflight_redb_startup_format(&path).expect_err("refused");
+        let RedbStartupError::Format(failure) = &error else {
+            panic!("unexpected startup failure classification");
+        };
+        assert_eq!(
+            failure.newer_release_remedy(),
+            Some(FormatRemedy::UseNewerRelease)
+        );
+        let rendered = error.to_string();
+        assert_eq!(
+            rendered,
+            format!(
+                "durable-format preflight failed before database open: unsupported_format: {NEWER_RELEASE_DIAGNOSTIC}; retained=alpha-{e}.{} binary=alpha-{e}.{}; action=use_newer_release; fix=run_the_newer_release_that_wrote_this_database; next: run the RiffDB release that wrote this database, or a later one; no data was changed",
+                binary.writer().get() + 1,
+                binary.writer().get(),
+                e = binary.epoch().get(),
+            )
+        );
+        assert_eq!(
+            std::fs::read(&marker_path).expect("read marker"),
+            encode_durable_format_marker(newer)
+        );
+
+        let earlier = DurableFormatMarker::new(
+            AlphaFormatEpoch::new(binary.epoch().get()).expect("epoch"),
+            current.physical_layout_version(),
+            current.min_reader_version(),
+            DurableFormatWriter::new(binary.writer().get() - 1),
+        );
+        std::fs::write(&marker_path, encode_durable_format_marker(earlier)).expect("write marker");
+        let RedbStartupError::Format(failure) =
+            preflight_redb_startup_format(&path).expect_err("refused")
+        else {
+            panic!("unexpected startup failure classification");
+        };
+        assert_eq!(failure.newer_release_remedy(), None);
+        assert!(failure.to_string().contains("action=create_new_database"));
     }
 
     /// Each refusal names what was found: only the origin check is the origin

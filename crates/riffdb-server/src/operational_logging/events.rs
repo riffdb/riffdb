@@ -414,6 +414,13 @@ impl OperationalEvent<'_> {
                     // identities, bounded action metadata and static guidance
                     // naming the next step, with no path or stored value.
                     attributes["refusal"] = json!(format!("RDB-FORMAT-0101: {refusal}"));
+                    // ADR-0401 decision 2: a store a newer release wrote also
+                    // names its closed remedy, fix token and diagnostic.
+                    if let Some(remedy) = refusal.newer_release_remedy() {
+                        attributes["remedy"] = json!(remedy.as_str());
+                        attributes["fix"] = json!(remedy.fix());
+                        attributes["diagnostic"] = json!(remedy.safe_message());
+                    }
                 }
                 if let DaemonError::MaintenanceStorage(source) = error {
                     let origin = crate::daemon::MaintenanceStartupOrigin::BackupRootDirectory;

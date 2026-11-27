@@ -453,6 +453,167 @@ async fn a_store_written_by_an_earlier_release_is_refused_at_startup_and_changes
     );
 }
 
+/// The diagnostic ADR-0401 decision 2 fixes for a store, backup or archive
+/// written by a newer release.
+const NEWER_RELEASE_DIAGNOSTIC: &str = "this database was written by a newer RiffDB release; run that release or a later one; this release changed nothing";
+
+/// ADR-0401 decisions 1 and 2: a store whose v2 marker names a newer epoch,
+/// or the same epoch and a newer writer, is refused at daemon start before
+/// any engine open with `RDB-FORMAT-0101` `unsupported_format` and action
+/// `use_newer_release`, naming both identities and never advising a new
+/// database; an earlier writer of the same epoch keeps `create_new_database`.
+/// An offline restore of a newer backup is refused the same way before its
+/// target exists. Every file in the data directory and backup root is
+/// unchanged each time.
+// req: AFC-015, AFC-009, AFC-013
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newer_release() {
+    use riffdb_storage_api::{
+        AlphaFormatEpoch, BackupBuildMetadataV1, DurableFormatWriter,
+        OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort as _, StorageErrorKind,
+    };
+    let fixture = Fixture::new();
+    stopped_populated_primary(&fixture).await;
+    let database = fixture.database("primary");
+    let marker_path = sibling(&database, ".riffdb-format-v2");
+    let release_marker = fs::read(&marker_path).unwrap();
+    let current = decode_durable_format_marker(&release_marker).unwrap();
+    let binary = current.identity();
+    let marker = |epoch: u32, writer: u32| {
+        DurableFormatMarker::new(
+            AlphaFormatEpoch::new(epoch).unwrap(),
+            current.physical_layout_version(),
+            current.min_reader_version(),
+            DurableFormatWriter::new(writer),
+        )
+    };
+    let newer_epoch = marker(binary.epoch().get() + 1, 1);
+    let newer_writer = marker(binary.epoch().get(), binary.writer().get() + 1);
+    let earlier_writer = marker(binary.epoch().get(), binary.writer().get() - 1);
+    let root = fixture.root().display().to_string();
+    let binary_text = format!(
+        "binary=alpha-{}.{}",
+        binary.epoch().get(),
+        binary.writer().get()
+    );
+
+    for (case, retained) in [("newer-epoch", newer_epoch), ("newer-writer", newer_writer)] {
+        fs::write(&marker_path, encode_durable_format_marker(retained)).unwrap();
+        let before = snapshot(fixture.root());
+        let stderr = refused_stderr(&fixture, "primary");
+        let retained_text = format!(
+            "retained=alpha-{}.{}",
+            retained.identity().epoch().get(),
+            retained.identity().writer().get()
+        );
+        for needle in [
+            "RDB-FORMAT-0101",
+            "unsupported_format",
+            "action=use_newer_release",
+            "fix=run_the_newer_release_that_wrote_this_database",
+            NEWER_RELEASE_DIAGNOSTIC,
+            retained_text.as_str(),
+            binary_text.as_str(),
+        ] {
+            assert!(
+                stderr.contains(needle),
+                "{case}: the refusal must carry {needle:?}: {stderr}"
+            );
+        }
+        // The structured failure event names the remedy, fix and diagnostic.
+        let event = stderr
+            .lines()
+            .find(|line| line.contains("RDB-LOG-0004"))
+            .unwrap_or_else(|| panic!("{case}: no failure event: {stderr}"));
+        for attribute in [
+            r#""remedy":"use_newer_release""#.to_owned(),
+            r#""fix":"run_the_newer_release_that_wrote_this_database""#.to_owned(),
+            format!(r#""diagnostic":"{NEWER_RELEASE_DIAGNOSTIC}""#),
+        ] {
+            assert!(
+                event.contains(&attribute),
+                "{case}: the failure event lacks {attribute}: {event}"
+            );
+        }
+        for forbidden in [
+            "create_new_database",
+            "create a new database",
+            "create_a_new_database",
+            root.as_str(),
+        ] {
+            assert!(
+                !stderr.contains(forbidden),
+                "{case}: the newer-release refusal names {forbidden:?}: {stderr}"
+            );
+        }
+        assert_unchanged(&before, &snapshot(fixture.root()));
+    }
+
+    // An earlier writer of the same epoch keeps its create_new_database remedy.
+    fs::write(&marker_path, encode_durable_format_marker(earlier_writer)).unwrap();
+    let before = snapshot(fixture.root());
+    let stderr = refused_stderr(&fixture, "primary");
+    assert_unsupported_format(&fixture, &stderr, "earlier-writer");
+    assert!(!stderr.contains("use_newer_release"), "{stderr}");
+    assert_unchanged(&before, &snapshot(fixture.root()));
+    fs::write(&marker_path, &release_marker).unwrap();
+
+    // An offline restore of a backup a newer release wrote refuses before
+    // its target exists, naming the newer release and changing nothing. The
+    // backups sit outside the daemon's backup root, which the final start
+    // below inspects.
+    let backups = fixture.root().join("newer-backups");
+    fs::create_dir(&backups).unwrap();
+    let build = BackupBuildMetadataV1::new(
+        "0.4.0",
+        "0123456789abcdef",
+        "rustc",
+        1,
+        vec!["afc-015".to_owned()],
+    )
+    .unwrap();
+    for (case, retained) in [("newer-epoch", newer_epoch), ("newer-writer", newer_writer)] {
+        let newer_backup = backups.join(format!("{case}.backup"));
+        riffdb_storage_redb::create_compatible_backup_fixture(
+            &database,
+            &newer_backup,
+            &build,
+            Some(retained),
+        )
+        .unwrap();
+        let target = fixture.root().join(format!("restored-{case}"));
+        let before = snapshot(fixture.root());
+        let refused = riffdb_storage_redb::RedbOfflineRestore::bind(&newer_backup, &target)
+            .restore_offline_backup(OfflineRestoreOverwritePolicyV1::ExplicitlyAllowDestructive)
+            .expect_err("a newer backup must be refused");
+        assert_eq!(
+            refused.kind(),
+            StorageErrorKind::IncompatibleFormat,
+            "{case}"
+        );
+        assert_eq!(
+            refused
+                .remedy()
+                .map(|remedy| (remedy.as_str(), remedy.fix())),
+            Some((
+                "use_newer_release",
+                "run_the_newer_release_that_wrote_this_database"
+            )),
+            "{case}"
+        );
+        let text = refused.to_string();
+        assert!(text.contains(NEWER_RELEASE_DIAGNOSTIC), "{case}: {text}");
+        assert!(!text.contains("create a new database"), "{case}: {text}");
+        assert!(!target.exists(), "{case}: the restore target was created");
+        assert_unchanged(&before, &snapshot(fixture.root()));
+    }
+
+    // The store this release wrote still starts and serves.
+    let mut primary = fixture.start("primary", None);
+    drop(fixture.client("primary").await);
+    stop(&mut primary);
+}
+
 // A primary store configured to follow a source is refused before it can
 // attach. The same inspection precedes that refusal.
 // req: AFC-002, AFC-013
