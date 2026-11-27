@@ -1,0 +1,91 @@
+---
+adr: "0404"
+title: Offline Maintenance Reports An Unsupported Format With Its Remedy
+status: proposed
+tier: guarantee
+date: 2026-11-27
+accepted: null
+acceptance: null
+requires: [ADR-0399, ADR-0401]
+amends:
+  - ADR-0399 decision 3 and ADR-0401 decision 2, by carrying a restore's or archive replay's format refusal, with both identities and its remedy, to the operator API and CLI instead of collapsing it into an integrity failure.
+supersedes: []
+requirements: [AFC-009, AFC-016]
+packages: [WP-999]
+# The planned proof is registered at acceptance as pending requirement AFC-016,
+# owned by WP-999, until it lands.
+obligations: []
+review_triggers:
+  - An operator-visible format refusal omits either identity or the remedy, or carries a path or stored value.
+  - A format refusal is reported as an integrity, storage or internal failure.
+---
+# ADR-0404: Offline Maintenance Reports An Unsupported Format With Its Remedy
+
+## Context
+
+AFC-009 requires a format refusal to state the retained and binary identities
+and the remedy. Daemon and follower start do (ADR-0399, ADR-0401). Offline
+maintenance does not: `riffdb backup restore` of a backup written by another
+release is refused before anything is staged or replaced, but the server maps
+`IncompatibleFormat` to `OfflineMaintenanceStartPortError::Integrity`, and the
+operator sees only a failed restore. No existing public field can carry the
+refusal. etcd and PostgreSQL restore tools name the version they cannot read.
+
+## Decision
+
+1. **Failure class.** `admin.proto` `OfflineMaintenanceFailureClass` gains
+   `OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT = 9`.
+2. **Refusal detail.** `admin.proto` gains
+   `message OfflineMaintenanceFormatRefusal { uint32 retained_epoch = 1; uint32 retained_writer = 2; uint32 binary_epoch = 3; uint32 binary_writer = 4; OfflineMaintenanceFormatAction action = 5; }`
+   with `enum OfflineMaintenanceFormatAction` values `UNSPECIFIED = 0`,
+   `CREATE_NEW_DATABASE = 1` and `USE_NEWER_RELEASE = 2`, and
+   `OfflineMaintenanceOperation` gains
+   `OfflineMaintenanceFormatRefusal format_refusal = 8`, set only with that
+   failure class. It carries no path, name or stored value.
+3. **Durable receipt.** `OfflineMaintenanceReceiptFailureV1` gains
+   `UnsupportedFormat { retained, binary, action }` with its own encoding tag
+   and frozen vector, so the terminal receipt and every later status read
+   report the same refusal.
+4. **Where it applies.** A restore, archive replay or archive extension whose
+   backup or archive carries a decoded identity other than the binary's
+   records this failure in its terminal receipt, before staging or replacing
+   anything, exactly where ADR-0399 decision 3 already refuses. A refusal
+   without a decoded identity keeps its existing class.
+5. **Service and CLI.** The service port error gains
+   `UnsupportedFormat(...)` carrying the same values. The CLI renders
+   `RDB-FORMAT-0101 unsupported_format`, `retained=alpha-E.W
+   binary=alpha-E.W`, the action and the fix token of ADR-0399 or ADR-0401,
+   with exit code 1. `PublicErrorKind` is unchanged, so application clients,
+   MCP and the SDKs are unaffected.
+6. **Requirement.** The acceptance commit adds `AFC-016` to SPEC: "An offline
+   restore, archive replay or archive extension refused for another release's
+   format MUST record and report, through the operator API and CLI, the
+   retained and binary identities and the remedy, and MUST NOT report it as an
+   integrity, storage or internal failure."
+
+## Options considered
+
+1. **Keep the integrity mapping:** breaks AFC-009 for operators. Rejected.
+2. **A new public error kind:** reaches application clients and SDKs, which
+   never run maintenance. Rejected.
+3. **A failure class with structured detail:** chosen; operator surface only.
+
+## Consequences
+
+- Operators see the same versioned refusal from a restore as from startup.
+- One durable receipt variant and one proto message, before 1.0.
+- The CLI reference and `docs/backup-restore.md` change.
+
+## Standing design tests
+
+- **Interface safety:** operator-only fields, no path or stored value; no
+  application surface changes.
+- **Scale:** constant-size detail per receipt.
+
+## Checks
+
+- WP-999 boundary test: `riffdb backup restore` of a newer and of an earlier
+  backup reports the failure class, both identities and the action through
+  the CLI and `GetOfflineMaintenanceOperation`, with the target unchanged.
+- Frozen vectors for the receipt variant and the proto messages;
+  `./scripts/check-generated`.

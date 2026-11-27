@@ -436,6 +436,7 @@ record with no front matter.
 | [0401](0401-a-store-written-by-a-newer-release-names-the-newer-release.md) | A Store Written By A Newer Release Names The Newer Release | Accepted | guarantee |
 | [0402](0402-a-tied-latest-designee-continues-instead-of-being-forked.md) | A Tied Latest Designee Continues Instead Of Being Forked | Accepted | guarantee |
 | [0403](0403-a-continued-designation-steps-its-epoch-with-one-replicated-receipt.md) | A Continued Designation Steps Its Epoch With One Replicated Receipt | Proposed | guarantee |
+| [0404](0404-offline-maintenance-reports-an-unsupported-format-with-its-remedy.md) | Offline Maintenance Reports An Unsupported Format With Its Remedy | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
