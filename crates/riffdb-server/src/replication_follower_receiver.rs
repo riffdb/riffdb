@@ -274,6 +274,16 @@ impl FollowerReceiver {
             .is_none_or(|vote| vote.admits_frame_epoch(epoch))
     }
 
+    /// Moves the receiver's epoch to `applied`, the lineage of the history it
+    /// just applied and published, once an epoch step moved it up (ADR-0403
+    /// decision 6): the vote fence then reads the stepped epoch. Never
+    /// moves to another incarnation or down.
+    fn follow_applied_lineage(&mut self, applied: riffdb_storage_api::ChangelogLineageV3) {
+        if self.lineage.continues_into(applied) {
+            self.lineage = applied;
+        }
+    }
+
     pub(crate) fn has_pending_cutover(&self) -> bool {
         self.pending_cutover.is_some()
     }
@@ -453,7 +463,9 @@ impl FollowerReceiver {
             } else {
                 self.report_pending |= meaningful;
             }
+            let applied_lineage = view.history().lineage();
             self.reads.publish(view, &changed).map_err(storage)?;
+            self.follow_applied_lineage(applied_lineage);
             self.source_head = pending_head;
             self.owner = Some(owner);
             publication_attempt.complete();
@@ -729,7 +741,9 @@ impl FollowerReceiver {
         {
             self.stream = Some(stream);
         }
+        let applied_lineage = view.history().lineage();
         self.reads.publish(view, &changed).map_err(storage)?;
+        self.follow_applied_lineage(applied_lineage);
         self.source_head = source_head;
         self.owner = Some(owner);
         publication_attempt.complete();

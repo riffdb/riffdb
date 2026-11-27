@@ -241,11 +241,7 @@ impl Publication {
     ) -> Result<(), StorageError> {
         let previous = self.sender.borrow().clone();
         if let Some(previous) = previous {
-            if previous.history.lineage() != view.history.lineage()
-                || previous.history.tail().sequence() > view.history.tail().sequence()
-                || (previous.history.tail().sequence() == view.history.tail().sequence()
-                    && previous.history != view.history)
-            {
+            if !succeeds(previous.history, view.history) {
                 return Err(StorageError::new(StorageErrorKind::CorruptData, None));
             }
             if previous.history == view.history {
@@ -321,6 +317,58 @@ impl Drop for Attempt {
 }
 fn unavailable() -> StorageError {
     StorageError::new(StorageErrorKind::Unavailable, None)
+}
+
+/// Whether a view of `next` may replace the published view of `previous`:
+/// the same history or a later point of it, whose lineage may have moved up
+/// only by an applied epoch step (ADR-0403 decision 6), never to another
+/// database, incarnation or catalog.
+fn succeeds(previous: ChangelogHistoryStateV3, next: ChangelogHistoryStateV3) -> bool {
+    previous.lineage().continues_into(next.lineage())
+        && previous.tail().sequence() <= next.tail().sequence()
+        && (previous.tail().sequence() != next.tail().sequence() || previous == next)
+}
+
+#[cfg(test)]
+mod publication_order_tests {
+    use super::*;
+    use riffdb_storage_api::{
+        ChangelogHistoryPointV3, ChangelogLineageV3, ChangelogTransactionSequence,
+        LeadershipEpochV1,
+    };
+    use riffdb_types::{AdministrationSequence, DatabaseId, DualFrontier};
+
+    fn history(incarnation: u64, epoch: u64, tail: u64) -> ChangelogHistoryStateV3 {
+        let lineage = ChangelogLineageV3::new_with_catalog(
+            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x33; 10]).unwrap(),
+            incarnation,
+            LeadershipEpochV1::new(epoch).unwrap(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+        )
+        .unwrap();
+        let point = |sequence: u64| {
+            ChangelogHistoryPointV3::new(
+                ChangelogTransactionSequence::new(sequence).unwrap(),
+                [u8::try_from(sequence).unwrap(); 32],
+                DualFrontier::new(None, AdministrationSequence::new(sequence)),
+            )
+        };
+        ChangelogHistoryStateV3::new(lineage, point(1), point(tail), point(1)).unwrap()
+    }
+
+    /// A follower that applies an epoch step keeps publishing reads: the
+    /// stepped view succeeds the one before it (ADR-0403 decision 6). A view
+    /// of another incarnation, a lower epoch or an earlier point never does.
+    // req: CPC-027
+    #[test]
+    fn a_view_after_an_epoch_step_succeeds_the_view_before_it() {
+        assert!(succeeds(history(1, 1, 5), history(1, 2, 6)));
+        assert!(succeeds(history(1, 1, 5), history(1, 1, 5)));
+        assert!(succeeds(history(1, 1, 5), history(1, 1, 7)));
+        assert!(!succeeds(history(1, 2, 5), history(1, 1, 6)), "epoch down");
+        assert!(!succeeds(history(1, 1, 5), history(2, 1, 6)), "incarnation");
+        assert!(!succeeds(history(1, 1, 6), history(1, 2, 5)), "point back");
+    }
 }
 
 #[cfg(test)]
