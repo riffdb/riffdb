@@ -161,6 +161,8 @@ struct Inner {
     deliveries: Mutex<Vec<Delivery>>,
     /// Called as each request enters the network, before it is carried.
     on_send: Mutex<Option<SendHook>>,
+    /// One-way delay of every request and every reply.
+    delay: Mutex<Duration>,
 }
 
 /// Observes each request as the sender hands it to the network.
@@ -205,6 +207,11 @@ impl ControlPeerTransport for Port {
             let from = request.header.sender;
             let to = request.header.target;
             let (method, bytes) = wire::encode_request(&request)?;
+            let delay = *lock(&inner.delay);
+            if !delay.is_zero() {
+                // Injected link latency, not synchronization.
+                tokio::time::sleep(delay).await;
+            }
             if lock(&inner.blocked).contains(&(from, to)) {
                 return Err(ControlTransportError::Unreachable);
             }
@@ -221,6 +228,9 @@ impl ControlPeerTransport for Port {
             let reply = tokio::time::timeout(timeout, served)
                 .await
                 .map_err(|_| ControlTransportError::Timeout)?;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let reply_bytes = wire::encode_reply(method, &reply);
             let outcome = if lock(&inner.blocked).contains(&(to, from)) {
                 Err(ControlTransportError::Unreachable)
@@ -270,6 +280,11 @@ impl Net {
     /// Calls `hook` with every request as its sender hands it over.
     pub(crate) fn on_send(&self, hook: SendHook) {
         *lock(&self.inner.on_send) = Some(hook);
+    }
+
+    /// Delays every request and every reply by `delay` each way.
+    pub(crate) fn set_delay(&self, delay: Duration) {
+        *lock(&self.inner.delay) = delay;
     }
 
     pub(crate) fn heal(&self) {
