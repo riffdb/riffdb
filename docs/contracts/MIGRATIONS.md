@@ -170,11 +170,17 @@ changes the receipt, and while another operator call is queued behind them.
 
 - Every receipt is published by writing a temporary file, syncing it and
   renaming it into place. A status read returns the receipt last published when
-  it opened the file, never a partly written one, and never an earlier phase
-  than a read that finished before it began.
-- `StorageUnavailable` from a status read means a real storage failure, not a
-  busy database. A receipt or artifact that fails its checks is reported as an
-  integrity failure.
+  it opened the file, never a partly written one. While the node keeps running,
+  it never reports an earlier phase than a read that finished before it began.
+- Contention with maintenance never makes a status read fail. It still
+  returns the retryable `StorageUnavailable` when storage fails, while offline
+  maintenance holds the database, after the database's maintenance lifecycle
+  fails closed, and during a promotion cutover (below). A receipt or artifact
+  that fails its checks is reported as an integrity failure.
+- A status read reports the phase last renamed into place, which can be ahead
+  of what the server has made durable. After a node restart, a status can
+  therefore report an earlier phase than one seen before the restart; the
+  migration resumes from its durable receipt and moves forward again.
 - A status read never removes or repairs anything. Unpublished temporary files
   are cleaned up only by the receipt's owner.
 

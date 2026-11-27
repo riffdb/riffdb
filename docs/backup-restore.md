@@ -97,9 +97,21 @@ published receipt directly and waits for no lock the backup holds. It answers
 for the whole backup, including the artifact build, whose time grows with the
 database size, and it reports the phase last published, such as `Offline` while
 the artifact is built. Contract migration status
-(`GetContractMigrationOperation`) answers during the backup in the same way. A
-`StorageUnavailable` from either call means a real storage failure, not a busy
-database.
+(`GetContractMigrationOperation`) answers during the backup in the same way.
+Contention with a running backup never makes either call fail. Either call
+still returns the retryable `StorageUnavailable` when:
+
+- storage fails;
+- offline maintenance holds the database, for example an offline restore;
+- the database's maintenance lifecycle has failed closed;
+- a promotion cutover is in progress on the node.
+
+Retry after the condition clears.
+
+A status read reports the phase last renamed into place, which can be ahead of
+what the server has made durable. After a node restart, a status can therefore
+report an earlier phase than one seen before the restart. The operation resumes
+from its durable receipt, and its status moves forward again from there.
 
 ## Remote container disaster drill
 
