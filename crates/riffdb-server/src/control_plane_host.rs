@@ -402,8 +402,10 @@ async fn start(
 
 /// The durable history's head as a frontier position, read under the report
 /// lock that orders it against every acknowledgement this node sends
-/// (ADR-0387 annex 4.1). No store holds a prepared-cutover marker yet
-/// (ADR-0380's marker is WP-953's), so no report carries the annex 4.2 rank.
+/// (ADR-0387 annex 4.1). No report carries the annex 4.2 prepared-cutover
+/// rank yet: the marker is ADR-0380's (WP-953), and reading it from a
+/// follower's store into this report is WP-959's ("promotion from a
+/// prepared marker"), so every report says `None` until then.
 struct HistoryFrontier {
     history: HistoryReader,
     vote: Arc<ControlVoteCell>,
