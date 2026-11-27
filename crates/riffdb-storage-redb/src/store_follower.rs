@@ -496,6 +496,17 @@ impl RedbFollowerApplier {
 
     fn apply_inner(&mut self, bytes: &[u8]) -> Result<ChangelogHistoryPointV3, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
+        // ADR-0399: a peer's frame naming any catalog but V3, the reserved V1
+        // and V2 among them, is another release's format: the typed format
+        // refusal, in every build, before the frame is decoded.
+        if ChangelogFrameV3::declared_catalog(bytes).is_some_and(|catalog| {
+            catalog != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
+        }) {
+            return Err(StorageError::incompatible_format(
+                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                riffdb_storage_api::FormatRefusalCause::EarlierRelease,
+            ));
+        }
         let frame = ChangelogFrameV3::decode(bytes).map_err(value_error)?;
         let checksum = *bytes.last_chunk::<32>().ok_or_else(corrupt)?;
         let _lease = self.shared.mutation_gate.acquire()?;

@@ -56,7 +56,15 @@ pub(in crate::maintenance) fn read_current_manifest(
     }
     ArchiveManifestV1::decode(&bytes)
         .map(Some)
-        .map_err(|_| invalid())
+        .map_err(|error| match error {
+            // ADR-0399: another release's manifest, the reserved catalog V1
+            // and V2 among them, is a typed format refusal, never corruption.
+            Error::UnsupportedFormat => StorageError::incompatible_format(
+                riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+                riffdb_storage_api::FormatRefusalCause::EarlierRelease,
+            ),
+            _ => invalid(),
+        })
 }
 
 /// Exclusively owned filesystem archive. The caller supplies the independently
@@ -209,14 +217,10 @@ impl RedbArchiveRepository {
         // ADR-0399 decision 3: an archive another release wrote binds another
         // catalog; it is refused before the inventory lock is created, taken
         // or recovered, so no file of the destination changes.
-        // An unreadable selection is left to the full verification below.
+        // Decoding refuses every catalog but V3 in every build. Any other
+        // unreadable selection is left to the full verification below.
         if read_current_manifest(path)
-            .ok()
-            .flatten()
-            .is_some_and(|manifest| {
-                manifest.lineage().catalog_digest()
-                    != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-            })
+            .is_err_and(|error| error.kind() == StorageErrorKind::IncompatibleFormat)
         {
             return Err(Error::UnsupportedFormat);
         }

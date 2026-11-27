@@ -181,9 +181,16 @@ impl ArchiveManifestV1 {
         let database = DatabaseId::from_bytes(read.array()?).map_err(|_| Error::InvalidManifest)?;
         let incarnation = read.u64()?;
         let epoch = LeadershipEpochV1::new(read.u64()?).ok_or(Error::InvalidManifest)?;
-        let lineage =
-            ChangelogLineageV3::new_with_catalog(database, incarnation, epoch, read.array()?)
-                .map_err(|_| Error::InvalidManifest)?;
+        let catalog: [u8; 32] = read.array()?;
+        // ADR-0399: only catalog V3 archives are this release's format. A
+        // checksum-valid manifest naming any other catalog, the reserved V1 and
+        // V2 among them, was written by another release and is refused as
+        // unsupported in every build, never decoded or reported as corrupt.
+        if catalog != crate::AuthoritativeStateCatalogV3.digest() {
+            return Err(Error::UnsupportedFormat);
+        }
+        let lineage = ChangelogLineageV3::new_with_catalog(database, incarnation, epoch, catalog)
+            .map_err(|_| Error::InvalidManifest)?;
         let full_backup_manifest_digest = read.array()?;
         let encryption_posture = match read.array::<1>()? {
             [0] => ArchiveEncryptionPostureV1::Unencrypted,

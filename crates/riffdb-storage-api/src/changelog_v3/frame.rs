@@ -492,6 +492,21 @@ impl ChangelogFrameV3 {
         ))
     }
 
+    /// The catalog digest a frame's fixed header declares, read without
+    /// decoding or validating the frame; `None` when the bytes do not begin
+    /// with a version 3 frame header. A consumer refuses a frame from another
+    /// release's peer with this before decoding it (ADR-0399).
+    #[must_use]
+    pub fn declared_catalog(bytes: &[u8]) -> Option<[u8; 32]> {
+        // Magic, version, database ID, history incarnation and leadership
+        // epoch precede the catalog digest.
+        const CATALOG: usize = 8 + 2 + 16 + 8 + 8;
+        if bytes.get(..8)? != MAGIC || bytes.get(8..10)? != 3_u16.to_be_bytes() {
+            return None;
+        }
+        bytes.get(CATALOG..CATALOG + 32)?.try_into().ok()
+    }
+
     /// Validates checksums, exact ends, counts, identities and every receipt edge
     /// before yielding a frame. Allocation is bounded by actual input bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ChangelogV3Error> {

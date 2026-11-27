@@ -4,10 +4,12 @@ use riffdb_types::{CommitSequence, DatabaseId, DualFrontier};
 
 pub(crate) fn fixture() -> (ChangelogLineageV3, ChangelogHistoryPointV3) {
     (
-        ChangelogLineageV3::new(
+        // Archives bind the only catalog this release writes (ADR-0399).
+        ChangelogLineageV3::new_with_catalog(
             DatabaseId::from_unix_milliseconds_and_random(1000, [1; 10]).unwrap(),
             1,
             LeadershipEpochV1::new(1).unwrap(),
+            AuthoritativeStateCatalogV3.digest(),
         )
         .unwrap(),
         ChangelogHistoryPointV3::new(
