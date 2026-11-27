@@ -122,14 +122,18 @@ fn archive_publication_requires_durable_exact_receipt_and_preserves_original_man
                 .unwrap();
             assert_eq!(history.lineage().history_incarnation(), 2);
             // The anchor covers the restored stop plus its own catalog V3
-            // inheritance fact (ADR-0326 decision 14).
+            // inheritance fact at the next administration sequence (ADR-0326
+            // decision 14), computed here from the restored stop alone.
+            let fact = frontier
+                .administration()
+                .map_or(
+                    Some(riffdb_types::AdministrationSequence::first()),
+                    |last| last.checked_next(),
+                )
+                .unwrap();
             assert_eq!(
                 history.tail().frontier(),
-                crate::backup::restore_anchor_frontier(
-                    history.lineage().catalog_digest(),
-                    frontier
-                )
-                .unwrap()
+                riffdb_types::DualFrontier::new(frontier.application(), Some(fact))
             );
             assert!(!crate::follower_lifecycle::is_attached(&read).unwrap());
         } else if mode == "nonempty-target" {

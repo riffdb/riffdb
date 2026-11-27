@@ -4,10 +4,11 @@ use super::*;
 use crate::changelog_v3_activation::{HISTORY, SOURCE_HOLDS};
 use redb::ReadableTableMetadata;
 use riffdb_storage_api::{
-    AuthoritativeNamespaceV1 as N, AuthoritativeTransactionV3, ChangelogAttributionV3,
-    ChangelogHistoryStateV3, ReplicationFollowerStateV3, proto_codec::*,
+    AuthoritativeNamespaceV1 as N, AuthoritativeNamespaceV3, AuthoritativeTransactionV3,
+    ChangelogAttributionV3, ChangelogHistoryStateV3, ReplicationFollowerStateV3, proto_codec::*,
 };
-use std::collections::BTreeMap;
+use riffdb_types::{AdministrationSequence, DualFrontier, StoreInstanceId};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A Fresh V3 source with an operator hold, registered source holds and a
 /// dirty clean-close lifecycle: the replication-local progress a restored copy
@@ -86,6 +87,37 @@ fn metadata(database: &Database) -> BTreeMap<String, Vec<u8>> {
         .collect()
 }
 
+/// The restored copy's instance identity every stamp in this file names.
+fn restored_instance() -> StoreInstanceId {
+    StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap()
+}
+
+/// Rewrites the raw image's follower state to an attachment of the store's
+/// own instance identity at `history`'s tail, leaving every other row as is.
+fn plant_attached(path: &Path, history: ChangelogHistoryStateV3) {
+    let database = Database::open(path).unwrap();
+    let write = database.begin_write().unwrap();
+    {
+        let mut meta = write.open_table(META).unwrap();
+        let key = N::ReplicationFollowerState.metadata_key().unwrap();
+        let own = decode_replication_follower_state_v3(meta.get(key).unwrap().unwrap().value())
+            .unwrap()
+            .into_parts()
+            .0;
+        let attached = own
+            .reattached(history.lineage(), history.tail(), Some(history.tail()))
+            .unwrap();
+        meta.insert(
+            key,
+            encode_replication_follower_state_v3(attached)
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+    }
+    write.commit().unwrap();
+}
+
 #[test]
 fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_atomically() {
     let scope = crate::test_path::ScopedDirectory::new("v3-restore-stamp");
@@ -96,12 +128,7 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
     let before_image = image(&database);
     assert_eq!(old.tail().sequence().get(), 2);
     drop(database);
-    stamp_history_incarnation(
-        &path,
-        2,
-        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
-    )
-    .unwrap();
+    stamp_history_incarnation(&path, 2, restored_instance()).unwrap();
     let database = Database::open(&path).unwrap();
     let history = read_history(&database);
     assert_eq!(history.lineage().history_incarnation(), 2);
@@ -113,26 +140,9 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
     assert_eq!(history.anchor(), history.tail());
     assert_eq!(history.minimum_resume(), history.tail());
     assert_eq!(history.tail().sequence().get(), 1);
-    // Catalog V3: the anchor covers the predecessor frontier plus exactly its
-    // own inheritance fact at the next administration sequence.
-    assert_eq!(
-        history.tail().frontier(),
-        restore_anchor_frontier(old.lineage().catalog_digest(), old.tail().frontier()).unwrap()
-    );
+    assert_restore_anchor(&before_image, &image(&database), old, &history);
     let after = metadata(&database);
-    let (attributed, _) = attributed(&before_image, &image(&database));
     assert!(!after.contains_key(N::CleanCloseLifecycle.metadata_key().unwrap()));
-    for namespace in N::ALL.into_iter().filter(|n| {
-        !n.requires_v3_activation() && *n != N::HistoryIncarnation && *n != N::CleanCloseLifecycle
-    }) {
-        if let Some(key) = namespace.metadata_key() {
-            assert_eq!(
-                after.get(key),
-                attributed.get(key),
-                "unchanged namespace {namespace:?}"
-            );
-        }
-    }
     let read = database.begin_read().unwrap();
     let table = read.open_table(HISTORY).unwrap();
     assert_eq!(table.len().unwrap(), 1);
@@ -156,26 +166,19 @@ fn actual_restore_incarnation_stamp_reanchors_v3_and_detaches_local_progress_ato
     assert_eq!(receipt.binding().predecessor, None);
     assert_eq!(receipt.binding().prior_history_hash, [0; 32]);
     assert!(read.open_table(SOURCE_HOLDS).unwrap().is_empty().unwrap());
+    // A restored copy is a new, detached store (ADR-0398 decision 3).
     assert_eq!(
         *decode_replication_follower_state_v3(
             &after[N::ReplicationFollowerState.metadata_key().unwrap()]
         )
         .unwrap()
         .value(),
-        ReplicationFollowerStateV3::detached(
-            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
-                .unwrap()
-        )
+        ReplicationFollowerStateV3::detached(restored_instance())
     );
     drop(table);
     drop(read);
     drop(database);
-    stamp_history_incarnation(
-        &path,
-        2,
-        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
-    )
-    .unwrap();
+    stamp_history_incarnation(&path, 2, restored_instance()).unwrap();
     assert_eq!(metadata(&Database::open(&path).unwrap()), after);
     drop(crate::RedbStore::open(&path).expect("reanchored V3 reopens without repair"));
 }
@@ -240,41 +243,198 @@ fn image(database: &Database) -> Image {
     }
 }
 
-/// A catalog V3 restore anchor attributes every change it makes. Applies the
-/// successor's single anchor receipt to the predecessor image and returns the
-/// metadata and replicated authority the successor must hold exactly.
-fn attributed(before: &Image, after: &Image) -> (BTreeMap<String, Vec<u8>>, Authority) {
+/// The administration sequence a catalog V3 restore anchor's inheritance fact
+/// takes over `predecessor`: the one after its covered frontier.
+fn fact_sequence(predecessor: ChangelogHistoryStateV3) -> AdministrationSequence {
+    predecessor
+        .tail()
+        .frontier()
+        .administration()
+        .map_or(Some(AdministrationSequence::first()), |last| {
+            last.checked_next()
+        })
+        .unwrap()
+}
+
+/// The catalog V1 namespace owning a metadata key.
+fn metadata_namespace(key: &str) -> N {
+    N::ALL
+        .into_iter()
+        .find(|namespace| namespace.metadata_key() == Some(key))
+        .unwrap()
+}
+
+const SOURCE_ALLOCATOR: &str = "projection_checkpoint_ordinal/v1";
+
+/// The exact (namespace, key) set a catalog V3 restore anchor changes
+/// (ADR-0326 decision 14): the incarnation stamp, the source allocator, the
+/// administration allocator, the inheritance fact's Audit put at the next
+/// administration sequence and, only when the predecessor holds one, the
+/// retention watermark.
+fn anchor_change_set(
+    fact: AdministrationSequence,
+    watermark: bool,
+) -> BTreeSet<(AuthoritativeNamespaceV3, Vec<u8>)> {
+    let mut set = BTreeSet::from([
+        (
+            metadata_namespace(META_HISTORY_INCARNATION).into(),
+            META_HISTORY_INCARNATION.as_bytes().to_vec(),
+        ),
+        (
+            AuthoritativeNamespaceV3::ProjectionSourceAllocator,
+            SOURCE_ALLOCATOR.as_bytes().to_vec(),
+        ),
+        (
+            metadata_namespace(crate::layout::META_ADMINISTRATION_SEQUENCE).into(),
+            crate::layout::META_ADMINISTRATION_SEQUENCE
+                .as_bytes()
+                .to_vec(),
+        ),
+        (
+            N::Audit.into(),
+            crate::keys::encode_audit_key(fact).to_vec(),
+        ),
+    ]);
+    if watermark {
+        set.insert((
+            metadata_namespace(META_RETENTION_WATERMARK).into(),
+            META_RETENTION_WATERMARK.as_bytes().to_vec(),
+        ));
+    }
+    set
+}
+
+/// Restore-local controls the stamp rewrites outside the anchor receipt, each
+/// checked by value in the tests: the history state and its allocator, the
+/// detached follower state, the Active admission and the removed source-only
+/// controls (the clean-close lifecycle among them).
+fn restore_local_metadata_keys() -> BTreeSet<String> {
+    let mut keys = BTreeSet::from([
+        N::ChangelogHistoryState.metadata_key().unwrap().to_owned(),
+        N::NextChangelogTransaction
+            .metadata_key()
+            .unwrap()
+            .to_owned(),
+        N::ReplicationFollowerState
+            .metadata_key()
+            .unwrap()
+            .to_owned(),
+        crate::primary_admission_roots::key().unwrap().to_owned(),
+    ]);
+    for namespace in N::ALL {
+        if namespace.class()
+            == riffdb_storage_api::ReplicationAuthorityClassV1::ReplicationControl(
+                riffdb_storage_api::ReplicationTransferV1::SourceOnly,
+            )
+            && let Some(key) = namespace.metadata_key()
+        {
+            keys.insert(key.to_owned());
+        }
+    }
+    keys
+}
+
+/// A catalog V3 restore anchor changes exactly its pinned set. The receipt's
+/// mutations are that set; the frontier covers the predecessor plus only the
+/// fact's administration sequence; each changed stamp has its independently
+/// computed value; every other metadata key and authoritative row is
+/// byte-equal to the predecessor image.
+fn assert_restore_anchor(
+    before: &Image,
+    after: &Image,
+    predecessor: ChangelogHistoryStateV3,
+    successor: &ChangelogHistoryStateV3,
+) {
+    let fact = fact_sequence(predecessor);
+    let watermark = before.metadata.contains_key(META_RETENTION_WATERMARK);
+    assert_eq!(
+        successor.tail().frontier(),
+        DualFrontier::new(predecessor.tail().frontier().application(), Some(fact))
+    );
     assert_eq!(after.history.len(), 1);
     let anchor =
         AuthoritativeTransactionV3::decode(after.history.values().next().unwrap()).unwrap();
     assert_eq!(anchor.attribution(), ChangelogAttributionV3::RestoreAnchor);
-    let mut metadata = before.metadata.clone();
-    let mut authority = before.authority.clone();
-    for mutation in anchor.mutations() {
-        let namespace = mutation.namespace();
-        if namespace.metadata_key().is_some() {
-            let key = String::from_utf8(mutation.key().to_vec()).unwrap();
-            match mutation.value() {
-                Some(value) => metadata.insert(key, value.to_vec()),
-                None => metadata.remove(&key),
-            };
-        }
-        let Some(v1) = namespace.as_v1() else {
-            continue;
-        };
-        if v1.class() != riffdb_storage_api::ReplicationAuthorityClassV1::ReplicatedAuthoritative
-            || v1.is_retired_locator_table()
-            || matches!(v1, N::HistoryIncarnation | N::RetentionWatermark)
-        {
-            continue;
-        }
-        let key = (v1.tag(), mutation.key().to_vec());
-        match mutation.value() {
-            Some(value) => authority.insert(key, value.to_vec()),
-            None => authority.remove(&key),
-        };
-    }
-    (metadata, authority)
+    let changed: BTreeSet<_> = anchor
+        .mutations()
+        .iter()
+        .map(|mutation| (mutation.namespace(), mutation.key().to_vec()))
+        .collect();
+    assert_eq!(changed.len(), anchor.mutations().len());
+    assert_eq!(changed, anchor_change_set(fact, watermark));
+    // Every other metadata key is byte-equal to the predecessor image.
+    let pinned: BTreeSet<String> = [
+        META_HISTORY_INCARNATION,
+        SOURCE_ALLOCATOR,
+        crate::layout::META_ADMINISTRATION_SEQUENCE,
+        META_RETENTION_WATERMARK,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(restore_local_metadata_keys())
+    .collect();
+    let unpinned = |metadata: &BTreeMap<String, Vec<u8>>| -> BTreeMap<String, Vec<u8>> {
+        metadata
+            .iter()
+            .filter(|(key, _)| !pinned.contains(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    assert_eq!(unpinned(&after.metadata), unpinned(&before.metadata));
+    // Every authoritative table row is byte-equal but the fact's Audit put.
+    let audit_key = (N::Audit.tag(), crate::keys::encode_audit_key(fact).to_vec());
+    let rows = |authority: &Authority| -> Authority {
+        authority
+            .iter()
+            .filter(|((tag, key), _)| {
+                N::ALL
+                    .into_iter()
+                    .find(|namespace| namespace.tag() == *tag)
+                    .is_some_and(|namespace| namespace.metadata_key().is_none())
+                    && (*tag, key.clone()) != audit_key
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect()
+    };
+    assert_eq!(rows(&after.authority), rows(&before.authority));
+    assert!(!before.authority.contains_key(&audit_key));
+    assert!(after.authority.contains_key(&audit_key));
+    // The changed stamps take their independently computed values.
+    let incarnation = successor.lineage().history_incarnation();
+    assert_eq!(
+        after.metadata[META_HISTORY_INCARNATION],
+        encode_history_incarnation_v1(incarnation)
+            .unwrap()
+            .as_bytes()
+    );
+    assert_eq!(
+        after.metadata[SOURCE_ALLOCATOR],
+        encode_projection_checkpoint_ordinal_allocator_v1(
+            &riffdb_storage_api::ProjectionCheckpointOrdinalAllocatorV1::initial(incarnation)
+                .unwrap()
+        )
+        .unwrap()
+        .as_bytes()
+    );
+    let allocator = |metadata: &BTreeMap<String, Vec<u8>>| {
+        *decode_administration_sequence_allocator_v1(
+            &metadata[crate::layout::META_ADMINISTRATION_SEQUENCE],
+        )
+        .unwrap()
+        .value()
+    };
+    assert_eq!(
+        allocator(&before.metadata),
+        riffdb_storage_api::AdministrationSequenceAllocator::Next(fact)
+    );
+    assert_eq!(
+        allocator(&after.metadata),
+        riffdb_storage_api::AdministrationSequenceAllocator::Next(fact.checked_next().unwrap())
+    );
+    assert_eq!(
+        after.metadata.contains_key(META_RETENTION_WATERMARK),
+        watermark
+    );
 }
 
 #[test]
@@ -401,6 +561,7 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
         let scope = crate::test_path::ScopedDirectory::new("v3-restore-crash");
         let path = scope.join("db.redb");
         fixture(&path);
+        let old = read_history(&Database::open(&path).unwrap());
         let before = image(&Database::open(&path).unwrap());
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -420,7 +581,7 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
                 assert_eq!(recovered.lineage().history_incarnation(), 2);
                 assert_eq!(recovered.tail().sequence().get(), 1);
                 let after = image(&database);
-                assert_eq!(after.authority, attributed(&before, &after).1);
+                assert_restore_anchor(&before, &after, old, &recovered);
                 assert!(after.holds.is_empty());
                 assert_eq!(after.history.len(), 1);
                 assert_eq!(
@@ -448,8 +609,10 @@ fn actual_restore_process_crashes_keep_whole_lineages_and_idempotent_retries() {
                 .unwrap(),
         )
         .unwrap();
-        let after = image(&Database::open(&path).unwrap());
-        assert_eq!(after.authority, attributed(&before, &after).1);
+        let database = Database::open(&path).unwrap();
+        let after = image(&database);
+        assert_restore_anchor(&before, &after, old, &read_history(&database));
+        drop(database);
         for _ in 0..2 {
             stamp_history_incarnation(
                 &path,
@@ -481,17 +644,13 @@ fn actual_v3_restore_rebinds_unpruned_watermark_without_inventing_a_chain_root()
         )
         .unwrap();
     write.commit().unwrap();
+    let predecessor = read_history(&database);
     let before = image(&database);
     drop(database);
-    stamp_history_incarnation(
-        &path,
-        2,
-        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
-    )
-    .unwrap();
+    stamp_history_incarnation(&path, 2, restored_instance()).unwrap();
     let database = Database::open(&path).unwrap();
     let after = image(&database);
-    assert_eq!(after.authority, attributed(&before, &after).1);
+    assert_restore_anchor(&before, &after, predecessor, &read_history(&database));
     let rebound = decode_retention_watermark_v1(&after.metadata[META_RETENTION_WATERMARK])
         .unwrap()
         .into_parts()
@@ -722,6 +881,10 @@ fn actual_watermark_process_crashes_preserve_whole_receipts_and_idempotent_retri
             stamp_retention_watermark(&path, 0).unwrap();
             assert_eq!(image(&Database::open(&path).unwrap()), after);
         }
+        // Positive control: the stamped image opens as a source before the
+        // attachment is planted, so the refusal below is the attachment's.
+        drop(crate::RedbStore::open(&path).expect("stamped image opens"));
+        assert_eq!(image(&Database::open(&path).unwrap()), after);
         // ADR-0186 amendment 2: attached follower metadata is never
         // interpreted as a source-mode database. Plant it on the stamped
         // image; the source open must refuse and preserve the image exactly.
@@ -803,4 +966,92 @@ fn borrowed_restore_watermark_preserves_unpruned_absence_and_refuses_fabricated_
     );
     stamp_retention_watermark_on_database(&database, 0).unwrap();
     assert_eq!(image(&database), after);
+}
+
+/// ADR-0398 decision 3: a restored copy is a new, detached store, whatever
+/// follower attachment its raw image carried. An attached follower image of
+/// the store's own instance identity (the shape staged bootstrap
+/// materializes: attached at its exact tail, with no receipt rows, source
+/// holds or primary admission) is stamped into a detached source anchored
+/// exactly like any other restore. Attached state planted beside source
+/// history is no valid image at all and is refused before any write.
+// req: REC-001, REP-003
+#[test]
+fn actual_restore_stamp_detaches_an_attached_image_of_the_stores_own_identity() {
+    let scope = crate::test_path::ScopedDirectory::new("v3-restore-attached-image");
+    let path = scope.join("db.redb");
+    let mut store = crate::RedbStore::open(&path).unwrap();
+    let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0xd8; 10]).unwrap();
+    let history = store.initialize_fresh_v3_fixture(id).unwrap();
+    store.attach_fresh_v3_follower_fixture(history).unwrap();
+    drop(store);
+    let database = Database::open(&path).unwrap();
+    let old = read_history(&database);
+    let before = image(&database);
+    let own = decode_replication_follower_state_v3(
+        &before.metadata[N::ReplicationFollowerState.metadata_key().unwrap()],
+    )
+    .unwrap()
+    .into_parts()
+    .0;
+    assert_eq!(
+        own.attached_state()
+            .map(|(lineage, applied, _)| (lineage, applied)),
+        Some((old.lineage(), old.tail())),
+        "the planted image is attached at its own tail"
+    );
+    assert_ne!(own.store_instance_id(), restored_instance());
+    drop(database);
+
+    stamp_history_incarnation(&path, 2, restored_instance()).unwrap();
+    let database = Database::open(&path).unwrap();
+    let history = read_history(&database);
+    assert_eq!(history.lineage().history_incarnation(), 2);
+    let after = image(&database);
+    assert_restore_anchor(&before, &after, old, &history);
+    assert!(after.holds.is_empty());
+    assert_eq!(
+        *decode_replication_follower_state_v3(
+            &after.metadata[N::ReplicationFollowerState.metadata_key().unwrap()]
+        )
+        .unwrap()
+        .value(),
+        ReplicationFollowerStateV3::detached(restored_instance())
+    );
+    drop(database);
+    stamp_history_incarnation(&path, 2, restored_instance()).unwrap();
+    assert_eq!(image(&Database::open(&path).unwrap()), after);
+    drop(crate::RedbStore::open(&path).expect("the detached restore opens as a source"));
+
+    // Attached state beside source history (receipt rows, source holds and a
+    // clean-close lifecycle): the retained-history validation refuses it as
+    // corrupt before the stamp writes, with or without primary admission.
+    for keep_admission in [true, false] {
+        let scope = crate::test_path::ScopedDirectory::new("v3-restore-attached-source");
+        let path = scope.join("db.redb");
+        fixture(&path);
+        let source = read_history(&Database::open(&path).unwrap());
+        plant_attached(&path, source);
+        if !keep_admission {
+            let database = Database::open(&path).unwrap();
+            let write = database.begin_write().unwrap();
+            write
+                .open_table(META)
+                .unwrap()
+                .remove(crate::primary_admission_roots::key().unwrap())
+                .unwrap();
+            write.commit().unwrap();
+        }
+        let before = image(&Database::open(&path).unwrap());
+        for _ in 0..2 {
+            assert_eq!(
+                stamp_history_incarnation(&path, 2, restored_instance())
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::CorruptData,
+                "admission kept: {keep_admission}"
+            );
+            assert_eq!(image(&Database::open(&path).unwrap()), before);
+        }
+    }
 }

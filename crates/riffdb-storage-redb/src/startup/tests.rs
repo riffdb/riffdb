@@ -871,7 +871,7 @@ fn fresh_full_startup_completes_its_captured_locator_owner_before_writes() {
         .unwrap();
 }
 
-#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
+#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
 // req: STO-023, PERF-019
 #[test]
 fn graceful_clean_close_selects_bounded_startup_and_is_consumed_before_activation() {
@@ -1344,7 +1344,7 @@ fn complete_copy_preserves_clean_eligibility_but_registry_migration_invalidates_
     );
 }
 
-#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
+#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
 // req: STO-023, REC-004
 #[test]
 fn retention_hold_makes_prior_clean_certificate_ineligible() {
@@ -1386,7 +1386,7 @@ fn activate_without_certifying(store: RedbStore) {
     );
 }
 
-#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
+#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
 /// ADR-0311 permits four borrowed first-row probes to prove an empty directory
 /// during bounded activation. Derived reads then use that complete proof; they
 /// cannot trigger a hidden synchronous population walk.
@@ -1452,7 +1452,7 @@ fn bounded_empty_startup_proves_membership_without_a_population_rebuild() {
     assert_eq!(ports.transient_index_rebuilds(), 0);
 }
 
-#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
+#[ignore = "ADR-0399: catalog-V1-only clean-close fast path removed by WP-978"]
 /// A positively observed in-flight `Delivering` entry contradicts a clean
 /// certificate, and the contradiction takes the complete path.
 ///
@@ -1538,7 +1538,6 @@ fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_compl
     assert!(!handle.shared.outbox_delivering_proven_absent());
 }
 
-#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
 /// Every declined bounded startup names its precondition.
 ///
 /// Ten preconditions decline the ADR-0157 bounded path and all of them used
@@ -1549,109 +1548,165 @@ fn an_in_flight_delivering_entry_contradicts_the_certificate_and_takes_the_compl
 /// is now separately nameable from the session and separately counted on
 /// the store. Fail-closed behavior is unchanged: every case below still
 /// takes the complete pass.
+///
+/// On a Fresh V3 store the catalog-V1-only clean-close fast path is gone
+/// (ADR-0399, WP-978): an intact Clean certificate passes every record check
+/// and then declines as `bounded_roots_unavailable`, so the record
+/// preconditions ahead of that check are the ones that still decline by name.
 #[test]
 fn declined_bounded_startup_names_and_counts_its_precondition() {
-    // (1) Certificate verified: no reason, no decline counted.
-    let verified_path = TestDatabasePath::new("clean-close-reason-verified");
-    let verified_id = database_id(0x71);
-    certify_clean_close(initialized_store(&verified_path, verified_id));
-    let reopened = RedbStore::open(&verified_path.0).expect("reopen certified database");
-    let handle = reopened.reopen_for_test();
-    let session = reopened
-        .begin_structural_evidence(inputs())
-        .expect("begin bounded startup over a certified database");
-    assert!(session.clean_close_fast_path());
-    assert_eq!(session.clean_close_declined_reason(), None);
-    assert!(
-        handle
+    fn decline_count(store: &RedbStore, reason: &str) -> u64 {
+        store
             .clean_close_decline_counts()
             .iter()
-            .all(|(_, count)| *count == 0),
-        "a verified certificate must count no decline: {:?}",
-        handle.clean_close_decline_counts()
-    );
-    drop(session);
-    drop(handle);
+            .find(|(name, _)| *name == reason)
+            .map(|(_, count)| *count)
+            .expect("known decline reason")
+    }
+    /// Replaces the stored certificate row with `encoded`, or removes it.
+    fn replace_certificate(path: &TestDatabasePath, encoded: Option<&[u8]>) {
+        let store = RedbStore::open(&path.0).expect("open to replace the certificate");
+        let mut write = store
+            .shared
+            .database
+            .begin_write()
+            .expect("begin certificate replacement");
+        write
+            .set_durability(redb::Durability::Immediate)
+            .expect("immediate durability");
+        let mut meta = write.open_table(META).expect("meta table");
+        match encoded {
+            Some(encoded) => {
+                meta.insert(META_CLEAN_CLOSE_LIFECYCLE, encoded)
+                    .expect("replace certificate row");
+            }
+            None => {
+                meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
+                    .expect("remove certificate row");
+            }
+        }
+        drop(meta);
+        write.commit().expect("commit certificate replacement");
+    }
+    fn stored_certificate(path: &TestDatabasePath) -> crate::clean_close::CleanCloseLifecycle {
+        let store = RedbStore::open(&path.0).expect("open to read the certificate");
+        let read = store
+            .shared
+            .database
+            .begin_read()
+            .expect("read certificate");
+        let meta = read.open_table(META).expect("meta table");
+        let encoded = meta
+            .get(META_CLEAN_CLOSE_LIFECYCLE)
+            .expect("read certificate row")
+            .expect("certificate row present");
+        crate::clean_close::CleanCloseLifecycle::decode(encoded.value())
+            .expect("decode certificate")
+    }
+    /// Opens `path`, begins startup and returns the named decline with the
+    /// store's count for it, asserting the complete path is taken and no
+    /// other reason was counted.
+    fn decline(path: &TestDatabasePath) -> (Option<&'static str>, u64) {
+        let reopened = RedbStore::open(&path.0).expect("reopen for startup");
+        let handle = reopened.reopen_for_test();
+        let session = reopened
+            .begin_structural_evidence(inputs())
+            .expect("begin startup");
+        assert!(!session.clean_close_fast_path());
+        let reason = session.clean_close_declined_reason();
+        drop(session);
+        let named = reason.expect("a declined startup names its precondition");
+        let counts = handle.clean_close_decline_counts();
+        assert!(
+            counts
+                .iter()
+                .all(|(other, count)| *other == named || *count == 0),
+            "only the named decline is counted: {counts:?}"
+        );
+        (reason, decline_count(&handle, named))
+    }
+
+    // (1) An intact Clean certificate: every record precondition passes and
+    // the V3 catalog declines only at the bounded roots, counted once.
+    let clean_path = TestDatabasePath::new("clean-close-reason-clean");
+    let clean_id = database_id(0x71);
+    certify_clean_close(fresh_store(&clean_path, clean_id));
+    let certificate = stored_certificate(&clean_path);
+    assert!(matches!(
+        certificate.state(),
+        crate::clean_close::CleanCloseState::Clean(_)
+    ));
+    assert_eq!(certificate.database_id(), clean_id);
+    assert_eq!(decline(&clean_path), (Some("bounded_roots_unavailable"), 1));
 
     // (2) The certificate was consumed to DIRTY by an earlier activation
     // and no clean close replaced it. This is what a killed daemon leaves,
     // and what any process that activates the database and exits without a
     // graceful shutdown leaves behind.
     let dirty_path = TestDatabasePath::new("clean-close-reason-dirty");
-    let dirty_id = database_id(0x72);
-    activate_without_certifying(initialized_store(&dirty_path, dirty_id));
-    let reopened = RedbStore::open(&dirty_path.0).expect("reopen dirty database");
-    let handle = reopened.reopen_for_test();
-    let session = reopened
-        .begin_structural_evidence(inputs())
-        .expect("begin full validation over a dirty database");
-    assert!(!session.clean_close_fast_path());
-    assert_eq!(
-        session.clean_close_declined_reason(),
-        Some("state_not_clean")
-    );
-    assert_eq!(
-        handle
-            .clean_close_decline_counts()
-            .iter()
-            .find(|(reason, _)| *reason == "state_not_clean")
-            .map(|(_, count)| *count),
-        Some(1)
-    );
-    drop(session);
-    drop(handle);
+    activate_without_certifying(fresh_store(&dirty_path, database_id(0x72)));
+    assert_eq!(decline(&dirty_path), (Some("state_not_clean"), 1));
 
     // (3) No certificate row at all.
     let absent_path = TestDatabasePath::new("clean-close-reason-absent");
-    let absent_id = database_id(0x73);
-    certify_clean_close(initialized_store(&absent_path, absent_id));
-    {
-        let store = RedbStore::open(&absent_path.0).expect("open to remove the certificate");
-        let mut write = store
-            .shared
-            .database
-            .begin_write()
-            .expect("begin certificate removal");
-        write
-            .set_durability(redb::Durability::Immediate)
-            .expect("immediate durability");
-        let mut meta = write.open_table(META).expect("meta table");
-        meta.remove(META_CLEAN_CLOSE_LIFECYCLE)
-            .expect("remove certificate row");
-        drop(meta);
-        write.commit().expect("commit certificate removal");
-    }
-    let reopened = RedbStore::open(&absent_path.0).expect("reopen without a certificate");
-    let session = reopened
-        .begin_structural_evidence(inputs())
-        .expect("begin full validation without a certificate");
-    assert!(!session.clean_close_fast_path());
-    assert_eq!(session.clean_close_declined_reason(), Some("record_absent"));
-    drop(session);
+    certify_clean_close(fresh_store(&absent_path, database_id(0x73)));
+    replace_certificate(&absent_path, None);
+    assert_eq!(decline(&absent_path), (Some("record_absent"), 1));
 
-    // (4) A non-authoritative journal extent name is present when the gate
-    // runs, so the final journal boundary cannot be the clean-close
-    // boundary. Planted after open because store open reconciles and
-    // removes scratch extents. Fail-closed: still declined, now nameably.
-    let journal_path_case = TestDatabasePath::new("clean-close-reason-journal");
-    let journal_id = database_id(0x75);
-    certify_clean_close(initialized_store(&journal_path_case, journal_id));
-    let reopened =
-        RedbStore::open(&journal_path_case.0).expect("reopen before planting a scratch extent");
-    std::fs::write(
-        crate::journal::spare_journal_path(&journal_path_case.0),
-        [0_u8; 8],
-    )
-    .expect("plant a non-authoritative extent name");
-    let session = reopened
-        .begin_structural_evidence(inputs())
-        .expect("begin full validation with a scratch extent present");
-    assert!(!session.clean_close_fast_path());
-    assert_eq!(
-        session.clean_close_declined_reason(),
-        Some("journal_boundary_unverified")
+    // (4) A certificate row that does not decode.
+    let undecodable_path = TestDatabasePath::new("clean-close-reason-undecodable");
+    certify_clean_close(fresh_store(&undecodable_path, database_id(0x74)));
+    replace_certificate(
+        &undecodable_path,
+        Some(b"not a clean-close lifecycle".as_slice()),
     );
-    drop(session);
+    assert_eq!(
+        decline(&undecodable_path),
+        (Some("record_decode_failed"), 1)
+    );
+
+    // (5) An otherwise intact Clean certificate naming another database.
+    let foreign_path = TestDatabasePath::new("clean-close-reason-foreign-database");
+    let foreign_id = database_id(0x75);
+    certify_clean_close(fresh_store(&foreign_path, foreign_id));
+    let certificate = stored_certificate(&foreign_path);
+    let crate::clean_close::CleanCloseState::Clean(binding) = certificate.state() else {
+        panic!("a certified store holds a Clean certificate");
+    };
+    let foreign = crate::clean_close::CleanCloseLifecycle::clean(
+        database_id(0x76),
+        certificate.history_incarnation(),
+        certificate.lifecycle_generation(),
+        binding,
+    )
+    .expect("foreign-database certificate")
+    .encode()
+    .expect("encode foreign-database certificate");
+    replace_certificate(&foreign_path, Some(foreign.as_slice()));
+    assert_eq!(decline(&foreign_path), (Some("database_id_mismatch"), 1));
+
+    // (6) An otherwise intact Clean certificate naming another incarnation.
+    let incarnation_path = TestDatabasePath::new("clean-close-reason-incarnation");
+    let incarnation_id = database_id(0x77);
+    certify_clean_close(fresh_store(&incarnation_path, incarnation_id));
+    let certificate = stored_certificate(&incarnation_path);
+    let crate::clean_close::CleanCloseState::Clean(binding) = certificate.state() else {
+        panic!("a certified store holds a Clean certificate");
+    };
+    let stale = crate::clean_close::CleanCloseLifecycle::clean(
+        incarnation_id,
+        certificate.history_incarnation() + 1,
+        certificate.lifecycle_generation(),
+        binding,
+    )
+    .expect("other-incarnation certificate")
+    .encode()
+    .expect("encode other-incarnation certificate");
+    replace_certificate(&incarnation_path, Some(stale.as_slice()));
+    assert_eq!(
+        decline(&incarnation_path),
+        (Some("incarnation_mismatch"), 1)
+    );
 }
 
 #[test]

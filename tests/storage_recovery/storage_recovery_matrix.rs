@@ -8173,14 +8173,16 @@ fn two_phase_admitted_command_reopens_clean() {
     );
 }
 
-/// A clean-close reopen must still resolve command-owned audit members.
+/// A bounded dirty reopen must still resolve command-owned audit members.
 ///
 /// A command-owned `Started`/`Terminal` pair is durable only inside its command
 /// segment: `stage_command_service_audit_group_in_write` advances the
 /// administration allocator without writing any `AUDIT` row, and no locator row
 /// is ever encoded for the pair, so the command-derived transient index is its
-/// only lookup structure. Clean-close fast startup (ADR-0156 section 5)
-/// deliberately leaves that index cold, and a cold index used to answer "no
+/// only lookup structure. Bounded startup deliberately leaves that index cold.
+/// On catalog V3 a gracefully closed database takes the ADR-0182 bounded dirty
+/// path (the catalog-V1-only clean-close certificate path is gone, ADR-0399),
+/// which leaves the index exactly as cold, and a cold index used to answer "no
 /// record" — which the administration read path cannot distinguish from a
 /// durably absent record, because it joins the index against the physical row
 /// and treats absence on both sides as corruption.
@@ -8193,7 +8195,7 @@ fn two_phase_admitted_command_reopens_clean() {
 /// that first uses it, so the first administration-audit read populates the
 /// index.
 #[test]
-fn clean_close_fast_startup_resolves_command_owned_audit_members() {
+fn bounded_dirty_startup_resolves_command_owned_audit_members() {
     let path = TestDatabasePath::new("clean-close-command-audit");
     prepare_command_database(&path.0);
     let fixture = command_fixture();
@@ -8216,8 +8218,12 @@ fn clean_close_fast_startup_resolves_command_owned_audit_members() {
     );
     assert!(
         ports.clean_close_fast_startup(),
-        "the certificate must select the fast path; without it this arm would \
-         not cover a cold command-derived index"
+        "the reopen must take a bounded path; without it this arm would not \
+         cover a cold command-derived index"
+    );
+    assert!(
+        !ports.clean_certificate_startup(),
+        "on catalog V3 the bounded path is the dirty one, never a certificate"
     );
     assert_eq!(
         command_audit_phases(&ports),
@@ -8231,7 +8237,8 @@ fn clean_close_fast_startup_resolves_command_owned_audit_members() {
 ///
 /// `read_active_catalog` opens a read transaction and then walks the entire
 /// administration stream through `validate_administration_stream_readonly`, so
-/// on a bounded clean start it is the first thing to need the cold
+/// on a bounded dirty start (what a gracefully closed catalog V3 database
+/// takes) it is the first thing to need the cold
 /// command-derived index — and it needs it while holding its own read
 /// transaction open. Warming takes the exclusive mutation gate, so this is the
 /// caller-holds-a-read-while-the-warm-takes-the-gate shape, and this arm proves
@@ -8243,7 +8250,7 @@ fn clean_close_fast_startup_resolves_command_owned_audit_members() {
 /// nesting, which is the part redb has to permit. Here the point is the public
 /// caller: a cleanly restarted database must answer an ordinary catalog read.
 #[test]
-fn clean_close_fast_startup_warms_under_a_live_catalog_read() {
+fn bounded_dirty_startup_warms_under_a_live_catalog_read() {
     let path = TestDatabasePath::new("clean-close-catalog-warm");
     prepare_command_database(&path.0);
     let fixture = command_fixture();
@@ -8261,7 +8268,11 @@ fn clean_close_fast_startup_warms_under_a_live_catalog_read() {
     );
     assert!(
         ports.clean_close_fast_startup(),
-        "the certificate must select the fast path, leaving the index cold"
+        "the reopen must take a bounded path, leaving the index cold"
+    );
+    assert!(
+        !ports.clean_certificate_startup(),
+        "on catalog V3 the bounded path is the dirty one, never a certificate"
     );
     let active = riffdb_storage_api::CatalogRepository::read_active_catalog(&ports)
         .expect("an ordinary catalog read must answer on a cleanly closed database");

@@ -187,9 +187,13 @@ fn restore_readiness_defers_nonroot_semantics_without_granting_complete_archive_
         .begin_structural_evidence_for(inputs(), EvidenceOpenPurpose::BackgroundScrub)
         .unwrap();
     assert!(!scrub.bounded_dirty_startup_path());
-    assert!(
-        RedbOfflineIntegrityScrub::walk_session(&mut scrub).is_err(),
-        "the unchanged complete background walk must find the deferred corruption"
+    let Err(error) = RedbOfflineIntegrityScrub::walk_session(&mut scrub) else {
+        panic!("the unchanged complete background walk must find the deferred corruption");
+    };
+    assert_eq!(
+        error.kind(),
+        StorageErrorKind::CorruptData,
+        "the deferred corruption is the planted entity record"
     );
     assert_eq!(
         crate::backup::validate_immutable_backup(&backup).unwrap(),

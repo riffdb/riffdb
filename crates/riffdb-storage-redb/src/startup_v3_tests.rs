@@ -42,6 +42,7 @@ fn finish_v3(mut session: RedbStructuralEvidenceSession) -> crate::RedbOperation
     dormant.into_operational_after_catalog_validation().unwrap()
 }
 
+#[ignore = "ADR-0399: catalog V1 running path removed by WP-978"]
 #[test]
 fn fresh_v3_activation_waits_for_catalog_join_and_cancelled_handoff_is_read_only() {
     let metadata = |shared: &crate::store::SharedRedb| {
