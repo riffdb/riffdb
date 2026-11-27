@@ -40771,7 +40771,13 @@ work_packages:
       withheld, on "follower newer-epoch primary_up=true - the refusal must carry
       RDB-FORMAT-0101", and is GREEN. The second acceptance run passed every step but
       nextest (6526 of 6528; zero_downtime_evolution needs tsc and writer_fail_fast passed
-      alone), the handbook TypeScript step and check-container-startup.
+      alone), the handbook TypeScript step and check-container-startup. After re-review
+      (F1, G1) the boundary test also starts a primary and a follower against an absent and
+      an empty backup root and asserts the whole fixture root unchanged; it was RED with
+      "primary-backups created" and the .maintenance layout and owner.lock created, and is
+      GREEN. The preflight matrix case of a newer fence beside an empty v2 marker was RED
+      (RerunInterruptedOperation) and is GREEN. The third acceptance run had the same three
+      known environment failures and nothing else.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
@@ -40784,7 +40790,16 @@ work_packages:
     - Commits 9e659f993 (classification, remedies, refusal rendering, tests), 04d27676f
       (handbook), 7b6338eb1 (store.rs recipe digest re-pin, approved in review), 3cb4345f9
       (follower format decision before role recovery, restore identities) and cd2bc0b80
-      (handbook coverage corrections).
+      (handbook coverage corrections), 2442cc050 (format gate before the maintenance owner)
+      and 7280ec618 (a decoded foreign marker decided before an empty partner).
+    - Re-review F1 - the read-only foreign-format gate runs on the configured store before
+      acquire_for_startup_recovery creates the backup-root layout and owner lock, and again
+      under the owner. With the backup root absent or empty, a refused primary or follower
+      start changes nothing under the fixture root, so no other file is created before the
+      gate on those paths.
+    - Re-review G1 - preflight reads both markers before deciding emptiness, so a decoded
+      foreign marker is refused as that release's even beside an empty partner; this
+      release's own marker beside an empty fence stays ambiguous.
     - Review D1 - prepare_role decides the format under the exclusive owner before any
       promotion discovery or receipt reconciliation, on every role path. A decoded foreign
       identity or an undecodable marker is the ordinary startup format refusal; an ambiguous
