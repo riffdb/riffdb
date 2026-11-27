@@ -214,6 +214,9 @@ fn invariant() -> StorageError {
 mod tests {
     use super::*;
 
+    /// The audit row of a Fresh V3 store's catalog origin.
+    const ORIGIN_AUDIT_ROWS: u64 = 1;
+
     fn prepare(control: &mut ReplicationSourceControl, hold: Hold) {
         for _ in 0..64 {
             if control.prepare_follower_acknowledgement(hold).unwrap() {
@@ -272,7 +275,7 @@ mod tests {
             prepare(&mut control, requested);
             assert_eq!(
                 control.online_validation.as_ref().unwrap().rows_read(),
-                [population + 1, 0]
+                [population + 1, ORIGIN_AUDIT_ROWS]
             );
             assert!(
                 control
@@ -300,7 +303,7 @@ mod tests {
                 .load(Ordering::Acquire);
             assert!(walk.continue_on(root, epoch).unwrap());
             assert_eq!(walk.proof().unwrap().history(), oracle);
-            assert_eq!(walk.rows_read(), [population + 10, 0]);
+            assert_eq!(walk.rows_read(), [population + 10, ORIGIN_AUDIT_ROWS]);
             assert!(!ports.shared.mutation_gate.is_held());
         }
     }

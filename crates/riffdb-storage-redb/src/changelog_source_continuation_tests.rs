@@ -3,6 +3,9 @@ use super::*;
 use crate::changelog_v3_retained_validation::RetainedHistoryValidation;
 use riffdb_storage_api::{ChangelogAttributionV3, EvidencePageLimit};
 
+/// The audit row of a Fresh V3 store's catalog origin.
+const ORIGIN_AUDIT_ROWS: u64 = 1;
+
 fn append_native(ports: &crate::RedbOperationalPorts, ordinal: u64) {
     let _lease = ports.shared.mutation_gate.acquire().unwrap();
     let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
@@ -53,7 +56,8 @@ fn canonical_service_audit_appends_continue_against_the_complete_native_source_o
             ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
         )
         .unwrap();
-        let sequence = riffdb_types::AdministrationSequence::new(1).unwrap();
+        // The catalog origin holds administration sequence 1.
+        let sequence = riffdb_types::AdministrationSequence::new(2).unwrap();
         write
             .open_table(crate::layout::AUDIT)
             .unwrap()
@@ -93,7 +97,7 @@ fn canonical_service_audit_appends_continue_against_the_complete_native_source_o
     assert!(walk.continue_on(root, epoch).unwrap());
     assert!(walk.close_suffix_page().unwrap());
     assert_eq!(walk.proof().unwrap().history(), oracle);
-    assert_eq!(walk.rows_read(), [8, 1]);
+    assert_eq!(walk.rows_read(), [8, ORIGIN_AUDIT_ROWS + 1]);
 }
 
 // req: STO-030, STO-031, STO-032, END-008
@@ -106,7 +110,7 @@ fn native_continuation_reads_one_initial_population_then_only_added_receipts() {
         }
         let mut walk = qualified_walk(&ports);
         while !walk.advance(EvidencePageLimit::new(64).unwrap()).unwrap() {}
-        assert_eq!(walk.rows_read(), [population, 0]);
+        assert_eq!(walk.rows_read(), [population, ORIGIN_AUDIT_ROWS]);
         let old_pin = crate::checkpoint_root::CheckpointRoot::downgrade_for_tracking(
             walk.proof().unwrap().root(),
         );
@@ -128,12 +132,12 @@ fn native_continuation_reads_one_initial_population_then_only_added_receipts() {
         );
         assert!(walk.close_suffix_page().unwrap());
         assert_eq!(walk.proof().unwrap().history(), expected);
-        assert_eq!(walk.rows_read(), [population + 5, 0]);
+        assert_eq!(walk.rows_read(), [population + 5, ORIGIN_AUDIT_ROWS]);
         assert!(walk.continue_on(current, epoch).unwrap());
         assert!(walk.close_suffix_page().unwrap());
         assert_eq!(
             walk.rows_read(),
-            [population + 5, 0],
+            [population + 5, ORIGIN_AUDIT_ROWS],
             "an idle certificate never walks again"
         );
         let final_pin = crate::checkpoint_root::CheckpointRoot::downgrade_for_tracking(

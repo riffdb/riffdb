@@ -4,6 +4,9 @@ use super::*;
 use crate::journal::{JournalFileHeader, JournalFrame, JournalLane, JournalMutation, JournalTable};
 use std::num::NonZeroU64;
 
+/// The audit row of a Fresh V3 store's catalog origin.
+const ORIGIN_AUDIT_ROWS: usize = 1;
+
 // req: STO-030, STO-031, STO-032, REC-001
 #[test]
 fn published_composite_source_validation_matches_materialized_full_oracle() {
@@ -34,7 +37,7 @@ fn published_composite_source_validation_matches_materialized_full_oracle() {
         walk.rows_read(),
         [
             expected.tail().sequence().get() - expected.minimum_resume().sequence().get() + 1,
-            300
+            300 + ORIGIN_AUDIT_ROWS as u64
         ]
     );
     let lease = ports.shared.mutation_gate.acquire().unwrap();
@@ -117,7 +120,7 @@ fn source_reclamation_progresses_without_draining_oversized_published_tail() {
             .read_range_to(JournalTable::Audit, &[], None, 600)
             .unwrap()
             .len(),
-        557
+        557 + ORIGIN_AUDIT_ROWS
     );
 }
 
@@ -580,7 +583,7 @@ fn direct_checkpoints_retain_one_append_owner_for_an_unchanged_extent() {
             .read_range_to(JournalTable::Audit, &[], None, 64)
             .unwrap()
             .len(),
-        32
+        32 + ORIGIN_AUDIT_ROWS
     );
     let last_owner = append_owner.unwrap();
     drop(ports);
@@ -643,7 +646,10 @@ fn idle_append_owner_cannot_write_an_unlinked_copy_of_the_active_extent() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(tail.last_administration_sequence.unwrap().get(), 2);
+    assert_eq!(
+        tail.last_administration_sequence.unwrap().get(),
+        2 + ORIGIN_AUDIT_ROWS as u64
+    );
     assert_eq!(tail.audit_count, 1);
     assert!(!tail.incomplete_tail);
 }
@@ -713,7 +719,7 @@ fn reused_append_owner_keeps_pending_fences_ahead_of_a_direct_checkpoint() {
     let acknowledged = fence.wait();
     let checkpointed = checkpoint.join();
     entered.unwrap();
-    assert_eq!(prior_rows.unwrap().len(), 1);
+    assert_eq!(prior_rows.unwrap().len(), 1 + ORIGIN_AUDIT_ROWS);
     assert!(idle_while_pending.unwrap());
     assert!(same_owner.unwrap());
     assert_eq!(acknowledged.unwrap().len(), 1);
@@ -726,7 +732,7 @@ fn reused_append_owner_keeps_pending_fences_ahead_of_a_direct_checkpoint() {
             .read_range_to(JournalTable::Audit, &[], None, 64)
             .unwrap()
             .len(),
-        2
+        2 + ORIGIN_AUDIT_ROWS
     );
 }
 
@@ -794,7 +800,7 @@ fn background_admission_checkpoints_large_suffix(
             .read_range_to(JournalTable::Audit, &[], None, 400)
             .unwrap()
             .len(),
-        301
+        301 + ORIGIN_AUDIT_ROWS
     );
 }
 
@@ -1031,7 +1037,7 @@ fn oversized_acknowledged_source_suffix_progresses_through_an_ordinary_checkpoin
         .unwrap()
         .read_range_to(JournalTable::Audit, &[], None, 300)
         .unwrap();
-    assert_eq!(audit_before.len(), 257);
+    assert_eq!(audit_before.len(), 257 + ORIGIN_AUDIT_ROWS);
     let publication_before = ports.shared.capture_checkpoint_root().unwrap().identity();
     {
         let lease = ports
@@ -1354,7 +1360,7 @@ fn source_pending_publication_requests_checkpoint_from_the_next_ordinary_writer(
             .unwrap();
         assert_eq!(
             published_before.len(),
-            usize::try_from(acknowledged).unwrap()
+            usize::try_from(acknowledged).unwrap() + ORIGIN_AUDIT_ROWS
         );
         let lease = ports
             .shared
@@ -1431,7 +1437,10 @@ fn source_pending_publication_requests_checkpoint_from_the_next_ordinary_writer(
             .unwrap()
             .read_range_to(JournalTable::Audit, &[], None, 300)
             .unwrap();
-        assert_eq!(audits.len(), usize::try_from(acknowledged + 2).unwrap());
+        assert_eq!(
+            audits.len(),
+            usize::try_from(acknowledged + 2).unwrap() + ORIGIN_AUDIT_ROWS
+        );
         assert_eq!(
             &audits[..published_before.len()],
             published_before.as_slice()

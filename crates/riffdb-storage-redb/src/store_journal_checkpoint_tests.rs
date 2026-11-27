@@ -765,7 +765,7 @@ fn published_suffix_drain_validates_roots_once_per_transaction_and_matches_seque
                 &crate::journal::JournalFileHeader::with_frontiers(
                     database_id,
                     None,
-                    None,
+                    history.tail().frontier().administration(),
                     batch.checkpoint_hash,
                 ),
             )
@@ -919,7 +919,7 @@ fn published_suffix_drain_carries_a_source_cut_floor_into_later_audit_frames() {
                 &crate::journal::JournalFileHeader::with_frontiers(
                     database_id,
                     None,
-                    None,
+                    history.tail().frontier().administration(),
                     batch.checkpoint_hash,
                 ),
             )

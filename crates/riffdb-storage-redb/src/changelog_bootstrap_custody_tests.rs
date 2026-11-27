@@ -3,6 +3,9 @@
 use super::*;
 use crate::maintenance::RedbBootstrapCustodyRead;
 
+/// The audit row of a Fresh V3 store's catalog origin.
+const ORIGIN_AUDIT_ROWS: u64 = 1;
+
 fn append(ports: &RedbOperationalPorts, ordinal: u64) {
     let _lease = ports.shared.mutation_gate.acquire().unwrap();
     let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
@@ -80,7 +83,7 @@ fn bootstrap_custody_continuation_matches_complete_source_oracle_without_populat
             check_oracle(&ports, &mut owner);
             assert_eq!(
                 owner.online_validation.as_ref().unwrap().rows_read(),
-                [population + 1, 0]
+                [population + 1, ORIGIN_AUDIT_ROWS]
             );
         }
         let mut source = read.into_source().unwrap();
@@ -108,7 +111,7 @@ fn bootstrap_custody_continuation_matches_complete_source_oracle_without_populat
                 .as_ref()
                 .unwrap()
                 .rows_read(),
-            [population + 1, 0]
+            [population + 1, ORIGIN_AUDIT_ROWS]
         );
         for ordinal in 1..=4 {
             append(&ports, population + ordinal);
@@ -126,7 +129,7 @@ fn bootstrap_custody_continuation_matches_complete_source_oracle_without_populat
                 .as_ref()
                 .unwrap()
                 .rows_read(),
-            [population + 5, 0]
+            [population + 5, ORIGIN_AUDIT_ROWS]
         );
         drop(source);
     }

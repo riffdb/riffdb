@@ -168,11 +168,10 @@ fn assert_receipt(shared: &SharedRedb, sequence: u64, attribution: ChangelogAttr
     let receipt = AuthoritativeTransactionV3::decode(row.value()).unwrap();
     assert_eq!(receipt.attribution(), attribution);
     assert!(receipt.mutations().is_empty());
-    assert_eq!(
-        receipt.binding().predecessor_frontier,
-        DualFrontier::INITIAL
-    );
-    assert_eq!(receipt.binding().covered_frontier, DualFrontier::INITIAL);
+    // Lifecycle receipts cover the Fresh V3 origin's frontier unchanged.
+    let origin = crate::RedbStore::fresh_v3_origin_frontier();
+    assert_eq!(receipt.binding().predecessor_frontier, origin);
+    assert_eq!(receipt.binding().covered_frontier, origin);
 }
 
 #[test]
@@ -246,10 +245,13 @@ fn lifecycle_process_crashes_preserve_atomic_control_and_history_roots() {
                 .to_vec();
             let receipt = AuthoritativeTransactionV3::decode(&encoded).unwrap();
             if sequence == 1 {
-                assert_eq!(receipt.mutations().len(), 1);
-                assert_eq!(
-                    receipt.mutations()[0].namespace(),
-                    riffdb_storage_api::AuthoritativeNamespaceV1::RecordRegistry
+                // The Fresh V3 catalog origin installs the store's authority.
+                assert!(
+                    receipt
+                        .mutations()
+                        .iter()
+                        .any(|mutation| mutation.namespace()
+                            == riffdb_storage_api::AuthoritativeNamespaceV1::RecordRegistry)
                 );
             } else {
                 assert!(receipt.mutations().is_empty());
