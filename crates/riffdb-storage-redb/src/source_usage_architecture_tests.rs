@@ -352,9 +352,11 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "changelog_bootstrap_attachment_tests.rs",
+        // Renewed for WP-978: the substituted lineages keep the original
+        // catalog V3; the raw writes are unchanged.
         "follower_acknowledgement_cannot_replace_a_foreign_or_miskeyed_prior_hold",
         1,
-        &["8863ca4a272e1cf1be700cdcb0530b184b7e090af22530f6c778a8ffa8b18d2b"],
+        &["cf90fc9335e16b0f69ffeb6589304e92645bb41d80b254ba916d59938564eb7d"],
     ),
     (
         "changelog_bootstrap_custody_tests.rs",
@@ -430,9 +432,11 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
     ),
     (
         "changelog_source_control_refusal_tests.rs",
+        // Renewed for WP-978: the foreign and stale lineages keep the fence's
+        // catalog V3; the raw writes are unchanged.
         "source_hold_refuses_substitution_foreign_epoch_regression_and_unknown_rows_without_writes",
         1,
-        &["415e6b9779847c4129160dbf0d4f8de86a1e4195bb20b2570f9fc63ad0210494"],
+        &["efe980bf3345d0bad93e1b53d31be23eaaaab527273d2984c6796e84aabcee2f"],
     ),
     (
         "changelog_source_prefix_refresh.rs",
@@ -731,9 +735,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // classification, and the DIRTY lifecycle writer lost its
         // verified-CLEAN argument; no table recipe changed.
         // Renewed again for WP-978: the legacy-fixture initializer and its
-        // unused imports are gone; no table recipe changed.
+        // unused imports are gone; no table recipe changed. Renewed on the
+        // rebase over main's store.rs changes and the WP-978 comment
+        // corrections; no table recipe changed.
         "store.rs",
-        "257900f1030a7d02e0493f08c4ee9ed92a063fa239c332535558025cbae20820",
+        "2c0daba1be597ff77b88c028848309384901af97317bf8e93f41f87d4f6119e2",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
