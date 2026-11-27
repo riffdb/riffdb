@@ -49,8 +49,13 @@ operational logging on, the `RDB-LOG-0004` start failure record carries
 database was written by a newer RiffDB release; run that release or a later
 one; this release changed nothing". A follower start prints the same line
 and record as a primary start. Restore refuses a newer backup before changing
-its target, but `riffdb backup restore` reports only a failed restore,
-without the identities or the remedy.
+its target: `riffdb backup operation` exits 1 with `RDB-FORMAT-0101
+unsupported_format`, the `retained=` and `binary=` identities,
+`action=use_newer_release` and the fix (see
+[Backup and Restore](../backup-restore.md)). An inventory reload that adds a
+database over a newer store is rejected the same way: the `RDB-LOG-0101`
+record carries `cause` `unsupported_format`, the refusal text and the
+`use_newer_release` remedy, and the previous inventory keeps serving.
 
 If stderr reports `RDB-FORMAT-0101 ... unsupported_format` with
 `action=create_new_database`, the database was written by another release (an
@@ -59,11 +64,14 @@ earlier databases, and it changed nothing. The refusal names the retained and bi
 `create_new_database`. With operational logging on, the same refusal text
 appears as the `refusal` attribute of the `RDB-LOG-0004` start failure record.
 Restore and archive extension refuse an earlier backup or archive the same way,
-before changing the target. A follower refuses a replication frame that names
-an earlier release's storage catalog before applying any of it: the follower
-stream fails with `unsupported replication format` and the follower's store is
-unchanged. That refusal does not name the identities; the source runs another
-release, so replicate only between servers of the same release.
+before changing the target, and `riffdb backup operation` exits 1 naming both
+identities, `action=create_new_database` and
+`fix=create_a_new_database_with_this_release`. A follower refuses a replication
+frame that names an earlier release's storage catalog before applying any of
+it: the follower stream fails with `unsupported replication format` and the
+follower's store is unchanged. That refusal does not name the identities; the
+source runs another release, so replicate only between servers of the same
+release.
 
 Keep the earlier binary to keep or export the old data. To run this release,
 stop the service, move the data directory and the backup root aside, start

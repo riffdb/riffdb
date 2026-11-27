@@ -314,6 +314,28 @@ greater storage epoch, or the same epoch and a greater writer) is refused at
 the same point as `unsupported_format` with remedy `use_newer_release`
 (`ADR-0401`): restore it with the release that wrote it, or a later one.
 
+The restore's terminal receipt records either refusal as the failure class
+`unsupported_format` with the backup's retained identity, this binary's
+identity and the action (`ADR-0404`). `backup operation`, and `backup restore`
+when its answer is already terminal, exit 1 and print, in order:
+
+```text
+backup.operation: RDB-FORMAT-0101 unsupported_format: retained=alpha-3.1 binary=alpha-2.4 action=use_newer_release fix=run_the_newer_release_that_wrote_this_database
+```
+
+With `--output json` the domain error `unsupported_format` carries the same
+fields under `error.details.format_refusal`, and
+`GetOfflineMaintenanceOperation` returns the failure class
+`OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT` with a
+`format_refusal` message. An earlier backup names `create_new_database` and
+`create_a_new_database_with_this_release`. An archive restore whose backup,
+or an archive extension whose input, carries a decoded identity of another
+release reports the refusal the same way. Nothing
+was staged or replaced, the server stays ready, and the refusal names no path,
+backup name or stored value. A backup whose markers do not decode carries no
+identity and keeps the class `artifact_invalid`. See
+[Storage format refusals](reference/ERRORS.md#restore-and-archive-format-refusals).
+
 The manifest authenticates the redb checkpoint, the complete fixed-size
 durability-journal extent, and the exact pre-open format marker as one unit. It
 also declares the inclusive binary format range allowed to restore the

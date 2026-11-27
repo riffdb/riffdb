@@ -106,7 +106,7 @@ the plain startup refusal line carries the same remedy and prose.
 | Remedy | Raised for | Operator action |
 |---|---|---|
 | `create_new_database` | A store, backup or archive written by an earlier release or another build: any marker inventory that carries another release's marker or fence and is not newer (below), or a present store with no marker (refused before any engine open), or this release's pair over a store whose catalog is not V3 or whose origin is not `FreshV3` (`ADR-0399`). | `fix` is `create_a_new_database_with_this_release`. The daemon exits with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and binary identities and `action=create_new_database`. A marker refusal changes nothing; a catalog or origin refusal comes after the ordinary open, which may repair engine allocator state but changes no row and no marker. Keep the earlier binary to read the old data; see [Upgrade and Removal](../upgrade-removal.md). |
-| `use_newer_release` | A store or backup written by a newer release (an archive destination carries no decoded identity and keeps `create_new_database`): a decoded marker whose storage epoch is greater than this binary's, or whose epoch is equal and whose active writer version is greater (`ADR-0401`). Corrupt, ambiguous or undecodable markers keep their own refusals. | `fix` is `run_the_newer_release_that_wrote_this_database`, and `diagnostic` is "this database was written by a newer RiffDB release; run that release or a later one; this release changed nothing". The daemon exits with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and binary identities and `action=use_newer_release`, before any engine open, on a primary or follower start. Restore refuses a newer backup before replacing its target, but `riffdb backup restore` reports only a failed restore, without the identities or this remedy. Nothing is changed. Reinstall the release that wrote the database (the retained identity names its format), or a later one; do not move the data aside. |
+| `use_newer_release` | A store or backup written by a newer release (an archive destination carries no decoded identity and keeps `create_new_database`): a decoded marker whose storage epoch is greater than this binary's, or whose epoch is equal and whose active writer version is greater (`ADR-0401`). Corrupt, ambiguous or undecodable markers keep their own refusals. | `fix` is `run_the_newer_release_that_wrote_this_database`, and `diagnostic` is "this database was written by a newer RiffDB release; run that release or a later one; this release changed nothing". The daemon exits with `RDB-FORMAT-0101`, reason `unsupported_format`, the retained and binary identities and `action=use_newer_release`, before any engine open, on a primary or follower start, and an inventory reload rejects an added database over such a store before reading its role state. Restore refuses a newer backup before staging or replacing anything and reports both identities and this remedy (below). Nothing is changed. Reinstall the release that wrote the database (the retained identity names its format), or a later one; do not move the data aside. |
 | `create_new_database` | A `.sagalog` file beside a catalog V3 store (`ADR-0381`). | The daemon exits with `RDB-LOG-0004` class `IncompatibleFormat`, `remedy` `create_new_database` and the `fix` above, and changes nothing. |
 | `create_new_database` | A legacy V1 secondary-index row, or a V1 saga row or saga journal frame, found by a start-up that validates every table (`ADR-0381`, `ADR-0399`). | The daemon exits with `RDB-FORMAT-0101` naming the row kind, `reason=earlier_row_encoding` (index) or `reason=earlier_saga_encoding` (saga), and `action=create_new_database`. The open has committed its own lifecycle writes first; the logical content and format markers are unchanged. |
 | `create_new_database` | A V1 saga row or frame first read after a bounded start-up, which reads no saga row before readiness. | The daemon keeps serving. The storage read fails with `IncompatibleFormat` and this remedy, so that saga request fails and every saga worker claim pass fails; no saga advances. |
@@ -117,6 +117,33 @@ interrupted restore or initialization. The daemon refuses it as an ambiguous
 inventory with `RDB-FORMAT-0101`, no remedy and no retained identity, changes
 nothing, and names the action: rerun the interrupted restore or initialization
 with this release, or have an operator review the database's marker files.
+
+### Restore and archive format refusals
+
+A restore, archive replay or archive extension whose backup or archive carries
+a decoded format identity of another release is refused before anything is
+staged or replaced (`ADR-0404`). The operation's terminal receipt records the
+failure class `unsupported_format` with both identities and the action, so the
+refusal survives a restart and every read of the operation reports it:
+
+- `GetOfflineMaintenanceOperation` returns phase `FAILED_CLOSED`, failure
+  `OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT` and a
+  `format_refusal` with the retained and binary epoch and writer and the
+  action `CREATE_NEW_DATABASE` or `USE_NEWER_RELEASE`.
+- `riffdb backup restore` (when the refusal is already terminal) and
+  `riffdb backup operation` exit with code 1 and the domain error
+  `unsupported_format`. The human line reads, in order,
+  `RDB-FORMAT-0101 unsupported_format: retained=alpha-E.W binary=alpha-E.W
+  action=<action> fix=<fix>`; JSON output carries the same fields under
+  `error.details.format_refusal` (`code`, `reason`, `retained`, `binary`,
+  `action`, `fix`).
+
+A newer identity names `use_newer_release` and
+`run_the_newer_release_that_wrote_this_database`; any other names
+`create_new_database` and `create_a_new_database_with_this_release`. The
+refusal names no path, backup or archive name, or stored value. A backup or
+archive whose markers do not decode carries no identity and keeps its existing
+failure class, `artifact_invalid`.
 
 An `IncompatibleFormat` refusal without a remedy has no in-place repair; see
 [Upgrade and Removal](../upgrade-removal.md) for supported formats. Under this
