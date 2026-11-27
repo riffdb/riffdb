@@ -7,8 +7,9 @@
 use riffdb_types::LeadershipEpochV1;
 
 use super::{
-    ControlDesignatePrimaryV1, ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlMemberRoleV1, ControlStateMachineV1,
+    ControlDesignatePrimaryV1, ControlDesignationKindV1, ControlDesignationLinkV1,
+    ControlEntryPayloadV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberRoleV1,
+    ControlStateMachineV1, MAX_DESIGNATION_CHAIN_V1,
 };
 use crate::error::{StorageError, StorageErrorKind};
 
@@ -25,6 +26,9 @@ pub enum ControlRefusalV1 {
     SecondDesignationInTerm,
     /// The designee is not a voter of the applied membership.
     DesigneeNotVoter,
+    /// A `Continue` whose designee is not the latest designee: only the
+    /// latest designee continues its own lineage.
+    ContinueNotLatestDesignee,
 }
 
 /// The result of applying one committed entry.
@@ -84,6 +88,11 @@ impl ControlStateMachineV1 {
                     None => {
                         self.designation = Some(*designation);
                         self.designation_log_id = Some(entry.log_id);
+                        if self.designation_chain.len() == MAX_DESIGNATION_CHAIN_V1 {
+                            self.designation_chain.remove(0);
+                        }
+                        self.designation_chain
+                            .push(ControlDesignationLinkV1::of(designation));
                         ControlApplyOutcomeV1::Applied
                     }
                 }
@@ -123,6 +132,13 @@ impl ControlStateMachineV1 {
         }
         if self.membership.role(designation.node_id) != Some(ControlMemberRoleV1::Voter) {
             return Some(ControlRefusalV1::DesigneeNotVoter);
+        }
+        if designation.kind == ControlDesignationKindV1::Continue
+            && self
+                .designation
+                .is_some_and(|latest| latest.node_id != designation.node_id)
+        {
+            return Some(ControlRefusalV1::ContinueNotLatestDesignee);
         }
         None
     }

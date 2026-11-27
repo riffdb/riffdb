@@ -97,6 +97,15 @@ pub(crate) fn designation() -> ControlDesignationRequest {
     }
 }
 
+/// A designation of a node other than the latest designee: only the latest
+/// designee continues (review D2).
+pub(crate) fn fork() -> ControlDesignationRequest {
+    ControlDesignationRequest {
+        kind: ControlDesignationKindV1::Fork,
+        ..designation()
+    }
+}
+
 pub(crate) fn config() -> ControlPlaneConfig {
     ControlPlaneConfig {
         lease_duration: Duration::from_millis(800),

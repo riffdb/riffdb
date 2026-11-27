@@ -1,5 +1,7 @@
 //! The digest a designation records of every frontier report it used
-//! (ADR-0387 decision 6e, CPC-006).
+//! (ADR-0387 decision 6e, CPC-006): exactly the reports the ranking read,
+//! those read under a vote of the collecting term or later, so a receipt
+//! holding them reproduces it.
 //!
 //! Version 1 hashes, with SHA-256, the domain tag followed by each report in
 //! ascending node id order: node id, vote term, epoch, sequence and
@@ -85,11 +87,20 @@ mod tests {
         assert_eq!(hex, FROZEN);
         let mut ranked = reports.clone();
         ranked.get_mut(&id(2)).unwrap().prepared_cutover = Some((1, [0xc0; 32]));
-        assert_ne!(control_reports_digest_v1(&ranked), digest);
+        let prepared = control_reports_digest_v1(&ranked)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(prepared, FROZEN_PREPARED);
         let mut voted = reports;
         voted.get_mut(&id(1)).unwrap().vote_term = 4;
         assert_ne!(control_reports_digest_v1(&voted), digest);
     }
 
     const FROZEN: &str = "77fb49a85acc3b447372e1cfb29aa398c69b773e0785e54971ce59534dcdb8fd";
+
+    /// The same two reports, node 2's carrying the prepared-cutover rank
+    /// (attempt 1, cutover hash 0xc0 repeated): the `Some` branch.
+    const FROZEN_PREPARED: &str =
+        "6f10bab85bfa4f391db6725babf147430a9b610e0fa85488377b448f9a7819a9";
 }

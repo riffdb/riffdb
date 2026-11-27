@@ -325,6 +325,40 @@ pub struct ControlDesignatePrimaryV1 {
     pub accepted_loss: bool,
 }
 
+/// The most designations the applied control state retains (annex 4.2 and
+/// 4.8). A frontier report, or an automatic `Fork`, that needs a designation
+/// older than the oldest retained one fails closed.
+pub const MAX_DESIGNATION_CHAIN_V1: usize = 64;
+
+/// One applied designation retained in the bounded designation chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ControlDesignationLinkV1 {
+    /// The designee.
+    pub node_id: ControlNodeIdV1,
+    /// The designation's epoch.
+    pub epoch: LeadershipEpochV1,
+    /// `Fork` or `Continue`.
+    pub kind: ControlDesignationKindV1,
+    /// The designee's head when the designation was appended.
+    pub anchor: ControlDesignationAnchorV1,
+    /// The policy that governs the epoch.
+    pub policy: ControlReplicationPolicyV1,
+}
+
+impl ControlDesignationLinkV1 {
+    /// The link a designation leaves in the chain.
+    #[must_use]
+    pub const fn of(designation: &ControlDesignatePrimaryV1) -> Self {
+        Self {
+            node_id: designation.node_id,
+            epoch: designation.epoch,
+            kind: designation.kind,
+            anchor: designation.anchor,
+            policy: designation.policy,
+        }
+    }
+}
+
 /// The closed control entry set of ADR-0387 decision 3.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ControlEntryPayloadV1 {
@@ -377,6 +411,9 @@ pub struct ControlStateMachineV1 {
     pub designation: Option<ControlDesignatePrimaryV1>,
     /// Entries applied as refusals.
     pub refused_entries: u64,
+    /// The newest applied designations in epoch order, the latest last, at
+    /// most [`MAX_DESIGNATION_CHAIN_V1`].
+    pub designation_chain: Vec<ControlDesignationLinkV1>,
 }
 
 /// A snapshot of the applied control state.

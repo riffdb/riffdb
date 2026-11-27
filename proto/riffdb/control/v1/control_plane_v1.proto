@@ -81,6 +81,18 @@ message ControlDesignatePrimaryV1 {
   bool accepted_loss = 7;
 }
 
+// One applied designation retained in the bounded designation chain
+// (ADR-0387 annex 4.2 and 4.8). Lineage below the latest anchor's epoch, and
+// whether an automatic Fork discards only epochs designated under quorum with
+// automatic failover, are judged from these links.
+message ControlDesignationLinkV1 {
+  uint64 node_id = 1;
+  uint64 epoch = 2;
+  ControlDesignationKindV1 kind = 3;
+  ControlDesignationAnchorV1 anchor = 4;
+  ControlReplicationPolicyV1 policy = 5;
+}
+
 // A library blank entry: a new term's first entry.
 message ControlBlankV1 {}
 
@@ -126,6 +138,9 @@ message ControlStateMachineV1 {
   ControlLogIdV1 designation_log_id = 6;
   ControlDesignatePrimaryV1 designation = 7;
   uint64 refused_entries = 8;
+  // The newest applied designations in epoch order, the latest last, at most
+  // MAX_DESIGNATION_CHAIN_V1 of them.
+  repeated ControlDesignationLinkV1 designation_chain = 9;
 }
 
 // A snapshot of the applied control state.

@@ -10,7 +10,7 @@ mod control_net;
 use std::time::{Duration, Instant};
 
 use control_net::{
-    Net, Node, config, designation, eventually, form_group, leader_of, membership, propose,
+    Net, Node, config, designation, eventually, fork, form_group, leader_of, membership, propose,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -43,7 +43,7 @@ async fn a_lagging_transfer_target_admits_within_the_bound_and_the_old_leader_st
     // A new leader's writes are refused until its lease is credited.
     let mut designated_new = false;
     for _ in 0..200 {
-        if nodes[2].plane().designate(designation()).await.is_ok() {
+        if nodes[2].plane().designate(fork()).await.is_ok() {
             designated_new = true;
             break;
         }

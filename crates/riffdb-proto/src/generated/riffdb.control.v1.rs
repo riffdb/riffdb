@@ -72,6 +72,19 @@ pub struct ControlDesignatePrimaryV1 {
     #[prost(bool, tag = "7")]
     pub accepted_loss: bool,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlDesignationLinkV1 {
+    #[prost(uint64, tag = "1")]
+    pub node_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub epoch: u64,
+    #[prost(enumeration = "ControlDesignationKindV1", tag = "3")]
+    pub kind: i32,
+    #[prost(message, optional, tag = "4")]
+    pub anchor: ::core::option::Option<ControlDesignationAnchorV1>,
+    #[prost(message, optional, tag = "5")]
+    pub policy: ::core::option::Option<ControlReplicationPolicyV1>,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ControlBlankV1 {}
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -140,6 +153,8 @@ pub struct ControlStateMachineV1 {
     pub designation: ::core::option::Option<ControlDesignatePrimaryV1>,
     #[prost(uint64, tag = "8")]
     pub refused_entries: u64,
+    #[prost(message, repeated, tag = "9")]
+    pub designation_chain: ::prost::alloc::vec::Vec<ControlDesignationLinkV1>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlSnapshotV1 {

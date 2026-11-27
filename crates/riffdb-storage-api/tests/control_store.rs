@@ -9,14 +9,15 @@ use riffdb_proto::control::v1 as wire;
 use riffdb_storage_api::control_store::{
     CONTROL_RECORD_VERSION_V1, ControlAcknowledgementModeV1, ControlApplyOutcomeV1,
     ControlClusterIdV1, ControlClusterInitV1, ControlCodecError, ControlDesignatePrimaryV1,
-    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlEntryPayloadV1,
-    ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1, ControlMemberV1,
-    ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1, ControlReplicationPolicyV1,
-    ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1, ControlVoteV1,
-    decode_control_identity, decode_control_initial_membership, decode_control_log_entry,
-    decode_control_snapshot, decode_control_state_machine, decode_control_vote,
-    encode_control_identity, encode_control_initial_membership, encode_control_log_entry,
-    encode_control_snapshot, encode_control_state_machine, encode_control_vote,
+    ControlDesignationAnchorV1, ControlDesignationKindV1, ControlDesignationLinkV1,
+    ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1,
+    ControlMemberV1, ControlMembershipV1, ControlNodeIdV1, ControlRefusalV1,
+    ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
+    ControlVoteV1, MAX_DESIGNATION_CHAIN_V1, decode_control_identity,
+    decode_control_initial_membership, decode_control_log_entry, decode_control_snapshot,
+    decode_control_state_machine, decode_control_vote, encode_control_identity,
+    encode_control_initial_membership, encode_control_log_entry, encode_control_snapshot,
+    encode_control_state_machine, encode_control_vote,
 };
 use riffdb_types::{DatabaseId, LeadershipEpochV1};
 
@@ -198,7 +199,48 @@ fn vectors() -> String {
         "initial-membership {}",
         hex(&encode_control_initial_membership(&frozen_initial_membership()).unwrap())
     ));
+    lines.push(format!(
+        "state-machine-chain {}",
+        hex(&encode_control_state_machine(&chained_state()).unwrap())
+    ));
     lines.join("\n") + "\n"
+}
+
+/// The applied state after a second designation: a `Continue` of the same
+/// designee under local acknowledgement, so the chain holds two links with
+/// different kinds and policies.
+fn chained_state() -> ControlStateMachineV1 {
+    let mut state = applied_state();
+    assert_eq!(
+        state.apply(&entry(2, 6, ControlEntryPayloadV1::Blank)),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    let local = ControlReplicationPolicyV1 {
+        mode: ControlAcknowledgementModeV1::Local,
+        acknowledgement_count: 0,
+        auto_failover: false,
+    };
+    let second = ControlDesignatePrimaryV1 {
+        kind: ControlDesignationKindV1::Continue,
+        anchor: ControlDesignationAnchorV1 {
+            leadership_epoch: 8,
+            transaction_sequence: 12,
+            history_incarnation: 3,
+            history_hash: [0x77; 32],
+        },
+        policy: local,
+        ..designation(2, 9)
+    };
+    assert_eq!(
+        state.apply(&entry(
+            2,
+            7,
+            ControlEntryPayloadV1::DesignatePrimary(second)
+        )),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    assert_eq!(state.designation_chain.len(), 2);
+    state
 }
 
 fn unhex(encoded: &str) -> Vec<u8> {
@@ -260,6 +302,10 @@ fn control_records_match_their_frozen_fixtures() {
     assert_eq!(
         decode_control_initial_membership(&next("initial-membership")).unwrap(),
         frozen_initial_membership()
+    );
+    assert_eq!(
+        decode_control_state_machine(&next("state-machine-chain")).unwrap(),
+        chained_state()
     );
     assert!(lines.next().is_none(), "no unchecked frozen vector");
 }
@@ -615,5 +661,127 @@ fn an_initial_membership_names_a_cluster_and_has_voters() {
     assert_eq!(
         decode_control_initial_membership(&versioned),
         Err(ControlCodecError::IncompatibleVersion)
+    );
+}
+
+/// ADR-0387 decision 6 (review D2): only the latest designee continues its
+/// own lineage; a `Continue` naming any other voter is refused at apply and
+/// changes nothing but the applied position.
+#[test]
+fn a_continue_by_any_node_but_the_latest_designee_is_refused() {
+    const BASE: u64 = 40;
+    let mut state = seeded(BASE);
+    let cont = |designee: u64, epoch: u64| ControlDesignatePrimaryV1 {
+        kind: ControlDesignationKindV1::Continue,
+        ..designation(designee, epoch)
+    };
+    // The first designation may continue: there is no lineage to take over.
+    assert_eq!(
+        state.apply(&entry(
+            3,
+            2,
+            ControlEntryPayloadV1::DesignatePrimary(cont(1, BASE + 3))
+        )),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    let before = state.clone();
+    let outcome = state.apply(&entry(
+        4,
+        3,
+        ControlEntryPayloadV1::DesignatePrimary(cont(2, BASE + 4)),
+    ));
+    assert_eq!(
+        outcome,
+        Ok(ControlApplyOutcomeV1::Refused(
+            ControlRefusalV1::ContinueNotLatestDesignee
+        ))
+    );
+    assert_eq!(state.designation, before.designation);
+    assert_eq!(state.designation_chain, before.designation_chain);
+    assert_eq!(state.refused_entries, before.refused_entries + 1);
+    // The latest designee continues, and any voter may fork.
+    assert_eq!(
+        state.apply(&entry(
+            5,
+            4,
+            ControlEntryPayloadV1::DesignatePrimary(cont(1, BASE + 5))
+        )),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+    assert_eq!(
+        state.apply(&entry(
+            6,
+            5,
+            ControlEntryPayloadV1::DesignatePrimary(designation(2, BASE + 6))
+        )),
+        Ok(ControlApplyOutcomeV1::Applied)
+    );
+}
+
+/// Annex 4.2 and 4.8 (review D1, D3): applied state keeps the newest
+/// designations, at most `MAX_DESIGNATION_CHAIN_V1`, in epoch order with the
+/// latest last; a decoded chain that is unbounded, unordered or does not end
+/// at the latest designation is refused.
+#[test]
+fn the_designation_chain_is_bounded_ordered_and_ends_at_the_latest() {
+    const BASE: u64 = 40;
+    let mut state = seeded(BASE);
+    let total = u64::try_from(MAX_DESIGNATION_CHAIN_V1).unwrap() + 6;
+    for term in 1..=total {
+        assert_eq!(
+            state.apply(&entry(
+                term,
+                term + 1,
+                ControlEntryPayloadV1::DesignatePrimary(designation(1 + term % 3, BASE + term))
+            )),
+            Ok(ControlApplyOutcomeV1::Applied)
+        );
+    }
+    let chain = &state.designation_chain;
+    assert_eq!(chain.len(), MAX_DESIGNATION_CHAIN_V1);
+    assert_eq!(chain.first().unwrap().epoch.get(), BASE + 7);
+    assert_eq!(
+        chain.last().copied(),
+        state.designation.as_ref().map(ControlDesignationLinkV1::of)
+    );
+    assert!(chain.windows(2).all(|pair| pair[0].epoch < pair[1].epoch));
+    assert_eq!(
+        decode_control_state_machine(&encode_control_state_machine(&state).unwrap()).unwrap(),
+        state
+    );
+
+    let refused = |mutate: &dyn Fn(&mut wire::ControlStateMachineV1)| {
+        let bytes = encode_control_state_machine(&state).unwrap();
+        let mut message = wire::ControlStateMachineV1::decode(&bytes[1..]).unwrap();
+        mutate(&mut message);
+        let mut bytes = vec![CONTROL_RECORD_VERSION_V1];
+        bytes.extend(message.encode_to_vec());
+        decode_control_state_machine(&bytes)
+    };
+    // One link over the bound.
+    assert_eq!(
+        refused(&|message| {
+            let first = message.designation_chain[0].clone();
+            let mut older = first.clone();
+            older.epoch -= 1;
+            message.designation_chain.insert(0, older);
+        }),
+        Err(ControlCodecError::Invalid)
+    );
+    // Out of epoch order.
+    assert_eq!(
+        refused(&|message| message.designation_chain.swap(0, 1)),
+        Err(ControlCodecError::Invalid)
+    );
+    // Not ending at the latest designation, or missing while one exists.
+    assert_eq!(
+        refused(&|message| {
+            message.designation_chain.pop();
+        }),
+        Err(ControlCodecError::Invalid)
+    );
+    assert_eq!(
+        refused(&|message| message.designation_chain.clear()),
+        Err(ControlCodecError::Invalid)
     );
 }

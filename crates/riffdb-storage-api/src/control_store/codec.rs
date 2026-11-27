@@ -15,11 +15,11 @@ use riffdb_types::{DatabaseId, LeadershipEpochV1};
 use super::{
     ControlAcknowledgementModeV1, ControlClusterIdV1, ControlClusterInitV1,
     ControlDesignatePrimaryV1, ControlDesignationAnchorV1, ControlDesignationKindV1,
-    ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1, ControlLogIdV1,
-    ControlMemberRoleV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
+    ControlDesignationLinkV1, ControlEntryPayloadV1, ControlInitialMembershipV1, ControlLogEntryV1,
+    ControlLogIdV1, ControlMemberRoleV1, ControlMemberV1, ControlMembershipV1, ControlNodeIdV1,
     ControlReplicationPolicyV1, ControlSnapshotV1, ControlStateMachineV1, ControlStoreIdentityV1,
     ControlVoteV1, MAX_CONTROL_CONFIGURATIONS_V1, MAX_CONTROL_MEMBERS_V1,
-    MAX_CONTROL_RECORD_BYTES_V1, MAX_CONTROL_SNAPSHOT_ID_BYTES_V1,
+    MAX_CONTROL_RECORD_BYTES_V1, MAX_CONTROL_SNAPSHOT_ID_BYTES_V1, MAX_DESIGNATION_CHAIN_V1,
 };
 
 /// The only control record version.
@@ -296,6 +296,59 @@ fn designation_from_wire(
     })
 }
 
+fn link_to_wire(link: &ControlDesignationLinkV1) -> wire::ControlDesignationLinkV1 {
+    let designation = designation_to_wire(&ControlDesignatePrimaryV1 {
+        node_id: link.node_id,
+        epoch: link.epoch,
+        kind: link.kind,
+        anchor: link.anchor,
+        policy: link.policy,
+        reports_digest: [0; 32],
+        accepted_loss: false,
+    });
+    wire::ControlDesignationLinkV1 {
+        node_id: designation.node_id,
+        epoch: designation.epoch,
+        kind: designation.kind,
+        anchor: designation.anchor,
+        policy: designation.policy,
+    }
+}
+
+fn link_from_wire(link: wire::ControlDesignationLinkV1) -> Result<ControlDesignationLinkV1> {
+    let designation = designation_from_wire(wire::ControlDesignatePrimaryV1 {
+        node_id: link.node_id,
+        epoch: link.epoch,
+        kind: link.kind,
+        anchor: link.anchor,
+        policy: link.policy,
+        reports_digest: vec![0; 32],
+        accepted_loss: false,
+    })?;
+    Ok(ControlDesignationLinkV1::of(&designation))
+}
+
+/// A chain decodes only bounded, in strictly increasing epoch order, and
+/// ending at the latest designation (or empty without one).
+fn chain_from_wire(
+    chain: Vec<wire::ControlDesignationLinkV1>,
+    latest: Option<&ControlDesignatePrimaryV1>,
+) -> Result<Vec<ControlDesignationLinkV1>> {
+    if chain.len() > MAX_DESIGNATION_CHAIN_V1 {
+        return Err(ControlCodecError::Invalid);
+    }
+    let chain = chain
+        .into_iter()
+        .map(link_from_wire)
+        .collect::<Result<Vec<_>>>()?;
+    if chain.windows(2).any(|pair| pair[0].epoch >= pair[1].epoch)
+        || chain.last().copied() != latest.map(ControlDesignationLinkV1::of)
+    {
+        return Err(ControlCodecError::Invalid);
+    }
+    Ok(chain)
+}
+
 fn entry_to_wire(entry: &ControlLogEntryV1) -> wire::ControlLogEntryV1 {
     use wire::control_log_entry_v1::Payload;
     let payload = match &entry.payload {
@@ -352,6 +405,7 @@ fn state_to_wire(state: &ControlStateMachineV1) -> wire::ControlStateMachineV1 {
         designation_log_id: state.designation_log_id.map(log_id_to_wire),
         designation: state.designation.as_ref().map(designation_to_wire),
         refused_entries: state.refused_entries,
+        designation_chain: state.designation_chain.iter().map(link_to_wire).collect(),
     }
 }
 
@@ -361,6 +415,7 @@ fn state_from_wire(state: wire::ControlStateMachineV1) -> Result<ControlStateMac
     if designation.is_some() != designation_log_id.is_some() {
         return Err(ControlCodecError::Invalid);
     }
+    let designation_chain = chain_from_wire(state.designation_chain, designation.as_ref())?;
     Ok(ControlStateMachineV1 {
         last_applied: log_id_from_wire(state.last_applied),
         membership_log_id: log_id_from_wire(state.membership_log_id),
@@ -370,6 +425,7 @@ fn state_from_wire(state: wire::ControlStateMachineV1) -> Result<ControlStateMac
         designation_log_id,
         designation,
         refused_entries: state.refused_entries,
+        designation_chain,
     })
 }
 

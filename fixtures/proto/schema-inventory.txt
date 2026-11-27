@@ -636,6 +636,12 @@ messages
     2 transaction_sequence optional uint64
     3 history_incarnation optional uint64
     4 history_hash optional bytes
+  riffdb.control.v1.ControlDesignationLinkV1 fields=5
+    1 node_id optional uint64
+    2 epoch optional uint64
+    3 kind optional .riffdb.control.v1.ControlDesignationKindV1
+    4 anchor optional .riffdb.control.v1.ControlDesignationAnchorV1
+    5 policy optional .riffdb.control.v1.ControlReplicationPolicyV1
   riffdb.control.v1.ControlFrontierReportRequestV1 fields=2
     1 peer optional .riffdb.control.v1.ControlPeerV1
     2 term optional uint64
@@ -697,7 +703,7 @@ messages
     1 last_log_id optional .riffdb.control.v1.ControlLogIdV1
     2 snapshot_id optional string
     3 state optional .riffdb.control.v1.ControlStateMachineV1
-  riffdb.control.v1.ControlStateMachineV1 fields=8
+  riffdb.control.v1.ControlStateMachineV1 fields=9
     1 last_applied optional .riffdb.control.v1.ControlLogIdV1
     2 membership_log_id optional .riffdb.control.v1.ControlLogIdV1
     3 membership optional .riffdb.control.v1.ControlMembershipV1
@@ -706,6 +712,7 @@ messages
     6 designation_log_id optional .riffdb.control.v1.ControlLogIdV1
     7 designation optional .riffdb.control.v1.ControlDesignatePrimaryV1
     8 refused_entries optional uint64
+    9 designation_chain repeated .riffdb.control.v1.ControlDesignationLinkV1
   riffdb.control.v1.ControlTransferAcceptedV1 fields=0
   riffdb.control.v1.ControlTransferLeaderRequestV1 fields=4
     1 peer optional .riffdb.control.v1.ControlPeerV1
