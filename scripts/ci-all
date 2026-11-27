@@ -58,6 +58,8 @@ cargo machete
 # compiles `test-fixtures` (frozen catalog decoders) into a shipped binary.
 ./scripts/check-shipped-binary-features
 ./scripts/check-shipped-binary-features --self-test
+# The reserved-catalog refusals in the production feature set (no test-fixtures).
+./scripts/check-production-refusals
 # AFC-014: `cargo riffdb upgrade` only replaces binaries and restores them on a
 # refusal.
 ./scripts/check-release-source-upgrade

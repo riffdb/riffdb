@@ -114,6 +114,10 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
       scripts/agent-application-alpha-package, scripts/remote-compose-acceptance,
       scripts/check-shipped-binary-features]
     run: [./scripts/check-shipped-binary-features, ./scripts/check-shipped-binary-features --self-test]
+  # Storage tests build with test-fixtures; only this run sees the shipped refusals.
+  - when: [crates/riffdb-storage-api/**, crates/riffdb-production-refusals/**,
+      scripts/check-production-refusals]
+    run: [./scripts/check-production-refusals]
   - when: [adr/**, SPEC.md, work_packages.yaml, governance/**]
     run: [./scripts/check-requirement-coverage, ./scripts/check-adr-obligations,
       ./scripts/adr-new --self-test, ./scripts/adr-index --check,

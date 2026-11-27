@@ -205,10 +205,13 @@ fn decode_lineage(
     catalog: Vec<u8>,
 ) -> Result<ChangelogLineageV3, DurableCodecError> {
     let digest: [u8; 32] = fixed(catalog)?;
+    // A stored root names the catalog its own store was created under, and a
+    // shipped binary creates and opens only catalog V3 stores (ADR-0399): a
+    // stored lineage naming catalog V1, V2 or any other digest is damage,
+    // never another release's format. Test builds also admit the reserved
+    // catalogs so the frozen vectors keep decoding (VER-007).
     if !crate::changelog_v3::supported_catalog(digest) {
-        return Err(DurableCodecError::new(
-            DurableCodecErrorKind::IncompatibleFormat,
-        ));
+        return Err(DurableCodecError::corrupt());
     }
     ChangelogLineageV3::new_with_catalog(
         DatabaseId::from_bytes(fixed(database)?).map_err(|_| DurableCodecError::corrupt())?,
