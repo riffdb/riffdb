@@ -8,7 +8,7 @@ use riffdb_storage_api::*;
 use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId, DualFrontier};
 
 fn lineage() -> ChangelogLineageV3 {
-    ChangelogLineageV3::new(
+    ChangelogLineageV3::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap(),
         1,
         LeadershipEpochV1::initial(),
@@ -199,7 +199,12 @@ fn published_head_is_independent_of_emission_and_unavailable_after_stream_failur
 
     let mut foreign = snapshot(6);
     foreign.history = ChangelogHistoryStateV3::new(
-        ChangelogLineageV3::new(lineage().database_id(), 2, LeadershipEpochV1::initial()).unwrap(),
+        ChangelogLineageV3::new_frozen_catalog_v1(
+            lineage().database_id(),
+            2,
+            LeadershipEpochV1::initial(),
+        )
+        .unwrap(),
         foreign.history.anchor(),
         foreign.history.tail(),
         foreign.history.minimum_resume(),
@@ -279,7 +284,7 @@ fn connected_stream_rechecks_lineage_epoch_and_pruning_on_every_pin() {
         let mut stream = ChangelogFrameCursorV3::open(&original, handshake(anchor())).unwrap();
         let mut changed = snapshot(3);
         changed.history = ChangelogHistoryStateV3::new(
-            ChangelogLineageV3::new(
+            ChangelogLineageV3::new_frozen_catalog_v1(
                 lineage().database_id(),
                 incarnation,
                 LeadershipEpochV1::new(epoch).unwrap(),

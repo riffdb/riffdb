@@ -6,7 +6,7 @@ use riffdb_types::{DatabaseId, DualFrontier};
 use std::collections::VecDeque;
 
 fn fence() -> ReplicationBootstrapFenceV3 {
-    let lineage = ChangelogLineageV3::new(
+    let lineage = ChangelogLineageV3::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x74; 10]).unwrap(),
         1,
         LeadershipEpochV1::initial(),

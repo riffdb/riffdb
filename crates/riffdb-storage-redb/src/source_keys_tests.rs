@@ -224,7 +224,12 @@ fn source_maximal_group_progress_control_refuses_without_truncating_native_key()
         )
     };
     let captured = ChangelogHistoryStateV3::new(
-        ChangelogLineageV3::new(loc.database_id(), 1, LeadershipEpochV1::new(1).unwrap()).unwrap(),
+        ChangelogLineageV3::new_frozen_catalog_v1(
+            loc.database_id(),
+            1,
+            LeadershipEpochV1::new(1).unwrap(),
+        )
+        .unwrap(),
         point(1, 5, 7),
         point(3, 10, 9),
         point(2, 7, 8),

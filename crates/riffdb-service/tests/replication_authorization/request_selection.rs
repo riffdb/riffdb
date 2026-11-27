@@ -9,7 +9,7 @@ use riffdb_storage_api::{
 
 pub(super) fn attachment_request() -> ReplicationRequest {
     let mut request = request();
-    let lineage = ChangelogLineageV3::new(
+    let lineage = ChangelogLineageV3::new_frozen_catalog_v1(
         request.database_id,
         request.history_incarnation,
         LeadershipEpochV1::initial(),

@@ -13,7 +13,9 @@ fn sample() -> PublicationIntent {
         [0x51; 32],
         frontier,
     );
-    let lineage = ChangelogLineageV3::new(database, 3, LeadershipEpochV1::new(1).unwrap()).unwrap();
+    let lineage =
+        ChangelogLineageV3::new_frozen_catalog_v1(database, 3, LeadershipEpochV1::new(1).unwrap())
+            .unwrap();
     let history = ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap();
     PublicationIntent::prepared(
         OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1234, [0x21; 10]).unwrap(),

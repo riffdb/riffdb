@@ -7,9 +7,12 @@ use riffdb_storage_api::{
 };
 
 pub(super) fn bytes() -> Vec<u8> {
-    let lineage =
-        ChangelogLineageV3::new(super::database_id(), 7, LeadershipEpochV1::new(11).unwrap())
-            .unwrap();
+    let lineage = ChangelogLineageV3::new_frozen_catalog_v1(
+        super::database_id(),
+        7,
+        LeadershipEpochV1::new(11).unwrap(),
+    )
+    .unwrap();
     let point = ChangelogHistoryPointV3::new(
         ChangelogTransactionSequence::new(19).unwrap(),
         [0x52; 32],

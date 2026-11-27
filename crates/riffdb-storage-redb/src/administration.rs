@@ -5973,16 +5973,26 @@ mod tests {
             ChangelogCursorErrorV3 as CursorError, ChangelogHistoryPointV3, ChangelogLineageV3,
             LeadershipEpochV1,
         };
-        let foreign =
-            ChangelogLineageV3::new(database_id(), 2, LeadershipEpochV1::initial()).unwrap();
+        let foreign = ChangelogLineageV3::new_with_catalog(
+            database_id(),
+            2,
+            LeadershipEpochV1::initial(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+        )
+        .unwrap();
         assert!(matches!(
             pins[0]
                 .snapshot()
                 .changelog_receipts_v3(foreign, anchor.tail()),
             Err(CursorError::ForeignLineage)
         ));
-        let stale =
-            ChangelogLineageV3::new(database_id(), 1, LeadershipEpochV1::new(2).unwrap()).unwrap();
+        let stale = ChangelogLineageV3::new_with_catalog(
+            database_id(),
+            1,
+            LeadershipEpochV1::new(2).unwrap(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+        )
+        .unwrap();
         assert!(matches!(
             pins[0]
                 .snapshot()

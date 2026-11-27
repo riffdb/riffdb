@@ -108,13 +108,13 @@ fn archive_selection_refuses_foreign_backup_lineage_and_fence() {
         );
     }
     for lineage in [
-        ChangelogLineageV3::new(
+        ChangelogLineageV3::new_frozen_catalog_v1(
             terminal.lineage().database_id(),
             2,
             LeadershipEpochV1::new(1).unwrap(),
         )
         .unwrap(),
-        ChangelogLineageV3::new(
+        ChangelogLineageV3::new_frozen_catalog_v1(
             terminal.lineage().database_id(),
             1,
             LeadershipEpochV1::new(2).unwrap(),

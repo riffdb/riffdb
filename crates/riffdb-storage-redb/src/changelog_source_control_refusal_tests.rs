@@ -23,16 +23,18 @@ fn source_hold_refuses_substitution_foreign_epoch_regression_and_unknown_rows_wi
     control.register(fence).unwrap();
     let expected = history(&ports);
     let epoch = ports.shared.durable_commit_epoch();
-    let foreign = ChangelogLineageV3::new(
+    let foreign = ChangelogLineageV3::new_with_catalog(
         fence.lineage().database_id(),
         2,
         LeadershipEpochV1::initial(),
+        fence.lineage().catalog_digest(),
     )
     .unwrap();
-    let stale = ChangelogLineageV3::new(
+    let stale = ChangelogLineageV3::new_with_catalog(
         fence.lineage().database_id(),
         1,
         LeadershipEpochV1::new(2).unwrap(),
+        fence.lineage().catalog_digest(),
     )
     .unwrap();
     for (lineage, outcome) in [

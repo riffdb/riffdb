@@ -20,9 +20,10 @@ pub struct ChangelogLineageV3 {
 impl ChangelogLineageV3 {
     /// Reconstructs the nonzero fences under the reserved catalog V1, the
     /// identity the frozen vectors were built with (VER-007). Only tests use
-    /// it: production names its catalog through [`Self::new_with_catalog`].
+    /// it, and only for those vectors: production and any current-store test
+    /// name catalog V3 through [`Self::new_with_catalog`].
     #[cfg(any(test, feature = "test-fixtures"))]
-    pub fn new(
+    pub fn new_frozen_catalog_v1(
         database_id: DatabaseId,
         history_incarnation: u64,
         leadership_epoch: LeadershipEpochV1,

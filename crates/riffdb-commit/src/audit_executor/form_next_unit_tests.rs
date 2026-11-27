@@ -1498,7 +1498,7 @@ fn concurrent_duplicate_idempotent_commands_across_deferred_pipeline_replay_with
 fn follower_acknowledgement_request() -> riffdb_storage_api::ReplicationFollowerAcknowledgementV3 {
     let database =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [3; 10]).unwrap();
-    let lineage = riffdb_storage_api::ChangelogLineageV3::new(
+    let lineage = riffdb_storage_api::ChangelogLineageV3::new_frozen_catalog_v1(
         database,
         1,
         riffdb_types::LeadershipEpochV1::initial(),

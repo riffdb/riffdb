@@ -3618,10 +3618,11 @@ mod tests {
     fn follower_acknowledgement_production_bridge_preserves_unprepared_yield() {
         use riffdb_storage_api::ReplicationRegistrationMaintenancePort;
         let real = RealStorage::open("follower-acknowledgement-bridge");
-        let lineage = riffdb_storage_api::ChangelogLineageV3::new(
+        let lineage = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
             real.database_id,
             1,
             riffdb_types::LeadershipEpochV1::initial(),
+            riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
         )
         .unwrap();
         let request = riffdb_storage_api::ReplicationFollowerAcknowledgementV3::new(

@@ -4,7 +4,7 @@ use riffdb_storage_api::LeadershipEpochV1;
 use riffdb_types::DatabaseId;
 
 fn lineage() -> ChangelogLineageV3 {
-    ChangelogLineageV3::new(
+    ChangelogLineageV3::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(42, [7; 10]).unwrap(),
         1,
         LeadershipEpochV1::initial(),

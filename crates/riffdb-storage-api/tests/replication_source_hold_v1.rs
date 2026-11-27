@@ -15,7 +15,7 @@ fn hold(kind: Kind) -> Hold {
     Hold::new(
         Id::new([0x81; 16]).unwrap(),
         kind,
-        Lineage::new(
+        Lineage::new_frozen_catalog_v1(
             DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap(),
             1,
             LeadershipEpochV1::initial(),
@@ -148,7 +148,7 @@ fn source_hold_maximum_counters_fit_the_registered_payload_bound() {
     let maximal = Hold::new(
         h.id(),
         h.kind(),
-        Lineage::new(
+        Lineage::new_frozen_catalog_v1(
             h.lineage().database_id(),
             u64::MAX,
             LeadershipEpochV1::new(u64::MAX).unwrap(),

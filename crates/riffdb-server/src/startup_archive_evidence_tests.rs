@@ -10,7 +10,8 @@ use std::collections::VecDeque;
 
 fn history() -> ChangelogHistoryStateV3 {
     let id = DatabaseId::from_unix_milliseconds_and_random(1000, [7; 10]).unwrap();
-    let lineage = ChangelogLineageV3::new(id, 2, LeadershipEpochV1::initial()).unwrap();
+    let lineage =
+        ChangelogLineageV3::new_frozen_catalog_v1(id, 2, LeadershipEpochV1::initial()).unwrap();
     let point = ChangelogHistoryPointV3::new(
         ChangelogTransactionSequence::new(1).unwrap(),
         [1; 32],

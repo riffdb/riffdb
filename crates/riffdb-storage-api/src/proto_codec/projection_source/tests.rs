@@ -45,8 +45,12 @@ fn descriptor() -> ProjectionSourceDescriptorV1 {
         locator: locator(1),
         applied_through: seq(3),
         captured_source: ChangelogHistoryStateV3::new(
-            ChangelogLineageV3::new(locator(1).database_id(), 2, LeadershipEpochV1::initial())
-                .unwrap(),
+            ChangelogLineageV3::new_frozen_catalog_v1(
+                locator(1).database_id(),
+                2,
+                LeadershipEpochV1::initial(),
+            )
+            .unwrap(),
             point(1),
             point(3),
             point(2),

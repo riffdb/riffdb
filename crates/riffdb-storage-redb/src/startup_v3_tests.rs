@@ -318,20 +318,29 @@ fn actual_v3_full_startup_refuses_substituted_source_fences_without_writes() {
             0 => key[0] = 2,
             1 => key[1] ^= 1,
             2 => {
-                lineage =
-                    ChangelogLineageV3::new(database_id(0xe4), 1, LeadershipEpochV1::initial())
-                        .unwrap()
+                lineage = ChangelogLineageV3::new_with_catalog(
+                    database_id(0xe4),
+                    1,
+                    LeadershipEpochV1::initial(),
+                    riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
+                )
+                .unwrap()
             }
             3 => {
-                lineage =
-                    ChangelogLineageV3::new(lineage.database_id(), 2, LeadershipEpochV1::initial())
-                        .unwrap()
+                lineage = ChangelogLineageV3::new_with_catalog(
+                    lineage.database_id(),
+                    2,
+                    LeadershipEpochV1::initial(),
+                    lineage.catalog_digest(),
+                )
+                .unwrap()
             }
             4 => {
-                lineage = ChangelogLineageV3::new(
+                lineage = ChangelogLineageV3::new_with_catalog(
                     lineage.database_id(),
                     1,
                     LeadershipEpochV1::new(2).unwrap(),
+                    lineage.catalog_digest(),
                 )
                 .unwrap()
             }

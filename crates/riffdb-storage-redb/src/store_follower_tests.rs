@@ -441,11 +441,12 @@ fn follower_refuses_substituted_frames_lineage_epoch_and_sequence_without_mutati
             .encode()
             .unwrap(),
             3 => {
-                let foreign = ChangelogLineageV3::new(
+                let foreign = ChangelogLineageV3::new_with_catalog(
                     DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x79; 10])
                         .unwrap(),
                     1,
                     LeadershipEpochV1::initial(),
+                    riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
                 )
                 .unwrap();
                 frame(

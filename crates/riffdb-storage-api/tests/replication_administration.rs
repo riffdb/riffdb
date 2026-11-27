@@ -27,7 +27,7 @@ fn hold(fence: Point) -> Hold {
     Hold::new(
         ReplicationSourceHoldIdV1::new([1; 16]).unwrap(),
         Kind::FollowerAcknowledgement,
-        Lineage::new(
+        Lineage::new_frozen_catalog_v1(
             DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap(),
             1,
             LeadershipEpochV1::initial(),

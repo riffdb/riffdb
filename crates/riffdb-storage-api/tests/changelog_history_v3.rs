@@ -11,7 +11,7 @@ use riffdb_storage_api::{
 use riffdb_types::{CommitSequence, DatabaseId, DualFrontier};
 
 fn lineage() -> Lineage {
-    Lineage::new(
+    Lineage::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap(),
         1,
         LeadershipEpochV1::initial(),
@@ -45,7 +45,10 @@ fn history_roots_require_ordered_exact_positions_and_nonregressing_dual_frontier
         DualFrontier::new(CommitSequence::new(1), None),
     );
     assert!(History::new(lineage(), ahead, point(2), ahead).is_err());
-    assert!(Lineage::new(lineage().database_id(), 0, LeadershipEpochV1::initial()).is_err());
+    assert!(
+        Lineage::new_frozen_catalog_v1(lineage().database_id(), 0, LeadershipEpochV1::initial())
+            .is_err()
+    );
 }
 
 #[test]
@@ -388,7 +391,7 @@ fn history_and_follower_maximum_field_widths_fit_their_registered_payload_bounds
         encode_changelog_history_state_v3, encode_replication_follower_state_v3,
     };
     use riffdb_types::AdministrationSequence;
-    let lineage = Lineage::new(
+    let lineage = Lineage::new_frozen_catalog_v1(
         lineage().database_id(),
         u64::MAX,
         LeadershipEpochV1::new(u64::MAX).unwrap(),

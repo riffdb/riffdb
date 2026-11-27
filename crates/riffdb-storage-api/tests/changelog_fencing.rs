@@ -178,7 +178,7 @@ fn original_catalog_history_cannot_admit_or_certify_primary_fence_receipts() {
         ChangelogLineageV3 as Lineage, LeadershipEpochV1,
     };
     let row = binding();
-    let lineage = Lineage::new(
+    let lineage = Lineage::new_frozen_catalog_v1(
         row.database_id,
         row.history_incarnation,
         LeadershipEpochV1::new(3).unwrap(),

@@ -292,8 +292,13 @@ fn bootstrap_attachment_refuses_missing_substituted_and_conflicting_fences_witho
         (2, LeadershipEpochV1::initial(), Refusal::ForeignLineage),
         (1, LeadershipEpochV1::new(2).unwrap(), Refusal::StaleEpoch),
     ] {
-        let lineage =
-            ChangelogLineageV3::new(bootstrap.lineage().database_id(), incarnation, epoch).unwrap();
+        let lineage = ChangelogLineageV3::new_with_catalog(
+            bootstrap.lineage().database_id(),
+            incarnation,
+            epoch,
+            bootstrap.lineage().catalog_digest(),
+        )
+        .unwrap();
         assert_eq!(
             control.attach_bootstrap(Hold::new(
                 bootstrap.id(),
@@ -626,17 +631,23 @@ fn follower_acknowledgement_cannot_replace_a_foreign_or_miskeyed_prior_hold() {
             2 => Hold::new(
                 current.id(),
                 current.kind(),
-                ChangelogLineageV3::new(lineage.database_id(), 2, lineage.leadership_epoch())
-                    .unwrap(),
+                ChangelogLineageV3::new_with_catalog(
+                    lineage.database_id(),
+                    2,
+                    lineage.leadership_epoch(),
+                    lineage.catalog_digest(),
+                )
+                .unwrap(),
                 current.fence(),
             ),
             _ => Hold::new(
                 current.id(),
                 current.kind(),
-                ChangelogLineageV3::new(
+                ChangelogLineageV3::new_with_catalog(
                     lineage.database_id(),
                     1,
                     LeadershipEpochV1::new(2).unwrap(),
+                    lineage.catalog_digest(),
                 )
                 .unwrap(),
                 current.fence(),

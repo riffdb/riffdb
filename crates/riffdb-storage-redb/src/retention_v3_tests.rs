@@ -396,10 +396,11 @@ fn retention_status_refuses_invalid_source_holds_before_selecting_followers() {
             .unwrap();
         drop(read);
         let lineage = if invalid == "lineage" {
-            ChangelogLineageV3::new(
+            ChangelogLineageV3::new_with_catalog(
                 DatabaseId::from_unix_milliseconds_and_random(1, [0x44; 10]).unwrap(),
                 1,
                 LeadershipEpochV1::initial(),
+                riffdb_storage_api::AuthoritativeStateCatalogV3.digest(),
             )
             .unwrap()
         } else {

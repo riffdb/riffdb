@@ -103,7 +103,7 @@ mod tests {
     // req: REP-006
     #[test]
     fn acknowledgement_recomputes_budget_and_expiry_without_changing_policy() {
-        let lineage = Lineage::new(
+        let lineage = Lineage::new_frozen_catalog_v1(
             DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap(),
             1,
             LeadershipEpochV1::initial(),

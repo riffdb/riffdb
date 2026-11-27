@@ -29,7 +29,7 @@ fn hold(fence: Point) -> Hold {
     Hold::new(
         Id::new([0x81; 16]).unwrap(),
         Kind::FollowerAcknowledgement,
-        Lineage::new(
+        Lineage::new_frozen_catalog_v1(
             DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap(),
             1,
             LeadershipEpochV1::initial(),
@@ -224,7 +224,7 @@ fn registered_policy_maximum_counters_fit_the_registered_payload_bound() {
     let maximal_hold = Hold::new(
         old.id(),
         old.kind(),
-        Lineage::new(
+        Lineage::new_frozen_catalog_v1(
             old.lineage().database_id(),
             u64::MAX,
             LeadershipEpochV1::new(u64::MAX).unwrap(),

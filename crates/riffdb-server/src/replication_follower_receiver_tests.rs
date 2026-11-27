@@ -393,10 +393,11 @@ async fn continuous_receiver_wrong_phase_or_corrupt_frame_fuses_without_advancin
         );
     }
     let lineage = fixture.manifest.fence().history().lineage();
-    let wrong = ChangelogLineageV3::new(
+    let wrong = ChangelogLineageV3::new_with_catalog(
         lineage.database_id(),
         lineage.history_incarnation() + 1,
         lineage.leadership_epoch(),
+        lineage.catalog_digest(),
     )
     .unwrap();
     assert!(

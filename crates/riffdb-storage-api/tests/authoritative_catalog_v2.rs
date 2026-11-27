@@ -103,7 +103,9 @@ fn fencing_catalog_fixture_is_bounded_and_does_not_enable_production_handshake()
     let database =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap();
     assert!(ChangelogFrameBindingV3::new(database, 1, 1, catalog.digest(), [0; 32]).is_ok());
-    let lineage = ChangelogLineageV3::new(database, 1, LeadershipEpochV1::initial()).unwrap();
+    let lineage =
+        ChangelogLineageV3::new_frozen_catalog_v1(database, 1, LeadershipEpochV1::initial())
+            .unwrap();
     let after = ChangelogHistoryPointV3::new(
         ChangelogTransactionSequence::new(1).unwrap(),
         [0; 32],

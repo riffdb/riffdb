@@ -38,7 +38,7 @@ impl ArchiveFrameSinkV1 for Sink {
     }
 }
 fn lineage() -> ChangelogLineageV3 {
-    ChangelogLineageV3::new(
+    ChangelogLineageV3::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(1000, [1; 10]).unwrap(),
         1,
         LeadershipEpochV1::new(1).unwrap(),
@@ -163,8 +163,12 @@ fn archive_reconnect_resets_only_frame_chain_at_exact_durable_history() {
 }
 #[test]
 fn archive_rejects_corrupt_foreign_duplicate_and_wrong_chain_before_sink() {
-    let foreign =
-        ChangelogLineageV3::new(lineage().database_id(), 2, lineage().leadership_epoch()).unwrap();
+    let foreign = ChangelogLineageV3::new_frozen_catalog_v1(
+        lineage().database_id(),
+        2,
+        lineage().leadership_epoch(),
+    )
+    .unwrap();
     let good = frame(lineage(), anchor(), anchor().history_hash(), 1);
     let mut corrupt = good.clone();
     corrupt[100] ^= 1;

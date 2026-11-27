@@ -11,7 +11,7 @@ fn history(first: u64, tail: u64) -> ChangelogHistoryStateV3 {
         )
     };
     ChangelogHistoryStateV3::new(
-        ChangelogLineageV3::new(
+        ChangelogLineageV3::new_frozen_catalog_v1(
             DatabaseId::from_unix_milliseconds_and_random(42, [7; 10]).unwrap(),
             1,
             LeadershipEpochV1::initial(),

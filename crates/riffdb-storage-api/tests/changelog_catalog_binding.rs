@@ -32,7 +32,8 @@ fn point() -> Point {
 
 #[test]
 fn checked_lineage_preserves_the_selected_catalog_and_refuses_foreign_identity() {
-    let old = Lineage::new(database(), 2, LeadershipEpochV1::new(3).unwrap()).unwrap();
+    let old =
+        Lineage::new_frozen_catalog_v1(database(), 2, LeadershipEpochV1::new(3).unwrap()).unwrap();
     let new = lineage(AuthoritativeStateCatalogV2.digest());
     assert_eq!(old.catalog_digest(), AuthoritativeStateCatalogV1.digest());
     assert_eq!(new.catalog_digest(), AuthoritativeStateCatalogV2.digest());

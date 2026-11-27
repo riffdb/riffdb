@@ -803,10 +803,11 @@ fn retained_v3_roots_refuse_missing_malformed_or_cross_bound_state_read_only() {
                     .unwrap();
                 }
                 13 => {
-                    let foreign = ChangelogLineageV3::new(
+                    let foreign = ChangelogLineageV3::new_with_catalog(
                         lineage().database_id(),
                         2,
                         LeadershipEpochV1::initial(),
+                        lineage().catalog_digest(),
                     )
                     .unwrap();
                     let follower = ReplicationFollowerStateV3::attached(

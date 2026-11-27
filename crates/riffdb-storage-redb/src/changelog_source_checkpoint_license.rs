@@ -296,10 +296,11 @@ mod tests {
                 .covers(&source, history, checkpoint, epoch + 1)
                 .unwrap()
         );
-        let foreign = riffdb_storage_api::ChangelogLineageV3::new(
+        let foreign = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
             history.lineage().database_id(),
             history.lineage().history_incarnation() + 1,
             history.lineage().leadership_epoch(),
+            history.lineage().catalog_digest(),
         )
         .unwrap();
         let changed = History::new(

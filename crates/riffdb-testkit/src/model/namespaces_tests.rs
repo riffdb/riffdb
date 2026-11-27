@@ -17,7 +17,7 @@ impl AuthoritativeStateCursorV3 for Input {
     }
 }
 fn input() -> Input {
-    let lineage = ChangelogLineageV3::new(
+    let lineage = ChangelogLineageV3::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(1, [1; 10]).unwrap(),
         1,
         LeadershipEpochV1::new(1).unwrap(),

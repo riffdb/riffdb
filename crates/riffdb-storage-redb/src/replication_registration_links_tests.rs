@@ -29,7 +29,7 @@ fn point(physical: u64, app: u64, admin: u64) -> Point {
     )
 }
 fn lineage() -> Lineage {
-    Lineage::new(
+    Lineage::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [1; 10]).unwrap(),
         1,
         LeadershipEpochV1::initial(),
@@ -656,14 +656,16 @@ fn source_receipts_allow_only_current_or_older_incarnations_of_the_same_database
     let original = registration();
     let source = lineage();
     let restored =
-        Lineage::new(source.database_id(), 2, LeadershipEpochV1::new(2).unwrap()).unwrap();
+        Lineage::new_frozen_catalog_v1(source.database_id(), 2, LeadershipEpochV1::new(2).unwrap())
+            .unwrap();
     assert!(check_in_lineage(None, std::slice::from_ref(&original), restored).is_ok());
     let foreign =
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [9; 10]).unwrap();
     let invalid = [
-        Lineage::new(foreign, 1, LeadershipEpochV1::initial()).unwrap(),
+        Lineage::new_frozen_catalog_v1(foreign, 1, LeadershipEpochV1::initial()).unwrap(),
         restored,
-        Lineage::new(source.database_id(), 1, LeadershipEpochV1::new(2).unwrap()).unwrap(),
+        Lineage::new_frozen_catalog_v1(source.database_id(), 1, LeadershipEpochV1::new(2).unwrap())
+            .unwrap(),
     ];
     for lineage in invalid {
         let policy = original.after();

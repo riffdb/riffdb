@@ -225,7 +225,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))?;
     let allocator_exhausted =
         encode_changelog_transaction_allocator_v3(ChangelogTransactionAllocator::Exhausted)?;
-    let lineage = ChangelogLineageV3::new(database_id, 1, LeadershipEpochV1::initial())?;
+    let lineage =
+        ChangelogLineageV3::new_frozen_catalog_v1(database_id, 1, LeadershipEpochV1::initial())?;
     let point = ChangelogHistoryPointV3::new(binding.sequence, [0x77; 32], covered);
     let history = encode_changelog_history_state_v3(ChangelogHistoryStateV3::new(
         lineage, point, point, point,

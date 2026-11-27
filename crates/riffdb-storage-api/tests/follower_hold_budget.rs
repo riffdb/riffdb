@@ -11,7 +11,7 @@ use riffdb_storage_api::{
 use riffdb_types::{AdministrationSequence, CommitSequence, DatabaseId, DualFrontier};
 
 fn lineage(incarnation: u64, epoch: u64) -> Lineage {
-    Lineage::new(
+    Lineage::new_frozen_catalog_v1(
         DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x71; 10]).unwrap(),
         incarnation,
         LeadershipEpochV1::new(epoch).unwrap(),
@@ -91,7 +91,7 @@ fn follower_budget_refuses_foreign_roles_lineages_and_unretained_or_substituted_
         Hold::new(
             original.id(),
             Kind::FollowerAcknowledgement,
-            Lineage::new(
+            Lineage::new_frozen_catalog_v1(
                 DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x72; 10])
                     .unwrap(),
                 1,

@@ -30,7 +30,9 @@ fn database_id(seed: u8) -> DatabaseId {
 
 fn parts() -> ProjectionSourceDescriptorPartsV1 {
     let database = database_id(1);
-    let lineage = ChangelogLineageV3::new(database, 3, LeadershipEpochV1::new(1).unwrap()).unwrap();
+    let lineage =
+        ChangelogLineageV3::new_frozen_catalog_v1(database, 3, LeadershipEpochV1::new(1).unwrap())
+            .unwrap();
     let point = |position, application, hash| {
         ChangelogHistoryPointV3::new(
             ChangelogTransactionSequence::new(position).unwrap(),
@@ -306,7 +308,7 @@ fn source_descriptor_digest_binds_all_immutable_source_fields_and_hash_roles() {
         let mut modified = parts();
         let old = modified.captured_source;
         let lineage = match component {
-            0 => ChangelogLineageV3::new(
+            0 => ChangelogLineageV3::new_frozen_catalog_v1(
                 old.lineage().database_id(),
                 3,
                 LeadershipEpochV1::new(2).unwrap(),
@@ -381,8 +383,10 @@ fn source_descriptor_digest_binds_all_immutable_source_fields_and_hash_roles() {
         Err(StorageValueError::IdentityMismatch)
     );
     for changed_lineage in [
-        ChangelogLineageV3::new(database_id(2), 3, LeadershipEpochV1::initial()).unwrap(),
-        ChangelogLineageV3::new(database_id(1), 4, LeadershipEpochV1::initial()).unwrap(),
+        ChangelogLineageV3::new_frozen_catalog_v1(database_id(2), 3, LeadershipEpochV1::initial())
+            .unwrap(),
+        ChangelogLineageV3::new_frozen_catalog_v1(database_id(1), 4, LeadershipEpochV1::initial())
+            .unwrap(),
     ] {
         let mut wrong = parts();
         let old = wrong.captured_source;
