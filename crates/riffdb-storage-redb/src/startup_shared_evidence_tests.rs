@@ -506,9 +506,10 @@ fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
             let store = RedbStore {
                 shared: Arc::clone(&shared),
             };
-            let mut session = store
-                .begin_structural_evidence_for(inputs(), purpose)
-                .unwrap();
+            let mut session = match store.begin_structural_evidence_for(inputs(), purpose) {
+                Ok(session) => session,
+                Err(error) => return Err(error.kind()),
+            };
             let mut cursor =
                 StructuralEvidenceCursor::start(session.database_id(), session.open_session_id());
             let mut findings = Vec::new();
@@ -547,15 +548,28 @@ fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
                     }
                     StructuralEvidencePage::ExactEnd(end) => {
                         assert_eq!(end.cursor(), cursor);
-                        return (cursor.position(), findings, largest_audit_batch);
+                        return Ok((cursor.position(), findings, largest_audit_batch));
                     }
                 }
             }
         };
-        let serial = inspect(EvidenceOpenPurpose::BackgroundScrub);
+        let serial = inspect(EvidenceOpenPurpose::BackgroundScrub).unwrap();
         let parallel = inspect(EvidenceOpenPurpose::OfflineIntegrityScrub);
         let startup = inspect(EvidenceOpenPurpose::Startup);
         for (purpose, actual) in [("offline", &parallel), ("startup", &startup)] {
+            // On a catalog V3 store the complete retained-root validation
+            // that opens an offline scrub or startup decodes every retained
+            // audit row, so an undecodable row refuses the open, fail-closed;
+            // the bounded background scrub reports it as a finding.
+            let actual = match actual {
+                Err(kind) => {
+                    assert_eq!(corruption, 1, "{purpose} refused corruption {corruption}");
+                    assert_eq!(*kind, StorageErrorKind::CorruptData, "{purpose}");
+                    assert!(!serial.1.is_empty(), "the background scrub reports it");
+                    continue;
+                }
+                Ok(actual) => actual,
+            };
             assert!(
                 actual.2 > 0 && actual.2 <= offline_parallel::MAX_ROWS as u64,
                 "{purpose} audit batch exceeded native bound: {}",
@@ -570,6 +584,9 @@ fn offline_parallel_audit_pages_match_complete_serial_findings_and_exact_end() {
                 "{purpose} findings, corruption {corruption}"
             );
         }
-        assert_eq!(parallel.1.is_empty(), corruption == 0);
+        if let Ok(parallel) = &parallel {
+            assert_eq!(parallel.1.is_empty(), corruption == 0);
+        }
+        assert_eq!(serial.1.is_empty(), corruption == 0);
     }
 }

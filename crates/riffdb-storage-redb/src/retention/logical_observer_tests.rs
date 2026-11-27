@@ -39,35 +39,36 @@ fn restamp(
     }
 }
 
-fn populate(ports: &crate::store::RedbOperationalPorts, count: u64) -> Vec<usize> {
-    use redb::ReadableDatabase;
+/// The canonical commit row at `sequence`, from the frozen capsule's commit.
+fn commit_row(sequence: u64) -> riffdb_storage_api::CanonicalStoredEnvelopeV1 {
     let capsule = super::super::tests::capsule();
     let base = capsule.commit();
-    let encoded = (1..=count)
-        .map(|sequence| {
-            let record = riffdb_storage_api::StoredCommitRecordV1::new(
-                CommitSequence::new(sequence).unwrap(),
-                base.admission_request_id(),
-                base.plan().clone(),
-                base.canonical_input_hash(),
-                base.actor().clone(),
-                base.logical_time(),
-                base.partition_hash(),
-                (1..=sequence % 4)
-                    .map(|byte| riffdb_types::ConflictKeyHash::from_bytes([byte as u8; 32]))
-                    .collect(),
-                base.read_dependencies().clone(),
-                vec![],
-                vec![],
-                base.declared_outcome().clone(),
-                base.provenance_id(),
-                vec![],
-                base.durability_mode(),
-            )
-            .unwrap();
-            codec::encode_commit_record_v1(&record).unwrap()
-        })
-        .collect::<Vec<_>>();
+    let record = riffdb_storage_api::StoredCommitRecordV1::new(
+        CommitSequence::new(sequence).unwrap(),
+        base.admission_request_id(),
+        base.plan().clone(),
+        base.canonical_input_hash(),
+        base.actor().clone(),
+        base.logical_time(),
+        base.partition_hash(),
+        (1..=sequence % 4)
+            .map(|byte| riffdb_types::ConflictKeyHash::from_bytes([byte as u8; 32]))
+            .collect(),
+        base.read_dependencies().clone(),
+        vec![],
+        vec![],
+        base.declared_outcome().clone(),
+        base.provenance_id(),
+        vec![],
+        base.durability_mode(),
+    )
+    .unwrap();
+    codec::encode_commit_record_v1(&record).unwrap()
+}
+
+fn populate(ports: &crate::store::RedbOperationalPorts, count: u64) -> Vec<usize> {
+    use redb::ReadableDatabase;
+    let encoded = (1..=count).map(commit_row).collect::<Vec<_>>();
     // A repeated population extends the history: rows already planted are
     // the identical canonical bytes and are not rewritten.
     let present = ports
@@ -129,16 +130,29 @@ fn bytes(probe: &Probe, now: Instant) -> Option<Bytes> {
 #[test]
 fn captured_logical_bytes_remain_pending_without_receipt_validation() {
     let (_scope, ports) = fixture();
-    populate(&ports, 302);
+    populate(&ports, 1200);
     let lane = ports.online_retention_lane();
-    lane.step_timed(NonZeroU64::MIN, NonZeroU64::MIN, false)
-        .unwrap();
+    // The Fresh V3 population is receipted. Validating those receipts is
+    // gate-bound proof work, which the steps complete before the writer is
+    // taken; the population is large enough that captured byte pages remain
+    // for the off-gate advance below, which never validates receipts.
+    let mut steps = 0;
+    loop {
+        let (_, phases) = lane
+            .step_timed(NonZeroU64::MIN, NonZeroU64::MIN, false)
+            .unwrap();
+        steps += 1;
+        if !phases.receipt_validation_pending {
+            break;
+        }
+        assert!(steps < 64, "receipt validation must end");
+    }
     assert!(!lane.physical_observation_pending().unwrap());
     assert!(lane.captured_observations_pending().unwrap());
     let epoch = ports.shared.durable_commit_epoch();
     let before = lane.source_drain_observation().unwrap();
     let writer = ports.begin_deferred_service_audit_write().unwrap();
-    for _ in 0..4 {
+    for _ in 0..16 {
         if !lane.captured_observations_pending().unwrap() {
             break;
         }
@@ -171,7 +185,7 @@ fn segment_fixture(
         .iter()
         .map(|command| {
             riffdb_storage_api::StoredCommandCapsuleV2::from_base(
-                command.base().clone(),
+                super::super::tests::moved(command.base()),
                 command.index_generation_transitions().to_vec(),
             )
             .unwrap()
@@ -201,11 +215,17 @@ fn segment_fixture(
         riffdb_storage_api::ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup,
     )
     .unwrap();
-    write
-        .open_table(COMMITS)
-        .unwrap()
+    // The segment, then one ordinary commit after it: the retained head,
+    // so a one-sequence retention target leaves the segment eligible.
+    let head_row = commit_row(last + 1);
+    let mut commits = write.open_table(COMMITS).unwrap();
+    commits
         .insert(first.to_be_bytes().as_slice(), encoded.as_bytes())
         .unwrap();
+    commits
+        .insert((last + 1).to_be_bytes().as_slice(), head_row.as_bytes())
+        .unwrap();
+    drop(commits);
     for command in segment.commands() {
         for event in command.events() {
             let key = crate::keys::encode_event_key(event.event_id());
@@ -265,17 +285,34 @@ fn segment_fixture(
             )
             .unwrap();
     }
+    // Both allocators follow the planted rows: the head commit and the
+    // segment's last terminal audit, the physical frontier recovery derives.
     let head = codec::encode_application_sequence_allocator_v1(
         riffdb_storage_api::ApplicationSequenceAllocator::Next(
             CommitSequence::new(last + 2).unwrap(),
         ),
     )
     .unwrap();
-    write
-        .open_table(META)
+    let terminal = segment
+        .commands()
+        .last()
         .unwrap()
-        .insert(META_APPLICATION_SEQUENCE, head.as_bytes())
+        .base()
+        .terminal_audit()
+        .administration_sequence();
+    let administration = codec::encode_administration_sequence_allocator_v1(
+        riffdb_storage_api::AdministrationSequenceAllocator::next(terminal.checked_next().unwrap()),
+    )
+    .unwrap();
+    let mut meta = write.open_table(META).unwrap();
+    meta.insert(META_APPLICATION_SEQUENCE, head.as_bytes())
         .unwrap();
+    meta.insert(
+        crate::layout::META_ADMINISTRATION_SEQUENCE,
+        administration.as_bytes(),
+    )
+    .unwrap();
+    drop(meta);
     write.finish().unwrap().commit(&ports.shared).unwrap();
     drop(lease);
     (scope, ports, expected, first, last)

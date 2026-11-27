@@ -290,8 +290,16 @@ fn adopted_legacy_follower_keeps_its_exact_older_attachment_retry() {
         None,
     )
     .unwrap();
+    // The registration follows the store's administration head, which a
+    // Fresh V3 store's catalog origin already occupies.
     let record = Record::new(
-        AdministrationSequence::first(),
+        before
+            .tail()
+            .frontier()
+            .administration()
+            .map_or(AdministrationSequence::first(), |head| {
+                head.checked_next().unwrap()
+            }),
         Timestamp::new(1_700_000_000, 0).unwrap(),
         Action::RegisterFollower,
         Target::new(

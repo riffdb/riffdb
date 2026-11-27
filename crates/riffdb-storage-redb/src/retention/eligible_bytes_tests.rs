@@ -1,8 +1,42 @@
 // req: STO-030, STO-031, END-007, END-008
 use super::*;
 
+/// The frozen segment's first capsule, moved past a Fresh V3 store's audits.
 pub(super) fn capsule() -> riffdb_storage_api::StoredCommandCapsuleV1 {
-    segment().commands()[0].base().clone()
+    moved(segment().commands()[0].base())
+}
+
+/// `base` with its two service audits moved past the administration
+/// sequences a Fresh V3 store's catalog origin and fixture rows occupy, so
+/// they never collide with an unrelated audit row.
+pub(super) fn moved(
+    base: &riffdb_storage_api::StoredCommandCapsuleV1,
+) -> riffdb_storage_api::StoredCommandCapsuleV1 {
+    use riffdb_storage_api::StoredServiceAuditRecordV1 as Audit;
+    let moved = |audit: &Audit| {
+        Audit::from_stored_parts(
+            riffdb_types::AdministrationSequence::new(audit.administration_sequence().get() + 100)
+                .unwrap(),
+            audit.request_id(),
+            audit.timestamp(),
+            audit.operation(),
+            audit.phase(),
+            audit.principal().cloned(),
+            audit.ingress(),
+            audit.targets().clone(),
+            audit.approval_id().cloned(),
+            audit.link(),
+        )
+        .unwrap()
+    };
+    riffdb_storage_api::StoredCommandCapsuleV1::new(
+        base.outcome().clone(),
+        base.provenance().clone(),
+        base.commit().clone(),
+        moved(base.started_audit()),
+        moved(base.terminal_audit()),
+    )
+    .unwrap()
 }
 
 pub(super) fn segment() -> riffdb_storage_api::StoredCommandSegmentV1 {
