@@ -40808,6 +40808,10 @@ work_packages:
   - crates/riffdb-storage-redb/**
   - crates/riffdb-server/**
   - crates/riffdb-cli/**
+  - crates/riffdb-service/**
+  - crates/riffdb-api-grpc/**
+  - crates/riffdb-proto/**
+  - proto/**
   - tests/**
   - fixtures/**
   - docs/**
