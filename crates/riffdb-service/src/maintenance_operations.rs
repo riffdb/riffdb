@@ -934,7 +934,21 @@ fn start_port_failure(
         OfflineMaintenanceStartPortError::Integrity => {
             service.maintenance_internal_failure(MaintenanceInternalDefect::LowerIntegrity)
         }
+        OfflineMaintenanceStartPortError::UnsupportedFormat(_) => unsupported_format_failure(),
     }
+}
+
+/// ADR-0404 / AFC-016: a start refused for another release's format is the
+/// caller's selection, never an integrity, storage or internal failure. The
+/// identities and remedy are recorded in the operation's terminal receipt.
+fn unsupported_format_failure() -> ServiceFailure {
+    PublicError::validation(riffdb_errors::ValidationIssues::one(
+        riffdb_errors::ValidationIssue::new(
+            riffdb_errors::ValidationCode::InvalidValue,
+            riffdb_errors::ValidationPath::root(),
+        ),
+    ))
+    .into()
 }
 
 fn observation_port_failure(
@@ -987,6 +1001,7 @@ fn restore_retry_port_failure(
         OfflineMaintenanceStartPortError::Integrity => {
             restore_retry_internal_failure(service, MaintenanceInternalDefect::LowerIntegrity)
         }
+        OfflineMaintenanceStartPortError::UnsupportedFormat(_) => unsupported_format_failure(),
     }
 }
 
@@ -1059,6 +1074,15 @@ mod tests {
     fn operation_id() -> OfflineMaintenanceOperationId {
         OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1, [2; 10])
             .expect("operation ID")
+    }
+
+    #[test]
+    // req: AFC-016
+    fn an_unsupported_format_start_is_a_validation_failure_never_integrity() {
+        let ServiceFailure::Public(error) = unsupported_format_failure() else {
+            panic!("a public failure");
+        };
+        assert_eq!(error.kind(), riffdb_errors::PublicErrorKind::Validation);
     }
 
     #[test]

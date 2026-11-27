@@ -219,6 +219,9 @@ fn render_fixture_inventory(
         "fixtures/compatibility/offline-maintenance-archive-accepted-receipt-v3.hex",
         "fixtures/compatibility/offline-maintenance-archive-selected-receipt-v3.hex",
         "fixtures/compatibility/offline-maintenance-archive-selected-receipt-v3-catalog-v3.hex",
+        // `ADR-0404`: the unsupported-format failure and its fixed payload.
+        "fixtures/compatibility/offline-maintenance-restore-unsupported-format-receipt-v1.hex",
+        "fixtures/compatibility/offline-maintenance-archive-unsupported-format-receipt-v3.hex",
         "fixtures/compatibility/offline-maintenance-scrub-receipt-v4.hex",
         "fixtures/compatibility/journal-frame-v2.hex",
         "fixtures/compatibility/journal-frame-v3.hex",

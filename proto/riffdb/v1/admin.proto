@@ -535,6 +535,28 @@ enum OfflineMaintenanceFailureClass {
   OFFLINE_MAINTENANCE_FAILURE_CLASS_VALIDATION_FAILED = 6;
   OFFLINE_MAINTENANCE_FAILURE_CLASS_RECEIPT_UNAVAILABLE = 7;
   OFFLINE_MAINTENANCE_FAILURE_CLASS_INTERNAL_FAILURE = 8;
+  // ADR-0404: a backup or archive written by another release's format,
+  // refused before anything was staged or replaced; format_refusal carries
+  // both identities and the remedy.
+  OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT = 9;
+}
+
+// ADR-0404: the only remedies of an unsupported-format refusal.
+enum OfflineMaintenanceFormatAction {
+  OFFLINE_MAINTENANCE_FORMAT_ACTION_UNSPECIFIED = 0;
+  OFFLINE_MAINTENANCE_FORMAT_ACTION_CREATE_NEW_DATABASE = 1;
+  OFFLINE_MAINTENANCE_FORMAT_ACTION_USE_NEWER_RELEASE = 2;
+}
+
+// ADR-0404: the retained and binary format identities (alpha-EPOCH.WRITER)
+// and the remedy of an unsupported-format refusal. It carries no path, name
+// or stored value.
+message OfflineMaintenanceFormatRefusal {
+  uint32 retained_epoch = 1;
+  uint32 retained_writer = 2;
+  uint32 binary_epoch = 3;
+  uint32 binary_writer = 4;
+  OfflineMaintenanceFormatAction action = 5;
 }
 
 message OfflineMaintenanceOperation {
@@ -545,6 +567,8 @@ message OfflineMaintenanceOperation {
   OfflineMaintenancePhase phase = 5;
   OfflineMaintenanceFailureClass failure = 6;
   ArchiveRestoreObservation archive_restore = 7;
+  // Set only with OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT.
+  OfflineMaintenanceFormatRefusal format_refusal = 8;
 }
 
 message CreateOfflineBackupRequest {

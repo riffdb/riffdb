@@ -177,7 +177,7 @@ pub(super) fn observation(
     OfflineMaintenanceOperationObservation::storage_scrub(
         receipt.operation_id(),
         map_phase(transition.receipt_phase()),
-        transition.failure().map(map_failure),
+        transition.failure().map(map_failure).transpose()?,
     )
     .map_err(|_| OfflineMaintenanceObservationPortError::Integrity)
 }

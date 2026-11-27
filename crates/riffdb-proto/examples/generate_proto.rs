@@ -5262,7 +5262,32 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
         "riffdb.v1.GetOfflineMaintenanceOperationResponse",
         &v1::GetOfflineMaintenanceOperationResponse {
             result: Some(
-                v1::get_offline_maintenance_operation_response::Result::Found(restore_operation),
+                v1::get_offline_maintenance_operation_response::Result::Found(
+                    restore_operation.clone(),
+                ),
+            ),
+        },
+    );
+    // ADR-0404: a restore refused for a backup a newer release wrote carries
+    // the unsupported-format class with both identities and its remedy.
+    let mut refused_operation = restore_operation;
+    refused_operation.failure = v1::OfflineMaintenanceFailureClass::UnsupportedFormat as i32;
+    refused_operation.format_refusal = Some(v1::OfflineMaintenanceFormatRefusal {
+        retained_epoch: 3,
+        retained_writer: 1,
+        binary_epoch: 2,
+        binary_writer: 4,
+        action: v1::OfflineMaintenanceFormatAction::UseNewerRelease as i32,
+    });
+    append_client_vector(
+        &mut output,
+        "AdminService.GetOfflineMaintenanceOperation",
+        "response",
+        "found-unsupported-format",
+        "riffdb.v1.GetOfflineMaintenanceOperationResponse",
+        &v1::GetOfflineMaintenanceOperationResponse {
+            result: Some(
+                v1::get_offline_maintenance_operation_response::Result::Found(refused_operation),
             ),
         },
     );

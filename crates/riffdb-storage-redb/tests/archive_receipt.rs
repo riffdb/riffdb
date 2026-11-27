@@ -543,3 +543,117 @@ fn admitted_archive_stage_cannot_be_discarded_by_pre_receipt_cleanup() {
         b"admitted archive candidate"
     );
 }
+
+fn format_identity(epoch: u32, writer: u32) -> DurableFormatIdentity {
+    DurableFormatIdentity::new(
+        AlphaFormatEpoch::new(epoch).unwrap(),
+        DurableFormatWriter::new(writer),
+    )
+}
+
+/// Rewrites one receipt file with the unsupported-format action byte changed
+/// and a recomputed checksum, so only the semantic check can refuse it.
+fn contradict_action(bytes: &[u8], refusal: &[u8; 18]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut body = bytes[..bytes.len() - 32].to_vec();
+    let at = body
+        .windows(refusal.len())
+        .position(|window| window == refusal)
+        .expect("the encoded refusal");
+    body[at + 17] ^= 0x03;
+    let checksum = Sha256::digest(&body);
+    body.extend_from_slice(&checksum);
+    body
+}
+
+#[test]
+// req: AFC-016
+fn unsupported_format_receipt_goldens_preserve_both_identities_and_the_remedy() {
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    // A restore refused for a backup a newer release wrote (receipt V1).
+    let root = Root::new();
+    let (mut store, _) = root.open();
+    let backup = BackupNameV1::new("before").unwrap();
+    let confirmation = OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget;
+    let id =
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1000, [12; 10]).unwrap();
+    let mut restore = OfflineMaintenanceReceiptV1::accepted(
+        id,
+        OfflineMaintenanceOperationKind::RestoreBackup,
+        backup.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::RestoreBackup,
+            &backup,
+            confirmation,
+        ),
+        confirmation,
+        OfflineMaintenanceAdmissionV1::new(
+            ActorId::new("operator").unwrap(),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(1000, [7; 10]).unwrap(),
+            None,
+        ),
+    )
+    .unwrap();
+    let newer = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+        retained: format_identity(3, 1),
+        binary: format_identity(2, 4),
+        action: FormatRemedy::UseNewerRelease,
+    };
+    store.create_or_read_receipt(&restore).unwrap();
+    restore
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(newer))
+        .unwrap();
+    store.replace_receipt(&restore).unwrap();
+    let path = root
+        .0
+        .join("backups/.maintenance/receipts")
+        .join(format!("{id}.receipt-v1"));
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(
+        hex(&bytes),
+        include_str!(
+            "../../../fixtures/compatibility/offline-maintenance-restore-unsupported-format-receipt-v1.hex"
+        )
+        .trim()
+    );
+    // The read decodes the file afresh: both identities and the remedy.
+    let read = store.read_receipt(id).unwrap().unwrap();
+    assert_eq!(read, restore);
+    assert_eq!(read.transitions().last().unwrap().failure(), Some(newer));
+    let mut refusal = [0; 18];
+    refusal[0] = UNSUPPORTED_FORMAT_FAILURE_TAG;
+    refusal[1..].copy_from_slice(&newer.unsupported_format_payload().unwrap());
+    fs::write(&path, contradict_action(&bytes, &refusal)).unwrap();
+    assert!(store.read_receipt(id).is_err());
+
+    // An archive restore refused for an archive an earlier release wrote.
+    let root = Root::new();
+    let (mut store, _) = root.open();
+    let mut archive = accepted(13);
+    let earlier = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+        retained: format_identity(2, 3),
+        binary: format_identity(2, 4),
+        action: FormatRemedy::CreateNewDatabase,
+    };
+    store.create_or_read_archive_receipt(&archive).unwrap();
+    archive
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(earlier))
+        .unwrap();
+    store.replace_archive_receipt(&archive).unwrap();
+    let path = root.receipt_path(archive.operation_id());
+    let bytes = fs::read(&path).unwrap();
+    assert_eq!(
+        hex(&bytes),
+        include_str!(
+            "../../../fixtures/compatibility/offline-maintenance-archive-unsupported-format-receipt-v3.hex"
+        )
+        .trim()
+    );
+    let id = archive.operation_id();
+    assert_eq!(store.read_archive_receipt(id).unwrap(), Some(archive));
+    refusal[1..].copy_from_slice(&earlier.unsupported_format_payload().unwrap());
+    fs::write(&path, contradict_action(&bytes, &refusal)).unwrap();
+    assert!(store.read_archive_receipt(id).is_err());
+}

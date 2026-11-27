@@ -314,6 +314,9 @@ const fn domain_failure_message(code: &str) -> &'static str {
             "capability identifier already exists with different parameters"
         }
         b"capability_not_found" => "capability was not found",
+        b"unsupported_format" => {
+            "another release's format wrote the backup or archive; nothing was staged or replaced"
+        }
         _ => "command failed with a domain error",
     }
 }
@@ -1181,7 +1184,7 @@ fn render_maintenance_start(
     let Some(operation) = MaintenanceOperationDto::new(status, operation) else {
         return rendering_failure(command);
     };
-    success(command, status, &operation)
+    operation.terminal(command, status)
 }
 
 pub(crate) fn render_maintenance_operation(
@@ -1200,7 +1203,7 @@ pub(crate) fn render_maintenance_operation(
             let Some(operation) = MaintenanceOperationDto::new("found", operation) else {
                 return rendering_failure(CommandIdentity::BackupOperation);
             };
-            success(CommandIdentity::BackupOperation, "found", &operation)
+            operation.terminal(CommandIdentity::BackupOperation, "found")
         }
         None => rendering_failure(CommandIdentity::BackupOperation),
     }
@@ -3076,6 +3079,65 @@ struct MaintenanceOperationDto<'a> {
     failure: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_restore: Option<ArchiveRestoreDto<'a>>,
+    /// ADR-0404: present exactly with the `unsupported_format` failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format_refusal: Option<FormatRefusalDto>,
+}
+
+/// The `RDB-FORMAT-0101` refusal of a restore whose backup or archive another
+/// release's format wrote (ADR-0404): both identities, the action and its fix
+/// token (ADR-0399, ADR-0401), and no path or stored value.
+#[derive(Serialize)]
+struct FormatRefusalDto {
+    code: &'static str,
+    reason: &'static str,
+    retained: String,
+    binary: String,
+    action: &'static str,
+    fix: &'static str,
+}
+
+impl FormatRefusalDto {
+    fn new(refusal: &v1::OfflineMaintenanceFormatRefusal) -> Option<Self> {
+        if refusal.retained_epoch == 0 || refusal.binary_epoch == 0 {
+            return None;
+        }
+        let retained = (refusal.retained_epoch, refusal.retained_writer);
+        let binary = (refusal.binary_epoch, refusal.binary_writer);
+        let (action, fix) =
+            match v1::OfflineMaintenanceFormatAction::try_from(refusal.action).ok()? {
+                v1::OfflineMaintenanceFormatAction::UseNewerRelease if retained > binary => (
+                    "use_newer_release",
+                    "run_the_newer_release_that_wrote_this_database",
+                ),
+                v1::OfflineMaintenanceFormatAction::CreateNewDatabase if retained < binary => (
+                    "create_new_database",
+                    "create_a_new_database_with_this_release",
+                ),
+                _ => return None,
+            };
+        Some(Self {
+            code: "RDB-FORMAT-0101",
+            reason: "unsupported_format",
+            retained: format!("alpha-{}.{}", retained.0, retained.1),
+            binary: format!("alpha-{}.{}", binary.0, binary.1),
+            action,
+            fix,
+        })
+    }
+
+    fn human_line(&self, command: CommandIdentity) -> String {
+        format!(
+            "{}: {} {}: retained={} binary={} action={} fix={}",
+            command.as_str(),
+            self.code,
+            self.reason,
+            self.retained,
+            self.binary,
+            self.action,
+            self.fix
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -3306,6 +3368,17 @@ impl<'a> MaintenanceOperationDto<'a> {
             v1::OfflineMaintenanceFailureClass::ValidationFailed => Some("validation_failed"),
             v1::OfflineMaintenanceFailureClass::ReceiptUnavailable => Some("receipt_unavailable"),
             v1::OfflineMaintenanceFailureClass::InternalFailure => Some("internal_failure"),
+            v1::OfflineMaintenanceFailureClass::UnsupportedFormat => Some("unsupported_format"),
+        };
+        // ADR-0404: the refusal detail accompanies exactly its failure class,
+        // on a restore, and must be self-consistent to be rendered at all.
+        let format_refusal = match &operation.format_refusal {
+            None if failure == Some("unsupported_format") => return None,
+            None => None,
+            Some(_) if failure != Some("unsupported_format") || kind != "restore_backup" => {
+                return None;
+            }
+            Some(refusal) => Some(FormatRefusalDto::new(refusal)?),
         };
         if operation.input_hash.len() != 32
             || (phase == "failed_closed") != failure.is_some()
@@ -3322,7 +3395,32 @@ impl<'a> MaintenanceOperationDto<'a> {
             phase,
             failure,
             archive_restore: operation.archive_restore.as_ref().map(ArchiveRestoreDto),
+            format_refusal,
         })
+    }
+
+    /// The terminal for this operation: an unsupported-format refusal is the
+    /// `RDB-FORMAT-0101` domain failure with exit code 1 (ADR-0404); every
+    /// other observation is a success.
+    fn terminal(self, command: CommandIdentity, status: &str) -> Terminal {
+        let Some(refusal) = &self.format_refusal else {
+            return success(command, status, &self);
+        };
+        let human = refusal.human_line(command);
+        let code = "unsupported_format";
+        Terminal::new(
+            command,
+            false,
+            &DomainError {
+                kind: "domain",
+                code,
+                message: domain_failure_message(code),
+                details: &self,
+            },
+            human,
+            true,
+            1,
+        )
     }
 }
 
@@ -3813,6 +3911,104 @@ mod tests {
     }
 
     #[test]
+    // req: AFC-016, AFC-009
+    fn an_unsupported_format_restore_renders_rdb_format_0101_with_exit_one() {
+        let operation =
+            |retained: (u32, u32), action, refusal: bool| v1::OfflineMaintenanceOperation {
+                operation_id: parse_uuid("018f2f85-3c20-7a31-8f11-112233445566")
+                    .unwrap()
+                    .to_vec(),
+                kind: v1::OfflineMaintenanceOperationKind::RestoreBackup as i32,
+                backup_name: "baseline".into(),
+                input_hash: vec![1; 32],
+                phase: v1::OfflineMaintenancePhase::FailedClosed as i32,
+                failure: v1::OfflineMaintenanceFailureClass::UnsupportedFormat as i32,
+                archive_restore: None,
+                format_refusal: refusal.then_some(v1::OfflineMaintenanceFormatRefusal {
+                    retained_epoch: retained.0,
+                    retained_writer: retained.1,
+                    binary_epoch: 2,
+                    binary_writer: 4,
+                    action: action as i32,
+                }),
+            };
+        let found = |operation| {
+            render_maintenance_operation(&v1::GetOfflineMaintenanceOperationResponse {
+                result: Some(
+                    v1::get_offline_maintenance_operation_response::Result::Found(operation),
+                ),
+            })
+        };
+        for (retained, action, action_text, fix) in [
+            (
+                (3, 1),
+                v1::OfflineMaintenanceFormatAction::UseNewerRelease,
+                "use_newer_release",
+                "run_the_newer_release_that_wrote_this_database",
+            ),
+            (
+                (2, 3),
+                v1::OfflineMaintenanceFormatAction::CreateNewDatabase,
+                "create_new_database",
+                "create_a_new_database_with_this_release",
+            ),
+        ] {
+            let terminal = found(operation(retained, action, true));
+            assert_eq!(terminal.exit, 1);
+            assert!(terminal.failed);
+            assert_eq!(
+                terminal.human.as_deref().unwrap(),
+                format!(
+                    "backup.operation: RDB-FORMAT-0101 unsupported_format: retained=alpha-{}.{} binary=alpha-2.4 action={action_text} fix={fix}",
+                    retained.0, retained.1
+                )
+            );
+            let value: JsonValue = serde_json::from_slice(terminal.json_bytes().unwrap()).unwrap();
+            assert_eq!(value["ok"], false);
+            assert_eq!(value["error"]["type"], "domain");
+            assert_eq!(value["error"]["code"], "unsupported_format");
+            let details = &value["error"]["details"];
+            assert_eq!(details["failure"], "unsupported_format");
+            assert_eq!(details["format_refusal"]["code"], "RDB-FORMAT-0101");
+            assert_eq!(details["format_refusal"]["action"], action_text);
+            assert_eq!(details["format_refusal"]["fix"], fix);
+            assert_eq!(details["format_refusal"]["binary"], "alpha-2.4");
+            // A terminal start of the same operation renders the same refusal.
+            let start = render_restore_maintenance_start(&v1::RestoreOfflineBackupResponse {
+                disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
+                operation: Some(operation(retained, action, true)),
+            });
+            assert_eq!(start.exit, 1);
+        }
+        // The class without its detail, a contradictory remedy, or equal
+        // identities never render as a success or a guessed refusal.
+        for operation in [
+            operation(
+                (3, 1),
+                v1::OfflineMaintenanceFormatAction::UseNewerRelease,
+                false,
+            ),
+            operation(
+                (3, 1),
+                v1::OfflineMaintenanceFormatAction::CreateNewDatabase,
+                true,
+            ),
+            operation(
+                (2, 4),
+                v1::OfflineMaintenanceFormatAction::CreateNewDatabase,
+                true,
+            ),
+            operation(
+                (3, 1),
+                v1::OfflineMaintenanceFormatAction::Unspecified,
+                true,
+            ),
+        ] {
+            assert!(found(operation).json_bytes().is_none());
+        }
+    }
+
+    #[test]
     // req: REC-008
     fn storage_scrub_output_has_no_backup_name_and_refuses_one() {
         let operation = |backup_name: &str| v1::OfflineMaintenanceOperation {
@@ -3825,6 +4021,7 @@ mod tests {
             phase: v1::OfflineMaintenancePhase::FailedClosed as i32,
             failure: v1::OfflineMaintenanceFailureClass::ValidationFailed as i32,
             archive_restore: None,
+            format_refusal: None,
         };
         let terminal =
             render_storage_scrub_maintenance_start(&v1::StartOfflineStorageScrubResponse {
@@ -3878,6 +4075,7 @@ mod tests {
                     administration: Some(frontier(2)),
                 }),
             }),
+            format_refusal: None,
         };
         let response = v1::RestoreArchivedBackupResponse {
             disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
@@ -4735,6 +4933,7 @@ mod tests {
             phase: phase as i32,
             failure: failure as i32,
             archive_restore: None,
+            format_refusal: None,
         }
     }
 

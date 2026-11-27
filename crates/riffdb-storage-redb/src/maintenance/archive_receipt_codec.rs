@@ -63,7 +63,7 @@ pub(in crate::maintenance) fn encode_archive_receipt(
     out.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for t in receipt.transitions() {
         out.u8(t.receipt_phase().tag())?;
-        out.u8(t.failure().map_or(0, |f| f.tag()))?;
+        out.failure(t.failure(), true)?;
     }
     let mut bytes = out.finish();
     let digest = Sha256::digest(&bytes);
@@ -175,9 +175,7 @@ pub(in crate::maintenance) fn decode_archive_receipt(
         let phase = OfflineMaintenanceReceiptPhaseV1::from_tag(input.u8()?).ok_or_else(corrupt)?;
         let failure = input.u8()?;
         let transition = if phase == OfflineMaintenanceReceiptPhaseV1::FailedClosed {
-            OfflineMaintenanceReceiptTransitionV1::failed(
-                OfflineMaintenanceReceiptFailureV1::from_tag(failure).ok_or_else(corrupt)?,
-            )
+            OfflineMaintenanceReceiptTransitionV1::failed(input.failure(failure, true)?)
         } else {
             if failure != 0 {
                 return Err(corrupt());

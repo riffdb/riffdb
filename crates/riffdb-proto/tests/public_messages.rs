@@ -2320,6 +2320,7 @@ fn storage_scrub_health_member_is_closed_and_incident_only_when_failed() {
 }
 
 #[test]
+// req: AFC-016
 fn offline_maintenance_identity_phase_and_exchange_are_closed() {
     let name = BackupNameV1::new("before-upgrade").expect("name");
     let operation = v1::OfflineMaintenanceOperation {
@@ -2336,6 +2337,7 @@ fn offline_maintenance_identity_phase_and_exchange_are_closed() {
         phase: v1::OfflineMaintenancePhase::Accepted as i32,
         failure: v1::OfflineMaintenanceFailureClass::Unspecified as i32,
         archive_restore: None,
+        format_refusal: None,
     };
     let request = v1::CreateOfflineBackupRequest {
         request_id: uuid_v7(),
@@ -2395,15 +2397,17 @@ fn offline_maintenance_identity_phase_and_exchange_are_closed() {
         phase: v1::OfflineMaintenancePhase::Succeeded as i32,
         failure: v1::OfflineMaintenanceFailureClass::Unspecified as i32,
         archive_restore: None,
+        format_refusal: None,
     };
     validate_restore_offline_backup_exchange(
         &restore_request,
         &v1::RestoreOfflineBackupResponse {
             disposition: v1::OfflineMaintenanceStartDisposition::Terminal as i32,
-            operation: Some(restore_operation),
+            operation: Some(restore_operation.clone()),
         },
     )
     .expect("exact restore exchange");
+    assert_format_refusal_is_closed(&restore_operation);
 
     let poll_request = v1::GetOfflineMaintenanceOperationRequest {
         request_id: uuid_v7(),
@@ -2429,6 +2433,73 @@ fn offline_maintenance_identity_phase_and_exchange_are_closed() {
                 ),
             },
         ),
+        Err(PublicWireError::InconsistentFields)
+    );
+}
+
+// ADR-0404: the unsupported-format detail travels exactly with its class, on
+// a restore, with two nonzero differing identities and the remedy they imply.
+fn assert_format_refusal_is_closed(restore: &v1::OfflineMaintenanceOperation) {
+    let refused = |refusal: Option<v1::OfflineMaintenanceFormatRefusal>| {
+        let mut operation = restore.clone();
+        operation.phase = v1::OfflineMaintenancePhase::FailedClosed as i32;
+        operation.failure = v1::OfflineMaintenanceFailureClass::UnsupportedFormat as i32;
+        operation.format_refusal = refusal;
+        validate_public_message(&v1::GetOfflineMaintenanceOperationResponse {
+            result: Some(v1::get_offline_maintenance_operation_response::Result::Found(operation)),
+        })
+    };
+    let refusal = |retained: (u32, u32), action: v1::OfflineMaintenanceFormatAction| {
+        Some(v1::OfflineMaintenanceFormatRefusal {
+            retained_epoch: retained.0,
+            retained_writer: retained.1,
+            binary_epoch: 2,
+            binary_writer: 4,
+            action: action as i32,
+        })
+    };
+    use v1::OfflineMaintenanceFormatAction::{CreateNewDatabase, Unspecified, UseNewerRelease};
+    assert_eq!(refused(refusal((3, 1), UseNewerRelease)), Ok(()));
+    assert_eq!(refused(refusal((2, 3), CreateNewDatabase)), Ok(()));
+    assert_eq!(refused(refusal((1, 9), CreateNewDatabase)), Ok(()));
+    assert_eq!(refused(None), Err(PublicWireError::MissingRequiredField));
+    assert_eq!(
+        refused(refusal((3, 1), CreateNewDatabase)),
+        Err(PublicWireError::InconsistentFields)
+    );
+    assert_eq!(
+        refused(refusal((2, 4), CreateNewDatabase)),
+        Err(PublicWireError::InconsistentFields)
+    );
+    assert_eq!(
+        refused(refusal((0, 4), CreateNewDatabase)),
+        Err(PublicWireError::InvalidIdentity)
+    );
+    assert_eq!(
+        refused(refusal((3, 1), Unspecified)),
+        Err(PublicWireError::InvalidEnum)
+    );
+    // The detail never rides on another class or a non-restore operation.
+    let mut other_class = restore.clone();
+    other_class.phase = v1::OfflineMaintenancePhase::FailedClosed as i32;
+    other_class.failure = v1::OfflineMaintenanceFailureClass::ArtifactInvalid as i32;
+    other_class.format_refusal = refusal((3, 1), UseNewerRelease);
+    assert_eq!(
+        validate_public_message(&v1::GetOfflineMaintenanceOperationResponse {
+            result: Some(
+                v1::get_offline_maintenance_operation_response::Result::Found(other_class.clone(),)
+            ),
+        }),
+        Err(PublicWireError::InconsistentFields)
+    );
+    other_class.failure = v1::OfflineMaintenanceFailureClass::UnsupportedFormat as i32;
+    other_class.kind = v1::OfflineMaintenanceOperationKind::CreateBackup as i32;
+    assert_eq!(
+        validate_public_message(&v1::GetOfflineMaintenanceOperationResponse {
+            result: Some(
+                v1::get_offline_maintenance_operation_response::Result::Found(other_class,)
+            ),
+        }),
         Err(PublicWireError::InconsistentFields)
     );
 }

@@ -4176,6 +4176,17 @@ fn validate_offline_maintenance_operation(
     {
         return Err(PublicWireError::InconsistentFields);
     }
+    // ADR-0404: the refusal detail is present exactly with its failure class,
+    // only on a restore.
+    let unsupported = failure == v1::OfflineMaintenanceFailureClass::UnsupportedFormat;
+    match &operation.format_refusal {
+        None if unsupported => return Err(PublicWireError::MissingRequiredField),
+        None => {}
+        Some(_) if !unsupported || kind != v1::OfflineMaintenanceOperationKind::RestoreBackup => {
+            return Err(PublicWireError::InconsistentFields);
+        }
+        Some(refusal) => validate_offline_maintenance_format_refusal(refusal)?,
+    }
     if let Some(archive) = &operation.archive_restore {
         if operation.kind != v1::OfflineMaintenanceOperationKind::RestoreBackup as i32 {
             return Err(PublicWireError::InconsistentFields);
@@ -4195,6 +4206,32 @@ fn validate_offline_maintenance_operation(
                 return Err(PublicWireError::InconsistentFields);
             }
         }
+    }
+    Ok(())
+}
+
+/// ADR-0404: two nonzero-epoch identities that differ, and the one action
+/// they imply (a newer retained identity names the newer release).
+fn validate_offline_maintenance_format_refusal(
+    refusal: &v1::OfflineMaintenanceFormatRefusal,
+) -> Result<(), PublicWireError> {
+    if refusal.retained_epoch == 0 || refusal.binary_epoch == 0 {
+        return Err(PublicWireError::InvalidIdentity);
+    }
+    let retained = (refusal.retained_epoch, refusal.retained_writer);
+    let binary = (refusal.binary_epoch, refusal.binary_writer);
+    let implied = if retained > binary {
+        v1::OfflineMaintenanceFormatAction::UseNewerRelease
+    } else {
+        v1::OfflineMaintenanceFormatAction::CreateNewDatabase
+    };
+    let action = v1::OfflineMaintenanceFormatAction::try_from(refusal.action)
+        .map_err(|_| PublicWireError::InvalidEnum)?;
+    if action == v1::OfflineMaintenanceFormatAction::Unspecified {
+        return Err(PublicWireError::InvalidEnum);
+    }
+    if retained == binary || action != implied {
+        return Err(PublicWireError::InconsistentFields);
     }
     Ok(())
 }

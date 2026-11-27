@@ -3019,6 +3019,9 @@ pub enum OfflineMaintenanceStartPortError {
     OutcomeUnknown,
     /// Receipt-derived state violated a checked semantic invariant.
     Integrity,
+    /// The selected backup or archive was written by another release's
+    /// format and refused before anything was staged or replaced (ADR-0404).
+    UnsupportedFormat(crate::OfflineMaintenanceFormatRefusal),
 }
 
 /// Closed failure while reading one maintenance observation.

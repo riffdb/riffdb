@@ -2818,7 +2818,7 @@ fn receipt_observation(
         receipt.backup_name().clone(),
         receipt.input_hash(),
         map_phase(transition.receipt_phase()),
-        transition.failure().map(map_failure),
+        transition.failure().map(map_failure).transpose()?,
     )
     .map_err(|_| OfflineMaintenanceObservationPortError::Integrity)
 }
@@ -2837,7 +2837,7 @@ fn retire_receipt_observation(
         receipt.backup_name().clone(),
         receipt.input_hash(),
         map_phase(transition.receipt_phase()),
-        transition.failure().map(map_failure),
+        transition.failure().map(map_failure).transpose()?,
     )
     .map_err(|_| OfflineMaintenanceObservationPortError::Integrity)
 }
@@ -2862,10 +2862,10 @@ const fn map_phase(phase: OfflineMaintenanceReceiptPhaseV1) -> OfflineMaintenanc
     }
 }
 
-const fn map_failure(
+fn map_failure(
     failure: OfflineMaintenanceReceiptFailureV1,
-) -> OfflineMaintenanceObservationFailure {
-    match failure {
+) -> Result<OfflineMaintenanceObservationFailure, OfflineMaintenanceObservationPortError> {
+    Ok(match failure {
         OfflineMaintenanceReceiptFailureV1::QuiescenceFailed => {
             OfflineMaintenanceObservationFailure::QuiescenceFailed
         }
@@ -2890,7 +2890,47 @@ const fn map_failure(
         OfflineMaintenanceReceiptFailureV1::InternalFailure => {
             OfflineMaintenanceObservationFailure::InternalFailure
         }
-    }
+        OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+            retained,
+            binary,
+            action,
+        } => OfflineMaintenanceObservationFailure::UnsupportedFormat(format_refusal(
+            retained, binary, action,
+        )?),
+    })
+}
+
+/// The API-neutral view of a recorded unsupported-format refusal (ADR-0404):
+/// both identities and the remedy, checked again on the way out.
+fn format_refusal(
+    retained: riffdb_storage_api::DurableFormatIdentity,
+    binary: riffdb_storage_api::DurableFormatIdentity,
+    action: riffdb_storage_api::FormatRemedy,
+) -> Result<riffdb_service::OfflineMaintenanceFormatRefusal, OfflineMaintenanceObservationPortError>
+{
+    let identity = |identity: riffdb_storage_api::DurableFormatIdentity| {
+        std::num::NonZeroU32::new(identity.epoch().get())
+            .map(|epoch| {
+                riffdb_service::OfflineMaintenanceFormatIdentity::new(
+                    epoch,
+                    identity.writer().get(),
+                )
+            })
+            .ok_or(OfflineMaintenanceObservationPortError::Integrity)
+    };
+    riffdb_service::OfflineMaintenanceFormatRefusal::new(
+        identity(retained)?,
+        identity(binary)?,
+        match action {
+            riffdb_storage_api::FormatRemedy::CreateNewDatabase => {
+                riffdb_service::OfflineMaintenanceFormatAction::CreateNewDatabase
+            }
+            riffdb_storage_api::FormatRemedy::UseNewerRelease => {
+                riffdb_service::OfflineMaintenanceFormatAction::UseNewerRelease
+            }
+        },
+    )
+    .map_err(|_| OfflineMaintenanceObservationPortError::Integrity)
 }
 
 fn lock_start_storage(
@@ -2913,11 +2953,27 @@ fn lock_start_storage(
     }
 }
 
+/// ADR-0404: a storage refusal that decided from a decoded identity of another
+/// release is the typed unsupported-format refusal, never an integrity
+/// failure, and leaves the lifecycle as it was.
+fn start_format_refusal(error: &StorageError) -> Option<OfflineMaintenanceStartPortError> {
+    let refusal = error.format_refusal()?;
+    Some(
+        format_refusal(refusal.current(), refusal.binary(), refusal.remedy()).map_or(
+            OfflineMaintenanceStartPortError::Integrity,
+            OfflineMaintenanceStartPortError::UnsupportedFormat,
+        ),
+    )
+}
+
 fn map_start_read_error(
     controller: &MaintenanceController,
     operation_id: OfflineMaintenanceOperationId,
     error: StorageError,
 ) -> OfflineMaintenanceStartPortError {
+    if let Some(refusal) = start_format_refusal(&error) {
+        return refusal;
+    }
     match error.kind() {
         StorageErrorKind::Unavailable | StorageErrorKind::CommitStatusUnknown => {
             OfflineMaintenanceStartPortError::Unavailable
@@ -2940,6 +2996,9 @@ fn map_receipt_create_error(
     operation_id: OfflineMaintenanceOperationId,
     error: StorageError,
 ) -> OfflineMaintenanceStartPortError {
+    if let Some(refusal) = start_format_refusal(&error) {
+        return refusal;
+    }
     match error.kind() {
         StorageErrorKind::Unavailable => OfflineMaintenanceStartPortError::Unavailable,
         StorageErrorKind::CommitStatusUnknown => {
@@ -3148,8 +3207,48 @@ mod tests {
             ),
         ];
         for (durable, public) in cases {
-            assert_eq!(map_failure(durable), public);
+            assert_eq!(map_failure(durable), Ok(public));
         }
+        // ADR-0404: the refusal keeps both identities and its remedy.
+        let identity = |epoch, writer| {
+            riffdb_storage_api::DurableFormatIdentity::new(
+                riffdb_storage_api::AlphaFormatEpoch::new(epoch).expect("epoch"),
+                riffdb_storage_api::DurableFormatWriter::new(writer),
+            )
+        };
+        let public = |epoch| {
+            riffdb_service::OfflineMaintenanceFormatIdentity::new(
+                std::num::NonZeroU32::new(epoch).expect("epoch"),
+                if epoch == 3 { 1 } else { 4 },
+            )
+        };
+        assert_eq!(
+            map_failure(OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+                retained: identity(3, 1),
+                binary: identity(2, 4),
+                action: riffdb_storage_api::FormatRemedy::UseNewerRelease,
+            }),
+            Ok(OfflineMaintenanceObservationFailure::UnsupportedFormat(
+                riffdb_service::OfflineMaintenanceFormatRefusal::new(
+                    public(3),
+                    public(2),
+                    riffdb_service::OfflineMaintenanceFormatAction::UseNewerRelease,
+                )
+                .expect("consistent refusal")
+            ))
+        );
+        // Only a restore records the refusal; any other operation keeps the
+        // class it always had.
+        assert_eq!(
+            crate::maintenance_driver::outside_restore(
+                OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+                    retained: identity(3, 1),
+                    binary: identity(2, 4),
+                    action: riffdb_storage_api::FormatRemedy::UseNewerRelease,
+                }
+            ),
+            OfflineMaintenanceReceiptFailureV1::ArtifactInvalid
+        );
     }
 
     #[test]

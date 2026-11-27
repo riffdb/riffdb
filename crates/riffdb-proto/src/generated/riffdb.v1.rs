@@ -539,6 +539,19 @@ pub struct ListPendingOutboxDeliveriesResponse {
     #[prost(message, optional, tag = "1")]
     pub page: ::core::option::Option<OutboxDeliveryPage>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OfflineMaintenanceFormatRefusal {
+    #[prost(uint32, tag = "1")]
+    pub retained_epoch: u32,
+    #[prost(uint32, tag = "2")]
+    pub retained_writer: u32,
+    #[prost(uint32, tag = "3")]
+    pub binary_epoch: u32,
+    #[prost(uint32, tag = "4")]
+    pub binary_writer: u32,
+    #[prost(enumeration = "OfflineMaintenanceFormatAction", tag = "5")]
+    pub action: i32,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OfflineMaintenanceOperation {
     #[prost(bytes = "vec", tag = "1")]
@@ -555,6 +568,8 @@ pub struct OfflineMaintenanceOperation {
     pub failure: i32,
     #[prost(message, optional, tag = "7")]
     pub archive_restore: ::core::option::Option<ArchiveRestoreObservation>,
+    #[prost(message, optional, tag = "8")]
+    pub format_refusal: ::core::option::Option<OfflineMaintenanceFormatRefusal>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CreateOfflineBackupRequest {
@@ -2105,6 +2120,7 @@ pub enum OfflineMaintenanceFailureClass {
     ValidationFailed = 6,
     ReceiptUnavailable = 7,
     InternalFailure = 8,
+    UnsupportedFormat = 9,
 }
 impl OfflineMaintenanceFailureClass {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2134,6 +2150,9 @@ impl OfflineMaintenanceFailureClass {
                 "OFFLINE_MAINTENANCE_FAILURE_CLASS_RECEIPT_UNAVAILABLE"
             }
             Self::InternalFailure => "OFFLINE_MAINTENANCE_FAILURE_CLASS_INTERNAL_FAILURE",
+            Self::UnsupportedFormat => {
+                "OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT"
+            }
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2163,6 +2182,46 @@ impl OfflineMaintenanceFailureClass {
             }
             "OFFLINE_MAINTENANCE_FAILURE_CLASS_INTERNAL_FAILURE" => {
                 Some(Self::InternalFailure)
+            }
+            "OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT" => {
+                Some(Self::UnsupportedFormat)
+            }
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OfflineMaintenanceFormatAction {
+    Unspecified = 0,
+    CreateNewDatabase = 1,
+    UseNewerRelease = 2,
+}
+impl OfflineMaintenanceFormatAction {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "OFFLINE_MAINTENANCE_FORMAT_ACTION_UNSPECIFIED",
+            Self::CreateNewDatabase => {
+                "OFFLINE_MAINTENANCE_FORMAT_ACTION_CREATE_NEW_DATABASE"
+            }
+            Self::UseNewerRelease => {
+                "OFFLINE_MAINTENANCE_FORMAT_ACTION_USE_NEWER_RELEASE"
+            }
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "OFFLINE_MAINTENANCE_FORMAT_ACTION_UNSPECIFIED" => Some(Self::Unspecified),
+            "OFFLINE_MAINTENANCE_FORMAT_ACTION_CREATE_NEW_DATABASE" => {
+                Some(Self::CreateNewDatabase)
+            }
+            "OFFLINE_MAINTENANCE_FORMAT_ACTION_USE_NEWER_RELEASE" => {
+                Some(Self::UseNewerRelease)
             }
             _ => None,
         }

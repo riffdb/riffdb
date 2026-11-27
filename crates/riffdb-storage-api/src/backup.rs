@@ -18,8 +18,8 @@ use riffdb_types::{
 };
 
 use crate::{
-    ActiveCatalogPointerV1, CompatibilityFixtureDigest, DurableFormatIdentity, StorageError,
-    StorageFormatVersion, StorageValueError, current_durable_format_manifest,
+    ActiveCatalogPointerV1, CompatibilityFixtureDigest, DurableFormatIdentity, FormatRemedy,
+    StorageError, StorageFormatVersion, StorageValueError, current_durable_format_manifest,
 };
 
 /// Maximum bytes in one build-metadata scalar.
@@ -217,9 +217,40 @@ pub enum OfflineMaintenanceReceiptFailureV1 {
     ReceiptUnavailable,
     /// A closed internal failure prevented safe continuation.
     InternalFailure,
+    /// The backup or archive carries a decoded format identity of another
+    /// release, refused before anything was staged or replaced (`ADR-0404`).
+    /// It carries both identities and the remedy, and no path or stored value.
+    UnsupportedFormat {
+        /// The decoded identity the backup or archive retains.
+        retained: DurableFormatIdentity,
+        /// This binary's identity when the refusal was recorded.
+        binary: DurableFormatIdentity,
+        /// The only remedy: a newer identity names the newer release
+        /// (`ADR-0401`), any other a new database (`ADR-0399`).
+        action: FormatRemedy,
+    },
 }
 
+/// The receipt encoding tag of
+/// [`OfflineMaintenanceReceiptFailureV1::UnsupportedFormat`], followed by its
+/// fixed [`UNSUPPORTED_FORMAT_FAILURE_PAYLOAD_BYTES`] payload (`ADR-0404`).
+pub const UNSUPPORTED_FORMAT_FAILURE_TAG: u8 = 0x09;
+/// The fixed payload of an unsupported-format failure: the retained epoch and
+/// writer, the binary epoch and writer (each big-endian `u32`), and the
+/// action tag (`0x01` create a new database, `0x02` use the newer release).
+pub const UNSUPPORTED_FORMAT_FAILURE_PAYLOAD_BYTES: usize = 17;
+
 impl OfflineMaintenanceReceiptFailureV1 {
+    /// The unsupported-format failure of one decoded format refusal.
+    #[must_use]
+    pub const fn unsupported_format(refusal: crate::DurableFormatPreflightError) -> Self {
+        Self::UnsupportedFormat {
+            retained: refusal.current(),
+            binary: refusal.binary(),
+            action: refusal.remedy(),
+        }
+    }
+
     /// Returns the stable receipt-v1 encoding tag.
     #[must_use]
     pub const fn tag(self) -> u8 {
@@ -232,10 +263,80 @@ impl OfflineMaintenanceReceiptFailureV1 {
             Self::ValidationFailed => 0x06,
             Self::ReceiptUnavailable => 0x07,
             Self::InternalFailure => 0x08,
+            Self::UnsupportedFormat { .. } => UNSUPPORTED_FORMAT_FAILURE_TAG,
         }
     }
 
-    /// Decodes one receipt-v1 tag, rejecting zero and unknown values.
+    /// The fixed payload following [`UNSUPPORTED_FORMAT_FAILURE_TAG`], or
+    /// `None` for every failure that is its tag alone.
+    #[must_use]
+    pub fn unsupported_format_payload(
+        self,
+    ) -> Option<[u8; UNSUPPORTED_FORMAT_FAILURE_PAYLOAD_BYTES]> {
+        let Self::UnsupportedFormat {
+            retained,
+            binary,
+            action,
+        } = self
+        else {
+            return None;
+        };
+        let mut payload = [0; UNSUPPORTED_FORMAT_FAILURE_PAYLOAD_BYTES];
+        payload[0..4].copy_from_slice(&retained.epoch().get().to_be_bytes());
+        payload[4..8].copy_from_slice(&retained.writer().get().to_be_bytes());
+        payload[8..12].copy_from_slice(&binary.epoch().get().to_be_bytes());
+        payload[12..16].copy_from_slice(&binary.writer().get().to_be_bytes());
+        payload[16] = match action {
+            FormatRemedy::CreateNewDatabase => 0x01,
+            FormatRemedy::UseNewerRelease => 0x02,
+        };
+        Some(payload)
+    }
+
+    /// Decodes an unsupported-format payload. A zero epoch, equal identities,
+    /// an unknown action tag, or an action other than the one the two
+    /// identities imply is refused, so a decoded receipt never names a remedy
+    /// its identities contradict.
+    #[must_use]
+    pub fn from_unsupported_format_payload(
+        payload: [u8; UNSUPPORTED_FORMAT_FAILURE_PAYLOAD_BYTES],
+    ) -> Option<Self> {
+        let word = |offset: usize| {
+            u32::from_be_bytes([
+                payload[offset],
+                payload[offset + 1],
+                payload[offset + 2],
+                payload[offset + 3],
+            ])
+        };
+        let retained = DurableFormatIdentity::new(
+            crate::AlphaFormatEpoch::new(word(0))?,
+            crate::DurableFormatWriter::new(word(4)),
+        );
+        let binary = DurableFormatIdentity::new(
+            crate::AlphaFormatEpoch::new(word(8))?,
+            crate::DurableFormatWriter::new(word(12)),
+        );
+        let action = match payload[16] {
+            0x01 => FormatRemedy::CreateNewDatabase,
+            0x02 => FormatRemedy::UseNewerRelease,
+            _ => return None,
+        };
+        let implied = if retained.is_newer_than(binary) {
+            FormatRemedy::UseNewerRelease
+        } else {
+            FormatRemedy::CreateNewDatabase
+        };
+        (retained != binary && action == implied).then_some(Self::UnsupportedFormat {
+            retained,
+            binary,
+            action,
+        })
+    }
+
+    /// Decodes one receipt-v1 tag, rejecting zero and unknown values. The
+    /// unsupported-format tag carries a payload and is decoded only by
+    /// [`Self::from_unsupported_format_payload`].
     #[must_use]
     pub const fn from_tag(tag: u8) -> Option<Self> {
         match tag {
@@ -2270,6 +2371,64 @@ fn checked_backup_sum(parts: impl IntoIterator<Item = usize>) -> Result<usize, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn format_identity(epoch: u32, writer: u32) -> DurableFormatIdentity {
+        DurableFormatIdentity::new(
+            crate::AlphaFormatEpoch::new(epoch).expect("nonzero epoch"),
+            crate::DurableFormatWriter::new(writer),
+        )
+    }
+
+    #[test]
+    // req: AFC-016
+    fn unsupported_format_payload_round_trips_and_refuses_contradictions() {
+        for (retained, action) in [
+            (format_identity(3, 1), FormatRemedy::UseNewerRelease),
+            (format_identity(2, 5), FormatRemedy::UseNewerRelease),
+            (format_identity(2, 3), FormatRemedy::CreateNewDatabase),
+            (format_identity(1, 9), FormatRemedy::CreateNewDatabase),
+        ] {
+            let failure = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+                retained,
+                binary: format_identity(2, 4),
+                action,
+            };
+            assert_eq!(failure.tag(), UNSUPPORTED_FORMAT_FAILURE_TAG);
+            let payload = failure.unsupported_format_payload().expect("payload");
+            assert_eq!(
+                OfflineMaintenanceReceiptFailureV1::from_unsupported_format_payload(payload),
+                Some(failure)
+            );
+        }
+        // The tag alone never decodes: it requires its payload.
+        assert_eq!(
+            OfflineMaintenanceReceiptFailureV1::from_tag(UNSUPPORTED_FORMAT_FAILURE_TAG),
+            None
+        );
+        assert_eq!(
+            OfflineMaintenanceReceiptFailureV1::ArtifactInvalid.unsupported_format_payload(),
+            None
+        );
+        let encoded = |retained: (u32, u32), binary: (u32, u32), action: u8| {
+            let mut payload = [0; UNSUPPORTED_FORMAT_FAILURE_PAYLOAD_BYTES];
+            payload[0..4].copy_from_slice(&retained.0.to_be_bytes());
+            payload[4..8].copy_from_slice(&retained.1.to_be_bytes());
+            payload[8..12].copy_from_slice(&binary.0.to_be_bytes());
+            payload[12..16].copy_from_slice(&binary.1.to_be_bytes());
+            payload[16] = action;
+            OfflineMaintenanceReceiptFailureV1::from_unsupported_format_payload(payload)
+        };
+        assert!(encoded((3, 1), (2, 4), 0x02).is_some());
+        // A remedy the identities contradict, equal identities, a zero epoch
+        // and an unknown action are all refused.
+        assert_eq!(encoded((3, 1), (2, 4), 0x01), None);
+        assert_eq!(encoded((1, 1), (2, 4), 0x02), None);
+        assert_eq!(encoded((2, 4), (2, 4), 0x01), None);
+        assert_eq!(encoded((0, 4), (2, 4), 0x01), None);
+        assert_eq!(encoded((3, 1), (0, 4), 0x02), None);
+        assert_eq!(encoded((3, 1), (2, 4), 0x00), None);
+        assert_eq!(encoded((3, 1), (2, 4), 0x03), None);
+    }
 
     fn operation_id(seed: u8) -> OfflineMaintenanceOperationId {
         OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1, [seed; 10])

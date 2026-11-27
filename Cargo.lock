@@ -2008,6 +2008,7 @@ dependencies = [
  "riffdb-outbox",
  "riffdb-query-module",
  "riffdb-riffql-syntax",
+ "riffdb-storage-api",
  "riffdb-storage-redb",
  "riffdb-types",
  "serde",

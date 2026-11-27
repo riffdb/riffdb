@@ -243,7 +243,7 @@ pub(super) fn observation(
         receipt.backup_name().clone(),
         receipt.input_hash(),
         map_phase(transition.receipt_phase()),
-        transition.failure().map(map_failure),
+        transition.failure().map(map_failure).transpose()?,
     )
     .and_then(|observation| observation.with_archive_restore(detail))
     .map_err(|_| OfflineMaintenanceObservationPortError::Integrity)

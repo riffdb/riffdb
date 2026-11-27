@@ -4727,6 +4727,29 @@ fn offline_maintenance_operation_to_proto(
         Some(OfflineMaintenanceObservationFailure::InternalFailure) => {
             v1::OfflineMaintenanceFailureClass::InternalFailure
         }
+        Some(OfflineMaintenanceObservationFailure::UnsupportedFormat(_)) => {
+            v1::OfflineMaintenanceFailureClass::UnsupportedFormat
+        }
+    };
+    // ADR-0404: the refusal detail is set only with its failure class.
+    let format_refusal = match operation.failure() {
+        Some(OfflineMaintenanceObservationFailure::UnsupportedFormat(refusal)) => {
+            Some(v1::OfflineMaintenanceFormatRefusal {
+                retained_epoch: refusal.retained().epoch().get(),
+                retained_writer: refusal.retained().writer(),
+                binary_epoch: refusal.binary().epoch().get(),
+                binary_writer: refusal.binary().writer(),
+                action: match refusal.action() {
+                    riffdb_service::OfflineMaintenanceFormatAction::CreateNewDatabase => {
+                        v1::OfflineMaintenanceFormatAction::CreateNewDatabase
+                    }
+                    riffdb_service::OfflineMaintenanceFormatAction::UseNewerRelease => {
+                        v1::OfflineMaintenanceFormatAction::UseNewerRelease
+                    }
+                } as i32,
+            })
+        }
+        _ => None,
     };
     v1::OfflineMaintenanceOperation {
         operation_id: operation.operation_id().into_bytes().to_vec(),
@@ -4751,6 +4774,7 @@ fn offline_maintenance_operation_to_proto(
                 administration: Some(archive_frontier_position(frontier.administration().map(|sequence| sequence.get()))),
             }),
         }),
+        format_refusal,
     }
 }
 
@@ -8000,7 +8024,65 @@ mod tests {
             let wire = offline_maintenance_operation_to_proto(&operation);
             assert_eq!(wire.phase, v1::OfflineMaintenancePhase::FailedClosed as i32);
             assert_eq!(wire.failure, expected as i32);
+            assert!(wire.format_refusal.is_none());
         }
+        // ADR-0404: the unsupported-format class carries both identities and
+        // the remedy, and only that class carries them.
+        let identity = |epoch: u32, writer: u32| {
+            riffdb_service::OfflineMaintenanceFormatIdentity::new(
+                NonZeroU32::new(epoch).expect("nonzero epoch"),
+                writer,
+            )
+        };
+        for (retained, action, expected) in [
+            (
+                identity(3, 1),
+                riffdb_service::OfflineMaintenanceFormatAction::UseNewerRelease,
+                v1::OfflineMaintenanceFormatAction::UseNewerRelease,
+            ),
+            (
+                identity(2, 3),
+                riffdb_service::OfflineMaintenanceFormatAction::CreateNewDatabase,
+                v1::OfflineMaintenanceFormatAction::CreateNewDatabase,
+            ),
+        ] {
+            let refusal =
+                riffdb_service::OfflineMaintenanceFormatRefusal::new(retained, identity(2, 4), action)
+                    .expect("consistent refusal");
+            let operation = OfflineMaintenanceOperationObservation::new(
+                operation_id,
+                OfflineMaintenanceOperationKind::RestoreBackup,
+                backup_name.clone(),
+                input_hash,
+                OfflineMaintenanceObservationPhase::FailedClosed,
+                Some(OfflineMaintenanceObservationFailure::UnsupportedFormat(refusal)),
+            )
+            .expect("valid refused restore");
+            let wire = offline_maintenance_operation_to_proto(&operation);
+            assert_eq!(
+                wire.failure,
+                v1::OfflineMaintenanceFailureClass::UnsupportedFormat as i32
+            );
+            assert_eq!(
+                wire.format_refusal,
+                Some(v1::OfflineMaintenanceFormatRefusal {
+                    retained_epoch: retained.epoch().get(),
+                    retained_writer: retained.writer(),
+                    binary_epoch: 2,
+                    binary_writer: 4,
+                    action: expected as i32,
+                })
+            );
+        }
+        // A remedy the identities contradict is refused before any wire.
+        assert!(
+            riffdb_service::OfflineMaintenanceFormatRefusal::new(
+                identity(3, 1),
+                identity(2, 4),
+                riffdb_service::OfflineMaintenanceFormatAction::CreateNewDatabase,
+            )
+            .is_err()
+        );
 
         let accepted = OfflineMaintenanceOperationObservation::new(
             operation_id,

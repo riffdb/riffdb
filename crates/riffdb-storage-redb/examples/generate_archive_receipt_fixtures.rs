@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Generate V3 receipt compatibility bytes through the production ledger.
+//! Generate V1 and V3 receipt compatibility bytes through the production ledger.
 use riffdb_storage_api::*;
 use riffdb_storage_redb::RedbMaintenanceStorage;
 use riffdb_types::*;
@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = backups
         .join(".maintenance/receipts")
         .join(format!("{id}.receipt-v3"));
-    fixture(root, "accepted", &fs::read(&path)?, check)?;
+    fixture(root, "archive-accepted", "v3", &fs::read(&path)?, check)?;
     let hex = fs::read_to_string(
         root.join("fixtures/replication/archive-manifest-v1-unencrypted-3-catalog-v3.hex"),
     )?;
@@ -61,24 +61,115 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     receipt.record_selection(selection)?;
     ledger.replace_archive_receipt(&receipt)?;
-    fixture(root, "selected", &fs::read(path)?, check)?;
+    fixture(root, "archive-selected", "v3", &fs::read(path)?, check)?;
+
+    // ADR-0404: a restore and an archive restore refused for another
+    // release's format, before anything was staged or replaced. The fixed
+    // identities keep the vectors independent of this build's own identity.
+    let identity = |epoch, writer| {
+        DurableFormatIdentity::new(
+            AlphaFormatEpoch::new(epoch).unwrap(),
+            DurableFormatWriter::new(writer),
+        )
+    };
+    let refused = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+        retained: identity(3, 1),
+        binary: identity(2, 4),
+        action: FormatRemedy::UseNewerRelease,
+    };
+    let restore_id =
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1000, [12; 10])?;
+    let mut restore = OfflineMaintenanceReceiptV1::accepted(
+        restore_id,
+        OfflineMaintenanceOperationKind::RestoreBackup,
+        backup.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::RestoreBackup,
+            &backup,
+            confirmation,
+        ),
+        confirmation,
+        admission()?,
+    )?;
+    // Each refused vector has its own ledger: only one operation may be open.
+    let temporary = tempfile::TempDir::new()?;
+    let backups = temporary.path().join("backups");
+    let (mut ledger, _) = RedbMaintenanceStorage::open(temporary.path().join("db.redb"), &backups)?;
+    ledger.create_or_read_receipt(&restore)?;
+    restore.advance(OfflineMaintenanceReceiptTransitionV1::failed(refused))?;
+    ledger.replace_receipt(&restore)?;
+    let restore_path = backups
+        .join(".maintenance/receipts")
+        .join(format!("{restore_id}.receipt-v1"));
+    fixture(
+        root,
+        "restore-unsupported-format",
+        "v1",
+        &fs::read(restore_path)?,
+        check,
+    )?;
+
+    let refused = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+        retained: identity(2, 3),
+        binary: identity(2, 4),
+        action: FormatRemedy::CreateNewDatabase,
+    };
+    let archive_id =
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1000, [13; 10])?;
+    let mut archive_refused = OfflineMaintenanceReceiptV3::accepted_archive_restore(
+        archive_id,
+        backup.clone(),
+        archive.clone(),
+        stop,
+        archive_restore_input_hash(&backup, &archive, stop, confirmation),
+        confirmation,
+        admission()?,
+        None,
+    )?;
+    let temporary = tempfile::TempDir::new()?;
+    let backups = temporary.path().join("backups");
+    let (mut ledger, _) = RedbMaintenanceStorage::open(temporary.path().join("db.redb"), &backups)?;
+    ledger.create_or_read_archive_receipt(&archive_refused)?;
+    archive_refused.advance(OfflineMaintenanceReceiptTransitionV1::failed(refused))?;
+    ledger.replace_archive_receipt(&archive_refused)?;
+    let archive_path = backups
+        .join(".maintenance/receipts")
+        .join(format!("{archive_id}.receipt-v3"));
+    fixture(
+        root,
+        "archive-unsupported-format",
+        "v3",
+        &fs::read(archive_path)?,
+        check,
+    )?;
     Ok(())
 }
+
+fn admission() -> Result<OfflineMaintenanceAdmissionV1, Box<dyn std::error::Error>> {
+    Ok(OfflineMaintenanceAdmissionV1::new(
+        ActorId::new("operator")?,
+        ActorKind::Human,
+        CapabilityId::from_unix_milliseconds_and_random(1000, [7; 10])?,
+        None,
+    ))
+}
+
 fn fixture(
     root: &Path,
     phase: &str,
+    version: &str,
     bytes: &[u8],
     check: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Catalog V3 bytes of a phase whose earlier vector stays frozen (VER-007)
     // carry the `-catalog-v3` suffix.
-    let suffix = if phase == "selected" {
+    let suffix = if phase == "archive-selected" {
         "-catalog-v3"
     } else {
         ""
     };
     let name = format!(
-        "fixtures/compatibility/offline-maintenance-archive-{phase}-receipt-v3{suffix}.hex"
+        "fixtures/compatibility/offline-maintenance-{phase}-receipt-{version}{suffix}.hex"
     );
     let text = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n";
     if check {

@@ -6574,6 +6574,101 @@ impl OfflineMaintenanceObservationPhase {
     }
 }
 
+/// The only remedies an unsupported-format refusal names (ADR-0404).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OfflineMaintenanceFormatAction {
+    /// An earlier release or another build wrote the backup or archive: keep
+    /// that binary to read it and create a new database (ADR-0399).
+    CreateNewDatabase,
+    /// A newer release wrote it: run that release or a later one (ADR-0401).
+    UseNewerRelease,
+}
+
+/// One decoded durable format identity, rendered `alpha-EPOCH.WRITER`.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OfflineMaintenanceFormatIdentity {
+    epoch: NonZeroU32,
+    writer: u32,
+}
+
+impl OfflineMaintenanceFormatIdentity {
+    /// Constructs one exact storage-epoch and writer pair.
+    #[must_use]
+    pub const fn new(epoch: NonZeroU32, writer: u32) -> Self {
+        Self { epoch, writer }
+    }
+
+    /// Returns the storage format epoch.
+    #[must_use]
+    pub const fn epoch(self) -> NonZeroU32 {
+        self.epoch
+    }
+
+    /// Returns the writer within that epoch.
+    #[must_use]
+    pub const fn writer(self) -> u32 {
+        self.writer
+    }
+
+    const fn is_newer_than(self, other: Self) -> bool {
+        self.epoch.get() > other.epoch.get()
+            || (self.epoch.get() == other.epoch.get() && self.writer > other.writer)
+    }
+}
+
+/// The retained and binary identities and the remedy of a restore, archive
+/// replay or archive extension refused for another release's format
+/// (ADR-0404). It carries no path, name or stored value.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct OfflineMaintenanceFormatRefusal {
+    retained: OfflineMaintenanceFormatIdentity,
+    binary: OfflineMaintenanceFormatIdentity,
+    action: OfflineMaintenanceFormatAction,
+}
+
+impl OfflineMaintenanceFormatRefusal {
+    /// Checks that the identities differ and that the action is the one they
+    /// imply: a newer retained identity names the newer release, any other a
+    /// new database.
+    pub fn new(
+        retained: OfflineMaintenanceFormatIdentity,
+        binary: OfflineMaintenanceFormatIdentity,
+        action: OfflineMaintenanceFormatAction,
+    ) -> Result<Self, ServiceDtoError> {
+        let implied = if retained.is_newer_than(binary) {
+            OfflineMaintenanceFormatAction::UseNewerRelease
+        } else {
+            OfflineMaintenanceFormatAction::CreateNewDatabase
+        };
+        if retained == binary || action != implied {
+            return Err(ServiceDtoError::InvalidShape);
+        }
+        Ok(Self {
+            retained,
+            binary,
+            action,
+        })
+    }
+
+    /// Returns the identity the backup or archive retains.
+    #[must_use]
+    pub const fn retained(self) -> OfflineMaintenanceFormatIdentity {
+        self.retained
+    }
+
+    /// Returns the identity of the binary that refused it.
+    #[must_use]
+    pub const fn binary(self) -> OfflineMaintenanceFormatIdentity {
+        self.binary
+    }
+
+    /// Returns the only remedy.
+    #[must_use]
+    pub const fn action(self) -> OfflineMaintenanceFormatAction {
+        self.action
+    }
+}
+
 /// Non-durable safe failure class exposed by a failed-closed receipt.
 ///
 /// This is an API-neutral view, not the storage receipt's persisted registry.
@@ -6595,6 +6690,9 @@ pub enum OfflineMaintenanceObservationFailure {
     ReceiptUnavailable,
     /// A redacted internal integrity failure was contained.
     InternalFailure,
+    /// A restore's backup or archive was written by another release's format
+    /// and refused before anything was staged or replaced (ADR-0404).
+    UnsupportedFormat(OfflineMaintenanceFormatRefusal),
 }
 
 /// The original full backup's application frontier, including a known empty backup.
@@ -6673,6 +6771,9 @@ impl OfflineMaintenanceOperationObservation {
             || matches!(phase, OfflineMaintenanceObservationPhase::FailedClosed) != failure.is_some()
             || (kind == OfflineMaintenanceOperationKind::CreateBackup
                 && failure == Some(OfflineMaintenanceObservationFailure::StagedAuthorizationFailed))
+            // ADR-0404: only a restore refuses another release's format.
+            || (kind != OfflineMaintenanceOperationKind::RestoreBackup
+                && matches!(failure, Some(OfflineMaintenanceObservationFailure::UnsupportedFormat(_))))
         {
             return Err(ServiceDtoError::InvalidShape);
         }
@@ -6697,6 +6798,7 @@ impl OfflineMaintenanceOperationObservation {
         if matches!(phase, OfflineMaintenanceObservationPhase::FailedClosed) != failure.is_some()
             || phase == OfflineMaintenanceObservationPhase::ArtifactPublished
             || failure == Some(OfflineMaintenanceObservationFailure::StagedAuthorizationFailed)
+            || matches!(failure, Some(OfflineMaintenanceObservationFailure::UnsupportedFormat(_)))
         {
             return Err(ServiceDtoError::InvalidShape);
         }

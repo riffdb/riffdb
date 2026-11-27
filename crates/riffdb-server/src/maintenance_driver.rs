@@ -2135,6 +2135,11 @@ fn fail_receipt(
     failure: OfflineMaintenanceReceiptFailureV1,
 ) -> MaintenanceDriverFailure {
     let operation_id = receipt.operation_id();
+    let failure = if receipt.operation_kind() == OfflineMaintenanceOperationKind::RestoreBackup {
+        failure
+    } else {
+        outside_restore(failure)
+    };
     if receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::FailedClosed {
         return failure_from_terminal_or_conflict(receipt);
     }
@@ -2382,7 +2387,27 @@ fn ensure_published_incarnation_on_receipt(
     })
 }
 
+/// ADR-0404: only a restore, archive replay or archive extension records an
+/// unsupported-format refusal. Any other operation that meets one keeps the
+/// class such a refusal always had.
+pub(crate) const fn outside_restore(
+    failure: OfflineMaintenanceReceiptFailureV1,
+) -> OfflineMaintenanceReceiptFailureV1 {
+    match failure {
+        OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. } => {
+            OfflineMaintenanceReceiptFailureV1::ArtifactInvalid
+        }
+        failure => failure,
+    }
+}
+
 fn artifact_storage_failure(error: &StorageError) -> OfflineMaintenanceReceiptFailureV1 {
+    // ADR-0404: a backup or archive refused from its decoded identity of
+    // another release records that refusal, both identities and its remedy;
+    // a refusal without a decoded identity keeps its existing class.
+    if let Some(refusal) = error.format_refusal() {
+        return OfflineMaintenanceReceiptFailureV1::unsupported_format(refusal);
+    }
     match error.kind() {
         StorageErrorKind::CorruptData
         | StorageErrorKind::IncompatibleFormat

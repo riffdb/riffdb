@@ -4596,8 +4596,12 @@ fn classify_recovery_driver_failure(
             RecoveryOfflineMaintenancePortError::AuthorizationDenied,
             true,
         ),
+        // An unsupported-format refusal reaches here only when its terminal
+        // receipt could not be persisted (ADR-0404): nothing was staged or
+        // replaced, and a retry records it.
         OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable
-        | OfflineMaintenanceReceiptFailureV1::StorageUnavailable => {
+        | OfflineMaintenanceReceiptFailureV1::StorageUnavailable
+        | OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. } => {
             (RecoveryOfflineMaintenancePortError::Unavailable, true)
         }
         OfflineMaintenanceReceiptFailureV1::ArtifactInvalid

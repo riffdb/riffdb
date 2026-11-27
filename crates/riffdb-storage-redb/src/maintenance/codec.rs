@@ -116,7 +116,7 @@ pub(super) fn encode_receipt(
     output.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for transition in receipt.transitions() {
         output.u8(transition.receipt_phase().tag())?;
-        output.u8(transition.failure().map_or(0, |failure| failure.tag()))?;
+        output.failure(transition.failure(), true)?;
     }
 
     let mut bytes = output.finish();
@@ -235,9 +235,7 @@ fn decode_receipt_body(
         let failure_tag = input.u8()?;
         let transition = match (phase, failure_tag) {
             (OfflineMaintenanceReceiptPhaseV1::FailedClosed, tag) => {
-                OfflineMaintenanceReceiptTransitionV1::failed(
-                    OfflineMaintenanceReceiptFailureV1::from_tag(tag).ok_or_else(corrupt)?,
-                )
+                OfflineMaintenanceReceiptTransitionV1::failed(input.failure(tag, true)?)
             }
             (_, 0) => OfflineMaintenanceReceiptTransitionV1::phase(phase),
             (_, _) => return Err(corrupt()),
@@ -308,7 +306,7 @@ pub(super) fn encode_retire_receipt(
     output.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for transition in receipt.transitions() {
         output.u8(transition.receipt_phase().tag())?;
-        output.u8(transition.failure().map_or(0, |failure| failure.tag()))?;
+        output.failure(transition.failure(), false)?;
     }
     let mut bytes = output.finish();
     let checksum = Sha256::digest(&bytes);
@@ -378,9 +376,7 @@ pub(super) fn decode_retire_receipt(
         let failure_tag = input.u8()?;
         transitions.push(match (phase, failure_tag) {
             (OfflineMaintenanceReceiptPhaseV1::FailedClosed, tag) => {
-                OfflineMaintenanceReceiptTransitionV1::failed(
-                    OfflineMaintenanceReceiptFailureV1::from_tag(tag).ok_or_else(corrupt)?,
-                )
+                OfflineMaintenanceReceiptTransitionV1::failed(input.failure(tag, false)?)
             }
             (_, 0) => OfflineMaintenanceReceiptTransitionV1::phase(phase),
             _ => return Err(corrupt()),
@@ -454,7 +450,7 @@ fn encode_receipt_pre_fence(
     output.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for transition in receipt.transitions() {
         output.u8(transition.receipt_phase().tag())?;
-        output.u8(transition.failure().map_or(0, |failure| failure.tag()))?;
+        output.failure(transition.failure(), true)?;
     }
 
     let mut bytes = output.finish();
@@ -876,6 +872,25 @@ impl Encoder {
             }
         }
     }
+
+    /// One transition's failure tag, followed by the fixed unsupported-format
+    /// payload when the receipt version records that failure (`ADR-0404`:
+    /// restore and archive receipts). Any other receipt refuses it.
+    fn failure(
+        &mut self,
+        failure: Option<OfflineMaintenanceReceiptFailureV1>,
+        records_format_refusal: bool,
+    ) -> Result<(), StorageError> {
+        let Some(failure) = failure else {
+            return self.u8(0);
+        };
+        self.u8(failure.tag())?;
+        match failure.unsupported_format_payload() {
+            None => Ok(()),
+            Some(payload) if records_format_refusal => self.bytes(&payload),
+            Some(_) => Err(storage_error(StorageErrorKind::InvariantViolation)),
+        }
+    }
 }
 
 struct Decoder<'a> {
@@ -950,6 +965,22 @@ impl<'a> Decoder<'a> {
                 .map_err(|_| corrupt()),
             _ => Err(corrupt()),
         }
+    }
+
+    /// Decodes the failure named by `tag`, reading the fixed unsupported-format
+    /// payload only where the receipt version records it (`ADR-0404`).
+    fn failure(
+        &mut self,
+        tag: u8,
+        records_format_refusal: bool,
+    ) -> Result<OfflineMaintenanceReceiptFailureV1, StorageError> {
+        if tag == riffdb_storage_api::UNSUPPORTED_FORMAT_FAILURE_TAG && records_format_refusal {
+            return OfflineMaintenanceReceiptFailureV1::from_unsupported_format_payload(
+                self.array()?,
+            )
+            .ok_or_else(corrupt);
+        }
+        OfflineMaintenanceReceiptFailureV1::from_tag(tag).ok_or_else(corrupt)
     }
 }
 

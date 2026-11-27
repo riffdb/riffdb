@@ -65,6 +65,7 @@ fn exchange(
                     administration: Some(position(2)),
                 }),
             }),
+            format_refusal: None,
         }),
     };
     (request, response)

@@ -1768,6 +1768,10 @@ pub(crate) enum BackupCommand {
         #[arg(value_name = "NAME")]
         name: String,
     },
+    /// Reads one offline maintenance operation's published receipt. A restore
+    /// refused because another release's format wrote its backup or archive
+    /// exits 1 with `RDB-FORMAT-0101 unsupported_format`, both format
+    /// identities, the action and its fix.
     Operation {
         #[arg(value_name = "MAINTENANCE_OPERATION_ID")]
         maintenance_operation_id: String,

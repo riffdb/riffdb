@@ -428,6 +428,291 @@ fn receipt_loss_acknowledgement_reports_no_retired_promotion_on_an_unpromoted_pr
     Ok(())
 }
 
+/// ADR-0404: `riffdb backup restore` of a backup another release wrote is
+/// refused before anything is staged or replaced, and both the CLI and
+/// `GetOfflineMaintenanceOperation` report the unsupported-format failure class
+/// with the retained and binary identities and the remedy: a newer backup
+/// names the newer release (ADR-0401), an earlier one a new database
+/// (ADR-0399). The target database and the backup root are unchanged.
+// req: AFC-016, AFC-009
+#[test]
+fn backup_restore_of_another_releases_backup_reports_the_unsupported_format() -> TestResult<()> {
+    use riffdb_storage_redb::{
+        AlphaFormatEpoch, DurableFormatMarker, DurableFormatWriter, decode_durable_format_marker,
+    };
+    let server = resolve_riffdbd_binary()?;
+    let mut harness = Harness::start(&server)?;
+    harness.bootstrap_and_deploy()?;
+    harness.stop()?;
+    let database = harness.temporary.path().join("database");
+    let backups = harness.temporary.path().join("backups");
+    let current = decode_durable_format_marker(&fs::read(sibling(&database, ".riffdb-format-v2"))?)
+        .map_err(|_| test_failure("the release marker must decode"))?;
+    let binary = current.identity();
+    let marker = |epoch: u32, writer: u32| -> TestResult<DurableFormatMarker> {
+        Ok(DurableFormatMarker::new(
+            AlphaFormatEpoch::new(epoch).ok_or_else(|| test_failure("epoch"))?,
+            current.physical_layout_version(),
+            current.min_reader_version(),
+            DurableFormatWriter::new(writer),
+        ))
+    };
+    let build = riffdb_storage_api::BackupBuildMetadataV1::new(
+        "0.4.0",
+        "0123456789abcdef",
+        "rustc",
+        1,
+        vec!["afc-016".to_owned()],
+    )?;
+    let cases = [
+        (
+            "newer",
+            marker(binary.epoch().get() + 1, 1)?,
+            "use_newer_release",
+            "run_the_newer_release_that_wrote_this_database",
+        ),
+        (
+            "earlier",
+            marker(binary.epoch().get(), binary.writer().get() - 1)?,
+            "create_new_database",
+            "create_a_new_database_with_this_release",
+        ),
+    ];
+    for (name, retained, ..) in &cases {
+        riffdb_storage_redb::create_compatible_backup_fixture(
+            &database,
+            &backups.join(name),
+            &build,
+            Some(*retained),
+        )?;
+    }
+    harness.restart(&server)?;
+    let root = harness.temporary.path().display().to_string();
+    let binary_text = format!(
+        "binary=alpha-{}.{}",
+        binary.epoch().get(),
+        binary.writer().get()
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    for (name, retained, action, fix) in cases {
+        let retained_text = format!(
+            "retained=alpha-{}.{}",
+            retained.identity().epoch().get(),
+            retained.identity().writer().get()
+        );
+        let before = maintenance_scope(harness.temporary.path())?;
+        // The restore is admitted; the refusal is decided before anything
+        // is staged and recorded in the operation's terminal receipt.
+        let restore = harness.authenticated(&[
+            "backup",
+            "restore",
+            name,
+            "--confirm-replace-current-database",
+        ])?;
+        let operation_id = json_string(&restore, &["result", "maintenance_operation_id"])?;
+        let operation = runtime.block_on(harness.terminal_operation(&operation_id))?;
+        // The CLI reads the same refusal, in JSON and as text, with exit 1.
+        let observed =
+            harness.authenticated_output(&["backup", "operation", &operation_id], "json")?;
+        let value: Value = serde_json::from_slice(&observed.stdout)?;
+        assert_eq!(
+            assert_cli_format_refusal(
+                &observed,
+                &value,
+                "backup.operation",
+                &retained_text,
+                &binary_text,
+                action,
+                fix,
+                &root,
+            )?,
+            operation_id
+        );
+        let text =
+            harness.authenticated_output(&["backup", "operation", &operation_id], "human")?;
+        assert_human_format_refusal(&text, &retained_text, &binary_text, action, fix, &root)?;
+        // `GetOfflineMaintenanceOperation` carries the class and the detail.
+        assert_eq!(
+            operation.phase,
+            riffdb_client_rust::v1::OfflineMaintenancePhase::FailedClosed as i32
+        );
+        assert_eq!(
+            operation.failure,
+            riffdb_client_rust::v1::OfflineMaintenanceFailureClass::UnsupportedFormat as i32
+        );
+        let refusal = operation
+            .format_refusal
+            .ok_or_else(|| test_failure("GetOfflineMaintenanceOperation lacks format_refusal"))?;
+        assert_eq!(
+            (
+                refusal.retained_epoch,
+                refusal.retained_writer,
+                refusal.binary_epoch,
+                refusal.binary_writer,
+            ),
+            (
+                retained.identity().epoch().get(),
+                retained.identity().writer().get(),
+                binary.epoch().get(),
+                binary.writer().get(),
+            )
+        );
+        let expected_action = if action == "use_newer_release" {
+            riffdb_client_rust::v1::OfflineMaintenanceFormatAction::UseNewerRelease
+        } else {
+            riffdb_client_rust::v1::OfflineMaintenanceFormatAction::CreateNewDatabase
+        };
+        assert_eq!(refusal.action, expected_action as i32);
+        assert_unchanged_scope(&before, &maintenance_scope(harness.temporary.path())?)?;
+    }
+    // The database this release wrote still serves.
+    harness.authenticated(&["server", "health"])?;
+    Ok(())
+}
+
+/// Asserts one CLI JSON terminal is the ADR-0404 refusal and returns its
+/// maintenance operation identity.
+#[allow(clippy::too_many_arguments)]
+fn assert_cli_format_refusal(
+    output: &Output,
+    value: &Value,
+    command: &str,
+    retained: &str,
+    binary: &str,
+    action: &str,
+    fix: &str,
+    root: &str,
+) -> TestResult<String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{command}: {stdout}");
+    assert_eq!(value["schema"], "riffdb.cli.output/v1", "{stdout}");
+    assert_eq!(value["command"], command, "{stdout}");
+    assert_eq!(value["ok"], false, "{stdout}");
+    let error = &value["error"];
+    assert_eq!(error["type"], "domain", "{stdout}");
+    assert_eq!(error["code"], "unsupported_format", "{stdout}");
+    let details = &error["details"];
+    assert_eq!(details["phase"], "failed_closed", "{stdout}");
+    assert_eq!(details["failure"], "unsupported_format", "{stdout}");
+    let refusal = &details["format_refusal"];
+    assert_eq!(refusal["code"], "RDB-FORMAT-0101", "{stdout}");
+    assert_eq!(refusal["reason"], "unsupported_format", "{stdout}");
+    assert_eq!(
+        refusal["retained"],
+        retained.trim_start_matches("retained="),
+        "{stdout}"
+    );
+    assert_eq!(
+        refusal["binary"],
+        binary.trim_start_matches("binary="),
+        "{stdout}"
+    );
+    assert_eq!(refusal["action"], action, "{stdout}");
+    assert_eq!(refusal["fix"], fix, "{stdout}");
+    for forbidden in ["internal", "integrity", "storage_unavailable", root] {
+        assert!(!stdout.contains(forbidden), "{command}: {stdout}");
+    }
+    details["maintenance_operation_id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| test_failure("the refusal names no operation"))
+}
+
+/// Asserts the human line carries the code, reason, both identities, the
+/// action and the fix token, in that order, with exit code 1.
+fn assert_human_format_refusal(
+    output: &Output,
+    retained: &str,
+    binary: &str,
+    action: &str,
+    fix: &str,
+    root: &str,
+) -> TestResult<()> {
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let mut from = 0;
+    for needle in [
+        "RDB-FORMAT-0101 unsupported_format",
+        retained,
+        binary,
+        &format!("action={action}"),
+        &format!("fix={fix}"),
+    ] {
+        let found = text[from..]
+            .find(needle)
+            .ok_or_else(|| test_failure(format!("the text lacks {needle:?} in order: {text}")))?;
+        from += found + needle.len();
+    }
+    assert!(!text.contains(root), "{text}");
+    Ok(())
+}
+
+/// The restore target (the database and its siblings) and the backup root,
+/// apart from the maintenance receipts that record the refusal. The live
+/// server's rebuildable derived store is compared by presence only: its
+/// background maintenance rewrites it whether or not a restore runs.
+fn maintenance_scope(root: &Path) -> TestResult<Vec<(PathBuf, Option<Vec<u8>>)>> {
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory)? {
+            let path = entry?.path();
+            let relative = path.strip_prefix(root)?.to_path_buf();
+            let first = relative.components().next().map(|part| part.as_os_str());
+            let in_scope = relative.starts_with("backups")
+                || first.is_some_and(|name| name.to_string_lossy().starts_with("database"));
+            if !in_scope || relative.starts_with("backups/.maintenance") {
+                continue;
+            }
+            if fs::symlink_metadata(&path)?.is_dir() {
+                pending.push(path);
+                entries.push((relative, None));
+            } else if relative == Path::new("database.derived") {
+                entries.push((relative, Some(Vec::new())));
+            } else {
+                entries.push((relative, Some(fs::read(&path)?)));
+            }
+        }
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+fn assert_unchanged_scope(
+    before: &[(PathBuf, Option<Vec<u8>>)],
+    after: &[(PathBuf, Option<Vec<u8>>)],
+) -> TestResult<()> {
+    let names = |entries: &[(PathBuf, Option<Vec<u8>>)]| {
+        entries
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    if before != after {
+        let changed = before
+            .iter()
+            .zip(after)
+            .filter(|(was, now)| was != now)
+            .map(|(was, _)| was.0.display().to_string())
+            .collect::<Vec<_>>();
+        return Err(test_failure(format!(
+            "the refused restore changed the target or backup root: {changed:?}; before {:?}; after {:?}",
+            names(before),
+            names(after)
+        )));
+    }
+    Ok(())
+}
+
+fn sibling(database: &Path, suffix: &str) -> PathBuf {
+    let mut path = database.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 fn scrambled_permissions(request: &str) -> TestResult<String> {
     let mut request: Value = serde_json::from_str(request)?;
     let permissions = request["grant"]["permissions"].as_array_mut().unwrap();
@@ -466,6 +751,82 @@ impl Harness {
             root_path: PathBuf::new(),
             normal_path: PathBuf::new(),
         })
+    }
+
+    /// Starts the same database and backup root again after [`Self::stop`].
+    fn restart(&mut self, server: &Path) -> TestResult<()> {
+        self.process = ServerProcess::spawn(
+            server,
+            &self.temporary.path().join("database"),
+            &self.temporary.path().join("backups"),
+            &self.temporary.path().join("capability.keys"),
+            &self.temporary.path().join("idempotency.keys"),
+        )?;
+        self.endpoint = format!("http://{}", self.process.ready_address()?);
+        Ok(())
+    }
+
+    /// Runs one authenticated CLI command in `output` mode and returns the
+    /// raw process output, whatever its exit code.
+    fn authenticated_output(&self, arguments: &[&str], output: &str) -> TestResult<Output> {
+        let mut complete = vec![
+            "--endpoint",
+            self.endpoint.as_str(),
+            "--credential-file",
+            path_text(&self.root_path)?,
+            "--output",
+            output,
+        ];
+        complete.extend_from_slice(arguments);
+        self.cli_output(&complete, None)
+    }
+
+    /// Reads one maintenance operation through `GetOfflineMaintenanceOperation`
+    /// until its receipt is terminal, within a fixed bound.
+    async fn terminal_operation(
+        &self,
+        operation_id: &str,
+    ) -> TestResult<riffdb_client_rust::v1::OfflineMaintenanceOperation> {
+        use riffdb_client_rust::v1::OfflineMaintenancePhase;
+        let deadline = std::time::Instant::now() + START_TIMEOUT;
+        loop {
+            let operation = self.operation(operation_id).await?;
+            if operation.phase == OfflineMaintenancePhase::FailedClosed as i32
+                || operation.phase == OfflineMaintenancePhase::Succeeded as i32
+            {
+                return Ok(operation);
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(test_failure("the restore did not reach a terminal phase"));
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn operation(
+        &self,
+        operation_id: &str,
+    ) -> TestResult<riffdb_client_rust::v1::OfflineMaintenanceOperation> {
+        use riffdb_client_rust::v1::get_offline_maintenance_operation_response::Result as Found;
+        let metadata = riffdb_client_rust::CallMetadata::authenticated(
+            riffdb_client_rust::load_protected_bearer_credential(&self.root_path)?,
+        );
+        let mut client = riffdb_client_rust::RiffDbClient::connect(self.endpoint.parse()?).await?;
+        let response = client
+            .get_offline_maintenance_operation(
+                riffdb_client_rust::v1::GetOfflineMaintenanceOperationRequest {
+                    request_id: riffdb_client_rust::generate_request_id()?
+                        .into_bytes()
+                        .to_vec(),
+                    operation_id: parse_uuid(operation_id)?.to_vec(),
+                },
+                &metadata,
+            )
+            .await?;
+        match response.result {
+            Some(Found::Found(operation)) => Ok(operation),
+            _ => Err(test_failure("the refused restore left no operation")),
+        }
     }
 
     fn bootstrap_and_deploy(&mut self) -> TestResult<()> {

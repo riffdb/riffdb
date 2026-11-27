@@ -44,7 +44,7 @@ fn fail(
     fault: DriverFault,
 ) -> MaintenanceDriverFailure {
     lifecycle.fail_closed(receipt.operation_id());
-    let failure = fault.receipt_failure();
+    let failure = crate::maintenance_driver::outside_restore(fault.receipt_failure());
     if !receipt.current_phase().is_terminal()
         && receipt
             .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
@@ -204,7 +204,7 @@ pub(crate) fn run_online(
     match result {
         Ok(()) => Ok(true),
         Err(fault) => {
-            let failure = fault.receipt_failure();
+            let failure = crate::maintenance_driver::outside_restore(fault.receipt_failure());
             if !receipt.current_phase().is_terminal()
                 && receipt
                     .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))

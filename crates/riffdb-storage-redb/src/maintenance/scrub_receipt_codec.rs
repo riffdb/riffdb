@@ -29,7 +29,7 @@ pub(in crate::maintenance) fn encode_scrub_receipt(
     output.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for transition in receipt.transitions() {
         output.u8(transition.receipt_phase().tag())?;
-        output.u8(transition.failure().map_or(0, |failure| failure.tag()))?;
+        output.failure(transition.failure(), false)?;
     }
     let mut bytes = output.finish();
     let checksum = Sha256::digest(&bytes);
@@ -84,9 +84,7 @@ pub(in crate::maintenance) fn decode_scrub_receipt(
         let failure_tag = input.u8()?;
         transitions.push(match (phase, failure_tag) {
             (OfflineMaintenanceReceiptPhaseV1::FailedClosed, tag) => {
-                OfflineMaintenanceReceiptTransitionV1::failed(
-                    OfflineMaintenanceReceiptFailureV1::from_tag(tag).ok_or_else(corrupt)?,
-                )
+                OfflineMaintenanceReceiptTransitionV1::failed(input.failure(tag, false)?)
             }
             (_, 0) => OfflineMaintenanceReceiptTransitionV1::phase(phase),
             _ => return Err(corrupt()),
@@ -171,6 +169,48 @@ mod tests {
             decode_scrub_receipt(&body).expect_err("V3 word").kind(),
             StorageErrorKind::IncompatibleFormat
         );
+    }
+
+    // req: AFC-016
+    #[test]
+    fn scrub_receipt_v4_never_records_an_unsupported_format_refusal() {
+        // ADR-0404: only restore and archive receipts carry the refusal; a
+        // scrub reads no backup or archive, so its codec refuses to encode it
+        // and reads the bare tag as corrupt.
+        let mut receipt = validating_scrub_receipt();
+        let refusal = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+            retained: riffdb_storage_api::DurableFormatIdentity::new(
+                riffdb_storage_api::AlphaFormatEpoch::new(3).expect("epoch"),
+                riffdb_storage_api::DurableFormatWriter::new(1),
+            ),
+            binary: riffdb_storage_api::DurableFormatIdentity::new(
+                riffdb_storage_api::AlphaFormatEpoch::new(2).expect("epoch"),
+                riffdb_storage_api::DurableFormatWriter::new(4),
+            ),
+            action: riffdb_storage_api::FormatRemedy::UseNewerRelease,
+        };
+        if receipt
+            .advance(OfflineMaintenanceReceiptTransitionV1::failed(refusal))
+            .is_ok()
+        {
+            assert!(encode_scrub_receipt(&receipt).is_err());
+        }
+        let mut failed = validating_scrub_receipt();
+        failed
+            .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+                OfflineMaintenanceReceiptFailureV1::ValidationFailed,
+            ))
+            .expect("failed scrub");
+        let encoded = encode_scrub_receipt(&failed).expect("encode");
+        let mut body = encoded[..encoded.len() - SHA256_BYTES].to_vec();
+        let tag = body
+            .iter()
+            .rposition(|byte| *byte == OfflineMaintenanceReceiptFailureV1::ValidationFailed.tag())
+            .expect("failure tag");
+        body[tag] = riffdb_storage_api::UNSUPPORTED_FORMAT_FAILURE_TAG;
+        let checksum = Sha256::digest(&body);
+        body.extend_from_slice(&checksum);
+        assert!(decode_scrub_receipt(&body).is_err());
     }
 
     // req: REC-008
