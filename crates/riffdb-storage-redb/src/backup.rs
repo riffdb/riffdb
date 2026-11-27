@@ -7337,7 +7337,7 @@ mod tests {
             "normal restore staging preserves exact immutable certificate bytes"
         );
         // A complete logical proof is issued only by finish_offline_integrity_scrub,
-        // which rejects clean_close_fast, bounded_dirty and checkpoint shortcuts
+        // which rejects bounded_dirty and checkpoint shortcuts
         // and requires both exact ends and the original catalog/session match.
         assert!(catalog.matches(database, session));
         assert_eq!(retained.database_id(), database);

@@ -73,7 +73,7 @@ const SHUTDOWN_RELEASE_PREFIX: &str = "riffdb-shutdown-release-v1\t";
 const STARTUP_STAGES_PREFIX: &str = "riffdb-startup-stages-v1\t";
 const GRACEFUL_CHECKPOINT_CLOSE_PREFIX: &str = "riffdb-graceful-checkpoint-close-v1\t";
 const PROCESS_MEMORY_BASELINE_LINE: &str = "riffdb-process-memory-baseline-v1";
-const ENGINE_REPAIR_DIAGNOSTIC_LINE: &str = "[riffdbd-diag] trigger=startup clean_close_fast=false decline=engine_repaired_at_open (full validation pass; cost scales with retained history)";
+const ENGINE_REPAIR_DIAGNOSTIC_LINE: &str = "[riffdbd-diag] trigger=startup decline=engine_repaired_at_open (full validation pass; cost scales with retained history)";
 const EXTERNAL_KILL_BARRIER_ENV: &str = "RIFFDB_TEST_REDB_EXTERNAL_KILL_BARRIER";
 const EXTERNAL_KILL_BARRIER_BODY: &[u8] = b"armed\n";
 const STARTUP_STAGE_NAMES: [&str; 11] = [
@@ -3752,7 +3752,7 @@ mod tests {
     #[test]
     fn production_lifecycle_observations_are_closed_and_kill_is_owner_bound() {
         let startup = parse_startup_evidence(
-            "[riffdbd-diag] trigger=startup clean_close_fast=false decline=engine_repaired_at_open (full validation pass; cost scales with retained history)\n\
+            "[riffdbd-diag] trigger=startup decline=engine_repaired_at_open (full validation pass; cost scales with retained history)\n\
              riffdb-startup-stages-v1\tmode=complete_validation\tstore_open=1\tevidence_begin=2\tstructural_drain=3\tcatalog_history=4\tevidence_finish=5\tport_activation=6\tcurrent_views=7\tconsumer_recovery=8\toutbox_recovery=9\tgraph_rest=10\tprocess_to_ready=11\ttransient_index_rebuilds=1\tpopulation_table_walk=observed\trecovery_owned_bytes=0\tcolumnar_cold_sources=2\tcolumnar_activations=0\tcolumnar_population_passes=0\n",
         )
         .expect("parse dirty production observation");
