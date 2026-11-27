@@ -104,7 +104,7 @@ A later commit marks this page superseded by `SPEC.md`.
   quorum acknowledgement only from a voter member naming its own epoch, in
   each configuration of a joint membership; and every designation MUST record
   every frontier report it used.
-- `CPC-007` (WP-983): After the primary of a three-voter `auto_failover`
+- `CPC-007` (WP-984): After the primary of a three-voter `auto_failover`
   cluster dies, the two surviving voters MUST designate a primary that admits
   writes, a learner MUST re-attach to it, and no quorum-acknowledged commit
   MUST be lost, including when a surviving voter holds a longer suffix of an
@@ -147,7 +147,7 @@ A later commit marks this page superseded by `SPEC.md`.
   acknowledgement unless no acknowledged write can be lost, and MUST record
   every frontier report and the RPO; no operator surface MUST accept an epoch,
   term, vote, designation, forced membership or unfence.
-- `CPC-014` (WP-983): A deployment without a control plane MUST create no
+- `CPC-014` (WP-975): A deployment without a control plane MUST create no
   control store, run no Raft task and perform no lease check, and its
   interactive and write-only measurements MUST remain within the ADR-0171
   stability rule of the pre-change build.
