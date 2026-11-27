@@ -507,6 +507,16 @@ impl ChangelogFrameV3 {
         bytes.get(CATALOG..CATALOG + 32)?.try_into().ok()
     }
 
+    /// Whether `bytes` begin with a version 3 frame header that names exactly
+    /// a reserved catalog V1 or V2 identity: another release's frame, refused
+    /// with the typed format refusal before decoding in every build
+    /// (ADR-0399). Any other non-V3 digest, a bit flip among them, is left to
+    /// the decoder's checksum and refused as corruption.
+    #[must_use]
+    pub fn declares_reserved_catalog(bytes: &[u8]) -> bool {
+        Self::declared_catalog(bytes).is_some_and(crate::is_reserved_catalog_identity)
+    }
+
     /// Validates checksums, exact ends, counts, identities and every receipt edge
     /// before yielding a frame. Allocation is bounded by actual input bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, ChangelogV3Error> {

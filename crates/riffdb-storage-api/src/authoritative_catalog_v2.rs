@@ -137,3 +137,14 @@ impl AuthoritativeStateCatalogV2 {
         })
     }
 }
+
+/// Whether `catalog` is exactly one of the reserved catalog V1 or V2
+/// identities (ADR-0399, VER-007). Compiled in every build, so a production
+/// consumer refuses another release's format with the same typed refusal
+/// whether or not the frozen-vector decoders are compiled; it never selects,
+/// reads or decodes either catalog.
+#[must_use]
+pub fn is_reserved_catalog_identity(catalog: [u8; 32]) -> bool {
+    catalog == crate::AuthoritativeStateCatalogV1.digest()
+        || catalog == AuthoritativeStateCatalogV2.digest()
+}

@@ -496,12 +496,11 @@ impl RedbFollowerApplier {
 
     fn apply_inner(&mut self, bytes: &[u8]) -> Result<ChangelogHistoryPointV3, StorageError> {
         let corrupt = || storage_error(StorageErrorKind::CorruptData);
-        // ADR-0399: a peer's frame naming any catalog but V3, the reserved V1
-        // and V2 among them, is another release's format: the typed format
-        // refusal, in every build, before the frame is decoded.
-        if ChangelogFrameV3::declared_catalog(bytes).is_some_and(|catalog| {
-            catalog != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
-        }) {
+        // ADR-0399: a peer's frame naming exactly the reserved catalog V1 or
+        // V2 is another release's format: the typed format refusal, in every
+        // build, before the frame is decoded. Any other digest is decoded, so
+        // a damaged V3 header fails its checksum as corruption.
+        if ChangelogFrameV3::declares_reserved_catalog(bytes) {
             return Err(StorageError::incompatible_format(
                 riffdb_storage_api::FormatRemedy::CreateNewDatabase,
                 riffdb_storage_api::FormatRefusalCause::EarlierRelease,

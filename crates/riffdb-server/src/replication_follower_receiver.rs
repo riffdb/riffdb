@@ -439,6 +439,7 @@ impl FollowerReceiver {
             let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
             let startup_inputs = self.startup_inputs.clone();
             let returned = run_step(owner, move |applier, cancellation| {
+                refuse_reserved_catalog(&pending_bytes)?;
                 let frame = ChangelogFrameV3::decode(&pending_bytes).map_err(|_| corrupt())?;
                 let covered = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
                     .map_err(|_| corrupt())?;
@@ -757,6 +758,7 @@ impl FollowerReceiver {
         if bytes.is_empty() || bytes.len() > MAX_CHANGELOG_FRAME_BYTES {
             return Err(storage(corrupt()));
         }
+        refuse_reserved_catalog(&bytes).map_err(storage)?;
         if let Some(coord) = self.auto_failover.as_mut() {
             coord.record_primary_activity(Instant::now().into());
         }
@@ -783,6 +785,7 @@ impl FollowerReceiver {
         let source_head = bytes.source_head();
         let previous_head = self.source_head;
         let returned = run_step(owner, move |applier, cancellation| {
+            refuse_reserved_catalog(&bytes)?;
             let frame = ChangelogFrameV3::decode(&bytes).map_err(|_| corrupt())?;
             let covered = Point::from_receipt(frame.receipts().last().ok_or_else(corrupt)?)
                 .map_err(|_| corrupt())?;
@@ -1095,6 +1098,20 @@ impl std::fmt::Debug for FollowerReceiver {
 }
 fn corrupt() -> StorageError {
     StorageError::new(StorageErrorKind::CorruptData, None)
+}
+/// ADR-0399: a peer frame naming exactly the reserved catalog V1 or V2 is
+/// another release's format. It is refused before the frame is decoded, so
+/// the typed refusal (`create_new_database`) is the same whether or not the
+/// build compiles the frozen-vector decoders; any other bytes are decoded and
+/// refused as corruption when damaged.
+fn refuse_reserved_catalog(bytes: &[u8]) -> Result<(), StorageError> {
+    if ChangelogFrameV3::declares_reserved_catalog(bytes) {
+        return Err(StorageError::incompatible_format(
+            riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+            riffdb_storage_api::FormatRefusalCause::EarlierRelease,
+        ));
+    }
+    Ok(())
 }
 fn storage(error: StorageError) -> Failure {
     Failure::Source(riffdb_storage_api::ChangelogCursorErrorV3::Storage(error).into())
