@@ -40517,7 +40517,7 @@ work_packages:
   - A withdrawn requirement identifier is reused.
   closure:
     status: complete
-    completed_at: '2026-11-26'
+    completed_at: '2026-11-27'
     requirements_satisfied: [AFC-005, AFC-009, AFC-014, VER-006, VER-008]
     evidence: ./scripts/check-no-upgrade-path and its --self-test (written first and RED, wired
       into ci-all); ./scripts/check-release-source-upgrade (cargo riffdb upgrade restores the
@@ -40529,7 +40529,13 @@ work_packages:
       and p1_riffdbd_restart. A V1 index row is refused on every open without mutation
       (storage_recovery_matrix a_v1_index_row_is_refused_on_every_open_without_mutation) and
       the real daemon exits before readiness with RDB-FORMAT-0101 on every start
-      (p1_riffdbd_restart real_riffdbd_refuses_a_v1_index_row_before_public_readiness).
+      (p1_riffdbd_restart real_riffdbd_refuses_a_v1_index_row_before_public_readiness). A V1
+      saga row read by a complete-validation start exits with RDB-FORMAT-0101
+      reason=earlier_saga_encoding, never the origin refusal
+      (real_riffdbd_refuses_a_v1_saga_row_as_an_earlier_saga_encoding, RED on the remedy-based
+      mapping with origin=not_fresh_v3). ADR-0275 OBL-0275-1 is proven on a Fresh V3 store by
+      pruned_v2_startup_uses_registry_completion_without_population_walk, RED with the
+      registry-completion permit removed.
     decision: No path reads an earlier format or advances a marker. The riffdbd
       --convert-storage host and everything only it reached, riffdb storage upgrade with and
       without --online, riffdb server upgrade-check, the OnlineCompatibleAdvance,
@@ -40544,8 +40550,11 @@ work_packages:
       migration). Test attributes
       fell from 8961 to 8759; all 121 WP-998 ignores are gone and the 5 WP-978 ignores remain.
     - ensure_current_storage_format admits only storage format V2 with the current record
-      registry and refuses any other as IncompatibleFormat without writing; a missing export
-      ledger table on a current store is CorruptData. The registry-completion step that fresh
+      registry. Under this release's markers no release writes another format version or
+      registry, so a mismatched or missing one is CorruptData, as are the matching registry
+      checks of the identity admission and the changelog roots (AFC-003 leaves another
+      release's typed refusal to the marker preflight; a_mismatched_record_registry_under_current_markers_is_corrupt_data).
+      A missing export ledger table on a current store is CorruptData. The registry-completion step that fresh
       initialization uses is kept, so PRE_V3_REGISTRY stays admitted only as a fresh store's
       initial-transaction registry (startup_registry_is_supported, configured_source_open);
       changelog_v3_roots accepts only the current registry.
@@ -40553,10 +40562,18 @@ work_packages:
       the catalog's CatalogIndexMigrationDriver family are deleted; finish returns
       StructurallyOpened and catalog validation returns the validated history directly. A V1
       index row is refused by both with IncompatibleFormat and the create_new_database remedy.
-      The daemon reports it as RDB-FORMAT-0101 with reason=earlier_row_encoding and says the
-      logical content and format markers are unchanged, because full validation finds the row after
-      the open has committed its own lifecycle pages, which ADR-0399 decision 3 allows, so the
-      text claims neither an origin cause nor that no data was changed.
+    - Every create_new_database refusal names a closed FormatRefusalCause (EarlierRelease,
+      UnsupportedOrigin, EarlierIndexRowEncoding, EarlierSagaEncoding), which CatalogError
+      carries through. The daemon maps only UnsupportedOrigin (require_fresh_v3_origin) to the
+      origin refusal, now ending "the open may repair engine allocator state; no row and no
+      marker was changed". A V1 index row prints "the store holds a secondary-index row encoding
+      this release does not read; reason=earlier_row_encoding" and a V1 saga row or frame "the
+      store holds a saga row encoding this release does not read; reason=earlier_saga_encoding",
+      both with action=create_new_database and "the logical content and format markers are
+      unchanged", because full validation finds the row after the open has committed its own
+      lifecycle pages (ADR-0399 decision 3). Only the index-row cause turns a CatalogError into a
+      format refusal. A primary whose start validates only bounded roots reads no saga row, so it
+      serves and the first saga read refuses; docs say so.
     - IndexMigrationRowEvidence, IndexMigrationSemanticRow and the V2 index-row validation stay,
       because served stores hold V2 index rows. ChangelogAttributionV3 IndexMigrationBatch and
       StorageFormatMigration, the V1 and legacy index-epoch decoders and the
@@ -40570,7 +40587,19 @@ work_packages:
     - The reviewed raw-writer inventory and recipe digests were renewed for the deleted
       migration writers (store.rs, store_export_ledger.rs, layout.rs, native_source_fresh.rs)
       with no new table recipe; check-workspace-policy no longer lists the conversion fixture
-      binary. No fixture was added or changed.
+      binary, and were renewed again for the cause-carrying refusal (store.rs,
+      native_source_fresh.rs). withdraw_completed_validation_fixture (test-fixtures only) returns a
+      stopped store's registry to Pending as the V1 index fixture already did. Reviewed fixture
+      verdicts APPROVE - the regenerated operation-adapters app.rs.in and public-adapter-freeze
+      tsv, and the two deleted allow-list files.
+    - META_INDEX_EPOCH_ROWS_REPAIRED is still written by fresh initialization and only validated
+      by its readers; it is kept because it is a registered authoritative record (tag 108, part
+      of the record-registry digest), and its layout comment no longer names the deleted
+      migration.
+    - check-no-upgrade-path now scans every handbook page under docs/ (design history in
+      docs/architecture, docs/performance and docs/reviews excepted); docs that described
+      upgrades, conversions or release edges as supported were corrected, and the storage
+      command's help and docs/reference/CLI.md no longer say it upgrades.
     - ADR-0376 f68-release-source-upgrade-rollback still holds for the binary-only script. Its
       proof f68_release_source_upgrade_rolls_back_on_candidate_failure_and_stop_timeout
       (crates/riffdb-cli/tests/release_source_upgrade.rs) drives the real script with daemon
@@ -40580,17 +40609,22 @@ work_packages:
       leaves a pid file only naming the one running predecessor. It failed with the rollback
       or the pid-file removal disabled.
     known_limitations:
-    - Five accepted ADR obligations name proofs of removed upgrade machinery, so
-      check-adr-obligations fails until an accepted ADR strikes them (outside this package's
-      paths) - ADR-0039 OBL-0039-3, ADR-0275 OBL-0275-1, ADR-0276 OBL-0276-1, ADR-0277
-      OBL-0277-1 and ADR-0278 OBL-0278-3.
+    - Four accepted ADR obligations name proofs of removed upgrade machinery, so
+      check-adr-obligations fails until ADR-0400 withdraws them (outside this package's
+      paths) - ADR-0039 OBL-0039-3, ADR-0276 OBL-0276-1, ADR-0277 OBL-0277-1 and ADR-0278
+      OBL-0278-3. ADR-0275 OBL-0275-1 still holds and is proven again.
     - ci-all was not run green here; zero_downtime_evolution, the check-generated Node 26 step,
       the handbook TypeScript step and check-container-startup fail on this host for missing
-      tools, as before this package.
+      tools, as before this package. After the review fixes acceptance --wp WP-998 passed 18 of
+      24 steps; nextest ran 8365 of 8366 (zero_downtime_evolution, no tsc), and the other
+      failures are those tools plus the four obligations above. online_migration_workflow in
+      riffdb-cli timed out once under parallel load and passed alone.
     hazards:
-    - The daemon maps a startup StorageError with the create_new_database remedy outside the
-      evidence finish to the origin refusal (origin=not_fresh_v3); a future earlier-encoding
-      refusal raised elsewhere must map to reason=earlier_row_encoding itself.
+    - Fixed in review, and live before the fix - the daemon mapped every startup StorageError
+      with the create_new_database remedy to the origin refusal, so a V1 saga row found by a
+      complete-validation start printed origin=not_fresh_v3 and "no data was changed", and any
+      catalog IncompatibleFormat printed earlier_row_encoding. The mapping now keys on the
+      refusal cause. A new create_new_database raise site must name its cause.
     - The release-source-upgrade script now requires client.toml for its health check.
     - A store refused for a V1 index row is not byte-identical afterwards, because the open's
       lifecycle pages are committed before full validation reaches the row (ADR-0399 decision 3).
