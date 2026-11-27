@@ -44,6 +44,11 @@ pub(super) fn prepare_role(
         .map_err(|source| {
             DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::BackupRootDirectory)
         })?;
+    // The format is decided first, under the exclusive owner, on every role
+    // path: a follower refuses another release's store with the same
+    // RDB-FORMAT-0101 line and event as a primary (AFC-002, ADR-0401).
+    crate::startup::refuse_foreign_format_before_role_recovery(owner.configured_database_file())
+        .map_err(DaemonError::Startup)?;
     owner
         .reconcile_promotion_temporaries_for_startup()
         .map_err(|source| {

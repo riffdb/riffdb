@@ -246,12 +246,22 @@ fn sibling(database: &Path, suffix: &str) -> PathBuf {
 /// Starts `riffdbd` for `name` and returns its stderr once it exits; a daemon
 /// that does not exit within the startup bound has opened the store.
 pub(super) fn refused_stderr(fixture: &Fixture, name: &str) -> String {
+    refused_stderr_in_mode(fixture, name, None)
+}
+
+/// As [`refused_stderr`], started with `--mode <mode>` when one is given.
+pub(super) fn refused_stderr_in_mode(fixture: &Fixture, name: &str, mode: Option<&str>) -> String {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(env!("CARGO_BIN_EXE_riffdbd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+    command
         .env_clear()
         .arg("--config")
-        .arg(fixture.config(name))
+        .arg(fixture.config(name));
+    if let Some(mode) = mode {
+        command.arg("--mode").arg(mode);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -473,7 +483,7 @@ async fn real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newe
         OfflineRestoreOverwritePolicyV1, OfflineRestorePersistencePort as _, StorageErrorKind,
     };
     let fixture = Fixture::new();
-    stopped_populated_primary(&fixture).await;
+    let (lineage, replication) = stopped_populated_primary(&fixture).await;
     let database = fixture.database("primary");
     let marker_path = sibling(&database, ".riffdb-format-v2");
     let release_marker = fs::read(&marker_path).unwrap();
@@ -602,8 +612,27 @@ async fn real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newe
             "{case}"
         );
         let text = refused.to_string();
-        assert!(text.contains(NEWER_RELEASE_DIAGNOSTIC), "{case}: {text}");
+        let retained_text = format!(
+            "retained=alpha-{}.{}",
+            retained.identity().epoch().get(),
+            retained.identity().writer().get()
+        );
+        for needle in [
+            "RDB-FORMAT-0101",
+            "unsupported_format",
+            NEWER_RELEASE_DIAGNOSTIC,
+            retained_text.as_str(),
+            binary_text.as_str(),
+            "action=use_newer_release",
+            "fix=run_the_newer_release_that_wrote_this_database",
+        ] {
+            assert!(
+                text.contains(needle),
+                "{case}: restore lacks {needle:?}: {text}"
+            );
+        }
         assert!(!text.contains("create a new database"), "{case}: {text}");
+        assert!(!text.contains(root.as_str()), "{case}: {text}");
         assert!(!target.exists(), "{case}: the restore target was created");
         assert_unchanged(&before, &snapshot(fixture.root()));
     }
@@ -611,7 +640,85 @@ async fn real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newe
     // The store this release wrote still starts and serves.
     let mut primary = fixture.start("primary", None);
     drop(fixture.client("primary").await);
-    stop(&mut primary);
+
+    // A configured follower decides the format before any role discovery or
+    // receipt reconciliation, with the primary up and with it down, and
+    // refuses with the same RDB-FORMAT-0101 line and event as a primary.
+    fixture.configure_follower(lineage, &replication);
+    let mut follower = fixture.start("follower", Some("follower"));
+    stop(&mut follower);
+    let follower_marker = sibling(&fixture.database("follower"), ".riffdb-format-v2");
+    let follower_release = fs::read(&follower_marker).unwrap();
+    // The running primary's own files are outside the follower's scope.
+    let follower_scope = || {
+        let mut entries = snapshot(fixture.root());
+        entries.retain(|path, _| !path.to_string_lossy().starts_with("primary"));
+        entries
+    };
+    for primary_up in [true, false] {
+        if !primary_up {
+            stop(&mut primary);
+        }
+        for (case, retained, newer) in [
+            ("newer-epoch", newer_epoch, true),
+            ("newer-writer", newer_writer, true),
+            ("earlier-writer", earlier_writer, false),
+        ] {
+            let case = format!("follower {case} primary_up={primary_up}");
+            fs::write(&follower_marker, encode_durable_format_marker(retained)).unwrap();
+            let before = follower_scope();
+            let stderr = refused_stderr_in_mode(&fixture, "follower", Some("follower"));
+            let retained_text = format!(
+                "retained=alpha-{}.{}",
+                retained.identity().epoch().get(),
+                retained.identity().writer().get()
+            );
+            let action = if newer {
+                "action=use_newer_release"
+            } else {
+                "action=create_new_database"
+            };
+            for needle in [
+                "RDB-FORMAT-0101",
+                "unsupported_format",
+                action,
+                retained_text.as_str(),
+                binary_text.as_str(),
+            ] {
+                assert!(
+                    stderr.contains(needle),
+                    "{case}: the refusal must carry {needle:?}: {stderr}"
+                );
+            }
+            assert!(
+                !stderr.contains("maintenance_storage") && !stderr.contains(root.as_str()),
+                "{case}: {stderr}"
+            );
+            if newer {
+                let event = stderr
+                    .lines()
+                    .find(|line| line.contains("RDB-LOG-0004"))
+                    .unwrap_or_else(|| panic!("{case}: no failure event: {stderr}"));
+                assert!(
+                    event.contains(r#""remedy":"use_newer_release""#)
+                        && event
+                            .contains(r#""fix":"run_the_newer_release_that_wrote_this_database""#),
+                    "{case}: {event}"
+                );
+                for forbidden in [
+                    "create_new_database",
+                    "create a new database",
+                    "create_a_new_database",
+                ] {
+                    assert!(!stderr.contains(forbidden), "{case}: {stderr}");
+                }
+            } else {
+                assert!(!stderr.contains("use_newer_release"), "{case}: {stderr}");
+            }
+            assert_unchanged(&before, &follower_scope());
+        }
+    }
+    fs::write(&follower_marker, &follower_release).unwrap();
 }
 
 // A primary store configured to follow a source is refused before it can

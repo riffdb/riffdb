@@ -983,7 +983,8 @@ impl DurableFormatPreflightError {
     /// The typed storage refusal carrying this refusal's remedy and cause.
     #[must_use]
     pub const fn storage_error(self) -> StorageError {
-        StorageError::incompatible_format(
+        StorageError::unsupported_format(
+            self,
             self.remedy(),
             if self.is_newer_release() {
                 FormatRefusalCause::NewerRelease

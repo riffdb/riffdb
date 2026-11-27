@@ -527,6 +527,31 @@ fn open_redb_store(
 
 /// ADR-0399 decision 2: only no store or the exact release marker pair
 /// passes; every other inventory is refused before any engine open.
+/// AFC-002 and `ADR-0399` decision 3 on every role path: a store whose
+/// decoded markers are another release's, or whose markers do not decode, is
+/// refused with the ordinary startup format refusal before any role
+/// discovery or maintenance-receipt reconciliation reads or repairs it.
+/// An ambiguous or unavailable inventory may be this release's own
+/// interrupted publication, which reconciliation completes first; the
+/// ordinary startup preflight still decides it afterwards.
+pub(crate) fn refuse_foreign_format_before_role_recovery(
+    path: &Path,
+) -> Result<(), RedbStartupError> {
+    match preflight_durable_format_path(path) {
+        Err(
+            error @ (RedbDurableFormatPreflightError::Unsupported(_)
+            | RedbDurableFormatPreflightError::Marker(_)),
+        ) => Err(RedbStartupError::Format(StartupFormatFailure::Preflight(
+            error,
+        ))),
+        Ok(_)
+        | Err(
+            RedbDurableFormatPreflightError::AmbiguousInventory
+            | RedbDurableFormatPreflightError::Unavailable,
+        ) => Ok(()),
+    }
+}
+
 fn preflight_redb_startup_format(path: &Path) -> Result<(), RedbStartupError> {
     match preflight_durable_format_path(path) {
         Ok(

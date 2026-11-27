@@ -143,6 +143,10 @@ pub struct StorageError {
     incident_id: Option<IncidentId>,
     remedy: Option<FormatRemedy>,
     cause: Option<FormatRefusalCause>,
+    /// The decoded retained and binary identities of a format refusal
+    /// (`ADR-0399` decision 3, AFC-009); manifest identities only, never a
+    /// path or stored value.
+    format_refusal: Option<crate::DurableFormatPreflightError>,
 }
 
 impl StorageError {
@@ -154,6 +158,7 @@ impl StorageError {
             incident_id,
             remedy: None,
             cause: None,
+            format_refusal: None,
         }
     }
 
@@ -166,7 +171,31 @@ impl StorageError {
             incident_id: None,
             remedy: Some(remedy),
             cause: Some(cause),
+            format_refusal: None,
         }
+    }
+
+    /// The typed unsupported-format refusal of a decoded retained identity,
+    /// carrying both identities, its remedy and its cause.
+    pub(crate) const fn unsupported_format(
+        refusal: crate::DurableFormatPreflightError,
+        remedy: FormatRemedy,
+        cause: FormatRefusalCause,
+    ) -> Self {
+        Self {
+            kind: StorageErrorKind::IncompatibleFormat,
+            incident_id: None,
+            remedy: Some(remedy),
+            cause: Some(cause),
+            format_refusal: Some(refusal),
+        }
+    }
+
+    /// The decoded identities of an unsupported-format refusal, when the
+    /// refusal decided from a decoded marker.
+    #[must_use]
+    pub const fn format_refusal(&self) -> Option<crate::DurableFormatPreflightError> {
+        self.format_refusal
     }
 
     /// Returns the closed failure kind.
@@ -202,6 +231,7 @@ impl fmt::Debug for StorageError {
             .field("incident_id", &self.incident_id)
             .field("remedy", &self.remedy)
             .field("cause", &self.cause)
+            .field("format_refusal", &self.format_refusal)
             .finish()
     }
 }
@@ -209,7 +239,10 @@ impl fmt::Debug for StorageError {
 impl fmt::Display for StorageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.kind.safe_message())?;
-        if let Some(remedy) = self.remedy {
+        if let Some(refusal) = self.format_refusal {
+            // The same line a refused daemon start prints (`RDB-FORMAT-0101`).
+            write!(formatter, "; RDB-FORMAT-0101: {refusal}")?;
+        } else if let Some(remedy) = self.remedy {
             write!(formatter, "; {}", remedy.safe_message())?;
         }
         if let Some(incident_id) = self.incident_id {
