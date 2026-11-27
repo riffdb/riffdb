@@ -287,7 +287,7 @@ fn amendment_one_command_vectors_preserve_exact_mutations_frontiers_and_source_c
 }
 
 /// ADR-0384 decision 3: the frozen catalog V3 vectors. Attribution 36 widens
-/// every catalog V3 frame header to 166 + 4 x 36 bytes under the unchanged V3
+/// every catalog V3 frame header (166 + 4 x 37 bytes since ADR-0403) under the V3
 /// digest, and is refused by every earlier catalog.
 // req: CVT-001
 #[test]

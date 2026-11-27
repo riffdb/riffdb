@@ -1,0 +1,21 @@
+syntax = "proto3";
+package riffdb.storage.v1;
+import "riffdb/storage/v1/changelog_history_state_v3.proto";
+
+// ADR-0403 decision 2: one epoch step of a continued designation, tag
+// 88/revision 1, written on catalog V3 only under attribution EpochStep (37).
+// It moves the store's lineage epoch from `from_epoch` to `to_epoch` at the
+// designation's anchor and keeps the incarnation. It carries no clock or
+// random value. Decoding it grants no leadership; storage rechecks every
+// binding.
+message StoredEpochStepAdministrationV1 {
+  uint64 administration_sequence = 1;
+  bytes database_id = 2;
+  uint64 history_incarnation = 3;
+  uint64 from_epoch = 4;
+  uint64 to_epoch = 5;
+  // The designation's anchor: the history point the step succeeds.
+  StoredChangelogHistoryStateV3.Position predecessor = 6;
+  // SHA-256 over cluster id, designation epoch, anchor and reports digest.
+  bytes designation_digest = 7;
+}

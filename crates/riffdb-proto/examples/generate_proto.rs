@@ -98,6 +98,7 @@ const STORAGE_SOURCES: &[&str] = &[
     "riffdb/storage/v1/primary_fence_v1.proto",
     "riffdb/storage/v1/promotion_administration_v1.proto",
     "riffdb/storage/v1/promotion_retirement_v1.proto",
+    "riffdb/storage/v1/epoch_step_v1.proto",
     "riffdb/storage/v1/validated_prefix_checkpoint_v1.proto",
     "riffdb/storage/v1/retention_watermark_v1.proto",
     "riffdb/storage/v1/vector_evidence_v1.proto",
@@ -179,6 +180,7 @@ const PRODUCTION_SOURCES: &[&str] = &[
     "riffdb/storage/v1/validated_prefix_checkpoint_v1.proto",
     "riffdb/storage/v1/promotion_administration_v1.proto",
     "riffdb/storage/v1/promotion_retirement_v1.proto",
+    "riffdb/storage/v1/epoch_step_v1.proto",
     "riffdb/storage/v1/retention_watermark_v1.proto",
     "riffdb/storage/v1/vector_evidence_v1.proto",
     "riffdb/storage/v1/vector_evidence_index_v1.proto",
@@ -911,6 +913,11 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
     durable(
         "promotion_retirement_v1.proto",
         "StoredPromotionRetirementAdministrationV1",
+        PayloadBound::EncodedMaximum(512),
+    ),
+    durable(
+        "epoch_step_v1.proto",
+        "StoredEpochStepAdministrationV1",
         PayloadBound::EncodedMaximum(512),
     ),
 ];
@@ -1663,7 +1670,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
     let transition_records = durable_registry
-        .get(121..130)
+        .get(121..131)
         .ok_or_else(|| io::Error::other("durable catalog transition registry is incomplete"))?;
     let transition_roles = [
         (
@@ -1683,6 +1690,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         (
             "StoredPromotionRetirementAdministrationV1",
             "durable-promotion-retirement-administration-v1",
+        ),
+        (
+            "StoredEpochStepAdministrationV1",
+            "durable-epoch-step-administration-v1",
         ),
     ];
     for (record, (expected_name, stem)) in transition_records.iter().zip(transition_roles) {
@@ -2480,9 +2491,9 @@ struct BuiltDurableRecord {
 fn build_durable_registry(
     storage: &FileDescriptorSet,
 ) -> Result<Vec<BuiltDurableRecord>, Box<dyn Error>> {
-    if DURABLE_RECORDS.len() != 130 {
+    if DURABLE_RECORDS.len() != 131 {
         return Err(
-            io::Error::other("readable durable registry must contain exactly 130 records").into(),
+            io::Error::other("readable durable registry must contain exactly 131 records").into(),
         );
     }
     if storage.file.len() != STORAGE_SOURCES.len()
@@ -2506,9 +2517,9 @@ fn build_durable_registry(
         .iter()
         .map(|file| file.enum_type.len())
         .sum::<usize>();
-    if message_count != 243 || enum_count != 32 {
+    if message_count != 244 || enum_count != 32 {
         return Err(io::Error::other(format!(
-            "storage schema must contain exactly 243 messages and 32 enums; found {message_count} messages and {enum_count} enums"
+            "storage schema must contain exactly 244 messages and 32 enums; found {message_count} messages and {enum_count} enums"
         ))
         .into());
     }
@@ -2683,6 +2694,7 @@ fn durable_readable_registry_fixture(
         "StoredCommandCapsuleV8",
         "StoredCommandSegmentV7",
         "StoredPromotionRetirementAdministrationV1",
+        "StoredEpochStepAdministrationV1",
     ];
     if completion.name != "StoredRecordRegistryV3"
         || source_records.len() != expected_tail.len()

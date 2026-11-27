@@ -606,6 +606,8 @@ pub enum StoredAdministrationAuditRecordV1 {
     Promotion(Box<crate::StoredPromotionAdministrationV1>),
     /// Audited retirement of one exact promotion control record (`ADR-0379`).
     PromotionRetirement(crate::StoredPromotionRetirementAdministrationV1),
+    /// One epoch step of a continued designation (`ADR-0403`).
+    EpochStep(crate::StoredEpochStepAdministrationV1),
     /// Fully admitted immutable native format/catalog origin fact.
     NativeCatalogTransition(crate::NativeCatalogTransitionAuditV1),
     /// Fully admitted immutable native restore/promotion custody fact.
@@ -627,6 +629,7 @@ impl StoredAdministrationAuditRecordV1 {
             Self::PrimaryFence(record) => record.administration_sequence(),
             Self::Promotion(record) => record.administration_sequence(),
             Self::PromotionRetirement(record) => record.administration_sequence(),
+            Self::EpochStep(record) => record.administration_sequence(),
             Self::NativeCatalogTransition(record) => record.administration_sequence(),
             Self::SourceInheritance(record) => record.administration_sequence(),
         }

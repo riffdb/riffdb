@@ -206,10 +206,12 @@ impl RedbSharedPorts {
                     receipt.mutations().iter().all(is_control_only_mutation)
                 }
                 // A promotion retirement is audit-only: its Audit row, its
-                // request-index row and the administration allocator (ADR-0379).
+                // request-index row and the administration allocator (ADR-0379);
+                // an epoch step is its Audit row and the allocator (ADR-0403).
                 ChangelogAttributionV3::JournaledServiceAudit
                 | ChangelogAttributionV3::DirectApplicationOrServiceAuditGroup
-                | ChangelogAttributionV3::PromotionRetirement => {
+                | ChangelogAttributionV3::PromotionRetirement
+                | ChangelogAttributionV3::EpochStep => {
                     receipt.mutations().iter().all(is_audit_only_mutation)
                 }
                 _ => false,

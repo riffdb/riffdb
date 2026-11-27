@@ -17,9 +17,10 @@ const ORIGINAL_SOURCE_COUNT: usize = 33;
 #[cfg(any(test, feature = "test-fixtures"))]
 const FENCING_SOURCE_COUNT: usize = 34;
 // ADR-0384 decision 3: catalog V3 admits attribution 36 (PromotionRetirement),
-// so its header is 166 + 4 * 36 bytes. No V3 frame shipped before this width;
-// it is frozen by the catalog V3 frame vectors.
-const SOURCE_COUNT: usize = 36;
+// and ADR-0403 decision 11 attribution 37 (EpochStep), so its header is
+// 166 + 4 * 37 bytes. No V3 frame shipped before this width; it is frozen by
+// the catalog V3 frame vectors.
+const SOURCE_COUNT: usize = 37;
 const HEADER_BYTES: usize = 166 + 4 * ORIGINAL_SOURCE_COUNT;
 const FOOTER_BYTES: usize = 48;
 pub(super) const FIXED_FRAME_BYTES: usize = HEADER_BYTES + FOOTER_BYTES;
@@ -687,7 +688,7 @@ mod projection_source_catalog_tests {
             [0x35; 32],
         )
         .expect("source-catalog frames select their own header count");
-        assert_eq!(binding.header_bytes(), 166 + 4 * 36);
+        assert_eq!(binding.header_bytes(), 166 + 4 * 37);
         for (catalog, count) in [
             (AuthoritativeStateCatalogV1.digest(), 33),
             (AuthoritativeStateCatalogV2.digest(), 34),
@@ -746,6 +747,61 @@ mod projection_source_catalog_tests {
             AuthoritativeStateCatalogV3.digest(),
         )
         .unwrap();
+    }
+
+    // req: CPC-027
+    #[test]
+    fn the_epoch_step_attribution_is_admitted_on_catalog_v3_only() {
+        // ADR-0403 decisions 2 and 11: attribution 37 decodes, and only the
+        // catalog V3 header, now 37 counters wide, carries it.
+        assert_eq!(
+            ChangelogAttributionV3::from_tag(37),
+            Some(ChangelogAttributionV3::EpochStep)
+        );
+        let before = DualFrontier::new(
+            Some(CommitSequence::first()),
+            Some(AdministrationSequence::first()),
+        );
+        let step = AuthoritativeTransactionV3::new(
+            AuthoritativeTransactionBindingV3 {
+                database_id: database(),
+                history_incarnation: 3,
+                predecessor: Some(ChangelogTransactionSequence::new(1).unwrap()),
+                sequence: ChangelogTransactionSequence::new(2).unwrap(),
+                predecessor_frontier: before,
+                covered_frontier: DualFrontier::new(
+                    Some(CommitSequence::first()),
+                    AdministrationSequence::first().checked_next(),
+                ),
+                prior_history_hash: [0x35; 32],
+            },
+            ChangelogAttributionV3::EpochStep,
+            vec![
+                AuthoritativeMutationV3::put(
+                    AuthoritativeNamespaceV1::Audit,
+                    &[0x31; 8],
+                    None,
+                    &[0x41],
+                )
+                .unwrap(),
+            ],
+        )
+        .expect("one administration record after an existing head");
+        let encoded = step.encode().unwrap();
+        assert_eq!(
+            AuthoritativeTransactionV3::decode(&encoded)
+                .unwrap()
+                .attribution(),
+            ChangelogAttributionV3::EpochStep
+        );
+        for catalog in [
+            AuthoritativeStateCatalogV1.digest(),
+            AuthoritativeStateCatalogV2.digest(),
+        ] {
+            assert!(validate_receipt_catalog(&step, catalog).is_err());
+        }
+        validate_receipt_catalog(&step, AuthoritativeStateCatalogV3.digest()).unwrap();
+        assert_eq!(ChangelogAttributionV3::from_tag(38), None);
     }
 
     fn hex(source: &str) -> Vec<u8> {

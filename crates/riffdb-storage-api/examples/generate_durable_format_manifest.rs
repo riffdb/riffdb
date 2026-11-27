@@ -213,6 +213,8 @@ fn render_fixture_inventory(
         "fixtures/replication/primary-fence-v1.hex",
         "fixtures/replication/promotion-administration-v1.hex",
         "fixtures/replication/promotion-retirement-administration-v1.hex",
+        "fixtures/replication/epoch-step-administration-v1.hex",
+        "fixtures/replication/changelog-frame-v3-catalog-v3-epoch-step.hex",
         "fixtures/replication/primary-fence-capability-v1.hex",
         "fixtures/replication/changelog-frame-v3-primary-fence.hex",
         "fixtures/replication/catalog-lineage-v3.hex",

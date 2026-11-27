@@ -220,6 +220,7 @@ pub(crate) fn require_direct_attribution(
             | A::ReplicationSourceHold
             | A::PrimaryFence
             | A::PromotionRetirement
+            | A::EpochStep
     ) {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }

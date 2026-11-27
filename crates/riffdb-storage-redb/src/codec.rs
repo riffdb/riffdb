@@ -709,6 +709,9 @@ pub(crate) fn encode_administration_audit_record_v1(
         storage::StoredAdministrationAuditRecordV1::PromotionRetirement(value) => {
             storage::encode_promotion_retirement_administration_v1(value).map_err(codec_error)
         }
+        storage::StoredAdministrationAuditRecordV1::EpochStep(value) => {
+            storage::encode_epoch_step_administration_v1(value).map_err(codec_error)
+        }
         // Native control views retain original framing/charge in their admitted
         // owner. They must not be deep-copied or encoded on an ordinary path.
         storage::StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
@@ -821,6 +824,11 @@ pub(crate) fn decode_administration_audit_record_v1(
             )
         })
         .map_err(codec_error),
+        "riffdb.storage.v1.StoredEpochStepAdministrationV1" => {
+            decode_audit_variant(encoded, storage::decode_epoch_step_administration_v1)
+                .map(|item| map_item(item, storage::StoredAdministrationAuditRecordV1::EpochStep))
+                .map_err(codec_error)
+        }
         "riffdb.storage.v1.StoredRetentionAdministrationV1" => {
             decode_audit_variant(encoded, storage::decode_retention_administration_v1)
                 .map(|item| map_item(item, storage::StoredAdministrationAuditRecordV1::Retention))

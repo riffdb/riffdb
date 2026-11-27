@@ -1996,7 +1996,8 @@ fn serialize_record(
                 riffdb_storage_api::StoredAdministrationAuditRecordV1::Replication(_)
                 | riffdb_storage_api::StoredAdministrationAuditRecordV1::PrimaryFence(_)
                 | riffdb_storage_api::StoredAdministrationAuditRecordV1::Promotion(_)
-                | riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(_) => {
+                | riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(_)
+                | riffdb_storage_api::StoredAdministrationAuditRecordV1::EpochStep(_) => {
                     "replication"
                 }
             };

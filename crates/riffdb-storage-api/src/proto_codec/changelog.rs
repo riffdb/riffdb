@@ -90,6 +90,8 @@ mod promotion;
 pub use promotion::*;
 mod promotion_retirement;
 pub use promotion_retirement::*;
+mod epoch_step;
+pub use epoch_step::*;
 
 mod administration;
 pub use administration::*;

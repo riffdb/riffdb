@@ -77,6 +77,7 @@ pub mod query_module;
 pub mod reactive_module;
 pub mod records;
 pub mod replication_administration;
+mod replication_epoch_step;
 mod replication_follower_acknowledgement;
 pub mod replication_primary_admission;
 mod replication_primary_fence_evidence;
@@ -146,6 +147,9 @@ pub use query_module::*;
 pub use reactive_module::*;
 pub use records::*;
 pub use replication_administration::*;
+pub use replication_epoch_step::{
+    StoredEpochStepAdministrationV1, epoch_step_designation_digest_v1,
+};
 pub use replication_primary_admission::*;
 pub use replication_primary_fence_evidence::{
     PrimaryFenceSourceEvidenceV1, PrimaryFenceSourceEvidenceV2,

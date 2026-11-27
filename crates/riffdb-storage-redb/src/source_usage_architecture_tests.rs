@@ -709,10 +709,15 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "05b2eda86750f2148460f2e0623b7998bcaab172deec9283ff455ddc1451845e",
     ),
     (
+        // Renewed for WP-978 (ADR-0399): a capture under any catalog but V3
+        // is refused as corrupt before a write; no table recipe changed.
         // Renewed for WP-953 (ADR-0380 decision 7): receipt sealing moved
         // into a free function over the same transaction, still opening only
         // META, and the new compose path seals then aborts that transaction,
         // so it commits nothing; no table recipe changed.
+        // Renewed for WP-983 (ADR-0403 decision 11): the EpochStep
+        // attribution joins the direct-attribution list; no table recipe
+        // changed.
         "changelog_v3_write.rs",
         "9e4631a8c551c03c4167172c6922cfe70e3656eb8a3ff487c3acb8be9e3ad413",
     ),

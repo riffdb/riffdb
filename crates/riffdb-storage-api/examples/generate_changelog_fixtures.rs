@@ -208,6 +208,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vec![retirement],
     )?
     .encode()?;
+    // ADR-0403 decisions 2 and 6: a catalog V3 frame carrying one epoch step
+    // (attribution 37) after an existing administration head; its header
+    // names the stepped-to epoch, above the epoch of the receipt's history.
+    let step = AuthoritativeTransactionV3::new(
+        retirement_binding,
+        ChangelogAttributionV3::EpochStep,
+        vec![AuthoritativeMutationV3::put(
+            AuthoritativeNamespaceV1::Audit,
+            b"administration-3",
+            None,
+            b"epoch-step-record",
+        )?],
+    )?;
+    let epoch_step_frame = ChangelogFrameV3::new(
+        ChangelogFrameBindingV3::new(
+            database_id,
+            1,
+            2,
+            AuthoritativeStateCatalogV3.digest(),
+            [0x99; 32],
+        )?,
+        vec![step],
+    )?
+    .encode()?;
     let catalog_v3 = encode_authoritative_state_catalog_v3(AuthoritativeStateCatalogV3)?;
     let admission = admission.encode()?;
     let failure = failure.encode()?;
@@ -334,6 +358,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (
             "changelog-frame-v3-catalog-v3-promotion-retirement.hex",
             catalog_v3_frame.as_slice(),
+        ),
+        (
+            "changelog-frame-v3-catalog-v3-epoch-step.hex",
+            epoch_step_frame.as_slice(),
         ),
         ("leadership-epoch-v1-first.hex", epoch_first.as_bytes()),
         ("leadership-epoch-v1-last.hex", epoch_last.as_bytes()),

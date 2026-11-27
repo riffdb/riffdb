@@ -2583,7 +2583,8 @@ fn build_publication_audit_cache_impl<O: EvidenceAuditReadOwnerV1>(
             | riffdb_storage_api::StoredAdministrationAuditRecordV1::Replication(_)
             | riffdb_storage_api::StoredAdministrationAuditRecordV1::PrimaryFence(_)
             | riffdb_storage_api::StoredAdministrationAuditRecordV1::Promotion(_)
-            | riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(_) => {}
+            | riffdb_storage_api::StoredAdministrationAuditRecordV1::PromotionRetirement(_)
+            | riffdb_storage_api::StoredAdministrationAuditRecordV1::EpochStep(_) => {}
             // Source-control rows only enter this cold path through the actual
             // engine's fixed canonical origin proof above, never this decoder.
             riffdb_storage_api::StoredAdministrationAuditRecordV1::NativeCatalogTransition(_)
@@ -4320,6 +4321,9 @@ fn inspect_audit_row_with_owner<O: EvidenceAuditReadOwnerV1>(
         // The same-pin V3 validation checks the immutable fence, admission and
         // original complete physical receipt. Followers retain only audit authority.
         riffdb_storage_api::StoredAdministrationAuditRecordV1::PrimaryFence(_) => None,
+        // Retained-history validation checks each step against the receipt
+        // that carries it and the lineage it moves (ADR-0403 decision 9).
+        riffdb_storage_api::StoredAdministrationAuditRecordV1::EpochStep(_) => None,
         // A retirement is valid only as the exact, single retirement of the
         // promotion control row it names, reachable through that promotion's
         // request index (ADR-0379 decision 5). Its own index row is the

@@ -3053,6 +3053,23 @@ pub struct StoredEnvelope {
     pub schema_hash: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StoredEpochStepAdministrationV1 {
+    #[prost(uint64, tag = "1")]
+    pub administration_sequence: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub database_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub history_incarnation: u64,
+    #[prost(uint64, tag = "4")]
+    pub from_epoch: u64,
+    #[prost(uint64, tag = "5")]
+    pub to_epoch: u64,
+    #[prost(message, optional, tag = "6")]
+    pub predecessor: ::core::option::Option<stored_changelog_history_state_v3::Position>,
+    #[prost(bytes = "vec", tag = "7")]
+    pub designation_digest: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredEventPolicyAnchorV1 {
     #[prost(message, optional, tag = "1")]
     pub contract: ::core::option::Option<DurableKeySchemaBindingV1>,

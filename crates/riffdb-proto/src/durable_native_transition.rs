@@ -219,3 +219,31 @@ readable_message!(
     PROMOTION_RETIREMENT_ADMINISTRATION_V1_RECORD_SCHEMA
 );
 writable_message!(v1::StoredPromotionRetirementAdministrationV1);
+
+pub(super) const EPOCH_STEP_ADMINISTRATION_V1_RECORD_SCHEMA: RecordSchema<'static> =
+    RecordSchema::new_current(
+        "riffdb.storage.v1.StoredEpochStepAdministrationV1",
+        SchemaHash::from_bytes(*include_bytes!(
+            "../fixtures/durable-epoch-step-administration-v1-schema-hash.bin"
+        )),
+        u32::from_be_bytes({
+            let bounds = *include_bytes!(
+                "../fixtures/durable-epoch-step-administration-v1-record-bound.bin"
+            );
+            [bounds[0], bounds[1], bounds[2], bounds[3]]
+        }) as usize,
+        u32::from_be_bytes({
+            let bounds = *include_bytes!(
+                "../fixtures/durable-epoch-step-administration-v1-record-bound.bin"
+            );
+            [bounds[4], bounds[5], bounds[6], bounds[7]]
+        }) as usize,
+        preflight_payload::<130>,
+        validate_payload::<130, v1::StoredEpochStepAdministrationV1>,
+    )
+    .with_compact_identity(88, 1);
+readable_message!(
+    v1::StoredEpochStepAdministrationV1,
+    EPOCH_STEP_ADMINISTRATION_V1_RECORD_SCHEMA
+);
+writable_message!(v1::StoredEpochStepAdministrationV1);
