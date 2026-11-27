@@ -39549,9 +39549,11 @@ work_packages:
   - ./scripts/check-requirement-coverage
   - ./scripts/handbook check
   - ./scripts/ci-all
-  exit_gate: A status read during an online backup and one during the promotion
-    cutover both return the published phase at the public boundary, no status
-    path acquires the maintenance slot or the receipt lock, and full verification passes.
+  exit_gate: A status read during an online backup returns the published phase at
+    the public boundary; a migration status read during the promotion cutover
+    returns the retryable StorageUnavailable at once and, once the promoted route
+    is installed, Found (ADR-0389 Amendment 1); no status path acquires the
+    maintenance slot or the receipt lock, and full verification passes.
   standing_design_tests:
     interface_safety: No request gains a field and no error kind or retry hint is added; StorageUnavailable from a status read means a real I/O failure, never contention.
     scale: Each status read is constant, bounded file I/O, independent of database size and of how long a writer holds the slot.
@@ -39636,6 +39638,7 @@ work_packages:
   - Keep and cite the existing test `a_follower_refuses_every_maintenance_start_as_follower_mode_until_promoted`, the proof of obligation follower-runs-no-maintenance.
   - The existing abort_that_outlives_the_worker_stop_wait test changed to expect busy for the pending Abort, late Pause and late Resume.
   - Updated pending-abort and pause paragraphs in docs/contracts/MIGRATIONS.md, busy handling in docs/backup-restore.md, and a release-notes entry for the breaking operator response change.
+  - Remove the StorageUnavailable retry from tests/maintenance/offline_maintenance_recovery.rs's terminal create retry; with decision 8 a repeated create after Succeeded is answered from its receipt.
   acceptance_commands:
   - ./scripts/acceptance --wp WP-989
   - ./scripts/check-generated
