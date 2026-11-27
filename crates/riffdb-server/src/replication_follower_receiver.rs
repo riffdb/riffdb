@@ -245,6 +245,14 @@ impl FollowerReceiver {
         self.vote = vote;
     }
 
+    /// Whether the persisted vote maps above this receiver's epoch. The
+    /// receiver then pauses: it applies and acknowledges nothing of that
+    /// epoch, but keeps its durable store and published reads, so the
+    /// frontier reports a designation reads stay answerable.
+    pub(crate) fn fenced_by_vote(&self) -> bool {
+        !self.vote_admits_lineage()
+    }
+
     /// Whether a frame of this receiver's epoch may be applied or
     /// acknowledged now: no persisted vote maps above it.
     fn vote_admits_lineage(&self) -> bool {
@@ -315,9 +323,9 @@ impl FollowerReceiver {
     ) -> Result<Option<Point>, Failure> {
         let mut publication_attempt = self.reads.attempt();
         if !self.vote_admits_lineage() {
-            return Err(Failure::Source(
-                riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-            ));
+            self.stream = None;
+            publication_attempt.complete();
+            return Err(vote_fenced());
         }
         // Ownership leaves self before every possible wait. A cancelled caller
         // cannot regain an applier whose blocking operation may still be running.
@@ -543,9 +551,9 @@ impl FollowerReceiver {
                 return Err(storage(corrupt()));
             }
             if !self.vote_admits_lineage() {
-                return Err(Failure::Source(
-                    riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-                ));
+                self.owner = Some(owner);
+                publication_attempt.complete();
+                return Err(vote_fenced());
             }
             if stream.claim_pending {
                 owner = retire_scratch(owner).await.map_err(storage)?;
@@ -566,9 +574,11 @@ impl FollowerReceiver {
         }
         refuse_reserved_catalog(&bytes).map_err(storage)?;
         if !self.vote_admits_lineage() {
-            return Err(Failure::Source(
-                riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
-            ));
+            // Received after the vote: never applied. The stream is dropped
+            // and the durable writer kept, so reports still read the frontier.
+            self.owner = Some(owner);
+            publication_attempt.complete();
+            return Err(vote_fenced());
         }
         #[cfg(test)]
         if let Some((received, release)) = self.received_barrier.take() {
@@ -876,6 +886,11 @@ fn transient(error: Failure) -> bool {
 }
 fn busy() -> Failure {
     Failure::Unavailable
+}
+/// The receiver's persisted vote maps above its stream's epoch (ADR-0387
+/// decision 6a): nothing more of that epoch is applied or acknowledged.
+fn vote_fenced() -> Failure {
+    Failure::Source(riffdb_service::ReplicationStreamErrorV3::StaleEpoch)
 }
 
 #[cfg(test)]

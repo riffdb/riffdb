@@ -136,6 +136,10 @@ async fn run(
                 }
             }
             Err(error) if transient(error) && receiver.owner.is_some() => {}
+            // Fenced by the control plane's vote: paused, not failed. The
+            // store and its reads stay, so the member still reports its
+            // durable frontier; it retries at the bounded backoff.
+            Err(_) if receiver.fenced_by_vote() && receiver.owner.is_some() => {}
             Err(error) => break Err(error),
         }
         // EOF is also paced: an idle or repeatedly closing source cannot cause
