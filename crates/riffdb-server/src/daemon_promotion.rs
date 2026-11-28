@@ -190,6 +190,10 @@ async fn execute(
         .ok_or(Failure::DrainFailed)?;
     let mut before = before_history.tail();
     let request = attempt.request();
+    operator_promotion_admitted(
+        crate::control_plane_host::configured(),
+        request.lossless_switchover(),
+    )?;
     let maintenance = generation
         .maintenance
         .as_ref()
@@ -279,6 +283,12 @@ async fn execute(
     }
     if request.lossless_switchover() && !lossless_fence_applied(&initial) {
         return Err(Failure::FenceUnavailable);
+    }
+    // The designated epoch is checked before drain, so a node the
+    // designation does not name is refused with its follower intact; the
+    // selection checks it again against the final proof.
+    if frozen.is_none() {
+        designated_epoch(initial.fence().lineage().leadership_epoch())?;
     }
     phase(&owner, attempt, Phase::Draining)?;
     generation.generation = generation
@@ -610,6 +620,40 @@ pub(crate) fn parse_voter_entry(
         None => None,
     };
     Some((hold_id, Some(endpoint), server_name))
+}
+
+/// ADR-0405 decision 9: while a control plane is configured, an operator
+/// promotion other than a lossless switchover is refused before drain; the
+/// control plane promotes a `Fork` designee itself. Without one nothing
+/// changes.
+pub(crate) fn operator_promotion_admitted(
+    control_plane: bool,
+    lossless_switchover: bool,
+) -> Result<(), Failure> {
+    if control_plane && !lossless_switchover {
+        return Err(Failure::AuthorizationDenied);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod operator_promotion_tests {
+    // req: CPC-028
+    use super::*;
+
+    /// Under a control plane only a lossless switchover is an operator
+    /// promotion; the refusal comes before drain, so the follower stays
+    /// intact. Without a control plane every promotion is admitted.
+    #[test]
+    fn a_control_plane_refuses_a_non_lossless_operator_promotion() {
+        assert_eq!(
+            operator_promotion_admitted(true, false),
+            Err(Failure::AuthorizationDenied)
+        );
+        assert_eq!(operator_promotion_admitted(true, true), Ok(()));
+        assert_eq!(operator_promotion_admitted(false, false), Ok(()));
+        assert_eq!(operator_promotion_admitted(false, true), Ok(()));
+    }
 }
 
 /// The epoch this promotion publishes: the designated one under a control

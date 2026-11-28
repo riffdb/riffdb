@@ -257,6 +257,11 @@ pub(crate) fn voter_population() -> Option<VoterPopulation> {
     }))
 }
 
+/// Whether this process hosts a control plane for its database.
+pub(crate) fn configured() -> bool {
+    SETTINGS.get().is_some()
+}
+
 /// Why no epoch can be designated for a promotion of this node.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PromotionEpochRefusal {
