@@ -24,7 +24,13 @@ pub const MAX_PUBLIC_ERROR_BYTES: usize = 16 * 1024;
 #[must_use]
 pub fn public_error_to_proto(error: &DomainPublicError) -> v1::PublicError {
     let details = match error.details() {
-        DomainDetails::None => None,
+        // An operator remedy rides in the details of a denial, which has no
+        // other details (ADR-0405 decision 9).
+        DomainDetails::None => error.operator_remedy().map(|remedy| {
+            v1::public_error::Details::OperatorRemedy(v1::OperatorRemedyDetails {
+                remedy: remedy.as_str().to_owned(),
+            })
+        }),
         DomainDetails::Validation(issues) => Some(v1::public_error::Details::Validation(
             v1::ValidationIssues {
                 issues: issues
@@ -119,6 +125,13 @@ pub fn public_error_from_proto(
         )?),
         (DomainKind::IdempotencyKeyReuse, None) => DomainPublicError::idempotency_key_reuse(),
         (DomainKind::AuthorizationDenied, None) => DomainPublicError::authorization_denied(),
+        (
+            DomainKind::AuthorizationDenied,
+            Some(v1::public_error::Details::OperatorRemedy(details)),
+        ) => DomainPublicError::authorization_denied_with_remedy(
+            riffdb_errors::OperatorRemedyCode::from_str_name(&details.remedy)
+                .ok_or(PublicErrorWireError::InconsistentBoundary)?,
+        ),
         (DomainKind::ConcurrencyDeadlineExceeded, None) => {
             DomainPublicError::concurrency_deadline_exceeded()
         }
@@ -392,7 +405,45 @@ mod tests {
             DomainPublicError::history_incarnation_mismatch(),
             DomainPublicError::overloaded(),
             DomainPublicError::primary_fenced(),
+            DomainPublicError::authorization_denied_with_remedy(
+                riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion,
+            ),
         ]
+    }
+
+    /// ADR-0405 decision 9: a denial's closed remedy crosses the wire
+    /// through the strict decoder; an unknown symbol, or a remedy on any
+    /// other kind, is refused.
+    // req: CPC-028
+    #[test]
+    fn an_operator_remedy_round_trips_only_on_a_denial_with_a_closed_symbol() {
+        let error = DomainPublicError::authorization_denied_with_remedy(
+            riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion,
+        );
+        let bytes = public_error_to_proto(&error).encode_to_vec();
+        let decoded = decode_public_error(&bytes).expect("strict decode");
+        assert_eq!(
+            decoded.operator_remedy(),
+            Some(riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion)
+        );
+        assert_eq!(decoded, error);
+        assert_ne!(decoded, DomainPublicError::authorization_denied());
+        let mut unknown = public_error_to_proto(&error);
+        unknown.details = Some(v1::public_error::Details::OperatorRemedy(
+            v1::OperatorRemedyDetails {
+                remedy: "run_anything".to_owned(),
+            },
+        ));
+        assert_eq!(
+            public_error_from_proto(&unknown),
+            Err(PublicErrorWireError::InconsistentBoundary)
+        );
+        let mut other = public_error_to_proto(&DomainPublicError::storage_unavailable());
+        other.details = public_error_to_proto(&error).details;
+        assert_eq!(
+            public_error_from_proto(&other),
+            Err(PublicErrorWireError::InconsistentBoundary)
+        );
     }
 
     #[test]

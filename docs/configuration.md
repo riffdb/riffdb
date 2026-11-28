@@ -596,7 +596,7 @@ yield or cancellation. Ordinary queued writers keep their FIFO order. The
 32-frame report cadence and existing request deadlines are unchanged.
 Once a follower's proof is complete, its acknowledgement's preparation and
 writer turn are neither delayed by nor charged to that rest; initial validation,
-background validation and reclamation stay paced (ADR-0296 Amendment 1).
+background validation and reclamation stay paced.
 
 Held bootstrap manifest/page reads share that same source certificate through
 a closed native read protocol. The first complete proof advances in bounded

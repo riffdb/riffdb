@@ -87,6 +87,19 @@ a stable `code`, and an `expected` description. It never echoes the rejected
 value. See [Application Errors](../getting-started/APPLICATION-ERRORS.md) for
 language binding behavior.
 
+## Operator remedies
+
+An `authorization_denied` public error can carry one closed operator remedy.
+It names the supported operation to use instead of the refused one. On gRPC
+it is the `operator_remedy` member of `PublicError.details`, holding a closed
+symbol. The strict decoder refuses an unknown symbol, and refuses a remedy
+on any other kind. The CLI prints the symbol as `remedy` and the command as
+`fix` in JSON. Human output ends with `fix: <command>`.
+
+| Remedy | Raised for | `fix` |
+|---|---|---|
+| `use_control_plane_promotion` | `riffdb follower promote` (other than a lossless switchover) while a control plane is configured. It is refused before drain and the follower is intact. See [Control-Plane Promotion](../operations/CONTROL-PLANE-PROMOTION.md). This release cannot configure a control plane yet. | `riffdb cluster promote --target` (not shipped in this release) |
+
 ## Internal failures
 
 Internal sources and panic details remain in bounded structured tracing with an

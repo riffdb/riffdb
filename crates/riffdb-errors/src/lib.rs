@@ -1380,6 +1380,46 @@ impl AuthorizationDiagnosticCode {
     }
 }
 
+/// Closed, value-free operator remedy a public refusal may name: the
+/// supported operation to use instead. It carries no path, address or value.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OperatorRemedyCode {
+    /// A control plane owns promotion: an operator `PromoteFollower` other
+    /// than a lossless switchover is refused before drain, and the operator
+    /// asks the control plane to promote instead (ADR-0405 decision 9).
+    UseControlPlanePromotion,
+}
+
+impl OperatorRemedyCode {
+    /// Complete closed inventory of operator remedies.
+    pub const ALL: [Self; 1] = [Self::UseControlPlanePromotion];
+
+    /// Returns the closed machine-safe remedy symbol.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UseControlPlanePromotion => "use_control_plane_promotion",
+        }
+    }
+
+    /// The command an operator runs instead.
+    #[must_use]
+    pub const fn fix(self) -> &'static str {
+        match self {
+            Self::UseControlPlanePromotion => "riffdb cluster promote --target",
+        }
+    }
+
+    /// Parses one closed machine-safe remedy symbol.
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "use_control_plane_promotion" => Some(Self::UseControlPlanePromotion),
+            _ => None,
+        }
+    }
+}
+
 /// A failure safe to display, serialize, or map at a public transport boundary.
 ///
 /// This type cannot carry arbitrary messages or an error source. Construction
@@ -1393,6 +1433,7 @@ pub struct PublicError {
     incident_id: Option<IncidentId>,
     application_code_hint: Option<ApplicationErrorCode>,
     authorization_diagnostic: Option<AuthorizationDiagnosticCode>,
+    operator_remedy: Option<OperatorRemedyCode>,
 }
 
 impl PartialEq for PublicError {
@@ -1401,6 +1442,7 @@ impl PartialEq for PublicError {
             && self.details == other.details
             && self.incident_id == other.incident_id
             && self.application_code_hint == other.application_code_hint
+            && self.operator_remedy == other.operator_remedy
     }
 }
 
@@ -1412,6 +1454,7 @@ impl PublicError {
             incident_id: None,
             application_code_hint: None,
             authorization_diagnostic: None,
+            operator_remedy: None,
         }
     }
 
@@ -1424,6 +1467,7 @@ impl PublicError {
             incident_id: None,
             application_code_hint: None,
             authorization_diagnostic: None,
+            operator_remedy: None,
         }
     }
 
@@ -1437,6 +1481,31 @@ impl PublicError {
     #[must_use]
     pub const fn authorization_denied() -> Self {
         Self::contextless(PublicErrorKind::AuthorizationDenied)
+    }
+
+    /// Creates an authorization denial that names the closed operator remedy
+    /// to use instead (ADR-0405 decision 9).
+    #[must_use]
+    pub const fn authorization_denied_with_remedy(remedy: OperatorRemedyCode) -> Self {
+        let mut error = Self::contextless(PublicErrorKind::AuthorizationDenied);
+        error.operator_remedy = Some(remedy);
+        error
+    }
+
+    /// The closed operator remedy this failure names, if any.
+    #[must_use]
+    pub const fn operator_remedy(&self) -> Option<OperatorRemedyCode> {
+        self.operator_remedy
+    }
+
+    /// Attaches a closed operator remedy to a decoded authorization denial;
+    /// any other kind is returned unchanged, since only a denial names one.
+    #[must_use]
+    pub const fn with_operator_remedy(mut self, remedy: OperatorRemedyCode) -> Self {
+        if matches!(self.kind, PublicErrorKind::AuthorizationDenied) {
+            self.operator_remedy = Some(remedy);
+        }
+        self
     }
 
     /// Attaches a closed authorization denial diagnostic when developer
@@ -1476,6 +1545,7 @@ impl PublicError {
             incident_id: None,
             application_code_hint: None,
             authorization_diagnostic: None,
+            operator_remedy: None,
         }
     }
 
@@ -1500,6 +1570,7 @@ impl PublicError {
             incident_id: None,
             application_code_hint: None,
             authorization_diagnostic: None,
+            operator_remedy: None,
         }
     }
 
@@ -1512,6 +1583,7 @@ impl PublicError {
             incident_id: Some(incident_id),
             application_code_hint: None,
             authorization_diagnostic: None,
+            operator_remedy: None,
         }
     }
 

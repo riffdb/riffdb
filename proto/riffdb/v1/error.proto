@@ -59,9 +59,18 @@ message PublicError {
     ValidationIssues validation = 5;
     ContractMismatchDetails contract_mismatch = 6;
     CommandExecutionFailureDetails execution_failure = 8;
+    OperatorRemedyDetails operator_remedy = 9;
   }
 
   optional bytes incident_id = 7;
+}
+
+// The closed operator remedy an AUTHORIZATION_DENIED refusal may name: the
+// supported operation to use instead (ADR-0405 decision 9). The symbol is a
+// closed value such as "use_control_plane_promotion"; it carries no path,
+// address or submitted value.
+message OperatorRemedyDetails {
+  string remedy = 1;
 }
 
 message ValidationIssues {

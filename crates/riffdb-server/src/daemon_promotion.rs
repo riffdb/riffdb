@@ -173,6 +173,19 @@ pub(super) async fn run(
             })();
             let reply = match &persisted {
                 Ok(true) | Err(_) => FollowerPromotionPortError::OutcomeUnknown,
+                // The control plane's refusal comes first in `execute`, so a
+                // denial under a configured plane of a non-lossless request
+                // is exactly that refusal (ADR-0405 decision 9).
+                Ok(false)
+                    if failure == Failure::AuthorizationDenied
+                        && operator_promotion_admitted(
+                            crate::control_plane_host::configured(),
+                            attempt.request().lossless_switchover(),
+                        )
+                        .is_err() =>
+                {
+                    FollowerPromotionPortError::ControlPlaneOwnsPromotion
+                }
                 Ok(false) if failure == Failure::AuthorizationDenied => {
                     FollowerPromotionPortError::AuthorizationDenied
                 }

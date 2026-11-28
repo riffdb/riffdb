@@ -578,6 +578,10 @@ pub(crate) fn public_error(input: &[u8]) -> Result<(), PreflightError> {
                 claim_singular(&mut saw_details)?;
                 execution_failure_details(field.require_wire(2)?.bytes)?;
             }
+            9 => {
+                claim_singular(&mut saw_details)?;
+                operator_remedy_details(field.require_wire(2)?.bytes)?;
+            }
             _ => {}
         }
     }
@@ -728,6 +732,19 @@ fn contract_mismatch_details(input: &[u8]) -> Result<(), PreflightError> {
 
 fn execution_failure_details(input: &[u8]) -> Result<(), PreflightError> {
     singular_varint_message(input, 1)
+}
+
+/// One bounded closed remedy symbol (ADR-0405 decision 9).
+fn operator_remedy_details(input: &[u8]) -> Result<(), PreflightError> {
+    let mut cursor = Cursor::new(input);
+    let mut saw_remedy = false;
+    while let Some(field) = cursor.next()? {
+        if field.number == 1 {
+            claim_singular(&mut saw_remedy)?;
+            check_length(field.require_wire(2)?.bytes, 64)?;
+        }
+    }
+    Ok(())
 }
 
 fn singular_varint_message(input: &[u8], field_number: u32) -> Result<(), PreflightError> {

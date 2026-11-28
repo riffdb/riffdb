@@ -1538,13 +1538,24 @@ fn public_error(command: CommandIdentity, error: &PublicError) -> Terminal {
     } else {
         1
     };
-    error_with_exit(
+    let mut terminal = error_with_exit(
         command,
         &PublicErrorDto(error),
         error.code(),
         error.safe_message(),
         exit,
-    )
+    );
+    if let Some(remedy) = error.operator_remedy() {
+        // ADR-0405 decision 9: name the supported command to run instead.
+        terminal.human = Ok(format!(
+            "{}: {}: {}; fix: {}",
+            command.as_str(),
+            error.code(),
+            error.safe_message(),
+            remedy.fix()
+        ));
+    }
+    terminal
 }
 
 fn application_error(command: CommandIdentity, error: &ApplicationError) -> Terminal {
@@ -2290,6 +2301,11 @@ impl Serialize for PublicErrorDto<'_> {
         }
         if let Some(diagnostic) = error.authorization_diagnostic() {
             map.serialize_entry("authorization_diagnostic", diagnostic.as_str())?;
+        }
+        if let Some(remedy) = error.operator_remedy() {
+            // ADR-0405 decision 9: the closed remedy and the command to run.
+            map.serialize_entry("remedy", remedy.as_str())?;
+            map.serialize_entry("fix", remedy.fix())?;
         }
         if let Some(incident_id) = error.incident_id() {
             map.serialize_entry("incident_id", &incident_id.to_string())?;
@@ -5415,6 +5431,39 @@ mod tests {
         assert_eq!(
             terminal.json_bytes().expect("JSON"),
             include_bytes!("../fixtures/output-v1/entity.get.public_error.jsonl")
+        );
+    }
+
+    /// ADR-0405 decision 9: a promotion refused because a control plane owns
+    /// it names the closed remedy and the command to run, in JSON and in
+    /// human output.
+    // req: CPC-028
+    #[test]
+    fn a_control_plane_promotion_refusal_names_its_remedy() {
+        let terminal = client_error(
+            CommandIdentity::FollowerPromote,
+            &ClientError::Public(PublicError::authorization_denied_with_remedy(
+                riffdb_client_rust::OperatorRemedyCode::UseControlPlanePromotion,
+            )),
+        );
+        let json = String::from_utf8(terminal.json_bytes().expect("JSON").to_vec()).unwrap();
+        assert!(json.contains("\"code\":\"authorization_denied\""), "{json}");
+        assert!(
+            json.contains("\"remedy\":\"use_control_plane_promotion\""),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"fix\":\"riffdb cluster promote --target\""),
+            "{json}"
+        );
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = terminal.emit(OutputMode::Human, &mut stdout, &mut stderr);
+        assert_eq!(exit, ExitCode::from(1));
+        let human = String::from_utf8(stderr).unwrap();
+        assert!(
+            human.contains("fix: riffdb cluster promote --target"),
+            "{human}"
         );
     }
 

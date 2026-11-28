@@ -238,6 +238,30 @@ fn promotion_completion_releases_old_policy_and_owner_before_waiting() {
     });
 }
 
+/// ADR-0405 decision 9: an owner refusal because a control plane owns
+/// promotion is an authorization denial naming the closed remedy.
+// req: CPC-028
+#[test]
+fn a_control_plane_owned_promotion_is_denied_with_its_remedy() {
+    run_async(async {
+        let mut h = ServiceHarness::operations();
+        let owner = Arc::new(Owner::default());
+        let service = service(&h, owner.clone());
+        let (context, _cancel) = h.context(9);
+        let completion = service.promote_follower(context, selection(1));
+        let (_, sender) = owner.take();
+        sender.complete(Err(FollowerPromotionPortError::ControlPlaneOwnsPromotion));
+        let error = completion.await.unwrap_err();
+        let error = error.public_error().unwrap();
+        assert_eq!(error.kind(), PublicErrorKind::AuthorizationDenied);
+        assert_eq!(
+            error.operator_remedy(),
+            Some(riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion)
+        );
+        h.stop_coordinator();
+    });
+}
+
 #[test]
 fn promotion_denial_waits_for_external_owner_and_never_grants_drain() {
     run_async(async {

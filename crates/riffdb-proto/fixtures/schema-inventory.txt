@@ -1932,7 +1932,7 @@ messages
     13 application_rpo optional uint64
     14 attempt_steps optional bytes
     15 ingress optional .riffdb.storage.v1.ServiceIngressKindV1
-  riffdb.storage.v1.StoredPromotionAdministrationV2 fields=17
+  riffdb.storage.v1.StoredPromotionAdministrationV2 fields=18
     1 administration_sequence optional uint64
     2 timestamp optional .riffdb.storage.v1.TimestampV1
     3 promotion_operation_id optional bytes
@@ -1940,7 +1940,8 @@ messages
     5 principal optional .riffdb.storage.v1.AuditPrincipalV1
     6 approval_id optional string proto3-optional oneof=_approval_id
     7 attempted_at optional .riffdb.storage.v1.TimestampV1
-    8 fence optional .riffdb.storage.v1.StoredPrimaryFenceAdministrationV2
+    8 fence optional .riffdb.storage.v1.StoredPrimaryFenceAdministrationV2 oneof=fence_evidence
+    18 designation_fence optional .riffdb.storage.v1.StoredPromotionAdministrationV2.DesignationFence oneof=fence_evidence
     9 applied optional .riffdb.storage.v1.StoredChangelogHistoryStateV3.Position
     10 source_history optional .riffdb.storage.v1.StoredChangelogHistoryStateV3
     11 published_incarnation optional uint64
@@ -1950,6 +1951,22 @@ messages
     15 ingress optional .riffdb.storage.v1.ServiceIngressKindV1
     16 published_catalog_digest optional bytes
     17 incarnation_fact optional .riffdb.storage.v1.StoredSourceInheritanceAdministrationV1.OriginReference proto3-optional oneof=_incarnation_fact
+  riffdb.storage.v1.StoredPromotionAdministrationV2.DesignationFence fields=4
+    1 cluster_id optional bytes
+    2 designee optional uint64
+    3 hold_id optional bytes
+    4 reports repeated .riffdb.storage.v1.StoredPromotionAdministrationV2.Report
+  riffdb.storage.v1.StoredPromotionAdministrationV2.PreparedCutover fields=2
+    1 attempt optional uint64
+    2 cutover_hash optional bytes
+  riffdb.storage.v1.StoredPromotionAdministrationV2.Report fields=7
+    1 node_id optional uint64
+    2 vote_term optional uint64
+    3 leadership_epoch optional uint64
+    4 transaction_sequence optional uint64
+    5 history_incarnation optional uint64
+    6 history_hash optional bytes
+    7 prepared_cutover optional .riffdb.storage.v1.StoredPromotionAdministrationV2.PreparedCutover proto3-optional oneof=_prepared_cutover
   riffdb.storage.v1.StoredPromotionRetirementAdministrationV1 fields=12
     1 administration_sequence optional uint64
     2 database_id optional bytes
@@ -3292,6 +3309,8 @@ messages
   riffdb.v1.OperationSchemaIdentity fields=2
     1 schema_id optional string
     2 schema_hash optional bytes
+  riffdb.v1.OperatorRemedyDetails fields=1
+    1 remedy optional string
   riffdb.v1.OutboxDeliveryPage fields=2
     1 items repeated .riffdb.v1.OutboxDeliverySummary
     2 next_cursor optional bytes proto3-optional oneof=_next_cursor
@@ -3397,7 +3416,7 @@ messages
   riffdb.v1.ProvenanceSelection fields=2
     1 commit_sequence optional uint64 oneof=selection
     2 provenance_id optional bytes oneof=selection
-  riffdb.v1.PublicError fields=8
+  riffdb.v1.PublicError fields=9
     1 kind optional .riffdb.v1.PublicErrorKind
     2 code optional string
     3 safe_message optional string
@@ -3405,6 +3424,7 @@ messages
     5 validation optional .riffdb.v1.ValidationIssues oneof=details
     6 contract_mismatch optional .riffdb.v1.ContractMismatchDetails oneof=details
     8 execution_failure optional .riffdb.v1.CommandExecutionFailureDetails oneof=details
+    9 operator_remedy optional .riffdb.v1.OperatorRemedyDetails oneof=details
     7 incident_id optional bytes proto3-optional oneof=_incident_id
   riffdb.v1.QueryProjectionDegraded fields=2
     1 current optional .riffdb.v1.FrontierPosition

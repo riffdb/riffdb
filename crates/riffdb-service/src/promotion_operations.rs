@@ -85,6 +85,10 @@ pub enum FollowerPromotionPortError {
     Unavailable,
     /// Cutover may exist; exact committed reconciliation is required.
     OutcomeUnknown,
+    /// Durable external audit confirms the refusal of an operator promotion
+    /// that a configured control plane owns (ADR-0405 decision 9): the
+    /// operator asks the control plane to promote instead.
+    ControlPlaneOwnsPromotion,
 }
 
 /// Narrow admission into the independently supervised promotion owner.
@@ -209,6 +213,11 @@ impl FollowerPromotionApplication for FollowerPromotionService {
                     }
                     FollowerPromotionPortError::Unavailable => PublicError::storage_unavailable(),
                     FollowerPromotionPortError::OutcomeUnknown => PublicError::outcome_unknown(),
+                    FollowerPromotionPortError::ControlPlaneOwnsPromotion => {
+                        PublicError::authorization_denied_with_remedy(
+                            riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion,
+                        )
+                    }
                 })?;
             if !allowed || !result.matches_request(request) {
                 return Err(PublicError::outcome_unknown().into());

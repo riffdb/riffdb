@@ -3309,6 +3309,8 @@ messages
   riffdb.v1.OperationSchemaIdentity fields=2
     1 schema_id optional string
     2 schema_hash optional bytes
+  riffdb.v1.OperatorRemedyDetails fields=1
+    1 remedy optional string
   riffdb.v1.OutboxDeliveryPage fields=2
     1 items repeated .riffdb.v1.OutboxDeliverySummary
     2 next_cursor optional bytes proto3-optional oneof=_next_cursor
@@ -3414,7 +3416,7 @@ messages
   riffdb.v1.ProvenanceSelection fields=2
     1 commit_sequence optional uint64 oneof=selection
     2 provenance_id optional bytes oneof=selection
-  riffdb.v1.PublicError fields=8
+  riffdb.v1.PublicError fields=9
     1 kind optional .riffdb.v1.PublicErrorKind
     2 code optional string
     3 safe_message optional string
@@ -3422,6 +3424,7 @@ messages
     5 validation optional .riffdb.v1.ValidationIssues oneof=details
     6 contract_mismatch optional .riffdb.v1.ContractMismatchDetails oneof=details
     8 execution_failure optional .riffdb.v1.CommandExecutionFailureDetails oneof=details
+    9 operator_remedy optional .riffdb.v1.OperatorRemedyDetails oneof=details
     7 incident_id optional bytes proto3-optional oneof=_incident_id
   riffdb.v1.QueryProjectionDegraded fields=2
     1 current optional .riffdb.v1.FrontierPosition

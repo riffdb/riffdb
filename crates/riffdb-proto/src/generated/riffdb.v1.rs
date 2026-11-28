@@ -4764,7 +4764,7 @@ pub struct PublicError {
     pub recovery_action: i32,
     #[prost(bytes = "vec", optional, tag = "7")]
     pub incident_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(oneof = "public_error::Details", tags = "5, 6, 8")]
+    #[prost(oneof = "public_error::Details", tags = "5, 6, 8, 9")]
     pub details: ::core::option::Option<public_error::Details>,
 }
 /// Nested message and enum types in `PublicError`.
@@ -4777,7 +4777,14 @@ pub mod public_error {
         ContractMismatch(super::ContractMismatchDetails),
         #[prost(message, tag = "8")]
         ExecutionFailure(super::CommandExecutionFailureDetails),
+        #[prost(message, tag = "9")]
+        OperatorRemedy(super::OperatorRemedyDetails),
     }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OperatorRemedyDetails {
+    #[prost(string, tag = "1")]
+    pub remedy: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ValidationIssues {
