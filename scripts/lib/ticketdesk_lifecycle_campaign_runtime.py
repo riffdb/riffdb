@@ -14,6 +14,7 @@ import tomllib
 from .ticketdesk_lifecycle_campaign_native_epochs import CampaignNativeEpochs
 from .ticketdesk_lifecycle_campaign_disk import CampaignDiskSamples
 from .ticketdesk_lifecycle_campaign_extents import MeasuredExtents
+from .ticketdesk_lifecycle_evidence import evidence_environment
 from .ticketdesk_lifecycle_campaign_resource_model import DISK_LIMITS, PROCESS_LIMITS as LIMITS, admit as admit_resources
 from .ticketdesk_lifecycle_campaign_interference import CampaignInterferenceSamples
 from .ticketdesk_lifecycle_campaign_observer_samples import CampaignObserverSamples
@@ -213,7 +214,8 @@ class CampaignRuntime:
         flight = directory/"telemetry-flight.ndjson"
         child = self.launch("server", [str(self.artifacts/"riffdbd"), "--config", str(self.root/"server.toml"),
                                        "--telemetry-flight-recorder", str(flight)], directory,
-                            environment=dict(os.environ, RIFFDB_LOG_COMPONENTS="server=debug,projection=debug,retention=debug,storage=debug"))
+                            environment=evidence_environment(os.environ,
+                                components="server=debug,projection=debug,retention=debug,storage=debug"))
         output = WorkerOutput(child, directory, "server")
         self.outputs["server"] = output
         self.server_log = directory/"server.stderr"

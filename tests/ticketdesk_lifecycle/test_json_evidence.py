@@ -19,7 +19,7 @@ def as_json(text_line, event_code='RDB-LOG-0900'):
         'schema': 'riffdb.log/v1', 'timestamp': '2026-11-28T00:00:00.000000Z',
         'severity': 'INFO', 'event_code': event_code, 'component': 'server',
         'message': 'bounded process evidence', 'version': '0.2.5',
-        'instance': 'test-instance',
+        'instance_id': 'test-instance',
         'attributes': {'evidence': text_line.rstrip(b'\n').decode('ascii')},
     }
     return json.dumps(record, separators=(',', ':')).encode() + b'\n'

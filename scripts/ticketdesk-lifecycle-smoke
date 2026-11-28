@@ -23,6 +23,7 @@ import time
 from lib.ticketdesk_lifecycle_transient_usage import run_transient_observed
 from lib.ticketdesk_lifecycle_persistent_usage import ObservedProcess
 from lib.ticketdesk_lifecycle_inventory import InventoryError, InventoryMonitor
+from lib.ticketdesk_lifecycle_evidence import evidence_environment
 from lib.ticketdesk_lifecycle_faults import FaultError, LocalArchiveOutage
 from lib.ticketdesk_lifecycle_observations import ObservationError, health_head, projection_backlog
 from lib.ticketdesk_lifecycle_provider_budget import ProviderBudgetError, ProviderLog
@@ -198,6 +199,7 @@ def interrupted_update(root, kind, worker, environment, server, pump, server_bin
             ready = queue.Queue(maxsize=1)
             with (restarted / "server.stderr").open("xb") as errors:
                 server = ObservedProcess([server_binary, "--config", str(config)],
+                    env=evidence_environment(os.environ),
                     observation=restarted / "server.process-usage.json",
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
             pump = threading.Thread(target=pump_ready, args=(server, restarted, ready, server_output_failed), daemon=True)
@@ -633,6 +635,11 @@ def observed_load(root, worker, environment, duration, observer, latest, consume
             process.wait(timeout=5)
             pump.join(timeout=5)
             require(process.returncode == 0 and not pump.is_alive(), "load")
+            # Requested native byte evidence must have been collected; a run
+            # that never opened its collectors produced none to qualify.
+            require(not collect_source_bytes
+                    or None not in (source_bytes, logical_bytes, physical_bytes),
+                    "native_bytes_not_collected")
             if providers is not None:
                 summary = providers.finish(int((time.monotonic() - started) * 1000000000))
                 write(root, "provider-budget-observation.json", json.dumps(summary, sort_keys=True) + "\n")
@@ -1009,7 +1016,9 @@ tls_server_name = "127.0.0.1"
     latest = queue.Queue(maxsize=1)
     inventory = InventoryMonitor(root / "data") if args.online_retention else None
     with (root / "server.stderr").open("xb") as errors:
+        # Storage evidence is INFO; an inherited quieter level would silence it.
         server = ObservedProcess([server_binary, "--config", str(config)],
+                                  env=evidence_environment(os.environ),
                                   observation=root / "server.process-usage.json",
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
         pump = threading.Thread(target=pump_ready, args=(server, root, ready, server_output_failed), daemon=True)

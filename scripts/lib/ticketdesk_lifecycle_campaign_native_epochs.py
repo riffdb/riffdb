@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import stat
 
+from .ticketdesk_lifecycle_evidence import evidence_line, is_dropped_line
 from .ticketdesk_lifecycle_campaign_process_roster import CampaignProcessRoster, MAX_INCARNATIONS
 from .ticketdesk_lifecycle_native_observer import (
     NativeObserverProcess, NativeSamples, MAX_SAMPLES, FIELDS as NATIVE_FIELDS,
@@ -339,13 +340,19 @@ class CampaignNativeEpochs:
                     self._close_retired_log(retired_kind, elapsed_ns, partial_bytes=len(encoded))
                     return True
                 return False
+            # A full storage evidence outlet lost samples; no gap clock can
+            # stand in for them.
+            require(not is_dropped_line(encoded), "campaign_epoch_evidence_dropped")
+            # Storage evidence is the same line in either log format
+            # (ADR-0407); the provider protocol is text mode only.
+            line = evidence_line(encoded)
             name = next((name for name, prefix in LOG_FAMILIES.items()
-                         if encoded.startswith(prefix)), None)
+                         if line.startswith(prefix)), None)
             if name in seen:
                 self.log_source.seek(offset)
                 return False
             if name is not None:
-                self._observe_component(name, encoded, elapsed_ns)
+                self._observe_component(name, line, elapsed_ns)
                 seen.add(name)
 
     @fenced

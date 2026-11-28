@@ -5,6 +5,8 @@ Storage evidence reaches daemon stderr through the server's typed diagnostic
 registry. Text mode writes the versioned line itself; `riffdb.log/v1` JSON
 mode writes one record whose `attributes.evidence` carries the same line.
 Collectors normalize a JSON record to that line and parse it unchanged.
+A full outlet drops samples and reports the loss with its own versioned line;
+every collector refuses a run that reports one.
 """
 import json
 
@@ -36,3 +38,41 @@ def evidence_line(encoded):
     if len(line) > MAX_EVIDENCE_LINE_BYTES:
         return encoded
     return line + b"\n" if encoded.endswith(b"\n") else line
+
+
+DROPPED_FAMILY = b"riffdb-storage-evidence-dropped-"
+EVIDENCE_LEVELS = frozenset({"info", "debug", "trace"})
+
+
+def is_dropped_line(encoded):
+    """True when the daemon reports storage evidence lost by its bounded outlet.
+
+    Any version of the dropped family counts, in text or JSON log format. A
+    collector that sees one cannot claim complete evidence and must refuse.
+    """
+    line = evidence_line(encoded)
+    return type(line) is bytes and line.startswith(DROPPED_FAMILY)
+
+
+def evidence_environment(environment, components=None):
+    """Return a daemon environment that emits INFO storage evidence on stderr.
+
+    Evidence lines are INFO records of the server component. The environment
+    overrides the ambient level, stderr and component selections, and any
+    `[logging]` document, so none of them can silently suppress evidence.
+    """
+    selected = "server=info" if components is None else components
+    if type(selected) is not str or len(selected) > 1024:
+        raise ValueError("evidence_log_level")
+    levels = {}
+    for entry in selected.split(","):
+        name, separator, level = entry.partition("=")
+        if not separator or name in levels:
+            raise ValueError("evidence_log_level")
+        levels[name] = level
+    if levels.get("server") not in EVIDENCE_LEVELS:
+        raise ValueError("evidence_log_level")
+    result = dict(environment)
+    result.update(RIFFDB_LOG_LEVEL="info", RIFFDB_LOG_STDERR="true",
+                  RIFFDB_LOG_COMPONENTS=selected)
+    return result

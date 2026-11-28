@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from .ticketdesk_lifecycle_provider_budget import ProviderBudgetError, ProviderLog
-from .ticketdesk_lifecycle_evidence import evidence_line
+from .ticketdesk_lifecycle_evidence import evidence_line, is_dropped_line
 
 PREFIX = b"riffdb-retention-physical-bytes-v1\t"
 FAMILY = b"riffdb-retention-physical-bytes-"
@@ -32,6 +32,7 @@ def require(condition, code):
 
 def parse_sample(encoded):
     encoded = evidence_line(encoded)
+    require(not is_dropped_line(encoded), "physical_bytes_evidence_dropped")
     require(type(encoded) is bytes, "physical_bytes_shape")
     if not encoded.startswith(FAMILY):
         return None
@@ -116,6 +117,8 @@ class PhysicalBytesSamples:
     def finish(self, elapsed_ns):
         require(type(elapsed_ns) is int and self.duration_ns <= elapsed_ns <= MAX_U64,
                 "physical_bytes_clock")
+        # A daemon below INFO, or one that never reported, produced no evidence.
+        require(self.count > 0, "physical_bytes_no_samples")
         require(all(self.coverage), "physical_bytes_sample_coverage")
         require(self.last_ns is not None and self.duration_ns - self.last_ns <= MAX_GAP_NS,
                 "physical_bytes_sample_gap")

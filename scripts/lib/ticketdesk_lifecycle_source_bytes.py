@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from .ticketdesk_lifecycle_provider_budget import ProviderBudgetError, ProviderLog
-from .ticketdesk_lifecycle_evidence import evidence_line
+from .ticketdesk_lifecycle_evidence import evidence_line, is_dropped_line
 
 PREFIX = b"riffdb-retention-source-bytes-v1\t"
 PREFIX_V2 = b"riffdb-retention-source-bytes-v2\t"
@@ -31,6 +31,7 @@ def require(condition, code):
 
 def parse_sample(encoded):
     encoded = evidence_line(encoded)
+    require(not is_dropped_line(encoded), "source_bytes_evidence_dropped")
     require(type(encoded) is bytes, "source_bytes_shape")
     if not encoded.startswith(FAMILY):
         return None
@@ -67,6 +68,7 @@ FIELDS_V2 = FIELDS | {"reused_rows", "checked_rows", "subtracted_rows",
 def parse_sample_v2(encoded):
     """V2 counts actual new scans separately from qualified reuse and cuts."""
     encoded = evidence_line(encoded)
+    require(not is_dropped_line(encoded), "source_bytes_evidence_dropped")
     require(type(encoded) is bytes and encoded.startswith(PREFIX_V2)
             and len(encoded) <= MAX_LINE_BYTES and encoded.endswith(b"\n"),
             "source_bytes_shape")
@@ -103,6 +105,7 @@ def parse_sample_v2(encoded):
 
 def parse_native_sample(encoded):
     encoded = evidence_line(encoded)
+    require(not is_dropped_line(encoded), "source_bytes_evidence_dropped")
     # The legacy V1 reader remains closed; native collection dispatches explicitly.
     if type(encoded) is bytes and encoded.startswith(PREFIX_V2):
         return parse_sample_v2(encoded)
@@ -161,6 +164,8 @@ class SourceBytesSamples:
     def finish(self, elapsed_ns):
         require(type(elapsed_ns) is int and self.duration_ns <= elapsed_ns <= MAX_U64,
                 "source_bytes_clock")
+        # A daemon below INFO, or one that never reported, produced no evidence.
+        require(self.count > 0, "source_bytes_no_samples")
         require(all(self.coverage), "source_bytes_sample_coverage")
         require(self.last_ns is not None and self.duration_ns - self.last_ns <= MAX_GAP_NS,
                 "source_bytes_sample_gap")

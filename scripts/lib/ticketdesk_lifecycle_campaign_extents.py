@@ -13,6 +13,7 @@ from .ticketdesk_lifecycle_inventory import (
     ExtentInventory, InventoryError, parse_retirement,
     MAX_LOG_BYTES, MAX_LOG_LINE_BYTES, MAX_LOG_LINES,
 )
+from .ticketdesk_lifecycle_evidence import is_dropped_line
 
 SECOND = 10**9
 
@@ -100,6 +101,8 @@ class MeasuredExtents:
                     if not line.endswith(b"\n"):
                         require(killed and consumed == before.st_size, "campaign_extent_log_partial")
                         break
+                    # A full outlet lost native records; absence proves nothing.
+                    require(not is_dropped_line(line), "campaign_extent_evidence_dropped")
                     record = parse_retirement(line)
                     if record is not None:
                         generation = record["generation"]
