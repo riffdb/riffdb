@@ -57,7 +57,7 @@ const MAX_COMMIT_COLLECTION_ITEMS: usize = 4_096;
 const MAX_DIAGNOSTICS: usize = 32;
 const MAX_EXPECTED_TOKENS: usize = 16;
 const MAX_BUILD_FEATURES: usize = 64;
-const MAX_AUTHENTICATED_HEALTH_COMPONENTS: usize = 8;
+const MAX_AUTHENTICATED_HEALTH_COMPONENTS: usize = 9;
 const MAX_BUILD_STRING_BYTES: usize = 128;
 const MAX_COMMAND_EXPLAIN_ITEMS: usize = 4_096;
 const MAX_COMMAND_BATCH_ITEMS: usize = 16;
@@ -2920,6 +2920,13 @@ fn validate_health_response(message: &v1::HealthResponse) -> Result<(), PublicWi
                     (v1::HealthComponentKind::PromotionReceipt, None) => return Err(PublicWireError::MissingRequiredField),
                     (_, Some(_)) => return Err(PublicWireError::NonCanonical),
                     (_, None) => {}
+                }
+                // ADR-0406 decision 2: archive collection never withdraws
+                // authoritative readiness, so it is never UNAVAILABLE.
+                if kind == v1::HealthComponentKind::Archive
+                    && component.status == v1::HealthComponentStatus::Unavailable as i32
+                {
+                    return Err(PublicWireError::NonCanonical);
                 }
                 previous = component.component;
             }

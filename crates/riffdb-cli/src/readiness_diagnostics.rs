@@ -53,6 +53,7 @@ impl ReadinessDiagnostic {
                 v1::HealthComponentKind::VectorStaleness => "vector_staleness",
                 v1::HealthComponentKind::Replication => "replication",
                 v1::HealthComponentKind::PromotionReceipt => "promotion_receipt",
+                v1::HealthComponentKind::Archive => "archive",
                 v1::HealthComponentKind::Unspecified => return None,
             },
         })
@@ -118,6 +119,9 @@ impl ReadinessDiagnostic {
                 }
                 Some(v1::HealthComponentKind::PromotionReceipt) => {
                     "restore the exact promotion receipt into the receipt ledger, or acknowledge its loss with `riffdb follower acknowledge-receipt-loss`"
+                }
+                Some(v1::HealthComponentKind::Archive) => {
+                    "inspect the archive collector's RDB-LOG-0004 and riffdb-archive-v1 diagnostics; correct its sink or backup"
                 }
                 Some(v1::HealthComponentKind::CommitCoordinator) => {
                     "inspect commit-coordinator health and incident logs; retry after the component becomes healthy"
@@ -214,12 +218,14 @@ pub(crate) fn role_provisioning_ready(health: &v1::AuthenticatedHealth) -> bool 
     if health.status == HealthStatus::Ready as i32 {
         return true;
     }
-    // A primary still acknowledging its followers' administration prefix, and
-    // a retired promotion's missing receipt (ADR-0379 decision 11), degrade
-    // health without withdrawing readiness. Nothing else does.
+    // A primary still acknowledging its followers' administration prefix, a
+    // retired promotion's missing receipt (ADR-0379 decision 11) and a failing
+    // archive collector (ADR-0406) degrade health without withdrawing
+    // readiness. Nothing else does.
     let tolerated_degradation = |component: &v1::HealthComponent| {
         component.status == Status::Degraded as i32
             && ((component.component == Kind::PromotionReceipt as i32)
+                || (component.component == Kind::Archive as i32)
                 || (component.component == Kind::Replication as i32
                     && component.replication.as_ref().is_some_and(|replication| {
                         replication.role == v1::ReplicationRole::Primary as i32

@@ -226,27 +226,7 @@ impl PortCapacityPermit<(), OperationalHealthSnapshot, OperationalStatusError>
             ),
         );
         let result = result.and_then(|snapshot| {
-            let snapshot = if self
-                .archive_status
-                .as_ref()
-                .is_some_and(crate::archive_worker::ArchiveWorkersStatus::any_degraded)
-            {
-                let mut components = snapshot.into_components();
-                for component in &mut components {
-                    if component.component() == HealthComponentKind::AuthoritativeStorage
-                        && component.status() == HealthComponentStatus::Healthy
-                    {
-                        *component = ComponentHealth::new(
-                            HealthComponentKind::AuthoritativeStorage,
-                            HealthComponentStatus::Degraded,
-                        );
-                    }
-                }
-                OperationalHealthSnapshot::new(components)
-                    .map_err(|_| OperationalStatusError::Integrity)?
-            } else {
-                snapshot
-            };
+            let snapshot = attach_archive(snapshot, self.archive_status.as_ref())?;
             let snapshot = attach_promotion_receipt(
                 snapshot,
                 self.promotion_receipt
@@ -342,6 +322,22 @@ fn required_health_snapshot(
 /// acknowledged reports it healthy with the acknowledged finding. Readiness
 /// is never lowered. A present receipt, or no retired promotion, reports no
 /// component.
+/// ADR-0406: archive collection reports its own component, read live from
+/// every collector on each request, only when an archive is configured.
+/// Authoritative storage is never changed for it (ADR-0203 decision 5).
+fn attach_archive(
+    snapshot: OperationalHealthSnapshot,
+    archives: Option<&crate::archive_worker::ArchiveWorkersStatus>,
+) -> Result<OperationalHealthSnapshot, OperationalStatusError> {
+    let Some(status) = archives.and_then(crate::archive_worker::ArchiveWorkersStatus::health)
+    else {
+        return Ok(snapshot);
+    };
+    let mut components = snapshot.into_components();
+    components.push(ComponentHealth::new(HealthComponentKind::Archive, status));
+    OperationalHealthSnapshot::new(components).map_err(|_| OperationalStatusError::Integrity)
+}
+
 fn attach_promotion_receipt(
     snapshot: OperationalHealthSnapshot,
     receipt: Option<riffdb_storage_redb::RetiredPromotionReceiptV1>,

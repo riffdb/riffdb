@@ -5428,6 +5428,7 @@ fn authenticated_health_payload(
                     riffdb_service::HealthComponentKind::VectorStaleness => "vector_staleness",
                     riffdb_service::HealthComponentKind::Replication => "replication",
                     riffdb_service::HealthComponentKind::PromotionReceipt => "promotion_receipt",
+                    riffdb_service::HealthComponentKind::Archive => "archive",
                 },
                 status: match component.status() {
                     riffdb_service::HealthComponentStatus::Healthy => "healthy",

@@ -3631,6 +3631,7 @@ impl Serialize for HealthComponentDto<'_> {
             Ok(v1::HealthComponentKind::VectorStaleness) => "vector_staleness",
             Ok(v1::HealthComponentKind::Replication) => "replication",
             Ok(v1::HealthComponentKind::PromotionReceipt) => "promotion_receipt",
+            Ok(v1::HealthComponentKind::Archive) => "archive",
             _ => return Err(S::Error::custom("health component")),
         };
         let status = match v1::HealthComponentStatus::try_from(self.0.status) {
@@ -5349,6 +5350,7 @@ mod tests {
             "vector_staleness" => v1::HealthComponentKind::VectorStaleness,
             "replication" => v1::HealthComponentKind::Replication,
             "promotion_receipt" => v1::HealthComponentKind::PromotionReceipt,
+            "archive" => v1::HealthComponentKind::Archive,
             unknown => panic!("unknown health component {unknown}"),
         };
         let status = match value["status"].as_str().expect("component status") {

@@ -41,6 +41,9 @@ enum HealthComponentKind {
   // ADR-0379 decision 11: a retired promotion's external receipt. Reported
   // only while its standing finding is raised or acknowledged.
   HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT = 8;
+  // ADR-0406: archive collection. Reported only when at least one archive is
+  // configured; HEALTHY or DEGRADED, never UNAVAILABLE, and without detail.
+  HEALTH_COMPONENT_KIND_ARCHIVE = 9;
 }
 
 enum HealthComponentStatus {

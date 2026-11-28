@@ -315,8 +315,8 @@ async fn archive_worker_notifies_confirmed_frame_observer_for_each_persisted_fra
         fixture._ports.archive_job_engine_custody_v1(),
         Some(observer),
     );
-    assert_eq!(running.0.len(), 1);
-    caught_up(&mut running.0[0], fixture.head).await;
+    assert_eq!(running.workers.len(), 1);
+    caught_up(&mut running.workers[0], fixture.head).await;
     drop(running);
     let backup =
         RedbVerifiedArchiveBackup::open(&fixture.root.path().join("backups/baseline")).unwrap();

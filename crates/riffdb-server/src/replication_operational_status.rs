@@ -85,6 +85,8 @@ impl ProductionOperationalStatusPort {
             };
             let snapshot = OperationalHealthSnapshot::new(components)
                 .map_err(|_| OperationalStatusError::Integrity)?;
+            // ADR-0406 decision 5: the live collector status on every request.
+            let snapshot = attach_archive(snapshot, base.archive_status.as_ref())?;
             let snapshot = attach_promotion_receipt(
                 snapshot,
                 base.promotion_receipt

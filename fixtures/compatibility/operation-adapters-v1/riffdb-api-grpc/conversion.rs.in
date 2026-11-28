@@ -4488,6 +4488,7 @@ pub fn health_result_to_proto(
                         HealthComponentKind::PromotionReceipt => {
                             v1::HealthComponentKind::PromotionReceipt
                         }
+                        HealthComponentKind::Archive => v1::HealthComponentKind::Archive,
                     };
                     let status = match component.status() {
                         HealthComponentStatus::Healthy => v1::HealthComponentStatus::Healthy,

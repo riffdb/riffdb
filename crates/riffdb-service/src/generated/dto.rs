@@ -5062,6 +5062,9 @@ pub enum HealthComponentKind {
     /// A retired promotion's external receipt (ADR-0379 decision 11),
     /// reported only while its standing finding is raised or acknowledged.
     PromotionReceipt,
+    /// Archive collection (ADR-0406), reported only when an archive is
+    /// configured: healthy or degraded, never unavailable, without detail.
+    Archive,
 }
 
 /// The standing finding of a retired promotion whose external receipt is
@@ -5515,6 +5518,13 @@ fn canonicalize_health_components(
     }) {
         return Err(ServiceDtoError::OutOfRange);
     }
+    // ADR-0406 decision 2: archive collection is never unavailable.
+    if components.iter().any(|component| {
+        component.component() == HealthComponentKind::Archive
+            && component.status() == HealthComponentStatus::Unavailable
+    }) {
+        return Err(ServiceDtoError::OutOfRange);
+    }
     Ok(())
 }
 
@@ -5570,7 +5580,7 @@ fn classify_health_for_role(
         matches!(component.component(),
             HealthComponentKind::Projection | HealthComponentKind::Outbox
                 | HealthComponentKind::VectorStaleness | HealthComponentKind::Replication
-                | HealthComponentKind::PromotionReceipt
+                | HealthComponentKind::PromotionReceipt | HealthComponentKind::Archive
         ) && component.status() != HealthComponentStatus::Healthy
     }) { HealthStatus::Degraded } else { HealthStatus::Ready }
 }

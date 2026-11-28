@@ -3134,6 +3134,7 @@ fn health_component(value: i32) -> Result<&'static str, ResponseConversionError>
         Some(v1::HealthComponentKind::VectorStaleness) => Ok("vector_staleness"),
         Some(v1::HealthComponentKind::Replication) => Ok("replication"),
         Some(v1::HealthComponentKind::PromotionReceipt) => Ok("promotion_receipt"),
+        Some(v1::HealthComponentKind::Archive) => Ok("archive"),
         Some(v1::HealthComponentKind::Unspecified) | None => Err(ResponseConversionError),
     }
 }

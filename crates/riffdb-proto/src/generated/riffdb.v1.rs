@@ -1390,6 +1390,7 @@ pub enum HealthComponentKind {
     VectorStaleness = 6,
     Replication = 7,
     PromotionReceipt = 8,
+    Archive = 9,
 }
 impl HealthComponentKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1407,6 +1408,7 @@ impl HealthComponentKind {
             Self::VectorStaleness => "HEALTH_COMPONENT_KIND_VECTOR_STALENESS",
             Self::Replication => "HEALTH_COMPONENT_KIND_REPLICATION",
             Self::PromotionReceipt => "HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT",
+            Self::Archive => "HEALTH_COMPONENT_KIND_ARCHIVE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1423,6 +1425,7 @@ impl HealthComponentKind {
             "HEALTH_COMPONENT_KIND_VECTOR_STALENESS" => Some(Self::VectorStaleness),
             "HEALTH_COMPONENT_KIND_REPLICATION" => Some(Self::Replication),
             "HEALTH_COMPONENT_KIND_PROMOTION_RECEIPT" => Some(Self::PromotionReceipt),
+            "HEALTH_COMPONENT_KIND_ARCHIVE" => Some(Self::Archive),
             _ => None,
         }
     }

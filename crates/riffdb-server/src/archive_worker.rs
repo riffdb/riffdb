@@ -179,11 +179,20 @@ impl<S: ArchiveFrameSinkV1> Pump<S> {
     }
 }
 
-/// Process-local live health tracker shared between archive workers and
-/// operational status reporting (D-07).
+/// Process-local live collector status shared between archive workers and
+/// the authenticated health executor (ADR-0406).
 #[derive(Clone, Default)]
 pub(crate) struct ArchiveWorkersStatus {
-    receivers: Arc<std::sync::Mutex<Vec<watch::Receiver<Status>>>>,
+    inner: Arc<std::sync::Mutex<RegisteredArchives>>,
+}
+
+#[derive(Default)]
+struct RegisteredArchives {
+    /// At least one archive is configured.
+    configured: bool,
+    /// A configured collector could not be started.
+    unavailable: bool,
+    receivers: Vec<watch::Receiver<Status>>,
 }
 
 impl ArchiveWorkersStatus {
@@ -191,19 +200,28 @@ impl ArchiveWorkersStatus {
         Self::default()
     }
 
-    fn register(&self, receiver: watch::Receiver<Status>) {
-        if let Ok(mut list) = self.receivers.lock() {
-            list.push(receiver);
-        }
-    }
-
-    /// Returns true if any configured archive worker is currently reporting a
-    /// sink or collector failure.
-    pub(crate) fn any_degraded(&self) -> bool {
-        let Ok(list) = self.receivers.lock() else {
-            return true;
+    /// The archive health component's status, read live from every
+    /// collector on each call: absent with no archive configured, degraded
+    /// while any collector records a failure or could not start, healthy
+    /// otherwise. It is never unavailable and carries no detail.
+    pub(crate) fn health(&self) -> Option<riffdb_service::HealthComponentStatus> {
+        use riffdb_service::HealthComponentStatus;
+        let Ok(registered) = self.inner.lock() else {
+            return Some(HealthComponentStatus::Degraded);
         };
-        list.iter().any(|rx| rx.borrow().failure.is_some())
+        if !registered.configured {
+            return None;
+        }
+        let failed = registered.unavailable
+            || registered
+                .receivers
+                .iter()
+                .any(|receiver| receiver.borrow().failure.is_some());
+        Some(if failed {
+            HealthComponentStatus::Degraded
+        } else {
+            HealthComponentStatus::Healthy
+        })
     }
 }
 
@@ -379,7 +397,13 @@ impl Drop for Worker {
 }
 
 /// Graph-owned bounded set; every collector is joined before database close.
-pub(crate) struct RunningArchiveWorkers(Vec<Worker>);
+pub(crate) struct RunningArchiveWorkers {
+    workers: Vec<Worker>,
+    /// At least one archive is configured.
+    configured: bool,
+    /// A configured collector could not be started.
+    unavailable: bool,
+}
 impl RunningArchiveWorkers {
     pub(crate) fn start(
         archives: Vec<ConfiguredArchive>,
@@ -391,9 +415,15 @@ impl RunningArchiveWorkers {
     }
 
     pub(crate) fn register_status(&self, target: &ArchiveWorkersStatus) {
-        for worker in &self.0 {
-            target.register(worker.status.clone());
-        }
+        let Ok(mut registered) = target.inner.lock() else {
+            return;
+        };
+        registered.configured |= self.configured;
+        registered.unavailable |=
+            self.unavailable || self.workers.iter().any(|worker| worker.thread.is_none());
+        registered
+            .receivers
+            .extend(self.workers.iter().map(|worker| worker.status.clone()));
     }
 
     pub(crate) fn start_with_observer(
@@ -404,6 +434,8 @@ impl RunningArchiveWorkers {
         observer: Option<ArchiveConfirmedFrameObserver>,
     ) -> Self {
         let mut workers = Vec::new();
+        let configured = !archives.is_empty();
+        let mut unavailable = false;
         for archive in archives
             .into_iter()
             .filter(|archive| archive.backup().is_some())
@@ -419,6 +451,7 @@ impl RunningArchiveWorkers {
                     None,
                 ));
             } else {
+                unavailable = true;
                 crate::operational_logging::emit(
                     crate::operational_logging::OperationalEvent::ArchiveUnavailable(
                         archive.name(),
@@ -426,13 +459,17 @@ impl RunningArchiveWorkers {
                 );
             }
         }
-        Self(workers)
+        Self {
+            workers,
+            configured,
+            unavailable,
+        }
     }
     pub(crate) fn shutdown(&mut self) {
-        for worker in &self.0 {
+        for worker in &self.workers {
             worker.stop();
         }
-        for worker in self.0.drain(..) {
+        for worker in self.workers.drain(..) {
             worker.join();
         }
     }

@@ -4671,6 +4671,42 @@ fn public_client_vectors(descriptors: &FileDescriptorSet) -> Result<String, Box<
             &finding_health,
         );
     }
+    // ADR-0406: archive collection reports its own component, healthy while
+    // its collectors run and degraded while one records a failure; it never
+    // lowers readiness and carries no detail.
+    for (representation, status, overall) in [
+        (
+            "archive-healthy",
+            v1::HealthComponentStatus::Healthy,
+            v1::HealthStatus::Ready,
+        ),
+        (
+            "archive-degraded",
+            v1::HealthComponentStatus::Degraded,
+            v1::HealthStatus::Degraded,
+        ),
+    ] {
+        let mut archive_health = public_authenticated_health();
+        if let Some(v1::health_response::Result::Authenticated(health)) =
+            archive_health.result.as_mut()
+        {
+            health.status = overall as i32;
+            health.components.push(v1::HealthComponent {
+                component: v1::HealthComponentKind::Archive as i32,
+                status: status as i32,
+                replication: None,
+                promotion_receipt: None,
+            });
+        }
+        append_client_vector(
+            &mut output,
+            "AdminService.Health",
+            "response",
+            representation,
+            "riffdb.v1.HealthResponse",
+            &archive_health,
+        );
+    }
 
     append_client_vector(
         &mut output,
