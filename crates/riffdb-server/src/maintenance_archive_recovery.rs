@@ -101,6 +101,14 @@ pub(in crate::maintenance_driver) fn run_recovery(
             false
         };
         if !published {
+            // ADR-0404 Amendment 1 decision 2: another release's backup is
+            // refused from its decoded identity before the live target is
+            // authorized or the archive is opened.
+            if let Some(refusal) =
+                super::recovery_backup_format_refusal(storage.ordinary_ref(), request.backup_name())
+            {
+                return Err(DriverFault::ArtifactStorage(refusal));
+            }
             let credential = credential.ok_or(DriverFault::StagedAuthorization)?;
             super::preauthorize_live_target_if_present(
                 storage.ordinary_ref(),

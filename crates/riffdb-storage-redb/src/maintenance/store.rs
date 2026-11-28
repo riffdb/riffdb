@@ -1561,6 +1561,21 @@ impl RedbMaintenanceStorage {
         Ok(stage)
     }
 
+    /// Decides only a named backup's own release format, reading its bounded
+    /// manifest and format marker and nothing else (`ADR-0404` Amendment 1
+    /// decision 2). An error whose [`StorageError::format_refusal`] is set
+    /// names another release's decoded identity; every other error is left
+    /// to the full restore path, which decides it as before.
+    #[doc(hidden)]
+    pub fn preflight_backup_format(&self, backup_name: &BackupNameV1) -> Result<(), StorageError> {
+        self.verify_path_ownership()?;
+        let backup_directory = self.named_backup_directory(backup_name);
+        let pinned = PinnedDirectory::open(&backup_directory)?;
+        pinned.verify()?;
+        crate::backup::preflight_backup_format(&backup_directory)?;
+        pinned.verify()
+    }
+
     /// Opens an immutable read-only authorization snapshot of a named backup
     /// artifact without copying or staging any files.
     #[doc(hidden)]

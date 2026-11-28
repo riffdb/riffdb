@@ -952,6 +952,14 @@ pub(crate) fn run_recovery_restore(
         ) && !configured_target_matches
     });
     let prepared = if needs_staged_safe_point {
+        if let Some(refusal) =
+            recovery_backup_format_refusal(storage.ordinary_ref(), request.backup_name())
+        {
+            return Err(MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                artifact_storage_failure(&refusal),
+            ));
+        }
         let Some(credential) = credential else {
             return Err(MaintenanceDriverFailure::without_receipt(
                 operation_id,
@@ -1862,6 +1870,22 @@ pub(crate) fn preauthorize_live_target_if_present(
         )?;
     }
     Ok(())
+}
+
+/// `ADR-0404` Amendment 1 decision 2: in recovery mode a backup another
+/// release wrote is refused from its decoded identity before the live target
+/// is opened or any credential is authorized, so it is reported as the
+/// unsupported-format refusal, never an authorization or availability failure.
+/// Any other preflight error is left to the full path, which decides it as
+/// before, so a missing backup name stays indistinguishable from a denied one.
+pub(crate) fn recovery_backup_format_refusal(
+    storage: &riffdb_storage_redb::RedbMaintenanceStorage,
+    backup_name: &riffdb_types::BackupNameV1,
+) -> Option<StorageError> {
+    match storage.preflight_backup_format(backup_name) {
+        Err(error) if error.format_refusal().is_some() => Some(error),
+        Ok(()) | Err(_) => None,
+    }
 }
 
 pub(crate) fn preauthorize_recovery_restore(

@@ -731,14 +731,28 @@ async fn start_recovery_restore(
             return Err(pre_submit_admission_failure(error));
         }
     };
-    let result =
-        match wait_with_control(&control, service.deadline_scheduler.as_ref(), receipt).await {
-            Ok(Ok(Ok(result))) => result,
-            Ok(Ok(Err(error))) => return Err(recovery_port_failure(&service, error)),
-            Ok(Err(PortDriverStopped)) | Err(_) => {
-                return Err(post_submit_start_uncertainty());
-            }
-        };
+    let result = match wait_with_control(&control, service.deadline_scheduler.as_ref(), receipt)
+        .await
+    {
+        Ok(Ok(Ok(result))) => result,
+        Ok(Ok(Err(RecoveryOfflineMaintenancePortError::UnsupportedFormat(refusal)))) => {
+            recovery_format_refusal(
+                &service,
+                OfflineMaintenanceOperationObservation::new(
+                    expected.operation_id(),
+                    OfflineMaintenanceOperationKind::RestoreBackup,
+                    expected.backup_name().clone(),
+                    expected.input_hash(),
+                    crate::OfflineMaintenanceObservationPhase::FailedClosed,
+                    Some(crate::OfflineMaintenanceObservationFailure::UnsupportedFormat(refusal)),
+                ),
+            )?
+        }
+        Ok(Ok(Err(error))) => return Err(recovery_port_failure(&service, error)),
+        Ok(Err(PortDriverStopped)) | Err(_) => {
+            return Err(post_submit_start_uncertainty());
+        }
+    };
     if !observation_matches_restore(result.operation(), &expected) {
         return Err(recovery_internal_failure(
             &service,
@@ -965,6 +979,26 @@ fn observation_port_failure(
     }
 }
 
+/// ADR-0404 Amendment 1 decision 2: a recovery-mode restore of a backup
+/// another release wrote is answered as decision 5 answers it, with the
+/// failed-closed operation, the unsupported-format class, both identities and
+/// the remedy. Recovery admits no receipt before staged authorization, so this
+/// terminal observation is decided from the immutable backup alone: a retry
+/// decides the same refusal again, and recovery stays open for another backup.
+fn recovery_format_refusal(
+    service: &RecoveryOfflineMaintenanceServiceInner,
+    observation: Result<OfflineMaintenanceOperationObservation, crate::ServiceDtoError>,
+) -> ServiceResult<OfflineMaintenanceStartResult> {
+    observation
+        .and_then(|observation| {
+            OfflineMaintenanceStartResult::new(
+                crate::OfflineMaintenanceStartDisposition::Terminal,
+                observation,
+            )
+        })
+        .map_err(|_| recovery_internal_failure(service, MaintenanceInternalDefect::LowerIntegrity))
+}
+
 fn recovery_port_failure(
     service: &RecoveryOfflineMaintenanceServiceInner,
     error: RecoveryOfflineMaintenancePortError,
@@ -985,6 +1019,8 @@ fn recovery_port_failure(
         RecoveryOfflineMaintenancePortError::Integrity => {
             recovery_internal_failure(service, MaintenanceInternalDefect::LowerIntegrity)
         }
+        // Answered by `recovery_format_refusal` before this mapping.
+        RecoveryOfflineMaintenancePortError::UnsupportedFormat(_) => unsupported_format_failure(),
     }
 }
 

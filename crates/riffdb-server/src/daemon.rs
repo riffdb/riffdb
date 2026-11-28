@@ -4596,12 +4596,24 @@ fn classify_recovery_driver_failure(
             RecoveryOfflineMaintenancePortError::AuthorizationDenied,
             true,
         ),
-        // An unsupported-format refusal reaches here only when its terminal
-        // receipt could not be persisted (ADR-0404): nothing was staged or
-        // replaced, and a retry records it.
+        // ADR-0404 Amendment 1 decision 2: recovery refuses another
+        // release's backup from its decoded identity before the live target
+        // is authorized and admits no receipt for it. The refusal is reported
+        // with both identities and the remedy, never as unavailable, and
+        // recovery stays open for another backup.
+        OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+            retained,
+            binary,
+            action,
+        } => match crate::maintenance_adapter::format_refusal(retained, binary, action) {
+            Ok(refusal) => (
+                RecoveryOfflineMaintenancePortError::UnsupportedFormat(refusal),
+                true,
+            ),
+            Err(_) => (RecoveryOfflineMaintenancePortError::Integrity, false),
+        },
         OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable
-        | OfflineMaintenanceReceiptFailureV1::StorageUnavailable
-        | OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. } => {
+        | OfflineMaintenanceReceiptFailureV1::StorageUnavailable => {
             (RecoveryOfflineMaintenancePortError::Unavailable, true)
         }
         OfflineMaintenanceReceiptFailureV1::ArtifactInvalid
