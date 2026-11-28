@@ -40994,6 +40994,22 @@ work_packages:
       zero_downtime_evolution (no tsc) the only failure; check-generated (protobuf and
       package assets current) stops only at its Node syntax step, and the handbook check
       and check-container-startup stop only at their TypeScript and release-build steps.
+      After the final review (F1-F4), a_daemon_restarts_over_a_normal_mode_format_refusal_receipt
+      (tests/replication_archive_restore/recovery_refusal.rs) refuses a newer and an earlier
+      backup, ordinary and archive, in normal mode, restarts the daemon and finds each
+      refusal again. With the reconciliation guard withheld it was RED with startup refused,
+      kind=maintenance_storage class=IncompatibleFormat, and it is GREEN. The unauthorized
+      recovery test also restores this release's backup from an archive no collector wrote,
+      which must get the missing name's denial, and asserts one RDB-LOG-0308 record each
+      for that backup and the missing name, with the archive, a fault class and
+      outcome authorization_denied and no path. With the log call withheld it was RED with
+      "absent - 0 records" and it is GREEN.
+      a_masked_archive_recovery_fault_is_logged_once_per_class_in_a_bounded_set covers the
+      classes and the bound. recovery_port_admitted now fails after STARTUP_TIMEOUT instead
+      of waiting forever. The replication_archive_restore binary with its ignored CLI tests
+      (17 tests) passed five runs in a row, scripts/check-archive-cli passes, and
+      offline_maintenance_recovery and the riffdb-server library (797 tests) pass, as does
+      clippy on riffdb-server and riffdb-storage-redb.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
@@ -41099,7 +41115,9 @@ work_packages:
       576065883 (boundary test), 74711bd0e (decode-guard test), 7a89e61f7 (handbook) and
       5d5a5cda9 (review N1-N3).
     - ADR-0404 Amendment 2 commits f44372797 (boundary tests), 1d734caa0 (authorize first),
-      88d4878ca (test helper comment) and 642cce38f (handbook, and review N4).
+      88d4878ca (test helper comment) and 642cce38f (handbook, and review N4); after the final
+      review 013a4466b (restart and masked-fault tests, port deadline), e85c60e75
+      (RDB-LOG-0308) and 8984fa8ac (handbook F1, F2).
     - ADR-0406 - HealthComponentKind 9 (archive) is reported only when at least one archive
       is configured. ArchiveWorkersStatus::health reads every collector's watch status on
       each call - absent with none configured, DEGRADED while any records a failure or a
@@ -41135,7 +41153,16 @@ work_packages:
     - Archive recovery without a live admission maps every failure before the staged
       authorization (missing binding, archive open, staging, replay, authorization join) to
       StagedAuthorization, as ordinary recovery's preauthorize_recovery_restore already did,
-      so a missing name is not distinguishable from a foreign or denied one (F-42).
+      so a missing name is not distinguishable from a foreign or denied one (F-42). Each
+      masked fault emits OperationalEvent::RecoveryArchiveFaultMasked, RDB-LOG-0308
+      (storage, warn), naming the backup, the archive, a closed fault class and outcome
+      authorization_denied, once per backup, archive and class per process, in a set
+      capped at 256 keys.
+    - Authorization comes before disclosure, not before reading.
+      authorize_recovery_format runs the live authorization first when the live store is
+      readable, then always runs preflight_backup_format, so that an unauthorized refusal
+      can be logged with both identities. No reply reflects the markers until
+      authorization succeeds, and the handbook says so.
     - Startup reconciliation accepts a terminal RestoreBackup receipt that recorded
       UnsupportedFormat with no manifest identity, staged database or stage, whose named
       backup validate_immutable_backup refuses as another release's; before, any such
