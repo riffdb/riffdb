@@ -505,13 +505,13 @@ after those checks pass. Denial before admission leaves no receipt or target
 replacement. Without a live authority, every failure before that staged
 authorization is answered with the same `AuthorizationDenied` as an unknown
 backup name: an unknown name, an unreadable or corrupt archive, a transient I/O
-error and a replay failure alike, so the reply never discloses which backups or
-archives exist. With operational logging on, one `RDB-LOG-0308` record
+error and a replay failure alike, so the reply carries nothing that
+distinguishes them. With operational logging on, one `RDB-LOG-0308` record
 (`storage`, warn) names the backup, the archive and the masked fault class
 (a closed name such as `artifact_unavailable`, `artifact_invalid`,
 `storage_unavailable`, `validation_failed` or `internal_failure`, never a path) with `outcome`
-`authorization_denied`, at most once per backup, archive and class while the
-process runs. Recovery offers no ordinary application operations, backup creation,
+`authorization_denied`, at most once per configured archive and class while the
+process runs (every archive name no binding configures shares one bucket). Recovery offers no ordinary application operations, backup creation,
 or receipt polling.
 
 An interrupted restore with an unreadable target uses the same staged checks
