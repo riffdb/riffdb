@@ -75,9 +75,9 @@ pub(crate) fn current_promotion(
         Err(error) => return Err(table_error(error)),
     };
     Ok(match retirement_of(&record, &audit, &index)? {
-        // The retirement is written under the current lineage: the promotion's
-        // own, or after ADR-0384's cut the same lineage under catalog V3.
-        Some(retirement) if retirement.lineage() == current => {
+        // The retirement is written under the promotion's lineage, which the
+        // current lineage is or continues by epoch steps (ADR-0403 decision 1).
+        Some(retirement) if retirement.lineage().continues_into(current) => {
             CurrentPromotion::Retired(record, retirement)
         }
         Some(_) => return Err(corrupt()),
@@ -238,7 +238,9 @@ fn current_record_and_lineage(
     };
     // Catalog V2 writes promotion revision 1 and catalog V3 revision 2
     // (ADR-0325 decision 2); the outer record identity selects the decoder.
-    // The published lineage is the lineage the promotion's anchor created.
+    // The published lineage is the lineage the promotion's anchor created;
+    // epoch steps after that anchor raise the store's epoch without moving
+    // the anchor (ADR-0403 decisions 1 and 10).
     let published = named.lineage();
     let lineage = current.lineage();
     Ok(decode_control(value.value())?
@@ -246,7 +248,7 @@ fn current_record_and_lineage(
             record
                 .attempt()
                 .selection()
-                .is_some_and(|selection| selection.published_lineage() == published)
+                .is_some_and(|selection| selection.published_lineage().continues_into(published))
         })
         .map(|record| (record, lineage)))
 }
@@ -662,14 +664,20 @@ pub(crate) fn validate_record(
             return Err(corrupt());
         }
     }
+    // The current promotion: its lineage at the retained epoch, or its
+    // anchor still the retained anchor after epoch steps (ADR-0403
+    // decisions 1 and 10). Either names it, and then both must hold.
     if (
         expected.lineage().history_incarnation(),
         expected.lineage().leadership_epoch(),
     ) == (
         retained.lineage().history_incarnation(),
         retained.lineage().leadership_epoch(),
-    ) {
-        if expected.lineage() != retained.lineage() || expected.anchor() != retained.anchor() {
+    ) || expected.anchor() == retained.anchor()
+    {
+        if !expected.lineage().continues_into(retained.lineage())
+            || expected.anchor() != retained.anchor()
+        {
             return Err(corrupt());
         }
         if retained.minimum_resume() == retained.anchor()
@@ -798,7 +806,7 @@ impl PromotionValidation {
         // The receipt table holds only the current lineage's chain; an older
         // lineage's retirement keeps its audit reciprocity alone.
         let expected = retirement_receipt(record)?;
-        if record.lineage() == retained.lineage()
+        if record.lineage().continues_into(retained.lineage())
             && expected.binding().sequence > retained.minimum_resume().sequence()
             && let Some(actual) = receipts.receipt(expected.binding().sequence, None)?
             && actual.encode().map_err(|_| corrupt())?

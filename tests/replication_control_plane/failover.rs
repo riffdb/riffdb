@@ -527,3 +527,15 @@ async fn a_designee_killed_while_draining_promotes_once() {
 async fn a_designee_killed_offline_promotes_once() {
     a_designee_killed_at("live-offline").await;
 }
+
+// req: CPC-028
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_designee_killed_at_cutover_pending_promotes_once() {
+    a_designee_killed_at("live-cutover-pending").await;
+}
+
+// req: CPC-028
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
+    a_designee_killed_at("live-cutover-committed").await;
+}

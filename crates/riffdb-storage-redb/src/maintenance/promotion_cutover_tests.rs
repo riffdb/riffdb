@@ -465,6 +465,7 @@ fn a_continue_after_a_fork_promotion_steps_from_the_promotion_anchor() {
             std::sync::Arc::new(riffdb_storage_api::NoChangelogPublicationPort),
         )
         .unwrap();
+    drop(owner);
     let ports = crate::RedbOperationalPorts {
         shared: store.shared,
     };
@@ -535,6 +536,24 @@ fn a_continue_after_a_fork_promotion_steps_from_the_promotion_anchor() {
             .unwrap(),
         EpochStepOutcomeV1::AlreadyStepped(_)
     ));
+    drop(ports);
+    // A restart's role recovery still finds the promotion, retired, under
+    // the stepped lineage, and the store validates cold.
+    let owner =
+        RedbMaintenanceStorage::open_for_promotion_recovery(&database_path, scope.join("backups"))
+            .unwrap();
+    match owner.discover_promotion().unwrap() {
+        crate::PromotionDiscoveryV1::Retired(retired) => {
+            assert_eq!(retired.control(), &record);
+        }
+        crate::PromotionDiscoveryV1::Unretired(_) => panic!("found unretired"),
+        crate::PromotionDiscoveryV1::None => panic!("the stepped store's promotion is not found"),
+    }
+    drop(owner);
+    let database = redb::Database::open(&database_path).unwrap();
+    crate::changelog_v3_retained_validation::assert_full_pinned_oracle(
+        database.begin_read().unwrap(),
+    );
 }
 
 fn copy_dir_recursive(source: &std::path::Path, target: &std::path::Path) {
