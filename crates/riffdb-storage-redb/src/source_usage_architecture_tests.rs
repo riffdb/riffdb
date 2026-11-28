@@ -749,9 +749,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // corrections; no table recipe changed. Renewed for WP-1000
         // (ADR-0407): the legacy-journal refusal replaces a print and a path,
         // and `SharedRedb` gains the evidence outlet and its drain accessor;
+        // no table recipe changed. Renewed again for WP-1000: the
+        // legacy-journal refusal becomes `pub(crate)` so backup reuses it;
         // no table recipe changed.
         "store.rs",
-        "f3be9e0d734cabffc87aaa5e53710bfe863d10808611233d67702ebc156581f9",
+        "0b1664f705fcce8bd18d405b94dbbb80367718c9f025ad49b9ff966068f07344",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

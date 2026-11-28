@@ -2957,16 +2957,10 @@ impl RedbOfflineRestore {
                     return Err(corrupt());
                 }
             }
-            None => {
-                staged_journal.create_legacy_journal(
-                    &crate::journal::JournalFileHeader::with_frontiers(
-                        manifest.database_id(),
-                        manifest.last_commit_sequence(),
-                        None,
-                        [0; 32],
-                    ),
-                )?;
-            }
+            // A manifest without a journal artifact was written by an
+            // earlier release; it is refused, never given a fresh journal
+            // (`ADR-0407` decision 4, `ADR-0399` decision 3).
+            None => return Err(incompatible()),
         }
         validate_backup_journal(
             staged_journal.path(),
@@ -3634,9 +3628,8 @@ pub(crate) fn validate_backup_journal(
 
 pub(crate) fn backup_journal_error(error: crate::journal::JournalIoError) -> StorageError {
     match error {
-        crate::journal::JournalIoError::Corrupt | crate::journal::JournalIoError::LegacyFormat => {
-            corrupt()
-        }
+        crate::journal::JournalIoError::Corrupt => corrupt(),
+        crate::journal::JournalIoError::LegacyFormat => crate::store::legacy_journal_error(),
         crate::journal::JournalIoError::Capacity => limit_exceeded(),
         crate::journal::JournalIoError::Io | crate::journal::JournalIoError::Stopped => {
             storage_error(StorageErrorKind::Unavailable)
@@ -5356,33 +5349,6 @@ impl MaterializationArtifact {
         self.staged.path = destination.to_path_buf();
         self.verify()
     }
-
-    /// This is the existing no-journal backup compatibility path: reset_journal
-    /// has deliberately replaced the original zero-length temporary file.
-    /// No validation proof or engine has yet existed. Never use for ordinary
-    /// identity verification or after a failed/uncertain materialization.
-    fn create_legacy_journal(
-        &mut self,
-        header: &crate::journal::JournalFileHeader,
-    ) -> Result<(), StorageError> {
-        self.verify()?;
-        if let Some((_, file)) = &self.identity
-            && file.metadata().map_err(io_unavailable)?.len() != 0
-        {
-            return Err(corrupt());
-        }
-        fs::remove_file(self.path()).map_err(io_unavailable)?;
-        crate::journal::reset_journal(self.path(), header).map_err(backup_journal_error)?;
-        if let Some((parent, file)) = &mut self.identity {
-            parent.verify()?;
-            *file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.staged.path)
-                .map_err(io_unavailable)?;
-        }
-        self.verify()
-    }
 }
 
 fn open_private_materialization_database(
@@ -5530,6 +5496,9 @@ fn unknown() -> StorageError {
     storage_error(StorageErrorKind::CommitStatusUnknown)
 }
 
+#[cfg(test)]
+#[path = "backup_legacy_journal_tests.rs"]
+mod legacy_journal_tests;
 #[cfg(test)]
 #[path = "backup_v3_tests.rs"]
 mod v3_tests;

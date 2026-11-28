@@ -11,7 +11,7 @@ pub(crate) fn scan_online_source_suffix_with_media(
     mut visit: impl FnMut(&JournalFrame, Option<StubLocator>) -> Result<(), JournalIoError>,
 ) -> Result<Option<(JournalFileHeader, JournalScanTail)>, JournalIoError> {
     let mut file = media.open_read(path).map_err(|_| JournalIoError::Io)?;
-    // Active native lanes have already upgraded any empty legacy journal.
+    // Format preflight refused any legacy journal before the store opened.
     // Refuse an unknown header before allocating or reading any frame payload.
     let extent = read_selected_extent_header(&mut file, true)?;
     if extent.logical.database_id() != expected_database {

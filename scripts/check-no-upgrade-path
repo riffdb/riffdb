@@ -104,6 +104,10 @@ FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
         "legacy journal migration",
         re.compile(r"\bmigrate_\w*legacy\w*|\bLegacyNonEmpty\b|RDB-STORAGE-UPGRADE"),
     ),
+    (
+        "legacy journal reader",
+        re.compile(r"\bcreate_legacy_journal\b|\bJournalFileHeader::decode\b"),
+    ),
 )
 
 
@@ -218,6 +222,10 @@ def self_test() -> None:
         "legacy journal migration": (
             "crates/d/src/journal.rs",
             "fn migrate_empty_legacy_journal_with_media_and_capacity() {}\n",
+        ),
+        "legacy journal reader": (
+            "crates/d/src/backup.rs",
+            "let header = JournalFileHeader::decode(&buf)?;\n",
         ),
     }
 

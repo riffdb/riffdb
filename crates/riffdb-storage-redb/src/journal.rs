@@ -1291,40 +1291,6 @@ impl JournalFileHeader {
         bytes
     }
 
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, JournalCodecError> {
-        if bytes.len() != FILE_HEADER_BYTES {
-            return Err(JournalCodecError::Truncated);
-        }
-        if bytes[..8] != FILE_MAGIC
-            || !matches!(
-                read_u16(bytes, 8)?,
-                FRAME_VERSION_V3 | FRAME_VERSION_V4 | FRAME_VERSION_V5
-            )
-        {
-            return Err(JournalCodecError::UnknownVersion);
-        }
-        if digest(&bytes[..74]).as_slice() != &bytes[74..] {
-            return Err(JournalCodecError::Checksum);
-        }
-        let database_id = DatabaseId::from_bytes(read_array::<16>(bytes, 10)?)
-            .map_err(|_| JournalCodecError::InvalidValue)?;
-        let checkpoint = read_u64(bytes, 26)?;
-        let checkpoint_sequence = if checkpoint == 0 {
-            None
-        } else {
-            CommitSequence::new(checkpoint)
-                .ok_or(JournalCodecError::InvalidValue)?
-                .into()
-        };
-        let checkpoint_administration_sequence = AdministrationSequence::new(read_u64(bytes, 34)?);
-        Ok(Self {
-            database_id,
-            checkpoint_sequence,
-            checkpoint_administration_sequence,
-            checkpoint_frame_hash: read_array::<HASH_BYTES>(bytes, 42)?,
-        })
-    }
-
     pub(crate) fn database_id(&self) -> DatabaseId {
         self.database_id
     }
@@ -7144,14 +7110,9 @@ fn read_journal_header_database_id(
         return Ok(header.logical.database_id());
     }
     if magic == FILE_MAGIC {
-        let mut buf = [0_u8; FILE_HEADER_BYTES];
-        file.read_exact_at(&mut buf, 0).map_err(|_| {
-            crate::error::storage_error(riffdb_storage_api::StorageErrorKind::CorruptData)
-        })?;
-        let header = JournalFileHeader::decode(&buf).map_err(|_| {
-            crate::error::storage_error(riffdb_storage_api::StorageErrorKind::CorruptData)
-        })?;
-        return Ok(header.database_id());
+        // A legacy journal is another release's format; its header is never
+        // decoded (`ADR-0407` decision 4, `ADR-0399` decision 3).
+        return Err(crate::store::legacy_journal_error());
     }
     Err(crate::error::storage_error(
         riffdb_storage_api::StorageErrorKind::CorruptData,
@@ -7174,8 +7135,8 @@ pub(crate) fn prepare_foreign_capacity_restore_fixture(
     Ok(())
 }
 
-/// The generation of the extent at `path`, if one exists; a legacy journal
-/// file counts as generation zero.
+/// The generation of the extent at `path`, if one exists. A legacy journal
+/// is another release's format and is refused, never given a generation.
 pub(crate) fn extent_generation_with_media(
     media: &dyn JournalMedia,
     path: &Path,
@@ -7189,7 +7150,7 @@ pub(crate) fn extent_generation_with_media(
     file.read_exact(&mut magic)
         .map_err(|_| JournalIoError::Corrupt)?;
     if magic == FILE_MAGIC {
-        return Ok(Some(0));
+        return Err(JournalIoError::LegacyFormat);
     }
     read_selected_extent_header(&mut file, false).map(|extent| Some(extent.generation))
 }
@@ -7706,19 +7667,6 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&sealed).expect("preserved source").len(),
             oversized as u64
-        );
-    }
-
-    #[test]
-    fn file_header_round_trips_and_rejects_substitution() {
-        let header = JournalFileHeader::new(database_id(1), Some(sequence(7)), [0x22; 32]);
-        let encoded = header.encode();
-        assert_eq!(JournalFileHeader::decode(&encoded), Ok(header));
-        let mut substituted = encoded;
-        substituted[40] ^= 1;
-        assert_eq!(
-            JournalFileHeader::decode(&substituted),
-            Err(JournalCodecError::Checksum)
         );
     }
 

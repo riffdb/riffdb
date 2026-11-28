@@ -6454,7 +6454,9 @@ fn journal_storage_error(error: crate::journal::JournalCodecError) -> StorageErr
 /// A legacy durability journal is another release's format (`ADR-0407`
 /// decision 4, `ADR-0399` decision 3): refused with this release's only
 /// remedy for an earlier format, never migrated, and never naming a path.
-fn legacy_journal_error() -> StorageError {
+/// A legacy (pre-extent) durability journal is another release's format
+/// (`ADR-0407` decision 4, `ADR-0399` decision 3), wherever it is read.
+pub(crate) fn legacy_journal_error() -> StorageError {
     StorageError::incompatible_format(
         riffdb_storage_api::FormatRemedy::CreateNewDatabase,
         riffdb_storage_api::FormatRefusalCause::EarlierRelease,
