@@ -1018,7 +1018,7 @@ tls_server_name = "127.0.0.1"
     with (root / "server.stderr").open("xb") as errors:
         # Storage evidence is INFO; an inherited quieter level would silence it.
         server = ObservedProcess([server_binary, "--config", str(config)],
-                                  env=evidence_environment(os.environ),
+                                  env=evidence_environment(os.environ, provider_text=True),
                                   observation=root / "server.process-usage.json",
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
         pump = threading.Thread(target=pump_ready, args=(server, root, ready, server_output_failed), daemon=True)

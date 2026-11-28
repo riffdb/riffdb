@@ -215,7 +215,8 @@ class CampaignRuntime:
         child = self.launch("server", [str(self.artifacts/"riffdbd"), "--config", str(self.root/"server.toml"),
                                        "--telemetry-flight-recorder", str(flight)], directory,
                             environment=evidence_environment(os.environ,
-                                components="server=debug,projection=debug,retention=debug,storage=debug"))
+                                components="server=debug,projection=debug,retention=debug,storage=debug",
+                                provider_text=True))
         output = WorkerOutput(child, directory, "server")
         self.outputs["server"] = output
         self.server_log = directory/"server.stderr"

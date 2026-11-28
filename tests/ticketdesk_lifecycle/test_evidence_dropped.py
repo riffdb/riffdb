@@ -156,7 +156,7 @@ class EvidenceLogLevel(unittest.TestCase):
         self.assertGreaterEqual(len(launches), 2)
         for start in launches:
             call = script[start:script.index('stderr=errors)', start)]
-            self.assertIn('env=evidence_environment(os.environ)', call)
+            self.assertIn('env=evidence_environment(os.environ', call)
 
 
 if __name__ == '__main__':

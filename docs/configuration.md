@@ -248,7 +248,9 @@ only when `level` (and any `server` entry under `components`) is `info`,
 `debug` or `trace`. At `warn` or `error` the daemon writes no evidence at all.
 The qualification scripts start `riffdbd` with `RIFFDB_LOG_LEVEL=info` and a
 `server` component level of `info` or below, and refuse a run that produced no
-evidence.
+evidence. Launches whose stderr is also read for `[riffdbd-diag]` provider
+samples force `RIFFDB_LOG_FORMAT=text`; the campaign refuses a provider sample
+in JSON form, and every provider collector refuses a run with none.
 
 Reload rejection uses `RDB-LOG-0101` with a closed cause, retained-configuration
 status, and repair guidance. Successful reconciliation uses `RDB-LOG-0102`.

@@ -54,12 +54,14 @@ def is_dropped_line(encoded):
     return type(line) is bytes and line.startswith(DROPPED_FAMILY)
 
 
-def evidence_environment(environment, components=None):
+def evidence_environment(environment, components=None, *, provider_text=False):
     """Return a daemon environment that emits INFO storage evidence on stderr.
 
     Evidence lines are INFO records of the server component. The environment
     overrides the ambient level, stderr and component selections, and any
     `[logging]` document, so none of them can silently suppress evidence.
+    A launch whose stderr is read for `[riffdbd-diag]` provider samples also
+    forces text format: that protocol has no JSON form a collector accepts.
     """
     selected = "server=info" if components is None else components
     if type(selected) is not str or len(selected) > 1024:
@@ -75,4 +77,6 @@ def evidence_environment(environment, components=None):
     result = dict(environment)
     result.update(RIFFDB_LOG_LEVEL="info", RIFFDB_LOG_STDERR="true",
                   RIFFDB_LOG_COMPONENTS=selected)
+    if provider_text:
+        result["RIFFDB_LOG_FORMAT"] = "text"
     return result

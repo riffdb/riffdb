@@ -343,6 +343,12 @@ class CampaignNativeEpochs:
             # A full storage evidence outlet lost samples; no gap clock can
             # stand in for them.
             require(not is_dropped_line(encoded), "campaign_epoch_evidence_dropped")
+            # Provider samples are read as text only; a JSON-mode server's
+            # provider records would otherwise pass unrecognized.
+            require(not (encoded.startswith(b"{")
+                         and (b'"event_code":"RDB-LOG-0200"' in encoded
+                              or b'"event_code":"RDB-LOG-0201"' in encoded)),
+                    "campaign_epoch_provider_json")
             # Storage evidence is the same line in either log format
             # (ADR-0407); the provider protocol is text mode only.
             line = evidence_line(encoded)

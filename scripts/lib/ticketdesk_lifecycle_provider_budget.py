@@ -141,6 +141,9 @@ class ProviderSamples:
     def finish(self, elapsed_ns):
         require(type(elapsed_ns) is int and self.duration_ns <= elapsed_ns <= MAX_U64,
                 "provider_budget_clock")
+        # Requested provider samples that never appeared (a quieter level, a
+        # JSON-mode launch, or no provider) are their own refusal.
+        require(self.count > 0, "provider_budget_no_samples")
         require(all(self.coverage), "provider_budget_sample_coverage")
         require(self.last_ns is not None and self.duration_ns - self.last_ns <= 255000000000,
                 "provider_budget_sample_gap")
