@@ -36,6 +36,30 @@ impl VerifiedReplicationPeer {
         credential: RawCapabilityToken,
         database: DatabaseAlias,
     ) -> Result<Self, Failure> {
+        Self::with_channel(config, credential, database, false).await
+    }
+
+    /// [`Self::connect`] without dialling: the same checked TLS
+    /// configuration and trust file, with the connection made by the first
+    /// request and again after a failure, each bounded by the configured
+    /// connect timeout. A follower under a control plane starts this way, so
+    /// a source that is down does not keep it from reopening its own store
+    /// and serving its control plane (ADR-0405 decision 6); every stream
+    /// still fails closed while the source is unreachable.
+    pub(crate) async fn connect_lazily(
+        config: TlsClientConfig,
+        credential: RawCapabilityToken,
+        database: DatabaseAlias,
+    ) -> Result<Self, Failure> {
+        Self::with_channel(config, credential, database, true).await
+    }
+
+    async fn with_channel(
+        config: TlsClientConfig,
+        credential: RawCapabilityToken,
+        database: DatabaseAlias,
+        lazy: bool,
+    ) -> Result<Self, Failure> {
         let root = config.trust_root().as_path().to_path_buf();
         let roots = tokio::task::spawn_blocking(move || {
             use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -65,10 +89,14 @@ impl VerifiedReplicationPeer {
             .keep_alive_while_idle(true)
             .tls_config(tls)
             .map_err(|_| unavailable())?;
-        let channel = tokio::time::timeout(config.connect_timeout(), endpoint.connect())
-            .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
+        let channel = if lazy {
+            endpoint.connect_lazy()
+        } else {
+            tokio::time::timeout(config.connect_timeout(), endpoint.connect())
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())?
+        };
         Ok(Self {
             client: ReplicationWireClient::new(channel),
             credential,

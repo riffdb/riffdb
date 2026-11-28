@@ -122,14 +122,18 @@ pub(super) fn prepare_role(
     };
     if let Some(joined) = joined {
         let record = joined.promotion().control();
-        designation::classify(record.attempt(), Some(record.ingress()))?;
+        let designated = designation::classify(record.attempt(), Some(record.ingress()))?;
         let selection = record
             .attempt()
             .selection()
             .ok_or(DaemonError::MaintenanceDriver)?;
         if source.is_some_and(|source| {
-            source.lineage != selection.source_history().lineage()
-                || source.hold != record.attempt().request().target().hold_id()
+            !designation::names_source(
+                source,
+                selection.source_history().lineage(),
+                record.attempt().request().target().hold_id(),
+                designated,
+            )
         }) {
             return Err(DaemonError::MaintenanceDriver);
         }
@@ -162,14 +166,18 @@ pub(super) fn prepare_role(
     let promoted =
         match record {
             Some(record) => {
-                designation::classify(record.attempt(), Some(record.ingress()))?;
+                let designated = designation::classify(record.attempt(), Some(record.ingress()))?;
                 let selection = record
                     .attempt()
                     .selection()
                     .ok_or(DaemonError::MaintenanceDriver)?;
                 if source.is_some_and(|source| {
-                    source.lineage != selection.source_history().lineage()
-                        || source.hold != record.attempt().request().target().hold_id()
+                    !designation::names_source(
+                        source,
+                        selection.source_history().lineage(),
+                        record.attempt().request().target().hold_id(),
+                        designated,
+                    )
                 }) {
                     return Err(DaemonError::MaintenanceDriver);
                 }
@@ -206,15 +214,11 @@ pub(super) fn prepare_role(
                             )
                         })?
                         .ok_or(DaemonError::MaintenanceDriver)?;
-                    let target = request.target();
-                    if target.database_id() != source.lineage.database_id()
-                        || target.history_incarnation() != source.lineage.history_incarnation()
-                        || target.leadership_epoch() != source.lineage.leadership_epoch()
-                        || target.hold_id() != source.hold
-                    {
+                    let control = designation::is_control_plane(&promotions, request)?;
+                    if !designation::targets_source(source, request, control) {
                         return Err(DaemonError::MaintenanceDriver);
                     }
-                    if !designation::is_control_plane(&promotions, request)? {
+                    if !control {
                         return Ok(PreparedReplicationRole::Retry(Box::new(
                             PendingPromotionStartup { owner, request },
                         )));
@@ -228,10 +232,15 @@ pub(super) fn prepare_role(
                             r.phase() == riffdb_storage_api::ReplicationPromotionPhaseV1::Succeeded
                         })
                         .ok_or(DaemonError::MaintenanceDriver)?;
+                    let designated = designation::classify(attempt, None)?;
                     let selection = attempt.selection().ok_or(DaemonError::MaintenanceDriver)?;
                     if source.is_some_and(|source| {
-                        source.lineage != selection.source_history().lineage()
-                            || source.hold != attempt.request().target().hold_id()
+                        !designation::names_source(
+                            source,
+                            selection.source_history().lineage(),
+                            attempt.request().target().hold_id(),
+                            designated,
+                        )
                     }) {
                         return Err(DaemonError::MaintenanceDriver);
                     }

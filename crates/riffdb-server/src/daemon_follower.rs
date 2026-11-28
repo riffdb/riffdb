@@ -289,10 +289,21 @@ pub(super) async fn connect(
     .await
     .map_err(|_| ReplicationFailure::Unavailable)?
     .map_err(|_| ReplicationFailure::Unavailable)?;
-    Ok(Arc::new(
+    // Under a control plane the source is whichever primary the plane last
+    // designated, and may be down while this node restarts: the peer then
+    // connects on first use, so the local store reopens and the plane runs.
+    let peer = if crate::control_plane_host::configured() {
+        replication_peer::VerifiedReplicationPeer::connect_lazily(
+            source.tls,
+            credential,
+            source.database,
+        )
+        .await?
+    } else {
         replication_peer::VerifiedReplicationPeer::connect(source.tls, credential, source.database)
-            .await?,
-    ))
+            .await?
+    };
+    Ok(Arc::new(peer))
 }
 
 /// The instance identity a store bootstrapped here takes (`ADR-0398` decision

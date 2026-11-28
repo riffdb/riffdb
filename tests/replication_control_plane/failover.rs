@@ -486,3 +486,44 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
     assert!(lineage.leadership_epoch() > voters.lineage.leadership_epoch());
     assert!(fresh.commit_sequence > acknowledged.commit_sequence);
 }
+
+/// ADR-0405 decision 6: a designee killed at `edge` of its promotion
+/// restarts, and the cluster completes the failover with exactly one
+/// Promotion transaction and a valid store.
+async fn a_designee_killed_at(edge: &str) {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(45).await;
+    voters
+        .form(&[("RIFFDB_PROMOTION_ABORT", edge)], deadline)
+        .await;
+    let acknowledged = released_on(&voters, 1, 0x74, deadline).await;
+    voters.kill(1);
+    let (designee, exited) = await_designee(&voters, true, deadline);
+    assert!(exited, "the designee aborted at {edge}");
+    voters.nodes[usize::try_from(designee - 1).unwrap()]
+        .take()
+        .unwrap()
+        .wait_for_exit(GROUP_TIMEOUT)
+        .unwrap();
+    voters.start(designee, &[]);
+    let (completed, _) = await_designee(&voters, false, deadline);
+    assert_eq!(completed, designee, "the same survivor completes");
+    let replay = released_on(&voters, designee, 0x74, deadline).await;
+    assert!(replay.replayed);
+    assert_eq!(replay.commit_sequence, acknowledged.commit_sequence);
+    voters.stop(5 - designee);
+    voters.stop(designee);
+    assert_promoted_once(&voters, designee);
+}
+
+// req: CPC-028
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_designee_killed_while_draining_promotes_once() {
+    a_designee_killed_at("live-draining").await;
+}
+
+// req: CPC-028
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_designee_killed_offline_promotes_once() {
+    a_designee_killed_at("live-offline").await;
+}

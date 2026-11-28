@@ -35,6 +35,52 @@ pub(super) fn classify(
     }
 }
 
+/// Whether a promotion's source lineage and hold belong to this node's
+/// configured source. An operator attempt names the configured lineage
+/// exactly. A designation names its store's own lineage at the
+/// designation's anchor, which an epoch step (ADR-0403, CPC-027) may have
+/// carried above the configured epoch within the same incarnation: the
+/// database, incarnation, catalog and hold must still match and the epoch
+/// may not fall below the configured one. The configured lineage is where
+/// the follower was bootstrapped, not where its store is now; the cutover
+/// itself refuses a store whose tail is not the designation's anchor.
+pub(super) fn names_source(
+    source: &crate::config::FollowerSourceConfig,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+    hold: riffdb_types::ReplicationSourceHoldIdV1,
+    designated: bool,
+) -> bool {
+    let configured = source.lineage;
+    if !designated {
+        return lineage == configured && hold == source.hold;
+    }
+    lineage.database_id() == configured.database_id()
+        && lineage.history_incarnation() == configured.history_incarnation()
+        && lineage.catalog_digest() == configured.catalog_digest()
+        && lineage.leadership_epoch() >= configured.leadership_epoch()
+        && hold == source.hold
+}
+
+/// [`names_source`] for a pending request's audited target, which carries
+/// no catalog digest.
+pub(super) fn targets_source(
+    source: &crate::config::FollowerSourceConfig,
+    request: riffdb_storage_api::ReplicationPromotionRequestV1,
+    designated: bool,
+) -> bool {
+    let target = request.target();
+    let configured = source.lineage;
+    let epoch = if designated {
+        target.leadership_epoch() >= configured.leadership_epoch()
+    } else {
+        target.leadership_epoch() == configured.leadership_epoch()
+    };
+    target.database_id() == configured.database_id()
+        && target.history_incarnation() == configured.history_incarnation()
+        && epoch
+        && target.hold_id() == source.hold
+}
+
 /// Whether `request`'s pending attempt is the control plane's; every
 /// receipt of the request must classify the same way.
 pub(super) fn is_control_plane(
