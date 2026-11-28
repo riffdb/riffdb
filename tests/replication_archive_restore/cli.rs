@@ -1,5 +1,52 @@
 //! Real CLI process with bounded output and a hard process deadline.
+use riffdb_storage_api::DurableFormatIdentity;
 use riffdb_types::{ArchiveRestoreStopV1, OfflineMaintenanceOperationId};
+
+type OperationId = OfflineMaintenanceOperationId;
+
+fn operation_id(value: &Value) -> OperationId {
+    let text = value.as_str().unwrap();
+    assert_eq!(text.len(), 36);
+    let compact = text.replace('-', "");
+    assert_eq!(compact.len(), 32);
+    let mut bytes = [0; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    let id = OfflineMaintenanceOperationId::from_bytes(bytes).unwrap();
+    assert_eq!(id.to_string(), text);
+    id
+}
+
+/// The `ADR-0404` terminal: exit 1, `unsupported_format`, `RDB-FORMAT-0101`,
+/// both identities, the action and the fix token.
+fn assert_refusal(
+    code: Option<i32>,
+    value: &Value,
+    retained: DurableFormatIdentity,
+    binary: DurableFormatIdentity,
+    action: &str,
+    fix: &str,
+) {
+    let identity = |identity: DurableFormatIdentity| {
+        format!(
+            "alpha-{}.{}",
+            identity.epoch().get(),
+            identity.writer().get()
+        )
+    };
+    assert_eq!(code, Some(1), "{value}");
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["error"]["code"], "unsupported_format", "{value}");
+    let details = &value["error"]["details"];
+    assert_eq!(details["failure"], "unsupported_format", "{value}");
+    let refusal = &details["format_refusal"];
+    assert_eq!(refusal["code"], "RDB-FORMAT-0101", "{value}");
+    assert_eq!(refusal["retained"], identity(retained), "{value}");
+    assert_eq!(refusal["binary"], identity(binary), "{value}");
+    assert_eq!(refusal["action"], action, "{value}");
+    assert_eq!(refusal["fix"], fix, "{value}");
+}
 use serde_json::Value;
 use std::{
     fs::OpenOptions,
@@ -46,6 +93,14 @@ impl Cli {
         }
     }
     fn run(&self, arguments: &[&str]) -> Value {
+        let (code, value) = self.run_output(arguments);
+        assert_eq!(code, Some(0), "CLI failed: {value}");
+        assert_eq!(value["ok"], true);
+        value
+    }
+    /// Runs one command and returns its exit code and JSON terminal, whatever
+    /// the exit code.
+    fn run_output(&self, arguments: &[&str]) -> (Option<i32>, Value) {
         let mut child = Command::new(&self.timeout)
             .args(["--signal=KILL", "30s"])
             .arg(&self.binary)
@@ -74,17 +129,66 @@ impl Cli {
         let stdout = stdout.join().unwrap();
         let stderr = stderr.join().unwrap();
         assert!(stdout.len() as u64 <= MAX_OUTPUT && stderr.len() as u64 <= MAX_OUTPUT);
-        assert_eq!(
-            status.code(),
-            Some(0),
-            "CLI failed: {}",
-            String::from_utf8_lossy(&stdout)
-        );
         assert!(stderr.is_empty(), "unexpected CLI diagnostic");
-        let value: Value = serde_json::from_slice(&stdout).unwrap();
+        let value: Value = serde_json::from_slice(&stdout).unwrap_or_else(|_| {
+            panic!(
+                "CLI output is not JSON: {}",
+                String::from_utf8_lossy(&stdout)
+            )
+        });
         assert_eq!(value["schema"], "riffdb.cli.output/v1");
-        assert_eq!(value["ok"], true);
-        value
+        (status.code(), value)
+    }
+    /// `ADR-0404`: starts an archive restore of `backup` and returns its
+    /// operation identity.
+    pub(super) fn restore_named(&self, backup: &str) -> OperationId {
+        let value = self.run(&[
+            "storage",
+            "restore",
+            backup,
+            "--archive",
+            "daily",
+            "--confirm-replace-current-database",
+        ]);
+        assert_eq!(value["command"], "storage.restore");
+        operation_id(&value["result"]["maintenance_operation_id"])
+    }
+    /// `ADR-0404`: `riffdb backup operation` exits 1 with the refusal.
+    pub(super) fn format_refusal(
+        &self,
+        id: OperationId,
+        retained: DurableFormatIdentity,
+        binary: DurableFormatIdentity,
+        action: &str,
+        fix: &str,
+    ) {
+        let (code, value) = self.run_output(&["backup", "operation", &id.to_string()]);
+        assert_eq!(value["command"], "backup.operation");
+        assert_refusal(code, &value, retained, binary, action, fix);
+    }
+    /// Amendment 1 decision 2: a recovery-mode restore, ordinary or from the
+    /// archive, exits 1 with the refusal.
+    pub(super) fn recovery_format_refusal(
+        &self,
+        backup: &str,
+        archive: bool,
+        retained: DurableFormatIdentity,
+        binary: DurableFormatIdentity,
+        action: &str,
+        fix: &str,
+    ) {
+        let (command, mut arguments) = if archive {
+            (
+                "storage.restore",
+                vec!["storage", "restore", backup, "--archive", "daily"],
+            )
+        } else {
+            ("backup.restore", vec!["backup", "restore", backup])
+        };
+        arguments.push("--confirm-replace-current-database");
+        let (code, value) = self.run_output(&arguments);
+        assert_eq!(value["command"], command, "{value}");
+        assert_refusal(code, &value, retained, binary, action, fix);
     }
     pub(super) fn restore(&self, stop: ArchiveRestoreStopV1) -> OfflineMaintenanceOperationId {
         let sequence = match stop {
@@ -106,19 +210,7 @@ impl Cli {
         assert_eq!(value["command"], "storage.restore");
         assert_eq!(value["result"]["status"], "accepted");
         assert_eq!(value["result"]["archive_restore"]["archive_name"], "daily");
-        let text = value["result"]["maintenance_operation_id"]
-            .as_str()
-            .unwrap();
-        assert_eq!(text.len(), 36);
-        let compact = text.replace('-', "");
-        assert_eq!(compact.len(), 32);
-        let mut bytes = [0; 16];
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16).unwrap();
-        }
-        let id = OfflineMaintenanceOperationId::from_bytes(bytes).unwrap();
-        assert_eq!(id.to_string(), text);
-        id
+        operation_id(&value["result"]["maintenance_operation_id"])
     }
     pub(super) fn terminal(
         &self,

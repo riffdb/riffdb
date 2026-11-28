@@ -651,9 +651,10 @@ fn assert_human_format_refusal(
 }
 
 /// The restore target (the database and its siblings) and the backup root,
-/// apart from the maintenance receipts that record the refusal. The live
-/// server's rebuildable derived store is compared by presence only: its
-/// background maintenance rewrites it whether or not a restore runs.
+/// staged restores under `.maintenance/staged` among them, apart from the
+/// maintenance receipts that record the refusal. The live server's
+/// rebuildable derived store is compared by presence only: its background
+/// maintenance rewrites it whether or not a restore runs.
 fn maintenance_scope(root: &Path) -> TestResult<Vec<(PathBuf, Option<Vec<u8>>)>> {
     let mut entries = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -664,7 +665,7 @@ fn maintenance_scope(root: &Path) -> TestResult<Vec<(PathBuf, Option<Vec<u8>>)>>
             let first = relative.components().next().map(|part| part.as_os_str());
             let in_scope = relative.starts_with("backups")
                 || first.is_some_and(|name| name.to_string_lossy().starts_with("database"));
-            if !in_scope || relative.starts_with("backups/.maintenance") {
+            if !in_scope || relative.starts_with("backups/.maintenance/receipts") {
                 continue;
             }
             if fs::symlink_metadata(&path)?.is_dir() {

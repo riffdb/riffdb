@@ -6,6 +6,8 @@
 mod cli;
 #[path = "replication_archive_restore/evidence.rs"]
 mod evidence;
+#[path = "replication_archive_restore/format_refusal.rs"]
+mod format_refusal;
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;

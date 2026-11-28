@@ -417,7 +417,7 @@ async fn a_store_written_by_an_earlier_release_is_refused_at_startup_and_changes
         )
         .err()
         .expect("an earlier archive destination must be refused");
-    assert_eq!(format!("{refused:?}"), "UnsupportedFormat");
+    assert_eq!(format!("{refused:?}"), "Consumer(UnsupportedFormat)");
     assert_unchanged(&before, &snapshot(fixture.root()));
 
     // The release pair over a store whose catalog origin is `V2ToV3`, as a
@@ -1110,6 +1110,8 @@ async fn a_newer_store_added_by_reload_is_refused_as_newer_before_role_binding()
         .identity();
     for needle in [
         r#""cause":"unsupported_format""#.to_owned(),
+        // The record names the added database it refused.
+        r#""database_alias":"beta""#.to_owned(),
         r#""remedy":"use_newer_release""#.to_owned(),
         r#""fix":"run_the_newer_release_that_wrote_this_database""#.to_owned(),
         "RDB-FORMAT-0101".to_owned(),
