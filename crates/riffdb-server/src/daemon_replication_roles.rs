@@ -122,6 +122,7 @@ pub(super) fn prepare_role(
     };
     if let Some(joined) = joined {
         let record = joined.promotion().control();
+        designation::classify(record.attempt(), Some(record.ingress()))?;
         let selection = record
             .attempt()
             .selection()
@@ -161,6 +162,7 @@ pub(super) fn prepare_role(
     let promoted =
         match record {
             Some(record) => {
+                designation::classify(record.attempt(), Some(record.ingress()))?;
                 let selection = record
                     .attempt()
                     .selection()
@@ -212,7 +214,7 @@ pub(super) fn prepare_role(
                     {
                         return Err(DaemonError::MaintenanceDriver);
                     }
-                    if !designation::is_control_plane(&promotions, request) {
+                    if !designation::is_control_plane(&promotions, request)? {
                         return Ok(PreparedReplicationRole::Retry(Box::new(
                             PendingPromotionStartup { owner, request },
                         )));

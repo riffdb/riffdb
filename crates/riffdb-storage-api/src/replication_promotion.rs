@@ -311,7 +311,10 @@ fn check_fenced(
     } else {
         successor_lineage(fence.lineage(), published_lineage.leadership_epoch())?
     };
-    if request.fence_operation_id != fence.operation_id()
+    // ADR-0405 decision 2: the designation convention is never a fenced
+    // request's identity.
+    if request.is_designation()
+        || request.fence_operation_id != fence.operation_id()
         || request.target != fence.target()
         || request.generation != fence.generation()
         || published_lineage != expected_lineage

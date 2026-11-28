@@ -150,14 +150,18 @@ impl PromotionTrigger {
             return Ok(None);
         };
         let (request, request_id, principal, ingress, admission) = submission.into_parts();
-        let admission = if retry.is_some_and(|expected| expected != request) {
-            // This host admits fresh authentication solely for the frozen
-            // operation. Record other invocations without reserving a second
-            // operation or revealing the frozen selection.
-            FollowerPromotionAdmission::Denied
-        } else {
-            admission
-        };
+        let admission =
+            if request.is_designation() || retry.is_some_and(|expected| expected != request) {
+                // ADR-0405 decision 2: the designation convention (a fence
+                // operation id equal to the operation id) is never an operator
+                // request, whatever the principal; it is denied and audited.
+                // This host admits fresh authentication solely for the frozen
+                // operation. Record other invocations without reserving a second
+                // operation or revealing the frozen selection.
+                FollowerPromotionAdmission::Denied
+            } else {
+                admission
+            };
         let mut attempt = Receipt::attempted(
             request,
             request_id,

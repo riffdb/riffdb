@@ -312,3 +312,52 @@ fn restart_completes_a_designation_at_cutover_pending_exactly_once() {
         }
     }
 }
+
+/// ADR-0405 decision 2: a restart treats an attempt as the control plane's
+/// only when the designation convention, the `riffdb-control-plane` service
+/// principal and the `ControlPlane` ingress (a designated selection) all
+/// hold. A partial match is refused as corrupt: it is never routed to the
+/// operator retry path, and the ledger is left unchanged.
+// req: CPC-028
+#[test]
+fn restart_refuses_a_partial_designation_attempt() {
+    use riffdb_storage_api::ReplicationPromotionPhaseV1 as Phase;
+    for (actor, kind) in [
+        ("promotion-operator", riffdb_types::ActorKind::Human),
+        ("riffdb-control-plane", riffdb_types::ActorKind::Human),
+        ("other-service", riffdb_types::ActorKind::Service),
+    ] {
+        for select in [false, true] {
+            let scope = tempfile::tempdir().unwrap();
+            let (owner, _, lineage) = crate::startup::promotion::tests::designated_fixture_as(
+                scope.path(),
+                &[Phase::Draining, Phase::Offline],
+                select,
+                actor,
+                kind,
+            );
+            let before = owner.promotion_receipts().unwrap();
+            drop(owner);
+            let source = source(lineage);
+            let path = scope.path().join("candidate/follower.redb");
+            let backups = scope.path().join("backups");
+            assert!(
+                matches!(
+                    prepare_role(
+                        &path,
+                        &backups,
+                        Some(&source),
+                        inputs(),
+                        RedbCommitProfile::Standard,
+                    ),
+                    Err(DaemonError::MaintenanceDriver)
+                ),
+                "{actor} {kind:?} select={select} must be refused, not retried"
+            );
+            let owner =
+                RedbMaintenanceStorage::open_for_promotion_recovery(&path, &backups).unwrap();
+            assert_eq!(owner.promotion_receipts().unwrap(), before);
+            assert!(owner.discover_committed_promotion().unwrap().is_none());
+        }
+    }
+}

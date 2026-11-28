@@ -10,22 +10,49 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{ActorKind, ServiceIngressKindV1};
 
-/// Whether `request`'s attempt was started by the control plane: a
-/// designation request audited under its fixed service principal.
+/// Whether one attempt's own facts say "control plane": the designation
+/// convention (ADR-0405 decision 2), the fixed `riffdb-control-plane`
+/// service principal, and the `ControlPlane` ingress, which a selection
+/// states by being a designation (a record binds the two) and a committed
+/// record states directly. All three or none; anything partial is refused.
+pub(super) fn classify(
+    receipt: &Receipt,
+    ingress: Option<ServiceIngressKindV1>,
+) -> Result<bool, DaemonError> {
+    let convention = receipt.request().is_designation();
+    let principal = receipt.principal().actor_kind() == ActorKind::Service
+        && receipt.principal().principal_id().as_str()
+            == super::super::promotion::designated::CONTROL_PLANE_PRINCIPAL;
+    let selected = receipt.selection().map(|s| s.is_designated());
+    let recorded = ingress.map(|ingress| ingress == ServiceIngressKindV1::ControlPlane);
+    let facts = [Some(convention), Some(principal), selected, recorded];
+    if facts.iter().flatten().all(|fact| *fact) {
+        Ok(true)
+    } else if facts.iter().flatten().all(|fact| !*fact) {
+        Ok(false)
+    } else {
+        Err(DaemonError::MaintenanceDriver)
+    }
+}
+
+/// Whether `request`'s pending attempt is the control plane's; every
+/// receipt of the request must classify the same way.
 pub(super) fn is_control_plane(
     promotions: &riffdb_storage_api::ReplicationPromotionReceiptInventoryV1,
     request: riffdb_storage_api::ReplicationPromotionRequestV1,
-) -> bool {
-    request.is_designation()
-        && promotions
-            .receipts()
-            .iter()
-            .filter(|receipt| receipt.request() == request)
-            .all(|receipt| {
-                receipt.principal().actor_kind() == ActorKind::Service
-                    && receipt.principal().principal_id().as_str()
-                        == super::super::promotion::designated::CONTROL_PLANE_PRINCIPAL
-            })
+) -> Result<bool, DaemonError> {
+    let mut kinds = promotions
+        .receipts()
+        .iter()
+        .filter(|receipt| receipt.request() == request)
+        .map(|receipt| classify(receipt, None));
+    let first = kinds.next().ok_or(DaemonError::MaintenanceDriver)??;
+    for kind in kinds {
+        if kind? != first {
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    }
+    Ok(first)
 }
 
 /// Closes an open designation attempt that never reached `CutoverPending`

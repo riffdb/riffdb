@@ -197,6 +197,27 @@ pub(crate) fn designated_fixture(
     ReplicationPromotionReceiptV1,
     ChangelogLineageV3,
 ) {
+    designated_fixture_as(
+        root,
+        phases,
+        select,
+        "riffdb-control-plane",
+        ActorKind::Service,
+    )
+}
+
+/// [`designated_fixture`] audited under `actor` of `kind`.
+pub(crate) fn designated_fixture_as(
+    root: &Path,
+    phases: &[ReplicationPromotionPhaseV1],
+    select: bool,
+    actor: &str,
+    kind: ActorKind,
+) -> (
+    RedbMaintenanceStorage,
+    ReplicationPromotionReceiptV1,
+    ChangelogLineageV3,
+) {
     use riffdb_storage_api::control_store::{
         ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1,
     };
@@ -251,8 +272,8 @@ pub(crate) fn designated_fixture(
         request,
         RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).unwrap(),
         AuditPrincipalV1::new(
-            ActorId::new("riffdb-control-plane").unwrap(),
-            ActorKind::Service,
+            ActorId::new(actor).unwrap(),
+            kind,
             CapabilityId::from_unix_milliseconds_and_random(1234, [8; 10]).unwrap(),
             NonZeroU64::new(1).unwrap(),
         ),

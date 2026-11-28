@@ -164,6 +164,54 @@ fn context(policy: &Policy, seed: u8) -> RequestContext {
     )
 }
 
+/// ADR-0405 decision 2: a fence operation id equal to the operation id is
+/// the designation convention, so an operator request carrying it is denied
+/// before any lifecycle work, whatever its principal.
+// req: CPC-028
+#[tokio::test]
+async fn an_operator_request_in_the_designation_convention_is_denied() {
+    let root = tempfile::tempdir().unwrap();
+    let mut storage = RedbMaintenanceStorage::open_for_promotion_recovery(
+        root.path().join("follower.redb"),
+        root.path().join("backups"),
+    )
+    .unwrap();
+    let operation =
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(10, [3; 10]).unwrap();
+    let request = PromoteFollowerRequest::new(
+        operation,
+        ReplicationFenceOperationId::from_bytes(operation.into_bytes()).unwrap(),
+        request(1).target(),
+        ChangelogTransactionSequence::new(1).unwrap(),
+    );
+    assert!(request.is_designation());
+    let (controller, mut receiver) = PromotionController::channel();
+    let policy = policy();
+    let service =
+        FollowerPromotionService::new(database(), environment(), policy.clone(), controller);
+    let completion = service.promote_follower(context(&policy, 41), request);
+    assert!(
+        receiver
+            .try_recv()
+            .unwrap()
+            .audit(&mut storage, request.target(), &environment())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        completion.await.unwrap_err().public_error().unwrap().kind(),
+        PublicErrorKind::AuthorizationDenied
+    );
+    let inventory = storage.promotion_receipts().unwrap();
+    let [denied] = inventory.receipts() else {
+        panic!("one audited attempt")
+    };
+    assert_eq!(
+        denied.steps().last(),
+        Some(&Step::Denied(Failure::AuthorizationDenied))
+    );
+}
+
 #[tokio::test]
 async fn promotion_owner_persists_attempt_before_releasing_any_lifecycle_work() {
     let root = tempfile::tempdir().unwrap();

@@ -228,6 +228,29 @@ fn promotion_selection_refuses_different_fence_registration_or_generation() {
     }
 }
 
+/// ADR-0405 decision 2: a fenced selection never carries the designation
+/// convention (a fence operation id equal to the operation id), so no
+/// operator promotion can be mistaken for a designation.
+// req: CPC-028
+#[test]
+fn promotion_selection_refuses_the_designation_convention_with_a_fence() {
+    let (request, follower, evidence) = fixture(2, 7, 11, 3);
+    let conventional = Request::new(
+        ReplicationPromotionOperationId::from_bytes(request.fence_operation_id().into_bytes())
+            .unwrap(),
+        request.fence_operation_id(),
+        request.target(),
+        request.generation(),
+    );
+    assert!(conventional.is_designation());
+    assert!(!request.is_designation());
+    assert!(Selection::new_at_next_epoch(conventional, follower, evidence.clone()).is_err());
+    let lineage = Selection::new_at_next_epoch(request, follower, evidence.clone())
+        .unwrap()
+        .published_lineage();
+    assert!(Selection::from_canonical_parts(conventional, fenced(evidence), lineage, 8).is_err());
+}
+
 #[test]
 fn promotion_selection_refuses_counter_exhaustion_without_wrapping() {
     for (incarnation, epoch) in [(u64::MAX, 7), (2, u64::MAX), (u64::MAX, u64::MAX)] {
