@@ -40833,7 +40833,7 @@ work_packages:
   human_review_triggers: *id001
   closure:
     status: complete
-    completed_at: '2026-11-27'
+    completed_at: '2026-11-28'
     requirements_satisfied: [AFC-009, AFC-013, AFC-015, AFC-016]
     evidence: The boundary test
       real_riffdbd_refuses_a_store_written_by_a_newer_release_naming_the_newer_release
@@ -40899,6 +40899,33 @@ work_packages:
       passes in full) and zero_downtime_evolution (no tsc); check-generated, the handbook
       check and check-container-startup stop only at their known TypeScript, Node and
       release-build steps. check-adr-obligations and check-requirement-coverage pass.
+      After the review under ADR-0404 Amendment 1, rebased onto 9cb63da0a, the real-riffdbd
+      tests in tests/replication_archive_restore/format_refusal.rs were run first against
+      the unpatched source. recovery_mode_restore_of_another_releases_backup_reports_the_unsupported_format
+      was RED with the recovery restore answering AuthorizationDenied and is GREEN; in
+      recovery mode a restore and an archive restore of a newer and
+      an earlier backup answer a terminal FAILED_CLOSED operation with UNSUPPORTED_FORMAT,
+      both identities and the action, nothing is staged or replaced, and a restore of this
+      release's backup then recovers the database.
+      an_archive_worker_over_another_releases_backup_stops_and_logs_the_refusal was RED with
+      no RDB-LOG-0004 line (the worker logged RDB-LOG-0301 "invalid archive manifest") and is
+      GREEN; exactly one RDB-LOG-0004 record carries the archive, RDB-FORMAT-0101,
+      unsupported_format, both identities, the action and the fix token and no path, and the
+      archive and backup root are unchanged.
+      retiring_another_releases_backup_keeps_its_integrity_failure was RED with kind
+      Validation and is GREEN with InternalDefect.
+      archive_replay_of_another_releases_backup_reports_the_unsupported_format passes on both
+      (it adds coverage of the existing archive-replay path through gRPC and
+      GetOfflineMaintenanceOperation), and its CLI variant
+      cli_archive_restore_of_another_releases_backup_reports_the_unsupported_format and
+      cli_archive_restore_in_recovery_mode_reports_the_unsupported_format pass under
+      scripts/check-archive-cli. a_create_backup_receipt_never_records_the_unsupported_format_refusal
+      (crates/riffdb-storage-redb/tests/archive_receipt.rs) was RED with "a create-backup
+      receipt recorded the refusal" and is GREEN. The extended
+      native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent was RED with
+      format_refusal Some(... UseNewerRelease) and is GREEN with none. The reload test was
+      RED on the missing "database_alias":"beta" and is GREEN. The CLI restore test now
+      compares backups/.maintenance/staged and skips only the receipts, and passes.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
@@ -40987,17 +41014,60 @@ work_packages:
     - The reload gate (startup::foreign_format_refusal) runs on every added store under the
       directory locks before read_role_states, and InventoryReloadError::UnsupportedFormat
       carries the startup format failure into the RDB-LOG-0101 event.
+    - ADR-0404 Amendment 1 commits ad719dfcd (target fence class and receipt-kind guard),
+      00f73b5b1 (start-path refusal limited to restore), fd31c5926 (recovery mode),
+      ecb50b1d2 (archive worker and reload alias), 1d35580a3 (boundary tests) and 618b1cd96
+      (handbook). No fixture changed after 45ff33f9e.
+    - Recovery (Am.1 d2) - run_recovery_restore and the archive recovery driver read the
+      backup's own markers (RedbMaintenanceStorage::preflight_backup_format, read-only,
+      checksum-bound to the manifest) before the staged safe point and the live-target
+      authorization. A decoded foreign identity becomes
+      RecoveryOfflineMaintenancePortError::UnsupportedFormat, classified as a retry so
+      recovery stays open; the service answers it as a synthesized Terminal start result
+      with phase FailedClosed and the refusal (with the archive restore for an archive
+      restore). ArtifactUnavailable and StorageUnavailable keep their unavailable mapping.
+    - Archive extension (Am.1 d1) - RedbVerifiedArchiveBackup::open_and_open_archive_cancellable
+      returns RedbArchiveOpenError, keeping the decoded DurableFormatPreflightError; the
+      worker records the closed UnsupportedFormat collector failure and emits
+      OperationalEvent::ArchiveFormatRefused as RDB-LOG-0004 (replication, error).
+    - Target fence (Am.1 d3) - StorageError::without_format_identities drops the decoded
+      identity from check_current_fence's foreign-fence refusal and the offline-restore
+      target fence, so they keep artifact_invalid.
+    - Retire (d4) - start_format_refusal takes the operation kind and maps only a restore;
+      retirement keeps InternalDefect and fails closed.
+    - The V1 receipt codec encodes and decodes failure tag 9 only under RestoreBackup.
+    - The reload rejection event names the added database from
+      InventoryReloadError::database, falling back to the changed alias.
     hazards:
     - A newer release's backup whose manifest range does not contain its own marker is
       refused as create_new_database, as before; only a self-consistent newer backup names
       the newer release.
     - Review D3b is resolved by ADR-0404 and the reload hazard by the reload format gate.
-    - A foreign fence on the restore target itself (path_guard check_current_fence) also
-      carries a decoded identity, so such a refusal would now be recorded as
-      unsupported_format naming the target's identity as retained. The live target always
-      carries this release's fence, so this needs tampering; it is not separately tested.
-    - The reload rejection event names no database alias for an added database (its alias
-      attribute is the changed retained one); the refusal text carries both identities.
+    - BLOCKED FOR HUMAN REVIEW - Amendment 1 decision 1 requires operational health to report
+      the archive degraded, and this is not implemented. The only existing channel,
+      ArchiveWorkersStatus::any_degraded setting AUTHORITATIVE_STORAGE to DEGRADED in
+      operational_status.rs, is never reached in production, because process_graph wraps the port
+      with with_replication, whose health executor (replication_operational_status.rs) does
+      not read archive_status, so even the pre-existing archive sink failures never degrade
+      health. Applying it there would conflict with ADR-0203 decision 5 and the generated
+      OperationalHealthSnapshot::with_storage_scrub invariant (storage DEGRADED exactly with a
+      failed scrub, which health always attaches), and the replication component may be
+      DEGRADED only with registered followers. Choosing a component or amending ADR-0203 is a
+      design decision; the worker records the closed collector failure, and the handbook
+      does not claim a health change.
+    - The recovery refusal is a synthesized terminal observation with no receipt behind it,
+      because recovery admits no receipt before staged authorization; a later
+      GetOfflineMaintenanceOperation for that ID does not find it, and the DTO prose that
+      calls a terminal receipt durable does not hold for it.
+    - RDB-LOG-0004 is reused for the archive worker with its own message and attributes.
+    - The foreign target fence is proven by the storage-crate test
+      native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent, not at the
+      daemon. The native transfer runs only for an unconfirmed restore onto an absent store,
+      journal and v2 marker, and no daemon path reached it here (a start over a foreign fence
+      is refused before recovery, and recovery with the three files lost answered
+      storage_unavailable even beside this release's fence). The decode-side receipt-kind
+      guard has no test of its own, since a re-checksummed kind byte is already corrupt for other
+      reasons.
     - Three replication_follower tests fail at da95b746b without the follow-up, each with
       an offline-maintenance gRPC call returning StorageUnavailable -
       store_instance::restored_store_refuses_the_role_state_of_its_source,
