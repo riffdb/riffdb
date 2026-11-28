@@ -111,12 +111,17 @@ impl ControlReleaseGate {
     /// Runs rounds while requests wait; each round's batch is exactly the
     /// requests that joined before it was called.
     async fn drive(self: Arc<Self>) {
+        let mut guard = DriveGuard {
+            gate: &self,
+            finished: false,
+        };
         loop {
             let batch = {
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 let batch = std::mem::take(&mut state.waiting);
                 if batch.is_empty() {
                     state.driving = false;
+                    guard.finished = true;
                     return;
                 }
                 batch
@@ -126,6 +131,30 @@ impl ControlReleaseGate {
                 let _ = waiter.send(confirmed);
             }
         }
+    }
+}
+
+/// Ends a driver that did not finish normally: a round that panicked or a
+/// driver task that was aborted. Its in-flight batch is dropped, which
+/// answers every member unconfirmed; the requests that joined since are
+/// answered the same way, and the gate drives again for the next request.
+struct DriveGuard<'a> {
+    gate: &'a ControlReleaseGate,
+    finished: bool,
+}
+
+impl Drop for DriveGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut state = self
+            .gate
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.waiting.clear();
+        state.driving = false;
     }
 }
 
@@ -260,5 +289,41 @@ mod tests {
             ))
         );
         assert_eq!(held.calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// A round that panics on its first call and confirms after.
+    struct PanicsOnce(AtomicUsize);
+
+    impl ControlConfirmationRound for PanicsOnce {
+        fn confirm(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                assert!(call > 0, "the first round panics");
+                true
+            })
+        }
+    }
+
+    /// A round that panics answers its batch unconfirmed and leaves the
+    /// gate able to drive: the next request gets its own round and is
+    /// released, rather than waiting forever behind a dead driver.
+    #[tokio::test]
+    async fn a_panicking_round_fails_its_batch_and_the_gate_drives_again() {
+        let round = Arc::new(PanicsOnce(AtomicUsize::new(0)));
+        let gate = ControlReleaseGate::new(round.clone());
+        let (admission, _vote, _writer) = admission();
+        let admitted = admission.admit().unwrap();
+        assert_eq!(
+            gate.release(&admission, admitted).await,
+            Err(ControlReleaseRefusal::Unconfirmed)
+        );
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            gate.release(&admission, admitted),
+        )
+        .await
+        .expect("a request after a panicked round is driven");
+        assert_eq!(next, Ok(()));
+        assert_eq!(round.0.load(Ordering::SeqCst), 2);
     }
 }
