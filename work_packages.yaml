@@ -40949,6 +40949,10 @@ work_packages:
       public-adapter freeze digest of the MCP registry; 9f0f6477c and b90550d3a fix them,
       and riffdb-proto then passes in full (238 tests). The handbook check, check-generated and
       check-container-startup stop only at their known TypeScript and release-build steps.
+      The rerun at 2ca07c990 passed every step except the known ones - nextest ran 7251 tests
+      with zero_downtime_evolution (no tsc) the only failure, and check-generated, the
+      handbook check and check-container-startup stop only at their Node, TypeScript and
+      release-build steps.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
