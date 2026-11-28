@@ -539,3 +539,59 @@ async fn a_designee_killed_at_cutover_pending_promotes_once() {
 async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
     a_designee_killed_at("live-cutover-committed").await;
 }
+
+/// ADR-0387 decision 7: with all three voters live, the writing primary's
+/// lease stays credited across several lease durations. Every write is
+/// released on its first attempt, never `OutcomeUnknown`, and neither
+/// follower reports a designation or exits while it writes.
+// req: CPC-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_live_voters_keep_a_writing_primary_leased() {
+    use riffdb_ticketdesk::*;
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(46).await;
+    voters.form(&[], deadline).await;
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    // Four of the default three-second lease durations.
+    let span = Duration::from_secs(12);
+    let started = Instant::now();
+    let mut released = 0_u32;
+    for probe in 0x80_u8..=0xff {
+        if started.elapsed() >= span {
+            break;
+        }
+        let result = client
+            .create_organization(CreateOrganizationInput {
+                name: "leased probe".into(),
+                organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
+                idempotency_key: format!("leased-probe-{probe:02x}"),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("probe {probe:02x} was not released: {error:?}"));
+        assert!(!result.replayed);
+        released += 1;
+        // Each follower's lines in the gap: no designation, no failure.
+        for id in [2, 3] {
+            match seen(voters.node(id), Duration::from_millis(100)) {
+                Seen::Line(line) => assert!(
+                    !line.starts_with("riffdbd-test-failure-v1")
+                        && !line.starts_with(&format!("{OBSERVED}\tdesignation\t")),
+                    "node {id} while the primary writes: {line}"
+                ),
+                Seen::Exited => panic!("node {id} exited"),
+                Seen::Quiet => {}
+            }
+        }
+    }
+    assert!(
+        started.elapsed() >= span,
+        "the probes ran out after {released} writes before the span"
+    );
+    for id in [3, 2, 1] {
+        voters.stop(id);
+    }
+}
