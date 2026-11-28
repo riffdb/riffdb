@@ -4,9 +4,7 @@
 
 use std::path::Path;
 
-use riffdb_driver_host::{
-    DriverRuntime, SocketRejection, SocketRejectionObserver, SocketRejectionReason,
-};
+use riffdb_driver_host::{DriverRuntime, SocketRejection, SocketRejectionObserver};
 
 /// The binary's own reviewed output for refused local peers: a closed reason
 /// and the verified peer uid, never a path or peer-supplied text.
@@ -20,20 +18,13 @@ impl SocketRejectionObserver for PrintRejections {
                 rejection.dropped_before
             );
         }
-        let peer = rejection
-            .peer_uid
-            .map_or_else(|| "unknown".to_owned(), |uid| uid.to_string());
-        match rejection.reason {
-            SocketRejectionReason::PeerNotAllowed => eprintln!(
-                "riffdb-driverd: rejected local socket connection: peer uid {peer} is neither the socket owner nor in allowed_peer_uids"
-            ),
-            SocketRejectionReason::PeerCredentialsUnavailable => eprintln!(
-                "riffdb-driverd: rejected local socket connection: could not verify peer credentials"
-            ),
-            SocketRejectionReason::HandshakeRefused => {
-                eprintln!("riffdb-driverd: rejected local socket handshake from peer uid {peer}")
-            }
-        }
+        eprintln!("riffdb-driverd: {rejection}");
+    }
+
+    fn dropped_at_shutdown(&self, count: u64) {
+        eprintln!(
+            "riffdb-driverd: {count} later local socket rejection(s) were not reported (queue full)"
+        );
     }
 }
 

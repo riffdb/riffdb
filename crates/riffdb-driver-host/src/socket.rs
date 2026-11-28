@@ -34,17 +34,63 @@ pub enum SocketRejectionReason {
     HandshakeRefused,
 }
 
-/// One refused local peer: a closed reason and the verified peer uid where
-/// known. It carries no path, payload or peer-supplied text.
+/// One refused local peer, in closed terms: the reason, the verified peer
+/// uid where known, the socket's own admission policy (owner uid and the
+/// allowed peer uids), and for a refused handshake its closed code and
+/// mismatched fields. It carries no path, payload or peer-supplied text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SocketRejection {
     /// Why the peer was refused.
     pub reason: SocketRejectionReason,
     /// The peer's `SO_PEERCRED` uid, when it could be read.
     pub peer_uid: Option<u32>,
+    /// The socket owner's uid, which is always admitted.
+    pub owner_uid: u32,
+    allowed_peer_uids: [u32; MAX_ALLOWED_PEER_UIDS],
+    allowed_peer_uid_count: u8,
+    /// The refused handshake, for [`SocketRejectionReason::HandshakeRefused`].
+    pub handshake: Option<crate::HandshakeRefusal>,
     /// Rejections dropped since the previous delivered one because the
     /// fixed-size observer queue was full.
     pub dropped_before: u64,
+}
+
+/// The operator line `riffdb-driverd` prints after its program-name prefix,
+/// with exactly the fields earlier releases printed.
+impl std::fmt::Display for SocketRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.reason {
+            SocketRejectionReason::PeerNotAllowed => write!(
+                formatter,
+                "rejected local socket connection: peer uid {} does not match socket owner uid {} or allowed_peer_uids {:?}",
+                self.peer_uid
+                    .map_or_else(|| "unknown".to_owned(), |uid| uid.to_string()),
+                self.owner_uid,
+                self.allowed_peer_uids()
+            ),
+            SocketRejectionReason::PeerCredentialsUnavailable => formatter
+                .write_str("rejected local socket connection: could not verify peer credentials"),
+            SocketRejectionReason::HandshakeRefused => match self.handshake {
+                Some(crate::HandshakeRefusal {
+                    code: Some(code), ..
+                }) => write!(
+                    formatter,
+                    "rejected local socket handshake ({}): {}",
+                    code.as_str(),
+                    self.handshake.unwrap_or_default().message()
+                ),
+                _ => formatter.write_str("rejected local socket handshake"),
+            },
+        }
+    }
+}
+
+impl SocketRejection {
+    /// The explicitly allowed peer uids besides the owner (at most 16).
+    #[must_use]
+    pub fn allowed_peer_uids(&self) -> &[u32] {
+        &self.allowed_peer_uids[..usize::from(self.allowed_peer_uid_count)]
+    }
 }
 
 /// Caller-supplied, read-only observer of refused local peers
@@ -55,6 +101,10 @@ pub struct SocketRejection {
 pub trait SocketRejectionObserver: Send + Sync {
     /// Receives one rejection.
     fn observe(&self, rejection: SocketRejection);
+
+    /// Receives, once serving has stopped, the count of rejections dropped
+    /// after the last delivered one. Not called when none were.
+    fn dropped_at_shutdown(&self, _count: u64) {}
 }
 
 /// The default observer: ignores every rejection. Library embedders that
@@ -71,13 +121,25 @@ impl SocketRejectionObserver for IgnoreSocketRejections {
 struct RejectionSender {
     queue: mpsc::Sender<SocketRejection>,
     dropped: Arc<AtomicU64>,
+    owner_uid: u32,
+    allowed_peer_uids: [u32; MAX_ALLOWED_PEER_UIDS],
+    allowed_peer_uid_count: u8,
 }
 
 impl RejectionSender {
-    fn reject(&self, reason: SocketRejectionReason, peer_uid: Option<u32>) {
+    fn reject(
+        &self,
+        reason: SocketRejectionReason,
+        peer_uid: Option<u32>,
+        handshake: Option<crate::HandshakeRefusal>,
+    ) {
         let rejection = SocketRejection {
             reason,
             peer_uid,
+            owner_uid: self.owner_uid,
+            allowed_peer_uids: self.allowed_peer_uids,
+            allowed_peer_uid_count: self.allowed_peer_uid_count,
+            handshake,
             dropped_before: 0,
         };
         if self.queue.try_send(rejection).is_err() {
@@ -195,15 +257,29 @@ impl DriverSocket {
     {
         tokio::pin!(shutdown);
         let (queue, mut deliveries) = mpsc::channel(REJECTION_QUEUE);
+        // Bind validated the allowlist to at most 16 uids.
+        let mut allowed_peer_uids = [0; MAX_ALLOWED_PEER_UIDS];
+        let allowed_peer_uid_count = self.allowed_peer_uids.len().min(MAX_ALLOWED_PEER_UIDS);
+        allowed_peer_uids[..allowed_peer_uid_count]
+            .copy_from_slice(&self.allowed_peer_uids[..allowed_peer_uid_count]);
         let rejections = RejectionSender {
             queue,
             dropped: Arc::new(AtomicU64::new(0)),
+            owner_uid: self.owner_uid,
+            allowed_peer_uids,
+            allowed_peer_uid_count: u8::try_from(allowed_peer_uid_count).unwrap_or(u8::MAX),
         };
         let dropped = Arc::clone(&rejections.dropped);
         let delivery = tokio::spawn(async move {
             while let Some(mut rejection) = deliveries.recv().await {
                 rejection.dropped_before = dropped.swap(0, Ordering::Relaxed);
                 observer.observe(rejection);
+            }
+            // Every sender is gone: report rejections dropped after the last
+            // delivered one, so none is lost silently.
+            let trailing = dropped.swap(0, Ordering::Relaxed);
+            if trailing != 0 {
+                observer.dropped_at_shutdown(trailing);
             }
         });
         let result = self.serve_connections(host, &rejections, shutdown).await;
@@ -239,8 +315,8 @@ impl DriverSocket {
                                 serve_connection(stream, host, drain, rejections, peer_uid).await;
                             });
                         }
-                        Some(_) => rejections.reject(SocketRejectionReason::PeerNotAllowed, peer_uid),
-                        None => rejections.reject(SocketRejectionReason::PeerCredentialsUnavailable, None),
+                        Some(_) => rejections.reject(SocketRejectionReason::PeerNotAllowed, peer_uid, None),
+                        None => rejections.reject(SocketRejectionReason::PeerCredentialsUnavailable, None, None),
                     }
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -357,7 +433,11 @@ async fn serve_connection(
     let (handshake, session_host) = host.handshake_session(&first);
     let Some(host) = session_host else {
         if matches!(handshake, DriverResponse::Error { .. }) {
-            rejections.reject(SocketRejectionReason::HandshakeRefused, peer_uid);
+            rejections.reject(
+                SocketRejectionReason::HandshakeRefused,
+                peer_uid,
+                Some(crate::HandshakeRefusal::of_response(&handshake)),
+            );
         }
         let _ = responses.send((handshake, false)).await;
         drop(responses);
@@ -636,6 +716,9 @@ mod tests {
         let rejections = super::RejectionSender {
             queue,
             dropped: std::sync::Arc::default(),
+            owner_uid: 0,
+            allowed_peer_uids: [0; super::MAX_ALLOWED_PEER_UIDS],
+            allowed_peer_uid_count: 0,
         };
         let serving = tokio::spawn(serve_connection(server, host, receiver, rejections, None));
 
@@ -778,13 +861,52 @@ mod tests {
         // The observer saw exactly this refusal with the verified peer uid,
         // after serve_until returned (its queue drains before it does).
         let seen = observed.0.lock().expect("observer state").clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let rejection = seen[0];
         assert_eq!(
-            seen,
-            vec![crate::SocketRejection {
-                reason: crate::SocketRejectionReason::HandshakeRefused,
-                peer_uid: Some(current_uid()),
-                dropped_before: 0,
-            }]
+            rejection.reason,
+            crate::SocketRejectionReason::HandshakeRefused
+        );
+        assert_eq!(rejection.peer_uid, Some(current_uid()));
+        assert_eq!(rejection.owner_uid, current_uid());
+        assert_eq!(rejection.allowed_peer_uids(), &[] as &[u32]);
+        assert_eq!(rejection.dropped_before, 0);
+        // The closed code and mismatched field the old print carried as
+        // "(RDB-DRIVER-0002): ... (mismatched: role_definition_hash)".
+        let handshake = rejection.handshake.expect("a refused handshake");
+        assert_eq!(
+            handshake.code,
+            Some(crate::DriverErrorCode::IdentityMismatch)
+        );
+        assert_eq!(
+            handshake.mismatched.fields().collect::<Vec<_>>(),
+            [crate::HandshakeIdentityField::RoleDefinitionHash]
+        );
+        assert_eq!(
+            handshake.message(),
+            "driver application identity does not match (mismatched: role_definition_hash)"
+        );
+        // riffdb-driverd prints at least what earlier releases printed.
+        assert_eq!(
+            rejection.to_string(),
+            "rejected local socket handshake (RDB-DRIVER-0002): driver application identity does not match (mismatched: role_definition_hash)"
+        );
+        let refused_peer = crate::SocketRejection {
+            reason: crate::SocketRejectionReason::PeerNotAllowed,
+            peer_uid: Some(4242),
+            owner_uid: 1000,
+            allowed_peer_uids: {
+                let mut uids = [0; super::MAX_ALLOWED_PEER_UIDS];
+                uids[..2].copy_from_slice(&[65532, 65533]);
+                uids
+            },
+            allowed_peer_uid_count: 2,
+            handshake: None,
+            dropped_before: 0,
+        };
+        assert_eq!(
+            refused_peer.to_string(),
+            "rejected local socket connection: peer uid 4242 does not match socket owner uid 1000 or allowed_peer_uids [65532, 65533]"
         );
         println!("quiet-rejection-child-done");
     }

@@ -529,9 +529,9 @@ impl DriverHost {
                 local_error(
                     None,
                     None,
-                    "RDB-DRIVER-0001",
+                    DriverErrorCode::HandshakeRequired.as_str(),
                     "protocol",
-                    "driver handshake is required",
+                    HANDSHAKE_REQUIRED_MESSAGE,
                     false,
                     "restart_handshake",
                 ),
@@ -585,7 +585,12 @@ impl DriverHost {
             .collect::<Vec<_>>();
         let [matched] = matching.as_slice() else {
             let detail = if matching.len() > 1 {
-                "driver application identity does not match (ambiguous target: specify database, role, and contract_version)".to_owned()
+                HandshakeRefusal {
+                    code: Some(DriverErrorCode::IdentityMismatch),
+                    mismatched: HandshakeMismatch::default(),
+                    ambiguous_target: true,
+                }
+                .message()
             } else if let Some(candidate) = self
                 .targets
                 .iter()
@@ -601,52 +606,50 @@ impl DriverHost {
                 if !contract_lineage.is_empty()
                     && contract_lineage != candidate.catalog.contract_lineage()
                 {
-                    mismatched.push("contract_lineage");
+                    mismatched.push(HandshakeIdentityField::ContractLineage);
                 }
                 if *contract_version != 0
                     && *contract_version != candidate.catalog.contract_version()
                 {
-                    mismatched.push("contract_version");
+                    mismatched.push(HandshakeIdentityField::ContractVersion);
                 }
                 if !contract_bundle_hash.is_empty()
                     && contract_bundle_hash != &candidate.catalog.contract_bundle_hash_hex()
                 {
-                    mismatched.push("contract_bundle_hash");
+                    mismatched.push(HandshakeIdentityField::ContractBundleHash);
                 }
                 if !database.is_empty() && database != candidate.catalog.database() {
-                    mismatched.push("database");
+                    mismatched.push(HandshakeIdentityField::Database);
                 }
                 if !role.is_empty() && role != candidate.catalog.role() {
-                    mismatched.push("role");
+                    mismatched.push(HandshakeIdentityField::Role);
                 }
                 if !application_manifest_hash.is_empty()
                     && application_manifest_hash != &candidate.catalog.application_manifest_hash()
                 {
-                    mismatched.push("application_manifest_hash");
+                    mismatched.push(HandshakeIdentityField::ApplicationManifestHash);
                 }
                 if !operation_catalog_hash.is_empty()
                     && operation_catalog_hash != &candidate.catalog.catalog_hash()
                 {
-                    mismatched.push("operation_catalog_hash");
+                    mismatched.push(HandshakeIdentityField::OperationCatalogHash);
                 }
                 if !role_definition_hash.is_empty()
                     && role_definition_hash != &candidate.catalog.role_definition_hash()
                 {
-                    mismatched.push("role_definition_hash");
+                    mismatched.push(HandshakeIdentityField::RoleDefinitionHash);
                 }
                 if !remote_identity_hash.is_empty()
                     && remote_identity_hash != &candidate.remote_identity_hash
                 {
-                    mismatched.push("remote_identity_hash");
+                    mismatched.push(HandshakeIdentityField::RemoteIdentityHash);
                 }
-                if mismatched.is_empty() {
-                    "driver application identity does not match".to_owned()
-                } else {
-                    format!(
-                        "driver application identity does not match (mismatched: {})",
-                        mismatched.join(", ")
-                    )
+                HandshakeRefusal {
+                    code: Some(DriverErrorCode::IdentityMismatch),
+                    mismatched: mismatched.into_iter().collect(),
+                    ambiguous_target: false,
                 }
+                .message()
             } else {
                 "driver application identity does not match".to_owned()
             };
@@ -2126,6 +2129,213 @@ fn application_error(
         uncertain,
         recovery,
     )
+}
+
+/// Closed code of a refused driver handshake (`ADR-0407` decision 3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DriverErrorCode {
+    /// `RDB-DRIVER-0001`: the first frame was not a handshake.
+    HandshakeRequired,
+    /// `RDB-DRIVER-0002`: the handshake names no unique served application.
+    IdentityMismatch,
+}
+
+impl DriverErrorCode {
+    /// The stable public code.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandshakeRequired => "RDB-DRIVER-0001",
+            Self::IdentityMismatch => "RDB-DRIVER-0002",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        [Self::HandshakeRequired, Self::IdentityMismatch]
+            .into_iter()
+            .find(|candidate| candidate.as_str() == code)
+    }
+}
+
+/// Closed handshake identity field that did not match the served target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HandshakeIdentityField {
+    /// `contract_lineage`
+    ContractLineage,
+    /// `contract_version`
+    ContractVersion,
+    /// `contract_bundle_hash`
+    ContractBundleHash,
+    /// `database`
+    Database,
+    /// `role`
+    Role,
+    /// `application_manifest_hash`
+    ApplicationManifestHash,
+    /// `operation_catalog_hash`
+    OperationCatalogHash,
+    /// `role_definition_hash`
+    RoleDefinitionHash,
+    /// `remote_identity_hash`
+    RemoteIdentityHash,
+}
+
+impl HandshakeIdentityField {
+    /// Every field, in the order a refusal lists them.
+    pub const ALL: [Self; 9] = [
+        Self::ContractLineage,
+        Self::ContractVersion,
+        Self::ContractBundleHash,
+        Self::Database,
+        Self::Role,
+        Self::ApplicationManifestHash,
+        Self::OperationCatalogHash,
+        Self::RoleDefinitionHash,
+        Self::RemoteIdentityHash,
+    ];
+
+    /// The handshake field's wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContractLineage => "contract_lineage",
+            Self::ContractVersion => "contract_version",
+            Self::ContractBundleHash => "contract_bundle_hash",
+            Self::Database => "database",
+            Self::Role => "role",
+            Self::ApplicationManifestHash => "application_manifest_hash",
+            Self::OperationCatalogHash => "operation_catalog_hash",
+            Self::RoleDefinitionHash => "role_definition_hash",
+            Self::RemoteIdentityHash => "remote_identity_hash",
+        }
+    }
+
+    const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+/// The closed set of mismatched handshake identity fields.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HandshakeMismatch(u16);
+
+impl HandshakeMismatch {
+    /// Whether `field` did not match.
+    #[must_use]
+    pub const fn contains(self, field: HandshakeIdentityField) -> bool {
+        self.0 & field.bit() != 0
+    }
+
+    /// The mismatched fields, in refusal order.
+    pub fn fields(self) -> impl Iterator<Item = HandshakeIdentityField> {
+        HandshakeIdentityField::ALL
+            .into_iter()
+            .filter(move |field| self.contains(*field))
+    }
+}
+
+impl FromIterator<HandshakeIdentityField> for HandshakeMismatch {
+    fn from_iter<I: IntoIterator<Item = HandshakeIdentityField>>(fields: I) -> Self {
+        Self(fields.into_iter().fold(0, |bits, field| bits | field.bit()))
+    }
+}
+
+const HANDSHAKE_REQUIRED_MESSAGE: &str = "driver handshake is required";
+const IDENTITY_MISMATCH_MESSAGE: &str = "driver application identity does not match";
+const AMBIGUOUS_TARGET_SUFFIX: &str =
+    " (ambiguous target: specify database, role, and contract_version)";
+
+/// A refused handshake in closed terms: no peer-supplied value, path or
+/// payload. Its [`message`](Self::message) is the refusal text the peer
+/// received.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HandshakeRefusal {
+    /// The refusal's code, when it is one of the closed handshake codes.
+    pub code: Option<DriverErrorCode>,
+    /// The identity fields that did not match the served target.
+    pub mismatched: HandshakeMismatch,
+    /// Whether the handshake matched more than one served target.
+    pub ambiguous_target: bool,
+}
+
+impl HandshakeRefusal {
+    /// The exact refusal message the peer received.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self.code {
+            Some(DriverErrorCode::HandshakeRequired) => HANDSHAKE_REQUIRED_MESSAGE.to_owned(),
+            Some(DriverErrorCode::IdentityMismatch) if self.ambiguous_target => {
+                format!("{IDENTITY_MISMATCH_MESSAGE}{AMBIGUOUS_TARGET_SUFFIX}")
+            }
+            Some(DriverErrorCode::IdentityMismatch) => {
+                let fields = self
+                    .mismatched
+                    .fields()
+                    .map(HandshakeIdentityField::as_str)
+                    .collect::<Vec<_>>();
+                if fields.is_empty() {
+                    IDENTITY_MISMATCH_MESSAGE.to_owned()
+                } else {
+                    format!(
+                        "{IDENTITY_MISMATCH_MESSAGE} (mismatched: {})",
+                        fields.join(", ")
+                    )
+                }
+            }
+            None => String::new(),
+        }
+    }
+
+    /// Classifies a refusal response this host built. Its code and message
+    /// come only from the closed tables above; anything else is left
+    /// unclassified rather than guessed.
+    pub(crate) fn of_response(response: &DriverResponse) -> Self {
+        let DriverResponse::Error { code, message, .. } = response else {
+            return Self::default();
+        };
+        let Some(code) = DriverErrorCode::from_code(code) else {
+            return Self::default();
+        };
+        let candidates = match code {
+            DriverErrorCode::HandshakeRequired => vec![Self {
+                code: Some(code),
+                ..Self::default()
+            }],
+            DriverErrorCode::IdentityMismatch => {
+                let mismatched = message
+                    .strip_prefix(IDENTITY_MISMATCH_MESSAGE)
+                    .and_then(|rest| rest.strip_prefix(" (mismatched: "))
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .map(|list| {
+                        list.split(", ")
+                            .filter_map(|name| {
+                                HandshakeIdentityField::ALL
+                                    .into_iter()
+                                    .find(|field| field.as_str() == name)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vec![
+                    Self {
+                        code: Some(code),
+                        mismatched,
+                        ambiguous_target: false,
+                    },
+                    Self {
+                        code: Some(code),
+                        mismatched: HandshakeMismatch::default(),
+                        ambiguous_target: true,
+                    },
+                ]
+            }
+        };
+        // Only a classification that reproduces the exact message stands.
+        candidates
+            .into_iter()
+            .find(|candidate| candidate.message() == *message)
+            .unwrap_or_default()
+    }
 }
 
 fn local_error(

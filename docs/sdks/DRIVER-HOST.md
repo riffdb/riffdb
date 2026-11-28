@@ -57,13 +57,24 @@ distinct fixed UID (such as distroless `65532`), `[driver]` may declare
 directory must remain non-group/world-writable (`mode & 0o022 == 0`), and
 `SO_PEERCRED` admits only the socket owner UID or a listed UID.
 
-`riffdb-driverd` prints one stderr line for each refused peer: a peer UID that
-is neither the owner nor listed, unverifiable peer credentials, or a refused
-handshake, with the verified peer UID where known and never a path or the
-peer's request. Rejections reach the printer through a 64-entry queue; if it
-fills, later lines are dropped and the next line counts them. Embedding the
-`riffdb-driver-host` library prints nothing: `DriverSocket::serve_until` takes
-a `SocketRejectionObserver`, and `IgnoreSocketRejections` (the default of
+`riffdb-driverd` prints one stderr line for each refused peer, never a path
+or the peer's request:
+
+- a peer UID that is neither the owner nor listed: the peer UID, the socket
+  owner UID and the `allowed_peer_uids` list;
+- unverifiable peer credentials;
+- a refused handshake: its code (`RDB-DRIVER-0001` handshake required or
+  `RDB-DRIVER-0002` identity mismatch) and the refusal message, which names
+  the mismatched identity fields, such as `role_definition_hash`, or an
+  ambiguous target.
+
+Rejections reach the printer through a 64-entry queue; if it fills, later
+lines are dropped, the next line counts them, and a count still pending when
+the daemon stops is printed at shutdown. Embedding the `riffdb-driver-host`
+library prints nothing: `DriverSocket::serve_until` takes a
+`SocketRejectionObserver`, which receives each `SocketRejection` with the same
+closed fields (`DriverErrorCode`, `HandshakeMismatch`, owner UID and allowed
+UIDs), and `IgnoreSocketRejections` (the default of
 `DriverRuntime::serve_until`) discards every rejection. An observer only
 reads a rejection; it cannot change it.
 

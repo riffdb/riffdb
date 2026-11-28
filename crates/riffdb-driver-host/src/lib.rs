@@ -19,8 +19,9 @@ pub use catalog::{
 };
 pub use config::{DriverRuntime, DriverRuntimeError};
 pub use host::{
-    DRIVER_ERROR_REGISTRY_HASH, DRIVER_IDENTITY, DRIVER_VALUE_REGISTRY_HASH, DriverHost,
-    DriverHostError, DriverPool,
+    DRIVER_ERROR_REGISTRY_HASH, DRIVER_IDENTITY, DRIVER_VALUE_REGISTRY_HASH, DriverErrorCode,
+    DriverHost, DriverHostError, DriverPool, HandshakeIdentityField, HandshakeMismatch,
+    HandshakeRefusal,
 };
 pub use operator_config::{OperatorDriverRuntime, OperatorRuntimeError};
 pub use operator_host::OperatorDriverHost;
