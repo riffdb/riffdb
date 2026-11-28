@@ -39,15 +39,65 @@ pub(in crate::maintenance_driver) fn run_recovery(
             OfflineMaintenanceReceiptFailureV1::InternalFailure,
         ));
     }
-    if receipt
-        .as_ref()
-        .is_some_and(|r| r.source_database_id().is_none() && r.selection().is_none())
-    {
+    if receipt.as_ref().is_some_and(|r| {
+        r.source_database_id().is_none() && r.selection().is_none() && !is_format_refusal(r)
+    }) {
         lifecycle.fail_closed(id);
         return Err(MaintenanceDriverFailure::without_receipt(
             id,
             OfflineMaintenanceReceiptFailureV1::InternalFailure,
         ));
+    }
+    if let Some(terminal) = receipt.as_ref().filter(|r| is_format_refusal(r)) {
+        // `ADR-0404` Amendment 2 decision 1: a retry of an authorized refusal
+        // is authorized again and answers the same receipt; recovery stays
+        // open.
+        let authorized = credential.as_ref().is_some_and(|credential| {
+            authorize_published_recovery_retry(
+                storage.ordinary_ref(),
+                request.backup_name(),
+                credential,
+                id,
+                request.input_hash(),
+                dependencies,
+                false,
+            )
+            .is_ok()
+        });
+        if !authorized {
+            return Err(MaintenanceDriverFailure::without_receipt(
+                id,
+                OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed,
+            ));
+        }
+        return Err(MaintenanceDriverFailure {
+            operation_id: id,
+            failure: terminal
+                .transitions()
+                .last()
+                .and_then(|t| t.failure())
+                .unwrap_or(OfflineMaintenanceReceiptFailureV1::InternalFailure),
+            terminal_receipt: None,
+            archive_terminal_receipt: Some(Box::new(terminal.clone())),
+        });
+    }
+    if receipt.is_none() {
+        // `ADR-0404` Amendment 2: authorized before the backup's markers are
+        // read; a request no authority can authorize is denied uniformly.
+        match super::authorize_recovery_format(
+            storage.ordinary_ref(),
+            request.backup_name(),
+            credential.as_ref(),
+            id,
+            request.input_hash(),
+            dependencies,
+        ) {
+            Ok(super::RecoveryFormatGate::Readable) => {}
+            Ok(super::RecoveryFormatGate::Refused { admission, failure }) => {
+                return Err(record_format_refusal(storage, &request, admission, failure));
+            }
+            Err(failure) => return Err(MaintenanceDriverFailure::without_receipt(id, failure)),
+        }
     }
     if let Some(terminal) = receipt.as_ref().filter(|r| r.current_phase().is_terminal()) {
         if let Some(credential) = credential
@@ -84,6 +134,7 @@ pub(in crate::maintenance_driver) fn run_recovery(
             archive_terminal_receipt: Some(Box::new(terminal.clone())),
         });
     }
+    let receipt_was_absent = receipt.is_none();
     let result = (|| {
         if lifecycle.stage() != MaintenanceLifecycleStage::Offline
             || lifecycle.claim_nonterminal_receipt(id) != Ok(MaintenanceReceiptClaim::AlreadyActive)
@@ -101,16 +152,8 @@ pub(in crate::maintenance_driver) fn run_recovery(
             false
         };
         if !published {
-            // ADR-0404 Amendment 1 decision 2: another release's backup is
-            // refused from its decoded identity before the live target is
-            // authorized or the archive is opened.
-            if let Some(refusal) =
-                super::recovery_backup_format_refusal(storage.ordinary_ref(), request.backup_name())
-            {
-                return Err(DriverFault::ArtifactStorage(refusal));
-            }
             let credential = credential.ok_or(DriverFault::StagedAuthorization)?;
-            super::preauthorize_live_target_if_present(
+            let live_authorized = super::preauthorize_live_target_if_present(
                 storage.ordinary_ref(),
                 &credential,
                 id,
@@ -126,6 +169,17 @@ pub(in crate::maintenance_driver) fn run_recovery(
                 }
                 _ => DriverFault::Validation,
             })?;
+            // Without a live authority only the staged backup can authorize a
+            // new request, so every failure before that authorization is the
+            // uniform denial a missing backup name receives (F-42, `ADR-0404`
+            // Amendment 2 decision 2).
+            let unproven = |fault: DriverFault| {
+                if receipt_was_absent && !live_authorized {
+                    DriverFault::StagedAuthorization
+                } else {
+                    fault
+                }
+            };
             let configured = dependencies
                 .archives
                 .iter()
@@ -134,7 +188,8 @@ pub(in crate::maintenance_driver) fn run_recovery(
                         && archive.name() == request.archive_name()
                 })
                 .map(|(_, archive)| archive)
-                .ok_or(DriverFault::ArtifactUnavailable)?;
+                .ok_or(DriverFault::ArtifactUnavailable)
+                .map_err(unproven)?;
             let repository = storage
                 .ordinary_ref()
                 .open_recovery_archive_repository(
@@ -142,7 +197,8 @@ pub(in crate::maintenance_driver) fn run_recovery(
                     configured.path(),
                     configured.encryption(),
                 )
-                .map_err(DriverFault::ArtifactStorage)?;
+                .map_err(DriverFault::ArtifactStorage)
+                .map_err(unproven)?;
             let candidate = storage
                 .ordinary_ref()
                 .stage_owned_archive_recovery_restore_candidate(
@@ -150,7 +206,8 @@ pub(in crate::maintenance_driver) fn run_recovery(
                     request.backup_name(),
                     dependencies.startup_inputs.clone(),
                 )
-                .map_err(DriverFault::ArtifactStorage)?;
+                .map_err(DriverFault::ArtifactStorage)
+                .map_err(unproven)?;
             let cancellation = Arc::new(AtomicBool::new(false));
             let candidate = match receipt.as_ref().and_then(|r| r.selection()) {
                 Some(selection) => candidate.begin_selected_archive_replay(
@@ -160,7 +217,8 @@ pub(in crate::maintenance_driver) fn run_recovery(
                 ),
                 None => candidate.begin_archive_replay(repository, &cancellation),
             }
-            .map_err(DriverFault::ArtifactStorage)?;
+            .map_err(DriverFault::ArtifactStorage)
+            .map_err(unproven)?;
             let selection = candidate.selection().clone();
             if let Some(receipt) = receipt.as_mut() {
                 // A previously admitted current-source restore freezes selection
@@ -184,19 +242,21 @@ pub(in crate::maintenance_driver) fn run_recovery(
                     cancellation,
                     &ArchiveProjectionRebuild,
                 )
-                .map_err(DriverFault::ArtifactStorage)?;
+                .map_err(DriverFault::ArtifactStorage)
+                .map_err(unproven)?;
             let database = selection.lineage().database_id();
             let frontier = prepared.restored_frontier();
             let joined = crate::startup::complete_owned_staged_authorization_join(
                 prepared
                     .take_owned_authorization_evidence()
-                    .map_err(DriverFault::ArtifactStorage)?,
+                    .map_err(DriverFault::ArtifactStorage)
+                    .map_err(unproven)?,
                 &dependencies.startup_inputs,
             )
-            .map_err(|_| DriverFault::Validation)?;
+            .map_err(|_| unproven(DriverFault::Validation))?;
             let (checked_database, snapshot) = joined.into_reader();
             if checked_database != database {
-                return Err(DriverFault::ValidationIdentity);
+                return Err(unproven(DriverFault::ValidationIdentity));
             }
             prepared.record_prebuilt_locator_snapshot(&snapshot);
             let admission = authorize_staged_restore(
@@ -300,5 +360,80 @@ pub(in crate::maintenance_driver) fn run_recovery(
                 ))
             }
         },
+    }
+}
+
+/// A terminal archive receipt recording an authorized format refusal.
+fn is_format_refusal(receipt: &OfflineMaintenanceReceiptV3) -> bool {
+    receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::FailedClosed
+        && matches!(
+            receipt.transitions().last().and_then(|t| t.failure()),
+            Some(OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. })
+        )
+}
+
+/// `ADR-0404` Amendment 2 decision 1: records an authorized recovery archive
+/// restore's format refusal as a terminal receipt carrying its real
+/// admission, before the archive is opened or anything is staged.
+fn record_format_refusal(
+    storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    request: &RestoreArchivedBackupRequest,
+    admission: OfflineMaintenanceAdmissionV1,
+    failure: OfflineMaintenanceReceiptFailureV1,
+) -> MaintenanceDriverFailure {
+    let id = request.operation_id();
+    let Ok(mut receipt) = OfflineMaintenanceReceiptV3::accepted_archive_restore(
+        id,
+        request.backup_name().clone(),
+        request.archive_name().clone(),
+        request.stop(),
+        request.input_hash(),
+        request.confirmation(),
+        admission,
+        None,
+    ) else {
+        return MaintenanceDriverFailure::without_receipt(
+            id,
+            OfflineMaintenanceReceiptFailureV1::InternalFailure,
+        );
+    };
+    match storage.create_or_read_archive_receipt(&receipt) {
+        Ok(OfflineMaintenanceReceiptCreateResultV3::Created) => {}
+        Ok(OfflineMaintenanceReceiptCreateResultV3::Existing(existing)) if *existing == receipt => {
+        }
+        Ok(_) => {
+            return MaintenanceDriverFailure::without_receipt(
+                id,
+                OfflineMaintenanceReceiptFailureV1::InternalFailure,
+            );
+        }
+        Err(_) => {
+            return MaintenanceDriverFailure::without_receipt(
+                id,
+                OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+            );
+        }
+    }
+    if receipt
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(failure))
+        .is_err()
+    {
+        return MaintenanceDriverFailure::without_receipt(
+            id,
+            OfflineMaintenanceReceiptFailureV1::InternalFailure,
+        );
+    }
+    // Failure reporting never claims durability when replacement is uncertain.
+    if storage.replace_archive_receipt(&receipt).is_err() {
+        return MaintenanceDriverFailure::without_receipt(
+            id,
+            OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable,
+        );
+    }
+    MaintenanceDriverFailure {
+        operation_id: id,
+        failure,
+        terminal_receipt: None,
+        archive_terminal_receipt: Some(Box::new(receipt)),
     }
 }

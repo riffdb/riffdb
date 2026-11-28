@@ -930,6 +930,34 @@ pub(crate) fn run_recovery_restore(
         ));
     }
 
+    // `ADR-0404` Amendment 2 decision 1: a retry of an authorized refusal is
+    // authorized again and answers the same durable receipt, leaving recovery
+    // open.
+    if let Some(receipt) = existing
+        .as_ref()
+        .filter(|receipt| is_format_refusal(receipt))
+    {
+        let authorized = credential.as_ref().is_some_and(|credential| {
+            authorize_published_recovery_retry(
+                storage.ordinary_ref(),
+                request.backup_name(),
+                credential,
+                operation_id,
+                request.input_hash(),
+                dependencies,
+                false,
+            )
+            .is_ok()
+        });
+        if !authorized {
+            return Err(MaintenanceDriverFailure::without_receipt(
+                operation_id,
+                OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed,
+            ));
+        }
+        return Err(failure_from_terminal_or_conflict(receipt.clone()));
+    }
+
     let configured_target_matches = if existing.is_some() {
         match reconcile_operation(storage, operation_id) {
             Ok(evidence) => published_restore_target_candidate(evidence),
@@ -952,13 +980,26 @@ pub(crate) fn run_recovery_restore(
         ) && !configured_target_matches
     });
     let prepared = if needs_staged_safe_point {
-        if let Some(refusal) =
-            recovery_backup_format_refusal(storage.ordinary_ref(), request.backup_name())
-        {
-            return Err(MaintenanceDriverFailure::without_receipt(
-                operation_id,
-                artifact_storage_failure(&refusal),
-            ));
+        match authorize_recovery_format(
+            storage.ordinary_ref(),
+            request.backup_name(),
+            credential.as_ref(),
+            operation_id,
+            request.input_hash(),
+            dependencies,
+        ) {
+            Ok(RecoveryFormatGate::Readable) => {}
+            Ok(RecoveryFormatGate::Refused { admission, failure }) => {
+                return Err(record_recovery_format_refusal(
+                    storage, existing, &request, admission, failure,
+                ));
+            }
+            Err(failure) => {
+                return Err(MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    failure,
+                ));
+            }
         }
         let Some(credential) = credential else {
             return Err(MaintenanceDriverFailure::without_receipt(
@@ -1849,14 +1890,15 @@ fn validate_and_authorize_stage(
 /// resurrected (D-04). When the live store is absent or unreadable (disaster
 /// recovery), authorization falls back to the immutable backup snapshot and
 /// maps missing/unreadable backups to `StagedAuthorizationFailed` so backup
-/// names remain indistinguishable without authority (F-42).
+/// names remain indistinguishable without authority (F-42). Returns whether
+/// the live store's capability table authorized the request.
 pub(crate) fn preauthorize_live_target_if_present(
     storage: &riffdb_storage_redb::RedbMaintenanceStorage,
     credential: &RetainedOpaqueCredential,
     operation_id: OfflineMaintenanceOperationId,
     input_hash: riffdb_types::OfflineMaintenanceInputHash,
     dependencies: &MaintenanceDriverDependencies<'_>,
-) -> Result<(), OfflineMaintenanceReceiptFailureV1> {
+) -> Result<bool, OfflineMaintenanceReceiptFailureV1> {
     if let Ok(Some((live_database_id, live_snapshot))) =
         storage.open_configured_target_authorization_snapshot()
     {
@@ -1868,17 +1910,15 @@ pub(crate) fn preauthorize_live_target_if_present(
             input_hash,
             dependencies,
         )?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
-/// `ADR-0404` Amendment 1 decision 2: in recovery mode a backup another
-/// release wrote is refused from its decoded identity before the live target
-/// is opened or any credential is authorized, so it is reported as the
-/// unsupported-format refusal, never an authorization or availability failure.
+/// The backup's own decoded release identity, when another release wrote it.
 /// Any other preflight error is left to the full path, which decides it as
 /// before, so a missing backup name stays indistinguishable from a denied one.
-pub(crate) fn recovery_backup_format_refusal(
+fn recovery_backup_format_refusal(
     storage: &riffdb_storage_redb::RedbMaintenanceStorage,
     backup_name: &riffdb_types::BackupNameV1,
 ) -> Option<StorageError> {
@@ -1886,6 +1926,175 @@ pub(crate) fn recovery_backup_format_refusal(
         Err(error) if error.format_refusal().is_some() => Some(error),
         Ok(()) | Err(_) => None,
     }
+}
+
+/// The outcome of authorizing a recovery restore before its backup's format
+/// is decided (`ADR-0404` Amendment 2).
+pub(crate) enum RecoveryFormatGate {
+    /// The backup is this release's, or unreadable for another reason: the
+    /// full recovery path authorizes and decides the rest as before.
+    Readable,
+    /// An authorized request whose backup another release wrote: refused with
+    /// a terminal receipt carrying this admission.
+    Refused {
+        admission: OfflineMaintenanceAdmissionV1,
+        failure: OfflineMaintenanceReceiptFailureV1,
+    },
+}
+
+/// `ADR-0404` Amendment 2: a recovery restore or archive restore is
+/// authorized by the same authority as any recovery restore before the
+/// backup's markers are read. The live store's capability table, when
+/// readable, is that authority; otherwise only the backup is, and a backup
+/// this release cannot read authorizes nobody. A request no authority can
+/// authorize receives the uniform `StagedAuthorizationFailed` a missing
+/// backup name receives, and a foreign backup behind it is logged once.
+pub(crate) fn authorize_recovery_format(
+    storage: &riffdb_storage_redb::RedbMaintenanceStorage,
+    backup_name: &riffdb_types::BackupNameV1,
+    credential: Option<&RetainedOpaqueCredential>,
+    operation_id: OfflineMaintenanceOperationId,
+    input_hash: riffdb_types::OfflineMaintenanceInputHash,
+    dependencies: &MaintenanceDriverDependencies<'_>,
+) -> Result<RecoveryFormatGate, OfflineMaintenanceReceiptFailureV1> {
+    let live = match credential {
+        None => Err(OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed),
+        Some(credential) => match storage.open_configured_target_authorization_snapshot() {
+            Ok(Some((live_database_id, live_snapshot))) => authorize_staged_restore_borrowed(
+                live_snapshot,
+                live_database_id,
+                credential,
+                operation_id,
+                input_hash,
+                dependencies,
+            )
+            .map(Some),
+            Ok(None) | Err(_) => Ok(None),
+        },
+    };
+    let Some(refusal) = recovery_backup_format_refusal(storage, backup_name) else {
+        return live.map(|_| RecoveryFormatGate::Readable);
+    };
+    match live {
+        Ok(Some(admission)) => Ok(RecoveryFormatGate::Refused {
+            admission,
+            failure: artifact_storage_failure(&refusal),
+        }),
+        Ok(None) | Err(_) => {
+            if let Some(refusal) = refusal.format_refusal() {
+                log_unauthorized_format_refusal(backup_name, refusal);
+            }
+            Err(OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed)
+        }
+    }
+}
+
+/// Distinct backup name and identity pairs whose unauthorized refusal this
+/// process may log; once full, further pairs are not logged.
+const MAX_LOGGED_FORMAT_REFUSALS: usize = 256;
+
+type LoggedFormatRefusal = (String, [u32; 4]);
+
+/// `ADR-0404` Amendment 2 decision 2: one `RDB-LOG-0004` record per backup
+/// name and identity pair per process, in a bounded set.
+fn log_unauthorized_format_refusal(
+    backup_name: &riffdb_types::BackupNameV1,
+    refusal: riffdb_storage_api::DurableFormatPreflightError,
+) {
+    static LOGGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<LoggedFormatRefusal>>,
+    > = std::sync::OnceLock::new();
+    let key = (
+        backup_name.as_str().to_owned(),
+        [
+            refusal.current().epoch().get(),
+            refusal.current().writer().get(),
+            refusal.binary().epoch().get(),
+            refusal.binary().writer().get(),
+        ],
+    );
+    let first = first_format_refusal(
+        &mut LOGGED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        key,
+    );
+    if !first {
+        return;
+    }
+    crate::operational_logging::emit(
+        crate::operational_logging::OperationalEvent::RecoveryFormatRefused {
+            backup: backup_name,
+            refusal,
+        },
+    );
+}
+
+/// Records `key` and reports whether it is new, while the set holds fewer than
+/// `MAX_LOGGED_FORMAT_REFUSALS` pairs; a full set admits nothing more.
+fn first_format_refusal(
+    logged: &mut std::collections::BTreeSet<LoggedFormatRefusal>,
+    key: LoggedFormatRefusal,
+) -> bool {
+    logged.len() < MAX_LOGGED_FORMAT_REFUSALS && logged.insert(key)
+}
+
+/// A terminal receipt recording an authorized format refusal.
+fn is_format_refusal(receipt: &OfflineMaintenanceReceiptV1) -> bool {
+    receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::FailedClosed
+        && matches!(
+            receipt.transitions().last().and_then(|t| t.failure()),
+            Some(OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. })
+        )
+}
+
+/// `ADR-0404` Amendment 2 decision 1: records an authorized recovery
+/// restore's format refusal as a terminal receipt carrying its real
+/// admission, before anything is staged or replaced.
+fn record_recovery_format_refusal(
+    storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
+    existing: Option<OfflineMaintenanceReceiptV1>,
+    request: &RestoreOfflineBackupRequest,
+    admission: OfflineMaintenanceAdmissionV1,
+    failure: OfflineMaintenanceReceiptFailureV1,
+) -> MaintenanceDriverFailure {
+    let operation_id = request.operation_id();
+    let receipt = match existing {
+        Some(receipt) => receipt,
+        None => {
+            let Ok(candidate) = OfflineMaintenanceReceiptV1::accepted(
+                operation_id,
+                OfflineMaintenanceOperationKind::RestoreBackup,
+                request.backup_name().clone(),
+                request.input_hash(),
+                request.confirmation(),
+                admission,
+            ) else {
+                return MaintenanceDriverFailure::without_receipt(
+                    operation_id,
+                    OfflineMaintenanceReceiptFailureV1::InternalFailure,
+                );
+            };
+            match storage.create_or_read_receipt(&candidate) {
+                Ok(OfflineMaintenanceReceiptCreateResultV1::Created) => candidate,
+                Ok(OfflineMaintenanceReceiptCreateResultV1::Existing(existing))
+                    if receipt_matches_restore_request(&existing, request)
+                        && existing.source_database_id().is_none() =>
+                {
+                    *existing
+                }
+                Ok(OfflineMaintenanceReceiptCreateResultV1::Existing(_)) => {
+                    return MaintenanceDriverFailure::without_receipt(
+                        operation_id,
+                        OfflineMaintenanceReceiptFailureV1::InternalFailure,
+                    );
+                }
+                Err(_) => return resolve_uncertain_receipt_creation(storage, candidate, failure),
+            }
+        }
+    };
+    fail_receipt(storage, receipt, failure)
 }
 
 pub(crate) fn preauthorize_recovery_restore(
@@ -2518,6 +2727,26 @@ impl fmt::Debug for DriverFault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // req: AFC-016
+    #[test]
+    fn an_unauthorized_format_refusal_is_logged_once_per_pair_in_a_bounded_set() {
+        let mut logged = std::collections::BTreeSet::new();
+        let key = |name: &str, writer: u32| (name.to_owned(), [3, 1, 2, writer]);
+        assert!(first_format_refusal(&mut logged, key("newer", 4)));
+        assert!(!first_format_refusal(&mut logged, key("newer", 4)));
+        // Another identity pair for the same name is its own record.
+        assert!(first_format_refusal(&mut logged, key("newer", 5)));
+        for index in logged.len()..MAX_LOGGED_FORMAT_REFUSALS {
+            assert!(first_format_refusal(
+                &mut logged,
+                key(&format!("b{index}"), 4)
+            ));
+        }
+        assert_eq!(logged.len(), MAX_LOGGED_FORMAT_REFUSALS);
+        assert!(!first_format_refusal(&mut logged, key("another", 4)));
+        assert_eq!(logged.len(), MAX_LOGGED_FORMAT_REFUSALS);
+    }
 
     #[test]
     fn replacement_confirmation_maps_only_to_the_two_backend_policies() {

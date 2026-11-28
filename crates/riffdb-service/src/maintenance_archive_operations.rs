@@ -171,39 +171,14 @@ pub(super) async fn start_recovery(
             return Err(pre_submit_admission_failure(error));
         }
     };
-    let result = match wait_with_control(&control, service.deadline_scheduler.as_ref(), receipt)
-        .await
-    {
-        Ok(Ok(Ok(result))) => result,
-        Ok(Ok(Err(RecoveryOfflineMaintenancePortError::UnsupportedFormat(refusal)))) => {
-            recovery_format_refusal(
-                &service,
-                crate::ArchiveRestoreObservation::new(
-                    expected.archive_name().clone(),
-                    expected.stop(),
-                    None,
-                    None,
-                )
-                .and_then(|archive| {
-                    OfflineMaintenanceOperationObservation::new(
-                        expected.operation_id(),
-                        OfflineMaintenanceOperationKind::RestoreBackup,
-                        expected.backup_name().clone(),
-                        expected.input_hash(),
-                        crate::OfflineMaintenanceObservationPhase::FailedClosed,
-                        Some(
-                            crate::OfflineMaintenanceObservationFailure::UnsupportedFormat(refusal),
-                        ),
-                    )?
-                    .with_archive_restore(archive)
-                }),
-            )?
-        }
-        Ok(Ok(Err(error))) => return Err(recovery_port_failure(&service, error)),
-        Ok(Err(PortDriverStopped)) | Err(_) => {
-            return Err(post_submit_start_uncertainty());
-        }
-    };
+    let result =
+        match wait_with_control(&control, service.deadline_scheduler.as_ref(), receipt).await {
+            Ok(Ok(Ok(result))) => result,
+            Ok(Ok(Err(error))) => return Err(recovery_port_failure(&service, error)),
+            Ok(Err(PortDriverStopped)) | Err(_) => {
+                return Err(post_submit_start_uncertainty());
+            }
+        };
     if !observation_matches_archive(result.operation(), &expected) {
         return Err(recovery_internal_failure(
             &service,

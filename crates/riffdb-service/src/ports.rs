@@ -3505,11 +3505,6 @@ pub enum RecoveryOfflineMaintenancePortError {
     OutcomeUnknown,
     /// Recovery state violated a checked semantic invariant.
     Integrity,
-    /// The selected backup was written by another release's format and was
-    /// refused from its decoded identity before the live target was
-    /// authorized or anything was staged (ADR-0404 Amendment 1 decision 2).
-    /// No receipt is admitted for it, and a retry decides it again.
-    UnsupportedFormat(crate::OfflineMaintenanceFormatRefusal),
 }
 
 /// Permit for the sole restricted recovery-mode restore operation.

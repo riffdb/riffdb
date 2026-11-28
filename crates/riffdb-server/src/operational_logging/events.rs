@@ -93,6 +93,13 @@ pub(crate) enum OperationalEvent<'a> {
         name: &'a riffdb_types::ArchiveNameV1,
         refusal: riffdb_storage_api::DurableFormatPreflightError,
     },
+    /// A recovery-mode restore no authority could authorize named a backup
+    /// another release wrote: the caller received the uniform denial and
+    /// this record is the refusal (`ADR-0404` Amendment 2 decision 2).
+    RecoveryFormatRefused {
+        backup: &'a riffdb_types::BackupNameV1,
+        refusal: riffdb_storage_api::DurableFormatPreflightError,
+    },
     OutboxArchiveUnavailable {
         error: riffdb_outbox::LocalArchiveError,
     },
@@ -227,6 +234,12 @@ impl OperationalEvent<'_> {
                 "RDB-LOG-0004",
                 "archive worker refused a backup another release wrote",
                 Component::Replication,
+                Level::ERROR,
+            ),
+            Self::RecoveryFormatRefused { .. } => (
+                "RDB-LOG-0004",
+                "unauthorized recovery restore named a backup another release wrote",
+                Component::Storage,
                 Level::ERROR,
             ),
             Self::OutboxArchiveUnavailable { .. } => (
@@ -366,26 +379,13 @@ impl OperationalEvent<'_> {
                 json!({"archive": name.as_str(), "cause": error.to_string()})
             }
             Self::ArchiveFormatRefused { name, refusal } => {
-                let identity = |identity: riffdb_storage_api::DurableFormatIdentity| {
-                    format!(
-                        "alpha-{}.{}",
-                        identity.epoch().get(),
-                        identity.writer().get()
-                    )
-                };
-                let remedy = refusal.remedy();
-                json!({
-                    "archive": name.as_str(),
-                    "cause": "archive_extension",
-                    "code": "RDB-FORMAT-0101",
-                    "reason": "unsupported_format",
-                    "retained": identity(refusal.current()),
-                    "binary": identity(refusal.binary()),
-                    "action": remedy.as_str(),
-                    "fix": remedy.fix(),
-                    "refusal": format!("RDB-FORMAT-0101: {refusal}"),
-                })
+                format_refusal_attributes(("archive", name.as_str()), "archive_extension", *refusal)
             }
+            Self::RecoveryFormatRefused { backup, refusal } => format_refusal_attributes(
+                ("backup", backup.as_str()),
+                "recovery_restore_unauthorized",
+                *refusal,
+            ),
             Self::OutboxArchiveUnavailable { error } => {
                 use riffdb_outbox::LocalArchiveError;
                 let (cause, fix) = match error {
@@ -551,4 +551,34 @@ pub(crate) fn emit(event: OperationalEvent<'_>) {
         Level::DEBUG => record!(Level::DEBUG),
         Level::TRACE => record!(Level::TRACE),
     }
+}
+
+/// The bounded attributes of a format refusal record: the operator-named
+/// archive or backup, both identities, the remedy and its fix token, and no
+/// path or stored value.
+fn format_refusal_attributes(
+    (key, name): (&str, &str),
+    cause: &str,
+    refusal: riffdb_storage_api::DurableFormatPreflightError,
+) -> serde_json::Value {
+    let identity = |identity: riffdb_storage_api::DurableFormatIdentity| {
+        format!(
+            "alpha-{}.{}",
+            identity.epoch().get(),
+            identity.writer().get()
+        )
+    };
+    let remedy = refusal.remedy();
+    let mut attributes = json!({
+        "cause": cause,
+        "code": "RDB-FORMAT-0101",
+        "reason": "unsupported_format",
+        "retained": identity(refusal.current()),
+        "binary": identity(refusal.binary()),
+        "action": remedy.as_str(),
+        "fix": remedy.fix(),
+        "refusal": format!("RDB-FORMAT-0101: {refusal}"),
+    });
+    attributes[key] = json!(name);
+    attributes
 }

@@ -170,6 +170,9 @@ enum RestoreRetryProcessTrigger {
 enum RecoveryAttempt {
     Succeeded(Box<MaintenanceDriverSuccess>),
     Retry(RecoveryOfflineMaintenancePortError),
+    /// An authorized format refusal with its durable terminal receipt; recovery
+    /// stays open (`ADR-0404` Amendment 2 decision 1).
+    Refused(riffdb_service::OfflineMaintenanceStartResult),
     Terminal(riffdb_service::OfflineMaintenanceStartResult),
     Stop(RecoveryOfflineMaintenancePortError),
 }
@@ -3293,6 +3296,9 @@ async fn await_multi_recovery(
             RecoveryAttempt::Retry(error) => {
                 let _ = completion.complete(Err(error));
             }
+            RecoveryAttempt::Refused(result) => {
+                let _ = completion.complete(Ok(result));
+            }
             RecoveryAttempt::Stop(error) => {
                 let _ = completion.complete(Err(error));
                 recovery_host.begin_transport_shutdown();
@@ -4484,6 +4490,9 @@ async fn run_recovery_until_ready(
             RecoveryAttempt::Retry(error) => {
                 let _ = completion.complete(Err(error));
             }
+            RecoveryAttempt::Refused(result) => {
+                let _ = completion.complete(Ok(result));
+            }
             RecoveryAttempt::Stop(error) => {
                 let _ = completion.complete(Err(error));
                 recovery_host.begin_transport_shutdown();
@@ -4576,6 +4585,38 @@ fn classify_recovery_driver_failure(
         lifecycle.fail_closed(operation_id);
         return RecoveryAttempt::Stop(RecoveryOfflineMaintenancePortError::Integrity);
     }
+    // `ADR-0404` Amendment 2 decision 1: an authorized refusal of another
+    // release's backup answers its durable terminal receipt, and recovery
+    // stays open for another backup.
+    if matches!(
+        failure.failure(),
+        OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. }
+    ) {
+        let result = match (
+            failure.terminal_receipt(),
+            failure.archive_terminal_receipt(),
+        ) {
+            (Some(receipt), None) => {
+                start_result(OfflineMaintenanceStartDisposition::Terminal, receipt).ok()
+            }
+            (None, Some(receipt)) => crate::maintenance_adapter::archive_start_result(
+                OfflineMaintenanceStartDisposition::Terminal,
+                receipt,
+            )
+            .ok(),
+            _ => None,
+        };
+        return match result {
+            Some(result) if lifecycle.release_recovery_restore(operation_id).is_ok() => {
+                RecoveryAttempt::Refused(result)
+            }
+            // A refusal whose receipt is not durable is an uncertain outcome.
+            _ => {
+                lifecycle.fail_closed(operation_id);
+                RecoveryAttempt::Stop(RecoveryOfflineMaintenancePortError::OutcomeUnknown)
+            }
+        };
+    }
     if let Some(receipt) = failure.terminal_receipt() {
         return match start_result(OfflineMaintenanceStartDisposition::Terminal, receipt) {
             Ok(result) => RecoveryAttempt::Terminal(result),
@@ -4596,22 +4637,10 @@ fn classify_recovery_driver_failure(
             RecoveryOfflineMaintenancePortError::AuthorizationDenied,
             true,
         ),
-        // ADR-0404 Amendment 1 decision 2: recovery refuses another
-        // release's backup from its decoded identity before the live target
-        // is authorized and admits no receipt for it. The refusal is reported
-        // with both identities and the remedy, never as unavailable, and
-        // recovery stays open for another backup.
-        OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
-            retained,
-            binary,
-            action,
-        } => match crate::maintenance_adapter::format_refusal(retained, binary, action) {
-            Ok(refusal) => (
-                RecoveryOfflineMaintenancePortError::UnsupportedFormat(refusal),
-                true,
-            ),
-            Err(_) => (RecoveryOfflineMaintenancePortError::Integrity, false),
-        },
+        // Answered above with its receipt.
+        OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. } => {
+            (RecoveryOfflineMaintenancePortError::OutcomeUnknown, false)
+        }
         OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable
         | OfflineMaintenanceReceiptFailureV1::StorageUnavailable => {
             (RecoveryOfflineMaintenancePortError::Unavailable, true)

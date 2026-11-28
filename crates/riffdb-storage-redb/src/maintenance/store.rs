@@ -1897,7 +1897,27 @@ impl RedbMaintenanceStorage {
             let named = match fs::symlink_metadata(&backup_directory) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(io_unavailable(error)),
-                Ok(_) => Some(validate_immutable_backup(&backup_directory)?),
+                Ok(_) => match validate_immutable_backup(&backup_directory) {
+                    Ok(named) => Some(named),
+                    // `ADR-0404` Amendment 2 decision 1: an authorized refusal's
+                    // terminal receipt names a backup another release wrote,
+                    // which was never staged or read past its format marker.
+                    Err(error)
+                        if error.format_refusal().is_some()
+                            && is_format_refusal_receipt(receipt)
+                            && !staged_names.contains(&receipt.operation_id().to_string()) =>
+                    {
+                        operations.push(RedbMaintenanceOperationEvidence {
+                            operation_id: receipt.operation_id(),
+                            named_backup_matches: false,
+                            staged_restore_matches: false,
+                            configured_target_matches: false,
+                            native_publication_target_owned: false,
+                        });
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                },
             };
             let named_backup_matches = named.as_ref().is_some_and(|(_, identity)| {
                 receipt
@@ -3994,3 +4014,19 @@ mod source_ordinary;
 pub use source_execution::SourceOfflineStorageSlotV1;
 #[cfg(unix)]
 pub use source_ordinary::{SourceMaintenanceAccessV1, SourceOrdinaryMaintenanceV1};
+
+/// A terminal restore receipt recording a format refusal: it carries no
+/// manifest identity and its backup was never staged (`ADR-0404` Amendment 2).
+fn is_format_refusal_receipt(receipt: &riffdb_storage_api::OfflineMaintenanceReceiptV1) -> bool {
+    receipt.operation_kind() == OfflineMaintenanceOperationKind::RestoreBackup
+        && receipt.current_phase() == OfflineMaintenanceReceiptPhaseV1::FailedClosed
+        && receipt.manifest_identity().is_none()
+        && receipt.staged_database_id().is_none()
+        && matches!(
+            receipt
+                .transitions()
+                .last()
+                .and_then(|transition| transition.failure()),
+            Some(riffdb_storage_api::OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. })
+        )
+}
