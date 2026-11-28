@@ -30,7 +30,8 @@
     "outbox",
     "vector_staleness",
     "replication",
-    "promotion_receipt"
+    "promotion_receipt",
+    "archive"
   ],
   "statuses": [
     "healthy",

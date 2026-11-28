@@ -34,4 +34,4 @@ path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_projection_status.result.
 path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_provenance_trace.input.schema.json bytes=571 plain_sha256=b1a4569fc662774391c3ceedb35a2827d967e07c476600b21255fbf29479eeb5
 path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_provenance_trace.result.schema.json bytes=3637 plain_sha256=9f37f177c11865590c3d86b251b60613455496e1314fb1d3e3249f3a55baa7ed
 path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_server_health.input.schema.json bytes=133 plain_sha256=7cce9970b1299f7789482edd63b456ed5edd6cb79dd6d9be98e076866db957e5
-path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_server_health.result.schema.json bytes=4545 plain_sha256=5c1aeae757b32c26afcb6575bed828cd57c583e042baf2bbf87c2b32cc5d04b8
+path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_server_health.result.schema.json bytes=4555 plain_sha256=6c120cd66920b9d629dda0235f9f48d959462b3da29556fc797bcc62619a4614
