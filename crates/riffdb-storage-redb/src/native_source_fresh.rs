@@ -102,6 +102,13 @@ pub(crate) fn require_fresh_v3_origin(
         return Err(refused());
     }
     let budget = riffdb_types::ProjectionSourceWorkingBudgetV1::new();
+    // The origin variant is classified first: any origin other than
+    // `FreshV3` is an unsupported format, whatever its contents hold.
+    if !native_catalog_transition_origin_is_fresh_v3_admitted_v1(encoded.value(), &budget)
+        .map_err(|_| storage_error(StorageErrorKind::CorruptData))?
+    {
+        return Err(refused());
+    }
     let decoded = decode_native_catalog_transition_admitted_v1(encoded.value(), &budget)
         .map_err(|_| storage_error(StorageErrorKind::CorruptData))?;
     if !matches!(

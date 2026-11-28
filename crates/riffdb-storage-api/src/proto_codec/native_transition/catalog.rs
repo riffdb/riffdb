@@ -120,6 +120,28 @@ pub fn decode_native_catalog_transition_admitted_v1(
     )
 }
 
+/// Whether a canonically framed catalog transition's origin is `FreshV3`,
+/// read from its origin variant alone, before any semantic decode of the
+/// origin's contents. A store's origin is classified with this first, so
+/// every other origin is refused as an unsupported format however its
+/// retained history is shaped (ADR-0399); only a `FreshV3` origin is then
+/// fully decoded.
+pub fn native_catalog_transition_origin_is_fresh_v3_admitted_v1(
+    encoded: &[u8],
+    budget: &ProjectionSourceWorkingBudgetV1,
+) -> Result<bool, ProjectionSourceRecordDecodeErrorV1> {
+    use wire::stored_authoritative_catalog_transition_v1::Origin;
+    let classified = super::super::projection_source::decode_admitted_with_additional_work::<
+        wire::StoredAuthoritativeCatalogTransitionV1,
+        _,
+    >(encoded, budget, 0, |value| match value.origin {
+        Some(Origin::FreshV3(_)) => Ok(true),
+        Some(Origin::V2ToV3(_)) => Ok(false),
+        None => Err(DurableCodecError::corrupt()),
+    })?;
+    Ok(**classified.value())
+}
+
 /// Produces the origin-reference artifact digest after full canonical decoding,
 /// hashing the exact complete envelope, including its original framing.
 pub fn native_catalog_origin_envelope_digest_admitted_v1(
