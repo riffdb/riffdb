@@ -102,10 +102,6 @@ PENDING: tuple[tuple[str, int, str], ...] = tuple(
             ),
         ),
         (
-            "legacy-journal refusal prints a filesystem path; the file is guarantee tier",
-            (("crates/riffdb-storage-redb/src/store.rs", 2),),
-        ),
-        (
             "public DriverSocket library API prints peer rejections; the crate is surface tier",
             (("crates/riffdb-driver-host/src/socket.rs", 3),),
         ),

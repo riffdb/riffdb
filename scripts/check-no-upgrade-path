@@ -21,6 +21,10 @@ The repository must hold none of the machinery ADR-0399 removes:
      declaration files below may name them. A source file is exempt only when
      every `mod` path that compiles it is gated, never by its name.
 
+  6. no legacy durability journal migration (ADR-0407 decision 4): no
+     function migrating a legacy journal, no path-carrying "nonempty legacy
+     journal" error and no "before upgrading" refusal advice.
+
 Source trees, scripts, CI configuration, fixtures and every handbook page
 under docs/ are scanned. Decision records, SPEC, the package ledger, design
 history and review records (docs/architecture, docs/performance, docs/reviews)
@@ -96,6 +100,10 @@ FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     ("pinned earlier binary", re.compile(r"previous[-_]binaries|main[-_]record[-_]registries")),
+    (
+        "legacy journal migration",
+        re.compile(r"\bmigrate_\w*legacy\w*|\bLegacyNonEmpty\b|RDB-STORAGE-UPGRADE"),
+    ),
 )
 
 
@@ -207,6 +215,10 @@ def self_test() -> None:
         "release edge": ("crates/b/src/lib.rs", "DurableFormatAction::OnlineCompatibleAdvance\n"),
         "catalog V2 reader": ("tests/x.rs", "use offline_predecessor::validate_for_conversion;\n"),
         "pinned earlier binary": (".github/workflows/ci.yml", "run: ./scripts/build-previous-binaries\n"),
+        "legacy journal migration": (
+            "crates/d/src/journal.rs",
+            "fn migrate_empty_legacy_journal_with_media_and_capacity() {}\n",
+        ),
     }
 
     def tree(directory: Path, extra: dict[str, str]) -> None:

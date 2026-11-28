@@ -3634,8 +3634,9 @@ pub(crate) fn validate_backup_journal(
 
 pub(crate) fn backup_journal_error(error: crate::journal::JournalIoError) -> StorageError {
     match error {
-        crate::journal::JournalIoError::Corrupt
-        | crate::journal::JournalIoError::LegacyNonEmpty(_) => corrupt(),
+        crate::journal::JournalIoError::Corrupt | crate::journal::JournalIoError::LegacyFormat => {
+            corrupt()
+        }
         crate::journal::JournalIoError::Capacity => limit_exceeded(),
         crate::journal::JournalIoError::Io | crate::journal::JournalIoError::Stopped => {
             storage_error(StorageErrorKind::Unavailable)

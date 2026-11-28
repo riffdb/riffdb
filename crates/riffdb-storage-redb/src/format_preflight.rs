@@ -48,6 +48,11 @@ pub enum RedbDurableFormatPreflightError {
     /// The typed unsupported-format refusal (`ADR-0399` decision 3): another
     /// release or build wrote the store, and this release opens only its own.
     Unsupported(DurableFormatPreflightError),
+    /// The store's markers are this release's but its durability journal is
+    /// the legacy (pre-extent) encoding of an earlier release, empty or not
+    /// (`ADR-0407` decision 4). Never migrated; the retained identity is not
+    /// decodable from the journal, so only the binary's is named.
+    EarlierJournalEncoding,
 }
 
 impl RedbDurableFormatPreflightError {
@@ -58,7 +63,10 @@ impl RedbDurableFormatPreflightError {
     pub const fn current_identity(self) -> Option<DurableFormatIdentity> {
         match self {
             Self::Unsupported(error) => Some(error.current()),
-            Self::Unavailable | Self::AmbiguousInventory | Self::Marker(_) => None,
+            Self::Unavailable
+            | Self::AmbiguousInventory
+            | Self::Marker(_)
+            | Self::EarlierJournalEncoding => None,
         }
     }
 
@@ -74,6 +82,7 @@ impl RedbDurableFormatPreflightError {
         match self {
             Self::Unsupported(error) => error.next_command(),
             Self::AmbiguousInventory => SafeFormatCommand::RerunInterruptedOperation,
+            Self::EarlierJournalEncoding => SafeFormatCommand::CreateNewDatabase,
             Self::Unavailable | Self::Marker(_) => SafeFormatCommand::UseMatchingBinary,
         }
     }
@@ -88,6 +97,16 @@ impl fmt::Display for RedbDurableFormatPreflightError {
             }
             Self::Marker(error) => error.fmt(formatter),
             Self::Unsupported(error) => return error.fmt(formatter),
+            Self::EarlierJournalEncoding => {
+                let binary = self.binary_identity();
+                return write!(
+                    formatter,
+                    "unsupported_format: this release does not read a durability journal written by an earlier release; reason=earlier_journal_encoding binary=alpha-{}.{}; action=create_new_database; next: {}",
+                    binary.epoch().get(),
+                    binary.writer().get(),
+                    self.next_command().render()
+                );
+            }
         }?;
         let binary = self.binary_identity();
         write!(
@@ -164,7 +183,12 @@ pub(crate) fn preflight_durable_format_path_with_media(
         | (FileState::Absent | FileState::Empty, false, false) => {
             Ok(RedbDurableFormatPreflight::InitializeCurrent)
         }
-        (FileState::Present, true, true) => Ok(RedbDurableFormatPreflight::OpenCurrent),
+        (FileState::Present, true, true) => {
+            if crate::journal::journal_is_legacy_encoding(media, database_path) {
+                return Err(RedbDurableFormatPreflightError::EarlierJournalEncoding);
+            }
+            Ok(RedbDurableFormatPreflight::OpenCurrent)
+        }
         // A store no marker describes is an earlier release's (writer 0).
         (FileState::Present, false, false) => Err(unsupported(None, None)),
         // Only this release's markers, but not its pair: an interrupted

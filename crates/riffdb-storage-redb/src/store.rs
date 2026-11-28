@@ -2423,6 +2423,7 @@ pub(crate) fn format_preflight_storage_error(
         RedbDurableFormatPreflightError::Unsupported(refusal) => {
             return refusal.storage_error();
         }
+        RedbDurableFormatPreflightError::EarlierJournalEncoding => return legacy_journal_error(),
         RedbDurableFormatPreflightError::Unavailable
         | RedbDurableFormatPreflightError::AmbiguousInventory => StorageErrorKind::Unavailable,
     };
@@ -6441,16 +6442,20 @@ fn journal_storage_error(error: crate::journal::JournalCodecError) -> StorageErr
     storage_error(kind)
 }
 
+/// A legacy durability journal is another release's format (`ADR-0407`
+/// decision 4, `ADR-0399` decision 3): refused with this release's only
+/// remedy for an earlier format, never migrated, and never naming a path.
+fn legacy_journal_error() -> StorageError {
+    StorageError::incompatible_format(
+        riffdb_storage_api::FormatRemedy::CreateNewDatabase,
+        riffdb_storage_api::FormatRefusalCause::EarlierRelease,
+    )
+}
+
 fn journal_io_error(error: crate::journal::JournalIoError) -> StorageError {
     match error {
         crate::journal::JournalIoError::Corrupt => storage_error(StorageErrorKind::CorruptData),
-        crate::journal::JournalIoError::LegacyNonEmpty(path) => {
-            eprintln!(
-                "RDB-STORAGE-UPGRADE: legacy durability journal '{}' is nonempty; reopen with the prior binary and perform a clean checkpoint before upgrading",
-                path.display()
-            );
-            storage_error(StorageErrorKind::IncompatibleFormat)
-        }
+        crate::journal::JournalIoError::LegacyFormat => legacy_journal_error(),
         crate::journal::JournalIoError::Capacity => storage_error(StorageErrorKind::LimitExceeded),
         crate::journal::JournalIoError::Io | crate::journal::JournalIoError::Stopped => {
             storage_error(StorageErrorKind::CommitStatusUnknown)
@@ -6461,13 +6466,7 @@ fn journal_io_error(error: crate::journal::JournalIoError) -> StorageError {
 fn recovery_journal_error(error: crate::journal::JournalIoError) -> StorageError {
     match error {
         crate::journal::JournalIoError::Corrupt => storage_error(StorageErrorKind::CorruptData),
-        crate::journal::JournalIoError::LegacyNonEmpty(path) => {
-            eprintln!(
-                "RDB-STORAGE-UPGRADE: legacy durability journal '{}' is nonempty; reopen with the prior binary and perform a clean checkpoint before upgrading",
-                path.display()
-            );
-            storage_error(StorageErrorKind::IncompatibleFormat)
-        }
+        crate::journal::JournalIoError::LegacyFormat => legacy_journal_error(),
         crate::journal::JournalIoError::Capacity => storage_error(StorageErrorKind::LimitExceeded),
         crate::journal::JournalIoError::Io | crate::journal::JournalIoError::Stopped => {
             storage_error(StorageErrorKind::Unavailable)

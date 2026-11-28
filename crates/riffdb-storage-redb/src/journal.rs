@@ -1267,7 +1267,7 @@ impl JournalFileHeader {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(crate) fn encode(&self) -> [u8; FILE_HEADER_BYTES] {
         let mut bytes = [0_u8; FILE_HEADER_BYTES];
         bytes[..8].copy_from_slice(&FILE_MAGIC);
@@ -3147,7 +3147,9 @@ pub(crate) enum JournalIoError {
     Io,
     Stopped,
     Capacity,
-    LegacyNonEmpty(PathBuf),
+    /// A legacy (pre-extent) journal, empty or not: another release's format,
+    /// refused and never migrated (`ADR-0407` decision 4). Carries no path.
+    LegacyFormat,
 }
 
 struct JournalSubmission {
@@ -3488,19 +3490,7 @@ fn initialize_or_validate_file_with_media_and_capacity(
             file.read_exact(&mut magic)
                 .map_err(|_| JournalIoError::Corrupt)?;
             if magic == FILE_MAGIC {
-                let (_, tail) = scan_legacy_journal_with_media(
-                    media,
-                    path,
-                    expected.database_id(),
-                    |_| Ok(()),
-                )?
-                .ok_or(JournalIoError::Corrupt)?;
-                if tail.transition_count != 0 || tail.incomplete_tail {
-                    return Err(JournalIoError::LegacyNonEmpty(path.to_path_buf()));
-                }
-                migrate_empty_legacy_journal_with_media_and_capacity(
-                    media, path, expected, data_bytes,
-                )?;
+                return Err(JournalIoError::LegacyFormat);
             } else if magic != EXTENT_MAGIC {
                 return Err(JournalIoError::Corrupt);
             }
@@ -3509,9 +3499,7 @@ fn initialize_or_validate_file_with_media_and_capacity(
             // The active name must never expose a partially initialized file.
             // Reuse the existing synced replacement ceremony for the first
             // extent too: a crash leaves absence or a complete anchored extent.
-            migrate_empty_legacy_journal_with_media_and_capacity(
-                media, path, expected, data_bytes,
-            )?;
+            create_initial_extent_with_media_and_capacity(media, path, expected, data_bytes)?;
         }
         Err(_) => return Err(JournalIoError::Io),
     }
@@ -3679,6 +3667,41 @@ pub(crate) struct JournalScanTail {
     pub(crate) transition_count: usize,
     pub(crate) command_count: usize,
     pub(crate) audit_count: usize,
+}
+
+/// Whether the store's active durability journal begins with the legacy
+/// (pre-extent) magic: another release's format, refused empty or not and
+/// never migrated (`ADR-0407` decision 4). Reads at most eight bytes; an
+/// absent, short or unreadable journal is left to the engine open to decide.
+pub(crate) fn journal_is_legacy_encoding(media: &dyn JournalMedia, database_path: &Path) -> bool {
+    let Ok(mut file) = media.open_read(&journal_path(database_path)) else {
+        return false;
+    };
+    let mut magic = [0_u8; 8];
+    file.read_exact(&mut magic).is_ok() && magic == FILE_MAGIC
+}
+
+/// Replaces a stopped store's active journal with a legacy (pre-extent)
+/// journal of the same logical header, with a frame suffix when `nonempty`.
+/// Test fixture only: no release writes this format (`ADR-0407` decision 4).
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn replace_with_legacy_journal_fixture(
+    database_path: &Path,
+    nonempty: bool,
+) -> Result<(), JournalIoError> {
+    let path = journal_path(database_path);
+    let logical = inspect_extent_with_media(&RealJournalMedia, &path)?
+        .header
+        .logical;
+    let mut bytes = logical.encode().to_vec();
+    if nonempty {
+        // Any byte after the legacy header is a frame suffix; no release reads
+        // one, so its content is immaterial to the refusal.
+        bytes.extend_from_slice(&[0xA5; 64]);
+    }
+    let mut file = std::fs::File::create(&path).map_err(|_| JournalIoError::Io)?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|_| JournalIoError::Io)?;
+    file.sync_all().map_err(|_| JournalIoError::Io)
 }
 
 pub(crate) fn journal_path(database_path: &Path) -> PathBuf {
@@ -4478,7 +4501,7 @@ fn classify_extent_creation_error(error: &io::Error) -> JournalIoError {
     }
 }
 
-fn migrate_empty_legacy_journal_with_media_and_capacity(
+fn create_initial_extent_with_media_and_capacity(
     media: &dyn JournalMedia,
     path: &Path,
     expected: &JournalFileHeader,
@@ -5828,12 +5851,12 @@ pub(crate) fn scan_journal_with_media(
 }
 
 /// [`scan_journal_with_media`], also giving each frame of an extent journal
-/// the locator its history stubs name. A legacy journal has none.
+/// the locator its history stubs name. A legacy journal is refused.
 pub(crate) fn scan_located_journal_with_media(
     media: &dyn JournalMedia,
     path: &Path,
     expected_database: DatabaseId,
-    mut visit: impl FnMut(&JournalFrame, Option<StubLocator>) -> Result<(), JournalIoError>,
+    visit: impl FnMut(&JournalFrame, Option<StubLocator>) -> Result<(), JournalIoError>,
 ) -> Result<Option<(JournalFileHeader, JournalScanTail)>, JournalIoError> {
     let mut file = match media.open_read(path) {
         Ok(file) => file,
@@ -5846,141 +5869,10 @@ pub(crate) fn scan_located_journal_with_media(
     if magic == EXTENT_MAGIC {
         return scan_extent_journal_with_media(media, path, expected_database, visit).map(Some);
     }
-    if magic != FILE_MAGIC {
-        return Err(JournalIoError::Corrupt);
+    if magic == FILE_MAGIC {
+        return Err(JournalIoError::LegacyFormat);
     }
-    let result =
-        scan_legacy_journal_with_media(media, path, expected_database, |frame| visit(frame, None))?
-            .ok_or(JournalIoError::Corrupt)?;
-    if result.1.transition_count != 0 || result.1.incomplete_tail {
-        return Err(JournalIoError::LegacyNonEmpty(path.to_path_buf()));
-    }
-    Ok(Some(result))
-}
-
-fn scan_legacy_journal_with_media(
-    media: &dyn JournalMedia,
-    path: &Path,
-    expected_database: DatabaseId,
-    mut visit: impl FnMut(&JournalFrame) -> Result<(), JournalIoError>,
-) -> Result<Option<(JournalFileHeader, JournalScanTail)>, JournalIoError> {
-    let mut file = match media.open_read(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(JournalIoError::Io),
-    };
-    let mut header_bytes = [0_u8; FILE_HEADER_BYTES];
-    file.read_exact(&mut header_bytes)
-        .map_err(|_| JournalIoError::Corrupt)?;
-    let header = JournalFileHeader::decode(&header_bytes).map_err(|_| JournalIoError::Corrupt)?;
-    if header.database_id() != expected_database {
-        return Err(JournalIoError::Corrupt);
-    }
-    let mut previous_hash = header.checkpoint_frame_hash();
-    let mut previous_sequence = header.checkpoint_sequence();
-    let mut previous_administration_sequence = header.checkpoint_administration_sequence();
-    let mut complete_bytes = FILE_HEADER_BYTES;
-    let mut transition_count = 0_usize;
-    let mut command_count = 0_usize;
-    let mut audit_count = 0_usize;
-    loop {
-        let mut frame_header = [0_u8; FRAME_HEADER_BYTES_V2];
-        let read = read_until_full_or_eof(&mut file, &mut frame_header)?;
-        if read == 0 {
-            return Ok(Some((
-                header,
-                JournalScanTail {
-                    last_sequence: previous_sequence,
-                    last_administration_sequence: previous_administration_sequence,
-                    last_hash: previous_hash,
-                    incomplete_tail: false,
-                    complete_bytes,
-                    transition_count,
-                    command_count,
-                    audit_count,
-                },
-            )));
-        }
-        if read != FRAME_HEADER_BYTES_V2 {
-            return Ok(Some((
-                header,
-                JournalScanTail {
-                    last_sequence: previous_sequence,
-                    last_administration_sequence: previous_administration_sequence,
-                    last_hash: previous_hash,
-                    incomplete_tail: true,
-                    complete_bytes,
-                    transition_count,
-                    command_count,
-                    audit_count,
-                },
-            )));
-        }
-        let payload_len =
-            usize::try_from(read_u32(&frame_header, 72).map_err(|_| JournalIoError::Corrupt)?)
-                .map_err(|_| JournalIoError::Corrupt)?;
-        let remaining = payload_len
-            .checked_add(FRAME_FOOTER_BYTES)
-            .ok_or(JournalIoError::Corrupt)?;
-        let total = FRAME_HEADER_BYTES_V2
-            .checked_add(remaining)
-            .ok_or(JournalIoError::Corrupt)?;
-        if total > MAX_JOURNAL_FRAME_BYTES {
-            return Err(JournalIoError::Corrupt);
-        }
-        let mut encoded = Vec::with_capacity(total);
-        encoded.extend_from_slice(&frame_header);
-        let mut rest = vec![0_u8; remaining];
-        let read = read_until_full_or_eof(&mut file, &mut rest)?;
-        if read != remaining {
-            return Ok(Some((
-                header,
-                JournalScanTail {
-                    last_sequence: previous_sequence,
-                    last_administration_sequence: previous_administration_sequence,
-                    last_hash: previous_hash,
-                    incomplete_tail: true,
-                    complete_bytes,
-                    transition_count,
-                    command_count,
-                    audit_count,
-                },
-            )));
-        }
-        encoded.extend_from_slice(&rest);
-        let (frame, frame_hash) =
-            JournalFrame::decode(&encoded).map_err(|_| JournalIoError::Corrupt)?;
-        drop(rest);
-        drop(encoded);
-        if frame.database_id() != expected_database
-            || frame.previous_hash() != previous_hash
-            || frame.predecessor_sequence() != previous_sequence
-            || frame.predecessor_administration_sequence() != previous_administration_sequence
-        {
-            return Err(JournalIoError::Corrupt);
-        }
-        complete_bytes = complete_bytes
-            .checked_add(total)
-            .ok_or(JournalIoError::Corrupt)?;
-        transition_count = transition_count
-            .checked_add(usize::from(frame.transition_count()))
-            .ok_or(JournalIoError::Corrupt)?;
-        command_count = command_count
-            .checked_add(usize::from(frame.command_count()))
-            .ok_or(JournalIoError::Corrupt)?;
-        audit_count = audit_count
-            .checked_add(usize::from(frame.audit_count()))
-            .ok_or(JournalIoError::Corrupt)?;
-        if complete_bytes.saturating_sub(FILE_HEADER_BYTES) > MAX_JOURNAL_SUFFIX_BYTES
-            || transition_count > MAX_JOURNAL_SUFFIX_TRANSITIONS
-        {
-            return Err(JournalIoError::Corrupt);
-        }
-        visit(&frame)?;
-        previous_sequence = frame.covered_sequence();
-        previous_administration_sequence = frame.covered_administration_sequence();
-        previous_hash = frame_hash;
-    }
+    Err(JournalIoError::Corrupt)
 }
 
 /// Restores one bounded journal epoch before any structural startup evidence is
@@ -7339,16 +7231,7 @@ fn reset_journal_after_generation_with_media_and_capacity(
     file.read_exact(&mut magic)
         .map_err(|_| JournalIoError::Corrupt)?;
     if magic == FILE_MAGIC {
-        let (_, tail) =
-            scan_legacy_journal_with_media(media, path, header.database_id(), |_| Ok(()))?
-                .ok_or(JournalIoError::Corrupt)?;
-        if tail.transition_count != 0 || tail.incomplete_tail {
-            return Err(JournalIoError::LegacyNonEmpty(path.to_path_buf()));
-        }
-        drop(file);
-        return migrate_empty_legacy_journal_with_media_and_capacity(
-            media, path, header, data_bytes,
-        );
+        return Err(JournalIoError::LegacyFormat);
     }
     if magic != EXTENT_MAGIC {
         return Err(JournalIoError::Corrupt);
@@ -7461,19 +7344,6 @@ pub(crate) fn read_exact_at(
         u64::try_from(offset).map_err(|_| std::io::Error::other("journal offset overflow"))?,
     ))?;
     file.read_exact(bytes)
-}
-
-fn read_until_full_or_eof(file: &mut MediaFile, bytes: &mut [u8]) -> Result<usize, JournalIoError> {
-    let mut read = 0;
-    while read < bytes.len() {
-        match file.read(&mut bytes[read..]) {
-            Ok(0) => break,
-            Ok(count) => read += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return Err(JournalIoError::Io),
-        }
-    }
-    Ok(read)
 }
 
 fn validate_component(bytes: &[u8]) -> Result<(), JournalCodecError> {
@@ -8777,7 +8647,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_journal_activation_accepts_only_an_empty_suffix() {
+    fn legacy_journal_is_refused_empty_or_not_and_never_migrated() {
         let empty = TestPath::new("legacy-empty");
         let database_id = database_id(24);
         let header = JournalFileHeader::new(database_id, None, [0; 32]);
@@ -8790,13 +8660,15 @@ mod tests {
             .expect("write legacy header");
         file.sync_data().expect("sync legacy header");
         drop(file);
-        let migrated =
-            initialize_or_validate_file(&empty.0, &header).expect("migrate empty legacy");
-        assert_eq!(migrated.header.generation, 1);
+        let before = std::fs::read(&empty.0).expect("read legacy empty journal");
         assert_eq!(
-            usize::try_from(std::fs::metadata(&empty.0).expect("metadata").len())
-                .expect("bounded file length"),
-            EXTENT_FILE_BYTES
+            initialize_or_validate_file(&empty.0, &header),
+            Err(JournalIoError::LegacyFormat)
+        );
+        assert_eq!(
+            std::fs::read(&empty.0).expect("reread legacy empty journal"),
+            before,
+            "an empty legacy journal must never be migrated"
         );
 
         let nonempty = TestPath::new("legacy-nonempty");
@@ -8824,7 +8696,7 @@ mod tests {
         drop(file);
         assert_eq!(
             initialize_or_validate_file(&nonempty.0, &header),
-            Err(JournalIoError::LegacyNonEmpty(nonempty.0.clone()))
+            Err(JournalIoError::LegacyFormat)
         );
     }
 

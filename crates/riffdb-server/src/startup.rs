@@ -546,7 +546,8 @@ pub(crate) fn foreign_format_refusal(path: &Path) -> Option<StartupFormatFailure
     match preflight_durable_format_path(path) {
         Err(
             error @ (RedbDurableFormatPreflightError::Unsupported(_)
-            | RedbDurableFormatPreflightError::Marker(_)),
+            | RedbDurableFormatPreflightError::Marker(_)
+            | RedbDurableFormatPreflightError::EarlierJournalEncoding),
         ) => Some(StartupFormatFailure::Preflight(error)),
         Ok(_)
         | Err(

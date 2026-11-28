@@ -361,6 +361,27 @@ pub fn withdraw_completed_validation_fixture(path: &Path) -> Result<(), StorageE
     Ok(())
 }
 
+/// Replaces a stopped store's active durability journal with a legacy
+/// (pre-extent) journal, empty or with a frame suffix (`ADR-0407` decision 4).
+///
+/// Absent from default builds; call only after the owning process stopped.
+pub fn replace_with_legacy_journal_fixture(
+    path: &Path,
+    nonempty: bool,
+) -> Result<(), StorageError> {
+    crate::journal::replace_with_legacy_journal_fixture(path, nonempty)
+        .map_err(|_| crate::error::storage_error(riffdb_storage_api::StorageErrorKind::Unavailable))
+}
+
+/// The bytes of a stopped store's active durability journal, so a test can
+/// prove a refused open left a legacy journal unchanged.
+///
+/// Absent from default builds.
+pub fn legacy_journal_fixture_bytes(path: &Path) -> Result<Vec<u8>, StorageError> {
+    std::fs::read(crate::journal::journal_path(path))
+        .map_err(|_| crate::error::storage_error(riffdb_storage_api::StorageErrorKind::Unavailable))
+}
+
 /// The fixed key and bytes of the malformed population row planted by
 /// [`plant_malformed_population_row_fixture`].
 pub const MALFORMED_POPULATION_ROW_FIXTURE: (&[u8], &[u8]) = (

@@ -574,6 +574,77 @@ async fn real_riffdbd_refuses_a_v1_index_row_before_public_readiness() -> TestRe
     Ok(())
 }
 
+/// A legacy durability journal is another release's format (`ADR-0407`
+/// decision 4, `ADR-0399` decision 3): empty or not, the daemon never
+/// migrates it, exits before readiness with the typed `RDB-FORMAT-0101`
+/// refusal naming the binary identity and `create_new_database`, and prints
+/// no path. Every later start refuses the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_riffdbd_refuses_a_legacy_journal_empty_or_not_without_a_path() -> TestResult<()> {
+    for nonempty in [false, true] {
+        let temporary = TemporaryDirectory::new()?;
+        let database_path = temporary.path().join("riffdb.redb");
+        let capability_keys_path = temporary.path().join("capability.keys");
+        let idempotency_keys_path = temporary.path().join("idempotency.keys");
+        write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+        write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+
+        let mut first_process = ServerProcess::spawn(
+            &database_path,
+            &capability_keys_path,
+            &idempotency_keys_path,
+        )?;
+        first_process.wait_for_ready_address()?;
+        first_process.shutdown_cleanly()?;
+        riffdb_storage_redb::replace_with_legacy_journal_fixture(&database_path, nonempty)?;
+        let journal = riffdb_storage_redb::legacy_journal_fixture_bytes(&database_path)?;
+
+        for attempt in ["first", "second"] {
+            let mut refused_process = ServerProcess::spawn(
+                &database_path,
+                &capability_keys_path,
+                &idempotency_keys_path,
+            )?;
+            let status = refused_process.wait_for_exit(PROCESS_START_TIMEOUT)?;
+            assert!(
+                !status.success(),
+                "riffdbd served a store with a legacy journal (nonempty={nonempty}) on the {attempt} start"
+            );
+            assert!(
+                refused_process.wait_for_ready_address().is_err(),
+                "riffdbd reported readiness before refusing on the {attempt} start"
+            );
+            let lines = refused_process.stderr_lines();
+            let failure = lines
+                .iter()
+                .find(|line| line.contains("RDB-LOG-0004"))
+                .unwrap_or_else(|| panic!("no failure event: {lines:?}"));
+            assert!(
+                failure.contains("RDB-FORMAT-0101: ")
+                    && failure.contains("unsupported_format")
+                    && failure.contains("reason=earlier_journal_encoding")
+                    && failure.contains("binary=alpha-")
+                    && failure.contains("action=create_new_database"),
+                "the legacy journal refusal is not the typed unsupported-format refusal: {failure}"
+            );
+            let directory = temporary.path().to_string_lossy();
+            assert!(
+                lines.iter().all(
+                    |line| !line.contains(directory.as_ref()) && !line.contains(".riffjournal")
+                ),
+                "the refusal names a path: {lines:?}"
+            );
+            // Nothing migrated, rewrote or deleted the journal.
+            assert_eq!(
+                riffdb_storage_redb::legacy_journal_fixture_bytes(&database_path)?,
+                journal,
+                "the {attempt} refused start changed the legacy journal"
+            );
+        }
+    }
+    Ok(())
+}
+
 const V1_SAGA_FRAME_PATH: &str = "RIFFDB_P1_V1_SAGA_FRAME_PATH";
 
 /// One saga in this store's identity, admitted with no ledger so its V1 and
