@@ -6,7 +6,7 @@ schema-sources=27
 registry-and-golden-files=3
 artifacts=30
 path=crates/riffdb-api-mcp/fixtures/fixed-tool-conversion-goldens-v1.json bytes=29231 plain_sha256=2ee5a64f3e9d01ef636636227013471d39ee00dc9fe3ace2781a19b6043df8ec
-path=crates/riffdb-api-mcp/fixtures/fixed-tool-registry-v1.json bytes=21739 plain_sha256=c0136bb56289d6605fc5049245953996350f5f2b44d68cebf4b15c4b5f158c95
+path=crates/riffdb-api-mcp/fixtures/fixed-tool-registry-v1.json bytes=21739 plain_sha256=461c3f288240a7f8c64561b048da1f868142ea01d9d55d11502d0acdec908bd2
 path=crates/riffdb-api-mcp/fixtures/resource-registry-v1.json bytes=19755 plain_sha256=5de43af4866aafc3d0d5ebc108fb1b34a5ba8456696b9580ee2dc0853617f8be
 path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_command_get_outcome.input.schema.json bytes=792 plain_sha256=bae0a2385cadfbc2810fd759ddd38cdc156fdbff31dd8df25b594563e2504bb0
 path=crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_commit_get.input.schema.json bytes=374 plain_sha256=a151d4b83678a15454389f928b279489b9097eee9e3dd446e845897d74418345
