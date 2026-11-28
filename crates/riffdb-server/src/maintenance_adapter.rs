@@ -2263,6 +2263,7 @@ fn admit_start(
     };
     let mut prepared = prepare_start(request)?;
     let operation_id = prepared.receipt.operation_id();
+    let kind = prepared.receipt.operation_kind();
     // ADR-0389 Amendment 2: a repeat is answered from its published receipt
     // before the slot is consulted. A receipt of another kind is the stable
     // mismatch (decision 7); a V1 receipt of the other kind is refused by
@@ -2283,7 +2284,7 @@ fn admit_start(
 
     let existing = storage
         .read_receipt(operation_id)
-        .map_err(|error| map_start_read_error(controller, operation_id, error))?;
+        .map_err(|error| map_start_read_error(controller, operation_id, kind, error))?;
     let start_ready = prepared
         .start_ready
         .take()
@@ -2302,7 +2303,7 @@ fn admit_start(
 
         match storage
             .create_or_read_receipt(&prepared.receipt)
-            .map_err(|error| map_receipt_create_error(controller, operation_id, error))?
+            .map_err(|error| map_receipt_create_error(controller, operation_id, kind, error))?
         {
             OfflineMaintenanceReceiptCreateResultV1::Existing(existing) => {
                 resolve_existing(controller, &mut storage, prepared, *existing)
@@ -2373,15 +2374,27 @@ fn admit_retire_start(
         .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
     if storage
         .read_receipt(operation_id)
-        .map_err(|error| map_start_read_error(controller, operation_id, error))?
+        .map_err(|error| {
+            map_start_read_error(
+                controller,
+                operation_id,
+                riffdb_types::OfflineMaintenanceOperationKind::RetireBackup,
+                error,
+            )
+        })?
         .is_some()
     {
         return Err(OfflineMaintenanceStartPortError::InputMismatch);
     }
     let (start_ready, ready) = oneshot::channel();
-    let existing = storage
-        .read_retire_receipt(operation_id)
-        .map_err(|error| map_start_read_error(controller, operation_id, error))?;
+    let existing = storage.read_retire_receipt(operation_id).map_err(|error| {
+        map_start_read_error(
+            controller,
+            operation_id,
+            riffdb_types::OfflineMaintenanceOperationKind::RetireBackup,
+            error,
+        )
+    })?;
     let was_existing = existing.is_some();
     let mut receipt = if let Some(existing) = existing {
         if existing.backup_name() != request.backup_name()
@@ -2398,7 +2411,14 @@ fn admit_retire_start(
         scrub::refuse_scrub_collision(controller, &mut storage, operation_id)?;
         let (create_operation, manifest) = storage
             .prepare_backup_retirement(request.backup_name())
-            .map_err(|error| map_receipt_create_error(controller, operation_id, error))?;
+            .map_err(|error| {
+                map_receipt_create_error(
+                    controller,
+                    operation_id,
+                    riffdb_types::OfflineMaintenanceOperationKind::RetireBackup,
+                    error,
+                )
+            })?;
         let candidate = OfflineMaintenanceReceiptV2::accepted_retirement(
             operation_id,
             request.backup_name().clone(),
@@ -2409,8 +2429,14 @@ fn admit_retire_start(
         .map_err(|_| OfflineMaintenanceStartPortError::Integrity)?;
         match storage
             .create_or_read_retire_receipt(&candidate)
-            .map_err(|error| map_receipt_create_error(controller, operation_id, error))?
-        {
+            .map_err(|error| {
+                map_receipt_create_error(
+                    controller,
+                    operation_id,
+                    riffdb_types::OfflineMaintenanceOperationKind::RetireBackup,
+                    error,
+                )
+            })? {
             OfflineMaintenanceReceiptCreateResultV2::Created => candidate,
             OfflineMaintenanceReceiptCreateResultV2::Existing(existing) => {
                 if existing.backup_name() != candidate.backup_name()
@@ -2902,7 +2928,7 @@ fn map_failure(
 
 /// The API-neutral view of a recorded unsupported-format refusal (ADR-0404):
 /// both identities and the remedy, checked again on the way out.
-fn format_refusal(
+pub(crate) fn format_refusal(
     retained: riffdb_storage_api::DurableFormatIdentity,
     binary: riffdb_storage_api::DurableFormatIdentity,
     action: riffdb_storage_api::FormatRemedy,
@@ -2953,10 +2979,18 @@ fn lock_start_storage(
     }
 }
 
-/// ADR-0404: a storage refusal that decided from a decoded identity of another
-/// release is the typed unsupported-format refusal, never an integrity
-/// failure, and leaves the lifecycle as it was.
-fn start_format_refusal(error: &StorageError) -> Option<OfflineMaintenanceStartPortError> {
+/// ADR-0404: a restore's storage refusal that decided from a decoded identity
+/// of another release is the typed unsupported-format refusal, never an
+/// integrity failure, and leaves the lifecycle as it was. Every other
+/// operation, retirement among them, keeps its integrity mapping and fails
+/// closed as before.
+fn start_format_refusal(
+    kind: riffdb_types::OfflineMaintenanceOperationKind,
+    error: &StorageError,
+) -> Option<OfflineMaintenanceStartPortError> {
+    if kind != riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup {
+        return None;
+    }
     let refusal = error.format_refusal()?;
     Some(
         format_refusal(refusal.current(), refusal.binary(), refusal.remedy()).map_or(
@@ -2969,9 +3003,10 @@ fn start_format_refusal(error: &StorageError) -> Option<OfflineMaintenanceStartP
 fn map_start_read_error(
     controller: &MaintenanceController,
     operation_id: OfflineMaintenanceOperationId,
+    kind: riffdb_types::OfflineMaintenanceOperationKind,
     error: StorageError,
 ) -> OfflineMaintenanceStartPortError {
-    if let Some(refusal) = start_format_refusal(&error) {
+    if let Some(refusal) = start_format_refusal(kind, &error) {
         return refusal;
     }
     match error.kind() {
@@ -2994,9 +3029,10 @@ fn map_start_read_error(
 fn map_receipt_create_error(
     controller: &MaintenanceController,
     operation_id: OfflineMaintenanceOperationId,
+    kind: riffdb_types::OfflineMaintenanceOperationKind,
     error: StorageError,
 ) -> OfflineMaintenanceStartPortError {
-    if let Some(refusal) = start_format_refusal(&error) {
+    if let Some(refusal) = start_format_refusal(kind, &error) {
         return refusal;
     }
     match error.kind() {

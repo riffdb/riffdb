@@ -81,30 +81,61 @@ fn admit_candidate(
         .map_err(|_| OfflineMaintenanceStartPortError::Unavailable)?;
     if storage
         .read_receipt(id)
-        .map_err(|e| map_start_read_error(controller, id, e))?
+        .map_err(|e| {
+            map_start_read_error(
+                controller,
+                id,
+                riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+                e,
+            )
+        })?
         .is_some()
         || storage
             .read_retire_receipt(id)
-            .map_err(|e| map_start_read_error(controller, id, e))?
+            .map_err(|e| {
+                map_start_read_error(
+                    controller,
+                    id,
+                    riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+                    e,
+                )
+            })?
             .is_some()
         || storage
             .read_scrub_receipt(id)
-            .map_err(|e| map_start_read_error(controller, id, e))?
+            .map_err(|e| {
+                map_start_read_error(
+                    controller,
+                    id,
+                    riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+                    e,
+                )
+            })?
             .is_some()
     {
         return Err(OfflineMaintenanceStartPortError::InputMismatch);
     }
-    let existing = storage
-        .read_archive_receipt(id)
-        .map_err(|e| map_start_read_error(controller, id, e))?;
+    let existing = storage.read_archive_receipt(id).map_err(|e| {
+        map_start_read_error(
+            controller,
+            id,
+            riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+            e,
+        )
+    })?;
     let was_existing = existing.is_some();
     let mut receipt = match existing {
         Some(receipt) => {
             // A previous replacement may have returned uncertainty after rename.
             // Reading those bytes alone does not establish parent-directory durability.
-            storage
-                .replace_archive_receipt(&receipt)
-                .map_err(|e| map_receipt_create_error(controller, id, e))?;
+            storage.replace_archive_receipt(&receipt).map_err(|e| {
+                map_receipt_create_error(
+                    controller,
+                    id,
+                    riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+                    e,
+                )
+            })?;
             receipt
         }
         None => {
@@ -113,8 +144,14 @@ fn admit_candidate(
             }
             match storage
                 .create_or_read_archive_receipt(&candidate)
-                .map_err(|e| map_receipt_create_error(controller, id, e))?
-            {
+                .map_err(|e| {
+                    map_receipt_create_error(
+                        controller,
+                        id,
+                        riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+                        e,
+                    )
+                })? {
                 OfflineMaintenanceReceiptCreateResultV3::Created => candidate.clone(),
                 OfflineMaintenanceReceiptCreateResultV3::Existing(receipt) => *receipt,
             }
@@ -255,9 +292,14 @@ pub(super) fn refuse_archive_collision(
     storage: &mut impl riffdb_storage_redb::SourceMaintenanceAccessV1,
     id: OfflineMaintenanceOperationId,
 ) -> Result<(), OfflineMaintenanceStartPortError> {
-    let inventory = storage
-        .validate_archive_receipt_inventory()
-        .map_err(|e| map_start_read_error(controller, id, e))?;
+    let inventory = storage.validate_archive_receipt_inventory().map_err(|e| {
+        map_start_read_error(
+            controller,
+            id,
+            riffdb_types::OfflineMaintenanceOperationKind::RestoreBackup,
+            e,
+        )
+    })?;
     if inventory
         .receipts()
         .iter()

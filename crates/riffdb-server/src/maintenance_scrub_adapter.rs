@@ -55,22 +55,48 @@ pub(super) fn admit(
     // Decision 7: reusing an identity for another kind is the stable mismatch.
     if storage
         .read_receipt(id)
-        .map_err(|e| map_start_read_error(controller, id, e))?
+        .map_err(|e| {
+            map_start_read_error(
+                controller,
+                id,
+                riffdb_types::OfflineMaintenanceOperationKind::StorageScrub,
+                e,
+            )
+        })?
         .is_some()
         || storage
             .read_retire_receipt(id)
-            .map_err(|e| map_start_read_error(controller, id, e))?
+            .map_err(|e| {
+                map_start_read_error(
+                    controller,
+                    id,
+                    riffdb_types::OfflineMaintenanceOperationKind::StorageScrub,
+                    e,
+                )
+            })?
             .is_some()
         || storage
             .read_archive_receipt(id)
-            .map_err(|e| map_start_read_error(controller, id, e))?
+            .map_err(|e| {
+                map_start_read_error(
+                    controller,
+                    id,
+                    riffdb_types::OfflineMaintenanceOperationKind::StorageScrub,
+                    e,
+                )
+            })?
             .is_some()
     {
         return Err(OfflineMaintenanceStartPortError::InputMismatch);
     }
-    let existing = storage
-        .read_scrub_receipt(id)
-        .map_err(|e| map_start_read_error(controller, id, e))?;
+    let existing = storage.read_scrub_receipt(id).map_err(|e| {
+        map_start_read_error(
+            controller,
+            id,
+            riffdb_types::OfflineMaintenanceOperationKind::StorageScrub,
+            e,
+        )
+    })?;
     let was_existing = existing.is_some();
     let mut receipt = match existing {
         Some(receipt) => receipt,
@@ -85,8 +111,14 @@ pub(super) fn admit(
             .map_err(|_| OfflineMaintenanceStartPortError::Integrity)?;
             match storage
                 .create_or_read_scrub_receipt(&candidate)
-                .map_err(|e| map_receipt_create_error(controller, id, e))?
-            {
+                .map_err(|e| {
+                    map_receipt_create_error(
+                        controller,
+                        id,
+                        riffdb_types::OfflineMaintenanceOperationKind::StorageScrub,
+                        e,
+                    )
+                })? {
                 OfflineMaintenanceReceiptCreateResultV4::Created => candidate,
                 OfflineMaintenanceReceiptCreateResultV4::Existing(receipt) => *receipt,
             }
@@ -191,7 +223,14 @@ pub(super) fn refuse_scrub_collision(
 ) -> Result<(), OfflineMaintenanceStartPortError> {
     if storage
         .read_scrub_receipt(id)
-        .map_err(|e| map_start_read_error(controller, id, e))?
+        .map_err(|e| {
+            map_start_read_error(
+                controller,
+                id,
+                riffdb_types::OfflineMaintenanceOperationKind::StorageScrub,
+                e,
+            )
+        })?
         .is_some()
     {
         return Err(OfflineMaintenanceStartPortError::InputMismatch);
