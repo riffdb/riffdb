@@ -4,7 +4,38 @@
 
 use std::path::Path;
 
-use riffdb_driver_host::DriverRuntime;
+use riffdb_driver_host::{
+    DriverRuntime, SocketRejection, SocketRejectionObserver, SocketRejectionReason,
+};
+
+/// The binary's own reviewed output for refused local peers: a closed reason
+/// and the verified peer uid, never a path or peer-supplied text.
+struct PrintRejections;
+
+impl SocketRejectionObserver for PrintRejections {
+    fn observe(&self, rejection: SocketRejection) {
+        if rejection.dropped_before != 0 {
+            eprintln!(
+                "riffdb-driverd: {} earlier local socket rejection(s) were not reported (queue full)",
+                rejection.dropped_before
+            );
+        }
+        let peer = rejection
+            .peer_uid
+            .map_or_else(|| "unknown".to_owned(), |uid| uid.to_string());
+        match rejection.reason {
+            SocketRejectionReason::PeerNotAllowed => eprintln!(
+                "riffdb-driverd: rejected local socket connection: peer uid {peer} is neither the socket owner nor in allowed_peer_uids"
+            ),
+            SocketRejectionReason::PeerCredentialsUnavailable => eprintln!(
+                "riffdb-driverd: rejected local socket connection: could not verify peer credentials"
+            ),
+            SocketRejectionReason::HandshakeRefused => {
+                eprintln!("riffdb-driverd: rejected local socket handshake from peer uid {peer}")
+            }
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -48,7 +79,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(error) = runtime.serve_until(shutdown_signal()).await {
+    if let Err(error) = runtime
+        .serve_until_observed(std::sync::Arc::new(PrintRejections), shutdown_signal())
+        .await
+    {
         eprintln!("riffdb-driverd: {error}");
         std::process::exit(1);
     }

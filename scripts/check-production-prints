@@ -101,10 +101,6 @@ PENDING: tuple[tuple[str, int, str], ...] = tuple(
                 ("crates/riffdb-storage-redb/src/store_changelog_source_control.rs", 1),
             ),
         ),
-        (
-            "public DriverSocket library API prints peer rejections; the crate is surface tier",
-            (("crates/riffdb-driver-host/src/socket.rs", 3),),
-        ),
     )
     for path, count in entries
 )

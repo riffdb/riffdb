@@ -3,6 +3,8 @@ use std::fs;
 use std::future::Future;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -18,6 +20,71 @@ const RESPONSE_QUEUE: usize = 64;
 const MAX_INFLIGHT_PER_CONNECTION: usize = 64;
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 const MAX_ALLOWED_PEER_UIDS: usize = 16;
+const REJECTION_QUEUE: usize = 64;
+
+/// Closed reason a local peer was refused by [`DriverSocket::serve_until`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SocketRejectionReason {
+    /// The peer's verified uid is neither the socket owner's nor an allowed
+    /// peer uid.
+    PeerNotAllowed,
+    /// The peer's credentials could not be verified.
+    PeerCredentialsUnavailable,
+    /// The peer's first frame was not an admissible handshake for this host.
+    HandshakeRefused,
+}
+
+/// One refused local peer: a closed reason and the verified peer uid where
+/// known. It carries no path, payload or peer-supplied text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocketRejection {
+    /// Why the peer was refused.
+    pub reason: SocketRejectionReason,
+    /// The peer's `SO_PEERCRED` uid, when it could be read.
+    pub peer_uid: Option<u32>,
+    /// Rejections dropped since the previous delivered one because the
+    /// fixed-size observer queue was full.
+    pub dropped_before: u64,
+}
+
+/// Caller-supplied, read-only observer of refused local peers
+/// (`ADR-0407` decision 3). It sees a copy of each rejection after the
+/// refusal is decided and cannot change it. Deliveries come from one bounded
+/// queue; when it is full a rejection is dropped and counted, and the
+/// refusal itself never waits for the observer.
+pub trait SocketRejectionObserver: Send + Sync {
+    /// Receives one rejection.
+    fn observe(&self, rejection: SocketRejection);
+}
+
+/// The default observer: ignores every rejection. Library embedders that
+/// want no output pass this.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IgnoreSocketRejections;
+
+impl SocketRejectionObserver for IgnoreSocketRejections {
+    fn observe(&self, _rejection: SocketRejection) {}
+}
+
+/// Fixed-size, non-blocking producer half of the observer queue.
+#[derive(Clone)]
+struct RejectionSender {
+    queue: mpsc::Sender<SocketRejection>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl RejectionSender {
+    fn reject(&self, reason: SocketRejectionReason, peer_uid: Option<u32>) {
+        let rejection = SocketRejection {
+            reason,
+            peer_uid,
+            dropped_before: 0,
+        };
+        if self.queue.try_send(rejection).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Validates the optional explicit non-zero peer UID allowlist.
 pub(crate) fn validate_allowed_peer_uids(allowed_peer_uids: &[u32]) -> Result<(), SocketError> {
@@ -115,11 +182,46 @@ impl DriverSocket {
     }
 
     /// Serves checked peers until shutdown, then drains accepted connections.
-    pub async fn serve_until<F>(self, host: DriverHost, shutdown: F) -> Result<(), SocketError>
+    /// Each refused peer is reported to `observer` through a fixed-size queue;
+    /// the library itself writes nothing to stdout or stderr.
+    pub async fn serve_until<F>(
+        self,
+        host: DriverHost,
+        observer: Arc<dyn SocketRejectionObserver>,
+        shutdown: F,
+    ) -> Result<(), SocketError>
     where
         F: Future<Output = ()>,
     {
         tokio::pin!(shutdown);
+        let (queue, mut deliveries) = mpsc::channel(REJECTION_QUEUE);
+        let rejections = RejectionSender {
+            queue,
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        let dropped = Arc::clone(&rejections.dropped);
+        let delivery = tokio::spawn(async move {
+            while let Some(mut rejection) = deliveries.recv().await {
+                rejection.dropped_before = dropped.swap(0, Ordering::Relaxed);
+                observer.observe(rejection);
+            }
+        });
+        let result = self.serve_connections(host, &rejections, shutdown).await;
+        drop(rejections);
+        let _ = delivery.await;
+        result
+    }
+
+    async fn serve_connections<F>(
+        &self,
+        host: DriverHost,
+        rejections: &RejectionSender,
+        shutdown: std::pin::Pin<&mut F>,
+    ) -> Result<(), SocketError>
+    where
+        F: Future<Output = ()>,
+    {
+        let mut shutdown = shutdown;
         let (drain, _) = watch::channel(false);
         let mut connections = JoinSet::new();
         loop {
@@ -127,23 +229,18 @@ impl DriverSocket {
                 () = &mut shutdown => break,
                 accepted = self.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                     let (stream, _) = accepted.map_err(|_|SocketError::AcceptFailed)?;
-                    if peer_allowed(&stream, self.owner_uid, &self.allowed_peer_uids) {
-                        let host = host.clone();
-                        let drain = drain.subscribe();
-                        connections.spawn(async move {
-                            serve_connection(stream, host, drain).await;
-                        });
-                    } else if let Ok(cred) = stream.peer_cred() {
-                        eprintln!(
-                            "riffdb-driverd: rejected local socket connection: peer uid {} does not match socket owner uid {} or allowed_peer_uids {:?}",
-                            cred.uid(),
-                            self.owner_uid,
-                            self.allowed_peer_uids
-                        );
-                    } else {
-                        eprintln!(
-                            "riffdb-driverd: rejected local socket connection: could not verify peer credentials"
-                        );
+                    let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+                    match peer_uid {
+                        Some(uid) if uid == self.owner_uid || self.allowed_peer_uids.contains(&uid) => {
+                            let host = host.clone();
+                            let drain = drain.subscribe();
+                            let rejections = rejections.clone();
+                            connections.spawn(async move {
+                                serve_connection(stream, host, drain, rejections, peer_uid).await;
+                            });
+                        }
+                        Some(_) => rejections.reject(SocketRejectionReason::PeerNotAllowed, peer_uid),
+                        None => rejections.reject(SocketRejectionReason::PeerCredentialsUnavailable, None),
                     }
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -167,14 +264,13 @@ impl DriverSocket {
     }
 }
 
-fn peer_allowed(stream: &UnixStream, owner_uid: u32, allowed_peer_uids: &[u32]) -> bool {
-    stream.peer_cred().is_ok_and(|cred| {
-        let uid = cred.uid();
-        uid == owner_uid || allowed_peer_uids.contains(&uid)
-    })
-}
-
-async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch::Receiver<bool>) {
+async fn serve_connection(
+    stream: UnixStream,
+    host: DriverHost,
+    mut drain: watch::Receiver<bool>,
+    rejections: RejectionSender,
+    peer_uid: Option<u32>,
+) {
     let (mut reader, mut writer) = stream.into_split();
     let (responses, mut outbound) = mpsc::channel::<(DriverResponse, bool)>(RESPONSE_QUEUE);
     let writer_task = tokio::spawn(async move {
@@ -260,8 +356,8 @@ async fn serve_connection(stream: UnixStream, host: DriverHost, mut drain: watch
     };
     let (handshake, session_host) = host.handshake_session(&first);
     let Some(host) = session_host else {
-        if let DriverResponse::Error { code, message, .. } = &handshake {
-            eprintln!("riffdb-driverd: rejected local socket handshake ({code}): {message}");
+        if matches!(handshake, DriverResponse::Error { .. }) {
+            rejections.reject(SocketRejectionReason::HandshakeRefused, peer_uid);
         }
         let _ = responses.send((handshake, false)).await;
         drop(responses);
@@ -536,7 +632,12 @@ mod tests {
         let (host, handshake) = host_and_handshake();
         let (mut client, server) = UnixStream::pair().expect("local stream pair");
         let (drain, receiver) = watch::channel(false);
-        let serving = tokio::spawn(serve_connection(server, host, receiver));
+        let (queue, _deliveries) = tokio::sync::mpsc::channel(1);
+        let rejections = super::RejectionSender {
+            queue,
+            dropped: std::sync::Arc::default(),
+        };
+        let serving = tokio::spawn(serve_connection(server, host, receiver, rejections, None));
 
         assert!(matches!(
             exchange(&mut client, &handshake).await,
@@ -583,6 +684,140 @@ mod tests {
 
         drain.send(true).expect("request drain");
         serving.await.expect("connection task");
+    }
+
+    const QUIET_REJECTION_CHILD: &str = "RIFFDB_DH_QUIET_REJECTION_CHILD";
+
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<crate::SocketRejection>>);
+
+    impl crate::SocketRejectionObserver for Recorded {
+        fn observe(&self, rejection: crate::SocketRejection) {
+            if let Ok(mut seen) = self.0.lock() {
+                seen.push(rejection);
+            }
+        }
+    }
+
+    fn current_uid() -> u32 {
+        use std::os::unix::fs::MetadataExt as _;
+        // A directory this process just created is owned by its effective uid.
+        let probe = std::env::temp_dir().join(format!("riffdb-dh-uid-{}", std::process::id()));
+        std::fs::create_dir_all(&probe).expect("uid probe");
+        let uid = std::fs::metadata(&probe).expect("uid probe metadata").uid();
+        let _ = std::fs::remove_dir(&probe);
+        uid
+    }
+
+    /// Child half of the test below: serves one refused handshake through the
+    /// public bound socket and reports what its observer saw on stdout.
+    #[tokio::test]
+    async fn quiet_rejection_child() {
+        if std::env::var_os(QUIET_REJECTION_CHILD).is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("riffdb-dh-quiet-{}", std::process::id()));
+        std::fs::create_dir(&root).expect("private root");
+        std::fs::set_permissions(
+            &root,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .expect("permissions");
+        let path = root.join("driver.sock");
+        let socket = crate::DriverSocket::bind(&path).expect("bind private socket");
+        let (host, handshake) = host_and_handshake();
+        // Another role definition is refused by the host's handshake.
+        let DriverRequest::Handshake {
+            request_id,
+            protocol_version,
+            application_manifest_hash,
+            operation_catalog_hash,
+            contract_lineage,
+            contract_version,
+            contract_bundle_hash,
+            value_registry_hash,
+            error_registry_hash,
+            database,
+            role,
+            remote_identity_hash,
+            ..
+        } = handshake
+        else {
+            unreachable!("fixture is a handshake")
+        };
+        let refused = DriverRequest::Handshake {
+            request_id,
+            protocol_version,
+            application_manifest_hash,
+            operation_catalog_hash,
+            contract_lineage,
+            contract_version,
+            contract_bundle_hash,
+            value_registry_hash,
+            error_registry_hash,
+            database,
+            role,
+            role_definition_hash: "ff".repeat(32),
+            remote_identity_hash,
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let observed = std::sync::Arc::new(Recorded::default());
+        let observer: std::sync::Arc<dyn crate::SocketRejectionObserver> = observed.clone();
+        let serving = tokio::spawn(socket.serve_until(host, observer, async move {
+            let _ = stopped.await;
+        }));
+        let mut client = UnixStream::connect(&path).await.expect("connect");
+        assert!(matches!(
+            exchange(&mut client, &refused).await,
+            DriverResponse::Error { .. }
+        ));
+        drop(client);
+        let _ = stop.send(());
+        serving.await.expect("serve task").expect("serve");
+        let _ = std::fs::remove_dir_all(&root);
+        // The observer saw exactly this refusal with the verified peer uid,
+        // after serve_until returned (its queue drains before it does).
+        let seen = observed.0.lock().expect("observer state").clone();
+        assert_eq!(
+            seen,
+            vec![crate::SocketRejection {
+                reason: crate::SocketRejectionReason::HandshakeRefused,
+                peer_uid: Some(current_uid()),
+                dropped_before: 0,
+            }]
+        );
+        println!("quiet-rejection-child-done");
+    }
+
+    /// `ADR-0407` decision 3: the public socket library writes nothing to
+    /// stdout or stderr when it refuses a peer.
+    #[test]
+    fn a_refused_peer_reaches_the_observer_and_the_library_prints_nothing() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "socket::tests::quiet_rejection_child",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(QUIET_REJECTION_CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed: {stdout} {stderr}");
+        assert!(
+            stdout.contains("quiet-rejection-child-done"),
+            "child did not run: {stdout}"
+        );
+        for stream in [&stdout, &stderr] {
+            assert!(
+                !stream.contains("riffdb-driverd") && !stream.contains("rejected"),
+                "the driver socket library printed a rejection: {stream}"
+            );
+        }
     }
 }
 

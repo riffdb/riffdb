@@ -173,13 +173,28 @@ impl DriverRuntime {
     }
 
     /// Serves until the supplied shutdown future resolves, then drains local
-    /// connections and removes only the owned socket.
+    /// connections and removes only the owned socket. Refused peers are
+    /// ignored; see [`Self::serve_until_observed`].
     pub async fn serve_until<F>(self, shutdown: F) -> Result<(), DriverRuntimeError>
     where
         F: std::future::Future<Output = ()>,
     {
+        self.serve_until_observed(std::sync::Arc::new(crate::IgnoreSocketRejections), shutdown)
+            .await
+    }
+
+    /// As [`Self::serve_until`], reporting each refused local peer to the
+    /// caller's read-only `observer` (`ADR-0407` decision 3).
+    pub async fn serve_until_observed<F>(
+        self,
+        observer: std::sync::Arc<dyn crate::SocketRejectionObserver>,
+        shutdown: F,
+    ) -> Result<(), DriverRuntimeError>
+    where
+        F: std::future::Future<Output = ()>,
+    {
         self.socket
-            .serve_until(self.host, shutdown)
+            .serve_until(self.host, observer, shutdown)
             .await
             .map_err(|_| DriverRuntimeError::SocketUnavailable)
     }

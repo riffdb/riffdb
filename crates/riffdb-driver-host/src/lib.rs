@@ -43,7 +43,10 @@ pub use protocol_core::{
     parse_in_process_command, parse_in_process_query, raise_driver_value,
     validate_driver_role_name,
 };
-pub use socket::{DriverSocket, SocketError};
+pub use socket::{
+    DriverSocket, IgnoreSocketRejections, SocketError, SocketRejection, SocketRejectionObserver,
+    SocketRejectionReason,
+};
 
 /// Transport-free in-process types retained for the self-contained Python
 /// wheel. Bindings consume them through this protocol-core module rather than
