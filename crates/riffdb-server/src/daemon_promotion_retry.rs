@@ -23,7 +23,8 @@ pub(crate) fn install_probe(probe: fn(&'static str)) -> bool {
     PROBE.set(probe).is_ok()
 }
 
-fn edge(_point: &'static str) {
+/// A test fixture's observation and crash point; a no-op elsewhere.
+pub(super) fn edge(_point: &'static str) {
     #[cfg(feature = "test-fixtures")]
     if let Some(probe) = PROBE.get() {
         probe(_point);

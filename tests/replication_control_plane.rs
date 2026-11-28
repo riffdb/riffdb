@@ -18,6 +18,11 @@
 //! a timer.
 // req: REP-003, CPC-021, CPC-022, CPC-023
 
+#[path = "replication_control_plane/failover.rs"]
+mod failover;
+#[allow(dead_code)]
+#[path = "replication_follower/oracle.rs"]
+mod oracle;
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;
@@ -1141,6 +1146,11 @@ async fn await_quorum_acknowledged_probe(
             }
             Err(error) => assert!(
                 matches!(
+                    &error,
+                    riffdb_client_rust::ApplicationClientError::Client(
+                        riffdb_client_rust::ClientError::OutcomeUnknown(_)
+                    )
+                ) || matches!(
                     &error,
                     riffdb_client_rust::ApplicationClientError::Client(client)
                         if matches!(

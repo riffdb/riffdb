@@ -554,6 +554,7 @@ async fn cut_over(
         crate::maintenance_status_probe::observe(
             crate::maintenance_status_probe::MaintenanceStatusTestPoint::PromotionCutover,
         );
+        super::promotion_retry::edge("live-cutover-committed");
         let store_instance = owner
             .read_store_instance_id()
             .map_err(|_| Failure::StorageUnavailable)?;
@@ -696,7 +697,14 @@ fn phase(
         .ordinary_mut()
         .map_err(|_| Failure::StorageUnavailable)?
         .persist_promotion_receipt(attempt)
-        .map_err(|_| Failure::StorageUnavailable)
+        .map_err(|_| Failure::StorageUnavailable)?;
+    match next {
+        Phase::Draining => super::promotion_retry::edge("live-draining"),
+        Phase::Offline => super::promotion_retry::edge("live-offline"),
+        Phase::CutoverPending => super::promotion_retry::edge("live-cutover-pending"),
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_voter_entry(

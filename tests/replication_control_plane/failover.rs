@@ -1,0 +1,488 @@
+//! Automatic failover over real daemons (ADR-0387 decisions 5, 6 and 9,
+//! ADR-0405): three voters under a quorum policy with automatic failover,
+//! the primary, node 1, and two followers, nodes 2 and 3, each recorded with
+//! its registration hold. Every wait reads the daemons' own observation
+//! lines or typed answers within a deadline, and every crash is a process
+//! kill or an abort at an explicit promotion edge.
+
+use super::*;
+use riffdb_storage_api::ReplicationPrimaryAdmissionReadPort as _;
+use riffdb_storage_api::{
+    ChangelogLineageV3, ReplicationPromotionEvidenceV1, ReplicationPromotionPhaseV1 as Phase,
+};
+
+/// The followers' registration holds, by node id.
+const HOLDS: [[u8; 16]; 2] = [[0x02; 16], [0x03; 16]];
+/// Each node's fixture name, by node id.
+const NAMES: [&str; 3] = ["primary", "follower", "peer"];
+
+fn name(id: u64) -> &'static str {
+    NAMES[usize::try_from(id - 1).unwrap()]
+}
+
+/// Three voters of one control group over one database.
+pub(super) struct Voters {
+    pub(super) fixture: Fixture,
+    certificates: Certificates,
+    ports: [ExtraPort; 3],
+    pub(super) lineage: ChangelogLineageV3,
+    pub(super) admin: riffdb_client_rust::CallMetadata,
+    pub(super) application: riffdb_client_rust::CallMetadata,
+    database: String,
+    pub(super) nodes: [Option<ChildProcessController>; 3],
+}
+
+impl Voters {
+    fn cluster(&self, id: u64) -> u16 {
+        self.ports[usize::try_from(id - 1).unwrap()].port()
+    }
+
+    fn record(&self, id: u64) -> String {
+        let record = format!("{id}@https://127.0.0.1:{}", self.cluster(id));
+        match id {
+            1 => record,
+            _ => format!("{record}#{}", hex(&HOLDS[usize::try_from(id - 2).unwrap()])),
+        }
+    }
+
+    /// Prepares the store, registrations and followers under `policy`'s
+    /// configured quorum of one, with every follower bootstrapped and a write
+    /// acknowledged before the control plane is configured; nothing runs.
+    pub(super) async fn prepare(seed: u8) -> Self {
+        let fixture = Fixture::with_peers(&["peer"]);
+        let certificates = issue(&fixture);
+        let ports = [
+            fixture.reserve_port(),
+            fixture.reserve_port(),
+            fixture.reserve_port(),
+        ];
+        let deadline = Instant::now() + GROUP_TIMEOUT;
+        let mut primary = fixture.start("primary", None);
+        stop(&mut primary);
+        let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+        primary = fixture.start("primary", None);
+        let mut client = fixture.client("primary").await;
+        let replication = create_replication_capability(&mut client, &admin).await;
+        fixture.write_protected("replication.token", replication.as_bytes());
+        workload::deploy(&mut client, &admin).await;
+        for hold in HOLDS {
+            register_hold(&mut client, &admin, lineage, hold, 4096).await;
+        }
+        let application = riffdb_client_rust::CallMetadata::authenticated(
+            riffdb_client_rust::BearerCredential::new(
+                &workload::authority_token_with_seed(&mut client, &admin, seed).await,
+            )
+            .unwrap(),
+        );
+        for (id, hold) in [2, 3].into_iter().zip(HOLDS) {
+            fixture.configure_source_with_hold(
+                name(id),
+                lineage,
+                &replication,
+                &fixture.endpoint("primary"),
+                &hex(&hold),
+            );
+        }
+        drop(client);
+        stop(&mut primary);
+        append_replication(
+            &fixture,
+            "primary",
+            "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = 2000\n",
+        );
+        // Both followers bootstrap and acknowledge before the plane exists.
+        let mut primary = fixture.start("primary", None);
+        let mut follower = fixture.start("follower", Some("follower"));
+        let mut peer = fixture.start("peer", Some("follower"));
+        await_quorum_acknowledged_probe(&fixture, &application, 0x70, deadline).await;
+        stop(&mut peer);
+        stop(&mut follower);
+        stop(&mut primary);
+        let database = hex(lineage.database_id().as_bytes());
+        Self {
+            fixture,
+            certificates,
+            ports,
+            lineage,
+            admin,
+            application,
+            database,
+            nodes: [None, None, None],
+        }
+    }
+
+    /// The process of node `id` under the control plane, with `environment`.
+    fn spec(&self, id: u64, environment: &[(&str, &str)]) -> ChildProcessSpec {
+        let members = [1, 2, 3].map(|id| self.record(id)).join(",");
+        let added = format!(
+            "{};voter:{},learner:{},learner:{}",
+            hex(&CLUSTER),
+            self.record(1),
+            self.record(2),
+            self.record(3)
+        );
+        let leaf = &self.certificates.nodes[usize::try_from(id - 1).unwrap()];
+        let mut spec = if id == 1 {
+            spec(
+                &self.fixture,
+                &self.certificates,
+                leaf,
+                name(id),
+                id,
+                self.cluster(id),
+                None,
+                Some((self.database.as_str(), members.as_str())),
+                None,
+            )
+            .env("RIFFDB_TEST_CONTROL_POLICY", "quorum:1:auto")
+            .unwrap()
+        } else {
+            spec(
+                &self.fixture,
+                &self.certificates,
+                leaf,
+                name(id),
+                id,
+                self.cluster(id),
+                Some("follower"),
+                None,
+                Some(&added),
+            )
+            .env(
+                "RIFFDB_TEST_CONTROL_HOLD",
+                hex(&HOLDS[usize::try_from(id - 2).unwrap()]),
+            )
+            .unwrap()
+        };
+        for (key, value) in environment {
+            spec = spec.env(key, value).unwrap();
+        }
+        spec
+    }
+
+    /// Starts node `id` under the control plane.
+    pub(super) fn start(&mut self, id: u64, environment: &[(&str, &str)]) {
+        let process = ChildProcessController::spawn(&self.spec(id, environment)).unwrap();
+        self.nodes[usize::try_from(id - 1).unwrap()] = Some(process);
+    }
+
+    pub(super) fn node(&self, id: u64) -> &ChildProcessController {
+        self.nodes[usize::try_from(id - 1).unwrap()]
+            .as_ref()
+            .expect("a running node")
+    }
+
+    /// Starts the group, the followers with `environment`, and returns once
+    /// the seed formed three voters, was designated, and released a write
+    /// acknowledged by a follower.
+    pub(super) async fn form(&mut self, environment: &[(&str, &str)], deadline: Instant) {
+        self.start(1, &[]);
+        expect_line(self.node(1), "riffdbd-ready-v1\t", deadline);
+        self.start(2, environment);
+        self.start(3, environment);
+        // Each joiner's plane starts before the seed can promote it.
+        for id in [2, 3] {
+            expect_line(
+                self.node(id),
+                &format!("{OBSERVED}\tstarted\t{id}"),
+                deadline,
+            );
+        }
+        expect_formed_and_designated(self.node(1), 3, deadline);
+        for id in [2, 3] {
+            expect_line(
+                self.node(id),
+                &format!("{OBSERVED}\tmember\t{id}"),
+                deadline,
+            );
+        }
+        await_quorum_acknowledged_probe(&self.fixture, &self.application, 0x71, deadline).await;
+    }
+
+    /// Kills node `id` without a clean shutdown.
+    pub(super) fn kill(&mut self, id: u64) {
+        let mut process = self.nodes[usize::try_from(id - 1).unwrap()]
+            .take()
+            .expect("a running node");
+        process.kill(GROUP_TIMEOUT).unwrap();
+    }
+
+    /// Stops node `id` cleanly.
+    pub(super) fn stop(&mut self, id: u64) {
+        let mut process = self.nodes[usize::try_from(id - 1).unwrap()]
+            .take()
+            .expect("a running node");
+        stop(&mut process);
+    }
+}
+
+/// What one survivor printed or did within a slice.
+enum Seen {
+    Line(String),
+    Quiet,
+    Exited,
+}
+
+fn seen(process: &ChildProcessController, slice: Duration) -> Seen {
+    match process.wait_for_readiness("riffdb", slice) {
+        Ok(line) => Seen::Line(line),
+        Err(ChildProcessError::UnexpectedReadiness | ChildProcessError::ReadinessTimeout) => {
+            Seen::Quiet
+        }
+        Err(ChildProcessError::ReadinessDisconnected) => Seen::Exited,
+        Err(error) => panic!("reading a survivor: {error:?}"),
+    }
+}
+
+/// Reads both survivors until one reports its own designation complete
+/// (`Designated`), or, when `exits` is set, until one exits; returns that
+/// node's id and whether it exited.
+pub(super) fn await_designee(voters: &Voters, exits: bool, deadline: Instant) -> (u64, bool) {
+    loop {
+        assert!(Instant::now() < deadline, "no survivor was designated");
+        for id in [2, 3] {
+            let Some(process) = voters.nodes[usize::try_from(id - 1).unwrap()].as_ref() else {
+                continue;
+            };
+            match seen(process, Duration::from_millis(100)) {
+                Seen::Line(line) => {
+                    assert!(
+                        !line.starts_with("riffdbd-test-failure-v1")
+                            && !line.ends_with("\tfailed")
+                            && !line.ends_with("\tform-failed"),
+                        "node {id}: {line}"
+                    );
+                    if line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+                        && line.ends_with("\tDesignated")
+                    {
+                        return (id, false);
+                    }
+                }
+                Seen::Exited if exits => return (id, true),
+                Seen::Exited => panic!("node {id} exited"),
+                Seen::Quiet => {}
+            }
+        }
+    }
+}
+
+/// One write of `probe` released by node `id` (retried while its outcome
+/// is unknown or the node unavailable): its result.
+async fn released_on(
+    voters: &Voters,
+    id: u64,
+    probe: u8,
+    deadline: Instant,
+) -> riffdb_client_rust::TypedCommandResult<riffdb_ticketdesk::CreateOrganizationOutcome> {
+    use riffdb_ticketdesk::*;
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(id)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(2).unwrap(),
+    );
+    loop {
+        let attempt = client
+            .create_organization(CreateOrganizationInput {
+                name: "failover probe".into(),
+                organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
+                idempotency_key: format!("acknowledgement-probe-{probe:02x}"),
+            })
+            .await;
+        match attempt {
+            Ok(result) => return result,
+            Err(error) => assert!(
+                matches!(
+                    &error,
+                    riffdb_client_rust::ApplicationClientError::Client(
+                        riffdb_client_rust::ClientError::OutcomeUnknown(_)
+                    )
+                ) || matches!(
+                    &error,
+                    riffdb_client_rust::ApplicationClientError::Client(client)
+                        if matches!(
+                            client.public_error().map(|public| public.kind()),
+                            Some(
+                                riffdb_errors::PublicErrorKind::OutcomeUnknown
+                                    | riffdb_errors::PublicErrorKind::StorageUnavailable
+                            )
+                        ) || matches!(
+                            client.application_error().map(|error| error.code()),
+                            Some(
+                                riffdb_errors::ApplicationErrorCode::OutcomeUnknown
+                                    | riffdb_errors::ApplicationErrorCode::StorageUnavailable
+                            )
+                        )
+                ),
+                "unexpected probe failure on node {id}: {error:?}"
+            ),
+        }
+        assert!(Instant::now() < deadline, "node {id} never released");
+    }
+}
+
+/// The designee's store after it stopped: exactly one Promotion
+/// transaction, a valid store at `epoch` with a new incarnation, and a
+/// record whose evidence holds both survivors' reports and RPO 0.
+fn assert_promoted_once(voters: &Voters, designee: u64) -> ChangelogLineageV3 {
+    let fixture = &voters.fixture;
+    let owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
+        fixture.database(name(designee)),
+        fixture.root().join(format!("{}-backups", name(designee))),
+    )
+    .unwrap();
+    let receipts = owner.promotion_receipts().unwrap();
+    let committed = receipts
+        .receipts()
+        .iter()
+        .filter(|receipt| {
+            matches!(
+                receipt.phase(),
+                Phase::CutoverCommitted | Phase::Validated | Phase::Succeeded
+            )
+        })
+        .count();
+    assert_eq!(committed, 1, "exactly one Promotion transaction");
+    assert!(
+        receipts
+            .receipts()
+            .iter()
+            .all(|receipt| receipt.is_terminal())
+    );
+    let record = super::support::current_promotion(&owner).expect("the promotion record");
+    let selection = record.attempt().selection().expect("a selection");
+    let ReplicationPromotionEvidenceV1::Designation(evidence) = selection.evidence() else {
+        panic!("a designation promotion")
+    };
+    let reporters = evidence
+        .reports()
+        .keys()
+        .map(|id| id.get())
+        .collect::<Vec<_>>();
+    assert_eq!(reporters, vec![2, 3], "both survivors' reports");
+    assert_eq!(evidence.designee().get(), designee);
+    assert_eq!(selection.application_rpo(), 0, "RPO 0");
+    let published = selection.published_lineage();
+    assert_eq!(published.leadership_epoch(), evidence.epoch());
+    drop(owner);
+    let lineage = open_primary(&fixture.database(name(designee)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    // A later term may have continued the designee by an epoch step.
+    assert_eq!(lineage.database_id(), published.database_id());
+    assert_eq!(
+        lineage.history_incarnation(),
+        published.history_incarnation()
+    );
+    assert!(lineage.leadership_epoch() >= published.leadership_epoch());
+    assert_eq!(
+        lineage.history_incarnation(),
+        voters.lineage.history_incarnation() + 1,
+        "a new incarnation"
+    );
+    lineage
+}
+
+/// ADR-0405's check: the primary is killed after a quorum-acknowledged
+/// write; the survivors designate by `Fork`, and the designee promotes and
+/// admits a write at the designated epoch with a new incarnation that reads
+/// the earlier one; its receipt holds both reports and RPO 0; an operator
+/// `PromoteFollower` on the other survivor is refused before drain with the
+/// control-plane remedy and leaves that follower intact.
+// req: CPC-028, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_designee_promotes_after_its_primary_dies() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(44).await;
+    voters.form(&[], deadline).await;
+    // The quorum-acknowledged write the designee must hold.
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    assert!(!acknowledged.replayed);
+    voters.kill(1);
+
+    let (designee, _) = await_designee(&voters, false, deadline);
+    let other = 5 - designee;
+    // The earlier write is read back from the new primary: its retry
+    // replays the committed outcome.
+    let replay = released_on(&voters, designee, 0x72, deadline).await;
+    assert!(replay.replayed, "the designee holds the acknowledged write");
+    assert_eq!(replay.commit_sequence, acknowledged.commit_sequence);
+    // A new write is admitted and released at the designated epoch.
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!fresh.replayed);
+
+    // An operator promotion on the other survivor is refused before drain.
+    let mut client = voters.fixture.client(name(other)).await;
+    let hold = HOLDS[usize::try_from(other - 2).unwrap()];
+    let refused = client
+        .promote_follower(
+            v1::PromoteFollowerRequest {
+                request_id: fresh_request_id(),
+                operation_id: fresh_request_id(),
+                fence_operation_id: fresh_request_id(),
+                target: Some(follower_target(voters.lineage, hold)),
+                registration_generation: 1,
+                lossless_switchover: false,
+            },
+            &voters.admin,
+        )
+        .await
+        .expect_err("a control plane owns promotion");
+    let riffdb_client_rust::ClientError::Public(refused) = refused else {
+        panic!("a public refusal: {refused:?}")
+    };
+    assert_eq!(
+        refused.kind(),
+        riffdb_errors::PublicErrorKind::AuthorizationDenied
+    );
+    assert_eq!(
+        refused.operator_remedy(),
+        Some(riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion)
+    );
+    drop(client);
+    voters.stop(other);
+    voters.stop(designee);
+
+    // The other survivor is still an attached follower at the old lineage:
+    // any attempt it audited was closed before drain, with no selection,
+    // and no promotion record exists.
+    let owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
+        voters.fixture.database(name(other)),
+        voters
+            .fixture
+            .root()
+            .join(format!("{}-backups", name(other))),
+    )
+    .unwrap();
+    for receipt in owner.promotion_receipts().unwrap().receipts() {
+        assert!(receipt.is_terminal(), "{:?}", receipt.phase());
+        assert!(receipt.selection().is_none(), "never selected");
+        assert!(
+            !matches!(
+                receipt.phase(),
+                Phase::Draining | Phase::Offline | Phase::CutoverPending
+            ),
+            "never drained: {:?}",
+            receipt.phase()
+        );
+    }
+    assert!(super::support::current_promotion(&owner).is_none());
+    drop(owner);
+    // It opens, fully validated, as an attached follower of the old
+    // incarnation.
+    let follower = super::oracle::follower(&voters.fixture.database(name(other)))
+        .durable_history()
+        .unwrap()
+        .lineage();
+    assert_eq!(follower.database_id(), voters.lineage.database_id());
+    assert_eq!(
+        follower.history_incarnation(),
+        voters.lineage.history_incarnation(),
+        "an intact follower of the old incarnation"
+    );
+
+    let lineage = assert_promoted_once(&voters, designee);
+    // The fresh write committed at the designated epoch, above the old one.
+    assert!(lineage.leadership_epoch() > voters.lineage.leadership_epoch());
+    assert!(fresh.commit_sequence > acknowledged.commit_sequence);
+}

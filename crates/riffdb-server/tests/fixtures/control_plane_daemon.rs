@@ -1,10 +1,19 @@
 #![forbid(unsafe_code)]
 //! Production daemon composition plus the control plane of ADR-0387,
 //! configured from the environment, with one redacted line per observation.
+//! `RIFFDB_PROMOTION_ABORT` names one promotion edge at which the process
+//! aborts, as a crash at that phase.
 
 fn main() -> std::process::ExitCode {
     if !riffdb_server::test_fixtures::install_control_plane_from_environment(|line| {
         println!("{line}");
+    }) {
+        return std::process::ExitCode::FAILURE;
+    }
+    if !riffdb_server::test_fixtures::install_promotion_recovery_probe(|point| {
+        if std::env::var("RIFFDB_PROMOTION_ABORT").ok().as_deref() == Some(point) {
+            std::process::abort();
+        }
     }) {
         return std::process::ExitCode::FAILURE;
     }
