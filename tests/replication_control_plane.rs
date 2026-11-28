@@ -592,14 +592,21 @@ fn refused_as(refusal: ControlRpcRefusalV1) -> Outcome {
 /// Whether `process`'s control plane started: true at its `started`
 /// observation, false at its closed `failed` one.
 fn plane_started(process: &ChildProcessController, deadline: Instant) -> bool {
+    // The daemon's own failure line, reported if it exits before its plane
+    // says either way.
+    let mut failure = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "the plane neither started nor failed");
+        assert!(
+            !remaining.is_zero(),
+            "the plane neither started nor failed (last failure: {failure:?})"
+        );
         match process.wait_for_readiness("riffdb", remaining) {
             Ok(line) if line == format!("{OBSERVED}\tfailed") => return false,
             Ok(line) if line.starts_with(&format!("{OBSERVED}\tstarted")) => return true,
+            Ok(line) if line.starts_with("riffdbd-test-failure-v1") => failure = Some(line),
             Ok(_) | Err(ChildProcessError::UnexpectedReadiness) => {}
-            Err(error) => panic!("waiting for the plane: {error:?}"),
+            Err(error) => panic!("waiting for the plane: {error:?}; the daemon reported {failure:?}"),
         }
     }
 }

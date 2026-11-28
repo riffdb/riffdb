@@ -66,8 +66,12 @@ impl BootstrapReceiverJobs {
         let repository = owner.repository.clone();
         let receiver_inputs = inputs.clone();
         let owner = run_step(owner, move |(), cancellation| {
+            // A bootstrap installs the source's current state, which may be
+            // the configured lineage after epoch steps (ADR-0403 decision
+            // 6); `validate_manifest` already refused one below this
+            // member's vote when it was installed.
             if bootstrap.is_some_and(|manifest| {
-                manifest.fence().history().lineage() != lineage
+                !lineage.continues_into(manifest.fence().history().lineage())
                     || manifest.fence().hold_id() != hold_id
             }) {
                 return Err(corrupt());
@@ -88,7 +92,7 @@ impl BootstrapReceiverJobs {
                 .transpose()?
                 .flatten();
             if retained.is_some_and(|retained| {
-                retained.fence().history().lineage() != lineage
+                !lineage.continues_into(retained.fence().history().lineage())
                     || retained.fence().hold_id() != hold_id
                     || bootstrap.is_some_and(|supplied| supplied != retained)
             }) {
