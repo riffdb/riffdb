@@ -351,7 +351,8 @@ An archive worker (`[[maintenance.archives]]` with `backup = ...`) whose backup
 another release wrote stops extending that archive and changes nothing in it,
 and one `RDB-LOG-0004` record names the archive with `code` `RDB-FORMAT-0101`,
 `reason` `unsupported_format`, both identities, the action and the fix token.
-Point the archive at a backup this release wrote. See
+Authenticated health reports the `archive` component `degraded` while the
+database keeps serving. Point the archive at a backup this release wrote. See
 [Storage format refusals](reference/ERRORS.md#restore-and-archive-format-refusals).
 
 The manifest authenticates the redb checkpoint, the complete fixed-size
@@ -514,8 +515,9 @@ archive entry; see [Named archive directories](configuration.md#named-archive-di
 The collector starts from the verified backup fence or the last confirmed
 archive frame, validates retained history, and writes outside command
 acknowledgement. Transient sink unavailability keeps primary writes available,
-fences online retention at the last confirmed archive sequence, reports degraded
-collector status, and retries with bounded exponential backoff (1 s up to 60 s)
+fences online retention at the last confirmed archive sequence, reports the
+authenticated health `archive` component `degraded` (never `authoritative_storage`),
+and retries with bounded exponential backoff (1 s up to 60 s)
 so collection resumes automatically when the sink returns. Permanent integrity
 faults or a history gap already pruned from the source stop the collector;
 monitor the redacted `riffdb-archive-v1` diagnostics and re-seed from a fresh

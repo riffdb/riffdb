@@ -150,7 +150,8 @@ An archive worker whose configured backup another release wrote stops
 extending that archive and changes nothing in it, and one `RDB-LOG-0004` record
 (`replication`, error) names the archive and carries `code` `RDB-FORMAT-0101`, `reason`
 `unsupported_format`, `retained`, `binary`, `action` and `fix`. No receipt or
-operation records it.
+operation records it; authenticated health reports the `archive` component
+`degraded` with no detail.
 
 A newer identity names `use_newer_release` and
 `run_the_newer_release_that_wrote_this_database`; any other names

@@ -136,16 +136,27 @@ Database readiness is a separate authenticated probe. Supply the selected
 database and a protected credential authorized for health; the response may
 then include lifecycle, readiness, database alias, audience, and component
 status. The canonical component names are `authoritative_storage`, `catalog`,
-`commit_coordinator`, `projection`, `outbox`, `vector_staleness`, and `replication`; each is
-`healthy`, `degraded`, or `unavailable`. `vector_staleness` reports embedding
+`commit_coordinator`, `projection`, `outbox`, `vector_staleness`, `replication`,
+`promotion_receipt`, and `archive`; each is `healthy`, `degraded`, or
+`unavailable`. `vector_staleness` reports embedding
 quality state under its own identity and must not be interpreted as projection
 or vector-index readiness.
+
+The `archive` component is reported only when at least one archive is
+configured (`[[maintenance.archives]]`). It is `healthy` while every collector
+is running or retrying without a recorded failure, and `degraded` while any
+collector records a sink, collector, integrity, history-gap or
+unsupported-format failure. It is never `unavailable` and carries no detail:
+the archive's `RDB-LOG-0004` record and `riffdb-archive-v1` diagnostics name
+the failure. Each request reads the collectors' live status. A degraded archive
+makes aggregate authenticated health `degraded` while the database stays ready
+and keeps serving; `authoritative_storage` is never changed by it.
 
 On a primary, vector staleness is observed from the active contract's retained
 vector health summaries. A breached threshold reports `degraded`; unavailable
 or inconsistent observations report `unavailable`. Contracts without vector
 fields omit that component. Once authoritative serving is available, a
-non-healthy projection, outbox, vector-staleness, or replication component makes
+non-healthy projection, outbox, vector-staleness, replication, or archive component makes
 aggregate authenticated health `degraded`. Container routing must use
 authenticated readiness, while process restart may use unauthenticated
 liveness. Neither probe prints bearer material.

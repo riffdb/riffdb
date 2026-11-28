@@ -390,7 +390,7 @@ Collection runs independently of command acknowledgement and the write gate.
 Each collector buffers at most one uncertain frame and retries those exact bytes
 up to three attempts. Transient runtime sink unavailability keeps primary writes
 available, fences online retention at the last confirmed archive sequence,
-reports degraded collector status, and retries with bounded exponential backoff
+reports the authenticated health `archive` component `degraded`, and retries with bounded exponential backoff
 (1 s up to 60 s) so collection resumes automatically when the sink returns. A
 missing or invalid backup, unavailable startup sink, pruned history gap, changed
 lineage, or permanent integrity fault stops that collector with a redacted
