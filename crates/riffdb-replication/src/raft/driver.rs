@@ -145,8 +145,10 @@ impl Binding {
             return Attempt::Failed;
         };
         // Designating the latest designee again continues its lineage under
-        // any policy; designating any other node forks it (decision 9).
-        let continuing = latest.is_none_or(|latest| latest == chosen);
+        // any policy, unless it is a `Fork` designee that never reached its
+        // epoch; designating any other node forks it (ADR-0387 decision 9,
+        // ADR-0405 decision 7).
+        let continuing = continues(chain.last(), chosen, head.leadership_epoch);
         if !continuing && !(automatic_failover(&policy) && automatic_fork_permitted(&chain, &head))
         {
             return Attempt::Operator;
@@ -288,6 +290,23 @@ impl Binding {
     }
 }
 
+/// Whether designating `chosen`, whose ranked report is at `head_epoch`,
+/// continues the latest designation (ADR-0405 decision 7). The first
+/// designation continues the store's lineage. A latest designee continues
+/// only when its report is at its designation's epoch or that designation was
+/// a `Continue`: a `Fork` designee still below its epoch never promoted, so it
+/// is designated again by `Fork` at its drained head and promotes under it.
+fn continues(
+    latest: Option<&riffdb_storage_api::control_store::ControlDesignationLinkV1>,
+    chosen: ControlNodeIdV1,
+    head_epoch: u64,
+) -> bool {
+    latest.is_none_or(|link| {
+        link.node_id == chosen
+            && (link.kind == ControlDesignationKindV1::Continue || head_epoch >= link.epoch.get())
+    })
+}
+
 /// Drives designation for as long as the binding runs. It holds the binding
 /// only while it acts, so dropping the control plane still stops it.
 pub(crate) async fn run(
@@ -327,5 +346,54 @@ pub(crate) async fn run(
         if let Ok(Err(_)) = tokio::time::timeout(retry, metrics.changed()).await {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    // req: CPC-028
+    use super::*;
+    use riffdb_storage_api::control_store::{
+        ControlAcknowledgementModeV1, ControlDesignationLinkV1, ControlReplicationPolicyV1,
+    };
+    use riffdb_types::LeadershipEpochV1;
+
+    fn link(node: u64, epoch: u64, kind: ControlDesignationKindV1) -> ControlDesignationLinkV1 {
+        ControlDesignationLinkV1 {
+            node_id: ControlNodeIdV1::new(node).unwrap(),
+            epoch: LeadershipEpochV1::new(epoch).unwrap(),
+            kind,
+            anchor: ControlDesignationAnchorV1 {
+                leadership_epoch: epoch - 1,
+                transaction_sequence: 9,
+                history_incarnation: 2,
+                history_hash: [9; 32],
+            },
+            policy: ControlReplicationPolicyV1 {
+                mode: ControlAcknowledgementModeV1::Quorum,
+                acknowledgement_count: 1,
+                auto_failover: true,
+            },
+        }
+    }
+
+    /// ADR-0405 decision 7: a latest `Fork` designee whose report is still
+    /// below its designation's epoch is designated again by `Fork`, so it
+    /// promotes under the new designation; one that reached its epoch, or a
+    /// latest `Continue` designee, continues; any other node forks.
+    #[test]
+    fn a_fork_designee_below_its_epoch_is_designated_again_by_fork() {
+        use ControlDesignationKindV1::{Continue, Fork};
+        let one = ControlNodeIdV1::new(1).unwrap();
+        let two = ControlNodeIdV1::new(2).unwrap();
+        assert!(continues(None, one, 3));
+        assert!(
+            !continues(Some(&link(1, 7, Fork)), one, 6),
+            "never promoted"
+        );
+        assert!(continues(Some(&link(1, 7, Fork)), one, 7), "promoted at E");
+        assert!(continues(Some(&link(1, 7, Continue)), one, 6));
+        assert!(!continues(Some(&link(1, 7, Continue)), two, 7));
+        assert!(!continues(Some(&link(1, 7, Fork)), two, 7));
     }
 }
