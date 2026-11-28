@@ -61,6 +61,9 @@ use tonic::transport::Endpoint;
 
 use crate::lifecycle::ProductionLifecycleRoute;
 
+#[path = "control_plane_graph.rs"]
+mod graph;
+
 mod member_tls;
 
 /// Concurrent inbound control RPCs one endpoint decodes at once.
@@ -381,9 +384,45 @@ pub(crate) type EpochStepper = Arc<
         + Sync,
 >;
 
-/// Starts the configured control plane over the opened store and installs
-/// its endpoint into `lifecycle` once it runs. Without a configured plane
-/// this does nothing, and the endpoint keeps refusing as not ready.
+/// The graph the running plane acts on; every graph's attach rebinds it.
+static GRAPH: std::sync::LazyLock<Arc<graph::GraphCell>> =
+    std::sync::LazyLock::new(|| Arc::new(graph::GraphCell::default()));
+
+/// The latest graph's lifecycle and policy, and, once the plane runs, what
+/// its endpoint is built from. One lock orders an attach against the start,
+/// so every graph's lifecycle receives the endpoint exactly once.
+struct EndpointInstaller {
+    lifecycle: Option<(Arc<ProductionLifecycleRoute>, Arc<dyn CurrentPolicyPort>)>,
+    running: Option<(std::sync::Weak<ControlPlane>, Arc<member_tls::MemberTls>)>,
+}
+
+static INSTALLER: Mutex<EndpointInstaller> = Mutex::new(EndpointInstaller {
+    lifecycle: None,
+    running: None,
+});
+
+impl EndpointInstaller {
+    /// Installs the running plane's endpoint into the latest lifecycle.
+    fn install(&self) -> Option<()> {
+        let (lifecycle, policy) = self.lifecycle.as_ref()?;
+        let (plane, tls) = self.running.as_ref()?;
+        let plane = plane.upgrade()?;
+        lifecycle
+            .install_control_plane(Arc::new(ControlPlaneEndpoint {
+                plane,
+                tls: Arc::clone(tls),
+                policy: Arc::clone(policy),
+                capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
+            }))
+            .ok()
+    }
+}
+
+/// Binds the control plane to the graph now serving the database, starting
+/// the configured plane over the opened store on the first call. Every
+/// graph change calls it, so a role change rebinds reports, stepping and
+/// the endpoint to the new graph. Without a configured plane this does
+/// nothing, and the endpoint keeps refusing as not ready.
 pub(crate) fn attach(
     lifecycle: &Arc<ProductionLifecycleRoute>,
     policy: Arc<dyn CurrentPolicyPort>,
@@ -393,15 +432,23 @@ pub(crate) fn attach(
     let Some(settings) = SETTINGS.get() else {
         return;
     };
+    GRAPH.bind(history, stepper);
+    {
+        let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
+        installer.lifecycle = Some((Arc::clone(lifecycle), policy));
+        if installer.running.is_some() {
+            let _ = installer.install();
+            return;
+        }
+    }
     let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).take() else {
         return;
     };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let lifecycle = Arc::clone(lifecycle);
     runtime.spawn(async move {
-        let started = start(settings, store, &lifecycle, policy, history, stepper).await;
+        let started = start(settings, store).await;
         #[cfg(feature = "test-fixtures")]
         fixture::drive(&settings.driver, started).await;
         #[cfg(not(feature = "test-fixtures"))]
@@ -412,10 +459,6 @@ pub(crate) fn attach(
 async fn start(
     settings: &'static ControlPlaneSettings,
     store: Arc<dyn ControlStorePort>,
-    lifecycle: &ProductionLifecycleRoute,
-    policy: Arc<dyn CurrentPolicyPort>,
-    history: HistoryReader,
-    stepper: Option<EpochStepper>,
 ) -> Option<Arc<ControlPlane>> {
     let transport = GrpcControlTransport::load(settings).await?;
     let tls = Arc::clone(&transport.tls);
@@ -443,18 +486,18 @@ async fn start(
             .await
             .ok()?,
     );
-    let frontier = Arc::new(HistoryFrontier { history, vote });
+    let graph = Arc::clone(&GRAPH);
+    let frontier = Arc::new(HistoryFrontier {
+        graph: Arc::clone(&graph),
+        vote,
+    });
     plane.attach_frontier_source(frontier.clone());
-    plane.start_designation(Arc::new(StoreDesignee { frontier, stepper }));
+    plane.start_designation(Arc::new(StoreDesignee { frontier, graph }));
     *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&plane));
-    lifecycle
-        .install_control_plane(Arc::new(ControlPlaneEndpoint {
-            plane: Arc::clone(&plane),
-            tls: Arc::clone(&tls),
-            policy,
-            capacity: Arc::new(Semaphore::new(MAX_INBOUND_CONTROL_RPCS)),
-        }))
-        .ok()?;
+    let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
+    installer.running = Some((Arc::downgrade(&plane), tls));
+    installer.install()?;
+    drop(installer);
     Some(plane)
 }
 
@@ -465,13 +508,13 @@ async fn start(
 /// follower's store into this report is WP-959's ("promotion from a
 /// prepared marker"), so every report says `None` until then.
 struct HistoryFrontier {
-    history: HistoryReader,
+    graph: Arc<graph::GraphCell>,
     vote: Arc<ControlVoteCell>,
 }
 
 impl ControlFrontierSource for HistoryFrontier {
     fn frontier(&self) -> Option<ControlFrontierPosition> {
-        let history = self.vote.under_report_lock(|_| (self.history)())?;
+        let history = self.vote.under_report_lock(|_| self.graph.history())?;
         let lineage = history.lineage();
         let tail = history.tail();
         Some(ControlFrontierPosition {
@@ -488,7 +531,7 @@ impl ControlFrontierSource for HistoryFrontier {
 /// ADR-0403 decision 3).
 struct StoreDesignee {
     frontier: Arc<HistoryFrontier>,
-    stepper: Option<EpochStepper>,
+    graph: Arc<graph::GraphCell>,
 }
 
 impl riffdb_replication::ControlDesignee for StoreDesignee {
@@ -505,7 +548,7 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
         designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
-            let Some(stepper) = &self.stepper else {
+            let Some(stepper) = self.graph.stepper() else {
                 return false;
             };
             let anchor = designation.anchor;
