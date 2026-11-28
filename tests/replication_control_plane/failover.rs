@@ -540,6 +540,57 @@ async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
     a_designee_killed_at("live-cutover-committed").await;
 }
 
+/// ADR-0387 decisions 5 and 6: after the primary of three voters dies, the
+/// two survivors designate a new primary whose designation records both
+/// survivors' frontier reports and whose store holds the quorum-acknowledged
+/// write (it replays it at the same commit sequence). The deposed primary,
+/// restarted over its own store, releases nothing: every write it answers
+/// is refused, never a fresh commit, while the designee keeps releasing.
+// req: REP-005, REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
+    use riffdb_ticketdesk::*;
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(47).await;
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
+    assert!(!acknowledged.replayed);
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, false, deadline);
+    let replay = released_on(&voters, designee, 0x72, deadline).await;
+    assert!(replay.replayed, "the designee holds the acknowledged write");
+    assert_eq!(replay.commit_sequence, acknowledged.commit_sequence);
+
+    // The deposed primary restarts over its store at its old epoch.
+    voters.start(1, &[]);
+    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    let mut deposed = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    for probe in [0x90_u8, 0x91, 0x92] {
+        let attempt = deposed
+            .create_organization(CreateOrganizationInput {
+                name: "deposed probe".into(),
+                organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
+                idempotency_key: format!("deposed-probe-{probe:02x}"),
+            })
+            .await;
+        assert!(
+            attempt.is_err(),
+            "the deposed primary released probe {probe:02x}: {attempt:?}"
+        );
+    }
+    drop(deposed);
+    let fresh = released_on(&voters, designee, 0x73, deadline).await;
+    assert!(!fresh.replayed, "the designee keeps admitting writes");
+    voters.stop(1);
+    voters.stop(5 - designee);
+    voters.stop(designee);
+    assert_promoted_once(&voters, designee);
+}
+
 /// ADR-0387 decision 7: with all three voters live, the writing primary's
 /// lease stays credited across several lease durations. Every write is
 /// released on its first attempt, never `OutcomeUnknown`, and neither
