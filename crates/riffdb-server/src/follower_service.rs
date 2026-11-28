@@ -286,12 +286,13 @@ impl RunningFollowerService {
             observability.clone(),
         ));
         {
-            // The control plane reports the newest completed follower prefix.
+            // The control plane reports the durable received frontier, which
+            // a publication may trail (ADR-0387 annex 4.1).
             let reads = reads.clone();
             crate::control_plane_host::attach(
                 &lifecycle,
                 policy.clone(),
-                Arc::new(move || reads.latest().ok().map(|view| view.history())),
+                Arc::new(move || reads.durable_history()),
                 None,
             );
         }

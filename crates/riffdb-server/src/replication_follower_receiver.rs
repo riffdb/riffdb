@@ -372,6 +372,7 @@ impl FollowerReceiver {
             let mut projection = self.projection.take().ok_or_else(busy)?;
             let mut online_migration = self.online_migration.take().ok_or_else(busy)?;
             let startup_inputs = self.startup_inputs.clone();
+            let durable = self.reads.durable_recorder();
             let returned = run_step(owner, move |applier, cancellation| {
                 refuse_reserved_catalog(&pending_bytes)?;
                 let frame = ChangelogFrameV3::decode(&pending_bytes).map_err(|_| corrupt())?;
@@ -396,6 +397,7 @@ impl FollowerReceiver {
                         swapped_generation,
                     } => {
                         drop(frame);
+                        durable.record(applier.durable_history()?);
                         check_cancel(cancellation)?;
                         let changed = if swapped_generation {
                             projection = FollowerProjectionTail::default();
@@ -424,7 +426,10 @@ impl FollowerReceiver {
                         prefix_applied: _,
                         pending_cutover_bytes,
                     } => Ok((
-                        applier,
+                        {
+                            durable.record(applier.durable_history()?);
+                            applier
+                        },
                         (
                             None,
                             Some((pending_cutover_bytes, pending_head)),
@@ -646,6 +651,7 @@ impl FollowerReceiver {
         let startup_inputs = self.startup_inputs.clone();
         let source_head = bytes.source_head();
         let previous_head = self.source_head;
+        let durable = self.reads.durable_recorder();
         let returned = run_step(owner, move |applier, cancellation| {
             refuse_reserved_catalog(&bytes)?;
             let frame = ChangelogFrameV3::decode(&bytes).map_err(|_| corrupt())?;
@@ -677,6 +683,7 @@ impl FollowerReceiver {
                     swapped_generation,
                 } => {
                     drop(frame);
+                    durable.record(applier.durable_history()?);
                     check_cancel(cancellation)?;
                     let changed = if swapped_generation {
                         projection = FollowerProjectionTail::default();
@@ -705,6 +712,7 @@ impl FollowerReceiver {
                     pending_cutover_bytes,
                 } => {
                     drop(frame);
+                    durable.record(applier.durable_history()?);
                     let prefix_view = if let Some(prefix_point) = prefix_applied {
                         if applier.acknowledge_durable_position()? != prefix_point {
                             return Err(corrupt());

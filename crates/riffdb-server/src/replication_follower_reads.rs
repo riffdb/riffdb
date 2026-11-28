@@ -60,11 +60,23 @@ impl std::fmt::Debug for FollowerReadView {
 #[derive(Clone)]
 pub struct FollowerReadSnapshots {
     receiver: watch::Receiver<Option<Arc<FollowerReadView>>>,
+    durable: watch::Receiver<Option<ChangelogHistoryStateV3>>,
 }
 impl FollowerReadSnapshots {
     /// Pins the latest completed prefix, or refuses after withdrawal.
     pub fn latest(&self) -> Result<Arc<FollowerReadView>, StorageError> {
         self.receiver.borrow().clone().ok_or_else(unavailable)
+    }
+    /// The follower's durable received history, which a publication may
+    /// trail: a frame is durable before its projections replay and its view
+    /// publishes, and a cutover pending backfill publishes only its prefix.
+    /// Control-plane frontier reports describe this (ADR-0387 annex 4.1).
+    /// Never a read pin; `None` once publication is withdrawn.
+    pub fn durable_history(&self) -> Option<ChangelogHistoryStateV3> {
+        // Before the first frame since start, the published view is the
+        // durable state; withdrawal clears both.
+        let durable = *self.durable.borrow();
+        durable.or_else(|| self.latest().ok().map(|view| view.history))
     }
     /// Register before checking a freshness condition; watch retains changes
     /// across cancellation and never requires a polling sleep to avoid lost wakeups.
@@ -193,19 +205,45 @@ impl CapabilityReader for FollowerReadSnapshots {
 pub(super) struct Publication {
     projections: Option<ProjectionPublication>,
     sender: watch::Sender<Option<Arc<FollowerReadView>>>,
+    durable: watch::Sender<Option<ChangelogHistoryStateV3>>,
+}
+
+/// Records the follower's durable history as each frame becomes durable,
+/// ahead of its publication; owned by the receiver's apply step.
+#[derive(Clone)]
+pub(super) struct DurableHistoryRecorder(watch::Sender<Option<ChangelogHistoryStateV3>>);
+
+impl DurableHistoryRecorder {
+    /// Keeps the latest durable history: a later point, or the same point
+    /// after an applied epoch step; never an earlier one.
+    pub(super) fn record(&self, history: ChangelogHistoryStateV3) {
+        self.0.send_if_modified(|current| {
+            if current.is_some_and(|current| !succeeds(current, history) || current == history) {
+                return false;
+            }
+            *current = Some(history);
+            true
+        });
+    }
 }
 impl Publication {
     pub(super) fn new() -> Self {
         let (sender, _) = watch::channel(None);
+        let (durable, _) = watch::channel(None);
         Self {
             sender,
+            durable,
             projections: None,
         }
     }
     pub(super) fn readers(&self) -> FollowerReadSnapshots {
         FollowerReadSnapshots {
             receiver: self.sender.subscribe(),
+            durable: self.durable.subscribe(),
         }
+    }
+    pub(super) fn durable_recorder(&self) -> DurableHistoryRecorder {
+        DurableHistoryRecorder(self.durable.clone())
     }
     pub(super) fn attempt(&self) -> Attempt {
         Attempt {
@@ -262,6 +300,8 @@ impl Publication {
                 projections.pointer = pointer;
             }
         }
+        // A published view is durable; the recorder is usually ahead.
+        self.durable_recorder().record(view.history);
         drop(self.sender.send_replace(Some(Arc::new(view))));
         if let Some(projections) = &self.projections {
             for identity in changed {
@@ -277,6 +317,7 @@ impl Publication {
     }
     pub(super) fn withdraw(&self) {
         drop(self.sender.send_replace(None));
+        self.durable.send_replace(None);
         if let Some(p) = &self.projections {
             let _ = p.notifier.synchronize_registry(&p.empty);
         }
@@ -362,6 +403,43 @@ mod publication_order_tests {
     // req: CPC-027
     #[test]
     fn a_view_after_an_epoch_step_succeeds_the_view_before_it() {
+        a_view_after_an_epoch_step_succeeds_the_view_before_it_inner();
+    }
+
+    /// ADR-0387 annex 4.1: the control plane reports the durable received
+    /// frontier. A frame durable ahead of its publication is reported at once;
+    /// an earlier history never replaces a later one, a stepped one does, and
+    /// withdrawal reports nothing.
+    // req: CPC-027, REP-003
+    #[test]
+    fn the_reported_history_is_durable_ahead_of_publication() {
+        let publication = Publication::new();
+        let reads = publication.readers();
+        let recorder = publication.durable_recorder();
+        assert_eq!(reads.durable_history(), None);
+        recorder.record(history(1, 1, 5));
+        assert_eq!(
+            reads.durable_history(),
+            Some(history(1, 1, 5)),
+            "trails publication"
+        );
+        recorder.record(history(1, 1, 4));
+        assert_eq!(
+            reads.durable_history(),
+            Some(history(1, 1, 5)),
+            "never back"
+        );
+        recorder.record(history(1, 2, 6));
+        assert_eq!(
+            reads.durable_history(),
+            Some(history(1, 2, 6)),
+            "after a step"
+        );
+        publication.withdraw();
+        assert_eq!(reads.durable_history(), None);
+    }
+
+    fn a_view_after_an_epoch_step_succeeds_the_view_before_it_inner() {
         assert!(succeeds(history(1, 1, 5), history(1, 2, 6)));
         assert!(succeeds(history(1, 1, 5), history(1, 1, 5)));
         assert!(succeeds(history(1, 1, 5), history(1, 1, 7)));
