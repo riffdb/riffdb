@@ -40928,9 +40928,10 @@ work_packages:
       format_refusal Some(... UseNewerRelease) and is GREEN with none. The reload test was
       RED on the missing "database_alias":"beta" and is GREEN. The CLI restore test now
       compares backups/.maintenance/staged and the restore target's files byte for byte,
-      skipping the maintenance receipts that record the refusal, and compares
-      database.derived by presence only, because the live server's rebuildable derived store is
-      rewritten by background maintenance whether or not a restore runs. It passes.
+      skipping the maintenance receipts that record the refusal, and leaves out
+      database.derived entirely - the live daemon creates and rewrites that derived,
+      rebuildable store in the background whether or not a restore runs, which made the
+      test flaky when it appeared between the snapshots. It passes.
       Under ADR-0406, rebased onto 300be6ba8, the real-riffdbd boundary test
       archive_collection_reports_its_own_health_component
       (tests/replication_archive_restore/health.rs) omits the archive component with no
@@ -41010,6 +41011,15 @@ work_packages:
       (17 tests) passed five runs in a row, scripts/check-archive-cli passes, and
       offline_maintenance_recovery and the riffdb-server library (797 tests) pass, as does
       clippy on riffdb-server and riffdb-storage-redb.
+      After the delta review (A-C), the unauthorized recovery test first sends 300 archive
+      restores naming distinct unconfigured archives and asserts one RDB-LOG-0308 record
+      with configured false in all, and that the configured archive's genuine faults are
+      still traced with configured true. With the trace keyed on the caller's names it was
+      RED with 256 records, and it is GREEN. The CLI restore test passed six runs alone
+      and three runs of the whole public_process binary. The replication_archive_restore
+      binary with its CLI tests passed three runs, scripts/check-archive-cli passes,
+      offline_maintenance_recovery and the riffdb-server library (797 tests) pass, and
+      clippy on riffdb-server, riffdb-cli and riffdb-storage-redb is clean.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
@@ -41117,7 +41127,9 @@ work_packages:
     - ADR-0404 Amendment 2 commits f44372797 (boundary tests), 1d734caa0 (authorize first),
       88d4878ca (test helper comment) and 642cce38f (handbook, and review N4); after the final
       review 013a4466b (restart and masked-fault tests, port deadline), e85c60e75
-      (RDB-LOG-0308) and 8984fa8ac (handbook F1, F2).
+      (RDB-LOG-0308) and 8984fa8ac (handbook F1, F2); after the delta review e31b69c7d (junk-name
+      test), 5c51689a9 (configuration-keyed trace), b3b83abed (CLI test leaves out
+      database.derived) and de3059048 (handbook).
     - ADR-0406 - HealthComponentKind 9 (archive) is reported only when at least one archive
       is configured. ArchiveWorkersStatus::health reads every collector's watch status on
       each call - absent with none configured, DEGRADED while any records a failure or a
@@ -41155,9 +41167,15 @@ work_packages:
       StagedAuthorization, as ordinary recovery's preauthorize_recovery_restore already did,
       so a missing name is not distinguishable from a foreign or denied one (F-42). Each
       masked fault emits OperationalEvent::RecoveryArchiveFaultMasked, RDB-LOG-0308
-      (storage, warn), naming the backup, the archive, a closed fault class and outcome
-      authorization_denied, once per backup, archive and class per process, in a set
-      capped at 256 keys.
+      (storage, warn), naming the backup, the archive, whether that archive is configured,
+      a closed fault class and outcome authorization_denied. It is deduplicated per
+      configured archive name, or one bucket for every unconfigured name, and fault class
+      per process, so the set is bounded by configuration and no caller-chosen name can
+      exhaust it; the backup name is in the record, not the key.
+    - The format-refusal dedup set has no such hole. A key enters it only when
+      preflight_backup_format decodes another release's marker, checksum-bound to its
+      manifest, from a backup directory present under that name in the backup root, so its
+      keys are bounded by the backups an operator placed there.
     - Authorization comes before disclosure, not before reading.
       authorize_recovery_format runs the live authorization first when the live store is
       readable, then always runs preflight_backup_format, so that an unauthorized refusal
@@ -41195,6 +41213,12 @@ work_packages:
     - A recovery restore of this release's backup over a readable store whose journal is
       damaged still fails (InternalDefect or StorageUnavailable); that limitation predates
       this package, so the authorized test repairs the journal and restarts instead.
+    - FOLLOW-UP - archive recovery without a live authority stages and replays before it
+      authenticates, so its uniform AuthorizationDenied differs in timing - about 27 ms
+      for a valid backup against about 4 ms for a missing name in review. The reply
+      carries nothing that distinguishes them, but the latency is an existence oracle.
+      This predates the package (the order is ADR-defined staged authorization) and needs
+      its own design change.
     - RDB-LOG-0004 is reused for the archive worker with its own message and attributes.
     - The foreign target fence is proven by the storage-crate test
       native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent, not at the
