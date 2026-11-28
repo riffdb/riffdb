@@ -158,15 +158,15 @@ impl std::fmt::Debug for DesignationFenceEvidenceV1 {
 #[derive(Clone, Eq, PartialEq)]
 pub enum ReplicationPromotionEvidenceV1 {
     /// The old primary's own fence record, read from it.
-    PrimaryFence(PrimaryFenceSourceEvidenceV1),
+    PrimaryFence(Box<PrimaryFenceSourceEvidenceV1>),
     /// A committed `Fork` designation of the promoted node.
-    Designation(DesignationFenceEvidenceV1),
+    Designation(Box<DesignationFenceEvidenceV1>),
 }
 
 impl ReplicationPromotionEvidenceV1 {
     /// The drained point the promotion publishes from.
     #[must_use]
-    pub const fn applied(&self) -> ChangelogHistoryPointV3 {
+    pub fn applied(&self) -> ChangelogHistoryPointV3 {
         match self {
             Self::PrimaryFence(evidence) => evidence.applied(),
             Self::Designation(evidence) => evidence.applied(),
@@ -174,7 +174,7 @@ impl ReplicationPromotionEvidenceV1 {
     }
     /// The source history the promotion succeeds.
     #[must_use]
-    pub const fn source_history(&self) -> ChangelogHistoryStateV3 {
+    pub fn source_history(&self) -> ChangelogHistoryStateV3 {
         match self {
             Self::PrimaryFence(evidence) => evidence.source_history(),
             Self::Designation(evidence) => evidence.source_history(),
@@ -182,7 +182,7 @@ impl ReplicationPromotionEvidenceV1 {
     }
     /// Application-sequence loss: a designation's is 0 (decision 2).
     #[must_use]
-    pub const fn application_rpo(&self) -> u64 {
+    pub fn application_rpo(&self) -> u64 {
         match self {
             Self::PrimaryFence(evidence) => evidence.application_rpo(),
             Self::Designation(_) => 0,
@@ -190,7 +190,7 @@ impl ReplicationPromotionEvidenceV1 {
     }
     /// The primary fence evidence, when this is one.
     #[must_use]
-    pub const fn primary_fence(&self) -> Option<&PrimaryFenceSourceEvidenceV1> {
+    pub fn primary_fence(&self) -> Option<&PrimaryFenceSourceEvidenceV1> {
         match self {
             Self::PrimaryFence(evidence) => Some(evidence),
             Self::Designation(_) => None,

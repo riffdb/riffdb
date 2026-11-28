@@ -398,6 +398,70 @@ async fn promotion_handoff_is_bounded_and_receiver_loss_preserves_uncertainty() 
     );
 }
 
+/// ADR-0405 decisions 5 and 6: a designation shares the owner's one-slot
+/// handoff with operator promotions, so a busy owner refuses it; while an
+/// operator attempt is pending it is never audited as one, persists nothing
+/// and answers that it did not promote.
+// req: CPC-028
+#[tokio::test]
+async fn a_designation_shares_the_bounded_handoff_and_never_joins_a_pending_attempt() {
+    use riffdb_storage_api::control_store::{
+        ControlAcknowledgementModeV1, ControlClusterIdV1, ControlDesignatePrimaryV1,
+        ControlDesignationAnchorV1, ControlDesignationKindV1, ControlNodeIdV1,
+        ControlReplicationPolicyV1,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut storage = RedbMaintenanceStorage::open_for_promotion_recovery(
+        root.path().join("follower.redb"),
+        root.path().join("backups"),
+    )
+    .unwrap();
+    let designated = || DesignatedPromotion {
+        cluster_id: ControlClusterIdV1::new([7; 16]).unwrap(),
+        designation: ControlDesignatePrimaryV1 {
+            node_id: ControlNodeIdV1::new(1).unwrap(),
+            epoch: LeadershipEpochV1::new(4).unwrap(),
+            kind: ControlDesignationKindV1::Fork,
+            anchor: ControlDesignationAnchorV1 {
+                leadership_epoch: 2,
+                transaction_sequence: 9,
+                history_incarnation: 1,
+                history_hash: [2; 32],
+            },
+            policy: ControlReplicationPolicyV1 {
+                mode: ControlAcknowledgementModeV1::Local,
+                acknowledgement_count: 0,
+                auto_failover: true,
+            },
+            reports_digest: [3; 32],
+            accepted_loss: false,
+        },
+        reports: std::collections::BTreeMap::new(),
+    };
+    let (controller, mut receiver) = PromotionController::channel();
+    let first = controller.submit_designation(designated()).unwrap();
+    assert_eq!(
+        controller.submit_designation(designated()).err(),
+        Some(PortAdmissionError::Unavailable),
+        "one promotion at a time"
+    );
+    assert!(
+        receiver
+            .try_recv()
+            .unwrap()
+            .audit_retry(&mut storage, request(1), &environment())
+            .unwrap()
+            .is_none()
+    );
+    assert!(first.await.is_err(), "the term is given up");
+    assert!(storage.promotion_receipts().unwrap().receipts().is_empty());
+    drop(receiver);
+    assert_eq!(
+        controller.submit_designation(designated()).err(),
+        Some(PortAdmissionError::Stopped)
+    );
+}
+
 #[tokio::test]
 async fn dropping_promotion_response_preserves_accepted_audit_custody() {
     let root = tempfile::tempdir().unwrap();

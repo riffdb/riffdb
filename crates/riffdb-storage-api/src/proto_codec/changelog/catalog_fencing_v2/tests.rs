@@ -41,9 +41,9 @@ mod roundtrip;
 #[path = "tests/wire_vectors.rs"]
 mod wire_vectors;
 
+#[path = "tests/designation.rs"]
+mod designation;
 #[path = "tests/promotion_slots.rs"]
 mod promotion_slots;
 #[path = "tests/structure.rs"]
 mod structure;
-#[path = "tests/designation.rs"]
-mod designation;

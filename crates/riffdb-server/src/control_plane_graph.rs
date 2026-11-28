@@ -7,19 +7,38 @@
 //! graph's history and a `Continue` steps through the current graph's
 //! stepper, never a dropped one's.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::promotion_admission::PromotionController;
 
 use riffdb_storage_api::ChangelogHistoryStateV3;
 
 use super::{EpochStepper, HistoryReader};
 
+/// One graph's bindings: its history reader, a primary's stepper and a
+/// follower's promotion owner.
+struct Bound {
+    history: HistoryReader,
+    stepper: Option<EpochStepper>,
+    promoter: Option<Arc<PromotionController>>,
+}
+
 #[derive(Default)]
-pub(crate) struct GraphCell(Mutex<Option<(HistoryReader, Option<EpochStepper>)>>);
+pub(crate) struct GraphCell(Mutex<Option<Bound>>);
 
 impl GraphCell {
     /// Rebinds the cell to the graph now serving this database.
-    pub(crate) fn bind(&self, history: HistoryReader, stepper: Option<EpochStepper>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((history, stepper));
+    pub(crate) fn bind(
+        &self,
+        history: HistoryReader,
+        stepper: Option<EpochStepper>,
+        promoter: Option<Arc<PromotionController>>,
+    ) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Bound {
+            history,
+            stepper,
+            promoter,
+        });
     }
 
     /// The bound graph's durable history. The reader runs outside the lock.
@@ -29,7 +48,7 @@ impl GraphCell {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|(history, _)| history.clone())?;
+            .map(|bound| bound.history.clone())?;
         reader()
     }
 
@@ -39,7 +58,17 @@ impl GraphCell {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .and_then(|(_, stepper)| stepper.clone())
+            .and_then(|bound| bound.stepper.clone())
+    }
+
+    /// The bound follower graph's exclusive promotion owner; a primary graph
+    /// has none (ADR-0405 decision 5).
+    pub(crate) fn promoter(&self) -> Option<Arc<PromotionController>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|bound| bound.promoter.clone())
     }
 }
 
@@ -59,7 +88,6 @@ mod tests {
         ChangelogTransactionSequence,
     };
     use riffdb_types::{DatabaseId, DualFrontier, LeadershipEpochV1};
-    use std::sync::Arc;
 
     fn history(sequence: u64, epoch: u64) -> ChangelogHistoryStateV3 {
         let lineage = ChangelogLineageV3::new_with_catalog(
@@ -92,13 +120,14 @@ mod tests {
         let frontier = Arc::new(super::super::HistoryFrontier {
             graph: Arc::clone(&graph),
             vote,
+            frozen: Arc::default(),
         });
         let designee = super::super::StoreDesignee {
             frontier: Arc::clone(&frontier),
             graph: Arc::clone(&graph),
         };
         // The follower graph: no stepper.
-        graph.bind(reader(history(4, 3)), None);
+        graph.bind(reader(history(4, 3)), None, None);
         assert_eq!(frontier.frontier().unwrap().transaction_sequence, 4);
         let designation = ControlDesignatePrimaryV1 {
             node_id: ControlNodeIdV1::new(1).unwrap(),
@@ -124,8 +153,55 @@ mod tests {
         let stepper: EpochStepper = Arc::new(|request: riffdb_storage_api::EpochStepRequestV1| {
             Box::pin(async move { Some(request.to_epoch) })
         });
-        graph.bind(reader(history(9, 3)), Some(stepper));
+        graph.bind(reader(history(9, 3)), Some(stepper), None);
         assert_eq!(frontier.frontier().unwrap().transaction_sequence, 9);
         assert!(designee.step(cluster, designation).await);
+    }
+
+    /// ADR-0405 decision 4: a designation promotion's check freezes reports
+    /// under the report lock only while the persisted vote maps to exactly
+    /// its epoch; from then the node serves no frontier report until the
+    /// guard is dropped (the cutover committed or failed closed), and one
+    /// kept past an uncertain cutover stays frozen.
+    #[test]
+    fn a_designation_check_freezes_reports_only_at_its_epoch() {
+        // req: CPC-028
+        let graph = Arc::new(GraphCell::default());
+        graph.bind(reader(history(4, 3)), None, None);
+        let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+        let frozen = Arc::<std::sync::atomic::AtomicBool>::default();
+        let frontier = super::super::HistoryFrontier {
+            graph: Arc::clone(&graph),
+            vote: Arc::clone(&vote),
+            frozen: Arc::clone(&frozen),
+        };
+        let epoch = LeadershipEpochV1::new(5).unwrap();
+        assert_eq!(
+            super::super::freeze_reports(&vote, &frozen, epoch).err(),
+            Some(super::super::DesignationRefusal::VoteMoved),
+            "no vote maps to the epoch"
+        );
+        vote.publish(epoch);
+        let guard = super::super::freeze_reports(&vote, &frozen, epoch).unwrap();
+        assert!(frontier.frontier().is_none(), "no report while frozen");
+        drop(guard);
+        assert!(
+            frontier.frontier().is_some(),
+            "a closed failure serves again"
+        );
+        let kept = super::super::freeze_reports(&vote, &frozen, epoch).unwrap();
+        kept.keep();
+        assert!(
+            frontier.frontier().is_none(),
+            "an uncertain cutover stays frozen"
+        );
+        frozen.store(false, std::sync::atomic::Ordering::Release);
+        vote.publish(LeadershipEpochV1::new(6).unwrap());
+        assert_eq!(
+            super::super::freeze_reports(&vote, &frozen, epoch).err(),
+            Some(super::super::DesignationRefusal::VoteMoved),
+            "a vote for a later term refuses"
+        );
+        assert!(frontier.frontier().is_some());
     }
 }

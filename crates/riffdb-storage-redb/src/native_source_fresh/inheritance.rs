@@ -370,8 +370,7 @@ pub(crate) fn promotion_selection_commitment(
     ))
 }
 
-const DESIGNATION_SELECTION_DOMAIN: &[u8] =
-    b"riffdb/source-inheritance-selection/designation/v1";
+const DESIGNATION_SELECTION_DOMAIN: &[u8] = b"riffdb/source-inheritance-selection/designation/v1";
 
 /// The selection commitment of a designation promotion (`ADR-0405` decision
 /// 2), in its own domain: the operation id, the designation digest, the

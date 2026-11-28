@@ -244,6 +244,20 @@ pub trait ControlDesignee: Send + Sync + 'static {
         cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
         designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+
+    /// Promotes this node on `designation`, its own applied latest `Fork`
+    /// in cluster `cluster_id`, with `reports`, every frontier report the
+    /// designation's ranking used (ADR-0405 decision 5), and returns whether
+    /// the promotion committed. False gives the term up.
+    fn promote(
+        &self,
+        cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
+        designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+        reports: std::collections::BTreeMap<
+            riffdb_storage_api::control_store::ControlNodeIdV1,
+            riffdb_storage_api::control_store::ControlReportDigestInputV1,
+        >,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
 }
 
 /// A running control plane of one database on this node.

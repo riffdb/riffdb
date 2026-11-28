@@ -294,6 +294,7 @@ impl RunningFollowerService {
                 policy.clone(),
                 Arc::new(move || reads.durable_history()),
                 None,
+                promotion.clone(),
             );
         }
         if let Some(controller) = promotion {

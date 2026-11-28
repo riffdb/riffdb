@@ -31,6 +31,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -305,6 +306,112 @@ pub(crate) fn promotion_epoch(
     Ok(target)
 }
 
+/// The durable history of the graph the plane is bound to: the head this
+/// node reports, and so the anchor its designation recorded.
+pub(crate) fn bound_history() -> Option<ChangelogHistoryStateV3> {
+    SETTINGS.get()?;
+    GRAPH.history()
+}
+
+/// Why a designation promotion was refused before its cutover.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DesignationRefusal {
+    /// No control plane runs, or its applied state does not hold this
+    /// node's latest `Fork` exactly as the evidence states it.
+    NotDesignated,
+    /// The persisted vote no longer maps to the designation's epoch.
+    VoteMoved,
+}
+
+/// ADR-0405 decision 3: the evidence against this node's applied control
+/// state. The latest applied designation must name this node, be a `Fork`
+/// at the evidence's epoch accepting no loss, with the evidence's anchor and
+/// reports digest; `ClusterInit` must name `database_id` and the cluster id
+/// must be the control store's. Current leadership is not required: the
+/// committed entry is the fence.
+pub(crate) fn verify_designation(
+    evidence: &riffdb_storage_api::DesignationFenceEvidenceV1,
+    database_id: riffdb_types::DatabaseId,
+) -> Result<(), DesignationRefusal> {
+    let settings = SETTINGS.get().ok_or(DesignationRefusal::NotDesignated)?;
+    let plane = RUNNING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(DesignationRefusal::NotDesignated)?;
+    let applied = plane.applied();
+    let designated = applied.designation.is_some_and(|designation| {
+        designation.node_id == plane.node_id()
+            && designation.node_id == evidence.designee()
+            && designation.kind == riffdb_storage_api::control_store::ControlDesignationKindV1::Fork
+            && designation.epoch == evidence.epoch()
+            && !designation.accepted_loss
+            && designation.anchor == evidence.anchor()
+            && designation.reports_digest == evidence.reports_digest()
+    });
+    let initialised = applied.cluster_init.is_some_and(|init| {
+        init.database_id == database_id && init.cluster_id == settings.cluster_id
+    });
+    if designated && initialised && evidence.cluster_id() == settings.cluster_id {
+        Ok(())
+    } else {
+        Err(DesignationRefusal::NotDesignated)
+    }
+}
+
+/// Holds this node's frontier reports frozen from a designation
+/// promotion's second check (ADR-0405 decision 4). Dropping it serves
+/// reports again; a promotion that reaches `CutoverPending` and then fails
+/// keeps them frozen with [`FrozenReports::keep`], since restart completes
+/// or reconciles that cutover before the plane serves a report (decision 6).
+pub(crate) struct FrozenReports(Option<Arc<AtomicBool>>);
+
+impl FrozenReports {
+    /// Leaves reports frozen for the life of the process.
+    pub(crate) fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FrozenReports {
+    fn drop(&mut self) {
+        if let Some(frozen) = self.0.take() {
+            frozen.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Under the report lock, freezes the reports `frozen` guards when the
+/// persisted vote maps to exactly `epoch` (ADR-0405 decision 4).
+fn freeze_reports(
+    vote: &ControlVoteCell,
+    frozen: &Arc<AtomicBool>,
+    epoch: riffdb_types::LeadershipEpochV1,
+) -> Result<FrozenReports, DesignationRefusal> {
+    vote.under_report_lock(|voted| {
+        if voted != Some(epoch) {
+            return Err(DesignationRefusal::VoteMoved);
+        }
+        frozen.store(true, Ordering::Release);
+        Ok(FrozenReports(Some(Arc::clone(frozen))))
+    })
+}
+
+/// ADR-0405 decisions 3 and 4: the second check, run after the receiver
+/// is closed and before `Selected`. It rechecks the evidence against the
+/// applied control state, then, under the report lock, requires the
+/// persisted vote to map to exactly the designation's epoch and freezes
+/// reports. The lock is held only to read the cell and set that state.
+pub(crate) fn freeze_for_designation(
+    evidence: &riffdb_storage_api::DesignationFenceEvidenceV1,
+    database_id: riffdb_types::DatabaseId,
+) -> Result<FrozenReports, DesignationRefusal> {
+    verify_designation(evidence, database_id)?;
+    let vote = vote_cell().ok_or(DesignationRefusal::NotDesignated)?;
+    freeze_reports(&vote, &REPORTS_FROZEN, evidence.epoch())
+}
+
 /// The registration holds `membership` records for its voters, in node-id
 /// order; bounded by the membership's member limit.
 fn voter_holds(
@@ -433,11 +540,12 @@ pub(crate) fn attach(
     policy: Arc<dyn CurrentPolicyPort>,
     history: HistoryReader,
     stepper: Option<EpochStepper>,
+    promoter: Option<Arc<crate::promotion_admission::PromotionController>>,
 ) {
     let Some(settings) = SETTINGS.get() else {
         return;
     };
-    GRAPH.bind(history, stepper);
+    GRAPH.bind(history, stepper, promoter);
     {
         let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
         installer.lifecycle = Some((Arc::clone(lifecycle), policy));
@@ -495,6 +603,7 @@ async fn start(
     let frontier = Arc::new(HistoryFrontier {
         graph: Arc::clone(&graph),
         vote,
+        frozen: Arc::clone(&REPORTS_FROZEN),
     });
     plane.attach_frontier_source(frontier.clone());
     plane.start_designation(Arc::new(StoreDesignee { frontier, graph }));
@@ -515,11 +624,24 @@ async fn start(
 struct HistoryFrontier {
     graph: Arc<graph::GraphCell>,
     vote: Arc<ControlVoteCell>,
+    frozen: Arc<AtomicBool>,
 }
+
+/// Set, under the report lock, by a designation promotion's second check
+/// and cleared only when its cutover commits or fails closed before
+/// `CutoverPending` (ADR-0405 decision 4): while set the node serves no
+/// frontier report. One control plane governs one database per process.
+static REPORTS_FROZEN: std::sync::LazyLock<Arc<AtomicBool>> =
+    std::sync::LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 
 impl ControlFrontierSource for HistoryFrontier {
     fn frontier(&self) -> Option<ControlFrontierPosition> {
-        let history = self.vote.under_report_lock(|_| self.graph.history())?;
+        let history = self.vote.under_report_lock(|_| {
+            if self.frozen.load(Ordering::Acquire) {
+                return None;
+            }
+            self.graph.history()
+        })?;
         let lineage = history.lineage();
         let tail = history.tail();
         Some(ControlFrontierPosition {
@@ -575,6 +697,36 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
                 ),
             };
             stepper(request).await == Some(designation.epoch)
+        })
+    }
+
+    /// Submits the designation to the bound follower graph's exclusive
+    /// promotion owner and waits for its outcome (ADR-0405 decision 5). A
+    /// graph without one (a primary), or an owner already busy, gives the
+    /// term up.
+    fn promote(
+        &self,
+        cluster_id: ControlClusterIdV1,
+        designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+        reports: BTreeMap<
+            riffdb_storage_api::control_store::ControlNodeIdV1,
+            riffdb_storage_api::control_store::ControlReportDigestInputV1,
+        >,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let Some(promoter) = self.graph.promoter() else {
+                return false;
+            };
+            let Ok(outcome) =
+                promoter.submit_designation(crate::promotion_admission::DesignatedPromotion {
+                    cluster_id,
+                    designation,
+                    reports,
+                })
+            else {
+                return false;
+            };
+            outcome.await.unwrap_or(false)
         })
     }
 }

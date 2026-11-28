@@ -3367,6 +3367,7 @@ fn generate_rust(
         .boxed(".riffdb.storage.v1.ReplicationPrimaryAdmissionV1.state.fenced")
         .boxed(".riffdb.storage.v1.ReplicationPrimaryAdmissionV2.state.fenced")
         .boxed(".riffdb.storage.v1.StoredAuthoritativeCatalogTransitionV1.origin.v2_to_v3")
+        .boxed(".riffdb.storage.v1.StoredPromotionAdministrationV2.fence_evidence.fence")
         .out_dir(generated)
         .format(true)
         .compile_fds(descriptor_set)?;

@@ -2,7 +2,7 @@
 //! sealed frontier reports and either transfers to a strictly better reporter
 //! or drains and designates itself at its head, at the epoch base plus the
 //! term of the designation's own log id.
-// req: CPC-004, CPC-006
+// req: CPC-004, CPC-006, CPC-028
 
 mod control_net;
 
@@ -13,8 +13,9 @@ use control_net::{BASE, Net, Node, config, eventually, form_group_with, init};
 use riffdb_replication::rpc::{ControlFrontierPosition, ControlFrontierSource};
 use riffdb_replication::{ControlDesignee, ControlPlane};
 use riffdb_storage_api::control_store::{
-    ControlAcknowledgementModeV1, ControlDesignationKindV1, ControlReplicationPolicyV1,
-    ControlReportDigestInputV1, control_reports_digest_v1,
+    ControlAcknowledgementModeV1, ControlDesignatePrimaryV1, ControlDesignationKindV1,
+    ControlNodeIdV1, ControlReplicationPolicyV1, ControlReportDigestInputV1,
+    control_reports_digest_v1,
 };
 use tokio::sync::{Semaphore, mpsc};
 
@@ -25,6 +26,12 @@ use tokio::sync::{Semaphore, mpsc};
 struct DataPlane {
     head: Mutex<Option<ControlFrontierPosition>>,
     hold: Mutex<Option<(Arc<Semaphore>, mpsc::UnboundedSender<()>)>>,
+    promoted: Mutex<
+        Vec<(
+            ControlDesignatePrimaryV1,
+            BTreeMap<ControlNodeIdV1, ControlReportDigestInputV1>,
+        )>,
+    >,
 }
 
 impl DataPlane {
@@ -85,6 +92,19 @@ impl ControlDesignee for DataPlane {
         _: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
         // The double has no store: its lineage is the designated one.
+        Box::pin(async { true })
+    }
+
+    fn promote(
+        &self,
+        _: riffdb_storage_api::control_store::ControlClusterIdV1,
+        designation: ControlDesignatePrimaryV1,
+        reports: BTreeMap<ControlNodeIdV1, ControlReportDigestInputV1>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        self.promoted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((designation, reports));
         Box::pin(async { true })
     }
 }
@@ -191,6 +211,22 @@ async fn two_survivors_designate_the_holder_of_every_quorum_acknowledged_commit(
         })
         .collect::<BTreeMap<_, _>>();
     assert_eq!(designation.reports_digest, control_reports_digest_v1(&used));
+    // ADR-0405 decision 5: the designee's driver hands its applied Fork and
+    // exactly the reports it ranked to its own promotion, once.
+    assert_eq!(
+        *data[1]
+            .promoted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        vec![(designation, used)]
+    );
+    assert!(
+        data[2]
+            .promoted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    );
     assert!(
         nodes[2].check().is_err(),
         "the stale-lineage voter never admits"

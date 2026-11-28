@@ -71,7 +71,8 @@ fn daemon_does_not_resume_old_applier_over_an_unfinished_promotion_attempt() {
             .attempt()
             .selection()
             .unwrap()
-            .source_history().lineage(),
+            .source_history()
+            .lineage(),
     );
     drop(owner);
     let path = scope.path().join("candidate/follower.redb");
@@ -124,7 +125,8 @@ fn daemon_does_not_resume_old_applier_after_a_selected_attempt_fails_or_is_denie
                     .attempt()
                     .selection()
                     .unwrap()
-                    .source_history().lineage(),
+                    .source_history()
+                    .lineage(),
             );
             drop(owner);
             let path = scope.path().join("candidate/follower.redb");
@@ -149,7 +151,8 @@ fn daemon_refuses_foreign_follower_configuration_before_reconciling_cutover() {
             .attempt()
             .selection()
             .unwrap()
-            .source_history().lineage(),
+            .source_history()
+            .lineage(),
     );
     source.hold = ReplicationSourceHoldIdV1::new([0x74; 16]).unwrap();
     drop(owner);
@@ -179,7 +182,8 @@ fn daemon_refuses_committed_promotion_when_external_attempt_is_missing() {
             .attempt()
             .selection()
             .unwrap()
-            .source_history().lineage(),
+            .source_history()
+            .lineage(),
     );
     drop(owner);
     std::fs::remove_file(

@@ -54,10 +54,48 @@ impl FollowerPromotionCoordinatorPort for PromotionController {
     }
 }
 
+impl PromotionController {
+    /// Submits a control-plane designation promotion (ADR-0405 decision 5).
+    /// The owner admits one promotion at a time; a busy or stopped owner
+    /// refuses, and the control plane gives its term up.
+    pub(crate) fn submit_designation(
+        &self,
+        designated: DesignatedPromotion,
+    ) -> Result<tokio::sync::oneshot::Receiver<bool>, PortAdmissionError> {
+        let permit = self.sender.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => PortAdmissionError::Unavailable,
+            mpsc::error::TrySendError::Closed(_) => PortAdmissionError::Stopped,
+        })?;
+        let (completion, receiver) = tokio::sync::oneshot::channel();
+        permit.send(PromotionTrigger::Designated {
+            designated: Box::new(designated),
+            completion,
+        });
+        Ok(receiver)
+    }
+}
+
+/// This node's own applied latest `Fork` and every frontier report its
+/// ranking used, held by the control plane for the term (ADR-0405).
+pub(crate) struct DesignatedPromotion {
+    pub(crate) cluster_id: riffdb_storage_api::control_store::ControlClusterIdV1,
+    pub(crate) designation: riffdb_storage_api::control_store::ControlDesignatePrimaryV1,
+    pub(crate) reports: std::collections::BTreeMap<
+        riffdb_storage_api::control_store::ControlNodeIdV1,
+        riffdb_storage_api::control_store::ControlReportDigestInputV1,
+    >,
+}
+
 pub(crate) enum PromotionTrigger {
     Explicit {
         submission: Box<FollowerPromotionSubmission>,
         completion: Completion,
+    },
+    /// A control-plane designation promotion; it completes with whether the
+    /// cutover committed and the primary graph was installed.
+    Designated {
+        designated: Box<DesignatedPromotion>,
+        completion: tokio::sync::oneshot::Sender<bool>,
     },
 }
 
@@ -103,7 +141,14 @@ impl PromotionTrigger {
         let Self::Explicit {
             submission,
             completion,
-        } = self;
+        } = self
+        else {
+            // A designation is never audited as an operator attempt. Here an
+            // operator attempt is pending, so no second attempt starts
+            // (ADR-0405 decision 6); the dropped completion answers that it
+            // did not promote, and the control plane gives its term up.
+            return Ok(None);
+        };
         let (request, request_id, principal, ingress, admission) = submission.into_parts();
         let admission = if retry.is_some_and(|expected| expected != request) {
             // This host admits fresh authentication solely for the frozen

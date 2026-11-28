@@ -100,8 +100,7 @@ fn checksum_correct_promotion_catalog_identity_and_result_substitutions_refuse()
             0 => value.published_catalog_digest.clear(),
             1 => value.published_catalog_digest = AuthoritativeStateCatalogV2.digest().to_vec(),
             2 => {
-                fence_mut(&mut value).catalog_digest =
-                    AuthoritativeStateCatalogV2.digest().to_vec()
+                fence_mut(&mut value).catalog_digest = AuthoritativeStateCatalogV2.digest().to_vec()
             }
             3 => {
                 value.source_history.as_mut().unwrap().catalog_digest =

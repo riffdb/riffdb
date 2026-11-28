@@ -167,7 +167,7 @@ impl ReplicationPromotionSelectionV1 {
         let rpo = evidence.application_rpo();
         Self::from_canonical_parts(
             request,
-            ReplicationPromotionEvidenceV1::PrimaryFence(evidence),
+            ReplicationPromotionEvidenceV1::PrimaryFence(Box::new(evidence)),
             published,
             rpo,
         )
@@ -192,7 +192,7 @@ impl ReplicationPromotionSelectionV1 {
         let published = successor_lineage(lineage, evidence.epoch())?;
         Self::from_canonical_parts(
             request,
-            ReplicationPromotionEvidenceV1::Designation(evidence),
+            ReplicationPromotionEvidenceV1::Designation(Box::new(evidence)),
             published,
             0,
         )
@@ -252,23 +252,26 @@ impl ReplicationPromotionSelectionV1 {
     }
     /// The source history the promotion succeeds.
     #[must_use]
-    pub const fn source_history(&self) -> crate::ChangelogHistoryStateV3 {
+    pub fn source_history(&self) -> crate::ChangelogHistoryStateV3 {
         self.evidence.source_history()
     }
     /// True when the committed designation, not the old primary's fence
     /// record, is this selection's fence (`ADR-0405`).
     #[must_use]
     pub const fn is_designated(&self) -> bool {
-        matches!(self.evidence, ReplicationPromotionEvidenceV1::Designation(_))
+        matches!(
+            self.evidence,
+            ReplicationPromotionEvidenceV1::Designation(_)
+        )
     }
     /// Complete drained position, including history hash and both frontiers.
     #[must_use]
-    pub const fn applied(&self) -> ChangelogHistoryPointV3 {
+    pub fn applied(&self) -> ChangelogHistoryPointV3 {
         self.evidence.applied()
     }
     /// Exact application-sequence loss at fencing; BeforeFirst contributes zero.
     #[must_use]
-    pub const fn application_rpo(&self) -> u64 {
+    pub fn application_rpo(&self) -> u64 {
         self.evidence.application_rpo()
     }
     /// Same database and catalog with exact successor epoch (and incremented incarnation on failover).

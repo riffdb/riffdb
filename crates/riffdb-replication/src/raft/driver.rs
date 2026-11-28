@@ -13,7 +13,7 @@
 //! automatic failover and every epoch the Fork can discard was designated so
 //! (annex 4.8); otherwise the designation is left to an operator.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -103,6 +103,9 @@ impl Binding {
             // This term's designation is applied. Its own `Continue` steps
             // the store, once; a restart or retry finds the step it already
             // wrote (ADR-0403 decisions 3 and 5).
+            // Its own `Fork` promotes only with the reports this term ranked,
+            // held in memory by the attempt that appended it; a node that no
+            // longer holds them gives the term up (ADR-0405 decision 5).
             return match state.designation {
                 Some(designation)
                     if designation.node_id == self.me
@@ -110,6 +113,7 @@ impl Binding {
                 {
                     self.step_continued(designee, term, designation).await
                 }
+                Some(designation) if designation.node_id == self.me => Attempt::Failed,
                 _ => Attempt::Idle,
             };
         }
@@ -177,14 +181,13 @@ impl Binding {
             return Attempt::Failed;
         }
         // The digest covers exactly the reports the ranking read, in node-id
-        // order (review D5).
-        let digest = control_reports_digest_v1(
-            &ranking
-                .used
-                .iter()
-                .map(|(id, report)| (*id, digest_input(report)))
-                .collect(),
-        );
+        // order (review D5); a `Fork` designee keeps them for its promotion.
+        let used = ranking
+            .used
+            .iter()
+            .map(|(id, report)| (*id, digest_input(report)))
+            .collect::<BTreeMap<_, _>>();
+        let digest = control_reports_digest_v1(&used);
         let request = ControlDesignationRequest {
             kind,
             anchor: anchor(&drained),
@@ -204,7 +207,9 @@ impl Binding {
                 return Attempt::Idle;
             }
             match self.designate_at(term, request).await {
-                Ok(_) if kind == ControlDesignationKindV1::Fork => return Attempt::Designated,
+                Ok(_) if kind == ControlDesignationKindV1::Fork => {
+                    return self.promote_forked(designee, term, used).await;
+                }
                 Ok(_) => {
                     let Some(designation) = self.shared.state().designation else {
                         return Attempt::Failed;
@@ -249,6 +254,34 @@ impl Binding {
             tokio::time::sleep(step).await;
         }
         Attempt::Failed
+    }
+
+    /// Promotes this node on its own applied `Fork` of `term` with the
+    /// reports that term's ranking used (ADR-0405 decision 5). A promotion
+    /// that fails before its cutover gives the term up, and a later term
+    /// designates this node again by `Fork` (decision 7).
+    async fn promote_forked(
+        &self,
+        designee: &dyn ControlDesignee,
+        term: u64,
+        reports: BTreeMap<ControlNodeIdV1, ControlReportDigestInputV1>,
+    ) -> Attempt {
+        let state = self.shared.state();
+        let Some(designation) = state.designation.filter(|designation| {
+            designation.node_id == self.me
+                && designation.kind == ControlDesignationKindV1::Fork
+                && state.designation_log_id.is_some_and(|id| id.term == term)
+        }) else {
+            return Attempt::Failed;
+        };
+        if designee
+            .promote(self.cluster_id, designation, reports)
+            .await
+        {
+            Attempt::Designated
+        } else {
+            Attempt::Failed
+        }
     }
 
     /// Hands leadership on after a failed attempt, so reports are collected

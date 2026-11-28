@@ -1,0 +1,327 @@
+//! A control-plane designation promotion (ADR-0405 decisions 3 to 6).
+//!
+//! The committed `Fork` designation of this node is the fence: no record is
+//! read from the old primary and no operator capability is reauthorized. The
+//! attempt is audited under the fixed service principal
+//! `riffdb-control-plane` with the `ControlPlane` ingress, checked against
+//! the applied control state before drain and again, under the report lock,
+//! before `Selected`, and then runs the operator path's cutover.
+use super::*;
+use crate::promotion_admission::DesignatedPromotion;
+use riffdb_storage_api::{
+    AuditPrincipalV1, DesignationFenceEvidenceV1, ReplicationPromotionRequestV1 as Request,
+};
+use riffdb_types::{ActorId, ActorKind, CapabilityId, ReplicationPromotionOperationId};
+
+/// The fixed service principal of every designation promotion.
+pub(crate) const CONTROL_PLANE_PRINCIPAL: &str = "riffdb-control-plane";
+
+/// Runs one designation promotion and completes `completion` with whether
+/// the cutover committed and the primary graph was installed. True means a
+/// new source graph was installed; a refusal before drain leaves the
+/// follower intact.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run(
+    config: &ServerConfig,
+    started_at: riffdb_types::Timestamp,
+    database_index: usize,
+    designated: DesignatedPromotion,
+    completion: tokio::sync::oneshot::Sender<bool>,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    graphs: &mut [MultiDatabaseGraph],
+    recovery: &MaintenanceRecoveryController,
+) -> Result<bool, DaemonError> {
+    let generation = graphs
+        .get_mut(database_index)
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let database = config
+        .databases()
+        .iter()
+        .find(|db| db.alias() == &generation.alias)
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let Some(admitted) = admit(config, generation, database, designated)? else {
+        let _ = completion.send(false);
+        return Ok(false);
+    };
+    let Admitted {
+        mut attempt,
+        evidence,
+        prepared,
+    } = admitted;
+    let storage = generation
+        .maintenance
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .storage();
+    let mut frozen = None;
+    let outcome = std::panic::AssertUnwindSafe(execute(
+        config,
+        database,
+        started_at,
+        generation,
+        routes,
+        hosted_mcp,
+        hosted_http,
+        &mut attempt,
+        evidence,
+        prepared,
+        recovery,
+        &mut frozen,
+    ))
+    .catch_unwind()
+    .await
+    .unwrap_or(Err(Failure::StorageUnavailable));
+    match outcome {
+        Ok(()) => {
+            drop(frozen);
+            let _ = completion.send(true);
+            Ok(true)
+        }
+        Err(failure) => {
+            let uncertain = record_failure(&storage, &mut attempt, failure);
+            // From CutoverPending the frozen record is completed or
+            // reconciled at restart before the plane serves a report.
+            if let (Ok(true) | Err(_), Some(frozen)) = (&uncertain, frozen) {
+                frozen.keep();
+            }
+            let _ = completion.send(false);
+            uncertain?;
+            if generation.follower.is_some() {
+                Ok(false)
+            } else {
+                Err(DaemonError::MaintenanceDriver)
+            }
+        }
+    }
+}
+
+struct Admitted {
+    attempt: Receipt,
+    evidence: DesignationFenceEvidenceV1,
+    prepared: GenerationInputs,
+}
+
+/// Builds the evidence at this follower's durable head, audits the attempt
+/// and runs the first decision 3 check. `None` when no attempt starts: no
+/// follower, evidence the designation does not describe, or another attempt
+/// not yet terminal (decision 6). A failed check fails the audited attempt
+/// closed with the follower intact.
+fn admit(
+    config: &ServerConfig,
+    generation: &mut MultiDatabaseGraph,
+    database: &DatabaseConfig,
+    designated: DesignatedPromotion,
+) -> Result<Option<Admitted>, DaemonError> {
+    if generation.deprovisioned || generation.follower.is_none() {
+        return Ok(None);
+    }
+    let Some(source) = database.follower() else {
+        return Ok(None);
+    };
+    let Some(history) = crate::control_plane_host::bound_history() else {
+        return Ok(None);
+    };
+    let DesignatedPromotion {
+        cluster_id,
+        designation,
+        reports,
+    } = designated;
+    let Ok(evidence) = DesignationFenceEvidenceV1::new(
+        cluster_id,
+        designation.node_id,
+        designation.epoch,
+        source.hold,
+        reports,
+        history,
+    ) else {
+        return Ok(None);
+    };
+    let Ok(prepared) = GenerationInputs::load(config) else {
+        return Ok(None);
+    };
+    let mint = || prepared.identifiers.request_ids().next_request_id().ok();
+    let (Some(request_id), Some(operation), Some(capability)) = (mint(), mint(), mint()) else {
+        return Ok(None);
+    };
+    let Ok(operation) = ReplicationPromotionOperationId::from_bytes(operation.into_bytes()) else {
+        return Ok(None);
+    };
+    let Ok(capability) = CapabilityId::from_bytes(capability.into_bytes()) else {
+        return Ok(None);
+    };
+    let Ok(request) = Request::for_designation(operation, &evidence) else {
+        return Ok(None);
+    };
+    let Ok(now) = prepared.clocks.authorization().now() else {
+        return Ok(None);
+    };
+    let principal = AuditPrincipalV1::new(
+        ActorId::new(CONTROL_PLANE_PRINCIPAL).map_err(|_| DaemonError::MaintenanceDriver)?,
+        ActorKind::Service,
+        capability,
+        std::num::NonZeroU64::MIN,
+    );
+    let mut attempt = Receipt::attempted(request, request_id, principal, None, now);
+    let storage = generation
+        .maintenance
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .storage();
+    let mut owner_slot = storage
+        .write()
+        .map_err(|_| DaemonError::MaintenanceDriver)?;
+    let mut owner = owner_slot
+        .ordinary_mut()
+        .map_err(|_| DaemonError::MaintenanceDriver)?;
+    let inventory = owner
+        .ordinary_ref()
+        .promotion_receipts()
+        .map_err(DaemonError::MaintenanceStorage)?;
+    // One attempt at a time, so one designation yields at most one
+    // Promotion transaction (decision 6).
+    if inventory.receipts().iter().any(|row| !row.is_terminal()) {
+        return Ok(None);
+    }
+    owner
+        .persist_promotion_receipt(&attempt)
+        .map_err(DaemonError::MaintenanceStorage)?;
+    let database_id = history.lineage().database_id();
+    if crate::control_plane_host::verify_designation(&evidence, database_id).is_err() {
+        attempt
+            .advance(Step::FailedClosed(Failure::FenceInvalid))
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        owner
+            .persist_promotion_receipt(&attempt)
+            .map_err(DaemonError::MaintenanceStorage)?;
+        return Ok(None);
+    }
+    Ok(Some(Admitted {
+        attempt,
+        evidence,
+        prepared,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    started_at: riffdb_types::Timestamp,
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    attempt: &mut Receipt,
+    evidence: DesignationFenceEvidenceV1,
+    prepared: GenerationInputs,
+    recovery: &MaintenanceRecoveryController,
+    frozen: &mut Option<crate::control_plane_host::FrozenReports>,
+) -> Result<(), Failure> {
+    let maintenance = generation
+        .maintenance
+        .as_ref()
+        .ok_or(Failure::StorageUnavailable)?
+        .clone();
+    let owner = maintenance.storage();
+    take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
+    let path = database.database_path().to_path_buf();
+    let inputs = prepared.startup_inputs.clone();
+    let (history, state) = tokio::task::spawn_blocking(move || {
+        let checked = crate::startup::open_redb_follower_startup(&path, inputs)
+            .map_err(|_| Failure::ValidationFailed)?;
+        let (history, state, snapshot) = checked
+            .applier
+            .capture_read_progress_snapshot()
+            .map_err(|_| Failure::StorageUnavailable)?;
+        drop(snapshot);
+        checked.applier.close().map_err(|_| Failure::DrainFailed)?;
+        Ok::<_, Failure>((history, state))
+    })
+    .await
+    .map_err(|_| Failure::StorageUnavailable)??;
+    // The drained store's tail must still be the designation's anchor.
+    if history.lineage() != evidence.source_history().lineage()
+        || history.tail() != evidence.applied()
+    {
+        return Err(Failure::FenceInvalid);
+    }
+    let database_id = history.lineage().database_id();
+    *frozen = Some(
+        crate::control_plane_host::freeze_for_designation(&evidence, database_id)
+            .map_err(|_| Failure::FenceInvalid)?,
+    );
+    let selection = Selection::new_designated(attempt.request(), state, evidence)
+        .map_err(|_| Failure::FenceInvalid)?;
+    let timestamp = prepared
+        .clocks
+        .authorization()
+        .now()
+        .map_err(|_| Failure::StorageUnavailable)?;
+    cut_over(
+        config,
+        database,
+        started_at,
+        generation,
+        routes,
+        hosted_mcp,
+        hosted_http,
+        attempt,
+        selection,
+        timestamp,
+        ServiceIngressKindV1::ControlPlane,
+        recovery,
+        prepared,
+        maintenance,
+    )
+    .await
+    .map(drop)
+}
+
+/// Persists the failure step, never over a later phase, and returns
+/// whether the outcome is uncertain (the attempt reached `CutoverPending`).
+fn record_failure(
+    storage: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    attempt: &mut Receipt,
+    failure: Failure,
+) -> Result<bool, DaemonError> {
+    let mut owner_slot = storage
+        .write()
+        .map_err(|_| DaemonError::MaintenanceDriver)?;
+    let mut owner = owner_slot
+        .ordinary_mut()
+        .map_err(|_| DaemonError::MaintenanceDriver)?;
+    let inventory = owner
+        .ordinary_ref()
+        .promotion_receipts()
+        .map_err(DaemonError::MaintenanceStorage)?;
+    *attempt = inventory
+        .receipts()
+        .iter()
+        .find(|r| r.request_id() == attempt.request_id())
+        .cloned()
+        .ok_or(DaemonError::MaintenanceDriver)?;
+    let uncertain = matches!(
+        attempt.phase(),
+        Phase::CutoverPending | Phase::CutoverCommitted | Phase::Validated | Phase::Succeeded
+    );
+    if !attempt.is_terminal() {
+        let step = if uncertain {
+            Step::Uncertain(if failure == Failure::ValidationFailed {
+                failure
+            } else {
+                Failure::StorageUnavailable
+            })
+        } else {
+            Step::FailedClosed(failure)
+        };
+        attempt
+            .advance(step)
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+        owner
+            .persist_promotion_receipt(attempt)
+            .map_err(DaemonError::MaintenanceStorage)?;
+    }
+    Ok(uncertain)
+}

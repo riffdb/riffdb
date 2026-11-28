@@ -67,7 +67,7 @@ fn promotion_wire(
     let fence_evidence = match selection.evidence() {
         Evidence::PrimaryFence(fenced) => {
             catalog_fencing_require_v3(fenced.fence().lineage())?;
-            FenceEvidence::Fence(catalog_fencing_v2_to_wire(fenced.fence()))
+            FenceEvidence::Fence(Box::new(catalog_fencing_v2_to_wire(fenced.fence())))
         }
         // ADR-0405 decision 10: a designation fence never carries field 17.
         Evidence::Designation(designated) => {
@@ -219,7 +219,7 @@ pub fn decode_promotion_administration_v2(
                 .map_err(|_| DurableCodecError::corrupt())?;
         let (evidence, request) = match require(value.fence_evidence)? {
             FenceEvidence::Fence(fence) => {
-                let fence = catalog_fencing_v2_from_wire(fence)?;
+                let fence = catalog_fencing_v2_from_wire(*fence)?;
                 let evidence =
                     PrimaryFenceSourceEvidenceV1::new(fence.clone(), applied, source_history)
                         .map_err(|_| DurableCodecError::corrupt())?;
@@ -232,7 +232,7 @@ pub fn decode_promotion_administration_v2(
                     fence.generation(),
                     lossless_switchover,
                 );
-                (Evidence::PrimaryFence(evidence), request)
+                (Evidence::PrimaryFence(Box::new(evidence)), request)
             }
             FenceEvidence::DesignationFence(designated) => {
                 // Field 17 is refused beside field 18 (ADR-0405 decision 10).
@@ -247,7 +247,7 @@ pub fn decode_promotion_administration_v2(
                 }
                 let request = Request::for_designation(operation_id, &evidence)
                     .map_err(|_| DurableCodecError::corrupt())?;
-                (Evidence::Designation(evidence), request)
+                (Evidence::Designation(Box::new(evidence)), request)
             }
         };
         let source = evidence.source_history().lineage();

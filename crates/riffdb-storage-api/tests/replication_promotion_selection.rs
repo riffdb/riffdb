@@ -107,7 +107,8 @@ fn promotion_selection_derives_successors_and_exact_application_rpo() {
             AuthoritativeStateCatalogV2.digest()
         );
         assert_eq!(
-            Selection::from_canonical_parts(request, fenced(evidence), lineage, head - applied).unwrap(),
+            Selection::from_canonical_parts(request, fenced(evidence), lineage, head - applied)
+                .unwrap(),
             selected
         );
     }
@@ -286,10 +287,15 @@ fn promotion_stored_selection_rejects_chosen_counters_catalog_and_rpo() {
         )
         .unwrap(),
     ] {
-        assert!(Selection::from_canonical_parts(request, fenced(evidence.clone()), changed, 8).is_err());
+        assert!(
+            Selection::from_canonical_parts(request, fenced(evidence.clone()), changed, 8).is_err()
+        );
     }
     for rpo in [0, 1, 7, 9, u64::MAX] {
-        assert!(Selection::from_canonical_parts(request, fenced(evidence.clone()), correct, rpo).is_err());
+        assert!(
+            Selection::from_canonical_parts(request, fenced(evidence.clone()), correct, rpo)
+                .is_err()
+        );
     }
     assert_eq!(
         format!("{request:?}"),
@@ -361,5 +367,5 @@ mod receipt;
 mod cutover;
 
 fn fenced(evidence: Evidence) -> riffdb_storage_api::ReplicationPromotionEvidenceV1 {
-    riffdb_storage_api::ReplicationPromotionEvidenceV1::PrimaryFence(evidence)
+    riffdb_storage_api::ReplicationPromotionEvidenceV1::PrimaryFence(Box::new(evidence))
 }

@@ -15,6 +15,9 @@ use riffdb_storage_api::{
 };
 use riffdb_types::ServiceIngressKindV1;
 
+#[path = "daemon_promotion_designated.rs"]
+mod designated;
+
 /// True means a new source graph was installed. A pre-drain refusal leaves the
 /// existing follower intact; a failure after drain requires quarantine.
 #[allow(clippy::too_many_arguments)]
@@ -29,6 +32,27 @@ pub(super) async fn run(
     graphs: &mut [MultiDatabaseGraph],
     recovery: &MaintenanceRecoveryController,
 ) -> Result<bool, DaemonError> {
+    let trigger = match trigger {
+        PromotionTrigger::Designated {
+            designated,
+            completion,
+        } => {
+            return designated::run(
+                config,
+                started_at,
+                database_index,
+                *designated,
+                completion,
+                routes,
+                hosted_mcp,
+                hosted_http,
+                graphs,
+                recovery,
+            )
+            .await;
+        }
+        explicit => explicit,
+    };
     let generation = graphs
         .get_mut(database_index)
         .ok_or(DaemonError::MaintenanceDriver)?;
@@ -290,41 +314,7 @@ async fn execute(
     if frozen.is_none() {
         designated_epoch(initial.fence().lineage().leadership_epoch())?;
     }
-    phase(&owner, attempt, Phase::Draining)?;
-    generation.generation = generation
-        .generation
-        .checked_add(1)
-        .ok_or(Failure::CounterExhausted)?;
-    generation.lifecycle.stop();
-    let (initializing, _activator, issuer) = RiffDbService::begin_initialization();
-    let offline = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
-        initializing,
-        issuer,
-        RuntimeRoutingState::new(),
-        generation.maintenance_lifecycle.clone(),
-    ));
-    routes
-        .replace(&generation.alias, offline.clone())
-        .map_err(|_| Failure::DrainFailed)?;
-    generation.lifecycle = offline;
-    if let Some(hosted) = hosted_mcp {
-        hosted
-            .suspend(&generation.alias)
-            .map_err(|_| Failure::DrainFailed)?;
-    }
-    if let Some(hosted) = hosted_http {
-        hosted
-            .suspend(&generation.alias)
-            .map_err(|_| Failure::DrainFailed)?;
-    }
-    generation
-        .follower
-        .take()
-        .ok_or(Failure::DrainFailed)?
-        .shutdown()
-        .await
-        .map_err(|_| Failure::DrainFailed)?;
-    phase(&owner, attempt, Phase::Offline)?;
+    take_offline(generation, routes, hosted_mcp, hosted_http, &owner, attempt).await?;
     let path = database.database_path().to_path_buf();
     let inputs = prepared.startup_inputs.clone();
     let capability = authorization.principal().capability_id();
@@ -358,7 +348,10 @@ async fn execute(
     }
     let selection = match frozen {
         Some(selected) => {
-            if selected.applied() != applied || selected.evidence().primary_fence().map(|f| f.fence()) != Some(final_proof.fence()) {
+            if selected.applied() != applied
+                || selected.evidence().primary_fence().map(|f| f.fence())
+                    != Some(final_proof.fence())
+            {
                 return Err(Failure::FenceInvalid);
             }
             // Later administration (including stream audit) may advance the
@@ -401,6 +394,102 @@ async fn execute(
             .into_parts();
         timestamp
     };
+    let record = cut_over(
+        config,
+        database,
+        started_at,
+        generation,
+        routes,
+        hosted_mcp,
+        hosted_http,
+        attempt,
+        selection,
+        timestamp,
+        ingress,
+        recovery,
+        prepared,
+        maintenance,
+    )
+    .await?;
+    let mut result = PromoteFollowerResult::from_committed_record(&record, false)
+        .ok_or(Failure::FenceInvalid)?;
+    if record.attempt().request().lossless_switchover() {
+        let (_, receipt_bytes) =
+            riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record)
+                .map_err(|_| Failure::FenceInvalid)?;
+        result = result.with_handoff_promotion_receipt(receipt_bytes);
+    }
+    Ok(result)
+}
+
+/// Drains the follower: `Draining`, the offline route, the receiver
+/// stopped, `Offline`. A failure from here leaves the follower offline.
+async fn take_offline(
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    owner: &crate::maintenance_adapter::SharedMaintenanceStorage,
+    attempt: &mut Receipt,
+) -> Result<(), Failure> {
+    phase(owner, attempt, Phase::Draining)?;
+    generation.generation = generation
+        .generation
+        .checked_add(1)
+        .ok_or(Failure::CounterExhausted)?;
+    generation.lifecycle.stop();
+    let (initializing, _activator, issuer) = RiffDbService::begin_initialization();
+    let offline = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        initializing,
+        issuer,
+        RuntimeRoutingState::new(),
+        generation.maintenance_lifecycle.clone(),
+    ));
+    routes
+        .replace(&generation.alias, offline.clone())
+        .map_err(|_| Failure::DrainFailed)?;
+    generation.lifecycle = offline;
+    if let Some(hosted) = hosted_mcp {
+        hosted
+            .suspend(&generation.alias)
+            .map_err(|_| Failure::DrainFailed)?;
+    }
+    if let Some(hosted) = hosted_http {
+        hosted
+            .suspend(&generation.alias)
+            .map_err(|_| Failure::DrainFailed)?;
+    }
+    generation
+        .follower
+        .take()
+        .ok_or(Failure::DrainFailed)?
+        .shutdown()
+        .await
+        .map_err(|_| Failure::DrainFailed)?;
+    phase(owner, attempt, Phase::Offline)?;
+    Ok(())
+}
+
+/// Freezes `selection`, then `CutoverPending`, the cutover, primary
+/// startup and the primary graph; returns the committed record.
+#[allow(clippy::too_many_arguments)]
+async fn cut_over(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    started_at: riffdb_types::Timestamp,
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+    attempt: &mut Receipt,
+    selection: Selection,
+    timestamp: riffdb_types::Timestamp,
+    ingress: ServiceIngressKindV1,
+    recovery: &MaintenanceRecoveryController,
+    prepared: GenerationInputs,
+    maintenance: MaintenanceController,
+) -> Result<riffdb_storage_api::StoredPromotionAdministrationV1, Failure> {
+    let owner = maintenance.storage();
     attempt
         .record_selection(selection)
         .map_err(|_| Failure::FenceInvalid)?;
@@ -422,19 +511,13 @@ async fn execute(
         .ordinary_ref()
         .promotion_record(attempt.clone(), timestamp, ingress)
         .map_err(|error| promotion_record_failure(&error))?;
-    let mut result = PromoteFollowerResult::from_committed_record(&record, false)
-        .ok_or(Failure::FenceInvalid)?;
-    if record.attempt().request().lossless_switchover() {
-        let (_, receipt_bytes) =
-            riffdb_storage_redb::encode_committed_promotion_anchor_receipt(&record)
-                .map_err(|_| Failure::FenceInvalid)?;
-        result = result.with_handoff_promotion_receipt(receipt_bytes);
-    }
     let published_lineage = record
         .attempt()
         .selection()
         .ok_or(Failure::FenceInvalid)?
         .published_lineage();
+    let committed = record.clone();
+    let owner = maintenance.storage();
     let inputs = prepared.startup_inputs.clone();
     let profile = config.redb_commit_profile();
     let startup = tokio::task::spawn_blocking(move || {
@@ -556,7 +639,7 @@ async fn execute(
     routes
         .replace(&generation.alias, generation.grpc_route())
         .map_err(|_| Failure::ValidationFailed)?;
-    Ok(result)
+    Ok(committed)
 }
 
 fn lossless_fence_applied(evidence: &riffdb_storage_api::PrimaryFenceSourceEvidenceV1) -> bool {
@@ -636,6 +719,21 @@ pub(crate) fn operator_promotion_admitted(
     Ok(())
 }
 
+/// The epoch this promotion publishes: the designated one under a control
+/// plane, never a derived successor (ADR-0403 decision 8). A node the applied
+/// designation does not name has no authority to choose one; a designation not
+/// above the source's epoch is stale evidence.
+pub(crate) fn designated_epoch(
+    source: riffdb_types::LeadershipEpochV1,
+) -> Result<riffdb_types::LeadershipEpochV1, Failure> {
+    crate::control_plane_host::promotion_epoch(source).map_err(|refusal| match refusal {
+        crate::control_plane_host::PromotionEpochRefusal::NotDesignated => {
+            Failure::AuthorizationDenied
+        }
+        crate::control_plane_host::PromotionEpochRefusal::NotAbove => Failure::FenceInvalid,
+    })
+}
+
 #[cfg(test)]
 mod operator_promotion_tests {
     // req: CPC-028
@@ -654,19 +752,4 @@ mod operator_promotion_tests {
         assert_eq!(operator_promotion_admitted(false, false), Ok(()));
         assert_eq!(operator_promotion_admitted(false, true), Ok(()));
     }
-}
-
-/// The epoch this promotion publishes: the designated one under a control
-/// plane, never a derived successor (ADR-0403 decision 8). A node the applied
-/// designation does not name has no authority to choose one; a designation not
-/// above the source's epoch is stale evidence.
-pub(crate) fn designated_epoch(
-    source: riffdb_types::LeadershipEpochV1,
-) -> Result<riffdb_types::LeadershipEpochV1, Failure> {
-    crate::control_plane_host::promotion_epoch(source).map_err(|refusal| match refusal {
-        crate::control_plane_host::PromotionEpochRefusal::NotDesignated => {
-            Failure::AuthorizationDenied
-        }
-        crate::control_plane_host::PromotionEpochRefusal::NotAbove => Failure::FenceInvalid,
-    })
 }

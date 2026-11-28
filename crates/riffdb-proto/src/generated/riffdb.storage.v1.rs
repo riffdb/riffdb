@@ -4233,7 +4233,7 @@ pub mod stored_promotion_administration_v2 {
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum FenceEvidence {
         #[prost(message, tag = "8")]
-        Fence(super::StoredPrimaryFenceAdministrationV2),
+        Fence(::prost::alloc::boxed::Box<super::StoredPrimaryFenceAdministrationV2>),
         #[prost(message, tag = "18")]
         DesignationFence(DesignationFence),
     }

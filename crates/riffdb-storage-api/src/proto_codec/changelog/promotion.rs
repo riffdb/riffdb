@@ -121,14 +121,13 @@ pub fn decode_promotion_administration_v1(
             source.catalog_digest(),
         )
         .map_err(|_| DurableCodecError::corrupt())?;
-        let selection =
-            Selection::from_canonical_parts(
-                request,
-                crate::ReplicationPromotionEvidenceV1::PrimaryFence(evidence),
-                published,
-                v.application_rpo,
-            )
-                .map_err(|_| DurableCodecError::corrupt())?;
+        let selection = Selection::from_canonical_parts(
+            request,
+            crate::ReplicationPromotionEvidenceV1::PrimaryFence(Box::new(evidence)),
+            published,
+            v.application_rpo,
+        )
+        .map_err(|_| DurableCodecError::corrupt())?;
         let attempt = Receipt::from_canonical_parts(
             request,
             RequestId::from_bytes(fixed(v.request_id)?)

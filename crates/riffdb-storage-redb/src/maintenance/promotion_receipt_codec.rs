@@ -1,10 +1,13 @@
 //! Distinct external replication_promotion_receipt/v1. Never a restore receipt
 //! or peer proof. Existing embedded fence-record bytes retain their own codec.
 use super::*;
+use riffdb_storage_api::control_store::{
+    ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1, MAX_CONTROL_MEMBERS_V1,
+};
 use riffdb_storage_api::{
     AuditPrincipalV1, ChangelogHistoryPointV3 as Point, ChangelogLineageV3 as Lineage,
-    ChangelogTransactionSequence as Sequence, MAX_REPLICATION_PROMOTION_STEPS_V1,
-    DesignationFenceEvidenceV1, PrimaryFenceSourceEvidenceV1,
+    ChangelogTransactionSequence as Sequence, DesignationFenceEvidenceV1,
+    MAX_REPLICATION_PROMOTION_STEPS_V1, PrimaryFenceSourceEvidenceV1,
     ReplicationPromotionEvidenceV1 as Evidence, ReplicationPromotionFailureV1 as Failure,
     ReplicationPromotionPhaseV1 as Phase, ReplicationPromotionReceiptV1 as Receipt,
     ReplicationPromotionRequestV1 as Request, ReplicationPromotionSelectionV1 as Selection,
@@ -13,9 +16,6 @@ use riffdb_storage_api::{
 use riffdb_types::{
     AdministrationSequence, DualFrontier, LeadershipEpochV1, ReplicationFenceOperationId,
     ReplicationFollowerAuditTargetV1, ReplicationPromotionOperationId, ReplicationSourceHoldIdV1,
-};
-use riffdb_storage_api::control_store::{
-    ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1, MAX_CONTROL_MEMBERS_V1,
 };
 use std::num::NonZeroU64;
 
@@ -33,9 +33,7 @@ pub(in crate::maintenance) fn encode_promotion_receipt(
     let mut out = Encoder::new_with_limit(MAX_PROMOTION_RECEIPT_BYTES - SHA256_BYTES);
     out.bytes(MAGIC)?;
     let request = receipt.request();
-    let designated = receipt
-        .selection()
-        .is_some_and(Selection::is_designated);
+    let designated = receipt.selection().is_some_and(Selection::is_designated);
     out.u32(if designated {
         VERSION_DESIGNATION
     } else if request.lossless_switchover() {
@@ -187,7 +185,7 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
             Some(
                 Selection::from_canonical_parts(
                     request,
-                    Evidence::PrimaryFence(evidence),
+                    Evidence::PrimaryFence(Box::new(evidence)),
                     lineage,
                     input.u64()?,
                 )
@@ -324,7 +322,7 @@ fn decode_designated_selection(
     .map_err(value_error)?;
     Selection::from_canonical_parts(
         request,
-        Evidence::Designation(evidence),
+        Evidence::Designation(Box::new(evidence)),
         published,
         input.u64()?,
     )

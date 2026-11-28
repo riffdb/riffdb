@@ -309,7 +309,11 @@ fn designated_receipt(reports: usize) -> Receipt {
         leadership_epoch: 7,
         transaction_sequence: if behind { 9 } else { 10 },
         history_incarnation: 2,
-        history_hash: if behind { [0x77; 32] } else { tail.history_hash() },
+        history_hash: if behind {
+            [0x77; 32]
+        } else {
+            tail.history_hash()
+        },
         prepared_cutover: behind.then_some((1, [0xc0; 32])),
     };
     let reports = (1..=reports as u64)

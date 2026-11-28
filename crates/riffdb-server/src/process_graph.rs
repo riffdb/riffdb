@@ -1253,6 +1253,7 @@ impl ProductionGraphBuilder {
                     .map(|progress| progress.history())
             }),
             control_stepper,
+            None,
         );
         let lifecycle_for_hosted: Arc<dyn riffdb_api_grpc::GrpcLifecycleRoute> = lifecycle.clone();
         let hosted_service: Arc<dyn ApplicationService> =
