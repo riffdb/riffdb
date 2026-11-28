@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from .ticketdesk_lifecycle_provider_budget import ProviderBudgetError, ProviderLog
+from .ticketdesk_lifecycle_evidence import evidence_line
 
 PREFIX = b"riffdb-retention-source-bytes-v1\t"
 PREFIX_V2 = b"riffdb-retention-source-bytes-v2\t"
@@ -29,6 +30,7 @@ def require(condition, code):
 
 
 def parse_sample(encoded):
+    encoded = evidence_line(encoded)
     require(type(encoded) is bytes, "source_bytes_shape")
     if not encoded.startswith(FAMILY):
         return None
@@ -64,6 +66,7 @@ FIELDS_V2 = FIELDS | {"reused_rows", "checked_rows", "subtracted_rows",
 
 def parse_sample_v2(encoded):
     """V2 counts actual new scans separately from qualified reuse and cuts."""
+    encoded = evidence_line(encoded)
     require(type(encoded) is bytes and encoded.startswith(PREFIX_V2)
             and len(encoded) <= MAX_LINE_BYTES and encoded.endswith(b"\n"),
             "source_bytes_shape")
@@ -99,6 +102,7 @@ def parse_sample_v2(encoded):
 
 
 def parse_native_sample(encoded):
+    encoded = evidence_line(encoded)
     # The legacy V1 reader remains closed; native collection dispatches explicitly.
     if type(encoded) is bytes and encoded.startswith(PREFIX_V2):
         return parse_sample_v2(encoded)
@@ -125,6 +129,7 @@ class SourceBytesSamples:
 
     def observe(self, encoded, elapsed_ns):
         require(type(elapsed_ns) is int and 0 <= elapsed_ns <= MAX_U64, "source_bytes_clock")
+        encoded = evidence_line(encoded)
         version = 2 if type(encoded) is bytes and encoded.startswith(PREFIX_V2) else 1
         value = parse_native_sample(encoded)
         if value is None or elapsed_ns >= self.duration_ns:

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 
 from .ticketdesk_lifecycle_provider_budget import ProviderBudgetError, ProviderLog
+from .ticketdesk_lifecycle_evidence import evidence_line
 
 PREFIX = b"riffdb-retention-physical-bytes-v1\t"
 FAMILY = b"riffdb-retention-physical-bytes-"
@@ -30,6 +31,7 @@ def require(condition, code):
 
 
 def parse_sample(encoded):
+    encoded = evidence_line(encoded)
     require(type(encoded) is bytes, "physical_bytes_shape")
     if not encoded.startswith(FAMILY):
         return None

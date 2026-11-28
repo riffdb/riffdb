@@ -445,6 +445,15 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         &["1c704a4753670482e5fab00006044aae9fb82262ca1433f299a929a7a554e0e2"],
     ),
     (
+        // WP-1000 (ADR-0407): one empty durable commit on an initialized
+        // test store, proving a full evidence outlet never blocks a writer.
+        // It opens no table and writes no Source row.
+        "evidence_outlet_tests.rs",
+        "a_saturated_outlet_drops_and_counts_without_blocking_a_commit",
+        1,
+        &["0a030fd833d51dc25b973d5710f689cbcfe55df2f016f292328132b9ee4d3725"],
+    ),
+    (
         "extent_reclamation.rs",
         "extent_reader_tracking_is_bounded_and_releases_dropped_roots",
         1,
@@ -737,9 +746,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed again for WP-978: the legacy-fixture initializer and its
         // unused imports are gone; no table recipe changed. Renewed on the
         // rebase over main's store.rs changes and the WP-978 comment
-        // corrections; no table recipe changed.
+        // corrections; no table recipe changed. Renewed for WP-1000
+        // (ADR-0407): the legacy-journal refusal replaces a print and a path,
+        // and `SharedRedb` gains the evidence outlet and its drain accessor;
+        // no table recipe changed.
         "store.rs",
-        "2c0daba1be597ff77b88c028848309384901af97317bf8e93f41f87d4f6119e2",
+        "f3be9e0d734cabffc87aaa5e53710bfe863d10808611233d67702ebc156581f9",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

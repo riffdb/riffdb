@@ -504,7 +504,7 @@ fn logical_bytes_capture_rate_and_refusal_never_preserve_a_partial_measurement()
     observer.probe = Some(Probe::capture(&ports, NonZeroU64::MIN, now).unwrap());
     observer.advance(&ports, now).unwrap();
     assert!(!observer.probe.as_ref().unwrap().completed);
-    observer.report_refusal(&storage_error(StorageErrorKind::LimitExceeded));
+    observer.report_refusal(&ports, &storage_error(StorageErrorKind::LimitExceeded));
     assert!(observer.probe.is_none());
     assert_eq!(observer.next_capture, Some(next_capture));
 }

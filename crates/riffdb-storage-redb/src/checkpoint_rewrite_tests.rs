@@ -8,6 +8,7 @@ fn backend_read_probe_counts_requests_without_changing_bytes_or_errors() {
     let backend = CheckpointRewriteBackend::with_read_probe(
         Memory::new(vec![7; 8]),
         Arc::new(CheckpointRewrite::default()),
+        Arc::default(),
         true,
     );
     let mut bytes = [0; 4];
@@ -37,6 +38,7 @@ fn backend_read_probe_concurrent_requests_and_disabled_mode_are_exact() {
     let backend = Arc::new(CheckpointRewriteBackend::with_read_probe(
         Memory::new(vec![9; 8]),
         Arc::new(CheckpointRewrite::default()),
+        Arc::default(),
         true,
     ));
     let barrier = Arc::new(std::sync::Barrier::new(3));
@@ -68,6 +70,7 @@ fn backend_read_probe_concurrent_requests_and_disabled_mode_are_exact() {
     let disabled = CheckpointRewriteBackend::with_read_probe(
         Memory::new(vec![9; 8]),
         Arc::new(CheckpointRewrite::default()),
+        Arc::default(),
         false,
     );
     let mut bytes = [0; 4];
@@ -150,7 +153,8 @@ impl StorageBackend for Memory {
 fn identical_checkpoint_bytes_omit_only_the_write_and_keep_every_sync() {
     let state = Arc::new(CheckpointRewrite::default());
     let data = vec![0x62; 8192];
-    let backend = CheckpointRewriteBackend::new(Memory::new(data.clone()), state.clone());
+    let backend =
+        CheckpointRewriteBackend::new(Memory::new(data.clone()), state.clone(), Arc::default());
     let scope = state.enter().unwrap();
     backend.write(0, &data).unwrap();
     backend.sync_data().unwrap();
@@ -172,7 +176,8 @@ fn identical_checkpoint_bytes_omit_only_the_write_and_keep_every_sync() {
 fn changed_last_chunk_is_written_in_full_and_extensions_are_not_elided() {
     let state = Arc::new(CheckpointRewrite::default());
     let mut data = vec![0x62; 12_289];
-    let backend = CheckpointRewriteBackend::new(Memory::new(data.clone()), state.clone());
+    let backend =
+        CheckpointRewriteBackend::new(Memory::new(data.clone()), state.clone(), Arc::default());
     let _scope = state.enter().unwrap();
     data[12_288] ^= 1;
     backend.write(0, &data).unwrap();
@@ -191,7 +196,8 @@ fn changed_last_chunk_is_written_in_full_and_extensions_are_not_elided() {
 #[test]
 fn short_writes_and_reopened_scopes_keep_original_behavior() {
     let state = Arc::new(CheckpointRewrite::default());
-    let backend = CheckpointRewriteBackend::new(Memory::new(vec![0; 8192]), state.clone());
+    let backend =
+        CheckpointRewriteBackend::new(Memory::new(vec![0; 8192]), state.clone(), Arc::default());
     let scope = state.enter().unwrap();
     assert!(state.enter().is_err());
     backend.write(0, &[0; 8]).unwrap();
@@ -262,6 +268,7 @@ fn comparison_and_durability_failures_never_report_a_successful_write_or_fence()
                 fault,
             },
             state.clone(),
+            Arc::default(),
         );
         let _scope = state.enter().unwrap();
         if fault == Fault::Sync {
@@ -326,6 +333,7 @@ fn compare_and_omission_serialize_with_competing_backend_mutations() {
             pause: std::sync::atomic::AtomicBool::new(true),
         },
         state.clone(),
+        Arc::default(),
     ));
     let _scope = state.enter().unwrap();
     std::thread::scope(|threads| {

@@ -531,6 +531,9 @@ pub fn riffdbd_main() -> ExitCode {
     let mut logging = None;
     let result = run_from_process(MaintenanceRecoveryController::disabled(), &mut logging);
     if logging.is_some() {
+        // Every store is closed: emit the samples its last moments recorded
+        // (the backend read probe is recorded when the engine drops).
+        crate::storage_evidence::drain_all();
         crate::operational_logging::emit(crate::operational_logging::OperationalEvent::Lifecycle(
             if result.is_ok() {
                 crate::operational_logging::Lifecycle::Stopped
@@ -5482,6 +5485,7 @@ async fn supervise_ready_process(
         emit_diagnostic(Diagnostic::SourceTurn);
         emit_diagnostic(Diagnostic::SourceReclamation);
         emit_diagnostic(Diagnostic::DurableFlushGroups);
+        crate::storage_evidence::drain_all();
         crate::shutdown_census::mark_graph_receipt();
         let read_stages_line = riffdb_observability::format_read_stages_v1_line(&read_stages);
         let _ = writeln!(stdout, "{read_stages_line}");

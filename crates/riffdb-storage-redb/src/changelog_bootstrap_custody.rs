@@ -64,9 +64,14 @@ impl ReplicationSourceControl {
             Ok(false) => 1,
             Err(_) => 2,
         };
-        eprintln!(
-            "riffdb-bootstrap-custody-work-v1\tresult={result_class}\telapsed_us={elapsed_us}\tinitial_rows={initial_rows}\tcontinued_rows={continued_rows}"
-        );
+        self.shared
+            .evidence
+            .record(crate::StorageEvidence::BootstrapCustodyWork([
+                result_class,
+                elapsed_us,
+                initial_rows,
+                continued_rows,
+            ]));
     }
 
     pub(crate) fn bootstrap_read_active(&self) -> bool {

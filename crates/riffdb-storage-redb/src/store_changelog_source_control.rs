@@ -385,9 +385,17 @@ impl ReplicationSourceControl {
                     .saturating_sub(writer_wait_us)
                     .saturating_sub(gate_held_us)
             };
-        eprintln!(
-            "riffdb-follower-ack-work-v1\tphase={phase}\tresult={result_class}\toff_gate_us={off_gate_us}\twriter_wait_us={writer_wait_us}\tgate_held_us={gate_held_us}\tinitial_rows={initial_rows}\tcontinued_rows={continued_rows}"
-        );
+        self.shared
+            .evidence
+            .record(crate::StorageEvidence::FollowerAckWork([
+                u64::from(phase),
+                result_class,
+                off_gate_us,
+                writer_wait_us,
+                gate_held_us,
+                initial_rows,
+                continued_rows,
+            ]));
     }
 
     /// A read-only capture is independent of the mutation-proof rest clock.
@@ -591,7 +599,9 @@ impl ReplicationSourceControl {
                 .load(Ordering::Acquire),
         );
         let eligible_started = std::time::Instant::now();
-        let eligible_result = self.eligible_bytes.advance(eligible_started);
+        let eligible_result = self
+            .eligible_bytes
+            .advance(eligible_started, &self.shared.evidence);
         self.note_source_pacing_excluded_wait(eligible_started);
         if let Err(error) = eligible_result {
             self.retire_online_validation();
@@ -783,7 +793,10 @@ impl ReplicationSourceControl {
                 .source_continuation_epoch
                 .load(Ordering::Acquire),
         );
-        if let Err(error) = self.eligible_bytes.advance(std::time::Instant::now()) {
+        if let Err(error) = self
+            .eligible_bytes
+            .advance(std::time::Instant::now(), &self.shared.evidence)
+        {
             self.retire_online_validation();
             return Err(error);
         }

@@ -133,6 +133,7 @@ fn open(
                 edge,
             },
             state,
+            std::sync::Arc::default(),
         ))
         .unwrap()
 }

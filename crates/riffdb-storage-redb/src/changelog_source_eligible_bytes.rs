@@ -174,7 +174,11 @@ impl Observer {
         Ok(())
     }
 
-    pub(super) fn advance(&mut self, now: Instant) -> Result<(), StorageError> {
+    pub(super) fn advance(
+        &mut self,
+        now: Instant,
+        evidence: &crate::evidence_outlet::StorageEvidenceOutlet,
+    ) -> Result<(), StorageError> {
         if let Some(probe) = self.continued.as_mut() {
             let sample = match probe.advance(now) {
                 Ok(sample) => sample,
@@ -183,32 +187,8 @@ impl Observer {
                     return Err(error);
                 }
             };
-            if let Some(
-                [
-                    root,
-                    incarnation,
-                    first,
-                    ceiling,
-                    rows,
-                    bytes,
-                    key_bytes,
-                    age_us,
-                    collection_us,
-                    pages,
-                    reused_rows,
-                    checked_rows,
-                    subtracted_rows,
-                    publication_kind,
-                    publication_hash_a,
-                    publication_hash_b,
-                    publication_hash_c,
-                    publication_hash_d,
-                ],
-            ) = sample
-            {
-                eprintln!(
-                    "riffdb-retention-source-bytes-v2\troot={root}\tincarnation={incarnation}\tresume={first}\tceiling={ceiling}\trows={rows}\tcanonical_receipt_bytes={bytes}\tkey_bytes={key_bytes}\tcapture_age_us={age_us}\tcollection_us={collection_us}\tpages={pages}\treused_rows={reused_rows}\tchecked_rows={checked_rows}\tsubtracted_rows={subtracted_rows}\tpublication_kind={publication_kind}\tpublication_hash_a={publication_hash_a}\tpublication_hash_b={publication_hash_b}\tpublication_hash_c={publication_hash_c}\tpublication_hash_d={publication_hash_d}"
-                );
+            if let Some(sample) = sample {
+                evidence.record(crate::StorageEvidence::SourceBytesV2(sample));
             }
             return Ok(());
         }
@@ -230,21 +210,7 @@ impl Observer {
             let sample = probe
                 .sample(observed)
                 .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-            let [
-                root,
-                incarnation,
-                first,
-                ceiling,
-                rows,
-                bytes,
-                key_bytes,
-                age_us,
-                collection_us,
-                pages,
-            ] = sample;
-            eprintln!(
-                "riffdb-retention-source-bytes-v1\troot={root}\tincarnation={incarnation}\tresume={first}\tceiling={ceiling}\trows={rows}\tcanonical_receipt_bytes={bytes}\tkey_bytes={key_bytes}\tcapture_age_us={age_us}\tcollection_us={collection_us}\tpages={pages}"
-            );
+            evidence.record(crate::StorageEvidence::SourceBytesV1(sample));
         }
         Ok(())
     }

@@ -16,6 +16,7 @@ pub(super) enum EngineRepairPolicy {
 pub(crate) struct OwnedEngineOpen {
     database: Database,
     checkpoint_rewrite: Arc<crate::checkpoint_rewrite::CheckpointRewrite>,
+    evidence: Arc<crate::evidence_outlet::StorageEvidenceOutlet>,
     repair_observed: Arc<AtomicBool>,
     refuse_repair: bool,
     restore_integrity: Option<crate::maintenance::RestoreIntegrityBinding>,
@@ -61,12 +62,14 @@ impl OwnedEngineOpen {
         // wrapper: a FileBackend kill-barrier still has to observe the
         // sidecar after process death (ADR-0240 two-store crash).
         let checkpoint_rewrite = Arc::new(crate::checkpoint_rewrite::CheckpointRewrite::default());
+        let evidence = Arc::new(crate::evidence_outlet::StorageEvidenceOutlet::default());
         let source_native_file_backend = matches!(&medium, EngineMedium::File(_));
         let database = match medium {
             EngineMedium::Backend(backend) => builder.create_with_backend(
                 crate::checkpoint_rewrite::CheckpointRewriteBackend::new(
                     DynStorageBackend(backend),
                     Arc::clone(&checkpoint_rewrite),
+                    Arc::clone(&evidence),
                 ),
             ),
             EngineMedium::File(path) => {
@@ -85,6 +88,7 @@ impl OwnedEngineOpen {
                     crate::checkpoint_rewrite::CheckpointRewriteBackend::new(
                         backend,
                         Arc::clone(&checkpoint_rewrite),
+                        Arc::clone(&evidence),
                     ),
                 )
             }
@@ -96,6 +100,7 @@ impl OwnedEngineOpen {
         Ok(Self {
             database,
             checkpoint_rewrite,
+            evidence,
             repair_observed,
             refuse_repair,
             restore_integrity: None,
@@ -582,6 +587,7 @@ impl RedbStore {
         let OwnedEngineOpen {
             database,
             checkpoint_rewrite,
+            evidence,
             repair_observed,
             refuse_repair,
             restore_integrity,
@@ -671,6 +677,7 @@ impl RedbStore {
                     )?,
                 },
                 checkpoint_rewrite,
+                evidence,
                 restore_integrity,
                 source_native_file_backend,
                 outbox_stage_census: crate::outbox_stage_census::Census::default(),

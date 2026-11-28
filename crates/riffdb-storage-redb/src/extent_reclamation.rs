@@ -309,10 +309,12 @@ impl SharedRedb {
         self.after_test_commit(RedbTestOperation::RetentionExtentDirectory)?;
         observation.retired_generation = Some(generation);
         if let Some(generation) = observation.retired_generation {
-            eprintln!(
-                "riffdb-retention-extent-retired-v1\troot={version}\tgeneration={generation}\tdeleted={}\trecycled={}",
-                observation.deleted, observation.recycled
-            );
+            self.evidence.record(crate::StorageEvidence::ExtentRetired([
+                version,
+                generation,
+                observation.deleted,
+                observation.recycled,
+            ]));
         }
         Ok(observation)
     }

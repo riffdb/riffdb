@@ -48,24 +48,36 @@ pub(crate) struct CheckpointRewriteBackend<T> {
     inner: T,
     state: Arc<CheckpointRewrite>,
     read_probe: bool,
+    evidence: Arc<crate::evidence_outlet::StorageEvidenceOutlet>,
     read_calls: AtomicU64,
     read_bytes: AtomicU64,
 }
 
 impl<T> CheckpointRewriteBackend<T> {
-    pub(crate) fn new(inner: T, state: Arc<CheckpointRewrite>) -> Self {
+    pub(crate) fn new(
+        inner: T,
+        state: Arc<CheckpointRewrite>,
+        evidence: Arc<crate::evidence_outlet::StorageEvidenceOutlet>,
+    ) -> Self {
         Self::with_read_probe(
             inner,
             state,
+            evidence,
             crate::query_diagnostics::query_execute_diagnostics_enabled(),
         )
     }
 
-    fn with_read_probe(inner: T, state: Arc<CheckpointRewrite>, read_probe: bool) -> Self {
+    fn with_read_probe(
+        inner: T,
+        state: Arc<CheckpointRewrite>,
+        evidence: Arc<crate::evidence_outlet::StorageEvidenceOutlet>,
+        read_probe: bool,
+    ) -> Self {
         Self {
             inner,
             state,
             read_probe,
+            evidence,
             read_calls: AtomicU64::new(0),
             read_bytes: AtomicU64::new(0),
         }
@@ -75,11 +87,11 @@ impl<T> CheckpointRewriteBackend<T> {
 impl<T> Drop for CheckpointRewriteBackend<T> {
     fn drop(&mut self) {
         if self.read_probe {
-            eprintln!(
-                "riffdb-backend-read-probe-v1\t{}\t{}",
-                self.read_calls.load(Ordering::Relaxed),
-                self.read_bytes.load(Ordering::Relaxed)
-            );
+            self.evidence
+                .record(crate::StorageEvidence::BackendReadProbe([
+                    self.read_calls.load(Ordering::Relaxed),
+                    self.read_bytes.load(Ordering::Relaxed),
+                ]));
         }
     }
 }

@@ -488,6 +488,7 @@ impl ProductionGraphBuilder {
             .map_err(ProductionGraphBuildError::Runtime)?;
 
         let health: Arc<dyn ServiceHealthHooks> = Arc::new(runtime.clone());
+        crate::storage_evidence::register(operational_ports.storage_evidence_drain());
         let mut storage =
             crate::startup_census::timed(crate::startup_census::StartupStage::CurrentViews, || {
                 SharedRedbOperationalPorts::new(operational_ports, Some(health))

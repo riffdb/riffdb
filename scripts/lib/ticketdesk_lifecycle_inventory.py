@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import stat
 import threading
+from .ticketdesk_lifecycle_evidence import evidence_line
 
 MAX_LOG_BYTES = 16 * 1024 * 1024
 MAX_LOG_LINE_BYTES = 4096
@@ -25,6 +26,7 @@ def require(condition, code):
 
 
 def parse_retirement(encoded):
+    encoded = evidence_line(encoded)
     require(type(encoded) is bytes, "inventory_retirement")
     if not encoded.startswith(RETIREMENT_FAMILY):
         return None
@@ -65,6 +67,7 @@ def shutdown_diagnostics(path, *, with_retirements=False):
                 require(total <= MAX_LOG_BYTES and count <= MAX_LOG_LINES
                         and len(line) <= MAX_LOG_LINE_BYTES and line.endswith(b"\n"),
                         "inventory_census_bound")
+                line = evidence_line(line)
                 retired = parse_retirement(line)
                 if retired is not None:
                     require(len(retirements) < MAX_RETIREMENTS, "inventory_retirement_bound")

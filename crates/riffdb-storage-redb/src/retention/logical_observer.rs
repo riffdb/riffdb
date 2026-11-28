@@ -52,12 +52,16 @@ impl Observer {
 
     // Diagnostic failure invalidates this measurement, never changes the
     // authoritative lane's own pruning plan or admission result.
-    pub(in crate::retention) fn report_refusal(&mut self, error: &StorageError) {
+    pub(in crate::retention) fn report_refusal(
+        &mut self,
+        ports: &crate::store::RedbOperationalPorts,
+        error: &StorageError,
+    ) {
         self.probe = None;
-        eprintln!(
-            "riffdb-retention-logical-bytes-refusal-v1\tkind={:?}",
-            error.kind()
-        );
+        ports
+            .shared
+            .evidence
+            .record(crate::StorageEvidence::LogicalBytesRefusal(error.kind()));
     }
     pub(in crate::retention) fn retire(&mut self) {
         self.probe = None;
@@ -71,7 +75,7 @@ impl Observer {
         if !self.pending() {
             self.next_capture = None;
             if let Err(error) = self.tick(ports, retain) {
-                self.report_refusal(&error);
+                self.report_refusal(ports, &error);
                 return;
             }
         }
@@ -80,7 +84,7 @@ impl Observer {
                 break;
             }
             if let Err(error) = self.advance(ports, Instant::now()) {
-                self.report_refusal(&error);
+                self.report_refusal(ports, &error);
                 break;
             }
         }
@@ -131,9 +135,22 @@ impl Observer {
             let keys = probe.bytes.keys;
             let age_us = elapsed_us(probe.captured, observed);
             let pages = probe.pages;
-            eprintln!(
-                "riffdb-retention-logical-bytes-v1\troot={root}\tincarnation={incarnation}\twatermark={watermark}\thead={head}\tceiling={ceiling}\tthrough={through}\trows={rows}\tcanonical_history_value_bytes={values}\tremoved_key_bytes={keys}\tcapture_age_us={age_us}\tpages={pages}"
-            );
+            ports
+                .shared
+                .evidence
+                .record(crate::StorageEvidence::LogicalBytes([
+                    root,
+                    incarnation,
+                    watermark,
+                    head,
+                    ceiling,
+                    through,
+                    rows,
+                    values,
+                    keys,
+                    age_us,
+                    pages,
+                ]));
             self.probe = None;
         }
         Ok(())

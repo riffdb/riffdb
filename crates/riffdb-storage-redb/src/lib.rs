@@ -80,6 +80,7 @@ mod derived;
 mod durable_fixtures;
 mod engine_owner;
 mod error;
+mod evidence_outlet;
 #[cfg(feature = "test-fixtures")]
 mod fixtures;
 #[cfg(test)]
@@ -401,6 +402,9 @@ pub use consumer_ports::RedbEventConsumerPorts;
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use durable_fixtures::{MigrationDurableFixture, migration_durable_fixture_set};
+pub use evidence_outlet::{
+    STORAGE_EVIDENCE_OUTLET_CAPACITY, StorageEvidence, StorageEvidenceDrain,
+};
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use fixtures::{

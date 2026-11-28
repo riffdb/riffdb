@@ -442,6 +442,8 @@ pub(crate) struct SharedRedb {
     follower_namespace: Mutex<Option<crate::maintenance::FollowerNamespace>>,
     pub(crate) database: OwnedCapacitySharedV1<EngineOwner<Database>>,
     pub(super) checkpoint_rewrite: Arc<crate::checkpoint_rewrite::CheckpointRewrite>,
+    /// The store-owned bounded evidence outlet (`ADR-0407` decision 2).
+    pub(crate) evidence: Arc<crate::evidence_outlet::StorageEvidenceOutlet>,
     pub(super) restore_integrity: Option<crate::maintenance::RestoreIntegrityBinding>,
     // Closed read-allocation provenance, never inferred from IDs or OpenMode.
     source_native_file_backend: bool,
@@ -3320,6 +3322,13 @@ fn activate_operational_ports(
 }
 
 impl RedbOperationalPorts {
+    /// The server's drain of this store's bounded evidence outlet
+    /// (`ADR-0407` decision 2). It only takes samples out.
+    #[must_use]
+    pub fn storage_evidence_drain(&self) -> crate::StorageEvidenceDrain {
+        crate::StorageEvidenceDrain(Arc::clone(&self.shared.evidence))
+    }
+
     /// Captures the complete published durable view for authorized replication
     /// composition. This releases only a read capability, never the writer.
     pub fn published_changelog_snapshot_v3(

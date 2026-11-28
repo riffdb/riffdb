@@ -224,6 +224,20 @@ Outbox native-stage and archive-stage censuses use the same pipeline as
 `RDB-LOG-0900` evidence records. Their numeric protocol is carried in
 `attributes.evidence` in JSON mode and obeys the configured sinks and drain.
 
+Storage evidence lines take the same path. The storage engine never writes to
+stdout or stderr: each `riffdb-retention-logical-bytes-v1`,
+`riffdb-retention-physical-bytes-v1`, `riffdb-retention-source-bytes-v1/v2`,
+`riffdb-retention-extent-retired-v1`, their `-refusal-v1` forms,
+`riffdb-follower-ack-work-v1`, `riffdb-bootstrap-custody-work-v1` and
+`riffdb-backend-read-probe-v1` sample is a fixed set of numbers queued in a
+per-database outlet of 64 samples. The retention and outbox workers drain it
+and emit each sample as an `RDB-LOG-0900` record: in text mode the line is
+unchanged byte for byte, and in JSON mode it is `attributes.evidence`. A
+sample appears when the next worker pass drains it, not at the instant it was
+measured. A full outlet drops the newest sample rather than delay a writer,
+and the next drain reports the loss as
+`riffdb-storage-evidence-dropped-v1\tdropped=<count>`.
+
 Reload rejection uses `RDB-LOG-0101` with a closed cause, retained-configuration
 status, and repair guidance. Successful reconciliation uses `RDB-LOG-0102`.
 Regular provider samples use debug-level `RDB-LOG-0200`; unavailable accounting

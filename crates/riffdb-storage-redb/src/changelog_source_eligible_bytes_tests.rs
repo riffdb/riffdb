@@ -75,10 +75,10 @@ fn captured_source_byte_pages_remain_pending_until_exact_end_or_retirement() {
         .capture(root, history, history.tail().sequence().get(), now)
         .unwrap();
     assert!(observer.pending());
-    observer.advance(now).unwrap();
+    observer.advance(now, &Default::default()).unwrap();
     assert!(observer.pending());
     let epoch = ports.shared.durable_commit_epoch();
-    observer.advance(now).unwrap();
+    observer.advance(now, &Default::default()).unwrap();
     assert!(!observer.pending());
     assert_eq!(ports.shared.durable_commit_epoch(), epoch);
     observer.retire();
@@ -222,7 +222,10 @@ fn corrupt_or_overflowing_source_observations_never_publish_partial_bytes() {
         .unwrap();
     observer.probe.as_mut().unwrap().bytes = u64::MAX;
     assert_eq!(
-        observer.advance(now).unwrap_err().kind(),
+        observer
+            .advance(now, &Default::default())
+            .unwrap_err()
+            .kind(),
         StorageErrorKind::LimitExceeded
     );
     assert!(observer.probe.is_none());
@@ -253,7 +256,11 @@ fn corrupt_or_overflowing_source_observations_never_publish_partial_bytes() {
             now + CAPTURE_INTERVAL,
         )
         .unwrap();
-    assert!(observer.advance(now + CAPTURE_INTERVAL).is_err());
+    assert!(
+        observer
+            .advance(now + CAPTURE_INTERVAL, &Default::default())
+            .is_err()
+    );
     assert!(observer.probe.is_none());
     assert!(weak.upgrade().is_none());
 }
@@ -292,7 +299,10 @@ fn legacy_source_bytes_use_the_actual_barrier_ceiling_without_additional_writer_
     )
     .unwrap()
     .unwrap();
-    control.eligible_bytes.advance(Instant::now()).unwrap();
+    control
+        .eligible_bytes
+        .advance(Instant::now(), &control.shared.evidence)
+        .unwrap();
     assert_eq!(
         control
             .eligible_bytes

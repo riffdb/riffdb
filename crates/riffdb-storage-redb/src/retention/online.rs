@@ -400,7 +400,12 @@ impl RedbOnlineRetentionLane {
             },
             std::time::Instant::now(),
         ) {
-            logical.report_refusal(&error);
+            logical.report_refusal(
+                &RedbOperationalPorts {
+                    shared: Arc::clone(&self.shared),
+                },
+                &error,
+            );
         }
         drop(logical);
         let mut source = self
@@ -554,7 +559,12 @@ impl RedbOnlineRetentionLane {
             },
             retain_sequences,
         ) {
-            logical.report_refusal(&error);
+            logical.report_refusal(
+                &RedbOperationalPorts {
+                    shared: Arc::clone(&self.shared),
+                },
+                &error,
+            );
         }
         drop(logical);
         let mut phases = OnlineRetentionPhases::default();

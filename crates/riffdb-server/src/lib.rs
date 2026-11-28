@@ -96,6 +96,7 @@ mod source_task_scaffold;
 mod startup;
 mod startup_census;
 mod storage;
+mod storage_evidence;
 mod telemetry_exporter;
 mod telemetry_http;
 mod telemetry_ingress;

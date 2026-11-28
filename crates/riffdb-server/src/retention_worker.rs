@@ -1018,6 +1018,9 @@ fn run_lane(
                 }
             }
         }
+        // Storage evidence recorded by this step (and by any other store
+        // owner since the last pass) leaves its bounded outlet here.
+        crate::storage_evidence::drain_all();
         let elapsed = diagnostic_start.elapsed();
         if next_source_diagnostic.is_some_and(|next| elapsed >= next) {
             crate::operational_logging::diagnostics::emit(

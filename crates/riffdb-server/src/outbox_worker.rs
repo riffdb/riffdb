@@ -1141,6 +1141,9 @@ impl NativeStageDiagnostics {
         );
     }
     fn emit_if_due(&mut self) {
+        // The outbox worker runs whether or not retention does; it also
+        // drains storage evidence outlets (`ADR-0407` decision 2).
+        crate::storage_evidence::drain_all();
         let elapsed = self.began.elapsed();
         if self.next.is_some_and(|next| elapsed >= next) {
             self.emit();

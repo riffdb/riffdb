@@ -707,3 +707,95 @@ async fn all_three_signals_drain_concurrently_under_one_process_deadline() {
     );
     collector.abort();
 }
+
+/// `ADR-0407` decision 2: every storage evidence sample drained from a
+/// store's outlet renders its unchanged versioned line in text mode and the
+/// same line as the event's evidence in JSON mode.
+#[test]
+fn storage_evidence_samples_keep_their_line_in_text_and_json_modes() {
+    use riffdb_storage_api::StorageErrorKind;
+    use riffdb_storage_redb::StorageEvidence;
+    let cases = [
+        (
+            StorageEvidence::BootstrapCustodyWork([1, 2, 3, 4]),
+            "riffdb-bootstrap-custody-work-v1\tresult=1\telapsed_us=2\tinitial_rows=3\tcontinued_rows=4",
+        ),
+        (
+            StorageEvidence::FollowerAckWork([1, 2, 3, 4, 5, 6, 7]),
+            "riffdb-follower-ack-work-v1\tphase=1\tresult=2\toff_gate_us=3\twriter_wait_us=4\tgate_held_us=5\tinitial_rows=6\tcontinued_rows=7",
+        ),
+        (
+            StorageEvidence::SourceBytesV1([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            "riffdb-retention-source-bytes-v1\troot=1\tincarnation=2\tresume=3\tceiling=4\trows=5\tcanonical_receipt_bytes=6\tkey_bytes=7\tcapture_age_us=8\tcollection_us=9\tpages=10",
+        ),
+        (
+            StorageEvidence::SourceBytesV2([
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+            ]),
+            "riffdb-retention-source-bytes-v2\troot=1\tincarnation=2\tresume=3\tceiling=4\trows=5\tcanonical_receipt_bytes=6\tkey_bytes=7\tcapture_age_us=8\tcollection_us=9\tpages=10\treused_rows=11\tchecked_rows=12\tsubtracted_rows=13\tpublication_kind=14\tpublication_hash_a=15\tpublication_hash_b=16\tpublication_hash_c=17\tpublication_hash_d=18",
+        ),
+        (
+            StorageEvidence::BackendReadProbe([5, 4096]),
+            "riffdb-backend-read-probe-v1\t5\t4096",
+        ),
+        (
+            StorageEvidence::ExtentRetired([2, 7, 1, 0]),
+            "riffdb-retention-extent-retired-v1\troot=2\tgeneration=7\tdeleted=1\trecycled=0",
+        ),
+        (
+            StorageEvidence::PhysicalBytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 12, 13]),
+            "riffdb-retention-physical-bytes-v1\troot=1\tincarnation=2\twatermark=3\tminimum_resume=4\tactive_generation=5\tsealed_extents=6\teligible_allocated_bytes=7\tprotected_allocated_bytes=8\treference_protected_allocated_bytes=9\treader_protected_allocated_bytes=10\treader_held=1\tcapture_age_us=12\tpages=13\tdiagnostic_pin_excluded=1",
+        ),
+        (
+            StorageEvidence::PhysicalBytesRefusal(StorageErrorKind::LimitExceeded),
+            "riffdb-retention-physical-bytes-refusal-v1\tkind=LimitExceeded",
+        ),
+        (
+            StorageEvidence::LogicalBytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+            "riffdb-retention-logical-bytes-v1\troot=1\tincarnation=2\twatermark=3\thead=4\tceiling=5\tthrough=6\trows=7\tcanonical_history_value_bytes=8\tremoved_key_bytes=9\tcapture_age_us=10\tpages=11",
+        ),
+        (
+            StorageEvidence::LogicalBytesRefusal(StorageErrorKind::CorruptData),
+            "riffdb-retention-logical-bytes-refusal-v1\tkind=CorruptData",
+        ),
+    ];
+    for format in [LogFormat::Text, LogFormat::Json] {
+        let output = Buffer(Arc::default());
+        let (writer, guard) = NonBlockingBuilder::default()
+            .buffered_lines_limit(64)
+            .finish(output.clone())
+            .unwrap();
+        let layer = OperatorLayer {
+            config: config(format, LogLevel::Info),
+            writers: vec![writer],
+            instance: "test-instance".to_owned(),
+            counters: Arc::default(),
+            bridge: None,
+        };
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), || {
+            for (sample, _) in cases {
+                super::diagnostics::emit(crate::storage_evidence::diagnostic(sample));
+            }
+            super::diagnostics::emit(super::diagnostics::Diagnostic::StorageEvidenceDropped(3));
+        });
+        drop(guard);
+        let raw = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), cases.len() + 1, "{raw}");
+        let expected = cases
+            .iter()
+            .map(|(_, line)| *line)
+            .chain(["riffdb-storage-evidence-dropped-v1\tdropped=3"]);
+        for (line, expected) in lines.iter().zip(expected) {
+            match format {
+                LogFormat::Text => assert_eq!(*line, expected),
+                LogFormat::Json => {
+                    let record: Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(record["schema"], "riffdb.log/v1");
+                    assert_eq!(record["event_code"], "RDB-LOG-0900");
+                    assert_eq!(record["attributes"]["evidence"], expected);
+                }
+            }
+        }
+    }
+}

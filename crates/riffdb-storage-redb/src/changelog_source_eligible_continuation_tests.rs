@@ -263,7 +263,9 @@ fn source_byte_continuation_expiry_overflow_and_retirement_keep_unknown_and_drop
         .capture_qualified(source, history, history.tail().sequence().get(), epoch, now)
         .unwrap();
     assert!(observer.pending());
-    observer.advance(now + MAX_AGE).unwrap();
+    observer
+        .advance(now + MAX_AGE, &Default::default())
+        .unwrap();
     assert!(!observer.pending());
     assert!(weak.upgrade().is_none());
     let (source, history, epoch) = validated(&ports);
@@ -278,7 +280,10 @@ fn source_byte_continuation_expiry_overflow_and_retirement_keep_unknown_and_drop
         .unwrap();
     observer.continued.as_mut().unwrap().bytes = u64::MAX;
     assert_eq!(
-        observer.advance(now + CAPTURE_INTERVAL).unwrap_err().kind(),
+        observer
+            .advance(now + CAPTURE_INTERVAL, &Default::default())
+            .unwrap_err()
+            .kind(),
         StorageErrorKind::LimitExceeded
     );
     assert!(observer.continued.is_none());
@@ -312,9 +317,9 @@ fn actual_v2_source_producer_matches_its_pinned_canonical_bytes_and_qualified_re
     observer
         .capture_qualified(source, history, history.tail().sequence().get(), epoch, now)
         .unwrap();
-    observer.advance(now).unwrap();
+    observer.advance(now, &Default::default()).unwrap();
     assert!(observer.pending());
-    observer.advance(now).unwrap();
+    observer.advance(now, &Default::default()).unwrap();
     assert!(!observer.pending());
     let sample = observer.continued.as_ref().unwrap().sample(now).unwrap();
     assert_eq!(sample[5], expected);
@@ -332,7 +337,9 @@ fn actual_v2_source_producer_matches_its_pinned_canonical_bytes_and_qualified_re
             now + CAPTURE_INTERVAL,
         )
         .unwrap();
-    observer.advance(now + CAPTURE_INTERVAL).unwrap();
+    observer
+        .advance(now + CAPTURE_INTERVAL, &Default::default())
+        .unwrap();
     let new = observer
         .continued
         .as_ref()

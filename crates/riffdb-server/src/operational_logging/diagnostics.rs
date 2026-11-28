@@ -1,5 +1,7 @@
 //! Fixed, pre-redacted evidence owners. No variant accepts a rendered string.
 
+use riffdb_storage_redb::StorageEvidence;
+
 use crate::process_graph::{ProductionGraphShutdownError, ProductionGraphShutdownStageEvidence};
 
 pub(crate) enum Diagnostic<'a> {
@@ -23,6 +25,19 @@ pub(crate) enum Diagnostic<'a> {
     RetentionDrain(Option<[u64; 11]>),
     DebugProfile,
     PromotionRetryReady,
+    // Storage evidence drained from each store's bounded outlet
+    // (`ADR-0407` decision 2), one variant per versioned line.
+    BootstrapCustodyWork([u64; 4]),
+    FollowerAckWork([u64; 7]),
+    RetentionSourceBytesV1([u64; 10]),
+    RetentionSourceBytesV2([u64; 18]),
+    BackendReadProbe([u64; 2]),
+    RetentionExtentRetired([u64; 4]),
+    RetentionPhysicalBytes([u64; 13]),
+    RetentionPhysicalBytesRefusal(riffdb_storage_api::StorageErrorKind),
+    RetentionLogicalBytes([u64; 11]),
+    RetentionLogicalBytesRefusal(riffdb_storage_api::StorageErrorKind),
+    StorageEvidenceDropped(u64),
 }
 
 impl Diagnostic<'_> {
@@ -50,6 +65,17 @@ impl Diagnostic<'_> {
             Self::RetentionDrain(None) => "riffdb-retention-source-drain-v1\tavailable=0".to_owned(),
             Self::RetentionDrain(Some([unpublished,unaccounted,oversized,transitions,bytes,unpublished_transitions,unpublished_bytes,sequence_matches,administration_matches,hash_matches,frames])) => format!("riffdb-retention-source-drain-v1\tavailable=1\tunpublished={unpublished}\tunaccounted={unaccounted}\toversized={oversized}\tsuffix_transitions={transitions}\tsuffix_bytes={bytes}\tunpublished_transitions={unpublished_transitions}\tunpublished_bytes={unpublished_bytes}\tsequence_matches={sequence_matches}\tadministration_matches={administration_matches}\thash_matches={hash_matches}\tsuffix_frames={frames}"),
             Self::PromotionRetryReady => "riffdb-promotion-retry-ready-v1".to_owned(),
+            Self::BootstrapCustodyWork(values) => StorageEvidence::BootstrapCustodyWork(*values).render_line(),
+            Self::FollowerAckWork(values) => StorageEvidence::FollowerAckWork(*values).render_line(),
+            Self::RetentionSourceBytesV1(values) => StorageEvidence::SourceBytesV1(*values).render_line(),
+            Self::RetentionSourceBytesV2(values) => StorageEvidence::SourceBytesV2(*values).render_line(),
+            Self::BackendReadProbe(values) => StorageEvidence::BackendReadProbe(*values).render_line(),
+            Self::RetentionExtentRetired(values) => StorageEvidence::ExtentRetired(*values).render_line(),
+            Self::RetentionPhysicalBytes(values) => StorageEvidence::PhysicalBytes(*values).render_line(),
+            Self::RetentionPhysicalBytesRefusal(kind) => StorageEvidence::PhysicalBytesRefusal(*kind).render_line(),
+            Self::RetentionLogicalBytes(values) => StorageEvidence::LogicalBytes(*values).render_line(),
+            Self::RetentionLogicalBytesRefusal(kind) => StorageEvidence::LogicalBytesRefusal(*kind).render_line(),
+            Self::StorageEvidenceDropped(dropped) => format!("riffdb-storage-evidence-dropped-v1\tdropped={dropped}"),
             Self::DebugProfile => "riffdb-census-profile-warning-v1\tdebug build: stage costs are inflated unevenly against I/O; use a release build for performance evidence".to_owned(),
         }
     }

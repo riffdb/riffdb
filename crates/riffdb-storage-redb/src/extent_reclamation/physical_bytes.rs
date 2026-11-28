@@ -302,10 +302,9 @@ impl Observer {
     pub(crate) fn tick(&mut self, shared: &Arc<SharedRedb>) {
         if let Err(error) = self.advance(shared) {
             self.probe = None;
-            eprintln!(
-                "riffdb-retention-physical-bytes-refusal-v1\tkind={:?}",
-                error.kind()
-            );
+            shared
+                .evidence
+                .record(crate::StorageEvidence::PhysicalBytesRefusal(error.kind()));
         }
     }
 
@@ -343,10 +342,23 @@ impl Observer {
                 capture_age_us,
                 pages,
             } = measured;
-            let reader_held = u64::from(reader_held);
-            eprintln!(
-                "riffdb-retention-physical-bytes-v1\troot={root}\tincarnation={incarnation}\twatermark={watermark}\tminimum_resume={minimum_resume}\tactive_generation={active_generation}\tsealed_extents={sealed_extents}\teligible_allocated_bytes={eligible_allocated_bytes}\tprotected_allocated_bytes={protected_allocated_bytes}\treference_protected_allocated_bytes={reference_protected_allocated_bytes}\treader_protected_allocated_bytes={reader_protected_allocated_bytes}\treader_held={reader_held}\tcapture_age_us={capture_age_us}\tpages={pages}\tdiagnostic_pin_excluded=1"
-            );
+            shared
+                .evidence
+                .record(crate::StorageEvidence::PhysicalBytes([
+                    root,
+                    incarnation,
+                    watermark,
+                    minimum_resume,
+                    active_generation,
+                    sealed_extents,
+                    eligible_allocated_bytes,
+                    protected_allocated_bytes,
+                    reference_protected_allocated_bytes,
+                    reader_protected_allocated_bytes,
+                    u64::from(reader_held),
+                    capture_age_us,
+                    pages,
+                ]));
         }
         Ok(())
     }

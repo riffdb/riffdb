@@ -83,27 +83,11 @@ ALLOWLIST: tuple[tuple[str, tuple[str, ...] | None, str], ...] = (
 # Known library prints awaiting a decision this check cannot make: (path, exact
 # count, reason). The count is exact, so a new print in one of these files is
 # refused and a removed one must be struck from here; the ledger only shrinks.
-PENDING: tuple[tuple[str, int, str], ...] = tuple(
-    (path, count, reason)
-    for reason, entries in (
-        (
-            "numeric endurance/performance evidence line parsed from daemon stderr "
-            "(scripts/lib/ticketdesk_lifecycle_*, docs/configuration.md); storage cannot "
-            "reach ADR-0341's server-only pipeline, and moving the emission behind the "
-            "server's Diagnostic registry is a design change",
-            (
-                ("crates/riffdb-storage-redb/src/changelog_bootstrap_custody.rs", 1),
-                ("crates/riffdb-storage-redb/src/changelog_source_eligible_bytes.rs", 2),
-                ("crates/riffdb-storage-redb/src/checkpoint_rewrite.rs", 1),
-                ("crates/riffdb-storage-redb/src/extent_reclamation.rs", 1),
-                ("crates/riffdb-storage-redb/src/extent_reclamation/physical_bytes.rs", 2),
-                ("crates/riffdb-storage-redb/src/retention/logical_observer.rs", 2),
-                ("crates/riffdb-storage-redb/src/store_changelog_source_control.rs", 1),
-            ),
-        ),
-    )
-    for path, count in entries
-)
+# ADR-0407 emptied this ledger: storage evidence goes through typed outlets,
+# driver-host rejections through an observer, and the legacy-journal refusal
+# no longer prints. It stays as a mechanism that may only shrink; a new entry
+# needs an accepted decision record.
+PENDING: tuple[tuple[str, int, str], ...] = ()
 
 
 def composition_crates(root: Path) -> set[str]:
