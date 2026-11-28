@@ -229,12 +229,49 @@ fn kind(answer: &Result<(i32, Option<v1::OfflineMaintenanceOperation>), ClientEr
 }
 
 /// A bearer that parses but names no capability.
+/// A normal-mode restore or archive restore refused for another release's
+/// backup leaves a terminal receipt naming that backup; the daemon restarts
+/// over it, and a status read after the restart still finds the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_daemon_restarts_over_a_normal_mode_format_refusal_receipt() {
+    let fixture = Fixture::new();
+    let (admin, _, cases, _) = prepared(&fixture).await;
+    let binary = binary_identity(&fixture.database("primary")).identity();
+    let mut process = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let mut refused = Vec::new();
+    for case in &cases {
+        for archive in [false, true] {
+            let (id, answer) = restore(&fixture, case.name, archive, &admin).await;
+            answer.unwrap_or_else(|error| panic!("{} (archive {archive}): {error:?}", case.name));
+            let operation = poll_until_terminal(&mut client, id, &admin).await;
+            assert_refused(&operation, case, binary, archive);
+            refused.push((id, case, archive));
+        }
+    }
+    drop(client);
+    stop(&mut process);
+    let mut process = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    for (id, case, archive) in refused {
+        let operation = poll_until_terminal(&mut client, id, &admin).await;
+        assert_refused(&operation, case, binary, archive);
+    }
+    drop(client);
+    stop(&mut process);
+}
+
 /// Waits until the recovery port itself answers. An anonymous probe is denied
 /// before it reaches the port, which may still be unavailable; a syntactically
 /// valid bearer for a missing name reaches it and is denied uniformly.
 async fn recovery_port_admitted(fixture: &Fixture) {
     let unknown = unknown_bearer();
+    let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
     loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the recovery port never answered"
+        );
         let (_, answer) = restore(fixture, "absent", false, &unknown).await;
         match answer {
             Err(ClientError::Public(error))
@@ -327,6 +364,14 @@ async fn an_unauthorized_recovery_restore_of_another_releases_backup_is_denied_a
                     );
                 }
             }
+            if archive {
+                // This release's backup with an archive no collector ever
+                // wrote: the masked fault is the missing name's denial too.
+                for _ in 0..2 {
+                    let (_, answer) = restore(&fixture, "baseline", true, metadata).await;
+                    assert_eq!(kind(&answer), missing, "{who} baseline (archive)");
+                }
+            }
         }
     }
     assert_unchanged("the data directory", &data_before, &everything(&data));
@@ -381,6 +426,30 @@ async fn an_unauthorized_recovery_restore_of_another_releases_backup_is_denied_a
             records, 1,
             "{}: one record per backup and identity pair",
             case.name
+        );
+    }
+    // Every fault an archive restore met before its staged authorization was
+    // answered with the denial, and is traced once per backup, archive and
+    // fault class: the missing name and the unreadable archive.
+    for backup in ["absent", "baseline"] {
+        let records: Vec<&String> = seen
+            .iter()
+            .filter(|line| {
+                line.contains("RDB-LOG-0308") && line.contains(&format!(r#""backup":"{backup}""#))
+            })
+            .collect();
+        assert_eq!(records.len(), 1, "{backup}: {records:#?}");
+        let record = records[0];
+        for field in [
+            r#""archive":"daily""#,
+            r#""outcome":"authorization_denied""#,
+            r#""fault":""#,
+        ] {
+            assert!(record.contains(field), "{backup}: {field} in {record}");
+        }
+        assert!(
+            !record.contains(&*root.to_string_lossy()),
+            "a path: {record}"
         );
     }
 }
