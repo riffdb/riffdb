@@ -7,6 +7,7 @@
 //! graph's history and a `Continue` steps through the current graph's
 //! stepper, never a dropped one's.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::promotion_admission::PromotionController;
@@ -24,7 +25,14 @@ struct Bound {
 }
 
 #[derive(Default)]
-pub(crate) struct GraphCell(Mutex<Option<Bound>>);
+pub(crate) struct GraphCell {
+    bound: Mutex<Option<Bound>>,
+    /// Set, under the report lock, by a designation promotion's second
+    /// check and cleared only when its cutover commits or fails closed
+    /// before `CutoverPending` (ADR-0405 decision 4): while set the plane
+    /// this cell serves reports no frontier.
+    reports_frozen: AtomicBool,
+}
 
 impl GraphCell {
     /// Rebinds the cell to the graph now serving this database.
@@ -34,7 +42,7 @@ impl GraphCell {
         stepper: Option<EpochStepper>,
         promoter: Option<Arc<PromotionController>>,
     ) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Bound {
+        *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(Bound {
             history,
             stepper,
             promoter,
@@ -44,7 +52,7 @@ impl GraphCell {
     /// The bound graph's durable history. The reader runs outside the lock.
     pub(crate) fn history(&self) -> Option<ChangelogHistoryStateV3> {
         let reader = self
-            .0
+            .bound
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -54,17 +62,27 @@ impl GraphCell {
 
     /// The bound graph's stepper; a follower graph has none.
     pub(crate) fn stepper(&self) -> Option<EpochStepper> {
-        self.0
+        self.bound
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .and_then(|bound| bound.stepper.clone())
     }
 
+    /// Whether this cell's reports are frozen (ADR-0405 decision 4).
+    pub(crate) fn reports_frozen(&self) -> bool {
+        self.reports_frozen.load(Ordering::Acquire)
+    }
+
+    /// Sets the freeze; only the report-lock holder calls it.
+    pub(crate) fn set_reports_frozen(&self, frozen: bool) {
+        self.reports_frozen.store(frozen, Ordering::Release);
+    }
+
     /// The bound follower graph's exclusive promotion owner; a primary graph
     /// has none (ADR-0405 decision 5).
     pub(crate) fn promoter(&self) -> Option<Arc<PromotionController>> {
-        self.0
+        self.bound
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -120,7 +138,6 @@ mod tests {
         let frontier = Arc::new(super::super::HistoryFrontier {
             graph: Arc::clone(&graph),
             vote,
-            frozen: Arc::default(),
         });
         let designee = super::super::StoreDesignee {
             frontier: Arc::clone(&frontier),
@@ -169,39 +186,45 @@ mod tests {
         let graph = Arc::new(GraphCell::default());
         graph.bind(reader(history(4, 3)), None, None);
         let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
-        let frozen = Arc::<std::sync::atomic::AtomicBool>::default();
         let frontier = super::super::HistoryFrontier {
             graph: Arc::clone(&graph),
             vote: Arc::clone(&vote),
-            frozen: Arc::clone(&frozen),
         };
         let epoch = LeadershipEpochV1::new(5).unwrap();
         assert_eq!(
-            super::super::freeze_reports(&vote, &frozen, epoch).err(),
+            super::super::freeze_reports(&vote, &graph, epoch).err(),
             Some(super::super::DesignationRefusal::VoteMoved),
             "no vote maps to the epoch"
         );
         vote.publish(epoch);
-        let guard = super::super::freeze_reports(&vote, &frozen, epoch).unwrap();
+        let guard = super::super::freeze_reports(&vote, &graph, epoch).unwrap();
         assert!(frontier.frontier().is_none(), "no report while frozen");
         drop(guard);
         assert!(
             frontier.frontier().is_some(),
             "a closed failure serves again"
         );
-        let kept = super::super::freeze_reports(&vote, &frozen, epoch).unwrap();
+        let kept = super::super::freeze_reports(&vote, &graph, epoch).unwrap();
         kept.keep();
         assert!(
             frontier.frontier().is_none(),
             "an uncertain cutover stays frozen"
         );
-        frozen.store(false, std::sync::atomic::Ordering::Release);
+        graph.set_reports_frozen(false);
         vote.publish(LeadershipEpochV1::new(6).unwrap());
         assert_eq!(
-            super::super::freeze_reports(&vote, &frozen, epoch).err(),
+            super::super::freeze_reports(&vote, &graph, epoch).err(),
             Some(super::super::DesignationRefusal::VoteMoved),
             "a vote for a later term refuses"
         );
         assert!(frontier.frontier().is_some());
+        // The freeze is this cell's alone: another plane's cell serves.
+        let other = Arc::new(GraphCell::default());
+        other.bind(reader(history(4, 3)), None, None);
+        let _frozen =
+            super::super::freeze_reports(&vote, &graph, LeadershipEpochV1::new(6).unwrap())
+                .unwrap();
+        assert!(!other.reports_frozen());
+        assert!(graph.reports_frozen());
     }
 }

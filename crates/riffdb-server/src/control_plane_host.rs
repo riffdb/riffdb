@@ -31,7 +31,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -365,7 +364,7 @@ pub(crate) fn verify_designation(
 /// reports again; a promotion that reaches `CutoverPending` and then fails
 /// keeps them frozen with [`FrozenReports::keep`], since restart completes
 /// or reconciles that cutover before the plane serves a report (decision 6).
-pub(crate) struct FrozenReports(Option<Arc<AtomicBool>>);
+pub(crate) struct FrozenReports(Option<Arc<graph::GraphCell>>);
 
 impl FrozenReports {
     /// Leaves reports frozen for the life of the process.
@@ -376,25 +375,26 @@ impl FrozenReports {
 
 impl Drop for FrozenReports {
     fn drop(&mut self) {
-        if let Some(frozen) = self.0.take() {
-            frozen.store(false, Ordering::Release);
+        if let Some(graph) = self.0.take() {
+            graph.set_reports_frozen(false);
         }
     }
 }
 
-/// Under the report lock, freezes the reports `frozen` guards when the
-/// persisted vote maps to exactly `epoch` (ADR-0405 decision 4).
+/// Under the report lock, freezes the reports `graph` serves when the
+/// persisted vote maps to exactly `epoch` (ADR-0405 decision 4). The state
+/// lives on that graph cell, so it is scoped to the plane it serves.
 fn freeze_reports(
     vote: &ControlVoteCell,
-    frozen: &Arc<AtomicBool>,
+    graph: &Arc<graph::GraphCell>,
     epoch: riffdb_types::LeadershipEpochV1,
 ) -> Result<FrozenReports, DesignationRefusal> {
     vote.under_report_lock(|voted| {
         if voted != Some(epoch) {
             return Err(DesignationRefusal::VoteMoved);
         }
-        frozen.store(true, Ordering::Release);
-        Ok(FrozenReports(Some(Arc::clone(frozen))))
+        graph.set_reports_frozen(true);
+        Ok(FrozenReports(Some(Arc::clone(graph))))
     })
 }
 
@@ -409,7 +409,7 @@ pub(crate) fn freeze_for_designation(
 ) -> Result<FrozenReports, DesignationRefusal> {
     verify_designation(evidence, database_id)?;
     let vote = vote_cell().ok_or(DesignationRefusal::NotDesignated)?;
-    freeze_reports(&vote, &REPORTS_FROZEN, evidence.epoch())
+    freeze_reports(&vote, &GRAPH, evidence.epoch())
 }
 
 /// The registration holds `membership` records for its voters, in node-id
@@ -603,7 +603,6 @@ async fn start(
     let frontier = Arc::new(HistoryFrontier {
         graph: Arc::clone(&graph),
         vote,
-        frozen: Arc::clone(&REPORTS_FROZEN),
     });
     plane.attach_frontier_source(frontier.clone());
     plane.start_designation(Arc::new(StoreDesignee { frontier, graph }));
@@ -624,20 +623,12 @@ async fn start(
 struct HistoryFrontier {
     graph: Arc<graph::GraphCell>,
     vote: Arc<ControlVoteCell>,
-    frozen: Arc<AtomicBool>,
 }
-
-/// Set, under the report lock, by a designation promotion's second check
-/// and cleared only when its cutover commits or fails closed before
-/// `CutoverPending` (ADR-0405 decision 4): while set the node serves no
-/// frontier report. One control plane governs one database per process.
-static REPORTS_FROZEN: std::sync::LazyLock<Arc<AtomicBool>> =
-    std::sync::LazyLock::new(|| Arc::new(AtomicBool::new(false)));
 
 impl ControlFrontierSource for HistoryFrontier {
     fn frontier(&self) -> Option<ControlFrontierPosition> {
         let history = self.vote.under_report_lock(|_| {
-            if self.frozen.load(Ordering::Acquire) {
+            if self.graph.reports_frozen() {
                 return None;
             }
             self.graph.history()
