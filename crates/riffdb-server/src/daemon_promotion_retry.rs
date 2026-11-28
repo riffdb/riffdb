@@ -223,8 +223,13 @@ pub(super) async fn await_retry(
                     }
                     selection
                 }
-                None => Selection::new(pending.request, state, proof)
-                    .map_err(|_| Failure::FenceInvalid)?,
+                None => {
+                    let epoch = super::promotion::designated_epoch(
+                        proof.fence().lineage().leadership_epoch(),
+                    )?;
+                    Selection::new(pending.request, state, proof, epoch)
+                        .map_err(|_| Failure::FenceInvalid)?
+                }
             };
             let facts = TransactionCurrentCapabilityFacts::new(
                 current.capability_id(),

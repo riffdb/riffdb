@@ -88,7 +88,7 @@ fn pending_v3() -> Receipt {
     attempt.advance(Step::Phase(Phase::Draining)).unwrap();
     attempt.advance(Step::Phase(Phase::Offline)).unwrap();
     attempt
-        .record_selection(Selection::new(request, follower, evidence).unwrap())
+        .record_selection(Selection::new_at_next_epoch(request, follower, evidence).unwrap())
         .unwrap();
     attempt.advance(Step::Phase(Phase::CutoverPending)).unwrap();
     attempt

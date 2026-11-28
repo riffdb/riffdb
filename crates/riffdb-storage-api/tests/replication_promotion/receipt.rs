@@ -24,7 +24,7 @@ fn attempted() -> Receipt {
 }
 fn selected() -> Selection {
     let (request, follower, evidence) = fixture(2, 7, 11, 3);
-    Selection::new(request, follower, evidence).unwrap()
+    Selection::new_at_next_epoch(request, follower, evidence).unwrap()
 }
 fn offline() -> Receipt {
     let mut r = attempted();
@@ -67,7 +67,7 @@ fn promotion_receipt_requires_frozen_offline_selection_before_cutover() {
     assert_eq!(r, frozen);
     let (request, follower, evidence) = fixture(2, 7, 11, 4);
     assert!(
-        r.record_selection(Selection::new(request, follower, evidence).unwrap())
+        r.record_selection(Selection::new_at_next_epoch(request, follower, evidence).unwrap())
             .is_err()
     );
     assert_eq!(r, frozen);
@@ -178,7 +178,7 @@ fn promotion_decoded_receipt_refuses_missing_reordered_or_overbound_evidence() {
     assert!(
         copy_parts(
             &with_selection,
-            Some(Selection::new(request, follower, evidence).unwrap()),
+            Some(Selection::new_at_next_epoch(request, follower, evidence).unwrap()),
             with_selection.steps().to_vec()
         )
         .is_err()
@@ -286,7 +286,7 @@ fn promotion_inventory_freezes_selection_across_separately_authenticated_attempt
     retry.advance(Step::Phase(Phase::Offline)).unwrap();
     let (request, follower, evidence) = fixture(2, 7, 11, 4);
     retry
-        .record_selection(Selection::new(request, follower, evidence).unwrap())
+        .record_selection(Selection::new_at_next_epoch(request, follower, evidence).unwrap())
         .unwrap();
     assert!(
         Inventory::new(vec![first.clone(), retry]).is_err(),

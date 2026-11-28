@@ -254,6 +254,49 @@ pub(crate) fn voter_population() -> Option<VoterPopulation> {
     }))
 }
 
+/// Why no epoch can be designated for a promotion of this node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PromotionEpochRefusal {
+    /// A control plane is configured but not running, or its applied latest
+    /// designation does not name this node.
+    NotDesignated,
+    /// The designated (or next) epoch is not above the source's.
+    NotAbove,
+}
+
+/// The epoch a promotion of this node publishes (ADR-0403 decision 8).
+/// Under a control plane it is the epoch of the applied latest designation,
+/// which must name this node: a committed designation is the only authority
+/// for a new primary's epoch. Without one, an operator's promotion is the
+/// designation, and it publishes the source's next epoch. Either way the
+/// epoch must be above the source's.
+pub(crate) fn promotion_epoch(
+    source: riffdb_types::LeadershipEpochV1,
+) -> Result<riffdb_types::LeadershipEpochV1, PromotionEpochRefusal> {
+    let target = if SETTINGS.get().is_some() {
+        let plane = RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(PromotionEpochRefusal::NotDesignated)?;
+        let designation = plane
+            .applied()
+            .designation
+            .filter(|designation| designation.node_id == plane.node_id())
+            .ok_or(PromotionEpochRefusal::NotDesignated)?;
+        designation.epoch
+    } else {
+        source
+            .checked_next()
+            .ok_or(PromotionEpochRefusal::NotAbove)?
+    };
+    if target <= source {
+        return Err(PromotionEpochRefusal::NotAbove);
+    }
+    Ok(target)
+}
+
 /// The registration holds `membership` records for its voters, in node-id
 /// order; bounded by the membership's member limit.
 fn voter_holds(

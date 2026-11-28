@@ -140,7 +140,17 @@ fn checksum_correct_promotion_corruption_cannot_reselect_or_complete_a_phase() {
             18 => value.source_history.as_mut().unwrap().history_incarnation += 1,
             19 => value.source_history.as_mut().unwrap().leadership_epoch += 1,
             20 => value.published_incarnation += 1,
-            21 => value.published_epoch += 1,
+            // The designated epoch may be any above the source's, never its own.
+            21 => {
+                value.published_epoch = value
+                    .fence
+                    .as_ref()
+                    .unwrap()
+                    .target
+                    .as_ref()
+                    .unwrap()
+                    .leadership_epoch
+            }
             22 => value.application_rpo += 1,
             23 => value.attempt_steps.clear(),
             24 => {

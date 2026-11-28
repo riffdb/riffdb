@@ -336,7 +336,9 @@ fn validate_phase1_standby_and_promotion_receipt(
     {
         return Err(PrimaryDemotionPortError::SelectionConflict);
     }
-    if target.leadership_epoch().checked_next() != Some(new_leadership_epoch) {
+    // The promoted primary's epoch is the designated one, above the
+    // demoted source's, and never derived from it (ADR-0403 decision 8).
+    if new_leadership_epoch <= target.leadership_epoch() {
         return Err(PrimaryDemotionPortError::SelectionConflict);
     }
     let promotion_receipt = AuthoritativeTransactionV3::decode(handoff_promotion_receipt)

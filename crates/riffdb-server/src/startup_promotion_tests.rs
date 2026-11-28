@@ -85,7 +85,7 @@ fn pending(history: ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1 {
         target,
         fence.generation(),
     );
-    let selection = ReplicationPromotionSelectionV1::new(
+    let selection = ReplicationPromotionSelectionV1::new_at_next_epoch(
         request,
         ReplicationFollowerStateV3::attached(
             riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])

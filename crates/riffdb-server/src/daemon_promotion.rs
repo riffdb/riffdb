@@ -356,7 +356,9 @@ async fn execute(
             selected
         }
         None => {
-            Selection::new(request, state, final_proof).map_err(|_| Failure::CounterExhausted)?
+            let epoch = designated_epoch(final_proof.fence().lineage().leadership_epoch())?;
+            Selection::new(request, state, final_proof, epoch)
+                .map_err(|_| Failure::CounterExhausted)?
         }
     };
     let now = prepared
@@ -608,4 +610,19 @@ pub(crate) fn parse_voter_entry(
         None => None,
     };
     Some((hold_id, Some(endpoint), server_name))
+}
+
+/// The epoch this promotion publishes: the designated one under a control
+/// plane, never a derived successor (ADR-0403 decision 8). A node the applied
+/// designation does not name has no authority to choose one; a designation not
+/// above the source's epoch is stale evidence.
+pub(crate) fn designated_epoch(
+    source: riffdb_types::LeadershipEpochV1,
+) -> Result<riffdb_types::LeadershipEpochV1, Failure> {
+    crate::control_plane_host::promotion_epoch(source).map_err(|refusal| match refusal {
+        crate::control_plane_host::PromotionEpochRefusal::NotDesignated => {
+            Failure::AuthorizationDenied
+        }
+        crate::control_plane_host::PromotionEpochRefusal::NotAbove => Failure::FenceInvalid,
+    })
 }

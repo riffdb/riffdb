@@ -42,7 +42,8 @@ pub enum DemotePrimaryPhase {
         new_source_server_name: String,
         /// Registered follower hold ID on the new primary.
         new_follower_hold_id: ReplicationSourceHoldIdV1,
-        /// Promoted primary leadership epoch (`target.leadership_epoch + 1`).
+        /// Promoted primary leadership epoch: the designated one, above
+        /// `target.leadership_epoch` (ADR-0403 decision 8).
         new_leadership_epoch: LeadershipEpochV1,
         /// Canonical `AuthoritativeTransactionV3` promotion anchor receipt bytes.
         handoff_promotion_receipt: Vec<u8>,

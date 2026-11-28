@@ -108,7 +108,17 @@ fn checksum_correct_promotion_catalog_identity_and_result_substitutions_refuse()
                     AuthoritativeStateCatalogV2.digest().to_vec()
             }
             4 => value.published_incarnation += 1,
-            5 => value.published_epoch += 1,
+            // The designated epoch may be any above the source's, never its own.
+            5 => {
+                value.published_epoch = value
+                    .fence
+                    .as_ref()
+                    .unwrap()
+                    .target
+                    .as_ref()
+                    .unwrap()
+                    .leadership_epoch
+            }
             6 => value.application_rpo += 1,
             7 => value.source_history.as_mut().unwrap().history_incarnation += 1,
             8 => value.fence.as_mut().unwrap().registration_generation = 0,
@@ -183,6 +193,6 @@ fn known_role_corruption_never_falls_back_and_old_catalog_encoders_stay_closed()
 fn catalog_bound_promotion_refuses_incarnation_or_epoch_exhaustion() {
     for (incarnation, epoch) in [(u64::MAX, 7), (2, u64::MAX)] {
         let (request, follower, source) = evidence(incarnation, epoch, false);
-        assert!(Selection::new(request, follower, source).is_err());
+        assert!(Selection::new_at_next_epoch(request, follower, source).is_err());
     }
 }

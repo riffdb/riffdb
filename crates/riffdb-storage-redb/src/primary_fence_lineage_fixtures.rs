@@ -328,7 +328,7 @@ fn promotion_attempt(
         target,
         fence.generation(),
     );
-    let selection = ReplicationPromotionSelectionV1::new(
+    let selection = ReplicationPromotionSelectionV1::new_at_next_epoch(
         request,
         ReplicationFollowerStateV3::attached(
             follower_store_instance(lineage.database_id())?,

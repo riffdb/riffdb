@@ -414,7 +414,7 @@ fn synthetic_control(
     }
     attempt
         .record_selection(
-            ReplicationPromotionSelectionV1::new(request, follower, evidence)
+            ReplicationPromotionSelectionV1::new_at_next_epoch(request, follower, evidence)
                 .map_err(|_| invalid())?,
         )
         .map_err(|_| invalid())?;

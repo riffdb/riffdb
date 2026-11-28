@@ -147,7 +147,7 @@ fn checked_record(
     .unwrap();
     let history =
         ChangelogHistoryStateV3::new(lineage, anchor, point(4, Some(1), Some(2)), anchor).unwrap();
-    let choice = ReplicationPromotionSelectionV1::new(
+    let choice = ReplicationPromotionSelectionV1::new_at_next_epoch(
         request,
         ReplicationFollowerStateV3::attached(
             riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])

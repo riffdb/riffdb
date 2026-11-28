@@ -19,7 +19,7 @@ fn pending() -> Receipt {
     attempt.advance(Step::Phase(Phase::Draining)).unwrap();
     attempt.advance(Step::Phase(Phase::Offline)).unwrap();
     attempt
-        .record_selection(Selection::new(request, follower, evidence).unwrap())
+        .record_selection(Selection::new_at_next_epoch(request, follower, evidence).unwrap())
         .unwrap();
     attempt.advance(Step::Phase(Phase::CutoverPending)).unwrap();
     attempt
@@ -96,7 +96,7 @@ fn pending_at_administration(administration: u64) -> Receipt {
         .unwrap(),
     )
     .unwrap();
-    let selection = Selection::new(
+    let selection = Selection::new_at_next_epoch(
         request,
         Follower::attached(
             riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])

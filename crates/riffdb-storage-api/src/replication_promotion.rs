@@ -22,7 +22,8 @@ use crate::{
     PrimaryFenceSourceEvidenceV1, ReplicationFollowerStateV3, StorageValueError,
 };
 use riffdb_types::{
-    ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1, ReplicationPromotionOperationId,
+    LeadershipEpochV1, ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1,
+    ReplicationPromotionOperationId,
 };
 
 /// Exact stable request. Applications cannot select a result frontier, RPO,
@@ -107,12 +108,15 @@ pub struct ReplicationPromotionSelectionV1 {
 
 impl ReplicationPromotionSelectionV1 {
     /// Checks an attached follower's exact drained position against source
-    /// evidence and derives both checked successors before any mutation.
+    /// evidence and derives both checked successors before any mutation. The
+    /// published epoch is the designated `target_epoch`, which must be above
+    /// the source's (`ADR-0403` decision 8); no successor epoch is derived.
     /// The caller still owns proof of drain, durability, ancestry and peer origin.
     pub fn new(
         request: ReplicationPromotionRequestV1,
         follower: ReplicationFollowerStateV3,
         evidence: PrimaryFenceSourceEvidenceV1,
+        target_epoch: LeadershipEpochV1,
     ) -> Result<Self, StorageValueError> {
         let (lineage, applied, _) = follower
             .attached_state()
@@ -129,12 +133,30 @@ impl ReplicationPromotionSelectionV1 {
             {
                 return Err(StorageValueError::IdentityMismatch);
             }
-            switchover_lineage(lineage)?
+            switchover_lineage(lineage, target_epoch)?
         } else {
-            successor_lineage(lineage)?
+            successor_lineage(lineage, target_epoch)?
         };
         let rpo = evidence.application_rpo();
         Self::from_canonical_parts(request, evidence, published, rpo)
+    }
+
+    /// Fixture shorthand: [`Self::new`] at the source's next epoch, as an
+    /// operator designation without a control plane publishes.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    pub fn new_at_next_epoch(
+        request: ReplicationPromotionRequestV1,
+        follower: ReplicationFollowerStateV3,
+        evidence: PrimaryFenceSourceEvidenceV1,
+    ) -> Result<Self, StorageValueError> {
+        let epoch = evidence
+            .fence()
+            .lineage()
+            .leadership_epoch()
+            .checked_next()
+            .ok_or(StorageValueError::SizeOverflow)?;
+        Self::new(request, follower, evidence, epoch)
     }
 
     /// Checks every redundant persisted choice through the same validator.
@@ -154,9 +176,9 @@ impl ReplicationPromotionSelectionV1 {
             {
                 return Err(StorageValueError::IdentityMismatch);
             }
-            switchover_lineage(fence.lineage())?
+            switchover_lineage(fence.lineage(), published_lineage.leadership_epoch())?
         } else {
-            successor_lineage(fence.lineage())?
+            successor_lineage(fence.lineage(), published_lineage.leadership_epoch())?
         };
         if request.fence_operation_id != fence.operation_id()
             || request.target != fence.target()
@@ -205,15 +227,26 @@ impl ReplicationPromotionSelectionV1 {
     }
 }
 
-fn successor_lineage(source: ChangelogLineageV3) -> Result<ChangelogLineageV3, StorageValueError> {
+/// The designated epoch must be above the source's (`ADR-0403` decision 8).
+fn designated_epoch(
+    source: ChangelogLineageV3,
+    target: LeadershipEpochV1,
+) -> Result<LeadershipEpochV1, StorageValueError> {
+    if target <= source.leadership_epoch() {
+        return Err(StorageValueError::IdentityMismatch);
+    }
+    Ok(target)
+}
+
+fn successor_lineage(
+    source: ChangelogLineageV3,
+    target: LeadershipEpochV1,
+) -> Result<ChangelogLineageV3, StorageValueError> {
     let incarnation = source
         .history_incarnation()
         .checked_add(1)
         .ok_or(StorageValueError::SizeOverflow)?;
-    let epoch = source
-        .leadership_epoch()
-        .checked_next()
-        .ok_or(StorageValueError::SizeOverflow)?;
+    let epoch = designated_epoch(source, target)?;
     ChangelogLineageV3::new_with_catalog(
         source.database_id(),
         incarnation,
@@ -223,11 +256,11 @@ fn successor_lineage(source: ChangelogLineageV3) -> Result<ChangelogLineageV3, S
     .map_err(|_| StorageValueError::InvalidShape)
 }
 
-fn switchover_lineage(source: ChangelogLineageV3) -> Result<ChangelogLineageV3, StorageValueError> {
-    let epoch = source
-        .leadership_epoch()
-        .checked_next()
-        .ok_or(StorageValueError::SizeOverflow)?;
+fn switchover_lineage(
+    source: ChangelogLineageV3,
+    target: LeadershipEpochV1,
+) -> Result<ChangelogLineageV3, StorageValueError> {
+    let epoch = designated_epoch(source, target)?;
     ChangelogLineageV3::new_with_catalog(
         source.database_id(),
         source.history_incarnation(),

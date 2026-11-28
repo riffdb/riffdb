@@ -163,7 +163,7 @@ pub(super) fn pending(wide: bool, switchover: bool) -> Receipt {
     receipt.advance(Step::Phase(Phase::Draining)).unwrap();
     receipt.advance(Step::Phase(Phase::Offline)).unwrap();
     receipt
-        .record_selection(Selection::new(request, follower, evidence).unwrap())
+        .record_selection(Selection::new_at_next_epoch(request, follower, evidence).unwrap())
         .unwrap();
     receipt.advance(Step::Phase(Phase::CutoverPending)).unwrap();
     receipt

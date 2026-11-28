@@ -154,7 +154,7 @@ fn current_dispatch_refuses_frozen_version_one_records() {
         None,
     )
     .unwrap();
-    let selection = Selection::new(request, follower, old_source).unwrap();
+    let selection = Selection::new_at_next_epoch(request, follower, old_source).unwrap();
     let mut attempt = Receipt::attempted(
         request,
         current.request_id(),

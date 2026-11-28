@@ -116,7 +116,7 @@ fn attempted() -> Receipt {
 }
 fn selected() -> Selection {
     let (request, follower, evidence) = fixture(2, 7, 11, 3);
-    Selection::new(request, follower, evidence).unwrap()
+    Selection::new_at_next_epoch(request, follower, evidence).unwrap()
 }
 fn offline() -> Receipt {
     let mut r = attempted();
@@ -350,7 +350,7 @@ fn promotion_ledger_retries_freeze_selection_and_retain_conflicting_denials() {
     let (request, follower, evidence) = fixture(2, 7, 11, 4);
     let mut changed = with_invocation(&offline(), request, 9);
     changed
-        .record_selection(Selection::new(request, follower, evidence).unwrap())
+        .record_selection(Selection::new_at_next_epoch(request, follower, evidence).unwrap())
         .unwrap();
     assert!(owner.persist_promotion_receipt(&changed).is_err());
     let exact = with_invocation(&all_progress()[3], request, 9);

@@ -552,8 +552,9 @@ impl SwitchoverAnchor {
         Ok(())
     }
 
-    /// The store's roots must be the predecessor epoch of `new_lineage` and
-    /// hold the handoff point at or below their tail.
+    /// The store's roots must be of an epoch below `new_lineage`'s, which is
+    /// the designated one and never derived (ADR-0403 decision 8), and hold
+    /// the handoff point at or below their tail.
     fn admits(
         &self,
         before: ChangelogHistoryStateV3,
@@ -561,8 +562,7 @@ impl SwitchoverAnchor {
     ) -> Result<(), StorageError> {
         if before.lineage().database_id() != new_lineage.database_id()
             || before.lineage().history_incarnation() != new_lineage.history_incarnation()
-            || before.lineage().leadership_epoch().checked_next()
-                != Some(new_lineage.leadership_epoch())
+            || before.lineage().leadership_epoch() >= new_lineage.leadership_epoch()
             || before.lineage().catalog_digest() != new_lineage.catalog_digest()
             || self.handoff.sequence() > before.tail().sequence()
             || self.handoff.frontier().application() != before.tail().frontier().application()

@@ -254,7 +254,8 @@ pub(crate) async fn execute_switchover(
     let mut attached = false;
     let mut registered_hold_hex = None;
     if !args.skip_reattach {
-        // Phase 3: Register the demoted node on the newly promoted primary at `leadership_epoch + 1`.
+        // Phase 3: Register the demoted node on the newly promoted primary at
+        // the epoch its promotion receipt published.
         let req_id_3 = match next_request_id_bytes() {
             Ok(id) => id,
             Err(err) => return client_error(identity, &err),

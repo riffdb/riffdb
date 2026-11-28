@@ -91,7 +91,7 @@ fn catalog_bound_promotion_preflights_four_counters_and_exact_exhaustion() {
         None,
     )
     .unwrap();
-    let selection = Selection::new(request, follower, source).unwrap();
+    let selection = Selection::new_at_next_epoch(request, follower, source).unwrap();
     let original = value.attempt();
     let mut attempt = Receipt::attempted(
         request,

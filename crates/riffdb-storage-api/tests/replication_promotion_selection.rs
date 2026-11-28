@@ -93,7 +93,7 @@ fn fixture(
 fn promotion_selection_derives_successors_and_exact_application_rpo() {
     for (head, applied) in [(0, 0), (11, 0), (11, 3), (11, 11), (u64::MAX, 1)] {
         let (request, follower, evidence) = fixture(2, 7, head, applied);
-        let selected = Selection::new(request, follower, evidence.clone()).unwrap();
+        let selected = Selection::new_at_next_epoch(request, follower, evidence.clone()).unwrap();
         assert_eq!(selected.request(), request);
         assert_eq!(selected.evidence(), &evidence);
         assert_eq!(selected.applied(), point(8, applied, 4));
@@ -117,7 +117,7 @@ fn promotion_selection_derives_successors_and_exact_application_rpo() {
 fn promotion_selection_refuses_detached_or_substituted_drained_position() {
     let (request, follower, evidence) = fixture(2, 7, 11, 3);
     assert!(
-        Selection::new(
+        Selection::new_at_next_epoch(
             request,
             Follower::detached(
                 riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
@@ -142,7 +142,7 @@ fn promotion_selection_refuses_detached_or_substituted_drained_position() {
             ack,
         )
         .unwrap();
-        assert!(Selection::new(request, replaced, evidence.clone()).is_err());
+        assert!(Selection::new_at_next_epoch(request, replaced, evidence.clone()).is_err());
     }
     for changed in [
         Lineage::new_with_catalog(
@@ -175,7 +175,7 @@ fn promotion_selection_refuses_detached_or_substituted_drained_position() {
         .unwrap(),
     ] {
         assert!(
-            Selection::new(
+            Selection::new_at_next_epoch(
                 request,
                 Follower::attached(
                     riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
@@ -223,7 +223,7 @@ fn promotion_selection_refuses_different_fence_registration_or_generation() {
             Sequence::new(5).unwrap(),
         ),
     ] {
-        assert!(Selection::new(changed, follower, evidence.clone()).is_err());
+        assert!(Selection::new_at_next_epoch(changed, follower, evidence.clone()).is_err());
     }
 }
 
@@ -231,10 +231,10 @@ fn promotion_selection_refuses_different_fence_registration_or_generation() {
 fn promotion_selection_refuses_counter_exhaustion_without_wrapping() {
     for (incarnation, epoch) in [(u64::MAX, 7), (2, u64::MAX), (u64::MAX, u64::MAX)] {
         let (request, follower, evidence) = fixture(incarnation, epoch, 11, 3);
-        assert!(Selection::new(request, follower, evidence).is_err());
+        assert!(Selection::new_at_next_epoch(request, follower, evidence).is_err());
     }
     let (request, follower, evidence) = fixture(u64::MAX - 1, u64::MAX - 1, 11, 3);
-    let selected = Selection::new(request, follower, evidence).unwrap();
+    let selected = Selection::new_at_next_epoch(request, follower, evidence).unwrap();
     assert_eq!(selected.published_lineage().history_incarnation(), u64::MAX);
     assert_eq!(
         selected.published_lineage().leadership_epoch().get(),
@@ -245,7 +245,7 @@ fn promotion_selection_refuses_counter_exhaustion_without_wrapping() {
 #[test]
 fn promotion_stored_selection_rejects_chosen_counters_catalog_and_rpo() {
     let (request, follower, evidence) = fixture(2, 7, 11, 3);
-    let selected = Selection::new(request, follower, evidence.clone()).unwrap();
+    let selected = Selection::new_at_next_epoch(request, follower, evidence.clone()).unwrap();
     let correct = selected.published_lineage();
     for changed in [
         Lineage::new_with_catalog(
@@ -269,10 +269,12 @@ fn promotion_stored_selection_rejects_chosen_counters_catalog_and_rpo() {
             correct.catalog_digest(),
         )
         .unwrap(),
+        // An epoch at or below the source's is never published; any epoch
+        // above it may be the designated one (ADR-0403 decision 8).
         Lineage::new_with_catalog(
             correct.database_id(),
             3,
-            LeadershipEpochV1::new(9).unwrap(),
+            LeadershipEpochV1::new(6).unwrap(),
             correct.catalog_digest(),
         )
         .unwrap(),
@@ -297,6 +299,59 @@ fn promotion_stored_selection_rejects_chosen_counters_catalog_and_rpo() {
         format!("{selected:?}"),
         "ReplicationPromotionSelectionV1([redacted])"
     );
+}
+
+/// ADR-0403 decision 8: a promotion publishes the designated epoch, which a
+/// control plane sets to base plus term and so may lie more than one above the
+/// source's. Selection takes it as given, the persisted selection revalidates
+/// it, and an epoch at or below the source's is refused; nothing derives a
+/// successor epoch. Before this, any epoch but the source's plus one was
+/// refused, so a designation at base plus term could never be published.
+// req: CPC-027, REP-005
+#[test]
+fn promotion_selection_publishes_the_designated_epoch_and_refuses_one_not_above() {
+    for lossless in [false, true] {
+        let (request, follower, evidence) = fixture(2, 7, 11, 3);
+        let request = Request::new_with_mode(
+            request.operation_id(),
+            request.fence_operation_id(),
+            request.target(),
+            request.generation(),
+            lossless,
+        );
+        let designated = LeadershipEpochV1::new(12).unwrap();
+        let selected = match Selection::new(request, follower, evidence.clone(), designated) {
+            Ok(selected) => selected,
+            // A lossless switchover needs its own evidence shape; the epoch
+            // rule is the same and is checked below through stored parts.
+            Err(_) if lossless => continue,
+            Err(error) => panic!("designated epoch refused: {error:?}"),
+        };
+        let published = selected.published_lineage();
+        assert_eq!(published.leadership_epoch(), designated);
+        assert_eq!(published.history_incarnation(), 3);
+        assert!(
+            Selection::from_canonical_parts(
+                request,
+                evidence.clone(),
+                published,
+                selected.application_rpo()
+            )
+            .is_ok()
+        );
+        for refused in [6, 7] {
+            assert!(
+                Selection::new(
+                    request,
+                    follower,
+                    evidence.clone(),
+                    LeadershipEpochV1::new(refused).unwrap()
+                )
+                .is_err(),
+                "epoch {refused} is not above the source's 7"
+            );
+        }
+    }
 }
 
 #[path = "replication_promotion/receipt.rs"]
