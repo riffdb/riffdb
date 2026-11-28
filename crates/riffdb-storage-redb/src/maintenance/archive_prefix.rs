@@ -254,11 +254,13 @@ fn replay_predecessor(
             }
             let before = applier.resume_stream()?;
             let lineage = stage.history.lineage();
+            // The archived frame's header epoch admits any epoch step it
+            // carries (ADR-0403 decisions 6 and 9).
             let wrapper = ChangelogFrameV3::new(
                 ChangelogFrameBindingV3::new(
                     lineage.database_id(),
                     lineage.history_incarnation(),
-                    lineage.leadership_epoch().get(),
+                    frame.binding().leadership_epoch(),
                     lineage.catalog_digest(),
                     before.history_hash(),
                 )

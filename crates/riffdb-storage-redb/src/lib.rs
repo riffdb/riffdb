@@ -279,6 +279,16 @@ pub fn writer_overlay_census_v1() -> u64 {
     checkpoint_census::peak_overlay_charge()
 }
 
+/// The epoch step a canonical `EpochStep` receipt records, for archive
+/// consumers that cross a step (ADR-0403 decisions 6 and 9); `None` for any
+/// other receipt or a noncanonical one.
+#[must_use]
+pub fn archive_epoch_step_of_receipt_v1(
+    receipt: &riffdb_storage_api::AuthoritativeTransactionV3,
+) -> Option<riffdb_storage_api::StoredEpochStepAdministrationV1> {
+    store::changelog_source_control::epoch_step::step_of_receipt(receipt).ok()
+}
+
 /// Reports whether background journal extent retirement or spare-extent
 /// preparation is currently issuing heavy device I/O.
 #[doc(hidden)]

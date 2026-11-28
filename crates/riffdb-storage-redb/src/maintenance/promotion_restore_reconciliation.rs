@@ -55,7 +55,7 @@ impl RestoreReceipt {
             Self::Archived(r) => {
                 r.restored_frontier() == Some(history.anchor().frontier())
                     && r.selection().is_some_and(|selection| {
-                        selection.lineage().leadership_epoch()
+                        selection.replayed_lineage().leadership_epoch()
                             == history.lineage().leadership_epoch()
                     })
             }

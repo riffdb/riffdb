@@ -48,7 +48,7 @@ impl ArchiveRestoreSelectionV3 {
             return Err(StorageValueError::IdentityMismatch);
         }
         if let ArchiveRestoreSuffixV3::Terminal(terminal) = &suffix
-            && (terminal.lineage() != lineage
+            && (!lineage.continues_into(terminal.lineage())
                 || terminal.backup_fence() != backup_fence
                 || terminal.full_backup_manifest_digest() != backup.manifest_checksum().as_bytes())
         {
@@ -72,6 +72,16 @@ impl ArchiveRestoreSelectionV3 {
     #[must_use]
     pub const fn lineage(&self) -> ChangelogLineageV3 {
         self.lineage
+    }
+
+    /// The lineage replay reaches: the terminal record's, which applied any
+    /// epoch step the archive carries (ADR-0403 decision 9), or the backup's.
+    #[must_use]
+    pub fn replayed_lineage(&self) -> ChangelogLineageV3 {
+        match &self.suffix {
+            ArchiveRestoreSuffixV3::Empty => self.lineage,
+            ArchiveRestoreSuffixV3::Terminal(terminal) => terminal.lineage(),
+        }
     }
 
     /// Actual complete backup position, including administration and history hash.

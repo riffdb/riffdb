@@ -6,9 +6,15 @@
 use std::fmt;
 
 use crate::{
-    ChangelogFrameV3, ChangelogHistoryPointV3, ChangelogLineageV3, EmittedChangelogFrameV3,
-    MAX_CHANGELOG_FRAME_BYTES,
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogFrameV3, ChangelogHistoryPointV3,
+    ChangelogLineageV3, EmittedChangelogFrameV3, LeadershipEpochV1, MAX_CHANGELOG_FRAME_BYTES,
+    StoredEpochStepAdministrationV1,
 };
+
+/// Reads the epoch step a canonical `EpochStep` receipt records, or `None`
+/// for any other or noncanonical receipt. Storage owns the record codec.
+pub type ArchiveEpochStepReaderV1 =
+    fn(&AuthoritativeTransactionV3) -> Option<StoredEpochStepAdministrationV1>;
 
 /// Value-free archive failures. No keys, payloads, paths or checksums are exposed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,7 +69,9 @@ impl ArchiveFrameV1 {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
-    /// Exact database, history and leadership binding.
+    /// Exact database, history and leadership binding of the covered
+    /// position: the lineage after applying any epoch step the frame carries
+    /// (ADR-0403 decision 6), never above the frame header's epoch.
     #[must_use]
     pub const fn lineage(&self) -> ChangelogLineageV3 {
         self.lineage
@@ -109,6 +117,7 @@ pub struct ArchiveConsumerV1<S> {
     prior_frame_checksum: [u8; 32],
     pending: Option<ArchiveFrameV1>,
     failure: Option<ArchiveConsumerErrorV1>,
+    epoch_steps: Option<ArchiveEpochStepReaderV1>,
 }
 impl<S: ArchiveFrameSinkV1> ArchiveConsumerV1<S> {
     /// Starts at the caller's independently verified full-backup/archive fence.
@@ -122,7 +131,16 @@ impl<S: ArchiveFrameSinkV1> ArchiveConsumerV1<S> {
             prior_frame_checksum: after.history_hash(),
             pending: None,
             failure: None,
+            epoch_steps: None,
         }
+    }
+
+    /// Lets this consumer cross epoch steps by applying them (ADR-0403
+    /// decision 6). Without a reader a frame above the lineage is refused.
+    #[must_use]
+    pub const fn with_epoch_steps(mut self, reader: ArchiveEpochStepReaderV1) -> Self {
+        self.epoch_steps = Some(reader);
+        self
     }
 
     /// Begins a new replication connection at confirmed progress, preserving
@@ -170,12 +188,13 @@ impl<S: ArchiveFrameSinkV1> ArchiveConsumerV1<S> {
         if bytes.len() > MAX_CHANGELOG_FRAME_BYTES {
             return self.fail(ArchiveConsumerErrorV1::InvalidFrame);
         }
-        if lineage != self.lineage {
-            return self.fail(ArchiveConsumerErrorV1::ForeignLineage);
-        }
         if prior_frame_hash != self.prior_frame_checksum || before != self.position {
             return self.fail(ArchiveConsumerErrorV1::InvalidPosition);
         }
+        let lineage = match self.applied_lineage(lineage, &bytes) {
+            Ok(lineage) => lineage,
+            Err(error) => return self.fail(error),
+        };
         self.pending = Some(ArchiveFrameV1 {
             bytes,
             lineage,
@@ -197,6 +216,7 @@ impl<S: ArchiveFrameSinkV1> ArchiveConsumerV1<S> {
             .ok_or(ArchiveConsumerErrorV1::InvalidPosition)?;
         match self.sink.persist(frame) {
             Ok(()) => {
+                self.lineage = frame.lineage;
                 self.position = frame.covered;
                 self.prior_frame_checksum = frame.frame_checksum;
                 self.pending = None;
@@ -213,6 +233,12 @@ impl<S: ArchiveFrameSinkV1> ArchiveConsumerV1<S> {
     #[must_use]
     pub const fn position(&self) -> ChangelogHistoryPointV3 {
         self.position
+    }
+    /// The lineage at `position()`: the starting lineage, raised only by the
+    /// epoch steps this consumer applied.
+    #[must_use]
+    pub const fn lineage(&self) -> ChangelogLineageV3 {
+        self.lineage
     }
     /// Whether the sole retained frame still requires exact durability resolution.
     #[must_use]
@@ -238,13 +264,17 @@ impl<S: ArchiveFrameSinkV1> ArchiveConsumerV1<S> {
         }
         let (binding, first, covered, digest) = ChangelogFrameV3::inspect_canonical(&bytes)
             .map_err(|_| ArchiveConsumerErrorV1::InvalidFrame)?;
-        if binding.database_id() != self.lineage.database_id()
-            || binding.history_incarnation() != self.lineage.history_incarnation()
-            || binding.leadership_epoch() != self.lineage.leadership_epoch().get()
-            || binding.catalog_digest() != self.lineage.catalog_digest()
-        {
-            return Err(ArchiveConsumerErrorV1::ForeignLineage);
-        }
+        let header = LeadershipEpochV1::new(binding.leadership_epoch())
+            .and_then(|epoch| {
+                ChangelogLineageV3::new_with_catalog(
+                    binding.database_id(),
+                    binding.history_incarnation(),
+                    epoch,
+                    binding.catalog_digest(),
+                )
+                .ok()
+            })
+            .ok_or(ArchiveConsumerErrorV1::ForeignLineage)?;
         if binding.prior_frame_hash() != self.prior_frame_checksum
             || first.predecessor != Some(self.position.sequence())
             || Some(first.sequence) != self.position.sequence().checked_next()
@@ -256,14 +286,59 @@ impl<S: ArchiveFrameSinkV1> ArchiveConsumerV1<S> {
         let frame_checksum = *bytes
             .last_chunk::<32>()
             .ok_or(ArchiveConsumerErrorV1::InvalidFrame)?;
+        let lineage = self.applied_lineage(header, &bytes)?;
         Ok(ArchiveFrameV1 {
-            lineage: self.lineage,
+            lineage,
             before: self.position,
             covered,
             frame_checksum,
             digest,
             bytes,
         })
+    }
+}
+impl<S> ArchiveConsumerV1<S> {
+    /// ADR-0403 decision 6: a frame of this database, incarnation and catalog
+    /// is accepted at or above the consumer's lineage epoch, and the lineage
+    /// changes only by applying an epoch step that leaves it, to an epoch not
+    /// above the frame's. Anchors are crossed only by a new backup. Returns
+    /// the lineage after the frame.
+    fn applied_lineage(
+        &self,
+        header: ChangelogLineageV3,
+        bytes: &[u8],
+    ) -> Result<ChangelogLineageV3, ArchiveConsumerErrorV1> {
+        if !self.lineage.continues_into(header) {
+            return Err(ArchiveConsumerErrorV1::ForeignLineage);
+        }
+        if header.leadership_epoch() == self.lineage.leadership_epoch() {
+            // No step can leave this epoch for one not above the header.
+            return Ok(self.lineage);
+        }
+        let reader = self
+            .epoch_steps
+            .ok_or(ArchiveConsumerErrorV1::ForeignLineage)?;
+        let frame =
+            ChangelogFrameV3::decode(bytes).map_err(|_| ArchiveConsumerErrorV1::InvalidFrame)?;
+        let mut lineage = self.lineage;
+        for receipt in frame.receipts() {
+            match receipt.attribution() {
+                ChangelogAttributionV3::EpochStep => {
+                    let step = reader(receipt).ok_or(ArchiveConsumerErrorV1::InvalidFrame)?;
+                    if step.to_epoch() > header.leadership_epoch() {
+                        return Err(ArchiveConsumerErrorV1::InvalidFrame);
+                    }
+                    lineage = step
+                        .successor_lineage(lineage)
+                        .map_err(|_| ArchiveConsumerErrorV1::InvalidFrame)?;
+                }
+                ChangelogAttributionV3::Promotion | ChangelogAttributionV3::RestoreAnchor => {
+                    return Err(ArchiveConsumerErrorV1::InvalidFrame);
+                }
+                _ => {}
+            }
+        }
+        Ok(lineage)
     }
 }
 impl<S> fmt::Debug for ArchiveConsumerV1<S> {

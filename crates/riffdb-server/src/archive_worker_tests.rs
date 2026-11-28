@@ -377,3 +377,62 @@ fn an_ended_collector_or_a_poisoned_registry_reports_the_archive_degraded() {
     poison(&configured);
     assert_eq!(configured.health(), Some(Degraded), "a poisoned registry");
 }
+
+/// ADR-0403 decisions 6 and 9: when the source steps its epoch, the archive
+/// keeps extending: its stream pinned at the old epoch ends at the step and
+/// reopens at the archive's applied lineage, the step is archived and
+/// applied, and a restarted worker resumes at the stepped lineage.
+// req: CPC-027
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archive_extends_across_an_epoch_step() {
+    use riffdb_storage_api::EpochStepPort as _;
+    let fixture = fixture();
+    let (publisher, publications) = ReplicationPublication::channel();
+    publisher.observe_published_snapshot_v3(fixture.pin.clone());
+    let mut worker = Worker::start(
+        fixture.archive.clone(),
+        fixture.root.path().join("backups"),
+        publications.clone(),
+        fixture._ports.archive_job_engine_custody_v1(),
+    );
+    caught_up(&mut worker, fixture.head).await;
+    let before = fixture.pin.authoritative_state_v3().unwrap().history();
+    let to = riffdb_types::LeadershipEpochV1::new(before.lineage().leadership_epoch().get() + 2)
+        .unwrap();
+    let outcome = fixture
+        ._ports
+        .step_epoch(riffdb_storage_api::EpochStepRequestV1 {
+            to_epoch: to,
+            history_incarnation: before.lineage().history_incarnation(),
+            anchor_sequence: before.tail().sequence(),
+            anchor_hash: before.tail().history_hash(),
+            designation_digest: [0x5e; 32],
+        })
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        riffdb_storage_api::EpochStepOutcomeV1::Stepped(_)
+    ));
+    let stepped = fixture._ports.published_changelog_snapshot_v3().unwrap();
+    let head = stepped.authoritative_state_v3().unwrap().history().tail();
+    publisher.observe_published_snapshot_v3(stepped);
+    worker.wake.notify_one();
+    caught_up(&mut worker, head).await;
+    worker.join();
+    let archive = RedbVerifiedArchiveBackup::open(&fixture.root.path().join("backups/baseline"))
+        .unwrap()
+        .open_archive(fixture.archive.path(), fixture.archive.encryption())
+        .unwrap();
+    assert_eq!(archive.position(), head);
+    assert_eq!(archive.applied_lineage().leadership_epoch(), to);
+    drop(archive);
+    // A restarted worker opens at the archive's stepped lineage.
+    let mut worker = Worker::start(
+        fixture.archive.clone(),
+        fixture.root.path().join("backups"),
+        publications,
+        fixture._ports.archive_job_engine_custody_v1(),
+    );
+    caught_up(&mut worker, head).await;
+    worker.join();
+}

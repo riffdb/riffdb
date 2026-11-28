@@ -349,7 +349,9 @@ impl RedbArchiveRestoreStage {
             if reconnect && applier.resume_stream()? != manifest.before() {
                 return Err(corrupt());
             }
-            if applier.apply_frame(&bytes)? != manifest.covered() {
+            if applier.apply_frame(&bytes)? != manifest.covered()
+                || applier.durable_history()?.lineage() != manifest.lineage()
+            {
                 return Err(corrupt());
             }
             edge("frame-applied");

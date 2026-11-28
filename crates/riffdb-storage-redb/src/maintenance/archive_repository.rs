@@ -290,6 +290,13 @@ impl RedbArchiveRepository {
             .map_or(self.backup_fence, |manifest| manifest.covered())
     }
 
+    /// The lineage at `position()`: the head record's, which applied every
+    /// archived epoch step (ADR-0403 decision 9), or the backup's.
+    pub fn applied_lineage(&self) -> ChangelogLineageV3 {
+        self.head
+            .map_or(self.lineage, |manifest| manifest.lineage())
+    }
+
     /// The exact selected external descriptor, absent for an empty archive.
     pub const fn head(&self) -> Option<ArchiveManifestV1> {
         self.head
@@ -367,7 +374,7 @@ impl RedbArchiveRepository {
     }
 
     fn check_binding(&self, manifest: &ArchiveManifestV1) -> Result<(), Error> {
-        if manifest.lineage() != self.lineage {
+        if !self.lineage.continues_into(manifest.lineage()) {
             return Err(Error::ForeignLineage);
         }
         if manifest.backup_fence() != self.backup_fence
@@ -736,7 +743,7 @@ impl RedbArchiveRepository {
 impl ArchiveFrameSinkV1 for RedbArchiveRepository {
     fn persist(&mut self, frame: &ArchiveFrameV1) -> Result<(), Error> {
         self.verify()?;
-        if frame.lineage() != self.lineage {
+        if !self.applied_lineage().continues_into(frame.lineage()) {
             return Err(Error::ForeignLineage);
         }
         if let Some(head) = self.head

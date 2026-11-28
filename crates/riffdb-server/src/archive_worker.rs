@@ -130,6 +130,23 @@ struct Status {
     failure: Option<Error>,
 }
 
+fn open_cursor(
+    lineage: ChangelogLineageV3,
+    position: ChangelogHistoryPointV3,
+    pin: &dyn PublishedDurableSnapshot,
+) -> Result<ChangelogFrameCursorV3, Error> {
+    let handshake = ReplicationHandshakeV3::new(
+        lineage,
+        position,
+        ChangelogFrameV3::IDENTITY,
+        lineage.catalog_digest(),
+        MAX_CHANGELOG_FRAME_BYTES as u64,
+        MAX_STAGED_COMMANDS as u64,
+    )
+    .map_err(|_| Error::ResyncRequired)?;
+    ChangelogFrameCursorV3::open(pin, handshake).map_err(|_| Error::ResyncRequired)
+}
+
 struct Pump<S> {
     consumer: ArchiveConsumerV1<S>,
     cursor: ChangelogFrameCursorV3,
@@ -141,18 +158,11 @@ impl<S: ArchiveFrameSinkV1> Pump<S> {
         position: ChangelogHistoryPointV3,
         pin: &dyn PublishedDurableSnapshot,
     ) -> Result<Self, Error> {
-        let handshake = ReplicationHandshakeV3::new(
-            lineage,
-            position,
-            ChangelogFrameV3::IDENTITY,
-            lineage.catalog_digest(),
-            MAX_CHANGELOG_FRAME_BYTES as u64,
-            MAX_STAGED_COMMANDS as u64,
-        )
-        .map_err(|_| Error::ResyncRequired)?;
-        let cursor =
-            ChangelogFrameCursorV3::open(pin, handshake).map_err(|_| Error::ResyncRequired)?;
-        let mut consumer = ArchiveConsumerV1::new(sink, lineage, position);
+        let cursor = open_cursor(lineage, position, pin)?;
+        // The consumer crosses epoch steps by applying them (ADR-0403
+        // decision 6); `lineage` is the archive's applied lineage.
+        let mut consumer = ArchiveConsumerV1::new(sink, lineage, position)
+            .with_epoch_steps(riffdb_storage_redb::archive_epoch_step_of_receipt_v1);
         consumer.begin_stream()?;
         Ok(Self { consumer, cursor })
     }
@@ -163,9 +173,19 @@ impl<S: ArchiveFrameSinkV1> Pump<S> {
             return Ok(true);
         }
         if let Some(pin) = pin {
-            self.cursor
-                .advance_snapshot(pin)
-                .map_err(|_| Error::ResyncRequired)?;
+            match self.cursor.advance_snapshot(pin) {
+                Ok(()) => {}
+                // A stream pinned at one epoch ends at a later epoch step and
+                // reopens at the archive's applied lineage, where it receives
+                // the step (ADR-0403 decisions 6 and 9). A promotion since
+                // re-anchors, so that reopen is refused and stays a resync.
+                Err(riffdb_storage_api::ReplicationStreamErrorV3::StaleEpoch) => {
+                    self.cursor =
+                        open_cursor(self.consumer.lineage(), self.consumer.position(), pin)?;
+                    self.consumer.begin_stream()?;
+                }
+                Err(_) => return Err(Error::ResyncRequired),
+            }
         }
         let Some(frame) = self
             .cursor
@@ -504,7 +524,9 @@ fn collect(
         archive.encryption(),
         cancellation,
     )?;
-    let lineage = backup.history().lineage();
+    // The lineage at the archive's position: the backup's, raised by any
+    // epoch step the archive already applied (ADR-0403 decision 9).
+    let lineage = sink.applied_lineage();
     if let Some(observer) = observer {
         let archive_name = archive.name().clone();
         sink.set_confirmed_frame_observer(Arc::new(move |summary| {

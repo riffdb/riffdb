@@ -104,7 +104,7 @@ pub(super) fn archive(
         let receipt = AuthoritativeTransactionV3::new(
             AuthoritativeTransactionBindingV3 {
                 database_id: history.lineage().database_id(),
-                history_incarnation: 1,
+                history_incarnation: history.lineage().history_incarnation(),
                 predecessor: Some(before.sequence()),
                 sequence: before.sequence().checked_next().unwrap(),
                 predecessor_frontier: before.frontier(),
@@ -118,8 +118,8 @@ pub(super) fn archive(
         let frame = ChangelogFrameV3::new(
             ChangelogFrameBindingV3::new(
                 history.lineage().database_id(),
-                1,
-                1,
+                history.lineage().history_incarnation(),
+                history.lineage().leadership_epoch().get(),
                 history.lineage().catalog_digest(),
                 before.history_hash(),
             )
@@ -133,6 +133,274 @@ pub(super) fn archive(
         before = consumer.append(frame).unwrap();
     }
     (consumer.into_sink(), before)
+}
+
+/// One empty ordinary receipt after `before` under `history`'s lineage.
+fn ordinary_after(
+    history: ChangelogHistoryStateV3,
+    before: ChangelogHistoryPointV3,
+) -> AuthoritativeTransactionV3 {
+    AuthoritativeTransactionV3::new(
+        AuthoritativeTransactionBindingV3 {
+            database_id: history.lineage().database_id(),
+            history_incarnation: history.lineage().history_incarnation(),
+            predecessor: Some(before.sequence()),
+            sequence: before.sequence().checked_next().unwrap(),
+            predecessor_frontier: before.frontier(),
+            covered_frontier: before.frontier(),
+            prior_history_hash: before.history_hash(),
+        },
+        ChangelogAttributionV3::OutboxTransition,
+        vec![],
+    )
+    .unwrap()
+}
+
+/// An archive whose frames cross one epoch step (ADR-0403 decisions 6 and
+/// 9): an ordinary frame at the backup's epoch, a frame headed at epoch 3
+/// carrying an ordinary receipt and the step from 1 to 3 (the sender stepped
+/// before emitting it), then an ordinary frame at 3. Returns the archive and
+/// the replayed history it must reach.
+pub(super) fn archive_across_a_step(
+    scope: &crate::test_path::ScopedDirectory,
+    backup: &Path,
+) -> (crate::RedbArchiveRepository, ChangelogHistoryStateV3) {
+    use crate::store::changelog_source_control::epoch_step::canonical_receipt;
+    let binding = crate::RedbVerifiedArchiveBackup::open(backup).unwrap();
+    let mut history = binding.history();
+    let repository = binding
+        .open_archive(
+            &scope.join("archive"),
+            ArchiveEncryptionPostureV1::Unencrypted,
+        )
+        .unwrap();
+    let mut consumer = ArchiveConsumerV1::new(repository, history.lineage(), history.tail())
+        .with_epoch_steps(crate::archive_epoch_step_of_receipt_v1);
+    let frame = |before: ChangelogHistoryStateV3, header: u64, receipts| {
+        ChangelogFrameV3::new(
+            ChangelogFrameBindingV3::new(
+                before.lineage().database_id(),
+                before.lineage().history_incarnation(),
+                header,
+                before.lineage().catalog_digest(),
+                before.tail().history_hash(),
+            )
+            .unwrap(),
+            receipts,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let first = ordinary_after(history, history.tail());
+    let start = history;
+    history = history.advance(&first).unwrap();
+    consumer.begin_stream().unwrap();
+    consumer.append(frame(start, 1, vec![first])).unwrap();
+    let pre = ordinary_after(history, history.tail());
+    let start = history;
+    history = history.advance(&pre).unwrap();
+    let step = StoredEpochStepAdministrationV1::at_anchor(
+        history.lineage(),
+        history.tail(),
+        LeadershipEpochV1::new(3).unwrap(),
+        [0x5a; 32],
+    )
+    .unwrap();
+    let step_receipt = canonical_receipt(&step).unwrap();
+    history = history.advance_epoch_step(&step_receipt, &step).unwrap();
+    consumer.begin_stream().unwrap();
+    consumer
+        .append(frame(start, 3, vec![pre, step_receipt]))
+        .expect("a frame above the lineage carrying its step is archived");
+    let after = ordinary_after(history, history.tail());
+    let start = history;
+    history = history.advance(&after).unwrap();
+    consumer.begin_stream().unwrap();
+    consumer
+        .append(frame(start, 3, vec![after]))
+        .expect("the archive extends at the stepped epoch");
+    assert_eq!(consumer.position(), history.tail());
+    (consumer.into_sink(), history)
+}
+
+/// ADR-0403 decision 9: archive replay applies an epoch step as a follower
+/// does, so the restored history reaches the stepped epoch and validates.
+// req: CPC-027
+#[test]
+fn archive_replay_applies_an_epoch_step() {
+    let scope = crate::test_path::ScopedDirectory::new("archive-replay-step");
+    let (backup, original) =
+        crate::maintenance::archive_backup_tests::backup_current_source(&scope);
+    let (repository, expected) = archive_across_a_step(&scope, &backup);
+    assert_eq!(original.lineage().leadership_epoch().get(), 1);
+    let stage = materialize(&scope, &backup, "stage");
+    let path = stage.staged_database_file().to_path_buf();
+    let stage = stage
+        .begin_archive_replay(repository, &AtomicBool::new(false))
+        .unwrap();
+    let applier = validated_applier(&path);
+    let replayed = stage.replay(applier, &AtomicBool::new(false)).unwrap();
+    assert_eq!(replayed.history(), expected);
+    assert_eq!(replayed.history().lineage().leadership_epoch().get(), 3);
+    crate::startup::RedbOfflineIntegrityScrub::from_inputs(&path, inputs())
+        .run_follower()
+        .unwrap();
+    replayed.discard().unwrap();
+}
+
+/// ADR-0403 decision 9: a backup taken after an epoch step carries the
+/// step as history. Its private restore stage reopens at the stepped epoch
+/// and passes complete follower validation.
+// req: CPC-027
+#[test]
+fn a_backup_after_an_epoch_step_restores_and_validates() {
+    let scope = crate::test_path::ScopedDirectory::new("backup-after-step");
+    let source = scope.join("source.redb");
+    let mut store = crate::RedbStore::open(&source).unwrap();
+    let id = DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x79; 10]).unwrap();
+    store.initialize_database(id).unwrap();
+    drop(store);
+    let stepped = {
+        let store = crate::RedbStore::open(&source).unwrap();
+        let ports = crate::store::RedbDormantPorts {
+            shared: store.shared,
+        }
+        .into_operational_after_catalog_validation()
+        .unwrap();
+        let read = || {
+            ports
+                .published_changelog_snapshot_v3()
+                .unwrap()
+                .authoritative_state_v3()
+                .unwrap()
+                .history()
+        };
+        let before = read();
+        let outcome = ports
+            .step_epoch(EpochStepRequestV1 {
+                to_epoch: LeadershipEpochV1::new(4).unwrap(),
+                history_incarnation: before.lineage().history_incarnation(),
+                anchor_sequence: before.tail().sequence(),
+                anchor_hash: before.tail().history_hash(),
+                designation_digest: [0x5d; 32],
+            })
+            .unwrap();
+        assert!(matches!(outcome, EpochStepOutcomeV1::Stepped(_)));
+        read()
+    };
+    assert_eq!(stepped.lineage().leadership_epoch().get(), 4);
+    let backup = scope.join("backup");
+    crate::RedbOfflineBackup::bind(&source, &backup)
+        .create_offline_backup(
+            &BackupBuildMetadataV1::new("0.1.0", "abc", "rustc", 1, vec![]).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        crate::RedbVerifiedArchiveBackup::open(&backup)
+            .unwrap()
+            .history(),
+        stepped
+    );
+    let (repository, _) = archive(&scope, &backup);
+    let stage = materialize(&scope, &backup, "stage");
+    let path = stage.staged_database_file().to_path_buf();
+    let stage = stage
+        .begin_archive_replay(repository, &AtomicBool::new(false))
+        .unwrap();
+    let applier = validated_applier(&path);
+    assert_eq!(applier.durable_history().unwrap(), stepped);
+    let replayed = stage.replay(applier, &AtomicBool::new(false)).unwrap();
+    assert_eq!(replayed.history().lineage(), stepped.lineage());
+    crate::startup::RedbOfflineIntegrityScrub::from_inputs(&path, inputs())
+        .run_follower()
+        .unwrap();
+    replayed.discard().unwrap();
+}
+
+/// ADR-0403 decision 6 at the archive consumer: a step above its frame's
+/// epoch, a raised frame without a step reader and a frame below the stepped
+/// lineage are refused, with nothing persisted.
+// req: CPC-027, REP-003
+#[test]
+fn an_archive_consumer_refuses_frames_below_its_lineage_and_steps_above_the_frame() {
+    use crate::store::changelog_source_control::epoch_step::canonical_receipt;
+    let scope = crate::test_path::ScopedDirectory::new("archive-step-refusals");
+    let (backup, history) = crate::maintenance::archive_backup_tests::backup_current_source(&scope);
+    let frame = |header: u64, prior: [u8; 32], receipts| {
+        ChangelogFrameV3::new(
+            ChangelogFrameBindingV3::new(
+                history.lineage().database_id(),
+                history.lineage().history_incarnation(),
+                header,
+                history.lineage().catalog_digest(),
+                prior,
+            )
+            .unwrap(),
+            receipts,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let step = StoredEpochStepAdministrationV1::at_anchor(
+        history.lineage(),
+        history.tail(),
+        LeadershipEpochV1::new(5).unwrap(),
+        [0x5a; 32],
+    )
+    .unwrap();
+    let step = canonical_receipt(&step).unwrap();
+    let consumer = |name: &str, reader: bool| {
+        let repository = crate::RedbVerifiedArchiveBackup::open(&backup)
+            .unwrap()
+            .open_archive(&scope.join(name), ArchiveEncryptionPostureV1::Unencrypted)
+            .unwrap();
+        let consumer = ArchiveConsumerV1::new(repository, history.lineage(), history.tail());
+        if reader {
+            consumer.with_epoch_steps(crate::archive_epoch_step_of_receipt_v1)
+        } else {
+            consumer
+        }
+    };
+    let prior = history.tail().history_hash();
+    let mut above = consumer("above", true);
+    assert_eq!(
+        above
+            .append(frame(4, prior, vec![step.clone()]))
+            .unwrap_err(),
+        ArchiveConsumerErrorV1::InvalidFrame,
+        "a step above its frame's epoch"
+    );
+    let mut unread = consumer("unread", false);
+    assert_eq!(
+        unread
+            .append(frame(5, prior, vec![step.clone()]))
+            .unwrap_err(),
+        ArchiveConsumerErrorV1::ForeignLineage,
+        "a raised frame without a step reader"
+    );
+    let mut stepped = consumer("stepped", true);
+    stepped.append(frame(5, prior, vec![step])).unwrap();
+    assert_eq!(stepped.lineage().leadership_epoch().get(), 5);
+    let below = ordinary_after(history, stepped.position());
+    let position = stepped.position();
+    stepped.begin_stream().unwrap();
+    assert_eq!(
+        stepped
+            .append(frame(3, position.history_hash(), vec![below]))
+            .unwrap_err(),
+        ArchiveConsumerErrorV1::ForeignLineage,
+        "a frame below the stepped lineage"
+    );
+    assert_eq!(stepped.into_sink().position(), position);
+    for refused in [above, unread] {
+        assert_eq!(
+            refused.into_sink().position(),
+            history.tail(),
+            "nothing persisted"
+        );
+    }
 }
 
 #[test]

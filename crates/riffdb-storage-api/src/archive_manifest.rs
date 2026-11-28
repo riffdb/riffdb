@@ -70,11 +70,14 @@ impl ArchiveManifestV1 {
     }
 
     /// Links a complete successor while preserving the original backup binding.
+    /// The lineage is the covered position's, which an epoch step inside the
+    /// frame may raise (ADR-0403 decision 9).
     pub fn next(&self, frame: &ArchiveFrameV1) -> Result<Self, Error> {
-        if frame.lineage() != self.lineage || frame.before() != self.covered {
+        if !self.lineage.continues_into(frame.lineage()) || frame.before() != self.covered {
             return Err(Error::InvalidPosition);
         }
         let result = Self {
+            lineage: frame.lineage(),
             previous_manifest_digest: Some(self.digest()),
             before: frame.before(),
             covered: frame.covered(),
@@ -92,7 +95,7 @@ impl ArchiveManifestV1 {
             None => self.previous_manifest_digest.is_none() && self.before == self.backup_fence,
             Some(previous) => {
                 self.previous_manifest_digest == Some(previous.digest())
-                    && self.lineage == previous.lineage
+                    && previous.lineage.continues_into(self.lineage)
                     && self.full_backup_manifest_digest == previous.full_backup_manifest_digest
                     && self.encryption_posture == previous.encryption_posture
                     && self.backup_fence == previous.backup_fence
@@ -118,9 +121,11 @@ impl ArchiveManifestV1 {
         if digest != self.frame_digest {
             return Err(Error::InvalidFrame);
         }
+        // The header carries the sender's epoch, at or above the covered
+        // position's lineage epoch (ADR-0403 decision 6).
         if binding.database_id() != self.lineage.database_id()
             || binding.history_incarnation() != self.lineage.history_incarnation()
-            || binding.leadership_epoch() != self.lineage.leadership_epoch().get()
+            || binding.leadership_epoch() < self.lineage.leadership_epoch().get()
             || binding.catalog_digest() != self.lineage.catalog_digest()
         {
             return Err(Error::ForeignLineage);
