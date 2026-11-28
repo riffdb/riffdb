@@ -568,13 +568,15 @@ impl PinnedDirectory {
         let observed = riffdb_storage_api::decode_durable_format_marker_v1(&encoded)
             .map_err(|error| refusal(crate::RedbDurableFormatPreflightError::Marker(error)))?;
         if observed != riffdb_storage_api::current_durable_format_fence_marker() {
-            return Err(refusal(
-                crate::RedbDurableFormatPreflightError::Unsupported(
-                    riffdb_storage_api::DurableFormatPreflightError::unsupported_format(
-                        observed.identity(),
-                    ),
+            // A fence beside a restore or publication target is never the
+            // input's identity: it refuses with its existing class and names
+            // no identity (`ADR-0404` Amendment 1 decision 3).
+            return Err(refusal(crate::RedbDurableFormatPreflightError::Unsupported(
+                riffdb_storage_api::DurableFormatPreflightError::unsupported_format(
+                    observed.identity(),
                 ),
-            ));
+            ))
+            .without_format_identities());
         }
         Ok(true)
     }

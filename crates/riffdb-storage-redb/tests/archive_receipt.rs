@@ -657,3 +657,62 @@ fn unsupported_format_receipt_goldens_preserve_both_identities_and_the_remedy() 
     fs::write(&path, contradict_action(&bytes, &refusal)).unwrap();
     assert!(store.read_archive_receipt(id).is_err());
 }
+
+#[test]
+// req: AFC-016
+fn a_create_backup_receipt_never_records_the_unsupported_format_refusal() {
+    // ADR-0404: only a restore records the refusal. A create-backup receipt
+    // carrying it is refused before any byte is written, and the receipt on
+    // disk stays the accepted one.
+    let root = Root::new();
+    let (mut store, _) = root.open();
+    let backup = BackupNameV1::new("created").unwrap();
+    let confirmation = OfflineMaintenanceReplacementConfirmation::NotProvided;
+    let id =
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1000, [14; 10]).unwrap();
+    let mut create = OfflineMaintenanceReceiptV1::accepted(
+        id,
+        OfflineMaintenanceOperationKind::CreateBackup,
+        backup.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::CreateBackup,
+            &backup,
+            confirmation,
+        ),
+        confirmation,
+        OfflineMaintenanceAdmissionV1::new(
+            ActorId::new("operator").unwrap(),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(1000, [7; 10]).unwrap(),
+            None,
+        ),
+    )
+    .unwrap();
+    store.create_or_read_receipt(&create).unwrap();
+    let path = root
+        .0
+        .join("backups/.maintenance/receipts")
+        .join(format!("{id}.receipt-v1"));
+    let accepted = fs::read(&path).unwrap();
+    let refused = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+        retained: format_identity(3, 1),
+        binary: format_identity(2, 4),
+        action: FormatRemedy::UseNewerRelease,
+    };
+    if create
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(refused))
+        .is_ok()
+    {
+        assert!(
+            store.replace_receipt(&create).is_err(),
+            "a create-backup receipt recorded the refusal"
+        );
+    }
+    assert_eq!(fs::read(&path).unwrap(), accepted);
+    let read = store.read_receipt(id).unwrap().unwrap();
+    assert!(
+        read.transitions()
+            .iter()
+            .all(|transition| transition.failure().is_none())
+    );
+}

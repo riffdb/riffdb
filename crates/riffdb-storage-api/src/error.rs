@@ -198,6 +198,16 @@ impl StorageError {
         self.format_refusal
     }
 
+    /// The same refusal without its decoded identities, for a marker or fence
+    /// beside a restore target rather than in the backup or archive it reads:
+    /// such a refusal keeps its existing class (`ADR-0404` Amendment 1
+    /// decision 3).
+    #[must_use]
+    pub const fn without_format_identities(mut self) -> Self {
+        self.format_refusal = None;
+        self
+    }
+
     /// Returns the closed failure kind.
     #[must_use]
     pub const fn kind(&self) -> StorageErrorKind {

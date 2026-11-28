@@ -116,7 +116,11 @@ pub(super) fn encode_receipt(
     output.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for transition in receipt.transitions() {
         output.u8(transition.receipt_phase().tag())?;
-        output.failure(transition.failure(), true)?;
+        // ADR-0404: only a restore records the unsupported-format refusal.
+        output.failure(
+            transition.failure(),
+            receipt.operation_kind() == OfflineMaintenanceOperationKind::RestoreBackup,
+        )?;
     }
 
     let mut bytes = output.finish();
@@ -235,7 +239,12 @@ fn decode_receipt_body(
         let failure_tag = input.u8()?;
         let transition = match (phase, failure_tag) {
             (OfflineMaintenanceReceiptPhaseV1::FailedClosed, tag) => {
-                OfflineMaintenanceReceiptTransitionV1::failed(input.failure(tag, true)?)
+                // ADR-0404: only a restore records the unsupported-format
+                // refusal; tag 9 under any other kind is corrupt.
+                OfflineMaintenanceReceiptTransitionV1::failed(input.failure(
+                    tag,
+                    operation_kind == OfflineMaintenanceOperationKind::RestoreBackup,
+                )?)
             }
             (_, 0) => OfflineMaintenanceReceiptTransitionV1::phase(phase),
             (_, _) => return Err(corrupt()),
@@ -450,7 +459,11 @@ fn encode_receipt_pre_fence(
     output.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for transition in receipt.transitions() {
         output.u8(transition.receipt_phase().tag())?;
-        output.failure(transition.failure(), true)?;
+        // ADR-0404: only a restore records the unsupported-format refusal.
+        output.failure(
+            transition.failure(),
+            receipt.operation_kind() == OfflineMaintenanceOperationKind::RestoreBackup,
+        )?;
     }
 
     let mut bytes = output.finish();

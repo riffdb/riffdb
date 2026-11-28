@@ -168,9 +168,8 @@ fn fixture(
     } else {
         ""
     };
-    let name = format!(
-        "fixtures/compatibility/offline-maintenance-{phase}-receipt-{version}{suffix}.hex"
-    );
+    let name =
+        format!("fixtures/compatibility/offline-maintenance-{phase}-receipt-{version}{suffix}.hex");
     let text = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() + "\n";
     if check {
         if fs::read(root.join(&name))? != text.as_bytes() {

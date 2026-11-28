@@ -337,8 +337,11 @@ fn native_transfer_reconciliation_resumes_owned_partial_transfer_without_copy_pr
 
 /// CVT-013: a foreign fence beside the configured target refuses the native
 /// transfer as an unsupported format before its Prepared intent exists, so
-/// nothing is left uncertain and recovery has nothing to finish.
-// req: CVT-013
+/// nothing is left uncertain and recovery has nothing to finish. `ADR-0404`
+/// Amendment 1 decision 3: the target's fence is not the backup's identity,
+/// so the refusal carries no format identities and the restore keeps its
+/// existing class, `artifact_invalid`.
+// req: CVT-013, AFC-016
 #[test]
 fn native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent() {
     let scope = crate::test_path::ScopedDirectory::new("native-transfer-foreign-fence");
@@ -367,6 +370,10 @@ fn native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent() {
         .publish_sealed_restore(sealed, OfflineRestoreOverwritePolicyV1::RefuseNonEmpty)
         .unwrap_err();
     assert_eq!(error.kind(), StorageErrorKind::IncompatibleFormat);
+    assert!(
+        error.format_refusal().is_none(),
+        "a target fence names no identity: {error:?}"
+    );
     let intent = root
         .join("backups/.maintenance/receipts")
         .join(format!("{operation}.publication-intent-v1"));

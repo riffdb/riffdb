@@ -3149,8 +3149,11 @@ impl RedbOfflineRestore {
         // CVT-013: the restored store carries this release's fence marker,
         // written before its v2 marker (`ADR-0399` decision 5). A private
         // stage drops it when sealed; publication writes the target's own.
-        crate::format_preflight::ensure_current_fence(&target_artifact)
-            .map_err(crate::store::format_preflight_storage_error)?;
+        // A foreign fence beside the target is not the backup's identity
+        // (`ADR-0404` Amendment 1 decision 3).
+        crate::format_preflight::ensure_current_fence(&target_artifact).map_err(|error| {
+            crate::store::format_preflight_storage_error(error).without_format_identities()
+        })?;
         staged_format_marker.rename_to(&target_format_marker)?;
         if (custody.is_none() || cfg!(not(all(unix, not(test)))))
             && sync_directory(&self.target_directory).is_err()
@@ -3716,6 +3719,26 @@ pub(crate) fn read_backup_manifest_binding(
         manifest.last_commit_sequence(),
     );
     Ok((manifest, identity))
+}
+
+/// Decides only the backup's own release format from its bounded manifest and
+/// checksummed format marker, before any target is opened or any credential
+/// is authorized (`ADR-0404` Amendment 1 decision 2). It grants no restore
+/// authority: every later step still validates the complete backup.
+pub(crate) fn preflight_backup_format(directory: &Path) -> Result<(), StorageError> {
+    let (manifest, _) = read_backup_manifest_binding(directory)?;
+    if let Some(expected) = manifest_format_marker_checksum(&manifest)? {
+        // Bounded by the larger of the two marker encodings.
+        let bytes = read_bounded_file(
+            &directory.join(FORMAT_MARKER_ARTIFACT_FILE_NAME),
+            riffdb_storage_api::DURABLE_FORMAT_MARKER_V1_BYTES,
+        )?;
+        if Sha256::digest(&bytes).as_slice() != expected.as_bytes() {
+            return Err(corrupt());
+        }
+        validate_manifest_format_marker_bytes(&bytes, &manifest)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_immutable_backup_metadata(
