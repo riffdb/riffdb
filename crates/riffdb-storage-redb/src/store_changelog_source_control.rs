@@ -360,6 +360,20 @@ impl ReplicationSourceControl {
         Ok([sample[5], sample[6]])
     }
 
+    /// Whether a follower acknowledgement is on the release path: its proof
+    /// is complete and only checked continuation remains, or it is already
+    /// prepared for its writer turn. Such work is neither delayed by nor
+    /// charged to source maintenance pacing (ADR-0296 Amendment 1); initial
+    /// proof validation stays paced.
+    pub(crate) fn acknowledgement_is_foreground(&self) -> bool {
+        self.prepared_acknowledgement.is_some()
+            || self.online_validation.as_ref().is_some_and(
+                crate::changelog_v3_retained_validation::RetainedHistoryValidation::is_complete,
+            )
+    }
+
+    /// Reports one acknowledgement step's work, and charges it to source
+    /// maintenance pacing only when `paced` (ADR-0296 Amendment 1).
     pub(crate) fn charge_acknowledgement_work(
         &mut self,
         started: std::time::Instant,
@@ -367,9 +381,12 @@ impl ReplicationSourceControl {
         writer_wait_us: u64,
         gate_held_us: u64,
         result: &Result<bool, Refusal>,
+        paced: bool,
     ) {
         let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.charge_source_work(started);
+        if paced {
+            self.charge_source_work(started);
+        }
         let [initial_rows, continued_rows] = self
             .online_validation
             .as_ref()

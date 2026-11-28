@@ -146,45 +146,6 @@ fn quorum_section() -> String {
     )
 }
 
-/// Resolves an `OutcomeUnknown` migration start through the status read. The
-/// operation is found in a phase still in progress, or, once the primary has
-/// cut over on its own, the read withholds that terminal phase until a
-/// follower acknowledges it and answers `OutcomeUnknown` itself. Both prove the
-/// start was accepted; a start that never committed is not found.
-async fn resolve_unknown_start(
-    control: &mut RiffDbClient,
-    app: &CallMetadata,
-    operation: ContractMigrationOperationId,
-) {
-    let status = control
-        .get_contract_migration_operation(
-            v1::GetContractMigrationOperationRequest {
-                request_id: next_request_id(),
-                operation_id: operation.as_bytes().to_vec(),
-            },
-            app,
-        )
-        .await;
-    match status {
-        Ok(response) => match response.result {
-            Some(v1::get_contract_migration_operation_response::Result::Found(found)) => {
-                assert_eq!(found.operation_id, operation.as_bytes().to_vec());
-                assert_eq!(
-                    found.failure,
-                    v1::ContractMigrationFailureClass::Unspecified as i32,
-                    "the accepted start has not failed"
-                );
-            }
-            other => panic!("the unknown migration start was not accepted: {other:?}"),
-        },
-        Err(error) => assert_eq!(
-            error.public_error().map(|public| public.kind()),
-            Some(PublicErrorKind::OutcomeUnknown),
-            "the status read resolves the unknown start: {error:?}"
-        ),
-    }
-}
-
 fn apply_request(
     artifacts: &[Vec<u8>; 3],
     operation: ContractMigrationOperationId,
@@ -352,27 +313,17 @@ impl MidBackfillCluster {
             plan.migration_bundle_hash().as_bytes().to_vec(),
         ];
         if migrate {
-            match control
+            // A caught-up follower's acknowledgement is recorded without a
+            // pacing rest (ADR-0296 Amendment 1), so the quorum start is
+            // released within `quorum_ack_timeout_ms` even under load.
+            let accepted = control
                 .apply_contract_migration(apply_request(&artifacts, operation), &app)
                 .await
-            {
-                Ok(accepted) => assert_eq!(
-                    accepted.disposition,
-                    v1::ContractMigrationStartDisposition::Accepted as i32
-                ),
-                // A quorum primary releases the start only once a follower has
-                // durably acknowledged it, within `quorum_ack_timeout_ms`; past
-                // that the documented answer is `OutcomeUnknown`, and the
-                // follower's acknowledgement may still be recorded later. The
-                // status read resolves it.
-                Err(error)
-                    if error.public_error().map(|public| public.kind())
-                        == Some(PublicErrorKind::OutcomeUnknown) =>
-                {
-                    resolve_unknown_start(&mut control, &app, operation).await;
-                }
-                Err(error) => panic!("online migration accepted: {error:?}"),
-            }
+                .expect("online migration accepted");
+            assert_eq!(
+                accepted.disposition,
+                v1::ContractMigrationStartDisposition::Accepted as i32
+            );
             // The primary cut over on its own and the follower received that
             // frame while its backfill is still held.
             wait_for_barrier_file(&hold_dir, "reached.FollowerCutoverPending").await;

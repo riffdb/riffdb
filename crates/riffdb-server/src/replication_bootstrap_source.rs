@@ -502,11 +502,13 @@ async fn rest_before_submission(
     wait: Duration,
     source: &mut crate::replication_publication::ReplicationPublishedSnapshots,
 ) -> Result<(), Refusal> {
-    #[cfg(feature = "test-fixtures")]
-    let wait = fixture_rest(wait);
+    // No wait means the acknowledgement is on the release path, which pacing
+    // never delays (ADR-0296 Amendment 1); the fixture holds only paced rests.
     if wait.is_zero() {
         return Ok(());
     }
+    #[cfg(feature = "test-fixtures")]
+    let wait = fixture_rest(wait);
     tokio::select! {
         biased;
         () = source.unavailable() => Err(unavailable()),

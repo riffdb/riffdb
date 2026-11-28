@@ -79,12 +79,16 @@ impl RedbFollowerAcknowledgementPreparation {
         if control.acknowledgement_active != Some(self.request.hold()) {
             return Err(unavailable().into());
         }
-        if control.bootstrap_read_active() || !control.source_work_wait().is_zero() {
+        // A caught-up follower's acknowledgement continues a complete proof
+        // and is not paced; initial validation is (ADR-0296 Amendment 1).
+        let foreground = control.acknowledgement_is_foreground();
+        if control.bootstrap_read_active() || (!foreground && !control.source_work_wait().is_zero())
+        {
             return Ok(false);
         }
         let started = std::time::Instant::now();
         let result = control.prepare_follower_acknowledgement(self.request.hold());
-        control.charge_acknowledgement_work(started, 1, 0, 0, &result);
+        control.charge_acknowledgement_work(started, 1, 0, 0, &result, !foreground);
         if result.is_err() {
             control.retire_online_validation();
         }
@@ -97,6 +101,8 @@ impl RedbFollowerAcknowledgementPreparation {
                 control.verify_follower_acknowledgement_admission()?;
                 Ok(if control.bootstrap_read_active() {
                     std::time::Duration::from_millis(1)
+                } else if control.acknowledgement_is_foreground() {
+                    std::time::Duration::ZERO
                 } else {
                     control.source_work_wait()
                 })

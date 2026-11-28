@@ -829,4 +829,85 @@ mod tests {
             }
         }
     }
+
+    /// ADR-0296 Amendment 1: a caught-up follower's acknowledgement is on the
+    /// release path. With a long pacing rest already charged by background
+    /// work, its preparation and writer turn record it at once: the custody
+    /// reports no wait, neither step is refused for the open rest, and the rest
+    /// is neither extended nor ended, so background work stays paced.
+    // req: REP-003, REP-006, END-008
+    #[test]
+    fn a_caught_up_followers_acknowledgement_is_recorded_without_a_pacing_rest() {
+        use riffdb_storage_api::ReplicationRegistrationMaintenancePort as _;
+        let (_scope, ports, states) = crate::changelog_v3_control_tests::fixture();
+        let hold = Hold::new(
+            riffdb_storage_api::ReplicationSourceHoldIdV1::new([31; 16]).unwrap(),
+            Kind::FollowerAcknowledgement,
+            states[1].lineage(),
+            states[1].tail(),
+        );
+        ports.replication_source_control().register(hold).unwrap();
+        let acknowledge = |tail| {
+            riffdb_storage_api::ReplicationFollowerAcknowledgementV3::new(
+                hold.id(),
+                hold.lineage(),
+                tail,
+            )
+        };
+        let owner = ports.shared_source_control().unwrap();
+        // The first acknowledgement establishes the complete proof.
+        let first = acknowledge(append(&ports, 8).tail());
+        let custody = ports
+            .begin_replication_follower_acknowledgement_v3(first)
+            .unwrap();
+        {
+            let mut control = owner.lock().unwrap();
+            prepare(&mut control, first.hold());
+            assert!(
+                control
+                    .advance_prepared_follower_acknowledgement(first.hold())
+                    .unwrap()
+            );
+        }
+        drop(custody);
+        // Background work charges a long rest.
+        let rest = {
+            let mut control = owner.lock().unwrap();
+            control
+                .charge_source_work(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            let rest = control.source_work_wait();
+            assert!(rest > std::time::Duration::from_secs(10), "{rest:?}");
+            rest
+        };
+        // The follower is caught up to the next frame and acknowledges it.
+        let next = acknowledge(append(&ports, 9).tail());
+        let mut custody = ports
+            .begin_replication_follower_acknowledgement_v3(next)
+            .unwrap();
+        assert!(custody.wait_duration().unwrap().is_zero());
+        let started = std::time::Instant::now();
+        let mut prepared = false;
+        for _ in 0..64 {
+            if custody.advance().unwrap() {
+                prepared = true;
+                break;
+            }
+        }
+        assert!(prepared, "the preparation waited on the pacing rest");
+        assert!(
+            ports
+                .advance_prepared_follower_acknowledgement_v3(next)
+                .unwrap(),
+            "the writer turn waited on the pacing rest"
+        );
+        drop(custody);
+        let control = owner.lock().unwrap();
+        let remaining = control.source_work_wait();
+        assert!(
+            remaining <= rest
+                && remaining + started.elapsed() + std::time::Duration::from_secs(1) >= rest,
+            "the acknowledgement neither extends nor ends background rest: {rest:?} then {remaining:?}"
+        );
+        assert!(!control.source_background_work_ready());
+    }
 }

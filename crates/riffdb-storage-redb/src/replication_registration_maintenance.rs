@@ -24,9 +24,8 @@ impl ReplicationRegistrationMaintenancePort for RedbOperationalPorts {
         if owner.acknowledgement_active != Some(request.hold()) {
             return Ok(false);
         }
-        if !owner.source_work_wait().is_zero() {
-            return Ok(false);
-        }
+        // The prepared acknowledgement's writer turn is on the release path
+        // and is not paced (ADR-0296 Amendment 1).
         let before = owner.acknowledgement_gate_census()?;
         let started = std::time::Instant::now();
         let result = owner.advance_prepared_follower_acknowledgement(request.hold());
@@ -43,7 +42,7 @@ impl ReplicationRegistrationMaintenancePort for RedbOperationalPorts {
             }),
             Err(_) => [u64::MAX; 2],
         };
-        owner.charge_acknowledgement_work(started, 2, wait, gate, &result);
+        owner.charge_acknowledgement_work(started, 2, wait, gate, &result, false);
         result
     }
 
