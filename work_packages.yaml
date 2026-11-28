@@ -39939,6 +39939,8 @@ work_packages:
   - proto/**
   - crates/riffdb-service/**
   - crates/riffdb-cli/**
+  - crates/riffdb-errors/**
+  - crates/riffdb-observability/**
   - scripts/generate-operation-adapters
   - scripts/generate-proto
   - docs/architecture/CONTROL-PLANE-CONSENSUS-PENDING-REQUIREMENTS.md
