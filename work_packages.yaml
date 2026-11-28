@@ -41232,3 +41232,40 @@ work_packages:
       promoted_restart::promoted_backup_restore_rewinds_data_and_recovers_source_role_after_restart
       and promoted_restart::promoted_source_backup_and_retirement_resume_writes_and_survive_a_fresh_owner.
       The follow-up neither causes nor fixes them; the other 69 tests in the binary pass.
+- id: WP-1000
+  name: Route library output through typed outlets and refuse legacy journals
+  tier: guarantee
+  depends_on: [WP-999]
+  objective: Implement ADR-0407 decisions 1 to 4. Move the storage evidence lines onto
+    bounded typed outlets drained into the server's Diagnostic registry, route
+    driver-host socket rejections through a caller-supplied observer, refuse a legacy
+    durability journal as another release's format and delete its migration, then
+    empty the print guard's pending ledger and wire the guard into the crates/**
+    path-triggered checks.
+  requirements: []
+  required_adrs: [ADR-0407, ADR-0341, ADR-0399]
+  allowed_paths: [SPEC.md, work_packages.yaml, adr/0407-library-crates-report-through-typed-outlets-not-direct-prints.md,
+    crates/riffdb-storage-redb/**, crates/riffdb-server/**, crates/riffdb-driver-host/**,
+    crates/riffdb-client-python-native/**, scripts/**, governance/tiers.yaml, docs/**,
+    tests/**, fixtures/**, release/**]
+  deliverables:
+  - Bounded typed storage evidence outlets and one Diagnostic variant per evidence line,
+    with the versioned line text unchanged in text mode.
+  - A typed rejection observer on DriverSocket::serve_until, printed from the driver-host
+    binaries only.
+  - Legacy durability journals refused with RDB-FORMAT-0101 and no path; the empty-journal
+    migration deleted.
+  - scripts/check-production-prints with an empty pending ledger, wired into governance/tiers.yaml.
+  - Qualification parsers and handbook pages updated for the new emission path.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1000
+  - ./scripts/ci-all
+  exit_gate: scripts/check-production-prints passes with an empty pending ledger, and a
+    daemon over a store with a legacy journal refuses with RDB-FORMAT-0101 and no path
+    in its output.
+  standing_design_tests:
+    interface_safety: The observer is read-only and cannot alter a rejection; no
+      application surface changes.
+    scale: Every outlet and the observer queue are fixed-size; a full outlet drops and
+      counts instead of blocking a writer.
+  human_review_triggers: *id001

@@ -1,11 +1,11 @@
 ---
 adr: "0407"
 title: Library Crates Report Through Typed Outlets Not Direct Prints
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-28
-accepted: null
-acceptance: null
+accepted: 2026-11-28
+acceptance: 'maintainer, in session, 2026-11-28: exact text accepted as it stands at 54f4949ac'
 requires: [ADR-0341, ADR-0399]
 amends:
   - ADR-0341 decision 8, by moving the remaining storage evidence lines and driver-host socket rejections from direct prints onto the server's typed diagnostics and the binaries' own output.
