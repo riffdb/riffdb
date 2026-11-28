@@ -1,12 +1,17 @@
 //! Bounded child-process lifecycle used by recovery tests.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
+use std::io::{BufRead, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,8 +21,14 @@ pub const MAX_CHILD_ARGUMENTS: usize = 64;
 pub const MAX_CHILD_ENVIRONMENT_ENTRIES: usize = 32;
 /// Maximum bytes in one argument, environment component, or readiness line.
 pub const MAX_CHILD_COMPONENT_BYTES: usize = 4_096;
-/// Maximum readiness lines buffered while the parent is inspecting state.
+/// Readiness lines handed to the parent's channel ahead of its reads.
 pub const MAX_BUFFERED_READINESS_LINES: usize = 256;
+/// Unread lines retained in memory; later unread lines spill to a private,
+/// already unlinked file, so no line is lost while the parent is busy.
+pub const MAX_RETAINED_READINESS_LINES: usize = 4_096;
+/// Maximum bytes spilled for one child. Beyond it the reader reports an
+/// explicit error line in order, never a silent loss.
+pub const MAX_SPILLED_READINESS_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum shutdown-evidence lines in one checked lifecycle transition.
 pub const MAX_LIFECYCLE_EVIDENCE_LINES: usize = 16;
 
@@ -219,7 +230,10 @@ impl ChildProcessController {
         let stderr = child.stderr.take().ok_or(ChildProcessError::MissingPipe)?;
 
         let (readiness_sender, readiness) = mpsc::sync_channel(MAX_BUFFERED_READINESS_LINES);
-        let stdout = thread::spawn(move || read_bounded_lines(stdout, readiness_sender));
+        let spool = Arc::new(LineSpool::new());
+        let feeder = Arc::clone(&spool);
+        thread::spawn(move || feed_readiness(&feeder, &readiness_sender));
+        let stdout = thread::spawn(move || read_bounded_lines(stdout, &spool));
         let stderr = thread::spawn(move || drain_stream(stderr));
         let (reaper_commands, commands) = mpsc::sync_channel(1);
         let (exit_sender, exited) = mpsc::sync_channel(1);
@@ -401,24 +415,218 @@ fn reap_child(
     }
 }
 
-fn read_bounded_lines(stdout: ChildStdout, sender: SyncSender<io::Result<String>>) -> usize {
+/// Reads the child's stdout as fast as it is written, so the child never
+/// blocks on its pipe, and keeps every line for the parent in order.
+fn read_bounded_lines(stdout: ChildStdout, spool: &LineSpool) -> usize {
     let mut reader = BufReader::new(stdout);
     let mut total = 0usize;
     loop {
         match read_bounded_line(&mut reader, MAX_CHILD_COMPONENT_BYTES) {
             Ok(Some((line, bytes))) => {
                 total = total.saturating_add(bytes);
-                if sender.try_send(Ok(line)).is_err() {
+                if !spool.push(Ok(line)) {
+                    spool.close();
                     return total.saturating_add(drain_reader(&mut reader));
                 }
             }
-            Ok(None) => return total,
+            Ok(None) => {
+                spool.close();
+                return total;
+            }
             Err(error) => {
-                let _ = sender.try_send(Err(error));
+                spool.push(Err(error));
+                spool.close();
                 return total.saturating_add(drain_reader(&mut reader));
             }
         }
     }
+}
+
+/// Moves spooled lines into the parent's bounded channel, blocking on it
+/// rather than dropping a line; it ends at the spool's end or when the
+/// parent stops reading.
+fn feed_readiness(spool: &LineSpool, sender: &SyncSender<io::Result<String>>) {
+    while let Some(item) = spool.pop() {
+        if sender.send(item).is_err() {
+            spool.abandon();
+            return;
+        }
+    }
+}
+
+/// An ordered, lossless queue of a child's stdout lines: a bounded window in
+/// memory, then a spill file once the window is full. Once a line has
+/// spilled, every later line spills too until the file is read back, so the
+/// order is kept. The spill is bounded; past the bound the reader queues one
+/// error and stops, which the parent sees in order.
+struct LineSpool {
+    state: Mutex<SpoolState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct SpoolState {
+    memory: VecDeque<io::Result<String>>,
+    spill: Option<Spill>,
+    spilled_lines: usize,
+    spilled_bytes: u64,
+    closed: bool,
+    abandoned: bool,
+}
+
+struct Spill {
+    writer: File,
+    reader: BufReader<File>,
+}
+
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl Spill {
+    /// A private file in the temporary directory, unlinked at once: the
+    /// two open handles are its only names.
+    fn create() -> io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "riffdb-child-stdout-{}-{}",
+            std::process::id(),
+            SPILL_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let reader = File::open(&path);
+        std::fs::remove_file(&path)?;
+        Ok(Self {
+            writer,
+            reader: BufReader::new(reader?),
+        })
+    }
+}
+
+impl LineSpool {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SpoolState::default()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SpoolState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues one line. False once the parent stopped reading or the spill
+    /// failed or exceeded its bound (after queueing that error).
+    fn push(&self, item: io::Result<String>) -> bool {
+        let mut state = self.lock();
+        if state.abandoned {
+            return false;
+        }
+        let kept = match item {
+            Ok(line)
+                if state.spilled_lines == 0
+                    && state.memory.len() < MAX_RETAINED_READINESS_LINES =>
+            {
+                state.memory.push_back(Ok(line));
+                true
+            }
+            Ok(line) => match spill(&mut state, &line) {
+                Ok(()) => true,
+                Err(error) => {
+                    state.memory.push_back(Err(error));
+                    false
+                }
+            },
+            Err(error) => {
+                // An error ends the stream: it is queued after every line.
+                state.memory.push_back(Err(error));
+                true
+            }
+        };
+        drop(state);
+        self.ready.notify_all();
+        kept
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.ready.notify_all();
+    }
+
+    fn abandon(&self) {
+        self.lock().abandoned = true;
+        self.ready.notify_all();
+    }
+
+    /// The oldest unread item, waiting for one; `None` at the end.
+    fn pop(&self) -> Option<io::Result<String>> {
+        let mut state = self.lock();
+        loop {
+            // A queued error is the stream's last item: lines spilled
+            // before it are delivered first.
+            if let Some(Ok(_)) = state.memory.front() {
+                return state.memory.pop_front();
+            }
+            if state.spilled_lines > 0 {
+                return Some(unspill(&mut state));
+            }
+            if let Some(item) = state.memory.pop_front() {
+                return Some(item);
+            }
+            if state.closed || state.abandoned {
+                return None;
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+fn spill(state: &mut SpoolState, line: &str) -> io::Result<()> {
+    let bytes = u64::try_from(line.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    if state.spilled_bytes.saturating_add(bytes) > MAX_SPILLED_READINESS_BYTES {
+        return Err(io::Error::other("child stdout spill exceeded its bound"));
+    }
+    if state.spill.is_none() {
+        state.spill = Some(Spill::create()?);
+    }
+    let spill = state
+        .spill
+        .as_mut()
+        .ok_or_else(|| io::Error::other("no spill"))?;
+    spill.writer.write_all(line.as_bytes())?;
+    spill.writer.write_all(b"\n")?;
+    state.spilled_lines += 1;
+    state.spilled_bytes = state.spilled_bytes.saturating_add(bytes);
+    Ok(())
+}
+
+fn unspill(state: &mut SpoolState) -> io::Result<String> {
+    let spill = state
+        .spill
+        .as_mut()
+        .ok_or_else(|| io::Error::other("no spill"))?;
+    let mut line = String::new();
+    spill.reader.read_line(&mut line)?;
+    if line.pop() != Some('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "child stdout spill ended inside a line",
+        ));
+    }
+    state.spilled_lines -= 1;
+    if state.spilled_lines == 0 {
+        // Read back in full: start the next spill from an empty file.
+        spill.writer.set_len(0)?;
+        spill.writer.seek(SeekFrom::Start(0))?;
+        spill.reader.seek(SeekFrom::Start(0))?;
+        state.spilled_bytes = 0;
+    }
+    Ok(line)
 }
 
 fn read_bounded_line(
@@ -653,6 +861,44 @@ mod tests {
             spec.clone().env("RIFFDB_MODE", "other"),
             Err(ChildProcessSpecError::InvalidEnvironment)
         );
+    }
+
+    /// A test that reads a daemon's lines late never loses one: every line
+    /// written while nobody read, far past the channel and the retained
+    /// window, arrives in order, and the child is never blocked on its pipe.
+    #[test]
+    fn unread_lines_are_kept_in_order_past_every_buffer() {
+        const LINES: usize = 20_000;
+        let spec = ChildProcessSpec::new("/bin/sh")
+            .expect("executable")
+            .arg("-c")
+            .expect("argument")
+            .arg(format!(
+                "i=0; while [ $i -lt {LINES} ]; do echo \"line\t$i\"; i=$((i+1)); done; echo end"
+            ))
+            .expect("argument");
+        let mut process = ChildProcessController::spawn(&spec).expect("spawn");
+        // The child writes every line and exits before one is read.
+        let exit = process
+            .wait_for_exit(Duration::from_secs(60))
+            .expect("the child is never blocked on an unread pipe");
+        assert!(exit.status.success());
+        for index in 0..LINES {
+            let line = process
+                .wait_for_readiness("line\t", Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("line {index} was lost: {error:?}"));
+            assert_eq!(line, format!("line\t{index}"));
+        }
+        assert_eq!(
+            process
+                .wait_for_readiness("end", Duration::from_secs(10))
+                .expect("the last line"),
+            "end"
+        );
+        assert!(matches!(
+            process.wait_for_readiness("end", Duration::from_secs(10)),
+            Err(ChildProcessError::ReadinessDisconnected)
+        ));
     }
 
     #[test]
