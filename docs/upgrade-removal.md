@@ -31,6 +31,12 @@ advanced at open.
   repair the engine's allocator state; it changes no row and no marker.
   Restore refuses an earlier backup before replacing its target, and archive
   extension refuses an earlier archive destination.
+- **A legacy (pre-extent) durability journal** beside a store with this
+  release's markers, empty or not, is another release's format. It is
+  refused before any engine open with `RDB-FORMAT-0101`, reason
+  `unsupported_format` (`reason=earlier_journal_encoding`), the binary
+  identity, and the action `create_new_database`. It is never migrated, and
+  the refusal names no path.
 - **A store written by a newer release** (its v2 marker names a greater
   storage epoch, or the same epoch and a greater writer, as a binary rollback
   leaves it) is refused at the same point with the same code and reason, on

@@ -57,6 +57,16 @@ distinct fixed UID (such as distroless `65532`), `[driver]` may declare
 directory must remain non-group/world-writable (`mode & 0o022 == 0`), and
 `SO_PEERCRED` admits only the socket owner UID or a listed UID.
 
+`riffdb-driverd` prints one stderr line for each refused peer: a peer UID that
+is neither the owner nor listed, unverifiable peer credentials, or a refused
+handshake, with the verified peer UID where known and never a path or the
+peer's request. Rejections reach the printer through a 64-entry queue; if it
+fills, later lines are dropped and the next line counts them. Embedding the
+`riffdb-driver-host` library prints nothing: `DriverSocket::serve_until` takes
+a `SocketRejectionObserver`, and `IgnoreSocketRejections` (the default of
+`DriverRuntime::serve_until`) discards every rejection. An observer only
+reads a rejection; it cannot change it.
+
 The complete socket pathname must fit the operating system's Unix socket
 address, measured in filesystem bytes. Linux permits at most 107 bytes; other
 Unix platforms may impose a smaller limit. Use a short protected runtime
