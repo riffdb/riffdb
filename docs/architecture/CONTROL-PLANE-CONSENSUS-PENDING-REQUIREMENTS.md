@@ -581,6 +581,18 @@ primary answers them from its own lineage, and a token naming a later
 lineage fails closed (REP-004), so they need no confirmation. Which primary
 paths promise current state is inventoried first by WP-983 [U10].
 
+*Inventory (WP-983, U10).* Gated: entity gets and index scans; a read-only
+command's outcome; an outcome lookup that finds nothing (an absence is
+current state; a found outcome is a durable result, released as its commit
+is); and symbolic and named queries under `AdmissionHead` consistency. Not
+gated, and carrying no freshness claim: projection queries under `Causal`,
+`Bounded` or `Available`; symbolic queries without `AdmissionHead` and live
+named-query watches, which answer from a published snapshot with its
+frontier; commit-log, event and provenance reads, which are addressed by
+sequence or cursor and return their position, not current state; and
+contract, installation, module, catalog, projection-status and vector-state
+reads, which are administrative metadata.
+
 *Guard.* The release gate collects linearizable reads whose snapshot is taken
 and local-acknowledgement writes that are durable, then calls OpenRaft's read
 linearizer with `ReadPolicy::ReadIndex`, once for the whole batch, after the
