@@ -55,8 +55,12 @@ impl RestoreReceipt {
             Self::Archived(r) => {
                 r.restored_frontier() == Some(history.anchor().frontier())
                     && r.selection().is_some_and(|selection| {
-                        selection.replayed_lineage().leadership_epoch()
-                            == history.lineage().leadership_epoch()
+                        // The epoch replay reached at the restored stop
+                        // (ADR-0403 decision 9), not a later step's.
+                        selection.admits_restored_epoch(
+                            history.anchor().frontier(),
+                            history.lineage().leadership_epoch(),
+                        )
                     })
             }
         }

@@ -187,8 +187,12 @@ impl RedbMaintenanceStorage {
             crate::changelog_v3_roots::validate_retained_history(&read)?.ok_or_else(corrupt)?;
         if history.lineage().database_id() != selection.lineage().database_id()
             || history.lineage().history_incarnation() != incarnation
-            || history.lineage().leadership_epoch()
-                != selection.replayed_lineage().leadership_epoch()
+            // The epoch replay reached at the restored stop, which precedes
+            // any later step of the selected archive (ADR-0403 decision 9).
+            || !selection.admits_restored_epoch(
+                receipt.restored_frontier().ok_or_else(corrupt)?,
+                history.lineage().leadership_epoch(),
+            )
             || history.tail().frontier() != frontier
             || history.anchor() != history.tail()
             || history.tail().sequence().get() != 1

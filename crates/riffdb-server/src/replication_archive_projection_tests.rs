@@ -500,6 +500,252 @@ fn archive_interior_stop_rebuilds_projection_without_later_rows_or_control_advan
     // reads stored FRONTIER. Convergence is the apply-snapshot rows above.
 }
 
+/// Restores the backup of `database` at `stop` from `archive`, publishes it
+/// and reconciles it; returns the published store's epoch.
+fn restore_reconciled(
+    root: &std::path::Path,
+    seed: u8,
+    stop: ArchiveRestoreStopV1,
+    expected_application: u64,
+) -> u64 {
+    let backups = root.join("backups");
+    let backup = backups.join("baseline");
+    let target = root.join(format!("restored-{seed:02x}.redb"));
+    let (mut maintenance, _) = RedbMaintenanceStorage::open(&target, &backups).unwrap();
+    let operation =
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1000, [seed; 10]).unwrap();
+    let repository = RedbVerifiedArchiveBackup::open(&backup)
+        .unwrap()
+        .open_archive(
+            &root.join("archive"),
+            ArchiveEncryptionPostureV1::Unencrypted,
+        )
+        .unwrap();
+    let prepared = maintenance
+        .stage_recovery_restore_candidate(
+            operation,
+            &BackupNameV1::new("baseline").unwrap(),
+            inputs(),
+        )
+        .unwrap()
+        .begin_archive_replay(repository, &AtomicBool::new(false))
+        .unwrap()
+        .prepare_restore_with_projection_rebuild(
+            stop,
+            inputs(),
+            Arc::new(AtomicBool::new(false)),
+            &Rebuild,
+        )
+        .unwrap();
+    assert_eq!(
+        prepared.restored_frontier().application(),
+        CommitSequence::new(expected_application)
+    );
+    let name = BackupNameV1::new("baseline").unwrap();
+    let archive_name = ArchiveNameV1::new("daily").unwrap();
+    let confirmation = OfflineMaintenanceReplacementConfirmation::NotProvided;
+    let mut receipt = OfflineMaintenanceReceiptV3::accepted_archive_restore(
+        operation,
+        name.clone(),
+        archive_name.clone(),
+        stop,
+        archive_restore_input_hash(&name, &archive_name, stop, confirmation),
+        confirmation,
+        OfflineMaintenanceAdmissionV1::new(
+            ActorId::new("operator").unwrap(),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(1000, [seed; 10]).unwrap(),
+            None,
+        ),
+        None,
+    )
+    .unwrap();
+    let database_id = prepared.selection().lineage().database_id();
+    receipt
+        .record_selection(prepared.selection().clone())
+        .unwrap();
+    receipt
+        .record_validated_restore(database_id, prepared.restored_frontier())
+        .unwrap();
+    maintenance
+        .create_or_read_archive_receipt(&receipt)
+        .unwrap();
+    receipt
+        .advance(OfflineMaintenanceReceiptTransitionV1::phase(
+            OfflineMaintenanceReceiptPhaseV1::Offline,
+        ))
+        .unwrap();
+    receipt.record_published_incarnation(2).unwrap();
+    maintenance.replace_archive_receipt(&receipt).unwrap();
+    let sealed = prepared.seal_after_authorization(database_id).unwrap();
+    maintenance
+        .publish_sealed_archive_restore(
+            sealed,
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        maintenance
+            .archive_restore_target_matches(operation)
+            .unwrap(),
+        "the published restore reconciles"
+    );
+    drop(maintenance);
+    riffdb_storage_redb::RedbOfflineIntegrityScrub::from_inputs(&target, inputs())
+        .run()
+        .unwrap();
+    let restored =
+        command_support::open_operational(riffdb_storage_redb::RedbStore::open(&target).unwrap());
+    restored
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history()
+        .lineage()
+        .leadership_epoch()
+        .get()
+}
+
+/// A point-in-time restore reconciles against the epoch replay proved at
+/// its stop, not the selected archive's terminal epoch (ADR-0403 decision
+/// 9): over an archive whose suffix crosses a step from epoch 1 to 3, a stop
+/// before the step publishes, reconciles and validates at epoch 1, and the
+/// last archived stop at epoch 3.
+// req: CPC-027, REP-007
+#[test]
+fn a_point_in_time_restore_reconciles_at_the_epoch_of_its_stop() {
+    let stop = ArchiveRestoreStopV1::AtApplicationSequence(CommitSequence::new(3).unwrap());
+    let root = backup_and_archive_across_a_step("archive-step-stop");
+    assert_eq!(restore_reconciled(root.path(), 0x81, stop, 3), 1);
+    let root = backup_and_archive_across_a_step("archive-step-last");
+    assert_eq!(
+        restore_reconciled(root.path(), 0x82, ArchiveRestoreStopV1::LastArchived, 4),
+        3
+    );
+}
+
+/// A backup at epoch 1 after commits 1 and 2, and its archive through
+/// commit 3, a step to epoch 3 and commit 4.
+fn backup_and_archive_across_a_step(name: &str) -> tempfile::TempDir {
+    use riffdb_storage_api::EpochStepPort as _;
+    let database = BudgetDatabase::create_with_setup(name, bootstrap);
+    for seed in [0x61, 0x62] {
+        let ports = database.open();
+        ports.wait_for_exact_locator_fixture_completion().unwrap();
+        let command = database.prepare_budget_for(&ports, [seed; 16], seed);
+        drop(ports);
+        run(&database, command, seed);
+    }
+    let schema = CheckedProjectionSchema::new(
+        database
+            .bundle()
+            .bundle()
+            .bound_projection_group_schema(
+                database.bundle().bundle().projections()[0].projection_id(),
+            )
+            .unwrap(),
+    );
+    let mut ports = database.open();
+    ports.wait_for_exact_locator_fixture_completion().unwrap();
+    let ProjectionControlResult::Updated(control) = ports
+        .transition_projection_control(ProjectionControlOperation::CreateInitial {
+            schema: schema.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("create")
+    };
+    let ProjectionControlResult::Updated(_) = ports
+        .transition_projection_control(ProjectionControlOperation::StartInitialScan {
+            expected: control,
+        })
+        .unwrap()
+    else {
+        panic!("scan")
+    };
+    drop(ports);
+    apply_through(&database, &schema, 2);
+    let root = tempfile::tempdir().unwrap();
+    let backups = root.path().join("backups");
+    std::fs::create_dir(&backups).unwrap();
+    let backup = backups.join("baseline");
+    RedbOfflineBackup::bind(database.path(), &backup)
+        .create_offline_backup(
+            &BackupBuildMetadataV1::new("0.1.0", "0123456789abcdef", "rustc-1.97.0", 1, vec![])
+                .unwrap(),
+        )
+        .unwrap();
+    let binding = RedbVerifiedArchiveBackup::open(&backup).unwrap();
+    let history = binding.history();
+    assert_eq!(history.lineage().leadership_epoch().get(), 1);
+    let repository = binding
+        .open_archive(
+            &root.path().join("archive"),
+            ArchiveEncryptionPostureV1::Unencrypted,
+        )
+        .unwrap();
+    drop(binding);
+    // Commit 3 at epoch 1, the step to epoch 3, then commit 4 at epoch 3.
+    let ports = database.open();
+    ports.wait_for_exact_locator_fixture_completion().unwrap();
+    let command = database.prepare_budget_for(&ports, [0x63; 16], 0x63);
+    drop(ports);
+    run(&database, command, 0x63);
+    let ports = database.open();
+    ports.wait_for_exact_locator_fixture_completion().unwrap();
+    let before = ports
+        .published_changelog_snapshot_v3()
+        .unwrap()
+        .authoritative_state_v3()
+        .unwrap()
+        .history();
+    assert!(matches!(
+        ports
+            .step_epoch(riffdb_storage_api::EpochStepRequestV1 {
+                to_epoch: riffdb_types::LeadershipEpochV1::new(3).unwrap(),
+                history_incarnation: before.lineage().history_incarnation(),
+                anchor_sequence: before.tail().sequence(),
+                anchor_hash: before.tail().history_hash(),
+                designation_digest: [0x5e; 32],
+            })
+            .unwrap(),
+        riffdb_storage_api::EpochStepOutcomeV1::Stepped(_)
+    ));
+    let command = database.prepare_budget_for(&ports, [0x64; 16], 0x64);
+    drop(ports);
+    run(&database, command, 0x64);
+    let ports = database.open();
+    ports.wait_for_exact_locator_fixture_completion().unwrap();
+    let pin = ports.published_changelog_snapshot_v3().unwrap();
+    let mut cursor = ChangelogFrameCursorV3::open(
+        pin.as_ref(),
+        ReplicationHandshakeV3::new(
+            history.lineage(),
+            history.tail(),
+            ChangelogFrameV3::IDENTITY,
+            history.lineage().catalog_digest(),
+            MAX_CHANGELOG_FRAME_BYTES as u64,
+            MAX_STAGED_COMMANDS as u64,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut consumer = ArchiveConsumerV1::new(repository, history.lineage(), history.tail())
+        .with_epoch_steps(riffdb_storage_redb::archive_epoch_step_of_receipt_v1);
+    while let Some(frame) = cursor.next_coalesced_frame().unwrap() {
+        consumer.begin_stream().unwrap();
+        consumer.append(frame.into_bytes()).unwrap();
+    }
+    assert_eq!(consumer.lineage().leadership_epoch().get(), 3);
+    drop(consumer);
+    drop(cursor);
+    drop(pin);
+    drop(ports);
+    root
+}
+
 // req: PRJ-001, REC-001, END-007
 #[test]
 fn offline_prune_releases_derived_engine_before_its_status_readback() {

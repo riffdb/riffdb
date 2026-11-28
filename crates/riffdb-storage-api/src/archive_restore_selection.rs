@@ -84,6 +84,30 @@ impl ArchiveRestoreSelectionV3 {
         }
     }
 
+    /// Whether `epoch` is one replay can reach at the restored frontier
+    /// `restored`. Replay applies the archive's epoch steps in order (ADR-0403
+    /// decision 9), so a stop before a step keeps an earlier epoch: any epoch
+    /// from the backup's to the terminal record's is admitted, exactly the
+    /// backup's at the backup fence and exactly the terminal's at the
+    /// terminal frontier. The restored store's own validated history proves
+    /// which one; this bound is the selection's part.
+    #[must_use]
+    pub fn admits_restored_epoch(
+        &self,
+        restored: DualFrontier,
+        epoch: riffdb_types::LeadershipEpochV1,
+    ) -> bool {
+        let first = self.lineage.leadership_epoch();
+        let last = self.replayed_lineage().leadership_epoch();
+        if restored == self.terminal_frontier() {
+            return epoch == last;
+        }
+        if restored == self.backup_fence.frontier() {
+            return epoch == first;
+        }
+        first <= epoch && epoch <= last
+    }
+
     /// Actual complete backup position, including administration and history hash.
     #[must_use]
     pub const fn backup_fence(&self) -> ChangelogHistoryPointV3 {
