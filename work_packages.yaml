@@ -41305,6 +41305,31 @@ work_packages:
       are known environment failures. check-adr-obligations reported ADR-0407-O1 without an
       owning package; the record now names package WP-1000 beside its owner, and the check
       passes (337 of 337 proven).
+      Review round (FIX verdict; all first-round RED claims reproduced). D6 (fe6318c54) - a
+      legacy journal in a backup is refused as an earlier release's format;
+      a_backup_legacy_journal_is_refused_as_an_earlier_release_format was RED (left
+      CorruptData, right IncompatibleFormat) and is GREEN. D1, D3, D4 (1ef9623f1) - the
+      boundary tests real_riffdbd_drains_storage_evidence_live_and_after_release_in_both_log_formats
+      and real_riffdbd_drains_storage_evidence_with_held_retention_and_no_outbox were RED by
+      mutation (tick disabled or register call removed - both fail with "riffdbd wrote no
+      storage evidence line"; final drain removed - "the released store's read probe was not
+      drained") and are GREEN, as are four registry and tick unit tests. D2, D7 (9a13a2abf,
+      ab365f0ea) - tests/ticketdesk_lifecycle/test_evidence_dropped.py was RED (29 failures,
+      9 errors - drop lines ignored, an inherited warn level kept) and
+      test_campaign_json_evidence.py was RED (JSON storage records uncollected by the
+      pre-fix epoch reader, a JSON provider record accepted, no provider_budget_no_samples
+      code, no text-format option); both are GREEN, and check-ticketdesk-lifecycle
+      --self-test runs 464 tests, OK. D5 (5aff3a3ee) - the extended
+      a_refused_peer_reaches_the_observer_and_the_library_prints_nothing does not compile
+      against the first-round observer, whose printer had lost the code, mismatched field
+      and allowed list; it is GREEN and asserts the exact earlier lines. The rerun of
+      ./scripts/acceptance --wp WP-1000 passed 18 steps, including fmt, clippy over 17
+      crates, check-adr-obligations (337 of 337) and the print guard; nextest ran 5520 tests
+      with one failure, zero_downtime_evolution (no tsc), and check-sdk-runtimes and handbook
+      check stop only at their TypeScript steps, all known environment failures. The
+      coordinator approved, under delegated authority, both first-round review pins (the
+      store.rs re-pin and the outlet test's admitted empty durable commit) and the
+      review-round store.rs re-pin, which changes only legacy_journal_error's visibility.
     decisions_taken:
       - JSON mode carries the storage line in attributes.evidence of an RDB-LOG-0900 record,
         the path the outbox censuses already use. ADR-0341 freezes the fixed message field
@@ -41313,38 +41338,58 @@ work_packages:
       - There is one Diagnostic variant per evidence line, including each refusal form. The
         line is rendered in storage by a pure StorageEvidence::render_line, so text and
         parser expectations come from one function.
-      - The outlet is a 64-entry std sync_channel. Writers try_send and count a drop. A
-        drain takes the receiver with try_lock and never waits. The server keeps a process
-        registry of up to 1024 drains and drains it from the retention worker loop, the
-        outbox census tick, the daemon's shutdown after DurableFlushGroups, and riffdbd_main
-        before the Stopped event. A released store's outlet is drained once more and then
-        forgotten. A non-zero drop count is reported as riffdb-storage-evidence-dropped-v1.
+      - The outlet is a 64-entry std sync_channel. Writers try_send and count a drop; a drain
+        never waits on the outlet. One named process-wide tick (riffdb-evidence), started with
+        the first registered store whatever the retention, outbox or replication
+        configuration, drains every outlet once a second; no worker drains. A tick that
+        cannot start fails graph build. storage_evidence::finish stops the tick and drains
+        once more, released stores included, at the end of riffdbd_main and the recovery
+        fixture main.
+      - The registry holds at most 1024 stores. Registering drains and prunes released stores
+        first; a store that still finds no room is counted. Lost samples and unregistered
+        stores are reported as
+        riffdb-storage-evidence-dropped-v1<TAB>dropped=N<TAB>unregistered_stores=M, which
+        every qualification collector refuses with a closed code.
+      - Evidence obeys the log level (INFO events of the server component). Every
+        qualification launch that reads evidence forces RIFFDB_LOG_LEVEL=info, stderr and a
+        server component level of info or below; launches that also read [riffdbd-diag]
+        provider samples force RIFFDB_LOG_FORMAT=text, and the campaign refuses a JSON
+        provider record. Collectors refuse a run with no samples.
       - cfg(test) builds of riffdb-storage-redb also echo each recorded line to stderr, so
         check-ticketdesk-lifecycle-native-bytes keeps reading the unchanged lines from
         storage unit tests. Production builds never print.
-      - The legacy journal is detected in format preflight from its 8-byte magic. It is
-        refused as RedbDurableFormatPreflightError::EarlierJournalEncoding with no retained
-        identity. JournalIoError::LegacyNonEmpty(PathBuf) becomes LegacyFormat, and backup.rs
-        maps it to corrupt data.
-      - riffdb-client-python-native never calls serve_until (it is a socket client), so it
-        needed no change. DriverRuntime::serve_until passes IgnoreSocketRejections, and
-        serve_until_observed takes the binary's printer.
-      - The source_usage architecture inventory re-pins store.rs (no table recipe changed)
-        and admits the outlet test's one empty durable commit.
+      - The legacy journal is detected in format preflight from its 8-byte magic and refused
+        as RedbDurableFormatPreflightError::EarlierJournalEncoding with no retained identity.
+        JournalIoError::LegacyNonEmpty(PathBuf) became LegacyFormat, which store.rs and
+        backup.rs both map to legacy_journal_error (the ADR-0399 refusal).
+      - The remaining legacy readers existed only to read or accept an earlier format and are
+        deleted - the backup no-journal compatibility path (a one-artifact manifest is now
+        refused as an earlier release's backup; create_legacy_journal is gone), the legacy
+        header decode in read_journal_header_database_id (now the typed refusal) with
+        JournalFileHeader::decode, and extent_generation_with_media's legacy-as-generation-zero
+        answer (now LegacyFormat). check-no-upgrade-path gained a legacy journal reader rule.
+        LEGACY_EXTENT_DATA_BYTES is kept - it is the current default extent capacity, not a
+        format reader.
+      - Driver-host rejections carry closed fields - owner uid, the fixed-size allowed uid
+        list, and for a handshake the DriverErrorCode, HandshakeMismatch set and ambiguity.
+        SocketRejection's Display is the line riffdb-driverd printed before ADR-0407, and
+        dropped_at_shutdown reports a trailing drop count. riffdb-client-python-native never
+        calls serve_until (it is a socket client), so it needed no change.
     hazards:
-      - Storage evidence appears at the next worker drain, not at the instant it was
-        measured. With retention held and no outbox worker, samples wait until shutdown. A
-        backend read probe recorded as the store drops relies on the final shutdown drain.
+      - Storage evidence appears up to one tick (a second) after it was measured.
       - Physical byte samples in the short smoke are timing-dependent in both log formats
         (3 of 6 JSON runs and 2 of 3 text runs had none). Campaign windows are long enough
         that this does not affect qualification, but a short smoke cannot require one.
       - The driver-host rejection test lives in socket.rs's test module, not tests/**,
         because DriverPool::from_clients is crate-private.
+      - HandshakeRefusal::of_response classifies the host's own refusal message and accepts
+        a classification only if it reproduces that message exactly; a future refusal text
+        outside the closed tables is reported without a code rather than guessed.
       - The store.rs pin in source_usage_architecture_tests was stale between d8c5a4e0d and
         fe891e98d; that intermediate commit fails that one inventory test.
-      - ADR-0407's front matter gained a package field naming WP-1000, beside its owner field, so the obligation
-        checker finds its package. The accepted body text is unchanged.
+      - ADR-0407's front matter gained a package field naming WP-1000, beside its owner
+        field, so the obligation checker finds its package. The accepted body is unchanged.
       - native_source_point_receipts_keep_full_frame_checks_without_round_trip_serialization
         failed once in a full parallel cargo test run of riffdb-storage-redb, then passed
-        alone and in the acceptance nextest run. It shares a global HistoryResolver
+        alone and in both acceptance nextest runs. It shares a global HistoryResolver
         registry, so it is likely a parallelism flake.
