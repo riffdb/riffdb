@@ -407,6 +407,14 @@ impl ControlPlane {
         self.binding.propose_membership(proposed).await
     }
 
+    /// One read-index confirmation round for the batched release gate
+    /// (ADR-0387 decision 7, annex 4.9): true only when this node leads and
+    /// a heartbeat round broadcast after the call was acknowledged by a
+    /// majority of every voter configuration, within L. No clock decides it.
+    pub async fn confirm_read_index(&self) -> bool {
+        self.binding.confirm_read_index().await
+    }
+
     /// Asks voter `to` to take leadership over from this leader.
     pub async fn transfer_leadership(&self, to: ControlNodeIdV1) -> Result<(), ControlPlaneError> {
         self.binding.transfer_leadership(to).await

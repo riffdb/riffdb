@@ -229,6 +229,38 @@ pub(crate) fn admission(
     )))
 }
 
+/// The running plane's read-index confirmation: a node with no running plane
+/// confirms nothing.
+struct PlaneRound;
+
+impl riffdb_commit::ControlConfirmationRound for PlaneRound {
+    fn confirm(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move {
+            let plane = RUNNING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            match plane {
+                Some(plane) => plane.confirm_read_index().await,
+                None => false,
+            }
+        })
+    }
+}
+
+/// The batched release gate every linearizable read and local-acknowledgement
+/// release of this process waits on (ADR-0387 decision 7, annex 4.9).
+static GATE: std::sync::LazyLock<Arc<riffdb_commit::ControlReleaseGate>> =
+    std::sync::LazyLock::new(|| riffdb_commit::ControlReleaseGate::new(Arc::new(PlaneRound)));
+
+/// The release gate of the configured control plane; `None` without one,
+/// when nothing waits on a confirmation round (decision 13).
+pub(crate) fn release_gate() -> Option<Arc<riffdb_commit::ControlReleaseGate>> {
+    SETTINGS.get()?;
+    Some(Arc::clone(&GATE))
+}
+
 /// The running control plane, once started, whose applied state the data
 /// plane reads. Held weakly: the plane's own task owns it.
 static RUNNING: Mutex<Option<std::sync::Weak<ControlPlane>>> = Mutex::new(None);
@@ -1006,7 +1038,9 @@ pub(crate) mod fixture {
     ///   hold for this node in 32 hex digits, recorded in its member record;
     /// - on the seed node only, `RIFFDB_TEST_CONTROL_SEED`: the database id
     ///   in 32 hex digits, and `RIFFDB_TEST_CONTROL_MEMBERS`: comma-separated
-    ///   `id@endpoint[#hold]`, its own first;
+    ///   `id@endpoint[#hold]`, its own first; optionally
+    ///   `RIFFDB_TEST_CONTROL_POLICY`, the replicated policy (`local`, the
+    ///   default, `quorum:<count>` or `quorum:<count>:auto`);
     /// - on any other node, `RIFFDB_TEST_CONTROL_INITIAL`: the `member add`
     ///   output it is started with, as `<cluster hex>;` followed by
     ///   comma-separated `voter:id@endpoint[#hold]` or
@@ -1033,10 +1067,9 @@ pub(crate) mod fixture {
                 database_id: DatabaseId::from_bytes(hex(&database)?).ok()?,
                 cluster_id,
                 epoch_base: 1,
-                policy: ControlReplicationPolicyV1 {
-                    mode: ControlAcknowledgementModeV1::Local,
-                    acknowledgement_count: 0,
-                    auto_failover: false,
+                policy: match var("RIFFDB_TEST_CONTROL_POLICY") {
+                    Some(text) => policy(&text)?,
+                    None => policy("local")?,
                 },
             };
             seed = Some((init, own));
@@ -1075,6 +1108,30 @@ pub(crate) mod fixture {
             },
             driver: Driver { members, observe },
         })
+    }
+
+    /// Parses a seed's replicated policy: `local`, `quorum:<count>`, or
+    /// `quorum:<count>:auto` for automatic failover.
+    fn policy(text: &str) -> Option<ControlReplicationPolicyV1> {
+        let mut parts = text.split(':');
+        let policy = match (parts.next()?, parts.next(), parts.next()) {
+            ("local", None, None) => ControlReplicationPolicyV1 {
+                mode: ControlAcknowledgementModeV1::Local,
+                acknowledgement_count: 0,
+                auto_failover: false,
+            },
+            ("quorum", Some(count), auto) => ControlReplicationPolicyV1 {
+                mode: ControlAcknowledgementModeV1::Quorum,
+                acknowledgement_count: count.parse().ok().filter(|count| *count > 0)?,
+                auto_failover: match auto {
+                    None => false,
+                    Some("auto") => true,
+                    Some(_) => return None,
+                },
+            },
+            _ => return None,
+        };
+        parts.next().is_none().then_some(policy)
     }
 
     /// Parses `<cluster hex>;voter:id@endpoint[#hold],learner:...,...`.

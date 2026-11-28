@@ -29,6 +29,7 @@ mod command_selection_policy;
 mod command_validation;
 mod control_authority;
 mod control_plane;
+mod control_release_gate;
 mod coordinator_time;
 mod idempotency_inspection;
 mod initialization;
@@ -95,6 +96,10 @@ pub use control_plane::{
     ReactiveModulePublicationPreparation, ReplicationAdministrationExecutionResult,
     ReplicationAdministrationOutcome, ReplicationAdministrationRefusal,
     ReplicationAdministrationResultReceipt,
+};
+pub use control_release_gate::{
+    ControlConfirmationRound, ControlReleaseGate, ControlReleaseRefusal,
+    MAX_CONTROL_RELEASE_WAITERS,
 };
 #[doc(hidden)]
 pub use coordinator_time::CoordinatorMonotonicClock;

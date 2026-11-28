@@ -452,6 +452,25 @@ impl Binding {
     /// Asks voter `to` to campaign once it holds this leader's log. The
     /// library sends the transfer over the transport; the outcome is the new
     /// leader observed in the membership view.
+    /// One `ReadPolicy::ReadIndex` confirmation (annex 4.9): true only when
+    /// this node leads and a heartbeat round broadcast after the call was
+    /// acknowledged by a majority of every voter configuration, within the
+    /// lease duration L.
+    pub(crate) async fn confirm_read_index(&self) -> bool {
+        if self.leader_metrics().is_err() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(
+                self.lease_duration,
+                self.raft
+                    .ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+
     pub(crate) async fn transfer_leadership(
         &self,
         to: ControlNodeIdV1,

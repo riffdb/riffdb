@@ -1095,6 +1095,9 @@ pub(crate) struct ProductionApplicationService {
     /// Admission and release bound to the control plane (ADR-0387
     /// decision 5); `None` without one.
     control: Option<Arc<riffdb_commit::ControlAdmission>>,
+    /// The batched read-index release gate a local-acknowledgement release
+    /// waits on (ADR-0387 decision 7); `None` without a control plane.
+    gate: Option<Arc<riffdb_commit::ControlReleaseGate>>,
     migration: Option<Arc<dyn ContractMigrationApplication>>,
     reimport: Option<Arc<dyn ApplicationReimportApplication>>,
 }
@@ -1117,6 +1120,7 @@ impl ProductionApplicationService {
             follower_ack_receiver: None,
             quorum_voters: None,
             control: None,
+            gate: None,
             migration: None,
             reimport: None,
         }
@@ -1165,8 +1169,29 @@ impl ProductionApplicationService {
         mut self,
         control: Option<Arc<riffdb_commit::ControlAdmission>>,
     ) -> Self {
+        self.gate = control
+            .as_ref()
+            .and_then(|_| crate::control_plane_host::release_gate());
         self.control = control;
         self
+    }
+
+    /// Releases a locally acknowledged durable result admitted under
+    /// `admission`: the decision 5 check, then, under a control plane, one
+    /// shared read-index round called after the write is durable and the
+    /// check again (ADR-0387 decision 7, CPC-020). False means the outcome
+    /// is unknown.
+    async fn locally_released(&self, admission: Admission) -> bool {
+        if !self.control_released(admission) {
+            return false;
+        }
+        match (&self.control, &self.gate, admission) {
+            (None, _, _) => true,
+            (Some(control), Some(gate), Some(admitted)) => {
+                gate.release(control, admitted).await.is_ok()
+            }
+            _ => false,
+        }
     }
 
     /// Admits one request: `Some` with its admission when it may start,
@@ -1208,6 +1233,27 @@ impl ProductionApplicationService {
         })
     }
 
+    /// A linearizable read admitted under `admission` (U10): answered only
+    /// once its snapshot is taken, the release check holds, and one shared
+    /// read-index round called after the snapshot confirms it; otherwise it
+    /// is unavailable (CPC-020).
+    fn linearizable_read<'a, T: Send + 'a>(
+        &'a self,
+        admission: Admission,
+        read: ServiceFuture<'a, T>,
+    ) -> ServiceFuture<'a, T> {
+        if self.control.is_none() {
+            return read;
+        }
+        Box::pin(async move {
+            let result = read.await?;
+            if !self.locally_released(admission).await {
+                return Err(PublicError::storage_unavailable().into());
+            }
+            Ok(result)
+        })
+    }
+
     /// Admits one follower retirement and runs `commit`: refused before
     /// committing, then held for the acknowledgement quorum (`D-09`).
     fn gated_retire<'a, T: Send + 'a>(
@@ -1241,7 +1287,11 @@ impl ProductionApplicationService {
             timeout,
         } = self.commit_acknowledgement
         else {
-            return Ok(());
+            return if self.locally_released(admission).await {
+                Ok(())
+            } else {
+                Err(PublicError::outcome_unknown())
+            };
         };
         let Some(ref ack_receiver) = self.follower_ack_receiver else {
             return Err(PublicError::outcome_unknown());
@@ -1286,7 +1336,11 @@ impl ProductionApplicationService {
             timeout,
         } = self.commit_acknowledgement
         else {
-            return Ok(());
+            return if self.locally_released(admission).await {
+                Ok(())
+            } else {
+                Err(PublicError::outcome_unknown())
+            };
         };
         let Some(ref ack_receiver) = self.follower_ack_receiver else {
             return Err(PublicError::outcome_unknown());
@@ -1481,6 +1535,14 @@ fn extract_historical_replay_idempotency_key(
     IdempotencyKey::new(raw).ok()
 }
 
+/// The U10 inventory (ADR-0387 annex 4.9): the delegated primary reads that
+/// answer current authoritative state with no frontier or token bounding
+/// them, and so wait on the batched read-index gate under a control plane.
+/// Projection, vector, commit-log and event reads are bounded by a
+/// frontier, a sequence or a freshness policy (`Causal`, `Bounded`,
+/// `Available`) and never wait on it.
+const LINEARIZABLE_PRIMARY_READS: &[&str] = &["get_entity", "scan_index"];
+
 macro_rules! delegate_direct_operation {
     (
         $trait_name:ident {
@@ -1501,7 +1563,11 @@ macro_rules! delegate_direct_operation {
                         return unavailable();
                     };
                     let future = self.service.$method($($arg_name),*);
-                    self.released_read(admission, future)
+                    if LINEARIZABLE_PRIMARY_READS.contains(&stringify!($method)) {
+                        self.linearizable_read(admission, future)
+                    } else {
+                        self.released_read(admission, future)
+                    }
                 }
             )*
         }
