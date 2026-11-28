@@ -732,8 +732,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // Renewed for WP-998 (ADR-0399): the `cut` module declaration is
         // gone with the `V2ToV3` conversion it carried, so no helper in this
         // file installs source tables outside fresh initialization.
+        // Renewed for WP-983 (771bdb33b): `require_fresh_v3_origin` now
+        // classifies the origin oneof before decoding it, a read with no
+        // write transaction or table open, so the argument is unchanged.
         "native_source_fresh.rs",
-        "1705a6e074f1138984ccd2c0c8a3724dcc24c10ed39bceccc45dbb9f82168567",
+        "eba25d783d95a403841b6fbd2f69f0a761b424e5a2b2c364efd9bc586039c383",
     ),
     (
         "source_usage_fresh.rs",
