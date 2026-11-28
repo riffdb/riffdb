@@ -256,11 +256,11 @@ impl riffdb_commit::ControlConfirmationRound for PlaneRound {
 static GATE: std::sync::LazyLock<Arc<riffdb_commit::ControlReleaseGate>> =
     std::sync::LazyLock::new(|| riffdb_commit::ControlReleaseGate::new(Arc::new(PlaneRound)));
 
-/// The release gate of the configured control plane; `None` without one,
-/// when nothing waits on a confirmation round (decision 13).
-pub(crate) fn release_gate() -> Option<Arc<riffdb_commit::ControlReleaseGate>> {
-    SETTINGS.get()?;
-    Some(Arc::clone(&GATE))
+/// The release gate of this process's control plane, handed out only with
+/// its `admission` so that nothing without a control plane waits on a
+/// confirmation round (decision 13).
+pub(crate) fn release_gate() -> Arc<riffdb_commit::ControlReleaseGate> {
+    Arc::clone(&GATE)
 }
 
 /// The running control plane, once started, whose applied state the data

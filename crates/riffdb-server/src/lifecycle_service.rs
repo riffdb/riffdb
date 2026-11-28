@@ -1165,14 +1165,20 @@ impl ProductionApplicationService {
         self.quorum_voters.as_ref().map(|population| population())
     }
 
+    /// Binds admission and release to the control plane: its admission and
+    /// the release gate its local-acknowledgement releases and linearizable
+    /// reads wait on, given together so neither exists without the other
+    /// (ADR-0387 decisions 5 and 7). `None` without a control plane.
     pub(crate) fn with_control_admission(
         mut self,
-        control: Option<Arc<riffdb_commit::ControlAdmission>>,
+        control: Option<(
+            Arc<riffdb_commit::ControlAdmission>,
+            Arc<riffdb_commit::ControlReleaseGate>,
+        )>,
     ) -> Self {
-        self.gate = control
-            .as_ref()
-            .and_then(|_| crate::control_plane_host::release_gate());
+        let (control, gate) = control.unzip();
         self.control = control;
+        self.gate = gate;
         self
     }
 
@@ -3802,6 +3808,18 @@ mod tests {
         control: Arc<riffdb_commit::ControlAdmission>,
     }
 
+    /// A read-index round every majority acknowledges: the release check
+    /// after it alone decides, so the tests observe decision 5's recheck.
+    struct ConfirmingRound;
+
+    impl riffdb_commit::ControlConfirmationRound for ConfirmingRound {
+        fn confirm(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+            Box::pin(async { true })
+        }
+    }
+
     fn control_epoch(value: u64) -> riffdb_types::LeadershipEpochV1 {
         riffdb_types::LeadershipEpochV1::new(value).expect("nonzero epoch")
     }
@@ -3832,7 +3850,10 @@ mod tests {
                 real.database_id,
                 Environment::new("production").expect("environment"),
             )
-            .with_control_admission(Some(Arc::clone(&control)));
+            .with_control_admission(Some((
+                Arc::clone(&control),
+                riffdb_commit::ControlReleaseGate::new(Arc::new(ConfirmingRound)),
+            )));
             Self {
                 real,
                 service,

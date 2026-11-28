@@ -1130,7 +1130,9 @@ impl ProductionGraphBuilder {
                 follower_ack_receiver,
             )
             .with_quorum_voters(configured_voter_ids)
-            .with_control_admission(control_admission.clone())
+            .with_control_admission(control_admission.clone().map(|admission| {
+                (admission, crate::control_plane_host::release_gate())
+            }))
             .with_migration(service.clone())
             .with_reimport(service.clone()),
         );
