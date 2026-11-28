@@ -27,7 +27,7 @@ pub(super) fn current(ports: &crate::RedbOperationalPorts, id: Hold) -> Policy {
 }
 
 // Isolated physical fixtures have no public registration/attachment writer yet.
-fn attached_fixture(ports: &crate::RedbOperationalPorts, original: Policy) -> Policy {
+pub(super) fn attached_fixture(ports: &crate::RedbOperationalPorts, original: Policy) -> Policy {
     let attached = Policy::new(
         original.hold(),
         original.registered_at(),
@@ -289,4 +289,43 @@ fn bounded_follower_acknowledgement_preserves_registered_generation_and_complete
         after.tail().sequence(),
         before.tail().sequence().checked_next().unwrap()
     );
+}
+
+/// A follower still applying the epoch before its source's step
+/// acknowledges a position it applied under that epoch's lineage: the step
+/// continues the lineage and does not move the anchor, so the position is
+/// on the source's chain (ADR-0403 decisions 6 and 10). The acknowledgement
+/// commits and the follower stays attached.
+// req: CPC-027
+#[test]
+fn a_follower_behind_an_epoch_step_acknowledges_under_its_applied_lineage() {
+    let (_scope, ports, registration) = stored_registration();
+    let original = attached_fixture(&ports, registration.after());
+    let before = history(&ports);
+    let stepped = super::bootstrap::step_epoch(&ports);
+    assert_eq!(stepped.anchor(), before.anchor());
+    let lagging = Hold::new(
+        original.hold().id(),
+        Kind::FollowerAcknowledgement,
+        before.lineage(),
+        before.tail(),
+    );
+    let mut control = ports.replication_source_control();
+    let mut ready = false;
+    for _ in 0..16 {
+        if control.prepare_follower_acknowledgement(lagging).unwrap() {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready, "a lagging acknowledgement is prepared");
+    assert!(
+        control
+            .advance_prepared_follower_acknowledgement(lagging)
+            .expect("a lagging acknowledgement on the stepped chain commits")
+    );
+    let observed = current(&ports, lagging);
+    assert_eq!(observed.hold(), lagging);
+    assert_eq!(observed.phase(), Phase::Attached);
+    assert_eq!(history(&ports).lineage(), stepped.lineage());
 }

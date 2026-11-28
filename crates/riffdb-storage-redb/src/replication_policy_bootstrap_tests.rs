@@ -431,7 +431,7 @@ fn registered_bootstrap_crashes_keep_complete_custody_and_policy() {
 }
 
 /// Steps `ports`' store to the next epoch at its tail (ADR-0403 decision 3).
-fn step_epoch(ports: &crate::RedbOperationalPorts) -> History {
+pub(super) fn step_epoch(ports: &crate::RedbOperationalPorts) -> History {
     let before = history(ports);
     let request = riffdb_storage_api::EpochStepRequestV1 {
         to_epoch: before.lineage().leadership_epoch().checked_next().unwrap(),

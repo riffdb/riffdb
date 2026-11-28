@@ -987,7 +987,10 @@ fn receiver_epoch_admitted(
 
 /// Opens a changelog cursor strictly requiring an exact cryptographic history
 /// point in this store's retained `[minimum_resume..=tail]` window. Never falls
-/// back to switchover-anchor heuristic matching (M-1).
+/// back to switchover-anchor heuristic matching (M-1). A hold of an epoch
+/// below the store's is admitted on the same terms as a receiver's open: its
+/// point is at or after the current anchor, so only epoch steps separate it
+/// from the store's lineage (ADR-0403 decision 6).
 pub(crate) fn open_exact(
     access: &RedbReadAccess,
     lineage: ChangelogLineageV3,
@@ -999,7 +1002,7 @@ pub(crate) fn open_exact(
     {
         return Err(ChangelogCursorErrorV3::ForeignLineage);
     }
-    if lineage.leadership_epoch() != history.lineage().leadership_epoch() {
+    if !receiver_epoch_admitted(lineage, history, after) {
         return Err(ChangelogCursorErrorV3::StaleEpoch);
     }
     if after.sequence() < history.minimum_resume().sequence() {
