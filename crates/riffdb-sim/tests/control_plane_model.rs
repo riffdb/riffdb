@@ -21,11 +21,20 @@
 //!   history (ADR-0403 decision 9), which a lagging voter changes only by
 //!   applying the step.
 //!
+//! A follower behind an epoch step acknowledges a write of its older epoch
+//! on the stepped chain (0b8debc36): the source admits an acknowledgement
+//! whose lineage continues into its own from the same anchor, and counts it
+//! by the exact receipt (sequence and hash).
+//!
 //! Real-time overlap of writers depends on the lease's clock bound, which
 //! this model does not represent; the deterministic lease tests pin it.
-//! Two negative controls show the checks bite: a deposed primary stamping
-//! its frames with its vote's epoch, and a follower raising its epoch from a
-//! frame header without the step, are each caught within the budget.
+//! Negative controls show each check bites, each caught by its own
+//! assertion within the budget: a deposed primary stamping its frames with
+//! its vote's epoch, a follower raising its epoch from a frame header
+//! without the step, a frozen designee serving a report, and a promotion at
+//! its vote's epoch rather than its designation's. Non-vacuity is counted
+//! per run and jointly: a run counts only when the state a check guards was
+//! reached in that run.
 // req: CPC-004, CPC-027, CPC-028
 
 use std::collections::BTreeMap;
@@ -39,13 +48,16 @@ use shuttle::thread;
 const BUDGET: usize = 2_000;
 const SEED: u64 = 0x0387_0405;
 
-/// Schedules in which a `Fork` promotion, a release and a step happened, so
-/// the properties are not checked vacuously.
-static PROMOTED: AtomicUsize = AtomicUsize::new(0);
-static RELEASED: AtomicUsize = AtomicUsize::new(0);
-static STEPPED: AtomicUsize = AtomicUsize::new(0);
+/// Runs in which a commit was released and then a `Fork` promotion
+/// published, so the no-lost-commit check ran over a real failover.
+static RELEASED_THEN_PROMOTED: AtomicUsize = AtomicUsize::new(0);
+/// Runs in which a designee crashed at its phase and still promoted once.
+static CRASHED_AND_PROMOTED: AtomicUsize = AtomicUsize::new(0);
+/// Runs in which the primary stepped and a lagging voter acknowledged an
+/// older-epoch receipt on the stepped chain.
+static STEPPED_WITH_LOWER_EPOCH_ACK: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 enum Kind {
     /// An application receipt.
     Write,
@@ -56,7 +68,7 @@ enum Kind {
     Promotion,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 struct Entry {
     epoch: u64,
     seq: u64,
@@ -77,6 +89,22 @@ enum Variant {
     StampedFromVote,
     /// A follower raises its lineage epoch from a frame header.
     RaisedFromHeader,
+    /// A designee serves frontier reports while frozen by its check.
+    ReportsWhileFrozen,
+    /// A designee promotes at the epoch its vote maps to, not its
+    /// designation's.
+    PromotesAtVote,
+}
+
+/// Where the designee of a `Fork` designation crashes and restarts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Crash {
+    /// After designation, before its promotion check.
+    BeforeCheck,
+    /// After the check froze its reports, before the cutover.
+    AfterCheck,
+    /// After the cutover committed.
+    AfterCutover,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +117,8 @@ struct Node {
     log: Vec<Entry>,
     /// Reports frozen by a promotion check (ADR-0405 decision 4).
     frozen: bool,
+    /// Reports served while frozen.
+    reported_frozen: usize,
 }
 
 impl Node {
@@ -97,6 +127,15 @@ impl Node {
             .last()
             .map_or((0, 0), |entry| (self.lineage, entry.seq))
     }
+
+    /// The anchor of its history: its latest promotion, if any.
+    fn anchor(&self) -> Option<Entry> {
+        self.log
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == Kind::Promotion)
+            .copied()
+    }
 }
 
 struct World {
@@ -104,8 +143,12 @@ struct World {
     nodes: Vec<Node>,
     /// Commits released under quorum acknowledgement.
     released: Vec<Entry>,
-    /// Acknowledging followers of each primary receipt sequence.
-    acks: BTreeMap<u64, usize>,
+    /// Acknowledging followers of each exact receipt (sequence and hash).
+    acks: BTreeMap<Entry, usize>,
+    /// Acknowledgements of an older-epoch receipt on a stepped chain.
+    lower_epoch_acks: usize,
+    /// Whether a commit was released before the first promotion.
+    released_before_promotion: bool,
     /// Writer of each epoch.
     writers: BTreeMap<u64, usize>,
     /// Designations in epoch order.
@@ -128,12 +171,15 @@ impl World {
             lineage: 2,
             log: vec![genesis],
             frozen: false,
+            reported_frozen: 0,
         };
         Self {
             variant,
             nodes: vec![node.clone(), node.clone(), node],
             released: Vec::new(),
             acks: BTreeMap::new(),
+            lower_epoch_acks: 0,
+            released_before_promotion: false,
             writers: BTreeMap::from([(2, 0)]),
             designations: vec![(2, 0, Designation::Continue)],
             promotions: BTreeMap::new(),
@@ -212,10 +258,18 @@ impl World {
             Kind::Write => {}
         }
         // Acknowledged only while the vote still maps to the frame's epoch,
-        // under the report lock.
-        let acknowledged = node.vote == header && entry.kind == Kind::Write;
+        // under the report lock; the source admits an acknowledgement whose
+        // lineage continues into its own from the same anchor, even below
+        // its epoch (a follower behind a step).
+        let lagging = node.lineage < header;
+        let continues = node.lineage <= self.nodes[from].lineage
+            && self.nodes[to].anchor() == self.nodes[from].anchor();
+        let acknowledged = self.nodes[to].vote == header && entry.kind == Kind::Write && continues;
         if acknowledged {
-            *self.acks.entry(entry.seq).or_default() += 1;
+            *self.acks.entry(entry).or_default() += 1;
+            if lagging {
+                self.lower_epoch_acks += 1;
+            }
         }
         if header != entry.epoch {
             // A header above its receipt's epoch claims its sender writes
@@ -228,9 +282,11 @@ impl World {
     /// only while its vote still maps to its epoch.
     fn release(&mut self, writer: usize, entry: Entry) {
         let node = &self.nodes[writer];
-        if node.alive && node.vote == entry.epoch && self.acks.get(&entry.seq).copied() >= Some(1) {
+        if node.alive && node.vote == entry.epoch && self.acks.get(&entry).copied() >= Some(1) {
             self.released.push(entry);
-            RELEASED.fetch_add(1, Ordering::Relaxed);
+            if self.promotions.is_empty() {
+                self.released_before_promotion = true;
+            }
         }
     }
 
@@ -252,16 +308,30 @@ impl World {
         true
     }
 
+    /// Node `id`'s frontier report: none while frozen by its promotion
+    /// check (ADR-0405 decision 4), unless the variant breaks that.
+    fn report(&mut self, id: usize) -> Option<(u64, u64)> {
+        let variant = self.variant;
+        let node = &mut self.nodes[id];
+        if node.frozen {
+            if variant != Variant::ReportsWhileFrozen {
+                return None;
+            }
+            node.reported_frozen += 1;
+        }
+        Some(node.tail())
+    }
+
     /// The leader of `epoch` collects reports from nodes voting at or above
-    /// it and not frozen, ranks them by (epoch, sequence), and designates the
-    /// top, the latest designee on a tie. `None` without a majority.
+    /// it, ranks them by (epoch, sequence), and designates the top, the
+    /// latest designee on a tie. `None` without a majority.
     fn designate(&mut self, epoch: u64) -> Option<(usize, Designation)> {
-        let reporters = (0..3)
-            .filter(|&id| {
-                let node = &self.nodes[id];
-                node.alive && node.vote >= epoch && !node.frozen
-            })
-            .collect::<Vec<_>>();
+        let mut reporters = Vec::new();
+        for id in 0..3 {
+            if self.nodes[id].alive && self.nodes[id].vote >= epoch && self.report(id).is_some() {
+                reporters.push(id);
+            }
+        }
         if reporters.len() < 2 {
             return None;
         }
@@ -307,8 +377,14 @@ impl World {
     /// The designee's promotion check under the report lock: its vote maps
     /// to exactly `epoch`; reports freeze until the cutover.
     fn promotion_check(&mut self, designee: usize, epoch: u64) -> bool {
+        let variant = self.variant;
         let node = &mut self.nodes[designee];
-        if !node.alive || node.vote != epoch || node.lineage >= epoch {
+        let vote_ok = if variant == Variant::PromotesAtVote {
+            node.vote >= epoch
+        } else {
+            node.vote == epoch
+        };
+        if !node.alive || !vote_ok || node.lineage >= epoch {
             return false;
         }
         node.frozen = true;
@@ -316,9 +392,32 @@ impl World {
     }
 
     /// The cutover: a promotion anchor at exactly the designated epoch.
-    fn cut_over(&mut self, designee: usize, epoch: u64) {
+    fn cut_over(&mut self, designee: usize, designated: u64) {
+        assert!(
+            self.nodes[designee].frozen,
+            "a cutover only after its check"
+        );
+        assert_eq!(
+            self.nodes[designee].reported_frozen, 0,
+            "a frozen designee served a report between its check and its cutover"
+        );
+        let epoch = if self.variant == Variant::PromotesAtVote {
+            self.nodes[designee].vote
+        } else {
+            designated
+        };
+        let (at, by, kind) = *self
+            .designations
+            .iter()
+            .rev()
+            .find(|(_, by, _)| *by == designee)
+            .expect("a designation of the designee");
+        assert_eq!(
+            (epoch, by, kind),
+            (at, designee, Designation::Fork),
+            "a promotion publishes exactly its designation's epoch"
+        );
         let node = &mut self.nodes[designee];
-        assert!(node.frozen, "a cutover only after its check");
         let anchor = Entry {
             epoch,
             seq: node.tail().1 + 1,
@@ -329,7 +428,6 @@ impl World {
         node.lineage = epoch;
         node.frozen = false;
         *self.promotions.entry(epoch).or_default() += 1;
-        PROMOTED.fetch_add(1, Ordering::Relaxed);
         assert_eq!(self.promotions[&epoch], 1, "one promotion per designation");
         self.record_writer(epoch, designee);
     }
@@ -348,8 +446,22 @@ impl World {
         };
         node.log.push(step);
         node.lineage = epoch;
-        STEPPED.fetch_add(1, Ordering::Relaxed);
         self.record_writer(epoch, designee);
+    }
+
+    /// The designee crashes and restarts (ADR-0405 decision 6): a frozen
+    /// attempt (`CutoverPending`) completes from its frozen record, a
+    /// committed one is found and not repeated, and one before its check is
+    /// closed, leaving the node at its anchor.
+    fn crash_and_restart(&mut self, designee: usize, epoch: u64) {
+        self.nodes[designee].alive = false;
+        self.nodes[designee].alive = true;
+        if self.promotions.contains_key(&epoch) {
+            return;
+        }
+        if self.nodes[designee].frozen {
+            self.cut_over(designee, epoch);
+        }
     }
 
     fn finish(&self) {
@@ -359,12 +471,18 @@ impl World {
         for entry in &self.released {
             assert!(self.nodes[latest].log.contains(entry), "lost {entry:?}");
         }
+        for (epoch, count) in &self.promotions {
+            assert_eq!(*count, 1, "one promotion at {epoch}");
+        }
+        if self.released_before_promotion && !self.promotions.is_empty() {
+            RELEASED_THEN_PROMOTED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
-/// Primary death, a designee killed and restarted at each phase, and a
-/// vote granted during promotion.
-fn failover(variant: Variant) {
+/// Primary death, a designee killed and restarted at `crash`, and a vote
+/// granted during promotion.
+fn failover(variant: Variant, crash: Crash) {
     let world = Arc::new(Mutex::new(World::new(variant)));
     let primary = {
         let world = Arc::clone(&world);
@@ -399,15 +517,29 @@ fn failover(variant: Variant) {
                 world.lock().unwrap().step(designee, 3);
                 return;
             }
+            if crash == Crash::BeforeCheck {
+                world.lock().unwrap().crash_and_restart(designee, 3);
+                assert!(
+                    !world.lock().unwrap().promotions.contains_key(&3),
+                    "an attempt closed before its check never promotes"
+                );
+                return;
+            }
             // Drain: nothing it reported remains to apply.
             if !world.lock().unwrap().promotion_check(designee, 3) {
                 return;
             }
-            // A crash between the check and the cutover; restart completes
-            // the frozen record.
-            world.lock().unwrap().nodes[designee].alive = false;
-            world.lock().unwrap().nodes[designee].alive = true;
-            world.lock().unwrap().cut_over(designee, 3);
+            if crash == Crash::AfterCheck {
+                world.lock().unwrap().crash_and_restart(designee, 3);
+            } else {
+                world.lock().unwrap().cut_over(designee, 3);
+                if crash == Crash::AfterCutover {
+                    world.lock().unwrap().crash_and_restart(designee, 3);
+                }
+            }
+            if world.lock().unwrap().promotions.get(&3) == Some(&1) {
+                CRASHED_AND_PROMOTED.fetch_add(1, Ordering::Relaxed);
+            }
         })
     };
     // A competing term whose vote may land during promotion.
@@ -469,39 +601,96 @@ fn continue_with_a_lagging_voter(variant: Variant) {
     };
     primary.join().unwrap();
     follower.join().unwrap();
-    world.lock().unwrap().finish();
+    let world = world.lock().unwrap();
+    world.finish();
+    if world.nodes[0].lineage == 3 && world.lower_epoch_acks > 0 {
+        STEPPED_WITH_LOWER_EPOCH_ACK.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn explore(model: fn()) {
     shuttle::check_random_with_seed(model, SEED, BUDGET);
 }
 
-/// Whether some schedule of the budget violates a check.
-fn caught(model: fn()) -> bool {
-    std::panic::catch_unwind(|| explore(model)).is_err()
+/// The message of the first violated check some schedule of the budget
+/// reaches, if any.
+fn caught(model: fn()) -> Option<String> {
+    let payload = std::panic::catch_unwind(|| explore(model)).err()?;
+    Some(
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// The negative control `model` is caught by exactly the check `expected`
+/// names, not by any other failure.
+fn assert_caught_by(model: fn(), expected: &str) {
+    let message = caught(model).expect("the broken variant is caught within the budget");
+    assert!(
+        message.contains(expected),
+        "caught by another check: {message}"
+    );
 }
 
 #[test]
 fn one_writer_per_epoch_and_no_lost_commit_across_a_failover() {
-    explore(|| failover(Variant::Correct));
-    assert!(PROMOTED.load(Ordering::Relaxed) > 0, "no schedule promoted");
-    assert!(RELEASED.load(Ordering::Relaxed) > 0, "no schedule released");
+    explore(|| failover(Variant::Correct, Crash::BeforeCheck));
+    explore(|| failover(Variant::Correct, Crash::AfterCheck));
+    explore(|| failover(Variant::Correct, Crash::AfterCutover));
+    assert!(
+        RELEASED_THEN_PROMOTED.load(Ordering::Relaxed) > 0,
+        "no run released a commit and then promoted"
+    );
+    assert!(
+        CRASHED_AND_PROMOTED.load(Ordering::Relaxed) > 0,
+        "no run crashed its designee and still promoted once"
+    );
 }
 
 #[test]
 fn a_continued_primary_steps_while_a_voter_lags() {
     explore(|| continue_with_a_lagging_voter(Variant::Correct));
-    assert!(STEPPED.load(Ordering::Relaxed) > 0, "no schedule stepped");
+    assert!(
+        STEPPED_WITH_LOWER_EPOCH_ACK.load(Ordering::Relaxed) > 0,
+        "no run stepped while a lagging voter acknowledged an older receipt"
+    );
 }
 
 #[test]
 fn an_epoch_stamped_from_a_vote_is_caught() {
-    assert!(caught(|| failover(Variant::StampedFromVote)));
+    assert_caught_by(
+        || failover(Variant::StampedFromVote, Crash::AfterCheck),
+        "two writers of epoch",
+    );
 }
 
 #[test]
 fn an_epoch_raised_from_a_frame_header_is_caught() {
-    assert!(caught(|| continue_with_a_lagging_voter(
-        Variant::RaisedFromHeader
-    )));
+    assert_caught_by(
+        || continue_with_a_lagging_voter(Variant::RaisedFromHeader),
+        "reports an epoch its history does not step to",
+    );
+}
+
+#[test]
+fn a_report_served_while_frozen_is_caught() {
+    assert_caught_by(
+        || failover(Variant::ReportsWhileFrozen, Crash::AfterCheck),
+        "served a report between its check and its cutover",
+    );
+}
+
+#[test]
+fn a_promotion_at_its_votes_epoch_is_caught() {
+    assert_caught_by(
+        || failover(Variant::PromotesAtVote, Crash::AfterCheck),
+        "exactly its designation's epoch",
+    );
 }
