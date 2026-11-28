@@ -89,9 +89,13 @@ impl ReplicationRequest {
         }
         let manifest = ReplicationBootstrapManifestV1::decode(bytes).map_err(|_| invalid())?;
         let lineage = manifest.fence().history().lineage();
+        // The request names the receiver's own lineage epoch. A source that
+        // stepped its epoch since the receiver registered serves its current
+        // state, so the manifest's epoch may be above it, never below
+        // (ADR-0403 decision 6).
         if lineage.database_id() != self.database_id
             || lineage.history_incarnation() != self.history_incarnation
-            || lineage.leadership_epoch().get() != self.leadership_epoch
+            || lineage.leadership_epoch().get() < self.leadership_epoch
             || lineage.catalog_digest() != self.catalog_digest
         {
             return Err(invalid());

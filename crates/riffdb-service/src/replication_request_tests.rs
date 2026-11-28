@@ -130,3 +130,58 @@ fn resumed_bootstrap_rejects_substituted_hold_and_out_of_manifest_page() {
         assert_eq!(request.checked_audit_targets(), Err(invalid()));
     }
 }
+
+/// ADR-0403 decision 6: a follower configured or registered before its
+/// source stepped its epoch resumes a transfer of the stepped state. The
+/// request names the follower's own lineage epoch, and the manifest's epoch
+/// may be at or above it, never below.
+// req: CPC-027
+#[test]
+fn a_resumed_bootstrap_accepts_a_manifest_stepped_above_its_request_epoch() {
+    let mut request = attachment();
+    let manifest = ReplicationBootstrapManifestV1::decode(&manifest_bytes()).unwrap();
+    let history = manifest.fence().history();
+    let lineage = history.lineage();
+    let stepped_lineage = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch().checked_next().unwrap(),
+        lineage.catalog_digest(),
+    )
+    .unwrap();
+    let stepped = manifest.with_history_for_test(
+        riffdb_storage_api::ChangelogHistoryStateV3::new(
+            stepped_lineage,
+            history.anchor(),
+            history.tail(),
+            history.minimum_resume(),
+        )
+        .unwrap(),
+    );
+    request.after_sequence = 0;
+    request.after_hash = [0; 32];
+    request.after_frontier = DualFrontier::INITIAL;
+    request.phase = ReplicationPhase::Bootstrap {
+        hold_id: *manifest.fence().hold_id().as_bytes(),
+        resume_manifest: stepped.encode().unwrap(),
+        after_page: 0,
+    };
+    // The request names the follower's epoch; the audit target is its hold
+    // at that epoch.
+    assert_eq!(
+        request.checked_audit_targets().unwrap(),
+        ServiceAuditTargetsV1::new([ServiceAuditTargetV1::ReplicationFollower(
+            ReplicationFollowerAuditTargetV1::new(
+                request.database_id,
+                request.history_incarnation,
+                lineage.leadership_epoch(),
+                manifest.fence().hold_id(),
+            )
+            .unwrap(),
+        )])
+        .unwrap()
+    );
+    // A manifest below the request's epoch is another lineage.
+    request.leadership_epoch = stepped_lineage.leadership_epoch().get() + 1;
+    assert_eq!(request.checked_audit_targets(), Err(invalid()));
+}

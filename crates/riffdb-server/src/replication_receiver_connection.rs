@@ -89,15 +89,6 @@ impl BootstrapReceiverJobs {
         if let Some(manifest) = expected {
             match validate_manifest(&request, manifest) {
                 Ok(()) => {
-                    // A resumed transfer names the epoch of the state it
-                    // installs, which a step may have raised (ADR-0403
-                    // decision 6).
-                    request.leadership_epoch = manifest
-                        .fence()
-                        .history()
-                        .lineage()
-                        .leadership_epoch()
-                        .get();
                     request.phase = ReplicationPhase::Bootstrap {
                         hold_id: *manifest.fence().hold_id().as_bytes(),
                         resume_manifest: manifest.encode().map_err(|_| corrupt())?,

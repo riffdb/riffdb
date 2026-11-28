@@ -171,6 +171,17 @@ pub struct ReplicationBootstrapManifestV1 {
 impl ReplicationBootstrapManifestV1 {
     /// Accepted external artifact identity; not a new database metadata key.
     pub const IDENTITY: &'static str = "replication_bootstrap_receipt/v1";
+    /// Fixture only: the same manifest over another fixed `history`, such as
+    /// the source's state after an epoch step. Proves nothing about pages.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_history_for_test(self, history: ChangelogHistoryStateV3) -> Self {
+        Self {
+            fence: ReplicationBootstrapFenceV3::new(self.fence.hold_id(), history),
+            ..self
+        }
+    }
     /// The exact fixed snapshot and source hold covered by this manifest.
     #[must_use]
     pub const fn fence(self) -> ReplicationBootstrapFenceV3 {
