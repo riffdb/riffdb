@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-27
 accepted: 2026-11-27
-acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 004d9a875; Amendment 1 accepted in session, 2026-11-28, exact text as it stands at a2086aac6'
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 004d9a875; Amendment 1 accepted in session, 2026-11-28, exact text as it stands at a2086aac6; Amendment 2 accepted in session, 2026-11-28, exact text as it stands at e9996666a'
 requires: [ADR-0399, ADR-0401]
 amends:
   - ADR-0399 decision 3 and ADR-0401 decision 2, by carrying a restore's or archive replay's format refusal, with both identities and its remedy, to the operator API and CLI instead of collapsing it into an integrity failure.
@@ -91,7 +91,7 @@ or as an authorization failure.
    refused for another release's format MUST stop extending, report the archive
    degraded, and log the same identities and remedy."
 
-### Amendment 2: recovery mode authorizes first (proposed 2026-11-28)
+### Amendment 2: recovery mode authorizes first (accepted 2026-11-28)
 
 Amendment 1 decision 2 put the recovery-mode format refusal before
 authorization. WP-999's review showed that in recovery mode only a bearer's
