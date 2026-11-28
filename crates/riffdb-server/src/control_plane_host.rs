@@ -236,6 +236,8 @@ struct PlaneRound;
 impl riffdb_commit::ControlConfirmationRound for PlaneRound {
     fn confirm(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
         Box::pin(async move {
+            #[cfg(feature = "test-fixtures")]
+            fixture::hold_round().await;
             let plane = RUNNING
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1163,7 +1165,34 @@ pub(crate) mod fixture {
         if std::env::var_os("RIFFDB_TEST_CONTROL_NODE").is_none() {
             return true;
         }
+        let _ = OBSERVE.set(observe);
         settings(observe).is_some_and(super::install)
+    }
+
+    static OBSERVE: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+    /// The test's hold on the read-index gate: while the file named by
+    /// `RIFFDB_TEST_GATE_HOLD` exists, a confirmation round does not start.
+    /// The round reports `gate-held` once when it finds the hold, then
+    /// watches for the file's removal, the test's explicit release; it gives
+    /// up after two minutes, so a lost release cannot hold a daemon forever.
+    pub(crate) async fn hold_round() {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_GATE_HOLD").map(PathBuf::from) else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        if let Some(observe) = OBSERVE.get() {
+            observe(&format!("{PREFIX}	gate-held"));
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        for _ in 0..12_000 {
+            if !path.exists() {
+                return;
+            }
+            tick.tick().await;
+        }
     }
 
     async fn propose(plane: &ControlPlane, proposed: ControlMembershipV1) -> bool {

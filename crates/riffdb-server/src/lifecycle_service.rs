@@ -1254,6 +1254,37 @@ impl ProductionApplicationService {
         })
     }
 
+    /// Whether results are released under quorum acknowledgement.
+    fn quorum_acknowledged(&self) -> bool {
+        matches!(
+            self.commit_acknowledgement,
+            crate::config::CommitAcknowledgementMode::Quorum { .. }
+        )
+    }
+
+    /// Releases a command outcome lookup (U10). A found outcome is a durable
+    /// result, released as its commit is. Any other answer says what the
+    /// current committed state does not hold, so it is a linearizable read:
+    /// answered only after one shared read-index round, else unavailable,
+    /// and a deposed primary never answers an absence its successor
+    /// contradicts.
+    async fn released_outcome_lookup(
+        &self,
+        admission: Admission,
+        result: &ResolveCommandOutcomeResult,
+    ) -> Result<(), PublicError> {
+        if let ResolveCommandOutcomeResult::Found(recovered) = result {
+            return self
+                .wait_for_commit_quorum(admission, recovered.commit_sequence())
+                .await;
+        }
+        if self.locally_released(admission).await {
+            Ok(())
+        } else {
+            Err(PublicError::storage_unavailable())
+        }
+    }
+
     /// Admits one follower retirement and runs `commit`: refused before
     /// committing, then held for the acknowledgement quorum (`D-09`).
     fn gated_retire<'a, T: Send + 'a>(
@@ -1535,12 +1566,27 @@ fn extract_historical_replay_idempotency_key(
     IdempotencyKey::new(raw).ok()
 }
 
-/// The U10 inventory (ADR-0387 annex 4.9): the delegated primary reads that
-/// answer current authoritative state with no frontier or token bounding
-/// them, and so wait on the batched read-index gate under a control plane.
-/// Projection, vector, commit-log and event reads are bounded by a
-/// frontier, a sequence or a freshness policy (`Causal`, `Bounded`,
-/// `Available`) and never wait on it.
+/// The U10 inventory (ADR-0387 annex 4.9: "a result the primary answers as
+/// its current committed state with no frontier or token bounding it ...
+/// including a read-only command's outcome"). Under a control plane these
+/// wait on the batched read-index gate after their snapshot:
+///
+/// - the delegated direct reads listed here, `get_entity` and `scan_index`;
+/// - a `ReadOnlyExecuted` command outcome, under either acknowledgement mode
+///   (`execute_command`);
+/// - an outcome lookup that finds no outcome (`resolve_command_outcome`,
+///   `recover_command_outcome`); a found outcome is a durable result,
+///   released as its commit is;
+/// - a symbolic or named query with `AdmissionHead` consistency.
+///
+/// Projection queries carry a `Causal`, `Bounded` or `Available` policy, and
+/// symbolic queries without `AdmissionHead` and live named query watches
+/// answer from a published snapshot and report its frontier; the annex scope excludes both ("they
+/// need no confirmation"). Commit-log, event and provenance reads are
+/// addressed by sequence or cursor and return their position; contract,
+/// installation, module, catalog, projection-status and vector-state reads
+/// are administrative metadata that ADR-0337 and ADR-0358 never call
+/// linearizable. None of those wait on the gate.
 const LINEARIZABLE_PRIMARY_READS: &[&str] = &["get_entity", "scan_index"];
 
 macro_rules! delegate_direct_operation {
@@ -1696,6 +1742,13 @@ impl CommandApplication for ProductionApplicationService {
                     // Inline sagas return `ReadOnlyExecuted` after mutating
                     // authoritative saga state and child steps (M-5).
                     self.wait_for_current_changelog_quorum(admission).await?;
+                    // A read-only outcome is a linearizable read (U10): under
+                    // quorum acknowledgement an already acknowledged head
+                    // needs no new acknowledgement, so it takes its own round;
+                    // under local acknowledgement the release above took it.
+                    if self.quorum_acknowledged() && !self.locally_released(admission).await {
+                        return Err(PublicError::outcome_unknown().into());
+                    }
                 }
             }
             Ok(result)
@@ -1715,10 +1768,7 @@ impl CommandApplication for ProductionApplicationService {
                 .service
                 .resolve_command_outcome(context, request)
                 .await?;
-            if let ResolveCommandOutcomeResult::Found(ref recovered) = result {
-                self.wait_for_commit_quorum(admission, recovered.commit_sequence())
-                    .await?;
-            }
+            self.released_outcome_lookup(admission, &result).await?;
             Ok(result)
         })
     }
@@ -1739,10 +1789,7 @@ impl CommandApplication for ProductionApplicationService {
                 .service
                 .recover_command_outcome(context, request)
                 .await?;
-            if let ResolveCommandOutcomeResult::Found(ref recovered) = result {
-                self.wait_for_commit_quorum(admission, recovered.commit_sequence())
-                    .await?;
-            }
+            self.released_outcome_lookup(admission, &result).await?;
             Ok(result)
         })
     }
@@ -2295,10 +2342,17 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         let Some(admission) = self.control_admit() else {
             return unavailable();
         };
-        self.released_read(
-            admission,
-            self.service.execute_symbolic_query(context, request),
-        )
+        // `AdmissionHead` captures the authoritative head after admission:
+        // a linearizable read (U10). Without it the query answers from a
+        // published snapshot bounded by its frontier and never waits.
+        let current =
+            request.consistency() == Some(riffdb_service::QueryConsistencyV1::AdmissionHead);
+        let read = self.service.execute_symbolic_query(context, request);
+        if current {
+            self.linearizable_read(admission, read)
+        } else {
+            self.released_read(admission, read)
+        }
     }
 
     fn deploy_query_module(
@@ -2367,10 +2421,17 @@ impl SymbolicQueryApplication for ProductionApplicationService {
         let Some(admission) = self.control_admit() else {
             return unavailable();
         };
-        self.released_read(
-            admission,
-            self.service.execute_named_symbolic_query(context, request),
-        )
+        // `AdmissionHead` captures the authoritative head after admission:
+        // a linearizable read (U10). Without it the query answers from a
+        // published snapshot bounded by its frontier and never waits.
+        let current =
+            request.consistency() == Some(riffdb_service::QueryConsistencyV1::AdmissionHead);
+        let read = self.service.execute_named_symbolic_query(context, request);
+        if current {
+            self.linearizable_read(admission, read)
+        } else {
+            self.released_read(admission, read)
+        }
     }
 }
 
