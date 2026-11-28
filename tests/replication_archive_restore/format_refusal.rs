@@ -17,8 +17,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// One backup another release wrote, and the refusal it must produce.
-struct Foreign {
-    name: &'static str,
+pub(super) struct Foreign {
+    pub(super) name: &'static str,
     retained: DurableFormatIdentity,
     action: v1::OfflineMaintenanceFormatAction,
     action_text: &'static str,
@@ -38,7 +38,7 @@ fn binary_identity(database: &Path) -> DurableFormatMarker {
 
 /// Writes a newer and an earlier backup of the stopped `database` into
 /// `backups`, each carrying another release's format marker.
-fn foreign_backups(database: &Path, backups: &Path) -> [Foreign; 2] {
+pub(super) fn foreign_backups(database: &Path, backups: &Path) -> [Foreign; 2] {
     let current = binary_identity(database);
     let binary = current.identity();
     let marker = |epoch: u32, writer: u32| {
@@ -183,7 +183,7 @@ fn assert_refused(
     );
 }
 
-fn archive_binding(root: &Path, name: &str, backup: Option<&str>) -> String {
+pub(super) fn archive_binding(root: &Path, name: &str, backup: Option<&str>) -> String {
     let directory = root.join(format!("{name}-archive"));
     fs::create_dir_all(&directory).unwrap();
     {
