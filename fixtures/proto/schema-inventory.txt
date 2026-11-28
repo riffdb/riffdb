@@ -1332,7 +1332,7 @@ messages
     5 previous_active optional .riffdb.storage.v1.ActiveCatalogPointerV1
     6 activated optional .riffdb.storage.v1.ActiveCatalogPointerV1
     7 approval_id optional string proto3-optional oneof=_approval_id
-  riffdb.storage.v1.StoredChangelogHistoryStateV3 fields=7
+  riffdb.storage.v1.StoredChangelogHistoryStateV3 fields=8
     1 database_id optional bytes
     2 history_incarnation optional uint64
     3 leadership_epoch optional uint64
@@ -1340,6 +1340,7 @@ messages
     5 anchor optional .riffdb.storage.v1.StoredChangelogHistoryStateV3.Position
     6 tail optional .riffdb.storage.v1.StoredChangelogHistoryStateV3.Position
     7 minimum_resume optional .riffdb.storage.v1.StoredChangelogHistoryStateV3.Position
+    8 minimum_resume_epoch optional uint64
   riffdb.storage.v1.StoredChangelogHistoryStateV3.Position fields=4
     1 transaction_sequence optional uint64
     2 history_hash optional bytes
