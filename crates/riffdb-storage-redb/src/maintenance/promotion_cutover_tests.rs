@@ -829,3 +829,68 @@ fn promotion_audit_binding_survives_physical_anchor_reclamation() {
             .is_err()
     );
 }
+
+/// A promotion is the store's current one only when its anchor history is
+/// the store's anchor, as validation (`observe`, `validate_record`) requires:
+/// a store whose retained anchor names the same administration frontier but
+/// another history hash does not discover the promotion whose control row
+/// sits at that frontier.
+// req: CPC-028
+#[test]
+fn discovery_requires_the_promotion_anchor_to_be_the_store_anchor() {
+    use redb::ReadableTable as _;
+    use riffdb_storage_api::{AuthoritativeNamespaceV1 as N, ChangelogHistoryPointV3};
+    let scope = crate::test_path::ScopedDirectory::new("promotion-discovery-anchor");
+    let (database_path, mut owner, record, _) = fixture_with(
+        &scope,
+        pending_designated,
+        ServiceIngressKindV1::ControlPlane,
+    );
+    owner.apply_promotion_cutover(&record).unwrap();
+    drop(owner);
+    let database = redb::Database::open(&database_path).unwrap();
+    assert!(
+        crate::promotion_cutover::current_record(&database.begin_read().unwrap()).unwrap()
+            == Some(record.clone()),
+        "the promotion is current at its own anchor"
+    );
+    let key = N::ChangelogHistoryState.metadata_key().unwrap();
+    let write = database.begin_write().unwrap();
+    {
+        let mut meta = write.open_table(crate::layout::META).unwrap();
+        let current = *riffdb_storage_api::decode_changelog_history_state_v3(
+            meta.get(key).unwrap().unwrap().value(),
+        )
+        .unwrap()
+        .value();
+        let anchor = current.anchor();
+        let mut hash = anchor.history_hash();
+        hash[0] ^= 0xff;
+        let forged_anchor =
+            ChangelogHistoryPointV3::new(anchor.sequence(), hash, anchor.frontier());
+        let forge = |point: ChangelogHistoryPointV3| {
+            if point == anchor {
+                forged_anchor
+            } else {
+                point
+            }
+        };
+        let forged = ChangelogHistoryStateV3::new(
+            current.lineage(),
+            forged_anchor,
+            forge(current.tail()),
+            forge(current.minimum_resume()),
+            current.minimum_resume_epoch(),
+        )
+        .unwrap();
+        let encoded = riffdb_storage_api::encode_changelog_history_state_v3(forged).unwrap();
+        meta.insert(key, encoded.as_bytes()).unwrap();
+    }
+    write.commit().unwrap();
+    assert!(
+        crate::promotion_cutover::current_record(&database.begin_read().unwrap())
+            .unwrap()
+            .is_none(),
+        "a promotion whose anchor is not the store's is not current"
+    );
+}

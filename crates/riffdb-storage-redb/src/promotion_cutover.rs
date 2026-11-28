@@ -243,14 +243,21 @@ fn current_record_and_lineage(
     // the anchor (ADR-0403 decisions 1 and 10).
     let published = named.lineage();
     let lineage = current.lineage();
-    Ok(decode_control(value.value())?
-        .filter(|record| {
-            record
-                .attempt()
-                .selection()
-                .is_some_and(|selection| selection.published_lineage().continues_into(published))
-        })
-        .map(|record| (record, lineage)))
+    let Some(record) = decode_control(value.value())?.filter(|record| {
+        record
+            .attempt()
+            .selection()
+            .is_some_and(|selection| selection.published_lineage().continues_into(published))
+    }) else {
+        return Ok(None);
+    };
+    // The promotion is current only when the history its anchor established
+    // has the store's anchor, as validation requires (`observe`,
+    // `validate_record`); a step moves the lineage, never the anchor.
+    if history_in(&record, &audit)?.anchor() != current.anchor() {
+        return Ok(None);
+    }
+    Ok(Some((record, lineage)))
 }
 
 /// Reconstructs every new administration row and secondary index of a
