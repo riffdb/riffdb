@@ -5,13 +5,16 @@
 //! into the next turn, which runs at the highest position received; it is
 //! never refused for overlapping. The source's single storage slot is shared
 //! by all followers, so turns of different followers wait for one another
-//! instead of being refused. The slot table is bounded by the source's hold
-//! limit, and a cancelled turn releases its slot.
+//! instead of being refused. A turn holds that slot only while it works: a
+//! paced turn releases it for each pacing rest and reacquires it for its next
+//! bounded page, so another follower's turn waits at most one page or writer
+//! turn, never a rest. The slot table is bounded by the source's hold limit,
+//! and a cancelled turn releases its slot.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use riffdb_storage_api::{ChangelogCursorErrorV3 as Refusal, StorageError, StorageErrorKind};
 use tokio::sync::watch;
@@ -84,7 +87,7 @@ impl<P: Coalesced> Slot<P> {
 pub(crate) struct AcknowledgementTurns<K, P> {
     slots: Mutex<HashMap<K, Slot<P>>>,
     /// The source's one acknowledgement storage slot.
-    serial: tokio::sync::Mutex<()>,
+    serial: Arc<tokio::sync::Mutex<()>>,
     limit: usize,
 }
 
@@ -96,7 +99,7 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
     pub(crate) fn new(limit: usize) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
-            serial: tokio::sync::Mutex::new(()),
+            serial: Arc::new(tokio::sync::Mutex::new(())),
             limit,
         }
     }
@@ -112,7 +115,7 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
         turn: F,
     ) -> Result<(), Refusal>
     where
-        F: Fn(P) -> Fut,
+        F: Fn(P, SerialTurn) -> Fut,
         Fut: Future<Output = Result<(), Refusal>>,
     {
         loop {
@@ -164,7 +167,7 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
         turn: &F,
     ) -> Result<(), Refusal>
     where
-        F: Fn(P) -> Fut,
+        F: Fn(P, SerialTurn) -> Fut,
         Fut: Future<Output = Result<(), Refusal>>,
     {
         let mut guard = TurnGuard {
@@ -172,10 +175,8 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
             key,
             recorded: None,
         };
-        let _storage = tokio::time::timeout_at(deadline, self.serial.lock())
-            .await
-            .map_err(|_| unavailable())?;
-        turn(current).await?;
+        let serial = SerialTurn::acquire(Arc::clone(&self.serial), deadline).await?;
+        turn(current, serial).await?;
         guard.recorded = Some(current);
         Ok(())
     }
@@ -186,6 +187,44 @@ impl<K: Copy + Eq + Hash + Send, P: Coalesced> AcknowledgementTurns<K, P> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+}
+
+/// A turn's hold on the source's one acknowledgement storage slot. The turn
+/// owns it; dropping it, however the turn ends, frees the slot.
+pub(crate) struct SerialTurn {
+    serial: Arc<tokio::sync::Mutex<()>>,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+    deadline: Instant,
+}
+
+impl SerialTurn {
+    async fn acquire(
+        serial: Arc<tokio::sync::Mutex<()>>,
+        deadline: Instant,
+    ) -> Result<Self, Refusal> {
+        let held = tokio::time::timeout_at(deadline, Arc::clone(&serial).lock_owned())
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(Self {
+            serial,
+            held: Some(held),
+            deadline,
+        })
+    }
+
+    /// Awaits `rest` with the slot free, then takes the slot back for the
+    /// turn's next bounded step. The caller releases any storage custody the
+    /// slot guards before resting. Ends `Unavailable` at the turn's deadline.
+    pub(crate) async fn rest<T>(&mut self, rest: impl Future<Output = T>) -> Result<T, Refusal> {
+        drop(self.held.take());
+        let rested = rest.await;
+        self.held = Some(
+            tokio::time::timeout_at(self.deadline, Arc::clone(&self.serial).lock_owned())
+                .await
+                .map_err(|_| unavailable())?,
+        );
+        Ok(rested)
     }
 }
 
@@ -264,7 +303,8 @@ mod tests {
     }
 
     impl StorageSlot {
-        async fn turn(&self, ack: Ack) -> Result<(), Refusal> {
+        /// Works holding the turn's storage slot to the end.
+        async fn turn(&self, ack: Ack, _serial: SerialTurn) -> Result<(), Refusal> {
             if self.busy.swap(true, Ordering::AcqRel) {
                 return Err(unavailable());
             }
@@ -273,6 +313,17 @@ mod tests {
                 self.release.notified().await;
             }
             self.recorded.lock().unwrap().push(ack.0);
+            self.busy.store(false, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    impl StorageSlot {
+        /// One bounded step under the storage slot: refused if it overlaps.
+        fn page(&self) -> Result<(), Refusal> {
+            if self.busy.swap(true, Ordering::AcqRel) {
+                return Err(unavailable());
+            }
             self.busy.store(false, Ordering::Release);
             Ok(())
         }
@@ -294,7 +345,7 @@ mod tests {
             let (turns, slot) = (Arc::clone(&turns), Arc::clone(&slot));
             tokio::spawn(async move {
                 turns
-                    .acknowledge(1, Ack(10), deadline(), |ack| slot.turn(ack))
+                    .acknowledge(1, Ack(10), deadline(), |ack, serial| slot.turn(ack, serial))
                     .await
             })
         };
@@ -305,7 +356,7 @@ mod tests {
             let (turns, slot) = (Arc::clone(&turns), Arc::clone(&slot));
             tokio::spawn(async move {
                 turns
-                    .acknowledge(1, ack, deadline(), |ack| slot.turn(ack))
+                    .acknowledge(1, ack, deadline(), |ack, serial| slot.turn(ack, serial))
                     .await
             })
         });
@@ -333,7 +384,7 @@ mod tests {
             let (turns, slot) = (Arc::clone(&turns), Arc::clone(&slot));
             tokio::spawn(async move {
                 turns
-                    .acknowledge(1, Ack(10), deadline(), |ack| slot.turn(ack))
+                    .acknowledge(1, Ack(10), deadline(), |ack, serial| slot.turn(ack, serial))
                     .await
             })
         };
@@ -342,7 +393,7 @@ mod tests {
             let (turns, slot) = (Arc::clone(&turns), Arc::clone(&slot));
             tokio::spawn(async move {
                 turns
-                    .acknowledge(2, Ack(5), deadline(), |ack| slot.turn(ack))
+                    .acknowledge(2, Ack(5), deadline(), |ack, serial| slot.turn(ack, serial))
                     .await
             })
         };
@@ -355,18 +406,70 @@ mod tests {
         assert_eq!(*slot.recorded.lock().unwrap(), vec![10, 5]);
     }
 
+    /// ADR-0296 Amendment 1 decision 1: a paced turn frees the storage slot
+    /// for its pacing rest, so another follower's foreground acknowledgement
+    /// is recorded while the first still rests, waiting at most one bounded
+    /// step, never the rest.
+    #[tokio::test]
+    async fn a_foreground_acknowledgement_is_recorded_while_another_followers_paced_turn_rests() {
+        let turns = Arc::new(AcknowledgementTurns::<u8, Ack>::new(4));
+        let slot = Arc::new(StorageSlot::default());
+        let resting = Arc::new(Notify::new());
+        let rest_ends = Arc::new(Notify::new());
+        let paced = {
+            let (turns, slot) = (Arc::clone(&turns), Arc::clone(&slot));
+            let (resting, rest_ends) = (Arc::clone(&resting), Arc::clone(&rest_ends));
+            tokio::spawn(async move {
+                turns
+                    .acknowledge(1, Ack(10), deadline(), |ack, mut serial| {
+                        let (slot, resting, rest_ends) = (&slot, &resting, &rest_ends);
+                        async move {
+                            // One bounded page, a pacing rest, then the last page.
+                            slot.page()?;
+                            serial
+                                .rest(async {
+                                    resting.notify_one();
+                                    rest_ends.notified().await;
+                                })
+                                .await?;
+                            slot.page()?;
+                            slot.turn(ack, serial).await
+                        }
+                    })
+                    .await
+            })
+        };
+        resting.notified().await;
+        // The caught-up follower's turn runs and is recorded during the rest.
+        let foreground = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            turns.acknowledge(2, Ack(5), deadline(), |ack, serial| slot.turn(ack, serial)),
+        )
+        .await
+        .expect("the foreground turn never waits out another follower's rest");
+        foreground.expect("recorded");
+        assert_eq!(*slot.recorded.lock().unwrap(), vec![5]);
+        rest_ends.notify_one();
+        paced
+            .await
+            .unwrap()
+            .expect("the paced turn resumes and records");
+        assert_eq!(*slot.recorded.lock().unwrap(), vec![5, 10]);
+        assert_eq!(turns.slots(), 0);
+    }
+
     /// A recorded position answers a repeat at or below it without a turn; a
     /// failed turn records nothing, and the table refuses past its bound.
     #[tokio::test]
     async fn the_slot_table_is_bounded_and_a_failed_turn_records_nothing() {
         let turns = AcknowledgementTurns::<u8, Ack>::new(1);
         let refused = turns
-            .acknowledge(1, Ack(3), deadline(), |_| async { Err(unavailable()) })
+            .acknowledge(1, Ack(3), deadline(), |_, _| async { Err(unavailable()) })
             .await;
         assert!(refused.is_err());
         assert_eq!(turns.slots(), 0);
         let blocker = Notify::new();
-        let busy = turns.acknowledge(1, Ack(4), deadline(), |_| async {
+        let busy = turns.acknowledge(1, Ack(4), deadline(), |_, _| async {
             blocker.notified().await;
             Ok(())
         });
@@ -375,7 +478,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             let full = turns
-                .acknowledge(2, Ack(1), deadline(), |_| async { Ok(()) })
+                .acknowledge(2, Ack(1), deadline(), |_, _| async { Ok(()) })
                 .await;
             blocker.notify_one();
             full

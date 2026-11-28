@@ -29,6 +29,7 @@ mod bootstrap_materialize_tests;
 mod bootstrap_stage;
 pub use bootstrap_source::{
     RedbBootstrapSourceBuild, RedbFollowerAcknowledgementPreparation, RedbHeldBootstrapSource,
+    RedbSuspendedFollowerAcknowledgement,
 };
 mod codec;
 #[cfg(test)]

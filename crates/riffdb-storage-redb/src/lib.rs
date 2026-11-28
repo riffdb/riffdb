@@ -454,8 +454,9 @@ pub use maintenance::{
     RedbMaintenanceOperationEvidence, RedbMaintenanceReconciliation, RedbMaintenanceStorage,
     RedbMigrationDiskReservation, RedbPreparedArchiveRestore, RedbPrivateArchiveRestoreCandidate,
     RedbPublishedBootstrapCandidate, RedbReplayedArchiveRestore, RedbSealedArchiveRestore,
-    RedbSealedStagedRestore, RedbStagedRestore, RedbValidatedBootstrapCandidate,
-    RedbValidatedPrivateArchiveRestore, RedbVerifiedArchiveBackup, RedbVerifiedBootstrapTransfer,
+    RedbSealedStagedRestore, RedbStagedRestore, RedbSuspendedFollowerAcknowledgement,
+    RedbValidatedBootstrapCandidate, RedbValidatedPrivateArchiveRestore, RedbVerifiedArchiveBackup,
+    RedbVerifiedBootstrapTransfer,
 };
 pub use maintenance::{
     PromotionDiscoveryV1, PromotionReceiptFindingV1, PromotionReceiptLossAcknowledgementFailureV1,

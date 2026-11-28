@@ -67,6 +67,7 @@ pub struct RedbFollowerAcknowledgementPreparation {
     control: Arc<std::sync::Mutex<crate::store::ReplicationSourceControl>>,
     request: riffdb_storage_api::ReplicationFollowerAcknowledgementV3,
     pub(super) repository: Option<Arc<RepositoryInner>>,
+    suspending: bool,
 }
 
 impl RedbFollowerAcknowledgementPreparation {
@@ -133,6 +134,78 @@ impl RedbFollowerAcknowledgementPreparation {
     }
 }
 
+impl RedbFollowerAcknowledgementPreparation {
+    /// Frees the source's one acknowledgement slot for a pacing rest
+    /// (ADR-0296 Amendment 1 decision 1) while keeping the source's
+    /// validation progress, which is the source's own and which background
+    /// work continues as well. A prepared candidate is revoked. Resuming
+    /// begins custody again; dropping the suspension instead cancels as
+    /// dropping this preparation would, unless another request owns the slot.
+    #[must_use]
+    pub fn suspend(mut self) -> RedbSuspendedFollowerAcknowledgement {
+        self.suspending = true;
+        RedbSuspendedFollowerAcknowledgement {
+            control: Arc::clone(&self.control),
+            request: self.request,
+            repository: self.repository.clone(),
+            resumed: false,
+        }
+        // Dropping `self` frees the slot and keeps the validation progress.
+    }
+}
+
+/// A follower acknowledgement resting between bounded steps without the
+/// source's acknowledgement slot.
+#[doc(hidden)]
+pub struct RedbSuspendedFollowerAcknowledgement {
+    control: Arc<std::sync::Mutex<crate::store::ReplicationSourceControl>>,
+    request: riffdb_storage_api::ReplicationFollowerAcknowledgementV3,
+    repository: Option<Arc<RepositoryInner>>,
+    resumed: bool,
+}
+
+impl RedbSuspendedFollowerAcknowledgement {
+    /// Takes the slot back for the next bounded step; refused while another
+    /// request holds it.
+    pub fn resume(mut self) -> Result<RedbFollowerAcknowledgementPreparation, Refusal> {
+        if let Some(repository) = &self.repository {
+            repository.verify()?;
+        }
+        {
+            let mut owner = self.control.lock().map_err(|_| unavailable())?;
+            owner.verify_follower_acknowledgement_admission()?;
+            if owner.acknowledgement_active.is_some() {
+                return Err(unavailable().into());
+            }
+            owner.acknowledgement_active = Some(self.request.hold());
+        }
+        self.resumed = true;
+        Ok(RedbFollowerAcknowledgementPreparation {
+            control: Arc::clone(&self.control),
+            request: self.request,
+            repository: self.repository.clone(),
+            suspending: false,
+        })
+    }
+}
+
+impl Drop for RedbSuspendedFollowerAcknowledgement {
+    fn drop(&mut self) {
+        if self.resumed {
+            return;
+        }
+        let mut control = match self.control.lock() {
+            Ok(control) => control,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Abandoned during its rest: cancel as a dropped preparation would,
+        // never under another request that owns the slot meanwhile.
+        if control.acknowledgement_active.is_none() {
+            control.cancel_follower_acknowledgement_preparation();
+        }
+    }
+}
+
 impl Drop for RedbFollowerAcknowledgementPreparation {
     fn drop(&mut self) {
         let mut control = match self.control.lock() {
@@ -142,7 +215,13 @@ impl Drop for RedbFollowerAcknowledgementPreparation {
             Err(poisoned) => poisoned.into_inner(),
         };
         control.acknowledgement_active = None;
-        control.cancel_follower_acknowledgement_preparation();
+        if self.suspending {
+            // Resting: only the candidate is revoked; validation progress
+            // stays with the source for the resumed request.
+            control.suspend_follower_acknowledgement_preparation();
+        } else {
+            control.cancel_follower_acknowledgement_preparation();
+        }
     }
 }
 
@@ -166,6 +245,7 @@ impl RedbOperationalPorts {
             control,
             request,
             repository: None,
+            suspending: false,
         })
     }
 

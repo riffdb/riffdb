@@ -16,6 +16,12 @@ impl ReplicationSourceControl {
         Ok(())
     }
 
+    /// A preparation resting for pacing revokes only its candidate; the
+    /// source keeps its validation progress (ADR-0296 Amendment 1).
+    pub(crate) fn suspend_follower_acknowledgement_preparation(&mut self) {
+        self.prepared_acknowledgement = None;
+    }
+
     pub(crate) fn cancel_follower_acknowledgement_preparation(&mut self) {
         self.prepared_acknowledgement = None;
         if self.bootstrap_read_active() {
@@ -377,6 +383,72 @@ mod tests {
         assert_eq!(ports.shared.durable_commit_epoch(), before);
     }
     // req: REP-003, REP-006, REC-001, END-008, LOG-001
+    /// ADR-0296 Amendment 1 decision 1: a paced preparation frees the single
+    /// acknowledgement slot for its rest and keeps the source's validation
+    /// progress, so another request may run meanwhile and the resumed one
+    /// continues where it stopped; an abandoned suspension cancels as a
+    /// dropped preparation does.
+    // req: REP-006, END-008
+    #[test]
+    fn a_suspended_preparation_frees_the_slot_and_keeps_validation_progress() {
+        let (_scope, ports, states) = crate::changelog_v3_control_tests::fixture();
+        let hold = Hold::new(
+            riffdb_storage_api::ReplicationSourceHoldIdV1::new([2; 16]).unwrap(),
+            Kind::FollowerAcknowledgement,
+            states[1].lineage(),
+            states[1].tail(),
+        );
+        ports.replication_source_control().register(hold).unwrap();
+        let request = riffdb_storage_api::ReplicationFollowerAcknowledgementV3::new(
+            hold.id(),
+            hold.lineage(),
+            states[5].tail(),
+        );
+        let owner = ports.shared_source_control().unwrap();
+        let mut job = ports
+            .begin_replication_follower_acknowledgement_v3(request)
+            .unwrap();
+        assert!(!job.advance().unwrap());
+        let pin = owner
+            .lock()
+            .unwrap()
+            .online_validation
+            .as_ref()
+            .unwrap()
+            .validation_pin()
+            .unwrap();
+        let suspended = job.suspend();
+        {
+            let owner = owner.lock().unwrap();
+            assert!(owner.acknowledgement_active.is_none(), "the slot is free");
+            assert!(owner.prepared_acknowledgement.is_none());
+            assert!(owner.online_validation.is_some(), "progress is kept");
+        }
+        // Another request takes the slot during the rest and gives it back.
+        let other = ports
+            .begin_replication_follower_acknowledgement_v3(request)
+            .unwrap();
+        assert!(
+            ports
+                .begin_replication_follower_acknowledgement_v3(request)
+                .is_err(),
+            "the slot is held by one request at a time"
+        );
+        let job = other.suspend().resume().unwrap();
+        // The first request abandons its rest while the other holds the slot.
+        drop(suspended);
+        assert!(pin.upgrade().is_some(), "the walk keeps its own pin");
+        // The resumed request continues the kept walk to its candidate (the
+        // pacing between pages is the server's to rest).
+        prepare(&mut owner.lock().unwrap(), request.hold());
+        assert!(owner.lock().unwrap().prepared_acknowledgement.is_some());
+        let abandoned = job.suspend();
+        drop(abandoned);
+        let owner = owner.lock().unwrap();
+        assert!(owner.acknowledgement_active.is_none());
+        assert!(owner.prepared_acknowledgement.is_none());
+    }
+
     #[test]
     fn follower_acknowledgement_cancellation_releases_candidate_and_single_request_capacity() {
         let (_scope, ports, states) = crate::changelog_v3_control_tests::fixture();

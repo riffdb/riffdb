@@ -193,9 +193,10 @@ impl BootstrapSourceJobs {
                         acknowledged,
                     ),
                     Instant::now() + LIFETIME,
-                    |request| {
+                    |request, serial| {
                         self.acknowledge_follower_ordered(
                             request,
+                            serial,
                             coordinator.clone(),
                             source.clone(),
                         )
@@ -233,6 +234,7 @@ impl BootstrapSourceJobs {
     async fn acknowledge_follower_ordered(
         &self,
         request: riffdb_storage_api::ReplicationFollowerAcknowledgementV3,
+        mut serial: super::acknowledgement_turns::SerialTurn,
         coordinator: riffdb_commit::ControlPlaneExecutor,
         mut source: crate::replication_publication::ReplicationPublishedSnapshots,
     ) -> Result<(), Refusal> {
@@ -254,7 +256,17 @@ impl BootstrapSourceJobs {
         .await?;
         loop {
             let wait = owner.value.wait_duration()?;
-            rest_before_submission(deadline, wait, &mut source).await?;
+            if !wait.is_zero() {
+                // A paced rest frees the source's acknowledgement slot, so
+                // another follower's turn waits at most this request's next
+                // bounded step, never its rest (ADR-0296 Amendment 1).
+                let suspended =
+                    run_step(owner, deadline, |preparation| Ok(preparation.suspend())).await?;
+                serial
+                    .rest(rest_before_submission(deadline, wait, &mut source))
+                    .await??;
+                owner = run_step(suspended, deadline, |suspended| suspended.resume()).await?;
+            }
 
             let returned = run_step(owner, deadline, |mut preparation| {
                 let complete = preparation.advance()?;
