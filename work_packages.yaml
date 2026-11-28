@@ -41269,3 +41269,82 @@ work_packages:
     scale: Every outlet and the observer queue are fixed-size; a full outlet drops and
       counts instead of blocking a writer.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-11-28'
+    requirements_satisfied: []
+    evidence: >-
+      Legacy journal (d8c5a4e0d): the boundary test
+      real_riffdbd_refuses_a_legacy_journal_empty_or_not_without_a_path
+      (tests/grpc/p1_riffdbd_restart.rs) starts a real riffdbd over an empty and a non-empty
+      legacy journal. It was RED on the unpatched daemon (RDB-LOG-0004 with
+      class CorruptData, not RDB-FORMAT-0101) and is GREEN: RDB-FORMAT-0101
+      unsupported_format with the binary identity, create_new_database and no path. The
+      migration function and the legacy scanner are deleted, and
+      scripts/check-no-upgrade-path gains a legacy-journal-migration rule with a planted
+      self-test case. Driver host (3ecffe4c7):
+      a_refused_peer_reaches_the_observer_and_the_library_prints_nothing re-executes a quiet
+      child. It was RED (stderr carried "riffdb-driverd: rejected local socket handshake
+      (RDB-DRIVER-0002)") and is GREEN: the observer gets one HandshakeRefused with the peer
+      uid, and stderr is empty. Storage evidence (fe891e98d):
+      a_saturated_outlet_drops_and_counts_without_blocking_a_commit,
+      every_sample_renders_its_unchanged_versioned_line and
+      storage_evidence_samples_keep_their_line_in_text_and_json_modes pass.
+      tests/ticketdesk_lifecycle/test_json_evidence.py was RED against the unpatched parsers
+      (parse_sample returned None for the JSON record) and is GREEN. A real riffdbd under
+      ticketdesk-lifecycle-smoke --archive-witness --online-retention, in text mode and with
+      RIFFDB_LOG_FORMAT=json, yielded logical, source and physical byte samples, the extent
+      census and the shutdown release, all of which the updated parsers read.
+      check-ticketdesk-lifecycle-native-bytes and check-ticketdesk-lifecycle --self-test
+      (426 tests) pass. Guard (921541c2d): check-production-prints passes with an empty
+      pending ledger, and it and its self-test now run on every crates/** change.
+      ./scripts/acceptance --wp WP-1000 passed allowed paths, fmt, clippy, requirement
+      coverage, named artifacts, file size, panic allowances and the print guard. Nextest
+      ran 5514 tests with one failure, zero_downtime_evolution (no tsc). check-sdk-runtimes
+      and handbook check stop only at their TypeScript steps (tsc is not installed), which
+      are known environment failures. check-adr-obligations reported ADR-0407-O1 without an
+      owning package; the record now names package WP-1000 beside its owner, and the check
+      passes (337 of 337 proven).
+    decisions_taken:
+      - JSON mode carries the storage line in attributes.evidence of an RDB-LOG-0900 record,
+        the path the outbox censuses already use. ADR-0341 freezes the fixed message field
+        ("bounded process evidence"), so the ADR's "diagnostic message" is read as the
+        diagnostic's evidence.
+      - There is one Diagnostic variant per evidence line, including each refusal form. The
+        line is rendered in storage by a pure StorageEvidence::render_line, so text and
+        parser expectations come from one function.
+      - The outlet is a 64-entry std sync_channel. Writers try_send and count a drop. A
+        drain takes the receiver with try_lock and never waits. The server keeps a process
+        registry of up to 1024 drains and drains it from the retention worker loop, the
+        outbox census tick, the daemon's shutdown after DurableFlushGroups, and riffdbd_main
+        before the Stopped event. A released store's outlet is drained once more and then
+        forgotten. A non-zero drop count is reported as riffdb-storage-evidence-dropped-v1.
+      - cfg(test) builds of riffdb-storage-redb also echo each recorded line to stderr, so
+        check-ticketdesk-lifecycle-native-bytes keeps reading the unchanged lines from
+        storage unit tests. Production builds never print.
+      - The legacy journal is detected in format preflight from its 8-byte magic. It is
+        refused as RedbDurableFormatPreflightError::EarlierJournalEncoding with no retained
+        identity. JournalIoError::LegacyNonEmpty(PathBuf) becomes LegacyFormat, and backup.rs
+        maps it to corrupt data.
+      - riffdb-client-python-native never calls serve_until (it is a socket client), so it
+        needed no change. DriverRuntime::serve_until passes IgnoreSocketRejections, and
+        serve_until_observed takes the binary's printer.
+      - The source_usage architecture inventory re-pins store.rs (no table recipe changed)
+        and admits the outlet test's one empty durable commit.
+    hazards:
+      - Storage evidence appears at the next worker drain, not at the instant it was
+        measured. With retention held and no outbox worker, samples wait until shutdown. A
+        backend read probe recorded as the store drops relies on the final shutdown drain.
+      - Physical byte samples in the short smoke are timing-dependent in both log formats
+        (3 of 6 JSON runs and 2 of 3 text runs had none). Campaign windows are long enough
+        that this does not affect qualification, but a short smoke cannot require one.
+      - The driver-host rejection test lives in socket.rs's test module, not tests/**,
+        because DriverPool::from_clients is crate-private.
+      - The store.rs pin in source_usage_architecture_tests was stale between d8c5a4e0d and
+        fe891e98d; that intermediate commit fails that one inventory test.
+      - ADR-0407's front matter gained a package field naming WP-1000, beside its owner field, so the obligation
+        checker finds its package. The accepted body text is unchanged.
+      - native_source_point_receipts_keep_full_frame_checks_without_round_trip_serialization
+        failed once in a full parallel cargo test run of riffdb-storage-redb, then passed
+        alone and in the acceptance nextest run. It shares a global HistoryResolver
+        registry, so it is likely a parallelism flake.

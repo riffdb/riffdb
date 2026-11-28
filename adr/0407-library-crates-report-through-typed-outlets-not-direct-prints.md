@@ -18,6 +18,7 @@ obligations:
     statement: No production-compiled library source under crates/*/src prints directly; the pending ledger is empty.
     proof: scripts/check-production-prints
     owner: WP-1000
+    package: WP-1000
 review_triggers:
   - A production library crate writes to stdout or stderr directly, or the print guard's pending ledger gains an entry.
   - A storage evidence line changes its versioned text or field order.
