@@ -230,13 +230,25 @@ stdout or stderr: each `riffdb-retention-logical-bytes-v1`,
 `riffdb-retention-extent-retired-v1`, their `-refusal-v1` forms,
 `riffdb-follower-ack-work-v1`, `riffdb-bootstrap-custody-work-v1` and
 `riffdb-backend-read-probe-v1` sample is a fixed set of numbers queued in a
-per-database outlet of 64 samples. The retention and outbox workers drain it
-and emit each sample as an `RDB-LOG-0900` record: in text mode the line is
-unchanged byte for byte, and in JSON mode it is `attributes.evidence`. A
-sample appears when the next worker pass drains it, not at the instant it was
-measured. A full outlet drops the newest sample rather than delay a writer,
-and the next drain reports the loss as
-`riffdb-storage-evidence-dropped-v1\tdropped=<count>`.
+per-database outlet of 64 samples. One process-wide drain tick, which every
+daemon runs whatever its retention, outbox or replication configuration,
+empties every outlet once a second and emits each sample as an `RDB-LOG-0900`
+record: in text mode the line is unchanged byte for byte, and in JSON mode it
+is `attributes.evidence`. A sample therefore appears up to a second after it
+was measured. At shutdown the tick stops and one final drain emits what each
+closed database recorded last. A full outlet drops the newest sample rather
+than delay a writer, and a process registers at most 1024 databases' outlets;
+the next drain reports either loss as
+`riffdb-storage-evidence-dropped-v1\tdropped=<samples>\tunregistered_stores=<databases>`.
+The qualification collectors refuse a run that reports it.
+
+Evidence records, the drop line included, are `INFO` events of the `server`
+component, so they obey the log level like any other event: they are written
+only when `level` (and any `server` entry under `components`) is `info`,
+`debug` or `trace`. At `warn` or `error` the daemon writes no evidence at all.
+The qualification scripts start `riffdbd` with `RIFFDB_LOG_LEVEL=info` and a
+`server` component level of `info` or below, and refuse a run that produced no
+evidence.
 
 Reload rejection uses `RDB-LOG-0101` with a closed cause, retained-configuration
 status, and repair guidance. Successful reconciliation uses `RDB-LOG-0102`.

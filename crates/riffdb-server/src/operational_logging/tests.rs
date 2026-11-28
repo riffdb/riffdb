@@ -776,7 +776,10 @@ fn storage_evidence_samples_keep_their_line_in_text_and_json_modes() {
             for (sample, _) in cases {
                 super::diagnostics::emit(crate::storage_evidence::diagnostic(sample));
             }
-            super::diagnostics::emit(super::diagnostics::Diagnostic::StorageEvidenceDropped(3));
+            super::diagnostics::emit(super::diagnostics::Diagnostic::StorageEvidenceDropped {
+                samples: 3,
+                unregistered_stores: 1,
+            });
         });
         drop(guard);
         let raw = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
@@ -785,7 +788,7 @@ fn storage_evidence_samples_keep_their_line_in_text_and_json_modes() {
         let expected = cases
             .iter()
             .map(|(_, line)| *line)
-            .chain(["riffdb-storage-evidence-dropped-v1\tdropped=3"]);
+            .chain(["riffdb-storage-evidence-dropped-v1\tdropped=3\tunregistered_stores=1"]);
         for (line, expected) in lines.iter().zip(expected) {
             match format {
                 LogFormat::Text => assert_eq!(*line, expected),

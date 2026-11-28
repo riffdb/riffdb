@@ -235,6 +235,26 @@ impl StorageEvidenceDrain {
     pub fn store_released(&self) -> bool {
         Arc::strong_count(&self.0) == 1
     }
+
+    /// A fresh outlet with two handles: the first stands in for its owning
+    /// store (dropping it releases the store), the second is the drain.
+    ///
+    /// Absent from default builds.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn detached_pair_for_test() -> (Self, Self) {
+        let outlet = Arc::new(StorageEvidenceOutlet::default());
+        (Self(Arc::clone(&outlet)), Self(outlet))
+    }
+
+    /// Records a sample as the owning store would, dropping and counting it
+    /// when the outlet is full.
+    ///
+    /// Absent from default builds.
+    #[cfg(feature = "test-fixtures")]
+    pub fn record_for_test(&self, sample: StorageEvidence) {
+        self.0.record(sample);
+    }
 }
 
 #[cfg(test)]

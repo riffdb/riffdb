@@ -67,6 +67,20 @@ const SHUTDOWN_COMMAND: &[u8] = b"shutdown\n";
 const MAX_READY_LINE_BYTES: usize = 256;
 /// Bound on retained child stderr lines (diagnostics only, never payload).
 const MAX_RETAINED_STDERR_LINES: usize = 256;
+/// Storage evidence lines a test may receive from one child.
+const MAX_STORAGE_EVIDENCE_LINES: usize = 1_024;
+/// Every storage evidence family (`ADR-0407` decision 2). Each also matches
+/// the JSON record that carries the line as its evidence.
+const STORAGE_EVIDENCE_FAMILIES: [&str; 8] = [
+    "riffdb-bootstrap-custody-work-",
+    "riffdb-follower-ack-work-",
+    "riffdb-retention-source-bytes-",
+    "riffdb-backend-read-probe-",
+    "riffdb-retention-extent-retired-",
+    "riffdb-retention-physical-bytes-",
+    "riffdb-retention-logical-bytes-",
+    "riffdb-storage-evidence-dropped-",
+];
 const PROCESS_START_TIMEOUT: Duration = Duration::from_secs(15);
 const PROCESS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const PROCESS_KILL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -872,6 +886,123 @@ fn shutdown_census_observes_retention_after_the_lane_joins() -> TestResult<()> {
                 .collect::<Vec<_>>();
             assert_eq!(states, [if enabled { "cancelled" } else { "holding" }]);
         }
+    }
+    Ok(())
+}
+
+/// The text of a storage evidence line in either log format: the line itself
+/// in text mode, the record's evidence in JSON mode (`ADR-0407` decision 2).
+fn storage_evidence_text(line: &str, json: bool) -> TestResult<String> {
+    if !json {
+        return Ok(line.to_owned());
+    }
+    let record: serde_json::Value = serde_json::from_str(line)?;
+    if record["schema"] != "riffdb.log/v1" || record["event_code"] != "RDB-LOG-0900" {
+        return Err(test_failure(format!("not an evidence record: {line}")));
+    }
+    record["attributes"]["evidence"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| test_failure(format!("evidence record without evidence: {line}")))
+}
+
+/// `ADR-0407` decision 2: with online retention, a real daemon drains its
+/// store's evidence outlet while it runs, and drains the released store once
+/// more at shutdown (the backend read probe is recorded when the engine
+/// drops), in text and JSON log formats alike, and loses nothing.
+// req: END-007, END-008, END-010
+#[test]
+fn real_riffdbd_drains_storage_evidence_live_and_after_release_in_both_log_formats()
+-> TestResult<()> {
+    for format in ["text", "json"] {
+        let temporary = TemporaryDirectory::new()?;
+        let database_path = temporary.path().join("riffdb.redb");
+        let capability_keys_path = temporary.path().join("capability.keys");
+        let idempotency_keys_path = temporary.path().join("idempotency.keys");
+        let config_path = temporary.path().join("riffdb.toml");
+        write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+        write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+        write_protected_file(
+            &config_path,
+            b"[maintenance.retention]\nretained_sequences = 4\nsequences_per_epoch = 2\n",
+        )?;
+        let mut process = ServerProcess::spawn_with_environment(
+            &database_path,
+            &capability_keys_path,
+            &idempotency_keys_path,
+            Some(&config_path),
+            &[
+                ("RIFFDB_LOG_FORMAT", format),
+                ("RIFFDB_LOG_LEVEL", "info"),
+                ("RIFFDB_QUERY_EXECUTE_DIAGNOSTICS", "1"),
+            ],
+        )?;
+        process.wait_for_ready_address()?;
+        let json = format == "json";
+        // Live: a retention sample reaches stderr before shutdown is asked.
+        let live =
+            storage_evidence_text(&process.next_storage_evidence(PROCESS_START_TIMEOUT)?, json)?;
+        assert!(
+            live.starts_with("riffdb-retention-"),
+            "{format}: the first live storage evidence is not a retention sample: {live}"
+        );
+        process.shutdown_cleanly()?;
+
+        let mut lines = vec![live];
+        for line in process.remaining_storage_evidence() {
+            lines.push(storage_evidence_text(&line, json)?);
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("riffdb-backend-read-probe-v1\t")),
+            "{format}: the released store's read probe was not drained: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.starts_with("riffdb-storage-evidence-dropped-")),
+            "{format}: storage evidence was lost: {lines:?}"
+        );
+    }
+    Ok(())
+}
+
+/// `ADR-0407` decision 2 (review D3): with retention held and no outbox, no
+/// worker runs that could drain storage evidence; the process drain tick
+/// still emits a live sample before shutdown, in both log formats.
+// req: END-007, END-008, END-010
+#[cfg(feature = "test-fixtures")]
+#[test]
+fn real_riffdbd_drains_storage_evidence_with_held_retention_and_no_outbox() -> TestResult<()> {
+    for format in ["text", "json"] {
+        let temporary = TemporaryDirectory::new()?;
+        let database_path = temporary.path().join("riffdb.redb");
+        let capability_keys_path = temporary.path().join("capability.keys");
+        let idempotency_keys_path = temporary.path().join("idempotency.keys");
+        write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+        write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+        let mut process = ServerProcess::spawn_with_environment(
+            &database_path,
+            &capability_keys_path,
+            &idempotency_keys_path,
+            None,
+            &[
+                ("RIFFDB_LOG_FORMAT", format),
+                ("RIFFDB_LOG_LEVEL", "info"),
+                ("RIFFDB_TEST_STORAGE_EVIDENCE_SAMPLE", "1"),
+            ],
+        )?;
+        process.wait_for_ready_address()?;
+        let live = storage_evidence_text(
+            &process.next_storage_evidence(PROCESS_START_TIMEOUT)?,
+            format == "json",
+        )?;
+        assert_eq!(
+            live, "riffdb-backend-read-probe-v1\t7\t7",
+            "{format}: the live sample was not drained before shutdown"
+        );
+        process.shutdown_cleanly()?;
     }
     Ok(())
 }
@@ -4250,6 +4381,7 @@ struct ServerProcess {
     stdin: Option<ChildStdin>,
     ready: Receiver<io::Result<String>>,
     startup_census: Receiver<String>,
+    storage_evidence: Receiver<String>,
     reaper_commands: SyncSender<ReaperCommand>,
     exited: Receiver<io::Result<ExitStatus>>,
     reaper: Option<JoinHandle<()>>,
@@ -4279,7 +4411,24 @@ impl ServerProcess {
         idempotency_keys_path: &Path,
         config_path: Option<&Path>,
     ) -> io::Result<Self> {
+        Self::spawn_with_environment(
+            database_path,
+            capability_keys_path,
+            idempotency_keys_path,
+            config_path,
+            &[],
+        )
+    }
+
+    fn spawn_with_environment(
+        database_path: &Path,
+        capability_keys_path: &Path,
+        idempotency_keys_path: &Path,
+        config_path: Option<&Path>,
+        environment: &[(&str, &str)],
+    ) -> io::Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_riffdbd"));
+        command.envs(environment.iter().copied());
         if let Some(path) = config_path {
             command.arg("--config").arg(path);
         }
@@ -4332,8 +4481,15 @@ impl ServerProcess {
         let retained_stderr = Arc::new(Mutex::new(Vec::new()));
         let retained_stderr_worker = Arc::clone(&retained_stderr);
         let (startup_census_sender, startup_census) = mpsc::sync_channel(1);
+        let (storage_evidence_sender, storage_evidence) =
+            mpsc::sync_channel(MAX_STORAGE_EVIDENCE_LINES);
         let stderr = thread::spawn(move || {
-            drain_stream(stderr, retained_stderr_worker, startup_census_sender)
+            drain_stream(
+                stderr,
+                retained_stderr_worker,
+                startup_census_sender,
+                storage_evidence_sender,
+            )
         });
         let (reaper_commands, commands) = mpsc::sync_channel(1);
         let (exit_sender, exited) = mpsc::sync_channel(1);
@@ -4343,6 +4499,7 @@ impl ServerProcess {
             stdin: Some(stdin),
             ready,
             startup_census,
+            storage_evidence,
             reaper_commands,
             exited,
             reaper: Some(reaper),
@@ -4351,6 +4508,20 @@ impl ServerProcess {
             retained_stderr,
             exit_observed: false,
         })
+    }
+
+    /// Waits for the next storage evidence line the child writes, in either
+    /// log format. The deadline only bounds a failure.
+    fn next_storage_evidence(&self, deadline: Duration) -> TestResult<String> {
+        self.storage_evidence
+            .recv_timeout(deadline)
+            .map_err(|_| test_failure("riffdbd wrote no storage evidence line"))
+    }
+
+    /// Storage evidence lines written after the last one received, once the
+    /// child has exited.
+    fn remaining_storage_evidence(&self) -> Vec<String> {
+        self.storage_evidence.try_iter().collect()
     }
 
     /// Bounded copy of the child's retained stderr diagnostic lines.
@@ -4576,6 +4747,7 @@ fn drain_stream(
     stderr: ChildStderr,
     retained: Arc<Mutex<Vec<String>>>,
     startup_census: SyncSender<String>,
+    storage_evidence: SyncSender<String>,
 ) -> usize {
     let mut reader = BufReader::new(stderr);
     let mut total = 0_usize;
@@ -4589,6 +4761,12 @@ fn drain_stream(
                 let line = line.trim_end().to_owned();
                 if line.starts_with(STARTUP_CENSUS_PREFIX) {
                     let _ = startup_census.try_send(line.clone());
+                }
+                if STORAGE_EVIDENCE_FAMILIES
+                    .iter()
+                    .any(|family| line.contains(family))
+                {
+                    let _ = storage_evidence.try_send(line.clone());
                 }
                 if let Ok(mut retained) = retained.lock()
                     && retained.len() < MAX_RETAINED_STDERR_LINES

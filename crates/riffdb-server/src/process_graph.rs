@@ -488,7 +488,18 @@ impl ProductionGraphBuilder {
             .map_err(ProductionGraphBuildError::Runtime)?;
 
         let health: Arc<dyn ServiceHealthHooks> = Arc::new(runtime.clone());
-        crate::storage_evidence::register(operational_ports.storage_evidence_drain());
+        let evidence = operational_ports.storage_evidence_drain();
+        #[cfg(feature = "test-fixtures")]
+        if std::env::var_os("RIFFDB_TEST_STORAGE_EVIDENCE_SAMPLE").is_some_and(|value| value == "1")
+        {
+            // A fixed live sample, so a boundary test can observe the drain
+            // tick in a configuration whose stores record nothing on their own.
+            evidence.record_for_test(riffdb_storage_redb::StorageEvidence::BackendReadProbe([
+                7, 7,
+            ]));
+        }
+        crate::storage_evidence::register(evidence)
+            .map_err(|_| ProductionGraphBuildError::Runtime(RuntimeSupportError))?;
         let mut storage =
             crate::startup_census::timed(crate::startup_census::StartupStage::CurrentViews, || {
                 SharedRedbOperationalPorts::new(operational_ports, Some(health))

@@ -37,11 +37,14 @@ pub(crate) enum Diagnostic<'a> {
     RetentionPhysicalBytesRefusal(riffdb_storage_api::StorageErrorKind),
     RetentionLogicalBytes([u64; 11]),
     RetentionLogicalBytesRefusal(riffdb_storage_api::StorageErrorKind),
-    StorageEvidenceDropped(u64),
+    StorageEvidenceDropped {
+        samples: u64,
+        unregistered_stores: u64,
+    },
 }
 
 impl Diagnostic<'_> {
-    pub(super) fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         match self {
             Self::ProcessBaseline => "riffdb-process-memory-baseline-v1".to_owned(),
             Self::Shutdown => crate::shutdown_census::format_v1_line(),
@@ -75,7 +78,7 @@ impl Diagnostic<'_> {
             Self::RetentionPhysicalBytesRefusal(kind) => StorageEvidence::PhysicalBytesRefusal(*kind).render_line(),
             Self::RetentionLogicalBytes(values) => StorageEvidence::LogicalBytes(*values).render_line(),
             Self::RetentionLogicalBytesRefusal(kind) => StorageEvidence::LogicalBytesRefusal(*kind).render_line(),
-            Self::StorageEvidenceDropped(dropped) => format!("riffdb-storage-evidence-dropped-v1\tdropped={dropped}"),
+            Self::StorageEvidenceDropped { samples, unregistered_stores } => format!("riffdb-storage-evidence-dropped-v1\tdropped={samples}\tunregistered_stores={unregistered_stores}"),
             Self::DebugProfile => "riffdb-census-profile-warning-v1\tdebug build: stage costs are inflated unevenly against I/O; use a release build for performance evidence".to_owned(),
         }
     }
