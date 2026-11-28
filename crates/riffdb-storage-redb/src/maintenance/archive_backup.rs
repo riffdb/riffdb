@@ -31,6 +31,23 @@ pub struct RedbVerifiedArchiveBackup {
     digest: [u8; 32],
 }
 
+/// Why an archive collector could not open its backup and archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RedbArchiveOpenError {
+    /// The archive consumer's closed failure class.
+    Consumer(ArchiveConsumerErrorV1),
+    /// The backup carries a decoded identity of another release: both
+    /// identities and the remedy, with no path or stored value (`ADR-0404`
+    /// Amendment 1 decision 1).
+    UnsupportedFormat(riffdb_storage_api::DurableFormatPreflightError),
+}
+
+impl From<ArchiveConsumerErrorV1> for RedbArchiveOpenError {
+    fn from(error: ArchiveConsumerErrorV1) -> Self {
+        Self::Consumer(error)
+    }
+}
+
 impl RedbVerifiedArchiveBackup {
     /// Opens only existing regular files. The backup is never repaired, migrated
     /// or journal-replayed, and no source lifecycle or receipt is originated.
@@ -107,15 +124,20 @@ impl RedbVerifiedArchiveBackup {
     }
 
     /// Opens and verifies a backup once, then immediately opens the archive
-    /// collector without re-hashing the just-verified backup artifacts.
+    /// collector without re-hashing the just-verified backup artifacts. A
+    /// backup another release wrote keeps its decoded identity and is refused
+    /// before the archive is opened, so the archive is unchanged (`ADR-0404`
+    /// Amendment 1 decision 1).
     pub fn open_and_open_archive_cancellable(
         backup_path: &Path,
         archive_path: &Path,
         encryption: ArchiveEncryptionPostureV1,
         cancellation: &std::sync::atomic::AtomicBool,
-    ) -> Result<(Self, RedbArchiveRepository), ArchiveConsumerErrorV1> {
-        let backup =
-            Self::open(backup_path).map_err(|_| ArchiveConsumerErrorV1::InvalidManifest)?;
+    ) -> Result<(Self, RedbArchiveRepository), RedbArchiveOpenError> {
+        let backup = Self::open(backup_path).map_err(|error| match error.format_refusal() {
+            Some(refusal) => RedbArchiveOpenError::UnsupportedFormat(refusal),
+            None => RedbArchiveOpenError::Consumer(ArchiveConsumerErrorV1::InvalidManifest),
+        })?;
         backup.verify_handles_for_archive()?;
         let repository = RedbArchiveRepository::open_cancellable(
             archive_path,

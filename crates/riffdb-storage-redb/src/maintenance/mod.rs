@@ -3,7 +3,7 @@
 mod archive_backup;
 mod archive_pitr;
 mod archive_repository;
-pub use archive_backup::RedbVerifiedArchiveBackup;
+pub use archive_backup::{RedbArchiveOpenError, RedbVerifiedArchiveBackup};
 pub use archive_pitr::{
     ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1,
 };

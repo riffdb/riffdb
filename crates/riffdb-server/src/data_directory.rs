@@ -168,8 +168,11 @@ pub(crate) enum ReloadOwnershipError {
     Configuration(ServerConfigError),
     /// AFC-015: another release's format wrote the added store, or its
     /// markers do not decode. Decided from markers before its role state is
-    /// bound; nothing was written.
-    UnsupportedFormat(crate::startup::StartupFormatFailure),
+    /// bound; nothing was written. It names the added database's alias.
+    UnsupportedFormat {
+        database: DatabaseAlias,
+        refusal: crate::startup::StartupFormatFailure,
+    },
 }
 
 impl From<ServerConfigError> for ReloadOwnershipError {
@@ -203,7 +206,10 @@ pub(crate) fn own_and_bind_for_reload(
         if added.contains(database.alias()) {
             let database_path = resolved_database_path(database, current_directory);
             if let Some(refusal) = crate::startup::foreign_format_refusal(&database_path) {
-                return Err(ReloadOwnershipError::UnsupportedFormat(refusal));
+                return Err(ReloadOwnershipError::UnsupportedFormat {
+                    database: database.alias().clone(),
+                    refusal,
+                });
             }
         }
     }

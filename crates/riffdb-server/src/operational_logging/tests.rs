@@ -106,7 +106,7 @@ fn operational_logging_redacts_before_every_subscriber() {
         .with(Permissive(captured.clone()));
     tracing::subscriber::with_default(subscriber, || {
         emit(OperationalEvent::ReloadRejected {
-            reason: crate::inventory_reload::InventoryReloadError::RetainedDatabaseChanged,
+            reason: &crate::inventory_reload::InventoryReloadError::RetainedDatabaseChanged,
             database: None,
         });
         emit(OperationalEvent::Lifecycle(Lifecycle::Starting));

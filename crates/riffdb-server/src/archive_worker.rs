@@ -7,7 +7,8 @@ use riffdb_storage_api::{
     MAX_STAGED_COMMANDS, PublishedDurableSnapshot, ReplicationHandshakeV3,
 };
 use riffdb_storage_redb::{
-    ArchiveFrameSummaryV1, RedbArchiveJobEngineCustodyV1, RedbVerifiedArchiveBackup,
+    ArchiveFrameSummaryV1, RedbArchiveJobEngineCustodyV1, RedbArchiveOpenError,
+    RedbVerifiedArchiveBackup,
 };
 use riffdb_types::ArchiveNameV1;
 use std::{
@@ -298,20 +299,35 @@ impl Worker {
                     observer,
                 );
                 if !cancelled.load(Ordering::Acquire)
-                    && let Err(error) = result
+                    && let Err(failure) = result
                 {
+                    // Another release's backup keeps the closed class that
+                    // reports the archive degraded (`ADR-0404` Amendment 1
+                    // decision 1); the worker stops extending it.
+                    let error = match failure {
+                        RedbArchiveOpenError::Consumer(error) => error,
+                        RedbArchiveOpenError::UnsupportedFormat(_) => Error::UnsupportedFormat,
+                    };
                     let mut observed = *status.borrow();
                     observed.failure = Some(error);
                     status.send_replace(observed);
                     #[cfg(feature = "test-fixtures")]
                     probe::observe_failure(archive.name(), error);
                     // Fixed safe class and checked bounded operator name; never a path or payload.
-                    crate::operational_logging::emit(
-                        crate::operational_logging::OperationalEvent::ArchiveFailure {
-                            name: archive.name(),
-                            error,
-                        },
-                    );
+                    crate::operational_logging::emit(match failure {
+                        RedbArchiveOpenError::Consumer(error) => {
+                            crate::operational_logging::OperationalEvent::ArchiveFailure {
+                                name: archive.name(),
+                                error,
+                            }
+                        }
+                        RedbArchiveOpenError::UnsupportedFormat(refusal) => {
+                            crate::operational_logging::OperationalEvent::ArchiveFormatRefused {
+                                name: archive.name(),
+                                refusal,
+                            }
+                        }
+                    });
                 }
                 #[cfg(test)]
                 if let Some(boundary) = &custody_boundary {
@@ -435,7 +451,7 @@ fn collect(
     runtime: &tokio::runtime::Handle,
     status: &watch::Sender<Status>,
     observer: Option<ArchiveConfirmedFrameObserver>,
-) -> Result<(), Error> {
+) -> Result<(), RedbArchiveOpenError> {
     if cancellation.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -620,7 +636,7 @@ fn collect(
                     }
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         }
     }
 }

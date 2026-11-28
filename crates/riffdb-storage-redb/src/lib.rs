@@ -440,7 +440,7 @@ pub use maintenance::{
     ArchiveFrameSummaryV1, ArchivePitrResolutionError, ArchivePitrResolutionV1,
     DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, MaintenanceMigrationReadV1,
     MaintenanceMigrationReceiptV1, MaintenanceReceiptReader, OfflineMaintenanceReceiptReadV1,
-    RedbArchiveFrames, RedbArchiveProjectionRebuild, RedbArchiveRepository,
+    RedbArchiveFrames, RedbArchiveOpenError, RedbArchiveProjectionRebuild, RedbArchiveRepository,
     RedbArchiveRestoreStage, RedbBootstrapCandidate, RedbBootstrapCatalogSession,
     RedbBootstrapCustodyRead, RedbBootstrapMaterializationInput, RedbBootstrapMaterializer,
     RedbBootstrapReceiverRepository, RedbBootstrapRepository, RedbBootstrapSourceBuild,

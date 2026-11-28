@@ -31,7 +31,7 @@ use crate::runtime_support::RuntimeRoutingState;
 use crate::startup::open_redb_startup_with_extent_profile;
 
 /// Closed failure reason for a rejected online multi-database inventory reload.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum InventoryReloadError {
     /// The configuration file could not be read or failed validation.
     ConfigParse,
@@ -57,14 +57,20 @@ pub(crate) enum InventoryReloadError {
     RoleStateWithoutStore,
     /// AFC-015: another release's format wrote an added database's store, or
     /// its markers do not decode. Refused from its markers before its role
-    /// state is bound, with the ordinary `RDB-FORMAT-0101` refusal.
-    UnsupportedFormat(crate::startup::StartupFormatFailure),
+    /// state is bound, with the ordinary `RDB-FORMAT-0101` refusal naming
+    /// the added database's alias.
+    UnsupportedFormat {
+        /// The added database whose store was refused.
+        database: DatabaseAlias,
+        /// Both identities and the remedy, with no path or stored value.
+        refusal: crate::startup::StartupFormatFailure,
+    },
 }
 
 impl InventoryReloadError {
     /// Stable, non-secret reason code logged when a configuration reload is rejected.
     #[must_use]
-    pub(crate) const fn kind(self) -> &'static str {
+    pub(crate) const fn kind(&self) -> &'static str {
         match self {
             Self::ConfigParse => "config_parse",
             Self::IncompatibleMode => "incompatible_mode",
@@ -77,7 +83,16 @@ impl InventoryReloadError {
             Self::DataDirectoryInUse => "data_directory_in_use",
             Self::RoleStateOfAnotherStore => "role_state_of_another_store",
             Self::RoleStateWithoutStore => "role_state_without_store",
-            Self::UnsupportedFormat(_) => "unsupported_format",
+            Self::UnsupportedFormat { .. } => "unsupported_format",
+        }
+    }
+
+    /// The database a rejection names on its own: an added database refused
+    /// for another release's format.
+    pub(crate) const fn database(&self) -> Option<&DatabaseAlias> {
+        match self {
+            Self::UnsupportedFormat { database, .. } => Some(database),
+            _ => None,
         }
     }
 
@@ -86,8 +101,11 @@ impl InventoryReloadError {
     fn from_ownership(error: &crate::data_directory::ReloadOwnershipError) -> Self {
         use crate::data_directory::ReloadOwnershipError;
         let error = match error {
-            ReloadOwnershipError::UnsupportedFormat(refusal) => {
-                return Self::UnsupportedFormat(*refusal);
+            ReloadOwnershipError::UnsupportedFormat { database, refusal } => {
+                return Self::UnsupportedFormat {
+                    database: database.clone(),
+                    refusal: *refusal,
+                };
             }
             ReloadOwnershipError::Configuration(error) => error,
         };
@@ -166,7 +184,7 @@ impl ReloadableDatabaseInventory {
             Err(_) => {
                 crate::operational_logging::emit(
                     crate::operational_logging::OperationalEvent::ReloadRejected {
-                        reason: InventoryReloadError::ConfigParse,
+                        reason: &InventoryReloadError::ConfigParse,
                         database: None,
                     },
                 );
@@ -210,8 +228,8 @@ impl ReloadableDatabaseInventory {
             Err(error) => {
                 crate::operational_logging::emit(
                     crate::operational_logging::OperationalEvent::ReloadRejected {
-                        reason: error,
-                        database: changed_alias.as_ref(),
+                        database: error.database().or(changed_alias.as_ref()),
+                        reason: &error,
                     },
                 );
                 self.rejected_file = Some(observed);

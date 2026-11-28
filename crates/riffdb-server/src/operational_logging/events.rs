@@ -86,6 +86,13 @@ pub(crate) enum OperationalEvent<'a> {
         name: &'a riffdb_types::ArchiveNameV1,
         error: riffdb_storage_api::ArchiveConsumerErrorV1,
     },
+    /// An archive worker's backup carries another release's decoded identity:
+    /// the worker stops extending the archive and changes nothing in it
+    /// (`ADR-0404` Amendment 1 decision 1).
+    ArchiveFormatRefused {
+        name: &'a riffdb_types::ArchiveNameV1,
+        refusal: riffdb_storage_api::DurableFormatPreflightError,
+    },
     OutboxArchiveUnavailable {
         error: riffdb_outbox::LocalArchiveError,
     },
@@ -105,7 +112,7 @@ pub(crate) enum OperationalEvent<'a> {
     Lifecycle(Lifecycle),
     ReloadUnavailable,
     ReloadRejected {
-        reason: InventoryReloadError,
+        reason: &'a InventoryReloadError,
         database: Option<&'a riffdb_types::DatabaseAlias>,
     },
     ReloadApplied {
@@ -213,6 +220,14 @@ impl OperationalEvent<'_> {
                 "archive worker failed",
                 Component::Replication,
                 Level::WARN,
+            ),
+            // The structured failure record `ADR-0404` Amendment 1 decision 1
+            // names, as a start refused for another release's format logs it.
+            Self::ArchiveFormatRefused { .. } => (
+                "RDB-LOG-0004",
+                "archive worker refused a backup another release wrote",
+                Component::Replication,
+                Level::ERROR,
             ),
             Self::OutboxArchiveUnavailable { .. } => (
                 "RDB-LOG-0305",
@@ -350,6 +365,27 @@ impl OperationalEvent<'_> {
             Self::ArchiveFailure { name, error } => {
                 json!({"archive": name.as_str(), "cause": error.to_string()})
             }
+            Self::ArchiveFormatRefused { name, refusal } => {
+                let identity = |identity: riffdb_storage_api::DurableFormatIdentity| {
+                    format!(
+                        "alpha-{}.{}",
+                        identity.epoch().get(),
+                        identity.writer().get()
+                    )
+                };
+                let remedy = refusal.remedy();
+                json!({
+                    "archive": name.as_str(),
+                    "cause": "archive_extension",
+                    "code": "RDB-FORMAT-0101",
+                    "reason": "unsupported_format",
+                    "retained": identity(refusal.current()),
+                    "binary": identity(refusal.binary()),
+                    "action": remedy.as_str(),
+                    "fix": remedy.fix(),
+                    "refusal": format!("RDB-FORMAT-0101: {refusal}"),
+                })
+            }
             Self::OutboxArchiveUnavailable { error } => {
                 use riffdb_outbox::LocalArchiveError;
                 let (cause, fix) = match error {
@@ -469,7 +505,7 @@ impl OperationalEvent<'_> {
                 }
                 // AFC-015: the same typed refusal a start prints, naming both
                 // identities, the action and its fix, and no path or value.
-                if let InventoryReloadError::UnsupportedFormat(refusal) = reason {
+                if let InventoryReloadError::UnsupportedFormat { refusal, .. } = reason {
                     attributes["refusal"] = json!(format!("RDB-FORMAT-0101: {refusal}"));
                     if let Some(remedy) = refusal.newer_release_remedy() {
                         attributes["remedy"] = json!(remedy.as_str());
