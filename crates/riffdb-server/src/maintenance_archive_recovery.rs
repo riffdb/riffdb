@@ -173,11 +173,16 @@ pub(in crate::maintenance_driver) fn run_recovery(
             // new request, so every failure before that authorization is the
             // uniform denial a missing backup name receives (F-42, `ADR-0404`
             // Amendment 2 decision 2).
+            let archive_configured = dependencies.archives.iter().any(|(database, archive)| {
+                database == storage.ordinary_ref().configured_database_file()
+                    && archive.name() == request.archive_name()
+            });
             let unproven = |fault: DriverFault| {
                 if receipt_was_absent && !live_authorized {
                     super::log_masked_archive_fault(
                         request.backup_name(),
                         request.archive_name(),
+                        archive_configured,
                         fault.receipt_failure(),
                     );
                     DriverFault::StagedAuthorization

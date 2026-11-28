@@ -106,6 +106,7 @@ pub(crate) enum OperationalEvent<'a> {
     RecoveryArchiveFaultMasked {
         backup: &'a riffdb_types::BackupNameV1,
         archive: &'a riffdb_types::ArchiveNameV1,
+        configured: bool,
         fault: &'static str,
     },
     OutboxArchiveUnavailable {
@@ -398,10 +399,12 @@ impl OperationalEvent<'_> {
             Self::RecoveryArchiveFaultMasked {
                 backup,
                 archive,
+                configured,
                 fault,
             } => json!({
                 "backup": backup.as_str(),
                 "archive": archive.as_str(),
+                "configured": configured,
                 "fault": fault,
                 "outcome": "authorization_denied",
             }),

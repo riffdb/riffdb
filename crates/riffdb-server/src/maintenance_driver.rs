@@ -2037,7 +2037,11 @@ fn first_logged<K: Ord>(logged: &mut std::collections::BTreeSet<K>, key: K) -> b
     logged.len() < MAX_LOGGED_FORMAT_REFUSALS && logged.insert(key)
 }
 
-type LoggedMaskedFault = (String, String, &'static str);
+/// A configured archive name, or `None` for the single bucket of every name
+/// no binding configures, and the fault class. The key never takes a name
+/// only the caller chose, so callers cannot exhaust the set: it is bounded by
+/// configuration.
+type LoggedMaskedFault = (Option<String>, &'static str);
 
 /// The closed class of a fault that archive recovery answered with the
 /// uniform denial because no live authority had authorized the request.
@@ -2058,12 +2062,14 @@ fn masked_fault_class(failure: OfflineMaintenanceReceiptFailureV1) -> &'static s
 }
 
 /// `ADR-0404` Amendment 2 decision 2 for archive recovery: a fault answered
-/// with the uniform denial leaves one `RDB-LOG-0308` record per backup,
-/// archive and fault class per process, in a bounded set, so an authorized
-/// operator facing an unreadable archive has a local trace.
+/// with the uniform denial leaves one `RDB-LOG-0308` record per configured
+/// archive (or the one unconfigured bucket) and fault class per process, so an
+/// authorized operator facing an unreadable archive has a local trace. The
+/// record names the backup and archive the first such request named.
 pub(crate) fn log_masked_archive_fault(
     backup_name: &riffdb_types::BackupNameV1,
     archive_name: &riffdb_types::ArchiveNameV1,
+    configured: bool,
     failure: OfflineMaintenanceReceiptFailureV1,
 ) {
     static LOGGED: std::sync::OnceLock<
@@ -2075,17 +2081,14 @@ pub(crate) fn log_masked_archive_fault(
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
-        (
-            backup_name.as_str().to_owned(),
-            archive_name.as_str().to_owned(),
-            fault,
-        ),
+        (configured.then(|| archive_name.as_str().to_owned()), fault),
     );
     if first {
         crate::operational_logging::emit(
             crate::operational_logging::OperationalEvent::RecoveryArchiveFaultMasked {
                 backup: backup_name,
                 archive: archive_name,
+                configured,
                 fault,
             },
         );
@@ -2813,28 +2816,17 @@ mod tests {
         assert_eq!(masked_fault_class(F::ValidationFailed), "validation_failed");
         assert_eq!(masked_fault_class(F::InternalFailure), "internal_failure");
         let mut logged = std::collections::BTreeSet::<LoggedMaskedFault>::new();
-        let key = |backup: &str, fault| (backup.to_owned(), "daily".to_owned(), fault);
-        assert!(first_logged(
-            &mut logged,
-            key("absent", "artifact_unavailable")
-        ));
-        assert!(!first_logged(
-            &mut logged,
-            key("absent", "artifact_unavailable")
-        ));
-        // Another class for the same backup and archive is its own record.
-        assert!(first_logged(&mut logged, key("absent", "artifact_invalid")));
-        for index in logged.len()..MAX_LOGGED_FORMAT_REFUSALS {
-            assert!(first_logged(
-                &mut logged,
-                key(&format!("b{index}"), "artifact_invalid")
-            ));
+        let daily = |fault| (Some("daily".to_owned()), fault);
+        // Any number of names no binding configures share one bucket.
+        assert!(first_logged(&mut logged, (None, "artifact_unavailable")));
+        for _ in 0..(2 * MAX_LOGGED_FORMAT_REFUSALS) {
+            assert!(!first_logged(&mut logged, (None, "artifact_unavailable")));
         }
-        assert!(!first_logged(
-            &mut logged,
-            key("another", "artifact_invalid")
-        ));
-        assert_eq!(logged.len(), MAX_LOGGED_FORMAT_REFUSALS);
+        assert_eq!(logged.len(), 1);
+        // A configured archive's fault is still its own record.
+        assert!(first_logged(&mut logged, daily("artifact_invalid")));
+        assert!(!first_logged(&mut logged, daily("artifact_invalid")));
+        assert!(first_logged(&mut logged, daily("artifact_unavailable")));
     }
 
     #[test]
