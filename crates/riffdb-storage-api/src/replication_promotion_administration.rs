@@ -77,12 +77,19 @@ impl StoredPromotionAdministrationV1 {
             || attempt.is_terminal()
             || !matches!(
                 ingress,
-                ServiceIngressKindV1::Grpc | ServiceIngressKindV1::InProcessTestComparison
+                ServiceIngressKindV1::Grpc
+                    | ServiceIngressKindV1::InProcessTestComparison
+                    | ServiceIngressKindV1::ControlPlane
             )
         {
             return Err(StorageValueError::InvalidShape);
         }
         let selection = attempt.selection().ok_or(StorageValueError::InvalidShape)?;
+        // ADR-0405 decision 5: the control-plane ingress carries exactly a
+        // designation, which only catalog V3 admits.
+        if selection.is_designated() != (ingress == ServiceIngressKindV1::ControlPlane) {
+            return Err(StorageValueError::InvalidShape);
+        }
         let catalog = selection.published_lineage().catalog_digest();
         if catalog == crate::AuthoritativeStateCatalogV3.digest() {
             return Self::new_catalog_bound(attempt, timestamp, ingress, None);

@@ -204,3 +204,111 @@ fn daemon_refuses_committed_promotion_when_external_attempt_is_missing() {
         .is_err()
     );
 }
+
+/// ADR-0405 decision 6: a designation attempt that never reached
+/// `CutoverPending` is closed as failed at restart and the follower starts
+/// at its anchor; no operator retry is awaited and no cutover happens.
+// req: CPC-028
+#[test]
+fn restart_closes_a_designation_attempt_that_never_selected() {
+    use riffdb_storage_api::{
+        ReplicationPromotionFailureV1 as Failure, ReplicationPromotionPhaseV1 as Phase,
+        ReplicationPromotionStepV1 as Step,
+    };
+    let scope = tempfile::tempdir().unwrap();
+    let (owner, _, lineage) = crate::startup::promotion::tests::designated_fixture(
+        scope.path(),
+        &[Phase::Draining, Phase::Offline],
+        false,
+    );
+    drop(owner);
+    let source = source(lineage);
+    let path = scope.path().join("candidate/follower.redb");
+    let backups = scope.path().join("backups");
+    let prepared = prepare(
+        &path,
+        &backups,
+        Some(&source),
+        inputs(),
+        RedbCommitProfile::Standard,
+    )
+    .expect("a stale designation attempt does not block the follower");
+    assert!(prepared.promoted.is_none(), "no promotion happened");
+    let receipts = prepared.owner.promotion_receipts().unwrap();
+    let [closed] = receipts.receipts() else {
+        panic!("exactly the one attempt")
+    };
+    assert_eq!(
+        closed.steps().last(),
+        Some(&Step::FailedClosed(Failure::DrainFailed))
+    );
+    assert!(closed.selection().is_none());
+    assert!(
+        prepared
+            .owner
+            .discover_committed_promotion()
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// ADR-0405 decision 6: a designation attempt at `CutoverPending` is
+/// completed at restart from its frozen record, before any control plane
+/// could serve a report, publishing exactly E with a new incarnation; a
+/// second restart reconciles the same single Promotion.
+// req: CPC-028
+#[test]
+fn restart_completes_a_designation_at_cutover_pending_exactly_once() {
+    use riffdb_storage_api::ReplicationPromotionPhaseV1 as Phase;
+    for profile in [RedbCommitProfile::Standard, RedbCommitProfile::Hardened] {
+        let scope = tempfile::tempdir().unwrap();
+        let (owner, attempt, lineage) = crate::startup::promotion::tests::designated_fixture(
+            scope.path(),
+            &[Phase::Draining, Phase::Offline],
+            true,
+        );
+        drop(owner);
+        let selection = attempt.selection().unwrap().clone();
+        let source = source(lineage);
+        let path = scope.path().join("candidate/follower.redb");
+        let backups = scope.path().join("backups");
+        let published = selection.published_lineage();
+        assert_eq!(
+            published.leadership_epoch().get(),
+            lineage.leadership_epoch().get() + 3
+        );
+        assert_ne!(
+            published.history_incarnation(),
+            lineage.history_incarnation()
+        );
+        let mut committed = None;
+        for _ in 0..2 {
+            let mut prepared = prepare(&path, &backups, Some(&source), inputs(), profile)
+                .expect("a designation at CutoverPending completes at restart");
+            let startup = prepared
+                .promoted
+                .take()
+                .expect("the node starts as primary");
+            assert_eq!(
+                startup.retained_metadata().history_incarnation(),
+                published.history_incarnation()
+            );
+            drop(startup);
+            let record = match prepared.owner.discover_promotion().unwrap() {
+                riffdb_storage_redb::PromotionDiscoveryV1::Unretired(record) => *record,
+                riffdb_storage_redb::PromotionDiscoveryV1::Retired(retired) => {
+                    retired.control().clone()
+                }
+                riffdb_storage_redb::PromotionDiscoveryV1::None => {
+                    panic!("one committed Promotion")
+                }
+            };
+            assert_eq!(record.attempt().request(), attempt.request());
+            assert_eq!(
+                record.attempt().selection().unwrap().published_lineage(),
+                published
+            );
+            assert_eq!(*committed.get_or_insert_with(|| record.clone()), record);
+        }
+    }
+}

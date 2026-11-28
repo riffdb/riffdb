@@ -96,6 +96,12 @@ impl ReplicationPromotionRequestV1 {
             evidence.applied().sequence(),
         ))
     }
+    /// Whether this is a designation request: its fence operation id is its
+    /// own operation id, since no old-primary fence is ever requested.
+    #[must_use]
+    pub fn is_designation(self) -> bool {
+        self.fence_operation_id.into_bytes() == self.operation_id.into_bytes()
+    }
     /// Stable promotion identity, separate from source fencing and transport.
     #[must_use]
     pub const fn operation_id(self) -> ReplicationPromotionOperationId {

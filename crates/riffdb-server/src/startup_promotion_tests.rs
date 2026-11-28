@@ -129,10 +129,9 @@ pub(crate) fn fixture(root: &Path) -> (RedbMaintenanceStorage, StoredPromotionAd
     )
 }
 
-pub(crate) fn fixture_with_selection_result(
-    root: &Path,
-    step: ReplicationPromotionStepV1,
-) -> (RedbMaintenanceStorage, StoredPromotionAdministrationV1) {
+/// A materialized attached follower owned for promotion recovery, and its
+/// durable history; the old source file is gone.
+fn materialized(root: &Path) -> (RedbMaintenanceStorage, ChangelogHistoryStateV3) {
     let source_path = root.join("source.redb");
     let source = complete_redb_startup(RedbStore::open(&source_path).unwrap(), inputs(), || {
         Ok((
@@ -177,12 +176,114 @@ pub(crate) fn fixture_with_selection_result(
     drop(source);
     // Recovery has only local committed evidence; the old source file is gone.
     std::fs::remove_file(source_path).unwrap();
-    let mut owner = RedbMaintenanceStorage::open_for_promotion_recovery(
+    let owner = RedbMaintenanceStorage::open_for_promotion_recovery(
         root.join("candidate/follower.redb"),
         root.join("backups"),
     )
     .unwrap();
-    let attempt = pending(manifest.fence().history());
+    (owner, manifest.fence().history())
+}
+
+/// A control-plane designation attempt persisted through `phases`, with its
+/// selection and `CutoverPending` in one publication when `select` holds
+/// (ADR-0405 decision 6). Returns the owner, the persisted attempt and the
+/// follower's source lineage.
+pub(crate) fn designated_fixture(
+    root: &Path,
+    phases: &[ReplicationPromotionPhaseV1],
+    select: bool,
+) -> (
+    RedbMaintenanceStorage,
+    ReplicationPromotionReceiptV1,
+    ChangelogLineageV3,
+) {
+    use riffdb_storage_api::control_store::{
+        ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1,
+    };
+    let (mut owner, history) = materialized(root);
+    let lineage = history.lineage();
+    let tail = history.tail();
+    let report = ControlReportDigestInputV1 {
+        vote_term: 4,
+        leadership_epoch: lineage.leadership_epoch().get(),
+        transaction_sequence: tail.sequence().get(),
+        history_incarnation: lineage.history_incarnation(),
+        history_hash: tail.history_hash(),
+        prepared_cutover: None,
+    };
+    let behind = ControlReportDigestInputV1 {
+        transaction_sequence: tail.sequence().get() - 1,
+        history_hash: [0x11; 32],
+        ..report
+    };
+    let evidence = DesignationFenceEvidenceV1::new(
+        ControlClusterIdV1::new([0xc1; 16]).unwrap(),
+        ControlNodeIdV1::new(2).unwrap(),
+        LeadershipEpochV1::new(lineage.leadership_epoch().get() + 3).unwrap(),
+        ReplicationSourceHoldIdV1::new([0x73; 16]).unwrap(),
+        [
+            (ControlNodeIdV1::new(1).unwrap(), behind),
+            (ControlNodeIdV1::new(2).unwrap(), report),
+        ]
+        .into(),
+        history,
+    )
+    .unwrap();
+    let request = ReplicationPromotionRequestV1::for_designation(
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10]).unwrap(),
+        &evidence,
+    )
+    .unwrap();
+    let selection = ReplicationPromotionSelectionV1::new_designated(
+        request,
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            tail,
+            Some(history.anchor()),
+        )
+        .unwrap(),
+        evidence,
+    )
+    .unwrap();
+    let mut attempt = ReplicationPromotionReceiptV1::attempted(
+        request,
+        RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).unwrap(),
+        AuditPrincipalV1::new(
+            ActorId::new("riffdb-control-plane").unwrap(),
+            ActorKind::Service,
+            CapabilityId::from_unix_milliseconds_and_random(1234, [8; 10]).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        ),
+        None,
+        Timestamp::new(1234, 1).unwrap(),
+    );
+    owner.persist_promotion_receipt(&attempt).unwrap();
+    for phase in phases {
+        attempt
+            .advance(ReplicationPromotionStepV1::Phase(*phase))
+            .unwrap();
+        owner.persist_promotion_receipt(&attempt).unwrap();
+    }
+    if select {
+        attempt.record_selection(selection).unwrap();
+        attempt
+            .advance(ReplicationPromotionStepV1::Phase(
+                ReplicationPromotionPhaseV1::CutoverPending,
+            ))
+            .unwrap();
+        owner.persist_promotion_receipt(&attempt).unwrap();
+    }
+    (owner, attempt, lineage)
+}
+
+pub(crate) fn fixture_with_selection_result(
+    root: &Path,
+    step: ReplicationPromotionStepV1,
+) -> (RedbMaintenanceStorage, StoredPromotionAdministrationV1) {
+    let (mut owner, history) = materialized(root);
+    let attempt = pending(history);
     let mut published = ReplicationPromotionReceiptV1::attempted(
         attempt.request(),
         attempt.request_id(),

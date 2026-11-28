@@ -16,7 +16,7 @@ use riffdb_storage_api::{
 use riffdb_types::ServiceIngressKindV1;
 
 #[path = "daemon_promotion_designated.rs"]
-mod designated;
+pub(crate) mod designated;
 
 /// True means a new source graph was installed. A pre-drain refusal leaves the
 /// existing follower intact; a failure after drain requires quarantine.
@@ -490,9 +490,18 @@ async fn cut_over(
     maintenance: MaintenanceController,
 ) -> Result<riffdb_storage_api::StoredPromotionAdministrationV1, Failure> {
     let owner = maintenance.storage();
+    let designated = selection.is_designated();
     attempt
         .record_selection(selection)
         .map_err(|_| Failure::FenceInvalid)?;
+    if designated {
+        // ADR-0405 decision 6: a designation's selection and `CutoverPending`
+        // become durable together, so a restart either closes an attempt
+        // with no selection or completes one at `CutoverPending`.
+        attempt
+            .advance(Step::Phase(Phase::CutoverPending))
+            .map_err(|_| Failure::FenceInvalid)?;
+    }
     owner
         .write()
         .map_err(|_| Failure::StorageUnavailable)?

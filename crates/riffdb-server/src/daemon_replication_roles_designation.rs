@@ -1,0 +1,96 @@
+//! Boot recovery of a control-plane designation promotion (ADR-0405
+//! decision 6). It runs before the graph binds the control plane, so the
+//! node serves no frontier report until it returns, and it reads no control
+//! store: the frozen record and receipt are checked against themselves and
+//! the store.
+use super::*;
+use riffdb_storage_api::{
+    ReplicationPromotionFailureV1 as Failure, ReplicationPromotionPhaseV1 as Phase,
+    ReplicationPromotionReceiptV1 as Receipt, ReplicationPromotionStepV1 as Step,
+};
+use riffdb_types::{ActorKind, ServiceIngressKindV1};
+
+/// Whether `request`'s attempt was started by the control plane: a
+/// designation request audited under its fixed service principal.
+pub(super) fn is_control_plane(
+    promotions: &riffdb_storage_api::ReplicationPromotionReceiptInventoryV1,
+    request: riffdb_storage_api::ReplicationPromotionRequestV1,
+) -> bool {
+    request.is_designation()
+        && promotions
+            .receipts()
+            .iter()
+            .filter(|receipt| receipt.request() == request)
+            .all(|receipt| {
+                receipt.principal().actor_kind() == ActorKind::Service
+                    && receipt.principal().principal_id().as_str()
+                        == super::super::promotion::designated::CONTROL_PLANE_PRINCIPAL
+            })
+}
+
+/// Closes an open designation attempt that never reached `CutoverPending`
+/// as failed, leaving the attached follower at its anchor for a later term;
+/// completes one at or after `CutoverPending` from its frozen selection:
+/// the record is derived again from the persisted attempt (so a repeated
+/// restart derives the identical record), the cutover refuses a store whose
+/// tail is not the anchor, and the promoted store is validated cold.
+pub(super) fn recover(
+    owner: &mut RedbMaintenanceStorage,
+    request: riffdb_storage_api::ReplicationPromotionRequestV1,
+    inputs: StartupValidationInputs,
+    profile: RedbCommitProfile,
+) -> Result<Option<CheckedRedbStartup>, DaemonError> {
+    let failed = |source| {
+        DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
+    };
+    let inventory = owner.promotion_receipts().map_err(failed)?;
+    let mut open = inventory
+        .receipts()
+        .iter()
+        .filter(|receipt| receipt.request() == request && !receipt.is_terminal());
+    let (Some(attempt), None) = (open.next().cloned(), open.next()) else {
+        return Err(DaemonError::MaintenanceDriver);
+    };
+    match (attempt.phase(), attempt.selection()) {
+        (Phase::CutoverPending, Some(selection)) if selection.is_designated() => {
+            complete(owner, attempt, inputs, profile).map(Some)
+        }
+        (Phase::Attempted | Phase::Draining | Phase::Offline, None) => {
+            let mut closed = attempt;
+            closed
+                .advance(Step::FailedClosed(Failure::DrainFailed))
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
+            owner.persist_promotion_receipt(&closed).map_err(failed)?;
+            Ok(None)
+        }
+        _ => Err(DaemonError::MaintenanceDriver),
+    }
+}
+
+fn complete(
+    owner: &mut RedbMaintenanceStorage,
+    attempt: Receipt,
+    inputs: StartupValidationInputs,
+    profile: RedbCommitProfile,
+) -> Result<CheckedRedbStartup, DaemonError> {
+    let failed = |source| {
+        DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
+    };
+    let timestamp = attempt.timestamp();
+    let record = owner
+        .promotion_record(attempt, timestamp, ServiceIngressKindV1::ControlPlane)
+        .map_err(failed)?;
+    owner.apply_promotion_cutover(&record).map_err(failed)?;
+    let started = crate::startup::promotion::reconcile_promoted_redb_startup(
+        owner,
+        &record,
+        inputs,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        profile,
+    )
+    .map_err(DaemonError::Startup)?;
+    crate::startup::promotion::discard_abandoned_follower_migration_stages(
+        owner.configured_database_file(),
+    );
+    Ok(started)
+}
