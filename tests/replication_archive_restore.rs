@@ -10,6 +10,8 @@ mod evidence;
 mod format_refusal;
 #[path = "replication_archive_restore/health.rs"]
 mod health;
+#[path = "replication_archive_restore/recovery_refusal.rs"]
+mod recovery_refusal;
 #[allow(dead_code)]
 #[path = "replication_follower/support.rs"]
 mod support;

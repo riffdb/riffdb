@@ -1,5 +1,6 @@
 //! `ADR-0404` Amendment 1: a backup another release wrote, met by an archive
-//! replay, a recovery-mode restore, an archive worker or a retirement.
+//! replay, an archive worker or a retirement. Recovery mode is in
+//! `recovery_refusal.rs` (Amendment 2).
 // req: AFC-016, AFC-009
 use super::support::{Fixture, STARTUP_TIMEOUT, seed_primary, stop};
 use super::{poll_until_terminal, terminal};
@@ -19,19 +20,19 @@ use std::path::{Path, PathBuf};
 /// One backup another release wrote, and the refusal it must produce.
 pub(super) struct Foreign {
     pub(super) name: &'static str,
-    retained: DurableFormatIdentity,
+    pub(super) retained: DurableFormatIdentity,
     action: v1::OfflineMaintenanceFormatAction,
-    action_text: &'static str,
-    fix: &'static str,
+    pub(super) action_text: &'static str,
+    pub(super) fix: &'static str,
 }
 
-fn sibling(database: &Path, suffix: &str) -> PathBuf {
+pub(super) fn sibling(database: &Path, suffix: &str) -> PathBuf {
     let mut path = database.as_os_str().to_owned();
     path.push(suffix);
     PathBuf::from(path)
 }
 
-fn binary_identity(database: &Path) -> DurableFormatMarker {
+pub(super) fn binary_identity(database: &Path) -> DurableFormatMarker {
     decode_durable_format_marker(&fs::read(sibling(database, ".riffdb-format-v2")).unwrap())
         .unwrap()
 }
@@ -89,7 +90,7 @@ pub(super) fn foreign_backups(database: &Path, backups: &Path) -> [Foreign; 2] {
 
 /// Every file and directory under `root`, apart from the maintenance receipts
 /// that record a refusal.
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut entries = BTreeMap::new();
     if !root.exists() {
         return entries;
@@ -113,7 +114,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     entries
 }
 
-fn assert_unchanged(
+pub(super) fn assert_unchanged(
     what: &str,
     before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
     after: &BTreeMap<PathBuf, Option<Vec<u8>>>,
@@ -132,7 +133,7 @@ fn assert_unchanged(
 
 /// The operation carries the unsupported-format class, both identities and
 /// the action, and nothing else names a failure.
-fn assert_refused(
+pub(super) fn assert_refused(
     operation: &v1::OfflineMaintenanceOperation,
     case: &Foreign,
     binary: DurableFormatIdentity,
@@ -199,7 +200,7 @@ pub(super) fn archive_binding(root: &Path, name: &str, backup: Option<&str>) -> 
 
 /// A seeded primary with an active contract, stopped, with its admin
 /// credential and token.
-async fn seeded(fixture: &Fixture) -> (CallMetadata, String) {
+pub(super) async fn seeded(fixture: &Fixture) -> (CallMetadata, String) {
     let mut process = fixture.start("primary", None);
     stop(&mut process);
     let (_, admin, token) = seed_primary(&fixture.database("primary"));
@@ -211,7 +212,7 @@ async fn seeded(fixture: &Fixture) -> (CallMetadata, String) {
     (admin, token)
 }
 
-fn archive_restore(name: &str) -> RestoreArchivedBackup {
+pub(super) fn archive_restore(name: &str) -> RestoreArchivedBackup {
     RestoreArchivedBackup::new(
         generate_offline_maintenance_operation_id().unwrap(),
         BackupNameV1::new(name).unwrap(),
@@ -296,7 +297,7 @@ async fn archive_replay(use_cli: bool) {
 /// route answers `storage_unavailable` without reading the credential, after
 /// it a restore without a credential is refused as unauthenticated. The probe
 /// starts nothing.
-async fn recovery_admitted(fixture: &Fixture) {
+pub(super) async fn recovery_admitted(fixture: &Fixture) {
     let probe = RestoreOfflineBackup::new(
         generate_offline_maintenance_operation_id().unwrap(),
         BackupNameV1::new("baseline").unwrap(),
@@ -335,7 +336,7 @@ async fn recovery_admitted(fixture: &Fixture) {
 }
 
 /// Sends one recovery-mode request until the recovery listener answers it.
-async fn recovery_answer<T, F>(fixture: &Fixture, mut call: F) -> Result<T, ClientError>
+pub(super) async fn recovery_answer<T, F>(fixture: &Fixture, mut call: F) -> Result<T, ClientError>
 where
     F: AsyncFnMut(&mut RiffDbClient) -> Result<T, ClientError>,
 {
@@ -363,139 +364,6 @@ where
     })
     .await
     .expect("the recovery listener did not answer")
-}
-
-/// Amendment 1 decision 2: in recovery mode a restore and an archive restore
-/// of a backup another release wrote report the refusal with both identities
-/// and the remedy, never as unavailable or as an authorization failure;
-/// nothing is staged or replaced, and recovery stays open, so a restore of
-/// this release's backup still recovers the database.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_mode_restore_of_another_releases_backup_reports_the_unsupported_format() {
-    recovery(false).await;
-}
-
-/// As above, through the CLI, which exits 1 with `RDB-FORMAT-0101`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires real CLI binary; scripts/check-archive-cli runs this in ci-all"]
-async fn cli_archive_restore_in_recovery_mode_reports_the_unsupported_format() {
-    recovery(true).await;
-}
-
-async fn recovery(use_cli: bool) {
-    let fixture = Fixture::new();
-    let (admin, token) = seeded(&fixture).await;
-    let database = fixture.database("primary");
-    let root = fixture.root();
-    let binary = binary_identity(&database).identity();
-    let mut process = fixture.start("primary", None);
-    let mut client = fixture.client("primary").await;
-    let baseline = CreateOfflineBackup::new(
-        generate_offline_maintenance_operation_id().unwrap(),
-        BackupNameV1::new("baseline").unwrap(),
-    );
-    client
-        .create_offline_backup_with_retry(&baseline, AttemptBudget::new(1).unwrap(), &admin)
-        .await
-        .unwrap();
-    terminal(&mut client, baseline.operation_id(), &admin).await;
-    drop(client);
-    stop(&mut process);
-    let cases = foreign_backups(&database, &root.join("primary-backups"));
-    let config = root.join("primary.toml");
-    let original = fs::read_to_string(&config).unwrap();
-    fs::write(
-        &config,
-        original.clone() + &archive_binding(root, "daily", None),
-    )
-    .unwrap();
-    // The lost store sends the daemon into recovery mode.
-    fs::remove_file(&database).unwrap();
-    let mut process = fixture.spawn("primary", None);
-    recovery_admitted(&fixture).await;
-    let cli = use_cli.then(|| super::cli::Cli::new(root, &original, &token));
-    for case in &cases {
-        for archive in [false, true] {
-            let backups = snapshot(&root.join("primary-backups"));
-            let daily = snapshot(&root.join("daily-archive"));
-            let operation = if archive {
-                let restore = archive_restore(case.name);
-                recovery_answer(&fixture, async |client: &mut RiffDbClient| {
-                    client
-                        .restore_archived_backup_with_retry(
-                            &restore,
-                            AttemptBudget::new(1).unwrap(),
-                            &admin,
-                        )
-                        .await
-                        .map(|response| (response.disposition, response.operation))
-                })
-                .await
-            } else {
-                let restore = RestoreOfflineBackup::new(
-                    generate_offline_maintenance_operation_id().unwrap(),
-                    BackupNameV1::new(case.name).unwrap(),
-                    OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
-                );
-                recovery_answer(&fixture, async |client: &mut RiffDbClient| {
-                    client
-                        .restore_offline_backup_with_retry(
-                            &restore,
-                            AttemptBudget::new(1).unwrap(),
-                            &admin,
-                        )
-                        .await
-                        .map(|response| (response.disposition, response.operation))
-                })
-                .await
-            };
-            let (disposition, operation) = operation
-                .unwrap_or_else(|error| panic!("{} (archive {archive}): {error:?}", case.name));
-            assert_eq!(
-                disposition,
-                v1::OfflineMaintenanceStartDisposition::Terminal as i32
-            );
-            assert_refused(&operation.unwrap(), case, binary, archive);
-            if let Some(cli) = &cli {
-                cli.recovery_format_refusal(
-                    case.name,
-                    archive,
-                    case.retained,
-                    binary,
-                    case.action_text,
-                    case.fix,
-                );
-            }
-            assert!(!database.exists(), "the refusal replaced the target");
-            assert_unchanged(
-                "the backup root",
-                &backups,
-                &snapshot(&root.join("primary-backups")),
-            );
-            assert_unchanged(
-                "the archive",
-                &daily,
-                &snapshot(&root.join("daily-archive")),
-            );
-        }
-    }
-    // Recovery stayed open: this release's backup still recovers the store.
-    let restore = RestoreOfflineBackup::new(
-        generate_offline_maintenance_operation_id().unwrap(),
-        BackupNameV1::new("baseline").unwrap(),
-        OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
-    );
-    recovery_answer(&fixture, async |client: &mut RiffDbClient| {
-        client
-            .restore_offline_backup_with_retry(&restore, AttemptBudget::new(1).unwrap(), &admin)
-            .await
-    })
-    .await
-    .unwrap();
-    process
-        .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
-        .unwrap();
-    stop(&mut process);
 }
 
 /// Amendment 1 decision 1: an archive worker whose backup another release
@@ -547,21 +415,8 @@ async fn an_archive_worker_over_another_releases_backup_stops_and_logs_the_refus
             let _ = lines.send(line);
         }
     });
-    let mut seen = Vec::new();
-    let mut next_matching = |needle: &str| {
-        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match received.recv_timeout(left) {
-                Ok(line) if line.contains(needle) => {
-                    seen.push(line.clone());
-                    return line;
-                }
-                Ok(line) => seen.push(line),
-                Err(_) => panic!("no {needle:?} line: {seen:#?}"),
-            }
-        }
-    };
+    let mut output = DaemonLines::new(received);
+    let mut next_matching = |needle: &str| output.next_matching(needle);
     next_matching("riffdbd-ready-v1\t");
     let event = next_matching("RDB-LOG-0004");
     let identity = |identity: DurableFormatIdentity| {
@@ -603,7 +458,7 @@ async fn an_archive_worker_over_another_releases_backup_stops_and_logs_the_refus
     let _ = daemon.wait();
     stdout_reader.join().unwrap();
     stderr_reader.join().unwrap();
-    seen.extend(received.try_iter());
+    let seen = output.into_seen();
     let records: Vec<&String> = seen
         .iter()
         .filter(|line| line.contains("RDB-LOG-0004") || line.contains("RDB-LOG-0301"))
@@ -659,4 +514,51 @@ async fn retiring_another_releases_backup_keeps_its_integrity_failure() {
     }
     drop(client);
     let _ = process.kill(STARTUP_TIMEOUT);
+}
+
+/// A daemon's interleaved stdout and stderr lines. Stdout and stderr are read
+/// on separate threads, so lines are matched in any order: a line that
+/// arrived before the one awaited stays available to a later match.
+pub(super) struct DaemonLines {
+    received: std::sync::mpsc::Receiver<String>,
+    seen: Vec<String>,
+    unmatched: std::collections::VecDeque<String>,
+}
+
+impl DaemonLines {
+    pub(super) fn new(received: std::sync::mpsc::Receiver<String>) -> Self {
+        Self {
+            received,
+            seen: Vec::new(),
+            unmatched: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The first unmatched line containing `needle`, waiting at most
+    /// `STARTUP_TIMEOUT` for it.
+    pub(super) fn next_matching(&mut self, needle: &str) -> String {
+        if let Some(index) = self.unmatched.iter().position(|line| line.contains(needle)) {
+            return self.unmatched.remove(index).unwrap();
+        }
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.received.recv_timeout(left) {
+                Ok(line) => {
+                    self.seen.push(line.clone());
+                    if line.contains(needle) {
+                        return line;
+                    }
+                    self.unmatched.push_back(line);
+                }
+                Err(_) => panic!("no {needle:?} line: {:#?}", self.seen),
+            }
+        }
+    }
+
+    /// Every line, once the daemon's output has closed.
+    pub(super) fn into_seen(mut self) -> Vec<String> {
+        self.seen.extend(self.received.try_iter());
+        self.seen
+    }
 }
