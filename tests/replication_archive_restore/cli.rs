@@ -166,8 +166,8 @@ impl Cli {
         assert_eq!(value["command"], "backup.operation");
         assert_refusal(code, &value, retained, binary, action, fix);
     }
-    /// Amendment 1 decision 2: a recovery-mode restore, ordinary or from the
-    /// archive, exits 1 with the refusal.
+    /// Amendment 2 decision 1: an authorized recovery-mode restore, ordinary
+    /// or from the archive, exits 1 with the refusal its receipt records.
     pub(super) fn recovery_format_refusal(
         &self,
         backup: &str,
