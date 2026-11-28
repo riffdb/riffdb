@@ -439,6 +439,104 @@ fn a_designation_promotion_cutover_stamps_exactly_e_and_validates_cold() {
     );
 }
 
+/// ADR-0403 decisions 1, 3, 9 and 10: a Fork promotion's anchor is a
+/// boundary at its designated epoch E, so the next term's `Continue`
+/// designation of the promoted node steps from E to E2 at that anchor, and
+/// the stepped store validates cold.
+// req: CPC-027, CPC-028
+#[test]
+fn a_continue_after_a_fork_promotion_steps_from_the_promotion_anchor() {
+    use riffdb_storage_api::{EpochStepOutcomeV1, EpochStepRequestV1};
+    let scope = crate::test_path::ScopedDirectory::new("promotion-cutover-then-step");
+    let (database_path, mut owner, record, _) = fixture_with(
+        &scope,
+        pending_designated,
+        ServiceIngressKindV1::ControlPlane,
+    );
+    owner.apply_promotion_cutover(&record).unwrap();
+    // The promoted node reconciles its committed promotion (catalog V3
+    // retires it one receipt past the anchor) and opens as the primary.
+    let store = owner
+        .reconcile_committed_promotion(
+            &record,
+            inputs(),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            crate::RedbCommitProfile::Standard,
+            std::sync::Arc::new(riffdb_storage_api::NoChangelogPublicationPort),
+        )
+        .unwrap();
+    let ports = crate::RedbOperationalPorts {
+        shared: store.shared,
+    };
+    let promoted = ports
+        .shared_ports()
+        .observe_replication_source_progress_v3()
+        .unwrap()
+        .history();
+    assert_eq!(
+        promoted.lineage().leadership_epoch(),
+        record
+            .attempt()
+            .selection()
+            .unwrap()
+            .evidence()
+            .designation()
+            .unwrap()
+            .epoch(),
+        "the promotion lineage is at the designated epoch"
+    );
+    let epoch = promoted.lineage().leadership_epoch();
+    let stepped_to = LeadershipEpochV1::new(epoch.get() + 1).unwrap();
+    let outcome = ports
+        .step_epoch(EpochStepRequestV1 {
+            to_epoch: stepped_to,
+            history_incarnation: promoted.lineage().history_incarnation(),
+            anchor_sequence: promoted.tail().sequence(),
+            anchor_hash: promoted.tail().history_hash(),
+            designation_digest: [0x44; 32],
+        })
+        .expect("a step from the promotion anchor at E is valid");
+    assert!(
+        matches!(outcome, EpochStepOutcomeV1::Stepped(_)),
+        "{outcome:?}"
+    );
+    drop(ports);
+    let database = redb::Database::open(&database_path).unwrap();
+    let after =
+        crate::changelog_v3_roots::validate_retained_history(&database.begin_read().unwrap())
+            .unwrap()
+            .unwrap();
+    assert_eq!(after.lineage().leadership_epoch(), stepped_to);
+    assert_eq!(
+        after.lineage().history_incarnation(),
+        promoted.lineage().history_incarnation()
+    );
+    assert_eq!(after.anchor(), promoted.anchor(), "a step moves no anchor");
+    crate::changelog_v3_retained_validation::assert_full_pinned_oracle(
+        database.begin_read().unwrap(),
+    );
+    drop(database);
+    // Restart: the stepped promoted store reopens as a source, and the
+    // retained step answers the same request as already written.
+    let ports = crate::RedbOperationalPorts {
+        shared: crate::RedbStore::open(&database_path)
+            .expect("the stepped promoted store reopens")
+            .shared,
+    };
+    assert!(matches!(
+        ports
+            .step_epoch(EpochStepRequestV1 {
+                to_epoch: stepped_to,
+                history_incarnation: promoted.lineage().history_incarnation(),
+                anchor_sequence: promoted.tail().sequence(),
+                anchor_hash: promoted.tail().history_hash(),
+                designation_digest: [0x44; 32],
+            })
+            .unwrap(),
+        EpochStepOutcomeV1::AlreadyStepped(_)
+    ));
+}
+
 fn copy_dir_recursive(source: &std::path::Path, target: &std::path::Path) {
     std::fs::create_dir_all(target).unwrap();
     for entry in std::fs::read_dir(source).unwrap() {

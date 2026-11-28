@@ -729,7 +729,15 @@ impl PromotionValidation {
             return Err(corrupt());
         }
         validate_record(record, retained, audit, indexes, receipts)?;
-        if history_in(record, audit)?.lineage() == retained.lineage() {
+        // The current promotion is the one whose anchor is the retained
+        // chain's anchor. Its anchor is a boundary at its published epoch,
+        // and epoch steps after it raise the lineage's epoch without moving
+        // the anchor (ADR-0403 decisions 1 and 10), so the retained lineage
+        // is its lineage at that epoch or a later one.
+        let promoted = history_in(record, audit)?;
+        if promoted.anchor() == retained.anchor()
+            && promoted.lineage().continues_into(retained.lineage())
+        {
             if self.current {
                 return Err(corrupt());
             }
