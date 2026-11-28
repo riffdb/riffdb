@@ -2519,6 +2519,7 @@ dependencies = [
  "riffdb-testkit",
  "riffdb-types",
  "serde_json",
+ "shuttle",
 ]
 
 [[package]]

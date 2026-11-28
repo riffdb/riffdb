@@ -22,6 +22,7 @@ riffdb-storage-api = { version = "0.2.5", path = "../riffdb-storage-api" }
 riffdb-testkit = { version = "0.2.5", path = "../riffdb-testkit", default-features = false }
 riffdb-types = { version = "0.2.5", path = "../riffdb-types" }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+shuttle = { version = "0.9.1", default-features = false }
 
 [lints]
 workspace = true
