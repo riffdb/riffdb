@@ -380,6 +380,39 @@ fn an_archive_consumer_refuses_frames_below_its_lineage_and_steps_above_the_fram
         ArchiveConsumerErrorV1::ForeignLineage,
         "a raised frame without a step reader"
     );
+    // A step naming a position other than the one its receipt follows.
+    fn misplaced(receipt: &AuthoritativeTransactionV3) -> Option<StoredEpochStepAdministrationV1> {
+        let step = crate::archive_epoch_step_of_receipt_v1(receipt)?;
+        let at = step.predecessor();
+        let elsewhere = ChangelogHistoryPointV3::new(at.sequence(), [0xee; 32], at.frontier());
+        StoredEpochStepAdministrationV1::from_canonical_parts(
+            step.administration_sequence(),
+            step.database_id(),
+            step.history_incarnation(),
+            step.from_epoch(),
+            step.to_epoch(),
+            elsewhere,
+            *step.designation_digest(),
+        )
+        .ok()
+    }
+    let repository = crate::RedbVerifiedArchiveBackup::open(&backup)
+        .unwrap()
+        .open_archive(
+            &scope.join("misplaced"),
+            ArchiveEncryptionPostureV1::Unencrypted,
+        )
+        .unwrap();
+    let mut wrong = ArchiveConsumerV1::new(repository, history.lineage(), history.tail())
+        .with_epoch_steps(misplaced);
+    assert_eq!(
+        wrong
+            .append(frame(5, prior, vec![step.clone()]))
+            .unwrap_err(),
+        ArchiveConsumerErrorV1::InvalidFrame,
+        "a step naming another predecessor"
+    );
+    assert_eq!(wrong.into_sink().position(), history.tail());
     let mut stepped = consumer("stepped", true);
     stepped.append(frame(5, prior, vec![step])).unwrap();
     assert_eq!(stepped.lineage().leadership_epoch().get(), 5);

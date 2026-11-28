@@ -325,7 +325,18 @@ impl<S> ArchiveConsumerV1<S> {
             match receipt.attribution() {
                 ChangelogAttributionV3::EpochStep => {
                     let step = reader(receipt).ok_or(ArchiveConsumerErrorV1::InvalidFrame)?;
-                    if step.to_epoch() > header.leadership_epoch() {
+                    // The step names the exact position its receipt follows.
+                    let binding = receipt.binding();
+                    let before = binding.predecessor.map(|sequence| {
+                        crate::ChangelogHistoryPointV3::new(
+                            sequence,
+                            binding.prior_history_hash,
+                            binding.predecessor_frontier,
+                        )
+                    });
+                    if before != Some(step.predecessor())
+                        || step.to_epoch() > header.leadership_epoch()
+                    {
                         return Err(ArchiveConsumerErrorV1::InvalidFrame);
                     }
                     lineage = step
