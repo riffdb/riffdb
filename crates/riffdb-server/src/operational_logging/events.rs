@@ -100,6 +100,14 @@ pub(crate) enum OperationalEvent<'a> {
         backup: &'a riffdb_types::BackupNameV1,
         refusal: riffdb_storage_api::DurableFormatPreflightError,
     },
+    /// A recovery-mode archive restore without a live authority failed before
+    /// its staged authorization; the caller received the uniform denial and
+    /// this record names the masked fault class (`ADR-0404` Amendment 2).
+    RecoveryArchiveFaultMasked {
+        backup: &'a riffdb_types::BackupNameV1,
+        archive: &'a riffdb_types::ArchiveNameV1,
+        fault: &'static str,
+    },
     OutboxArchiveUnavailable {
         error: riffdb_outbox::LocalArchiveError,
     },
@@ -235,6 +243,12 @@ impl OperationalEvent<'_> {
                 "archive worker refused a backup another release wrote",
                 Component::Replication,
                 Level::ERROR,
+            ),
+            Self::RecoveryArchiveFaultMasked { .. } => (
+                "RDB-LOG-0308",
+                "recovery archive restore denied before staged authorization",
+                Component::Storage,
+                Level::WARN,
             ),
             Self::RecoveryFormatRefused { .. } => (
                 "RDB-LOG-0004",
@@ -381,6 +395,16 @@ impl OperationalEvent<'_> {
             Self::ArchiveFormatRefused { name, refusal } => {
                 format_refusal_attributes(("archive", name.as_str()), "archive_extension", *refusal)
             }
+            Self::RecoveryArchiveFaultMasked {
+                backup,
+                archive,
+                fault,
+            } => json!({
+                "backup": backup.as_str(),
+                "archive": archive.as_str(),
+                "fault": fault,
+                "outcome": "authorization_denied",
+            }),
             Self::RecoveryFormatRefused { backup, refusal } => format_refusal_attributes(
                 ("backup", backup.as_str()),
                 "recovery_restore_unauthorized",

@@ -175,6 +175,11 @@ pub(in crate::maintenance_driver) fn run_recovery(
             // Amendment 2 decision 2).
             let unproven = |fault: DriverFault| {
                 if receipt_was_absent && !live_authorized {
+                    super::log_masked_archive_fault(
+                        request.backup_name(),
+                        request.archive_name(),
+                        fault.receipt_failure(),
+                    );
                     DriverFault::StagedAuthorization
                 } else {
                     fault

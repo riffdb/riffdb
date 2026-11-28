@@ -2013,7 +2013,7 @@ fn log_unauthorized_format_refusal(
             refusal.binary().writer().get(),
         ],
     );
-    let first = first_format_refusal(
+    let first = first_logged(
         &mut LOGGED
             .get_or_init(Default::default)
             .lock()
@@ -2032,12 +2032,64 @@ fn log_unauthorized_format_refusal(
 }
 
 /// Records `key` and reports whether it is new, while the set holds fewer than
-/// `MAX_LOGGED_FORMAT_REFUSALS` pairs; a full set admits nothing more.
-fn first_format_refusal(
-    logged: &mut std::collections::BTreeSet<LoggedFormatRefusal>,
-    key: LoggedFormatRefusal,
-) -> bool {
+/// `MAX_LOGGED_FORMAT_REFUSALS` keys; a full set admits nothing more.
+fn first_logged<K: Ord>(logged: &mut std::collections::BTreeSet<K>, key: K) -> bool {
     logged.len() < MAX_LOGGED_FORMAT_REFUSALS && logged.insert(key)
+}
+
+type LoggedMaskedFault = (String, String, &'static str);
+
+/// The closed class of a fault that archive recovery answered with the
+/// uniform denial because no live authority had authorized the request.
+fn masked_fault_class(failure: OfflineMaintenanceReceiptFailureV1) -> &'static str {
+    match failure {
+        OfflineMaintenanceReceiptFailureV1::ArtifactUnavailable => "artifact_unavailable",
+        OfflineMaintenanceReceiptFailureV1::ArtifactInvalid => "artifact_invalid",
+        OfflineMaintenanceReceiptFailureV1::UnsupportedFormat { .. } => "unsupported_format",
+        OfflineMaintenanceReceiptFailureV1::StorageUnavailable => "storage_unavailable",
+        OfflineMaintenanceReceiptFailureV1::ValidationFailed => "validation_failed",
+        OfflineMaintenanceReceiptFailureV1::StagedAuthorizationFailed => {
+            "staged_authorization_failed"
+        }
+        OfflineMaintenanceReceiptFailureV1::QuiescenceFailed
+        | OfflineMaintenanceReceiptFailureV1::ReceiptUnavailable
+        | OfflineMaintenanceReceiptFailureV1::InternalFailure => "internal_failure",
+    }
+}
+
+/// `ADR-0404` Amendment 2 decision 2 for archive recovery: a fault answered
+/// with the uniform denial leaves one `RDB-LOG-0308` record per backup,
+/// archive and fault class per process, in a bounded set, so an authorized
+/// operator facing an unreadable archive has a local trace.
+pub(crate) fn log_masked_archive_fault(
+    backup_name: &riffdb_types::BackupNameV1,
+    archive_name: &riffdb_types::ArchiveNameV1,
+    failure: OfflineMaintenanceReceiptFailureV1,
+) {
+    static LOGGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<LoggedMaskedFault>>,
+    > = std::sync::OnceLock::new();
+    let fault = masked_fault_class(failure);
+    let first = first_logged(
+        &mut LOGGED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        (
+            backup_name.as_str().to_owned(),
+            archive_name.as_str().to_owned(),
+            fault,
+        ),
+    );
+    if first {
+        crate::operational_logging::emit(
+            crate::operational_logging::OperationalEvent::RecoveryArchiveFaultMasked {
+                backup: backup_name,
+                archive: archive_name,
+                fault,
+            },
+        );
+    }
 }
 
 /// A terminal receipt recording an authorized format refusal.
@@ -2733,18 +2785,55 @@ mod tests {
     fn an_unauthorized_format_refusal_is_logged_once_per_pair_in_a_bounded_set() {
         let mut logged = std::collections::BTreeSet::new();
         let key = |name: &str, writer: u32| (name.to_owned(), [3, 1, 2, writer]);
-        assert!(first_format_refusal(&mut logged, key("newer", 4)));
-        assert!(!first_format_refusal(&mut logged, key("newer", 4)));
+        assert!(first_logged(&mut logged, key("newer", 4)));
+        assert!(!first_logged(&mut logged, key("newer", 4)));
         // Another identity pair for the same name is its own record.
-        assert!(first_format_refusal(&mut logged, key("newer", 5)));
+        assert!(first_logged(&mut logged, key("newer", 5)));
         for index in logged.len()..MAX_LOGGED_FORMAT_REFUSALS {
-            assert!(first_format_refusal(
-                &mut logged,
-                key(&format!("b{index}"), 4)
-            ));
+            assert!(first_logged(&mut logged, key(&format!("b{index}"), 4)));
         }
         assert_eq!(logged.len(), MAX_LOGGED_FORMAT_REFUSALS);
-        assert!(!first_format_refusal(&mut logged, key("another", 4)));
+        assert!(!first_logged(&mut logged, key("another", 4)));
+        assert_eq!(logged.len(), MAX_LOGGED_FORMAT_REFUSALS);
+    }
+
+    // req: AFC-016
+    #[test]
+    fn a_masked_archive_recovery_fault_is_logged_once_per_class_in_a_bounded_set() {
+        use OfflineMaintenanceReceiptFailureV1 as F;
+        assert_eq!(
+            masked_fault_class(F::ArtifactUnavailable),
+            "artifact_unavailable"
+        );
+        assert_eq!(masked_fault_class(F::ArtifactInvalid), "artifact_invalid");
+        assert_eq!(
+            masked_fault_class(F::StorageUnavailable),
+            "storage_unavailable"
+        );
+        assert_eq!(masked_fault_class(F::ValidationFailed), "validation_failed");
+        assert_eq!(masked_fault_class(F::InternalFailure), "internal_failure");
+        let mut logged = std::collections::BTreeSet::<LoggedMaskedFault>::new();
+        let key = |backup: &str, fault| (backup.to_owned(), "daily".to_owned(), fault);
+        assert!(first_logged(
+            &mut logged,
+            key("absent", "artifact_unavailable")
+        ));
+        assert!(!first_logged(
+            &mut logged,
+            key("absent", "artifact_unavailable")
+        ));
+        // Another class for the same backup and archive is its own record.
+        assert!(first_logged(&mut logged, key("absent", "artifact_invalid")));
+        for index in logged.len()..MAX_LOGGED_FORMAT_REFUSALS {
+            assert!(first_logged(
+                &mut logged,
+                key(&format!("b{index}"), "artifact_invalid")
+            ));
+        }
+        assert!(!first_logged(
+            &mut logged,
+            key("another", "artifact_invalid")
+        ));
         assert_eq!(logged.len(), MAX_LOGGED_FORMAT_REFUSALS);
     }
 
