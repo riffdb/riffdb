@@ -12,7 +12,7 @@ status: accepted
 tier: guarantee
 date: 2026-10-07
 accepted: '2026-10-07'
-acceptance: 'maintainer, in session, 2026-10-07: i accept, in response to the exact-text acceptance request for ADR-0280; renumbering to ADR-0283 and reference updates approved by maintainer, in session, 2026-10-09: "i approve"; identifier-only ADR-0283 to ADR-0286 reconciliation approved by maintainer, in session, 2026-10-10: "Approve the identifier-only reconciliation"'
+acceptance: 'maintainer, in session, 2026-10-07: i accept, in response to the exact-text acceptance request for ADR-0280; renumbering to ADR-0283 and reference updates approved by maintainer, in session, 2026-10-09: "i approve"; identifier-only ADR-0283 to ADR-0286 reconciliation approved by maintainer, in session, 2026-10-10: "Approve the identifier-only reconciliation"; Amendment 1 accepted in session, 2026-11-27, exact text as it stands at 6193a00ff'
 requires: [ADR-0240, ADR-0248, ADR-0268, ADR-0271, ADR-0279]
 amends: [ADR-0240, ADR-0268, ADR-0271]
 supersedes: []
@@ -118,7 +118,7 @@ protocol. Extending that authority requires exact human acceptance of this recor
     This record changes no ordering boundary, atomic outcome semantics or
     acknowledged-write durability and makes no new throughput or real-time promise.
 
-### Amendment 1: acknowledgement on the release path is not paced (proposed 2026-11-27)
+### Amendment 1: acknowledgement on the release path is not paced (accepted 2026-11-27)
 
 Decision 10 charges acknowledgement preparation and writer work to source
 maintenance pacing, a 5% duty cycle. Recording a follower's acknowledgement is
