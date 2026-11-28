@@ -91,6 +91,45 @@ or as an authorization failure.
    refused for another release's format MUST stop extending, report the archive
    degraded, and log the same identities and remedy."
 
+### Amendment 2: recovery mode authorizes first (proposed 2026-11-28)
+
+Amendment 1 decision 2 put the recovery-mode format refusal before
+authorization. WP-999's review showed that in recovery mode only a bearer's
+syntax has been checked at that point, so a caller holding no capability
+learns whether a backup name exists, the release format that wrote it and
+this daemon's own format, which contradicts the uniform denial in
+`docs/backup-restore.md`. A receipt cannot be written there either: it would
+let an unauthenticated caller create durable files and squat operation IDs.
+Servers give details to authorized callers and their own logs, and a uniform
+denial to everyone else.
+
+1. **Authorize first.** A restore or archive restore in recovery mode is
+   authorized, by the same authority as any recovery restore, before the
+   backup's format markers are read. An authorized request whose backup or
+   archive carries another release's identity is refused as decision 5 states,
+   with a terminal receipt carrying its real admission, so a later status read
+   finds it.
+2. **No readable authority.** When no authority can authorize the request,
+   including when the only authority is a backup this release cannot read, the
+   reply is the uniform `AuthorizationDenied` and nothing is written to the data
+   directory or backup root. The daemon logs one `RDB-LOG-0004` event with
+   `RDB-FORMAT-0101`, both identities, the action and the fix token, at most
+   once per backup name and identity pair per process.
+3. **Supersedes** Amendment 1 decision 2. Amendment 1 decisions 1 and 3 stand.
+4. **Requirement.** The acceptance commit restates `AFC-016`: "An offline
+   restore or archive replay refused for another release's format MUST, once
+   the request is authorized, record and report through the operator API and
+   CLI the retained and binary identities and the remedy, and MUST NOT report
+   it as an integrity, storage or internal failure; in recovery mode a request
+   no authority can authorize MUST receive the uniform authorization denial and
+   the refusal MUST be logged; an archive worker refused for another release's
+   format MUST stop extending, report the archive degraded, and log the same
+   identities and remedy."
+5. **Proof.** WP-999: an authorized recovery restore of a foreign backup is
+   refused with a receipt found by a later status read; an unauthorized one,
+   including with a syntactically valid unknown bearer, receives the same
+   denial as a missing backup name, writes nothing, and logs the refusal once.
+
 ## Options considered
 
 1. **Keep the integrity mapping:** breaks AFC-009 for operators. Rejected.
