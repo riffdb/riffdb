@@ -40895,9 +40895,9 @@ work_packages:
       unsupported_format_receipt_goldens_preserve_both_identities_and_the_remedy; unit tests
       cover the payload codec, the scrub codec refusal, the wire validation, the DTO and gRPC
       conversion, the service mapping and the CLI rendering. ./scripts/acceptance --wp WP-999
-      --base 2722eec5d passed allowed paths, fmt, clippy, version topology, workspace policy,
+      --base af09970a6 (2722eec5d before the rebase) passed allowed paths, fmt, clippy, version topology, workspace policy,
       deny, machete, file size, panic allowances and helm; nextest ran 7244 tests with five
-      failures, four riffdb-proto registry counts fixed in e984b5491 (riffdb-proto then
+      failures, four riffdb-proto registry counts fixed in 75716dcaa (riffdb-proto then
       passes in full) and zero_downtime_evolution (no tsc); check-generated, the handbook
       check and check-container-startup stop only at their known TypeScript, Node and
       release-build steps. check-adr-obligations and check-requirement-coverage pass.
@@ -40927,7 +40927,10 @@ work_packages:
       native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent was RED with
       format_refusal Some(... UseNewerRelease) and is GREEN with none. The reload test was
       RED on the missing "database_alias":"beta" and is GREEN. The CLI restore test now
-      compares backups/.maintenance/staged and skips only the receipts, and passes.
+      compares backups/.maintenance/staged and the restore target's files byte for byte,
+      skipping the maintenance receipts that record the refusal, and compares
+      database.derived by presence only, because the live server's rebuildable derived store is
+      rewritten by background maintenance whether or not a restore runs. It passes.
       Under ADR-0406, rebased onto 300be6ba8, the real-riffdbd boundary test
       archive_collection_reports_its_own_health_component
       (tests/replication_archive_restore/health.rs) omits the archive component with no
@@ -40941,18 +40944,56 @@ work_packages:
       decode guard reverted (InvariantViolation, from the encoder) and is GREEN with
       CorruptData. The riffdb-proto, riffdb-api-mcp, riffdb-mcp-stdio, riffdb-cli,
       riffdb-service and riffdb-api-grpc suites pass; generate-proto --check is current.
-      ./scripts/acceptance --wp WP-999 --base ecc16119c passed allowed paths, fmt, clippy,
+      ./scripts/acceptance --wp WP-999 --base e392afed6 (ecc16119c before the rebase) passed allowed paths, fmt, clippy,
       version topology, requirement coverage, ADR obligations and index, file size, panic
       allowances and helm. Nextest ran 7251 tests; besides zero_downtime_evolution (no tsc),
       three riffdb-proto registry assertions failed (vector count, enum registry, the closed
       health bound now admitting nine components) and check-generated found the stale
-      public-adapter freeze digest of the MCP registry; 9f0f6477c and b90550d3a fix them,
+      public-adapter freeze digest of the MCP registry; 06df6b263 and 1f34e50fd fix them,
       and riffdb-proto then passes in full (238 tests). The handbook check, check-generated and
       check-container-startup stop only at their known TypeScript and release-build steps.
-      The rerun at 2ca07c990 passed every step except the known ones - nextest ran 7251 tests
+      The rerun before the rebase passed every step except the known ones - nextest ran 7251 tests
       with zero_downtime_evolution (no tsc) the only failure, and check-generated, the
       handbook check and check-container-startup stop only at their Node, TypeScript and
       release-build steps.
+      Under ADR-0404 Amendment 2 (main 3880df6c9, AFC-016 restated), rebased onto 3880df6c9,
+      the real-riffdbd tests in tests/replication_archive_restore/recovery_refusal.rs were
+      run first against the unpatched source.
+      an_authorized_recovery_restore_of_another_releases_backup_is_refused_with_a_receipt
+      sends the daemon into recovery with a damaged journal while the live capability table
+      stays readable, restores a newer and an earlier backup with and without an archive, and
+      asserts each answer is the terminal FAILED_CLOSED operation with UNSUPPORTED_FORMAT,
+      both identities and the action, the live target's inode, the backup root (apart from
+      receipts) and the archive unchanged; after a restart a status read of every refused
+      operation finds the same receipt. It was RED with "terminal maintenance receipt
+      missing" at the status read and is GREEN.
+      an_unauthorized_recovery_restore_of_another_releases_backup_is_denied_and_logged_once
+      removes the store, so only the backup could authorize, and sends the operator's
+      credential and a syntactically valid bearer under an unknown key, each for a missing
+      name and twice for each foreign backup, ordinary and archive. Every reply is the
+      missing name's AuthorizationDenied, the data directory and backup root are unchanged
+      (receipts included), and exactly one RDB-LOG-0004 record per backup name carries
+      RDB-FORMAT-0101, unsupported_format, both identities, the action and the fix and no
+      path. It was RED with "operator newer (archive false)" answering an accepted
+      FailedClosed UnsupportedFormat operation instead of AuthorizationDenied, and is GREEN.
+      With only the archive-path denial mapping withheld it is RED again, the operator's
+      missing name answering public StorageUnavailable under an archive restore.
+      cli_archive_restore_in_recovery_mode_reports_the_unsupported_format passes under
+      scripts/check-archive-cli. The unit test
+      an_unauthorized_format_refusal_is_logged_once_per_pair_in_a_bounded_set proves the
+      dedup set and its bound. The whole replication_archive_restore binary passed ten
+      consecutive runs with the ignored CLI tests included, after recovery_port_admitted
+      made the tests wait for the recovery port (an anonymous probe is denied before the
+      port, which could still answer StorageUnavailable under load) and daemon output was
+      matched in any order. The riffdb-server, riffdb-service and riffdb-storage-redb
+      library suites (2680 tests), offline_maintenance_recovery, p1_riffdbd_restart,
+      grpc_end_to_end, the storage-redb maintenance and storage_recovery_matrix suites pass.
+      ./scripts/acceptance --wp WP-999 --base e392afed6 passed allowed paths, fmt, clippy,
+      version topology, requirement coverage, ADR obligations and index, acceptance commits,
+      performance freeze, file size, panic allowances and helm. Nextest ran 7254 tests with
+      zero_downtime_evolution (no tsc) the only failure; check-generated (protobuf and
+      package assets current) stops only at its Node syntax step, and the handbook check
+      and check-container-startup stop only at their TypeScript and release-build steps.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
@@ -40962,7 +41003,13 @@ work_packages:
       extension refused from a decoded identity of another release records the
       unsupported_format class with both identities and the action in its terminal receipt,
       reported by GetOfflineMaintenanceOperation and the CLI (ADR-0404). Earlier identities and
-      corrupt, ambiguous or undecodable markers keep their refusals.
+      corrupt, ambiguous or undecodable markers keep their refusals. In recovery mode a
+      restore or archive restore is authorized first, by the live store's capability table
+      when readable and otherwise by the backup; an authorized refusal gets a durable
+      terminal receipt carrying its admission, and a request no readable authority
+      authorizes gets the missing name's AuthorizationDenied, writes nothing and is logged
+      once per backup name and identity pair (ADR-0404 Amendment 2). AFC-016 is satisfied
+      with Amendment 2 proven by the tests above.
     decisions_taken:
     - Commits 9e659f993 (classification, remedies, refusal rendering, tests), 04d27676f
       (handbook), 7b6338eb1 (store.rs recipe digest re-pin, approved in review), 3cb4345f9
@@ -41021,9 +41068,10 @@ work_packages:
       a remedy, are unchanged.
     - No fixture file was added or changed in the ADR-0401 part; the newer markers are
       constructed in the tests.
-    - ADR-0404 commits 0f83039fc and 2722eec5d (scope edits), b538c6ff0 (refusal through the
-      receipt, service, gRPC and CLI), 014bb6bd0 (fixtures), 752a1d784 (reload format gate),
-      4117e3ea4 (handbook) and e984b5491 (schema registries).
+    - ADR-0404 commits, after the rebase onto 3880df6c9, d41f3ccb2 and af09970a6 (scope
+      edits), 615be23ed (refusal through the receipt, service, gRPC and CLI), 6fe04ff7c
+      (fixtures), 594264117 (reload format gate), c7c319620 (handbook) and 75716dcaa (schema
+      registries).
     - The refusal is recorded where the driver already refused, from
       StorageError::format_refusal, so it precedes any staging or replacement. A refusal
       without a decoded identity keeps artifact_invalid.
@@ -41041,18 +41089,23 @@ work_packages:
     - The reload gate (startup::foreign_format_refusal) runs on every added store under the
       directory locks before read_role_states, and InventoryReloadError::UnsupportedFormat
       carries the startup format failure into the RDB-LOG-0101 event.
-    - ADR-0404 Amendment 1 commits, after the rebase onto 300be6ba8, 59917d8b7 (target fence
-      class and receipt-kind guard), 051494366 (start-path refusal limited to restore),
-      ac62f9df3 (recovery mode), 10a17e5c0 (archive worker and reload alias), 326c12244
-      (boundary tests), 84ec4c953 (handbook) and 0c6ee84bf (durable-format manifest digests).
-    - ADR-0406 commits ecc16119c (scope edit), 9771a764a (the archive component),
-      71bd743b0, f073da7e3 and b90550d3a (fixtures), 9f0f6477c (proto registries),
-      abfcbd29f (boundary test), 1b9d47350 (decode-guard test) and e6cdd568f (handbook).
+    - ADR-0404 Amendment 1 commits, after the rebase onto 3880df6c9, 65556b97f (target fence
+      class and receipt-kind guard), 3df0fa9a3 (start-path refusal limited to restore),
+      be68f80b3 (recovery mode, superseded by Amendment 2), 9cf04fdea (archive worker and
+      reload alias), 0d467f2d4 (boundary tests), c4720a011 (handbook) and 5182a3abb
+      (durable-format manifest digests).
+    - ADR-0406 commits e392afed6 (scope edit), a050a290b (the archive component),
+      71d2744b9, fe833b2eb and 1f34e50fd (fixtures), 06df6b263 (proto registries),
+      576065883 (boundary test), 74711bd0e (decode-guard test), 7a89e61f7 (handbook) and
+      5d5a5cda9 (review N1-N3).
+    - ADR-0404 Amendment 2 commits f44372797 (boundary tests), 1d734caa0 (authorize first),
+      88d4878ca (test helper comment) and 642cce38f (handbook, and review N4).
     - ADR-0406 - HealthComponentKind 9 (archive) is reported only when at least one archive
       is configured. ArchiveWorkersStatus::health reads every collector's watch status on
       each call - absent with none configured, DEGRADED while any records a failure or a
-      configured collector could not start, HEALTHY otherwise, never UNAVAILABLE, no detail;
-      a poisoned lock reports DEGRADED. The replication health executor, the one production
+      configured collector could not start or has ended (its watch sender dropped, as when
+      it panics), HEALTHY otherwise, never UNAVAILABLE, no detail; a poisoned registry lock
+      is recovered with PoisonError::into_inner and reports DEGRADED. The replication health executor, the one production
       uses, attaches it per request, as does the base operational executor; the dead
       any_degraded path that degraded authoritative storage is removed, so ADR-0203
       decision 5 is unchanged. Wire validation and the service DTO refuse an UNAVAILABLE
@@ -41061,14 +41114,33 @@ work_packages:
       in the CLI's readiness diagnostics. The MCP health schema enum gains archive.
     - ADR-0404's accepted text (Amendment 1 decision 1, operational health reports the
       archive degraded) is left unchanged; ADR-0406 records the amendment and makes it true.
-    - Recovery (Am.1 d2) - run_recovery_restore and the archive recovery driver read the
-      backup's own markers (RedbMaintenanceStorage::preflight_backup_format, read-only,
-      checksum-bound to the manifest) before the staged safe point and the live-target
-      authorization. A decoded foreign identity becomes
-      RecoveryOfflineMaintenancePortError::UnsupportedFormat, classified as a retry so
-      recovery stays open; the service answers it as a synthesized Terminal start result
-      with phase FailedClosed and the refusal (with the archive restore for an archive
-      restore). ArtifactUnavailable and StorageUnavailable keep their unavailable mapping.
+    - Recovery (Am.2 d1, d2, superseding Am.1 d2) - authorize_recovery_format authorizes
+      against the live store's capability table when readable before
+      RedbMaintenanceStorage::preflight_backup_format reads the backup's markers. With a
+      live admission a foreign backup is refused with a V1 (ordinary) or V3 (archive)
+      receipt accepted with that admission and advanced to FailedClosed with
+      UnsupportedFormat before anything is staged; the daemon answers it through the new
+      RecoveryAttempt::Refused after release_recovery_restore, so recovery stays open, and
+      fails closed if the receipt is not durable. An authorized retry of the same operation
+      answers the same receipt. Without a live admission (no credential, a denied one, or no
+      readable live store, where only the backup could authorize and a foreign backup
+      authorizes nobody) the answer is StagedAuthorizationFailed, mapped to the public
+      AuthorizationDenied a missing name gets. The receipt-less
+      RecoveryOfflineMaintenancePortError::UnsupportedFormat observation is removed.
+    - Unauthorized refusals are logged as OperationalEvent::RecoveryFormatRefused,
+      RDB-LOG-0004 (storage, error), naming the backup, cause recovery_restore_unauthorized,
+      both identities, the action, the fix and the refusal text, once per backup name and
+      identity pair per process; a static set holds at most 256 pairs and logs nothing
+      more once full. ArchiveFormatRefused shares its attribute builder.
+    - Archive recovery without a live admission maps every failure before the staged
+      authorization (missing binding, archive open, staging, replay, authorization join) to
+      StagedAuthorization, as ordinary recovery's preauthorize_recovery_restore already did,
+      so a missing name is not distinguishable from a foreign or denied one (F-42).
+    - Startup reconciliation accepts a terminal RestoreBackup receipt that recorded
+      UnsupportedFormat with no manifest identity, staged database or stage, whose named
+      backup validate_immutable_backup refuses as another release's; before, any such
+      receipt made every later start fail with IncompatibleFormat, which also affected a
+      restart after an ordinary (online) restore refusal.
     - Archive extension (Am.1 d1) - RedbVerifiedArchiveBackup::open_and_open_archive_cancellable
       returns RedbArchiveOpenError, keeping the decoded DurableFormatPreflightError; the
       worker records the closed UnsupportedFormat collector failure and emits
@@ -41086,12 +41158,16 @@ work_packages:
       refused as create_new_database, as before; only a self-consistent newer backup names
       the newer release.
     - Review D3b is resolved by ADR-0404 and the reload hazard by the reload format gate.
-    - FOR HUMAN REVIEW - the recovery refusal is a synthesized terminal observation with no
-      receipt behind it; a later GetOfflineMaintenanceOperation for that ID does not find it.
-      A V1 or V3 receipt cannot be written there, because each requires an
-      OfflineMaintenanceAdmissionV1 (principal, capability, approval) that only a successful
-      staged authorization produces, and ADR-0404 Amendment 1 decision 2 decides the
-      refusal before any authorization. Recording it durably needs a design decision.
+    - The receipt-less recovery refusal hazard is resolved by ADR-0404 Amendment 2 - an
+      authorized refusal carries its real admission in a durable receipt, and an
+      unauthorized one is the uniform denial.
+    - An operator whose only authority is a foreign backup (the live store gone) sees
+      AuthorizationDenied, and the refusal is visible only in the RDB-LOG-0004 record, and only
+      when operational logging is on. Once 256 distinct pairs are logged a process logs no
+      further unauthorized refusals.
+    - A recovery restore of this release's backup over a readable store whose journal is
+      damaged still fails (InternalDefect or StorageUnavailable); that limitation predates
+      this package, so the authorized test repairs the journal and restarts instead.
     - RDB-LOG-0004 is reused for the archive worker with its own message and attributes.
     - The foreign target fence is proven by the storage-crate test
       native_transfer_refuses_a_foreign_target_fence_before_its_prepared_intent, not at the
