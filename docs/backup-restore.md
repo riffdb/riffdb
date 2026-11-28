@@ -339,9 +339,12 @@ markers do not decode carries no identity and keeps the class
 `artifact_invalid`, as does a foreign marker or fence beside the restore
 target: that is not the backup's identity.
 
-In recovery mode the same restore, ordinary or from an archive, is authorized
-first, by the same authority as any recovery restore (above), before anything
-reads the backup's markers. An authorized request is refused with a durable
+In recovery mode the same restore, ordinary or from an archive, discloses
+nothing about the backup's format until it is authorized by the same authority
+as any recovery restore (above). When the live store is readable, its
+capability table authorizes the request before the backup's markers are read.
+The daemon reads them in any case, to log the refusal (below), but no reply
+reflects them before authorization succeeds. An authorized request is refused with a durable
 terminal receipt carrying its admission: the start response is the terminal
 failed-closed operation with the class and `format_refusal`, the CLI exits 1
 with the same line, a later `GetOfflineMaintenanceOperation` or
@@ -499,7 +502,16 @@ selected archive prefix, reconstructs and validates the private candidate, then
 authenticates the bearer and checks restore policy against that restored state.
 A new recovery attempt persists its exact selection and admission in V3 only
 after those checks pass. Denial before admission leaves no receipt or target
-replacement. Recovery offers no ordinary application operations, backup creation,
+replacement. Without a live authority, every failure before that staged
+authorization is answered with the same `AuthorizationDenied` as an unknown
+backup name: an unknown name, an unreadable or corrupt archive, a transient I/O
+error and a replay failure alike, so the reply never discloses which backups or
+archives exist. With operational logging on, one `RDB-LOG-0308` record
+(`storage`, warn) names the backup, the archive and the masked fault class
+(a closed name such as `artifact_unavailable`, `artifact_invalid`,
+`storage_unavailable`, `validation_failed` or `internal_failure`, never a path) with `outcome`
+`authorization_denied`, at most once per backup, archive and class while the
+process runs. Recovery offers no ordinary application operations, backup creation,
 or receipt polling.
 
 An interrupted restore with an unreadable target uses the same staged checks

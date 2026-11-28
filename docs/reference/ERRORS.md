@@ -139,9 +139,10 @@ survives a restart and every read of the operation reports it:
   `action`, `fix`).
 
 In recovery mode (`ADR-0404` Amendment 2) a restore or archive restore of
-such a backup is authorized before anything reads the backup's markers, by the
-live store's capability table when it is readable and otherwise by the backup
-itself:
+such a backup discloses nothing about its format until it is authorized, by
+the live store's capability table when it is readable (that authorization runs
+before the backup's markers are read) and otherwise by the backup itself. The
+daemon reads the markers in any case, to log an unauthorized refusal:
 
 - Authorized: the request is refused with a durable terminal receipt carrying
   its admission. The start response is the terminal `FAILED_CLOSED` operation

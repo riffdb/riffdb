@@ -73,6 +73,11 @@ missing backup name gets; the refusal is then only in the one `RDB-LOG-0004`
 record naming the backup, both identities, the action and the fix. If a
 recovery restore is denied for a backup you know exists, look for that record
 and restore with an authorized credential or a backup this release wrote.
+A recovery-mode archive restore with no readable live store also answers
+`AuthorizationDenied` for every failure before its staged authorization (an
+unknown name, an unreadable or corrupt archive, a transient I/O error or a
+replay failure); one `RDB-LOG-0308` record names the backup, the archive and
+the fault class. Fix the archive, or restore the backup without it.
 An archive worker over an earlier backup stops extending its archive and
 leaves it unchanged; its one `RDB-LOG-0004` record names the archive, both identities, the action and the fix, and authenticated health reports the `archive` component `degraded`. A follower refuses a replication
 frame that names an earlier release's storage catalog before applying any of
