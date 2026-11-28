@@ -63,6 +63,34 @@ refusal. etcd and PostgreSQL restore tools name the version they cannot read.
    retained and binary identities and the remedy, and MUST NOT report it as an
    integrity, storage or internal failure."
 
+### Amendment 1: archive extension and recovery mode (proposed 2026-11-28)
+
+Decision 4 names archive extension, but extension is the background archive
+worker: it has no operation, receipt or start response to carry the refusal.
+WP-999's review also found that a restore started while the daemon is in
+recovery mode still reports another release's backup as `storage_unavailable`
+or as an authorization failure.
+
+1. **Archive extension.** When an archive worker's backup or archive carries a
+   decoded identity other than the binary's, the worker stops extending that
+   archive and changes nothing in it, operational health reports the archive
+   degraded, and one structured failure event (`RDB-LOG-0004`) carries
+   `RDB-FORMAT-0101` `unsupported_format`, both identities, the action and the
+   fix token. No receipt or proto field is added for it.
+2. **Recovery mode.** A restore or archive restore started in recovery mode
+   reports the refusal exactly as decision 5 does, before authorization of the
+   live target is attempted, and is never retried as unavailable.
+3. **Only the input's identity.** The refusal is reported only for an identity
+   decoded from the backup or archive. A foreign marker or fence on the restore
+   target keeps its existing class.
+4. **Requirement.** The acceptance commit restates `AFC-016`: "An offline
+   restore or archive replay refused for another release's format, in normal
+   or recovery mode, MUST record and report, through the operator API and CLI,
+   the retained and binary identities and the remedy, and MUST NOT report it as
+   an integrity, storage, authorization or internal failure; an archive worker
+   refused for another release's format MUST stop extending, report the archive
+   degraded, and log the same identities and remedy."
+
 ## Options considered
 
 1. **Keep the integrity mapping:** breaks AFC-009 for operators. Rejected.
