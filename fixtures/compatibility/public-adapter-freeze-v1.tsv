@@ -1,7 +1,7 @@
 # riffdb.public-adapter-freeze/v1
 # compatibility=no-domain-advance; classification=internal; adr=ADR-0179; work_package=WP-751
 2ee5a64f3e9d01ef636636227013471d39ee00dc9fe3ace2781a19b6043df8ec	crates/riffdb-api-mcp/fixtures/fixed-tool-conversion-goldens-v1.json
-c0136bb56289d6605fc5049245953996350f5f2b44d68cebf4b15c4b5f158c95	crates/riffdb-api-mcp/fixtures/fixed-tool-registry-v1.json
+461c3f288240a7f8c64561b048da1f868142ea01d9d55d11502d0acdec908bd2	crates/riffdb-api-mcp/fixtures/fixed-tool-registry-v1.json
 bae0a2385cadfbc2810fd759ddd38cdc156fdbff31dd8df25b594563e2504bb0	crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_command_get_outcome.input.schema.json
 a151d4b83678a15454389f928b279489b9097eee9e3dd446e845897d74418345	crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_commit_get.input.schema.json
 83cccc5d8879e4382c68a45af9bdd8063e5b4c53d184a44a6645294792047b04	crates/riffdb-api-mcp/schema/fixed-tool/v1/riffdb_commit_get.result.schema.json
