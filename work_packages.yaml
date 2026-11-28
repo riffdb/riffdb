@@ -40941,6 +40941,14 @@ work_packages:
       decode guard reverted (InvariantViolation, from the encoder) and is GREEN with
       CorruptData. The riffdb-proto, riffdb-api-mcp, riffdb-mcp-stdio, riffdb-cli,
       riffdb-service and riffdb-api-grpc suites pass; generate-proto --check is current.
+      ./scripts/acceptance --wp WP-999 --base ecc16119c passed allowed paths, fmt, clippy,
+      version topology, requirement coverage, ADR obligations and index, file size, panic
+      allowances and helm. Nextest ran 7251 tests; besides zero_downtime_evolution (no tsc),
+      three riffdb-proto registry assertions failed (vector count, enum registry, the closed
+      health bound now admitting nine components) and check-generated found the stale
+      public-adapter freeze digest of the MCP registry; 9f0f6477c and b90550d3a fix them,
+      and riffdb-proto then passes in full (238 tests). The handbook check, check-generated and
+      check-container-startup stop only at their known TypeScript and release-build steps.
     decision: A decoded retained identity with a greater storage epoch, or an equal epoch and
       a greater active writer, is refused with RDB-FORMAT-0101 unsupported_format and action
       use_newer_release, naming both identities, changing nothing and never advising a new
@@ -41034,8 +41042,8 @@ work_packages:
       ac62f9df3 (recovery mode), 10a17e5c0 (archive worker and reload alias), 326c12244
       (boundary tests), 84ec4c953 (handbook) and 0c6ee84bf (durable-format manifest digests).
     - ADR-0406 commits ecc16119c (scope edit), 9771a764a (the archive component),
-      71bd743b0 (fixtures), abfcbd29f (boundary test), 1b9d47350 (decode-guard test) and
-      e6cdd568f (handbook).
+      71bd743b0, f073da7e3 and b90550d3a (fixtures), 9f0f6477c (proto registries),
+      abfcbd29f (boundary test), 1b9d47350 (decode-guard test) and e6cdd568f (handbook).
     - ADR-0406 - HealthComponentKind 9 (archive) is reported only when at least one archive
       is configured. ArchiveWorkersStatus::health reads every collector's watch status on
       each call - absent with none configured, DEGRADED while any records a failure or a
