@@ -7,6 +7,11 @@ use crate::{
 /// Bounded source observation of an exact fence and candidate position.
 /// The storage owner must validate retained receipt ancestry independently.
 /// Decoding or constructing this value never authenticates its remote origin.
+///
+/// Its `source_history` is a set of recorded points and a recorded
+/// minimum-resume epoch, not proven ancestry: no retained step chain is
+/// carried, so no caller may walk it as retained history or derive an epoch
+/// at any point other than its minimum resume and its lineage's.
 #[derive(Clone, Eq, PartialEq)]
 pub struct PrimaryFenceSourceEvidenceV1 {
     fence: StoredPrimaryFenceAdministrationV1,
@@ -35,16 +40,33 @@ impl PrimaryFenceSourceEvidenceV1 {
     ) -> Result<Self, StorageValueError> {
         let decoded = crate::proto_codec::decode_primary_fence_administration(encoded)
             .map_err(|_| StorageValueError::InvalidShape)?;
+        let epoch = decoded.value().lineage().leadership_epoch();
+        drop(decoded);
+        // A peer's record names no minimum-resume epoch: the fence lineage's.
+        Self::from_fence_record_at(encoded, applied, anchor, tail, minimum_resume, epoch)
+    }
+
+    /// [`Self::from_fence_record`] with the minimum-resume epoch a durable
+    /// record carried beside the fence (ADR-0403 decision 9), so evidence
+    /// that [`Self::new`] accepted reads back exactly. The epoch is a
+    /// recorded claim, never above the fence lineage's, not a step chain.
+    pub fn from_fence_record_at(
+        encoded: &[u8],
+        applied: ChangelogHistoryPointV3,
+        anchor: ChangelogHistoryPointV3,
+        tail: ChangelogHistoryPointV3,
+        minimum_resume: ChangelogHistoryPointV3,
+        minimum_resume_epoch: riffdb_types::LeadershipEpochV1,
+    ) -> Result<Self, StorageValueError> {
+        let decoded = crate::proto_codec::decode_primary_fence_administration(encoded)
+            .map_err(|_| StorageValueError::InvalidShape)?;
         let fence = decoded.value().clone();
-        // The record carries no retained step chain, so the reconstructed
-        // history names its lineage epoch at the minimum resume point: this
-        // value is never retained-ancestry evidence (ADR-0403 decision 9).
         let history = ChangelogHistoryStateV3::new(
             fence.lineage(),
             anchor,
             tail,
             minimum_resume,
-            fence.lineage().leadership_epoch(),
+            minimum_resume_epoch,
         )
         .map_err(|_| StorageValueError::IdentityMismatch)?;
         Self::new(fence, applied, history)

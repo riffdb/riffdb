@@ -150,6 +150,42 @@ fn promotion_receipt_codec_preserves_all_selected_evidence_and_ordered_history()
     }
 }
 
+/// Fence evidence over a source that stepped its epoch after its minimum
+/// resume point, built with the public constructor from a validated
+/// history, is written and read back exactly: the receipt carries the
+/// minimum-resume epoch it was given, never a value its decoder refuses.
+// req: CPC-027
+#[test]
+fn a_fence_receipt_over_a_stepped_source_reads_back_exactly() {
+    let (request, follower, unstepped) = fixture(2, 7, 11, 3);
+    let history = unstepped.source_history();
+    let stepped = History::new(
+        history.lineage(),
+        history.anchor(),
+        history.tail(),
+        history.minimum_resume(),
+        LeadershipEpochV1::new(5).unwrap(),
+    )
+    .unwrap();
+    let evidence = Evidence::new(unstepped.fence().clone(), unstepped.applied(), stepped).unwrap();
+    let mut receipt = offline();
+    receipt
+        .record_selection(Selection::new_at_next_epoch(request, follower, evidence).unwrap())
+        .unwrap();
+    let encoded = encode_promotion_receipt(&receipt).unwrap();
+    let decoded = decode_promotion_receipt(&encoded).expect("a written receipt reads back");
+    assert_eq!(decoded, receipt);
+    assert_eq!(
+        decoded
+            .selection()
+            .unwrap()
+            .source_history()
+            .minimum_resume_epoch()
+            .get(),
+        5
+    );
+}
+
 #[test]
 fn promotion_ledger_holds_existing_owner_and_fences_ordinary_maintenance() {
     let dir = tempfile::tempdir().unwrap();

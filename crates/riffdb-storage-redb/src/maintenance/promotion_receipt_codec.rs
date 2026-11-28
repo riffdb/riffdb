@@ -169,21 +169,22 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
         1 if designated => Some(decode_designated_selection(&mut input, request)?),
         1 => {
             let fence_bytes = input.framed_u16(MAX_PROMOTION_RECEIPT_BYTES)?;
-            let evidence = PrimaryFenceSourceEvidenceV1::from_fence_record(
+            let applied = decode_point(&mut input)?;
+            let anchor = decode_point(&mut input)?;
+            let tail = decode_point(&mut input)?;
+            let minimum_resume = decode_point(&mut input)?;
+            // The recorded minimum-resume epoch is restored exactly, so every
+            // evidence the constructor accepts reads back; one above the
+            // fence lineage's is refused by the history constructor.
+            let evidence = PrimaryFenceSourceEvidenceV1::from_fence_record_at(
                 fence_bytes,
-                decode_point(&mut input)?,
-                decode_point(&mut input)?,
-                decode_point(&mut input)?,
-                decode_point(&mut input)?,
+                applied,
+                anchor,
+                tail,
+                minimum_resume,
+                LeadershipEpochV1::new(input.u64()?).ok_or_else(corrupt)?,
             )
             .map_err(value_error)?;
-            // Fence evidence names its lineage epoch at the minimum resume
-            // point; any other recorded epoch is not this receipt.
-            if LeadershipEpochV1::new(input.u64()?).ok_or_else(corrupt)?
-                != evidence.source_history().minimum_resume_epoch()
-            {
-                return Err(corrupt());
-            }
             let lineage = Lineage::new_with_catalog(
                 DatabaseId::from_bytes(input.array()?).map_err(|_| corrupt())?,
                 input.u64()?,
