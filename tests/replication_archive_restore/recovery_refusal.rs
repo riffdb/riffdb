@@ -12,8 +12,9 @@ use super::format_refusal::{
 use super::poll_until_terminal;
 use super::support::{Fixture, STARTUP_TIMEOUT, stop};
 use riffdb_client_rust::{
-    AttemptBudget, BackupNameV1, BearerCredential, CallMetadata, ClientError, CreateOfflineBackup,
-    OfflineMaintenanceOperationId, OfflineMaintenanceReplacementConfirmation, RestoreOfflineBackup,
+    ArchiveNameV1, ArchiveRestoreStopV1, AttemptBudget, BackupNameV1, BearerCredential,
+    CallMetadata, ClientError, CreateOfflineBackup, OfflineMaintenanceOperationId,
+    OfflineMaintenanceReplacementConfirmation, RestoreArchivedBackup, RestoreOfflineBackup,
     RiffDbClient, generate_offline_maintenance_operation_id, v1,
 };
 use riffdb_storage_api::DurableFormatIdentity;
@@ -261,6 +262,9 @@ async fn a_daemon_restarts_over_a_normal_mode_format_refusal_receipt() {
     stop(&mut process);
 }
 
+/// More than the 256 keys the old per-name trace set held.
+const JUNK_ARCHIVE_REQUESTS: usize = 300;
+
 /// Waits until the recovery port itself answers. An anonymous probe is denied
 /// before it reaches the port, which may still be unavailable; a syntactically
 /// valid bearer for a missing name reaches it and is denied uniformly.
@@ -347,6 +351,32 @@ async fn an_unauthorized_recovery_restore_of_another_releases_backup_is_denied_a
     let backups = root.join("primary-backups");
     let (data_before, backups_before) = (everything(&data), everything(&backups));
     let unknown = unknown_bearer();
+    // More distinct caller-chosen names than any bound: none can silence the
+    // trace of a genuine fault on a configured archive (below).
+    for index in 0..JUNK_ARCHIVE_REQUESTS {
+        let restore = RestoreArchivedBackup::new(
+            generate_offline_maintenance_operation_id().unwrap(),
+            BackupNameV1::new(format!("junk-{index}")).unwrap(),
+            ArchiveNameV1::new(format!("junk-{index}")).unwrap(),
+            ArchiveRestoreStopV1::LastArchived,
+            OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget,
+        );
+        let answer = recovery_answer(&fixture, async |client: &mut RiffDbClient| {
+            client
+                .restore_archived_backup_with_retry(
+                    &restore,
+                    AttemptBudget::new(1).unwrap(),
+                    &unknown,
+                )
+                .await
+                .map(|response| (response.disposition, response.operation))
+        })
+        .await;
+        assert!(
+            kind(&answer).contains("AuthorizationDenied"),
+            "junk-{index}: {answer:?}"
+        );
+    }
     for (who, metadata) in [("operator", &admin), ("unknown", &unknown)] {
         for archive in [false, true] {
             let (_, missing) = restore(&fixture, "absent", archive, metadata).await;
@@ -428,8 +458,17 @@ async fn an_unauthorized_recovery_restore_of_another_releases_backup_is_denied_a
             case.name
         );
     }
+    // The junk names share one unconfigured bucket: one record in all.
+    let unconfigured = seen
+        .iter()
+        .filter(|line| line.contains("RDB-LOG-0308") && line.contains(r#""configured":false"#))
+        .count();
+    assert_eq!(
+        unconfigured, 1,
+        "one record for every unconfigured archive name"
+    );
     // Every fault an archive restore met before its staged authorization was
-    // answered with the denial, and is traced once per backup, archive and
+    // answered with the denial, and is traced once per configured archive and
     // fault class: the missing name and the unreadable archive.
     for backup in ["absent", "baseline"] {
         let records: Vec<&String> = seen
@@ -442,6 +481,7 @@ async fn an_unauthorized_recovery_restore_of_another_releases_backup_is_denied_a
         let record = records[0];
         for field in [
             r#""archive":"daily""#,
+            r#""configured":true"#,
             r#""outcome":"authorization_denied""#,
             r#""fault":""#,
         ] {
