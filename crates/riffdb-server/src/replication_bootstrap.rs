@@ -1,5 +1,7 @@
 //! Bootstrap, recovery and continuous projection replay under follower custody.
 //! These owners never grant source writers or publish partially rebuilt state.
+#[path = "replication_acknowledgement_turns.rs"]
+mod acknowledgement_turns;
 #[path = "replication_projection_tail.rs"]
 mod projection_tail;
 #[path = "replication_bootstrap_receiver.rs"]

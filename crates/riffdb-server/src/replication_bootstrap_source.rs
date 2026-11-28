@@ -26,6 +26,19 @@ pub struct BootstrapSourceJobs {
     capacity: Arc<Semaphore>,
     coordinator: Option<riffdb_commit::ControlPlaneExecutor>,
     ack_notifier: watch::Sender<u64>,
+    /// Coalesced acknowledgement turns (ADR-0296 Amendment 1 decision 1).
+    turns: Arc<AcknowledgementTurns>,
+}
+
+type AcknowledgementTurns = super::acknowledgement_turns::AcknowledgementTurns<
+    HoldId,
+    riffdb_storage_api::ReplicationFollowerAcknowledgementV3,
+>;
+
+fn acknowledgement_turns() -> Arc<AcknowledgementTurns> {
+    Arc::new(AcknowledgementTurns::new(
+        usize::try_from(riffdb_storage_api::MAX_REPLICATION_SOURCE_HOLDS_V1).unwrap_or(usize::MAX),
+    ))
 }
 
 #[derive(Clone)]
@@ -44,6 +57,7 @@ impl BootstrapSourceJobs {
             capacity: Arc::new(Semaphore::new(MAX_JOBS)),
             coordinator: None,
             ack_notifier,
+            turns: acknowledgement_turns(),
         }
     }
 
@@ -56,6 +70,7 @@ impl BootstrapSourceJobs {
             capacity: Arc::new(Semaphore::new(MAX_JOBS)),
             coordinator: None,
             ack_notifier,
+            turns: acknowledgement_turns(),
         }
     }
 
@@ -166,15 +181,25 @@ impl BootstrapSourceJobs {
             return Ok(());
         }
         if let Some(coordinator) = &self.coordinator {
+            // An acknowledgement arriving while this follower's turn is in
+            // flight coalesces into the next turn instead of being refused.
             let result = self
-                .acknowledge_follower_ordered(
+                .turns
+                .acknowledge(
+                    id,
                     riffdb_storage_api::ReplicationFollowerAcknowledgementV3::new(
                         id,
                         lineage,
                         acknowledged,
                     ),
-                    coordinator.clone(),
-                    source,
+                    Instant::now() + LIFETIME,
+                    |request| {
+                        self.acknowledge_follower_ordered(
+                            request,
+                            coordinator.clone(),
+                            source.clone(),
+                        )
+                    },
                 )
                 .await;
             if result.is_ok() {
