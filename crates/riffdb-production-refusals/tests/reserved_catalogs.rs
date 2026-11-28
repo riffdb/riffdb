@@ -62,8 +62,9 @@ fn point(sequence: u64) -> ChangelogHistoryPointV3 {
 /// A canonical, checksummed stored history root naming `catalog`.
 fn stored_history(catalog: [u8; 32]) -> Vec<u8> {
     let v3 = lineage(AuthoritativeStateCatalogV3.digest()).expect("catalog V3 lineage");
-    let state = ChangelogHistoryStateV3::new_unstepped_for_test(v3, point(1), point(3), point(2))
-        .expect("roots");
+    let state =
+        ChangelogHistoryStateV3::new(v3, point(1), point(3), point(2), v3.leadership_epoch())
+            .expect("roots");
     let encoded = encode_changelog_history_state_v3(state).expect("encode");
     let mut wire: StoredChangelogHistoryStateV3 =
         riffdb_proto::durable::decode_readable_message(encoded.as_bytes()).expect("wire");

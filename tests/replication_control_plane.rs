@@ -606,7 +606,9 @@ fn plane_started(process: &ChildProcessController, deadline: Instant) -> bool {
             Ok(line) if line.starts_with(&format!("{OBSERVED}\tstarted")) => return true,
             Ok(line) if line.starts_with("riffdbd-test-failure-v1") => failure = Some(line),
             Ok(_) | Err(ChildProcessError::UnexpectedReadiness) => {}
-            Err(error) => panic!("waiting for the plane: {error:?}; the daemon reported {failure:?}"),
+            Err(error) => {
+                panic!("waiting for the plane: {error:?}; the daemon reported {failure:?}")
+            }
         }
     }
 }
