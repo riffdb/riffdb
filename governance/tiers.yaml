@@ -132,7 +132,8 @@ checks:           # path-triggered checks; `run` entries are executed in order; 
       fixtures/adapters/**, scripts/downstream-adapter-check]
     run: [./scripts/downstream-adapter-check --self-test, ./scripts/downstream-adapter-check]
   - when: [crates/**]
-    run: [./scripts/check-file-size-guard, ./scripts/check-panic-allowances]
+    run: [./scripts/check-file-size-guard, ./scripts/check-panic-allowances,
+      ./scripts/check-production-prints --self-test, ./scripts/check-production-prints]
   - when: [release/container/**, release/kubernetes/**, release/helm/**, docs/operations/**]
     run: [./scripts/check-container-startup, ./scripts/check-helm-render]
 always:
