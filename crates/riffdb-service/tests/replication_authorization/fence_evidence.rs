@@ -56,7 +56,9 @@ pub(super) fn evidence(seed: u8) -> Evidence {
         point(4, 2),
     )
     .unwrap();
-    let history = History::new(fence.lineage(), point(1, 0), point(5, 3), point(1, 0)).unwrap();
+    let history =
+        History::new_unstepped_for_test(fence.lineage(), point(1, 0), point(5, 3), point(1, 0))
+            .unwrap();
     Evidence::new(fence, point(3, 1), history).unwrap()
 }
 pub(super) fn selection(evidence: &Evidence) -> Request {

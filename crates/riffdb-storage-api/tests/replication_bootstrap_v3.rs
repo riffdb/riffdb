@@ -19,7 +19,7 @@ fn fence() -> ReplicationBootstrapFenceV3 {
     );
     ReplicationBootstrapFenceV3::new(
         ReplicationSourceHoldIdV1::new([0x18; 16]).unwrap(),
-        ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
+        ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point).unwrap(),
     )
 }
 fn namespaces() -> impl Iterator<Item = AuthoritativeNamespaceV1> {
@@ -434,7 +434,7 @@ fn frozen_catalog_v3_bootstrap_receipt_and_pages_carry_the_source_namespaces() {
     let point = v1.history().tail();
     let v3 = ReplicationBootstrapFenceV3::new(
         v1.hold_id(),
-        ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
+        ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point).unwrap(),
     );
     let expected: Vec<AuthoritativeNamespaceV3> = AuthoritativeStateCatalogV3
         .namespaces()

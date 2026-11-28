@@ -376,8 +376,13 @@ fn synthetic_control(
         fence,
         // A switchover applies through the fence: zero RPO.
         point(10, head_admin)?,
-        ChangelogHistoryStateV3::new(source, anchor, point(10, head_admin)?, anchor)
-            .map_err(|_| invalid())?,
+        ChangelogHistoryStateV3::new_unstepped_for_test(
+            source,
+            anchor,
+            point(10, head_admin)?,
+            anchor,
+        )
+        .map_err(|_| invalid())?,
     )
     .map_err(|_| invalid())?;
     let request = ReplicationPromotionRequestV1::new_with_mode(

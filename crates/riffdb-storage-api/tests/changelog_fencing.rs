@@ -189,9 +189,10 @@ fn original_catalog_history_cannot_admit_or_certify_primary_fence_receipts() {
         row.prior_history_hash,
         row.predecessor_frontier,
     );
-    let before = History::new(lineage, predecessor, predecessor, predecessor).unwrap();
+    let before =
+        History::new_unstepped_for_test(lineage, predecessor, predecessor, predecessor).unwrap();
     assert!(before.advance(&fence()).is_err());
-    let fabricated = History::new(
+    let fabricated = History::new_unstepped_for_test(
         lineage,
         predecessor,
         Point::from_receipt(&fence()).unwrap(),

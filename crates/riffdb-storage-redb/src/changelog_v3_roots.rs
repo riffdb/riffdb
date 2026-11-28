@@ -332,6 +332,7 @@ pub(crate) fn validate_retained_rows(
         history.anchor(),
         history.minimum_resume(),
         history.minimum_resume(),
+        history.minimum_resume_epoch(),
     )
     .map_err(|_| corrupt())?;
     let mut first = true;
@@ -618,13 +619,11 @@ pub(crate) fn validate_source_holds(
                 continue;
             }
         }
-        ChangelogHistoryStateV3::new(
-            history.lineage(),
-            history.minimum_resume(),
-            history.tail(),
-            hold.fence(),
-        )
-        .map_err(|_| corrupt())?;
+        if !history.minimum_resume().precedes_or_equals(hold.fence())
+            || !hold.fence().precedes_or_equals(history.tail())
+        {
+            return Err(corrupt());
+        }
         let receipt = receipts
             .receipt(hold.fence().sequence(), None)?
             .ok_or_else(corrupt)?;

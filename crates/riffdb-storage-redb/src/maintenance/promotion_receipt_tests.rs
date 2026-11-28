@@ -80,7 +80,8 @@ fn fixture(
     let evidence = Evidence::new(
         fence,
         point(8, applied, 4),
-        History::new(lineage, anchor, point(10, source_head, 6), anchor).unwrap(),
+        History::new_unstepped_for_test(lineage, anchor, point(10, source_head, 6), anchor)
+            .unwrap(),
     )
     .unwrap();
     let request = Request::new(
@@ -325,7 +326,7 @@ fn designated_receipt(reports: usize) -> Receipt {
         LeadershipEpochV1::new(9).unwrap(),
         ReplicationSourceHoldIdV1::new([2; 16]).unwrap(),
         reports,
-        History::new(lineage, anchor, tail, anchor).unwrap(),
+        History::new_unstepped_for_test(lineage, anchor, tail, anchor).unwrap(),
     )
     .unwrap();
     let request = Request::for_designation(

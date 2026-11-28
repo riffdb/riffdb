@@ -150,7 +150,7 @@ fn a_resumed_bootstrap_accepts_a_manifest_stepped_above_its_request_epoch() {
     )
     .unwrap();
     let stepped = manifest.with_history_for_test(
-        riffdb_storage_api::ChangelogHistoryStateV3::new(
+        riffdb_storage_api::ChangelogHistoryStateV3::new_unstepped_for_test(
             stepped_lineage,
             history.anchor(),
             history.tail(),

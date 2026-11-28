@@ -393,15 +393,15 @@ fn follower_audit_successor_preserves_every_preexisting_schema_identity() {
         ),
         (
             "riffdb.storage.v1.StoredChangelogHistoryStateV3",
-            "11c4472baec1ada4897291ee4ebc86dd8ae8f4b3c878cd71d9bafb0c3b208098",
+            "114b67185811940cca5a9c45d2a38f9bd6aecaccc69f1878b3ec770a74c2b74e",
         ),
         (
             "riffdb.storage.v1.StoredReplicationFollowerStateV3",
-            "5aa878947408110dc323a3d8805604a07e64eaaf39fe1f554f2654825ce67dde",
+            "faadceb7a7f1475e0059eb100ad72a82e4cd23b16038e33dfe5c5d6a3d25a5ba",
         ),
         (
             "riffdb.storage.v1.StoredReplicationSourceHoldV1",
-            "742a2966ddf730bc5ac371c3881a321d362000c1d8ff1c11162bc6dc65ac61cc",
+            "9947e7fc63222316a0880d6be34c1d01914e90f72ae9aee91352777dc83e96d5",
         ),
         (
             "riffdb.storage.v1.StoredCommandCapsuleV7",
@@ -413,7 +413,7 @@ fn follower_audit_successor_preserves_every_preexisting_schema_identity() {
         ),
         (
             "riffdb.storage.v1.StoredReplicationSourceHoldV2",
-            "be8a329f7233292ae16e605e6a8d2b547ba19b848b878a2161cde5878f95155e",
+            "703c7a2643215c3bc5704d44ced5550b101cf1121a67cebfaff463fe1fe94712",
         ),
         (
             "riffdb.storage.v1.CapabilityRecordV1",

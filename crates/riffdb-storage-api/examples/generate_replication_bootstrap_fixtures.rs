@@ -58,7 +58,7 @@ fn write_vectors(
         [0x25; 32],
         DualFrontier::INITIAL,
     );
-    let history = ChangelogHistoryStateV3::new(lineage, point, point, point)?;
+    let history = ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point)?;
     let fence = ReplicationBootstrapFenceV3::new(
         ReplicationSourceHoldIdV1::new([0x18; 16]).ok_or("hold")?,
         history,

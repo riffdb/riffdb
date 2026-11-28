@@ -281,7 +281,8 @@ pub(crate) fn stage_empty_v3<'engine>(
 
     let point = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(value_error)?;
     let history =
-        ChangelogHistoryStateV3::new(lineage, point, point, point).map_err(value_error)?;
+        ChangelogHistoryStateV3::new(lineage, point, point, point, lineage.leadership_epoch())
+            .map_err(value_error)?;
     let (_, physical_next) = ChangelogTransactionAllocator::initial()
         .allocate_one()
         .map_err(value_error)?;

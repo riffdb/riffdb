@@ -319,9 +319,14 @@ fn promotion_attempt(
             Some(fence.administration_sequence()),
         ),
     );
-    let source =
-        ChangelogHistoryStateV3::new(lineage, history.anchor(), fenced, history.minimum_resume())
-            .map_err(|_| invalid())?;
+    let source = ChangelogHistoryStateV3::new(
+        lineage,
+        history.anchor(),
+        fenced,
+        history.minimum_resume(),
+        history.minimum_resume_epoch(),
+    )
+    .map_err(|_| invalid())?;
     let request = ReplicationPromotionRequestV1::new(
         ReplicationPromotionOperationId::from_bytes(uuid(0x56)).map_err(|_| invalid())?,
         fence.operation_id(),

@@ -499,7 +499,7 @@ riffdb_types::inspect_owned_capacity_struct_v1!(
 );
 riffdb_types::inspect_owned_capacity_struct_v1!(wire::StoredChangelogHistoryStateV3 {
     owned: [database_id, catalog_digest, anchor, tail, minimum_resume],
-    inline: [history_incarnation, leadership_epoch]
+    inline: [history_incarnation, leadership_epoch, minimum_resume_epoch]
 });
 riffdb_types::inspect_owned_capacity_struct_v1!(wire::ProjectionSourceDualFrontierV1 {
     owned: [],

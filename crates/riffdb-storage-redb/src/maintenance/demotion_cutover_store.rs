@@ -576,8 +576,15 @@ impl SwitchoverAnchor {
         &self,
         new_lineage: ChangelogLineageV3,
     ) -> Result<ChangelogHistoryStateV3, StorageError> {
-        ChangelogHistoryStateV3::new(new_lineage, self.point, self.point, self.point)
-            .map_err(|_| corrupt())
+        // The demotion anchor is a boundary at the new lineage's epoch.
+        ChangelogHistoryStateV3::new(
+            new_lineage,
+            self.point,
+            self.point,
+            self.point,
+            new_lineage.leadership_epoch(),
+        )
+        .map_err(|_| corrupt())
     }
 
     /// The encoded administration allocator as it stood at the handoff point.

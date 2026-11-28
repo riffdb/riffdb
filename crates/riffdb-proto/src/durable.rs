@@ -1873,7 +1873,7 @@ const CHANGELOG_HISTORY_STATE_V3_RECORD_SCHEMA: RecordSchema<'static> = RecordSc
     SchemaHash::from_bytes(*include_bytes!(
         "../fixtures/durable-changelog-history-state-v3-schema-hash.bin"
     )),
-    281,
+    292,
     u32::from_be_bytes({
         let bounds =
             *include_bytes!("../fixtures/durable-changelog-history-state-v3-record-bound.bin");

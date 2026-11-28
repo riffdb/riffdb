@@ -128,13 +128,27 @@ pub(super) fn stage(
     if end <= first || end - first > MAX_RECLAIMED_RECEIPTS {
         return Err(storage_error(StorageErrorKind::InvariantViolation));
     }
-    let retained = History::new(
-        successor.lineage(),
-        successor.anchor(),
-        successor.tail(),
-        floor,
-    )
-    .map_err(value_error)?;
+    // The boundary epoch at the new floor (ADR-0403 decision 9), from the
+    // removed receipts and the floor's own, read from the validated root.
+    let epoch = {
+        use crate::source_validation_read::ReceiptRead as _;
+        let prior = validated.open_table(HISTORY).map_err(table_error)?;
+        let mut reclaimed = crate::store::ReclaimedEpoch::new(predecessor);
+        let read = |sequence: u64| {
+            let sequence = riffdb_storage_api::ChangelogTransactionSequence::new(sequence)
+                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+            prior
+                .receipt(sequence, None)?
+                .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))
+        };
+        for sequence in first..end {
+            reclaimed.observe(&*read(sequence)?)?;
+        }
+        reclaimed.at_floor(&*read(end)?)?
+    };
+    let retained = successor
+        .with_minimum_resume(floor, epoch)
+        .map_err(value_error)?;
     let encoded = encode_changelog_history_state_v3(retained).map_err(crate::error::codec_error)?;
     {
         let prior = validated.open_table(HISTORY).map_err(table_error)?;

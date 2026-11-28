@@ -145,8 +145,13 @@ fn checked_record(
         point(3, Some(1), Some(1)),
     )
     .unwrap();
-    let history =
-        ChangelogHistoryStateV3::new(lineage, anchor, point(4, Some(1), Some(2)), anchor).unwrap();
+    let history = ChangelogHistoryStateV3::new_unstepped_for_test(
+        lineage,
+        anchor,
+        point(4, Some(1), Some(2)),
+        anchor,
+    )
+    .unwrap();
     let choice = ReplicationPromotionSelectionV1::new_at_next_epoch(
         request,
         ReplicationFollowerStateV3::attached(

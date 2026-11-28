@@ -205,6 +205,7 @@ impl ContinuedProbe {
                         self.history.anchor(),
                         self.covered,
                         self.history.minimum_resume(),
+                        self.history.minimum_resume_epoch(),
                     )
                     .map_err(value_error)?;
                     // The canonical bytes counted by this observation are also the

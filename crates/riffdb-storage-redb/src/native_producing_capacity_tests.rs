@@ -34,7 +34,7 @@ fn producing_maintenance_capacity_is_typed_refusal_not_corrupt_durable_data() {
         ),
         locator,
         applied_through: CommitSequence::new(3).unwrap(),
-        captured_source: ChangelogHistoryStateV3::new(
+        captured_source: ChangelogHistoryStateV3::new_unstepped_for_test(
             ChangelogLineageV3::new_frozen_catalog_v1(database, 1, LeadershipEpochV1::initial())
                 .unwrap(),
             point(1),

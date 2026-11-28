@@ -36,7 +36,8 @@ fn coalesced_frames_preserve_receipts_checksum_chain_and_exact_resume() {
 
 fn application_snapshot(transitions: &[u64], value_bytes: usize) -> Snapshot {
     let mut history =
-        ChangelogHistoryStateV3::new(lineage(), anchor(), anchor(), anchor()).unwrap();
+        ChangelogHistoryStateV3::new_unstepped_for_test(lineage(), anchor(), anchor(), anchor())
+            .unwrap();
     let mut rows = Vec::new();
     let value = vec![0x51; value_bytes];
     for &count in transitions {
@@ -161,8 +162,13 @@ fn coalesced_lookahead_does_not_bypass_a_pruned_replacement_pin() {
     let mut stream = ChangelogFrameCursorV3::open(&source, handshake(anchor())).unwrap();
     let first = stream.next_coalesced_frame().unwrap().unwrap();
     let pruned = ChangelogHistoryPointV3::from_receipt(&source.rows[1]).unwrap();
-    source.history =
-        ChangelogHistoryStateV3::new(lineage(), anchor(), source.history.tail(), pruned).unwrap();
+    source.history = ChangelogHistoryStateV3::new_unstepped_for_test(
+        lineage(),
+        anchor(),
+        source.history.tail(),
+        pruned,
+    )
+    .unwrap();
     assert_eq!(
         stream.advance_snapshot(&source),
         Err(ReplicationStreamErrorV3::HistoryPruned)

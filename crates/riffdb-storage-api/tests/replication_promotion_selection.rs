@@ -70,7 +70,8 @@ fn fixture(
     let evidence = Evidence::new(
         fence,
         point(8, applied, 4),
-        History::new(lineage, anchor, point(10, source_head, 6), anchor).unwrap(),
+        History::new_unstepped_for_test(lineage, anchor, point(10, source_head, 6), anchor)
+            .unwrap(),
     )
     .unwrap();
     let request = Request::new(

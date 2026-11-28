@@ -355,7 +355,9 @@ impl PreparedRestoreAnchor {
         drop(fact);
         let point = ChangelogHistoryPointV3::from_receipt(&receipt).map_err(|_| corrupt())?;
         let successor =
-            ChangelogHistoryStateV3::new(lineage, point, point, point).map_err(|_| corrupt())?;
+            // A restore anchor is a boundary at its own epoch.
+            ChangelogHistoryStateV3::new(lineage, point, point, point, lineage.leadership_epoch())
+                .map_err(|_| corrupt())?;
         Ok(Self {
             predecessor,
             successor,

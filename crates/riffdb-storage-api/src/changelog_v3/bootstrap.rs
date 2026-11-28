@@ -363,7 +363,7 @@ mod projection_source_catalog_tests {
         );
         ReplicationBootstrapFenceV3::new(
             ReplicationSourceHoldIdV1::new([0x18; 16]).unwrap(),
-            ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
+            ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point).unwrap(),
         )
     }
 

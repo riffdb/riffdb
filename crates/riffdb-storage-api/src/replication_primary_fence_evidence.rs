@@ -36,8 +36,17 @@ impl PrimaryFenceSourceEvidenceV1 {
         let decoded = crate::proto_codec::decode_primary_fence_administration(encoded)
             .map_err(|_| StorageValueError::InvalidShape)?;
         let fence = decoded.value().clone();
-        let history = ChangelogHistoryStateV3::new(fence.lineage(), anchor, tail, minimum_resume)
-            .map_err(|_| StorageValueError::IdentityMismatch)?;
+        // The record carries no retained step chain, so the reconstructed
+        // history names its lineage epoch at the minimum resume point: this
+        // value is never retained-ancestry evidence (ADR-0403 decision 9).
+        let history = ChangelogHistoryStateV3::new(
+            fence.lineage(),
+            anchor,
+            tail,
+            minimum_resume,
+            fence.lineage().leadership_epoch(),
+        )
+        .map_err(|_| StorageValueError::IdentityMismatch)?;
         Self::new(fence, applied, history)
     }
 

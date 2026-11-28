@@ -149,7 +149,7 @@ fn check_in_lineage(
     let receipts = pin
         .open_table(crate::changelog_v3_activation::HISTORY)
         .unwrap();
-    let history = History::new(
+    let history = History::new_unstepped_for_test(
         history_lineage,
         point(1, 0, 0),
         point(20, 12, 8),
@@ -565,7 +565,7 @@ fn retired_tombstone_retains_audit_links_without_pinning_old_physical_receipts()
             );
         }
     }
-    let pruned = History::new(
+    let pruned = History::new_unstepped_for_test(
         history.lineage(),
         history.anchor(),
         history.tail(),
@@ -733,8 +733,13 @@ fn maximum_registration_census_fits_closed_continuation_bookkeeping() {
     let holds = read
         .open_table(crate::changelog_v3_activation::SOURCE_HOLDS)
         .unwrap();
-    let history =
-        History::new(lineage(), point(1, 0, 0), point(20, 12, 8), point(1, 0, 0)).unwrap();
+    let history = History::new_unstepped_for_test(
+        lineage(),
+        point(1, 0, 0),
+        point(20, 12, 8),
+        point(1, 0, 0),
+    )
+    .unwrap();
     let validation = super::RegistrationLinksValidation::new(&holds, history).unwrap();
     // The boxed census has no heap-bearing children; count its entire owned
     // allocation and the continuation object itself.

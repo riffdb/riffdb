@@ -87,7 +87,7 @@ fn pending_at_administration(administration: u64) -> Receipt {
     let evidence = Evidence::new(
         original.fence().clone(),
         applied,
-        History::new(
+        History::new_unstepped_for_test(
             lineage,
             point(1, 0, 0),
             point(12, 11, administration),

@@ -62,7 +62,7 @@ fn pending_v3() -> Receipt {
     let evidence = Evidence3::new(
         fence,
         point(8, 3, 4),
-        History::new(lineage, anchor, point(10, 11, 6), anchor).unwrap(),
+        History::new_unstepped_for_test(lineage, anchor, point(10, 11, 6), anchor).unwrap(),
     )
     .unwrap();
     let request = Request::new(

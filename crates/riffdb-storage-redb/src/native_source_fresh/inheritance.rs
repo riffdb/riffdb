@@ -725,7 +725,7 @@ mod tests {
             [7; 32],
             DualFrontier::new(CommitSequence::new(2), AdministrationSequence::new(1)),
         );
-        ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap()
+        ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point).unwrap()
     }
 
     fn backup(checksum: u8, frontier: Option<u64>) -> RestoreSelectionIdentityV1 {

@@ -107,13 +107,12 @@ impl SourceReclamationProof {
         {
             return Err(JournalCodecError::InvalidValue);
         }
-        let retained = History::new(
-            predecessor.lineage(),
-            predecessor.anchor(),
-            predecessor.tail(),
-            self.retained.minimum_resume(),
-        )
-        .map_err(|_| JournalCodecError::InvalidValue)?;
+        let retained = predecessor
+            .with_minimum_resume(
+                self.retained.minimum_resume(),
+                self.retained.minimum_resume_epoch(),
+            )
+            .map_err(|_| JournalCodecError::InvalidValue)?;
         Self::new(predecessor, retained, self.removed.to_vec())
     }
 
@@ -388,7 +387,7 @@ mod tests {
             &AuthoritativeTransactionV3::decode(&bytes(first + 1)).unwrap(),
         )
         .unwrap();
-        let retained = History::new(
+        let retained = History::new_unstepped_for_test(
             predecessor.lineage(),
             predecessor.anchor(),
             predecessor.tail(),
@@ -492,7 +491,7 @@ mod tests {
         let mut oversized = row.clone();
         oversized.canonical_bytes += 1;
         assert!(SourceReclamationProof::new(predecessor, retained, vec![oversized]).is_err());
-        let two = History::new(
+        let two = History::new_unstepped_for_test(
             predecessor.lineage(),
             predecessor.anchor(),
             predecessor.tail(),

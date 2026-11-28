@@ -385,8 +385,13 @@ fn fence_replay_refuses_pruned_original_receipt_even_with_valid_remaining_chain(
             .remove(sequence.to_be_bytes().as_slice())
             .unwrap();
     }
-    let pruned =
-        History::new(history.lineage(), history.anchor(), history.tail(), minimum).unwrap();
+    let pruned = History::new_unstepped_for_test(
+        history.lineage(),
+        history.anchor(),
+        history.tail(),
+        minimum,
+    )
+    .unwrap();
     write
         .open_table(META)
         .unwrap()

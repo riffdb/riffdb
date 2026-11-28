@@ -243,6 +243,7 @@ pub(super) fn history_to_wire(
         anchor: Some(encode_position(history.anchor())),
         tail: Some(encode_position(history.tail())),
         minimum_resume: Some(encode_position(history.minimum_resume())),
+        minimum_resume_epoch: history.minimum_resume_epoch().get(),
     }
 }
 
@@ -267,6 +268,9 @@ pub(super) fn history_from_wire(
         decode_position(require(v.anchor)?)?,
         decode_position(require(v.tail)?)?,
         decode_position(require(v.minimum_resume)?)?,
+        // Absent (0) is refused: every history names the epoch its retained
+        // step chain starts from (ADR-0403 decision 9).
+        LeadershipEpochV1::new(v.minimum_resume_epoch).ok_or_else(DurableCodecError::corrupt)?,
     )
     .map_err(|_| DurableCodecError::corrupt())
 }

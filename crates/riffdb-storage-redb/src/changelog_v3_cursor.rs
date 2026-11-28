@@ -662,13 +662,12 @@ impl ChangelogSuffix {
         {
             return Err(corrupt());
         }
-        let successor = ChangelogHistoryStateV3::new(
-            history.lineage(),
-            history.anchor(),
-            history.tail(),
-            proof.retained().minimum_resume(),
-        )
-        .map_err(value_error)?;
+        let successor = history
+            .with_minimum_resume(
+                proof.retained().minimum_resume(),
+                proof.retained().minimum_resume_epoch(),
+            )
+            .map_err(value_error)?;
         let head = self.head.as_ref().ok_or_else(corrupt)?;
         if head.source.attribution != ChangelogAttributionV3::HistoryReclamation {
             return Err(corrupt());
@@ -1397,6 +1396,7 @@ impl ReceiptCursor {
             self.history.anchor(),
             self.current,
             self.history.minimum_resume(),
+            self.history.minimum_resume_epoch(),
         )
         .map_err(value_error)?;
         let after = before
@@ -1442,6 +1442,7 @@ impl ReceiptCursor {
             self.history.anchor(),
             self.current,
             self.history.minimum_resume(),
+            self.history.minimum_resume_epoch(),
         )
         .map_err(value_error)?;
         let after = if let Some(point) = verified_point {
@@ -1461,6 +1462,7 @@ impl ReceiptCursor {
                 before.anchor(),
                 point,
                 before.minimum_resume(),
+                before.minimum_resume_epoch(),
             )
             .map_err(value_error)?
             .tail()

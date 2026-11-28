@@ -29,7 +29,8 @@ fn history(catalog: [u8; 32]) -> ChangelogHistoryStateV3 {
         [9; 32],
         DualFrontier::new(CommitSequence::new(11), Admin::new(4)),
     );
-    ChangelogHistoryStateV3::new(lineage(catalog, 2, 7), anchor, tail, anchor).unwrap()
+    ChangelogHistoryStateV3::new_unstepped_for_test(lineage(catalog, 2, 7), anchor, tail, anchor)
+        .unwrap()
 }
 fn raw<const MAX: usize>(bytes: Vec<u8>) -> NativeTransitionEnvelopeBytesV1<MAX> {
     NativeTransitionEnvelopeBytesV1::new(bytes.into_boxed_slice()).unwrap()

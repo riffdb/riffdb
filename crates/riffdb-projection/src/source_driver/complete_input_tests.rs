@@ -87,7 +87,7 @@ fn history(application: Option<CommitSequence>) -> ChangelogHistoryStateV3 {
         [9; 32],
         DualFrontier::new(application, None),
     );
-    ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap()
+    ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point).unwrap()
 }
 fn input() -> Input {
     Input {

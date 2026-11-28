@@ -17,7 +17,7 @@ fn history() -> ChangelogHistoryStateV3 {
         [1; 32],
         DualFrontier::INITIAL,
     );
-    ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap()
+    ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point).unwrap()
 }
 
 struct Cursor(VecDeque<Step>);

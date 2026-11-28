@@ -96,7 +96,7 @@ pub(super) fn evidence_for(
     let evidence = PrimaryFenceSourceEvidenceV1::new(
         fence,
         applied,
-        History::new(source, anchor, tail, anchor).unwrap(),
+        History::new_unstepped_for_test(source, anchor, tail, anchor).unwrap(),
     )
     .unwrap();
     let request = Request::new_with_mode(
@@ -220,7 +220,7 @@ pub(super) fn designation_evidence(
         LeadershipEpochV1::new(epoch).unwrap(),
         ReplicationSourceHoldIdV1::new([2; 16]).unwrap(),
         reports,
-        History::new(source, anchor, tail, anchor).unwrap(),
+        History::new_unstepped_for_test(source, anchor, tail, anchor).unwrap(),
     )
     .unwrap();
     let follower = Follower::attached(

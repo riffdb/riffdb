@@ -111,6 +111,7 @@ impl RetainedHistoryValidation {
             history.anchor(),
             history.minimum_resume(),
             history.minimum_resume(),
+            history.minimum_resume_epoch(),
         )
         .map_err(|_| corrupt())?;
         Ok(Some(Self {
@@ -329,6 +330,7 @@ impl RetainedHistoryValidation {
             history.anchor(),
             self.covered.tail(),
             history.minimum_resume(),
+            history.minimum_resume_epoch(),
         )
         .map_err(|_| corrupt())?;
         self.root_identity = root.identity();

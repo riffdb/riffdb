@@ -38,7 +38,7 @@ fn point(sequence: u64, administration: u64) -> ChangelogHistoryPointV3 {
 /// A retained chain of `lineage` whose tail is just past the fence.
 fn chain(lineage: ChangelogLineageV3) -> ChangelogHistoryStateV3 {
     let tail = point(21, 8);
-    ChangelogHistoryStateV3::new(lineage, tail, tail, tail).unwrap()
+    ChangelogHistoryStateV3::new_unstepped_for_test(lineage, tail, tail, tail).unwrap()
 }
 
 /// The fence of a primary of `lineage`, observed at sequence 20.

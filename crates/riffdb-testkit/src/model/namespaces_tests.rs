@@ -34,7 +34,8 @@ fn input() -> Input {
         .map(|n| AuthoritativeStateStepV3::EndNamespace(n.into()))
         .collect();
     Input {
-        history: ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
+        history: ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point)
+            .unwrap(),
         steps,
     }
 }
@@ -156,7 +157,7 @@ fn namespace_model_checks_every_prior_before_atomic_apply_and_rejects_duplicates
     model.apply(&valid).unwrap();
     assert_eq!(model.apply(&valid), Err(NamespaceModelError::Position));
     let mut expected = input();
-    expected.history = ChangelogHistoryStateV3::new(
+    expected.history = ChangelogHistoryStateV3::new_unstepped_for_test(
         model.lineage(),
         original.position(),
         model.position(),
@@ -235,7 +236,7 @@ fn namespace_model_rejects_foreign_lineage_hash_substitution_and_gaps() {
     }
     model.apply(&valid).unwrap();
     let mut altered = input();
-    altered.history = ChangelogHistoryStateV3::new(
+    altered.history = ChangelogHistoryStateV3::new_unstepped_for_test(
         model.lineage(),
         original.position(),
         model.position(),
@@ -261,9 +262,13 @@ fn namespace_model_uses_exact_pinned_catalog_and_requires_all_source_ends() {
             catalog,
         )
         .unwrap();
-        source.history =
-            ChangelogHistoryStateV3::new(lineage, old.anchor(), old.tail(), old.minimum_resume())
-                .unwrap();
+        source.history = ChangelogHistoryStateV3::new_unstepped_for_test(
+            lineage,
+            old.anchor(),
+            old.tail(),
+            old.minimum_resume(),
+        )
+        .unwrap();
         source.steps = if catalog == AuthoritativeStateCatalogV2.digest() {
             AuthoritativeStateCatalogV2
                 .namespaces()
@@ -287,9 +292,13 @@ fn namespace_model_uses_exact_pinned_catalog_and_requires_all_source_ends() {
         AuthoritativeStateCatalogV3.digest(),
     )
     .unwrap();
-    missing.history =
-        ChangelogHistoryStateV3::new(lineage, old.anchor(), old.tail(), old.minimum_resume())
-            .unwrap();
+    missing.history = ChangelogHistoryStateV3::new_unstepped_for_test(
+        lineage,
+        old.anchor(),
+        old.tail(),
+        old.minimum_resume(),
+    )
+    .unwrap();
     assert_eq!(
         AuthoritativeNamespaceModel::capture(&mut missing).unwrap_err(),
         NamespaceModelError::Inventory
@@ -307,9 +316,13 @@ fn namespace_model_source_mutations_require_exact_priors_and_compare_bytes() {
         AuthoritativeStateCatalogV3.digest(),
     )
     .unwrap();
-    source.history =
-        ChangelogHistoryStateV3::new(lineage, old.anchor(), old.tail(), old.minimum_resume())
-            .unwrap();
+    source.history = ChangelogHistoryStateV3::new_unstepped_for_test(
+        lineage,
+        old.anchor(),
+        old.tail(),
+        old.minimum_resume(),
+    )
+    .unwrap();
     source.steps = AuthoritativeStateCatalogV3
         .namespaces()
         .filter(|n| n.class() == ReplicationAuthorityClassV1::ReplicatedAuthoritative)
@@ -329,7 +342,7 @@ fn namespace_model_source_mutations_require_exact_priors_and_compare_bytes() {
         vec![AuthoritativeMutationV3::put(namespace, b"row", None, b"value").unwrap()],
     );
     model.apply(&change).unwrap();
-    let history = ChangelogHistoryStateV3::new(
+    let history = ChangelogHistoryStateV3::new_unstepped_for_test(
         lineage,
         old.anchor(),
         model.position(),

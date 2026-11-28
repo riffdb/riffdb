@@ -136,7 +136,7 @@ fn a_follower_refuses_frames_below_its_lineage_and_steps_above_the_frame() {
             // A step that does not leave the follower's lineage epoch: built
             // over a lineage the follower never reached.
             1 => {
-                let foreign = ChangelogHistoryStateV3::new(
+                let foreign = ChangelogHistoryStateV3::new_unstepped_for_test(
                     ChangelogLineageV3::new_with_catalog(
                         history.lineage().database_id(),
                         history.lineage().history_incarnation(),

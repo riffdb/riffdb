@@ -19,6 +19,23 @@ fn lineage() -> Lineage {
     .unwrap()
 }
 
+/// A history whose retained chain starts at its lineage epoch: no step has
+/// been applied since its minimum resume point.
+fn unstepped(
+    lineage: Lineage,
+    anchor: Point,
+    tail: Point,
+    minimum_resume: Point,
+) -> Result<History, riffdb_storage_api::ChangelogV3Error> {
+    History::new(
+        lineage,
+        anchor,
+        tail,
+        minimum_resume,
+        lineage.leadership_epoch(),
+    )
+}
+
 fn point(sequence: u64) -> Point {
     Point::new(
         Sequence::new(sequence).unwrap(),
@@ -29,31 +46,65 @@ fn point(sequence: u64) -> Point {
 
 #[test]
 fn history_roots_require_ordered_exact_positions_and_nonregressing_dual_frontiers() {
-    assert!(History::new(lineage(), point(1), point(3), point(2)).is_ok());
+    assert!(unstepped(lineage(), point(1), point(3), point(2)).is_ok());
     for (anchor, tail, minimum) in [
         (point(2), point(1), point(2)),
         (point(1), point(3), point(4)),
         (point(2), point(3), point(1)),
     ] {
-        assert!(History::new(lineage(), anchor, tail, minimum).is_err());
+        assert!(unstepped(lineage(), anchor, tail, minimum).is_err());
     }
     let divergent = Point::new(point(1).sequence(), [0xff; 32], DualFrontier::INITIAL);
-    assert!(History::new(lineage(), point(1), divergent, point(1)).is_err());
+    assert!(unstepped(lineage(), point(1), divergent, point(1)).is_err());
     let ahead = Point::new(
         point(1).sequence(),
         [1; 32],
         DualFrontier::new(CommitSequence::new(1), None),
     );
-    assert!(History::new(lineage(), ahead, point(2), ahead).is_err());
+    assert!(unstepped(lineage(), ahead, point(2), ahead).is_err());
     assert!(
         Lineage::new_frozen_catalog_v1(lineage().database_id(), 0, LeadershipEpochV1::initial())
             .is_err()
     );
 }
 
+// req: REP-003
+#[test]
+fn a_history_names_a_minimum_resume_epoch_no_higher_than_its_lineage() {
+    // ADR-0403 decision 9: the retained step chain starts at the boundary
+    // epoch and must reach the lineage epoch, so it cannot start above it.
+    let raised = Lineage::new_frozen_catalog_v1(
+        lineage().database_id(),
+        1,
+        LeadershipEpochV1::new(3).unwrap(),
+    )
+    .unwrap();
+    for epoch in [1, 2, 3] {
+        let history = History::new(
+            raised,
+            point(1),
+            point(1),
+            point(1),
+            LeadershipEpochV1::new(epoch).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(history.minimum_resume_epoch().get(), epoch);
+    }
+    assert!(
+        History::new(
+            raised,
+            point(1),
+            point(1),
+            point(1),
+            LeadershipEpochV1::new(4).unwrap(),
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn history_advancement_checks_the_original_receipt_and_allocator_without_mutating_on_refusal() {
-    let initial = History::new(lineage(), point(1), point(1), point(1)).unwrap();
+    let initial = unstepped(lineage(), point(1), point(1), point(1)).unwrap();
     let binding = AuthoritativeTransactionBindingV3 {
         database_id: lineage().database_id(),
         history_incarnation: 1,
@@ -94,7 +145,7 @@ fn history_advancement_checks_the_original_receipt_and_allocator_without_mutatin
                 .unwrap();
         assert!(initial.advance(&bad).is_err());
     }
-    let exhausted = History::new(lineage(), point(1), point(u64::MAX), point(1)).unwrap();
+    let exhausted = unstepped(lineage(), point(1), point(u64::MAX), point(1)).unwrap();
     assert_eq!(
         exhausted.expected_allocator(),
         riffdb_storage_api::ChangelogTransactionAllocator::Exhausted
@@ -104,7 +155,7 @@ fn history_advancement_checks_the_original_receipt_and_allocator_without_mutatin
 #[test]
 fn advance_and_encode_is_exactly_advance_plus_one_canonical_encoding() {
     use riffdb_storage_api::{AuthoritativeMutationV3 as M, AuthoritativeNamespaceV1 as N};
-    let initial = History::new(lineage(), point(1), point(1), point(1)).unwrap();
+    let initial = unstepped(lineage(), point(1), point(1), point(1)).unwrap();
     let binding = AuthoritativeTransactionBindingV3 {
         database_id: lineage().database_id(),
         history_incarnation: 1,
@@ -209,7 +260,7 @@ fn retained_history_and_follower_envelopes_roundtrip_and_refuse_every_corrupt_by
         encode_changelog_history_state_v3 as encode_history,
         encode_replication_follower_state_v3 as encode_follower,
     };
-    let history = History::new(lineage(), point(1), point(3), point(2)).unwrap();
+    let history = unstepped(lineage(), point(1), point(3), point(2)).unwrap();
     let encoded_history = encode_history(history).unwrap();
     assert_eq!(
         *decode_history(encoded_history.as_bytes()).unwrap().value(),
@@ -288,8 +339,10 @@ fn valid_checksums_do_not_authorize_missing_or_substituted_history_roots() {
         anchor: Some(position.clone()),
         tail: Some(position.clone()),
         minimum_resume: Some(position),
+        minimum_resume_epoch: 1,
     };
-    for arm in 0..10 {
+    assert!(decode_changelog_history_state_v3(&encode_current_message(&valid).unwrap()).is_ok());
+    for arm in 0..12 {
         let mut corrupt = valid.clone();
         match arm {
             0 => corrupt.history_incarnation = 0,
@@ -308,6 +361,10 @@ fn valid_checksums_do_not_authorize_missing_or_substituted_history_roots() {
             }
             8 => corrupt.tail.as_mut().unwrap().history_hash = vec![0xff; 32],
             9 => corrupt.anchor.as_mut().unwrap().application_sequence = 1,
+            // ADR-0403 decision 9: an absent boundary epoch, or one above the
+            // lineage epoch, names no retained step chain.
+            10 => corrupt.minimum_resume_epoch = 0,
+            11 => corrupt.minimum_resume_epoch = 2,
             _ => unreachable!(),
         }
         let encoded = encode_current_message(&corrupt).unwrap();
@@ -405,10 +462,9 @@ fn history_and_follower_maximum_field_widths_fit_their_registered_payload_bounds
             AdministrationSequence::new(u64::MAX),
         ),
     );
-    let history = encode_changelog_history_state_v3(
-        History::new(lineage, maximum, maximum, maximum).unwrap(),
-    )
-    .unwrap();
+    let history =
+        encode_changelog_history_state_v3(unstepped(lineage, maximum, maximum, maximum).unwrap())
+            .unwrap();
     let follower = encode_replication_follower_state_v3(
         Follower::attached(
             riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
@@ -421,7 +477,7 @@ fn history_and_follower_maximum_field_widths_fit_their_registered_payload_bounds
     )
     .unwrap();
     // Current compact envelope header is 16 bytes; every payload varint is maximal.
-    assert_eq!(history.as_bytes().len(), 16 + 281);
+    assert_eq!(history.as_bytes().len(), 16 + 292);
     // The follower record carries its store's 16-byte instance identity.
     assert_eq!(follower.as_bytes().len(), 16 + 233);
 }
@@ -439,12 +495,10 @@ fn complete_history_and_follower_envelope_vectors_are_frozen() {
     );
     for (encoded, fixture, digest) in [
         (
-            encode_changelog_history_state_v3(
-                History::new(lineage(), point, point, point).unwrap(),
-            )
-            .unwrap(),
+            encode_changelog_history_state_v3(unstepped(lineage(), point, point, point).unwrap())
+                .unwrap(),
             include_str!("../../../fixtures/replication/changelog-history-state-v3.hex"),
-            "00d43ac2c12f1d6a7d204ebf9f5b3498496f3e2ee55d965826e52f7c95f110c2",
+            "647cd795d40afc3ab311ca02158c5e9222d4ae606a633a26e06344a7b4ba37c4",
         ),
         (
             encode_replication_follower_state_v3(Follower::detached(
@@ -497,7 +551,7 @@ fn complete_history_and_follower_envelope_vectors_are_frozen() {
 fn borrowed_history_validation_matches_owned_canonical_and_semantic_refusals() {
     use riffdb_storage_api::{AuthoritativeMutationV3 as Mutation, AuthoritativeNamespaceV1 as N};
     use sha2::{Digest, Sha256};
-    let initial = History::new(lineage(), point(1), point(1), point(1)).unwrap();
+    let initial = unstepped(lineage(), point(1), point(1), point(1)).unwrap();
     let binding = AuthoritativeTransactionBindingV3 {
         database_id: lineage().database_id(),
         history_incarnation: 1,
@@ -561,7 +615,7 @@ fn borrowed_history_validation_accepts_the_exact_catalog_maximum_receipt() {
         AuthoritativeStateCatalogV2.digest(),
     )
     .unwrap();
-    let initial = History::new(lineage, point(1), point(1), point(1)).unwrap();
+    let initial = unstepped(lineage, point(1), point(1), point(1)).unwrap();
     let binding = AuthoritativeTransactionBindingV3 {
         database_id: lineage.database_id(),
         history_incarnation: 1,

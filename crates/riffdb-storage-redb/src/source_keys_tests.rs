@@ -223,7 +223,7 @@ fn source_maximal_group_progress_control_refuses_without_truncating_native_key()
             DualFrontier::new(Some(CommitSequence::new(application).unwrap()), None),
         )
     };
-    let captured = ChangelogHistoryStateV3::new(
+    let captured = ChangelogHistoryStateV3::new_unstepped_for_test(
         ChangelogLineageV3::new_frozen_catalog_v1(
             loc.database_id(),
             1,

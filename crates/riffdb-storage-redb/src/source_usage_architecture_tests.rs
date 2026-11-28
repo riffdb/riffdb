@@ -410,7 +410,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "changelog_source_control_refusal_tests.rs",
         "exhaust_allocator",
         1,
-        &["f96cdec58bc347af5c4f1180504df08e716f4d5c260de701b4542aaa04224742"],
+        &["ab3fa17345d9f89d3f91c04b0f8bd9b6fa5f2bf2dfd4abbb268ebfeb4c729107"],
     ),
     (
         "changelog_source_control_refusal_tests.rs",
@@ -475,7 +475,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "primary_fence_proof_tests.rs",
         "primary_fence_source_evidence_keeps_pruned_registration_evidence_but_requires_retained_candidate",
         1,
-        &["e3750e7c120e32a0e6e4c1b6801372d32bdd1513ef5a93f0fd2e961125aff05c"],
+        &["73c99c4f894b5ef54e14febcddbcffb990593952bde3e29e7c5f23b9c4810f78"],
     ),
     (
         "primary_fence_selection_tests.rs",
@@ -523,7 +523,7 @@ const REVIEWED: &[(&str, &str, usize, &[&str])] = &[
         "replication_registration_links_tests.rs",
         "retired_tombstone_retains_audit_links_without_pinning_old_physical_receipts",
         1,
-        &["f95ff10c9c4e8e6668ceb614062580b26f75a3f176c19ed31e762e532887a318"],
+        &["0a19f9f4c63037e9068d77fd8ac142137867bd7eddb840bb4fb3eca3d47a395c"],
     ),
     (
         "replication_registration_links_tests.rs",
@@ -733,7 +733,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // gone with the `V2ToV3` conversion it carried, so no helper in this
         // file installs source tables outside fresh initialization.
         "native_source_fresh.rs",
-        "9079c8107952ffc68378ed182dfaa8cc433f77aea5918af93440a8ca9d4b25a3",
+        "1705a6e074f1138984ccd2c0c8a3724dcc24c10ed39bceccc45dbb9f82168567",
     ),
     (
         "source_usage_fresh.rs",

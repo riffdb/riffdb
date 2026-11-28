@@ -260,13 +260,12 @@ impl SharedRedb {
                 // A source cut changes the retained floor as well as advancing
                 // the receipt. Carry that exact staged state into the next
                 // frame, retaining the cut's complete physical root validation.
-                let retained = riffdb_storage_api::ChangelogHistoryStateV3::new(
-                    successor.lineage(),
-                    successor.anchor(),
-                    successor.tail(),
-                    proof.retained().minimum_resume(),
-                )
-                .map_err(value_error)?;
+                let retained = successor
+                    .with_minimum_resume(
+                        proof.retained().minimum_resume(),
+                        proof.retained().minimum_resume_epoch(),
+                    )
+                    .map_err(value_error)?;
                 if crate::changelog_v3_roots::read_checkpoint_roots_for_write(&transaction)?
                     != Some(retained)
                 {

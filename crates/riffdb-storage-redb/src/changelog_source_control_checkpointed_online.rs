@@ -94,12 +94,14 @@ impl ReplicationSourceControl {
         };
         let mut rows = Vec::with_capacity(256);
         let mut bytes = 0_usize;
+        let mut reclaimed = crate::store::ReclaimedEpoch::new(current.history);
         for sequence in current.history.minimum_resume().sequence().get()..floor.sequence().get() {
             let sequence = riffdb_storage_api::ChangelogTransactionSequence::new(sequence)
                 .ok_or_else(invariant)?;
             let receipt = source
                 .receipt(sequence, None)?
                 .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+            reclaimed.observe(&receipt)?;
             let canonical = receipt.encode().map_err(value_error)?;
             let next = bytes.checked_add(canonical.len()).ok_or_else(invariant)?;
             if next > riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES {
@@ -113,15 +115,15 @@ impl ReplicationSourceControl {
         if rows.is_empty() {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
+        let floor_receipt = source
+            .receipt(floor.sequence(), None)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
         let proof = SourceReclamationProof::new(
             current.history,
-            History::new(
-                current.history.lineage(),
-                current.history.anchor(),
-                current.history.tail(),
-                floor,
-            )
-            .map_err(value_error)?,
+            current
+                .history
+                .with_minimum_resume(floor, reclaimed.at_floor(&floor_receipt)?)
+                .map_err(value_error)?,
             rows,
         )
         .map_err(journal_storage_error)?;

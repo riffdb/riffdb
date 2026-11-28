@@ -31,7 +31,8 @@ struct Snapshot {
 
 fn snapshot(count: u64) -> Snapshot {
     let mut history =
-        ChangelogHistoryStateV3::new(lineage(), anchor(), anchor(), anchor()).unwrap();
+        ChangelogHistoryStateV3::new_unstepped_for_test(lineage(), anchor(), anchor(), anchor())
+            .unwrap();
     let mut rows = Vec::new();
     for _ in 0..count {
         let tail = history.tail();
@@ -142,7 +143,7 @@ fn stream_refuses_catalog_substitution_at_open_and_on_later_pins() {
         AuthoritativeStateCatalogV2.digest(),
     )
     .unwrap();
-    v2.history = ChangelogHistoryStateV3::new(
+    v2.history = ChangelogHistoryStateV3::new_unstepped_for_test(
         lineage,
         v2.history.anchor(),
         v2.history.tail(),
@@ -198,7 +199,7 @@ fn published_head_is_independent_of_emission_and_unavailable_after_stream_failur
     assert_eq!(stream.position(), emitted);
 
     let mut foreign = snapshot(6);
-    foreign.history = ChangelogHistoryStateV3::new(
+    foreign.history = ChangelogHistoryStateV3::new_unstepped_for_test(
         ChangelogLineageV3::new_frozen_catalog_v1(
             lineage().database_id(),
             2,
@@ -283,7 +284,7 @@ fn connected_stream_rechecks_lineage_epoch_and_pruning_on_every_pin() {
         let original = snapshot(2);
         let mut stream = ChangelogFrameCursorV3::open(&original, handshake(anchor())).unwrap();
         let mut changed = snapshot(3);
-        changed.history = ChangelogHistoryStateV3::new(
+        changed.history = ChangelogHistoryStateV3::new_unstepped_for_test(
             ChangelogLineageV3::new_frozen_catalog_v1(
                 lineage().database_id(),
                 incarnation,

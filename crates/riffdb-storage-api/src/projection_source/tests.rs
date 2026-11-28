@@ -45,7 +45,7 @@ fn parts() -> ProjectionSourceDescriptorPartsV1 {
         locator: ProjectionSourceLocatorV1::new(database, 3, ProjectionCheckpointOrdinal::first())
             .unwrap(),
         applied_through: sequence(10),
-        captured_source: ChangelogHistoryStateV3::new(
+        captured_source: ChangelogHistoryStateV3::new_unstepped_for_test(
             lineage,
             point(1, 5, 7),
             point(3, 10, 9),
@@ -326,7 +326,7 @@ fn source_descriptor_digest_binds_all_immutable_source_fields_and_hash_roles() {
         let change_point = |point: ChangelogHistoryPointV3| {
             ChangelogHistoryPointV3::new(point.sequence(), [99; 32], point.frontier())
         };
-        modified.captured_source = ChangelogHistoryStateV3::new(
+        modified.captured_source = ChangelogHistoryStateV3::new_unstepped_for_test(
             lineage,
             if component == 2 {
                 change_point(old.anchor())
@@ -390,7 +390,7 @@ fn source_descriptor_digest_binds_all_immutable_source_fields_and_hash_roles() {
     ] {
         let mut wrong = parts();
         let old = wrong.captured_source;
-        wrong.captured_source = ChangelogHistoryStateV3::new(
+        wrong.captured_source = ChangelogHistoryStateV3::new_unstepped_for_test(
             changed_lineage,
             old.anchor(),
             old.tail(),

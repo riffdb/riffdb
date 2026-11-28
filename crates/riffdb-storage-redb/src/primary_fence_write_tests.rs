@@ -170,7 +170,8 @@ impl Fixture {
         .unwrap();
         let tail = Point::from_receipt(&registration_receipt).unwrap();
         let anchor = Point::new(Sequence::new(1).unwrap(), [1; 32], DualFrontier::INITIAL);
-        let history = History::new(lineage, anchor, tail, registered_at).unwrap();
+        let history =
+            History::new_unstepped_for_test(lineage, anchor, tail, registered_at).unwrap();
         Self {
             history,
             admission: Admission::active_catalog_bound(lineage).unwrap(),

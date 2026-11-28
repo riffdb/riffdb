@@ -440,7 +440,7 @@ fn chained_audit_batch_with_source_cut(
                 &AuthoritativeTransactionV3::decode(&canonical(first + 1)).unwrap(),
             )
             .unwrap();
-            let retained = History::new(
+            let retained = History::new_unstepped_for_test(
                 predecessor.lineage(),
                 predecessor.anchor(),
                 predecessor.tail(),
@@ -639,7 +639,7 @@ fn chained_checkpoint_carries_a_source_cut_floor_into_later_audit_frames() {
     for (source, receipt) in sources.iter().zip(&receipts) {
         expected = expected.advance(receipt).unwrap();
         if let Some(proof) = source.source_reclamation_proof() {
-            expected = riffdb_storage_api::ChangelogHistoryStateV3::new(
+            expected = riffdb_storage_api::ChangelogHistoryStateV3::new_unstepped_for_test(
                 expected.lineage(),
                 expected.anchor(),
                 expected.tail(),
@@ -856,7 +856,7 @@ fn assert_source_cut_materialized_as_sequential(
         );
         advanced = advanced.advance(receipt).unwrap();
         if let Some(proof) = source.source_reclamation_proof() {
-            advanced = riffdb_storage_api::ChangelogHistoryStateV3::new(
+            advanced = riffdb_storage_api::ChangelogHistoryStateV3::new_unstepped_for_test(
                 advanced.lineage(),
                 advanced.anchor(),
                 advanced.tail(),
@@ -903,13 +903,15 @@ fn published_suffix_drain_carries_a_source_cut_floor_into_later_audit_frames() {
                 let successor = state.advance(receipt).unwrap();
                 match source.source_reclamation_proof() {
                     None => successor,
-                    Some(proof) => riffdb_storage_api::ChangelogHistoryStateV3::new(
-                        successor.lineage(),
-                        successor.anchor(),
-                        successor.tail(),
-                        proof.retained().minimum_resume(),
-                    )
-                    .unwrap(),
+                    Some(proof) => {
+                        riffdb_storage_api::ChangelogHistoryStateV3::new_unstepped_for_test(
+                            successor.lineage(),
+                            successor.anchor(),
+                            successor.tail(),
+                            proof.retained().minimum_resume(),
+                        )
+                        .unwrap()
+                    }
                 }
             },
         )),

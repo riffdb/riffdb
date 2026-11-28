@@ -105,9 +105,10 @@ pub(crate) fn step_of_receipt(receipt: &AuthoritativeTransactionV3) -> Result<St
     Ok(step)
 }
 
-/// The epoch steps of one retained walk (`ADR-0403` decision 9): each keeps
-/// the database and incarnation, leaves the epoch the previous one reached,
-/// and the latest reaches the store's lineage epoch. Constant state.
+/// The epoch steps of one retained walk (`ADR-0403` decision 9): the chain
+/// starts at the history's minimum-resume epoch, each step keeps the database
+/// and incarnation and leaves the epoch the previous one reached, and the
+/// chain reaches the store's lineage epoch. Constant state.
 #[derive(Default)]
 pub(crate) struct RetainedEpochSteps(Option<riffdb_types::LeadershipEpochV1>);
 
@@ -123,22 +124,80 @@ impl RetainedEpochSteps {
             || step.history_incarnation() != lineage.history_incarnation()
             || lineage.catalog_digest() != riffdb_storage_api::AuthoritativeStateCatalogV3.digest()
             || step.to_epoch() > lineage.leadership_epoch()
-            || self.0.is_some_and(|reached| reached != step.from_epoch())
         {
+            return Err(corrupt());
+        }
+        // The chain starts at the epoch in force at the minimum resume. The
+        // minimum resume's own receipt is already in force there: a step at
+        // it must reach that epoch; every later one must leave the epoch the
+        // previous one reached.
+        let reached = self.0.unwrap_or(history.minimum_resume_epoch());
+        let chained = if receipt.binding().sequence == history.minimum_resume().sequence() {
+            step.to_epoch() == reached
+        } else {
+            step.from_epoch() == reached
+        };
+        if !chained {
             return Err(corrupt());
         }
         self.0 = Some(step.to_epoch());
         Ok(())
     }
 
+    /// The chain reaches the lineage epoch: a lineage raised without a
+    /// retained step is refused (ADR-0403 decision 9).
     pub(crate) fn finish(&self, history: History) -> Result<(), StorageError> {
-        if self
-            .0
-            .is_some_and(|reached| reached != history.lineage().leadership_epoch())
+        if self.0.unwrap_or(history.minimum_resume_epoch()) != history.lineage().leadership_epoch()
         {
             return Err(corrupt());
         }
         Ok(())
+    }
+}
+
+/// The boundary epoch in force at a reclamation's new minimum resume
+/// (ADR-0403 decision 9): the old minimum resume's, advanced by every epoch
+/// step among the receipts after it up to and including the new floor's.
+/// Constant state; the caller passes each receipt it reads, in order.
+pub(crate) struct ReclaimedEpoch {
+    after: riffdb_storage_api::ChangelogTransactionSequence,
+    epoch: riffdb_types::LeadershipEpochV1,
+}
+
+impl ReclaimedEpoch {
+    pub(crate) fn new(history: History) -> Self {
+        Self {
+            after: history.minimum_resume().sequence(),
+            epoch: history.minimum_resume_epoch(),
+        }
+    }
+
+    /// Applies `receipt` if it is a step after the old minimum resume; the
+    /// old minimum resume's own receipt is already in its epoch.
+    pub(crate) fn observe(
+        &mut self,
+        receipt: &AuthoritativeTransactionV3,
+    ) -> Result<(), StorageError> {
+        if receipt.binding().sequence <= self.after || receipt.attribution() != Source::EpochStep {
+            return Ok(());
+        }
+        let step = step_of_receipt(receipt)?;
+        if step.from_epoch() != self.epoch {
+            return Err(corrupt());
+        }
+        self.epoch = step.to_epoch();
+        self.after = receipt.binding().sequence;
+        Ok(())
+    }
+
+    /// The epoch at the new floor, once `floor_receipt` (the receipt at the
+    /// floor itself, which reclamation keeps) is observed.
+    pub(crate) fn at_floor(
+        mut self,
+        floor_receipt: &AuthoritativeTransactionV3,
+    ) -> Result<riffdb_types::LeadershipEpochV1, StorageError> {
+        self.observe(floor_receipt)?;
+        Ok(self.epoch)
     }
 }
 
@@ -321,6 +380,79 @@ fn retained_step(
 mod tests {
     use super::*;
 
+    /// ADR-0403 decision 9: the lineage epoch must equal the latest boundary
+    /// at or below the tail. A store whose lineage epoch was raised with no
+    /// retained step (here its history state and epoch meta rewritten to
+    /// epoch + 3) is `CorruptData`, not admitted.
+    // req: CPC-027
+    #[test]
+    fn retained_validation_refuses_a_lineage_epoch_raised_without_a_retained_step() {
+        let scope = crate::test_path::ScopedDirectory::new("epoch-raised-no-step");
+        let mut store = crate::RedbStore::open(scope.join("db.redb")).unwrap();
+        let base = store
+            .initialize_fresh_v3_fixture(
+                riffdb_types::DatabaseId::from_unix_milliseconds_and_random(
+                    1_700_000_000_000,
+                    [0x76; 10],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let raised_epoch =
+            riffdb_storage_api::LeadershipEpochV1::new(base.lineage().leadership_epoch().get() + 3)
+                .unwrap();
+        let raised = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+            base.lineage().database_id(),
+            base.lineage().history_incarnation(),
+            raised_epoch,
+            base.lineage().catalog_digest(),
+        )
+        .unwrap();
+        let forged = base.with_lineage_for_test(raised);
+        {
+            let write = store.shared.database.begin_write().unwrap();
+            {
+                let mut meta = write.open_table(META).unwrap();
+                for (namespace, value) in [
+                    (
+                        N::ChangelogHistoryState,
+                        riffdb_storage_api::proto_codec::encode_changelog_history_state_v3(forged)
+                            .unwrap(),
+                    ),
+                    (
+                        N::LeadershipEpoch,
+                        riffdb_storage_api::proto_codec::encode_leadership_epoch_v1(raised_epoch)
+                            .unwrap(),
+                    ),
+                ] {
+                    meta.insert(meta_key(namespace).unwrap(), value.as_bytes())
+                        .unwrap();
+                }
+                // The Active admission moves with the lineage, as a step's does.
+                meta.insert(
+                    AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
+                        .metadata_key()
+                        .unwrap(),
+                    encode_replication_primary_admission(
+                        &ReplicationPrimaryAdmissionV1::active_catalog_bound(raised).unwrap(),
+                    )
+                    .unwrap()
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+            write.commit().unwrap();
+        }
+        let read = store.shared.database.begin_read().unwrap();
+        assert_eq!(
+            crate::changelog_v3_roots::validate_retained_history(&read)
+                .map(|_| ())
+                .unwrap_err()
+                .kind(),
+            StorageErrorKind::CorruptData
+        );
+    }
+
     // req: CPC-027
     #[test]
     fn retained_validation_refuses_a_step_chain_that_does_not_reach_the_lineage_epoch() {
@@ -363,9 +495,15 @@ mod tests {
                 .observe(&second_receipt, stepped)
                 .is_err()
         );
-        // A step that does not leave the epoch the previous one reached.
+        // A step that does not leave the epoch the chain reached: the first
+        // must leave the minimum-resume epoch, each later the previous one's.
+        assert!(
+            RetainedEpochSteps::default()
+                .observe(&second_receipt, twice)
+                .is_err()
+        );
         let mut steps = RetainedEpochSteps::default();
-        steps.observe(&second_receipt, twice).unwrap();
+        steps.observe(&first_receipt, twice).unwrap();
         assert!(steps.observe(&first_receipt, twice).is_err());
         // A receipt carrying anything beyond its record's canonical receipt
         // (here a second Audit put) is refused; the canonical one decodes.

@@ -43,12 +43,11 @@ impl ReplicationSourceProgressV3 {
             if point.sequence() < history.minimum_resume().sequence() {
                 return Err(ChangelogV3Error::PredecessorMismatch);
             }
-            ChangelogHistoryStateV3::new(
-                history.lineage(),
-                history.minimum_resume(),
-                history.tail(),
-                point,
-            )?;
+            if !history.minimum_resume().precedes_or_equals(point)
+                || !point.precedes_or_equals(history.tail())
+            {
+                return Err(ChangelogV3Error::PredecessorMismatch);
+            }
             let fill = (follower_count as usize).min(MAX_QUORUM_ACK_FOLLOWERS_V1);
             for slot in top_acknowledged.iter_mut().take(fill) {
                 *slot = Some(point);
@@ -79,12 +78,11 @@ impl ReplicationSourceProgressV3 {
                 if point.sequence() < self.history.minimum_resume().sequence() {
                     return Err(ChangelogV3Error::PredecessorMismatch);
                 }
-                ChangelogHistoryStateV3::new(
-                    self.history.lineage(),
-                    self.history.minimum_resume(),
-                    self.history.tail(),
-                    point,
-                )?;
+                if !self.history.minimum_resume().precedes_or_equals(point)
+                    || !point.precedes_or_equals(self.history.tail())
+                {
+                    return Err(ChangelogV3Error::PredecessorMismatch);
+                }
                 if let Some(prev) = prev_seq
                     && point.sequence() > prev
                 {

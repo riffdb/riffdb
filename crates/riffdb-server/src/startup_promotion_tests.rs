@@ -76,9 +76,13 @@ fn pending(history: ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1 {
             Some(fence.administration_sequence()),
         ),
     );
-    let source =
-        ChangelogHistoryStateV3::new(lineage, history.anchor(), fenced, history.minimum_resume())
-            .unwrap();
+    let source = ChangelogHistoryStateV3::new_unstepped_for_test(
+        lineage,
+        history.anchor(),
+        fenced,
+        history.minimum_resume(),
+    )
+    .unwrap();
     let request = ReplicationPromotionRequestV1::new(
         ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10]).unwrap(),
         fence.operation_id(),

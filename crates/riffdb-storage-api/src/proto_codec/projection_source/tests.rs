@@ -44,7 +44,7 @@ fn descriptor() -> ProjectionSourceDescriptorV1 {
         identity: identity(),
         locator: locator(1),
         applied_through: seq(3),
-        captured_source: ChangelogHistoryStateV3::new(
+        captured_source: ChangelogHistoryStateV3::new_unstepped_for_test(
             ChangelogLineageV3::new_frozen_catalog_v1(
                 locator(1).database_id(),
                 2,

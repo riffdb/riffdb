@@ -26,8 +26,12 @@ pub(crate) fn verify(
         history.anchor(),
         history.minimum_resume(),
         history.minimum_resume(),
+        history.minimum_resume_epoch(),
     )
     .map_err(|_| corrupt())?;
+    // The proof's minimum-resume epoch is recomputed from the receipts it
+    // removes and the one it keeps at the floor (ADR-0403 decision 9).
+    let mut reclaimed = crate::store::ReclaimedEpoch::new(history);
     let table = transaction.open_table(HISTORY).map_err(table_error)?;
     let first = history.minimum_resume().sequence().get();
     for index in 0..proof.removed().len() {
@@ -39,6 +43,10 @@ pub(crate) fn verify(
             .map_err(precommit_storage_error)?
             .ok_or_else(corrupt)?;
         let canonical = crate::history_stub::resolve_history_value(row.value())?;
+        reclaimed.observe(
+            &riffdb_storage_api::AuthoritativeTransactionV3::decode(&canonical)
+                .map_err(|_| corrupt())?,
+        )?;
         covered = proof.validate_removed(index, &canonical, covered)?;
     }
     let row = table
@@ -53,10 +61,14 @@ pub(crate) fn verify(
         )
         .map_err(precommit_storage_error)?
         .ok_or_else(corrupt)?;
-    proof.validate_resume(
-        &crate::history_stub::resolve_history_value(row.value())?,
-        covered,
-    )
+    let resume = crate::history_stub::resolve_history_value(row.value())?;
+    if reclaimed.at_floor(
+        &riffdb_storage_api::AuthoritativeTransactionV3::decode(&resume).map_err(|_| corrupt())?,
+    )? != proof.retained().minimum_resume_epoch()
+    {
+        return Err(corrupt());
+    }
+    proof.validate_resume(&resume, covered)
 }
 
 /// Caller verified the complete bounded cut before its first mutation; the
@@ -84,13 +96,12 @@ pub(crate) fn stage(
                 .ok_or_else(corrupt)?;
         }
     }
-    let retained = History::new(
-        successor.lineage(),
-        successor.anchor(),
-        successor.tail(),
-        proof.retained().minimum_resume(),
-    )
-    .map_err(|_| corrupt())?;
+    let retained = successor
+        .with_minimum_resume(
+            proof.retained().minimum_resume(),
+            proof.retained().minimum_resume_epoch(),
+        )
+        .map_err(|_| corrupt())?;
     let encoded = encode_changelog_history_state_v3(retained).map_err(crate::error::codec_error)?;
     transaction
         .open_table(crate::layout::META)
@@ -138,8 +149,13 @@ mod tests {
         let floor =
             Point::from_receipt(&AuthoritativeTransactionV3::decode(&receipt(first + 1)).unwrap())
                 .unwrap();
-        let retained =
-            History::new(history.lineage(), history.anchor(), history.tail(), floor).unwrap();
+        let retained = History::new_unstepped_for_test(
+            history.lineage(),
+            history.anchor(),
+            history.tail(),
+            floor,
+        )
+        .unwrap();
         JournalFrame::source_reclamation(
             SourceReclamationProof::new(
                 history,
@@ -278,7 +294,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let retained = History::new(
+        let retained = History::new_unstepped_for_test(
             predecessor.lineage(),
             predecessor.anchor(),
             predecessor.tail(),
@@ -304,15 +320,20 @@ mod tests {
                 .unwrap();
         assert_eq!(plan.replay_from, 0);
         assert_eq!(plan.covered, before.tail().frontier());
-        let changed = History::new(
+        let changed = History::new_unstepped_for_test(
             before.lineage(),
             before.anchor(),
             before.tail(),
             predecessor.minimum_resume(),
         )
         .unwrap();
-        let bad_retained =
-            History::new(before.lineage(), before.anchor(), before.tail(), floor).unwrap();
+        let bad_retained = History::new_unstepped_for_test(
+            before.lineage(),
+            before.anchor(),
+            before.tail(),
+            floor,
+        )
+        .unwrap();
         let bad = JournalFrame::source_reclamation(
             SourceReclamationProof::new(
                 changed,
@@ -430,8 +451,8 @@ mod tests {
         )
         .unwrap();
         let tail = Point::from_receipt(&successor).unwrap();
-        let history = History::new(lineage, anchor, tail, anchor).unwrap();
-        let retained = History::new(lineage, anchor, tail, tail).unwrap();
+        let history = History::new_unstepped_for_test(lineage, anchor, tail, anchor).unwrap();
+        let retained = History::new_unstepped_for_test(lineage, anchor, tail, tail).unwrap();
         let proof = SourceReclamationProof::new(
             history,
             retained,

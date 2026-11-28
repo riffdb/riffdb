@@ -359,7 +359,7 @@ fn receipt_cursor_respects_the_exact_pinned_pruning_floor() {
         CheckpointRoot::new(store.shared.database.begin_read().unwrap(), 1).unwrap(),
     );
     // Isolated retained-root fixture, not permission or proof to prune history.
-    let pruned = ChangelogHistoryStateV3::new(
+    let pruned = ChangelogHistoryStateV3::new_unstepped_for_test(
         history.lineage(),
         history.anchor(),
         history.tail(),

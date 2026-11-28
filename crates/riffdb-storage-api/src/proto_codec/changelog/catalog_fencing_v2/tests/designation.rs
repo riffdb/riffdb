@@ -54,7 +54,7 @@ fn designation_evidence_refuses_a_wrong_anchor_epoch_designee_report_or_outranki
     moved.get_mut(&designee).unwrap().history_incarnation += 1;
     assert!(rebuild(designee, epoch, moved, history).is_err());
     // A tail other than the reported anchor.
-    let other = crate::ChangelogHistoryStateV3::new(
+    let other = crate::ChangelogHistoryStateV3::new_unstepped_for_test(
         history.lineage(),
         history.anchor(),
         point(9, 11, 5),
@@ -85,7 +85,7 @@ fn designation_evidence_refuses_a_wrong_anchor_epoch_designee_report_or_outranki
         crate::AuthoritativeStateCatalogV2.digest(),
     )
     .unwrap();
-    let v2 = crate::ChangelogHistoryStateV3::new(
+    let v2 = crate::ChangelogHistoryStateV3::new_unstepped_for_test(
         v2,
         history.anchor(),
         history.tail(),

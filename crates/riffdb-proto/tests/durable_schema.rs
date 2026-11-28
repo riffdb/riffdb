@@ -2638,10 +2638,12 @@ fn registry_completion_descriptor_is_exact_and_predecessor_digest_remains_frozen
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     // ADR-0398 added the store instance identity to the follower record in
-    // place, before 1.0, which changed this digest once.
+    // place, before 1.0, which changed this digest once. ADR-0403 decision 9
+    // added the minimum-resume epoch to the changelog history record in place,
+    // before 1.0, which changed it again.
     assert_eq!(
         digest_hex,
-        "d60a8ba7fc1555fb2c13be3349df93256a30e82cd54d9d16ccf13e4704e58152"
+        "d633e6ca6e03adb406fbbee1a6c5a7314660dfe748f30bb95db4c9f40c49b74c"
     );
     assert_ne!(digest, record_registry_digest());
 }

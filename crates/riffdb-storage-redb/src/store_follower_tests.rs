@@ -448,7 +448,7 @@ fn follower_refuses_substituted_frames_lineage_epoch_and_sequence_without_mutati
                 )
                 .unwrap();
                 frame(
-                    ChangelogHistoryStateV3::new(
+                    ChangelogHistoryStateV3::new_unstepped_for_test(
                         foreign,
                         history.anchor(),
                         history.tail(),

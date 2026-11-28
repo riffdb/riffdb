@@ -196,7 +196,7 @@ fn exhaust_allocator(ports: &RedbOperationalPorts) {
         prior_hash = receipt.history_hash().unwrap();
         receipts.push(receipt);
     }
-    let exhausted = ChangelogHistoryStateV3::new(
+    let exhausted = ChangelogHistoryStateV3::new_unstepped_for_test(
         old.lineage(),
         old.anchor(),
         Point::from_receipt(&receipts[1]).unwrap(),

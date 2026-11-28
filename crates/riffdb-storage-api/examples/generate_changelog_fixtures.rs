@@ -253,7 +253,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ChangelogLineageV3::new_frozen_catalog_v1(database_id, 1, LeadershipEpochV1::initial())?;
     let point = ChangelogHistoryPointV3::new(binding.sequence, [0x77; 32], covered);
     let history = encode_changelog_history_state_v3(ChangelogHistoryStateV3::new(
-        lineage, point, point, point,
+        lineage,
+        point,
+        point,
+        point,
+        lineage.leadership_epoch(),
     )?)?;
     let detached = encode_replication_follower_state_v3(ReplicationFollowerStateV3::detached(
         riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),

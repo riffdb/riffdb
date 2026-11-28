@@ -160,17 +160,24 @@ pub struct ChangelogHistoryStateV3 {
     anchor: ChangelogHistoryPointV3,
     tail: ChangelogHistoryPointV3,
     minimum_resume: ChangelogHistoryPointV3,
+    minimum_resume_epoch: LeadershipEpochV1,
 }
 
 impl ChangelogHistoryStateV3 {
     /// Checks bounded root consistency. No read, write or reclamation permit is minted.
+    /// `minimum_resume_epoch` is the boundary epoch in force at
+    /// `minimum_resume` (ADR-0403 decision 9); it is never above the lineage's.
     pub fn new(
         lineage: ChangelogLineageV3,
         anchor: ChangelogHistoryPointV3,
         tail: ChangelogHistoryPointV3,
         minimum_resume: ChangelogHistoryPointV3,
+        minimum_resume_epoch: LeadershipEpochV1,
     ) -> Result<Self, ChangelogV3Error> {
-        if !anchor.precedes_or_equals(minimum_resume) || !minimum_resume.precedes_or_equals(tail) {
+        if !anchor.precedes_or_equals(minimum_resume)
+            || !minimum_resume.precedes_or_equals(tail)
+            || minimum_resume_epoch > lineage.leadership_epoch
+        {
             return Err(ChangelogV3Error::PredecessorMismatch);
         }
         Ok(Self {
@@ -178,7 +185,52 @@ impl ChangelogHistoryStateV3 {
             anchor,
             tail,
             minimum_resume,
+            minimum_resume_epoch,
         })
+    }
+
+    /// [`Self::new`] for a history with no epoch step retained after
+    /// `minimum_resume`: the minimum-resume epoch is the lineage's. Only
+    /// tests use it; production names the epoch it read or carried.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn new_unstepped_for_test(
+        lineage: ChangelogLineageV3,
+        anchor: ChangelogHistoryPointV3,
+        tail: ChangelogHistoryPointV3,
+        minimum_resume: ChangelogHistoryPointV3,
+    ) -> Result<Self, ChangelogV3Error> {
+        Self::new(
+            lineage,
+            anchor,
+            tail,
+            minimum_resume,
+            lineage.leadership_epoch,
+        )
+    }
+
+    /// The same history with its minimum resume moved to `floor`, where
+    /// `epoch` is the boundary epoch in force (ADR-0403 decision 9).
+    /// Reclamation computes `epoch` from the receipts it removes.
+    pub fn with_minimum_resume(
+        self,
+        floor: ChangelogHistoryPointV3,
+        epoch: LeadershipEpochV1,
+    ) -> Result<Self, ChangelogV3Error> {
+        Self::new(self.lineage, self.anchor, self.tail, floor, epoch)
+    }
+
+    /// The boundary epoch in force at [`Self::minimum_resume`]: where a
+    /// retained walk's epoch-step chain starts (ADR-0403 decision 9).
+    #[must_use]
+    pub const fn minimum_resume_epoch(self) -> LeadershipEpochV1 {
+        self.minimum_resume_epoch
+    }
+    /// The same roots under another lineage, with no check. Only tests use
+    /// it, to forge a store whose lineage disagrees with its history.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    #[must_use]
+    pub const fn with_lineage_for_test(self, lineage: ChangelogLineageV3) -> Self {
+        Self { lineage, ..self }
     }
     /// Exact shared lineage.
     #[must_use]
@@ -309,6 +361,7 @@ impl ChangelogHistoryStateV3 {
             advanced.anchor,
             advanced.tail,
             advanced.minimum_resume,
+            advanced.minimum_resume_epoch,
         )
     }
 
@@ -338,7 +391,13 @@ impl ChangelogHistoryStateV3 {
         point: ChangelogHistoryPointV3,
     ) -> Result<Self, ChangelogV3Error> {
         self.check_binding(row)?;
-        Self::new(self.lineage, self.anchor, point, self.minimum_resume)
+        Self::new(
+            self.lineage,
+            self.anchor,
+            point,
+            self.minimum_resume,
+            self.minimum_resume_epoch,
+        )
     }
 
     fn successor(
@@ -352,6 +411,7 @@ impl ChangelogHistoryStateV3 {
             self.anchor,
             ChangelogHistoryPointV3::new(row.sequence, history_hash, row.covered_frontier),
             self.minimum_resume,
+            self.minimum_resume_epoch,
         )
     }
 }
@@ -441,7 +501,7 @@ macro_rules! redacted_debug {
 // Exhaustive fields and inline Copy checks reject future owning additions.
 riffdb_types::inspect_owned_capacity_struct_v1!(ChangelogHistoryStateV3 {
     owned: [],
-    inline: [lineage, anchor, tail, minimum_resume]
+    inline: [lineage, anchor, tail, minimum_resume, minimum_resume_epoch]
 });
 
 redacted_debug!(

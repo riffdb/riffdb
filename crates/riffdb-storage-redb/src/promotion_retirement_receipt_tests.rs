@@ -37,7 +37,7 @@ fn point(sequence: u64, administration: u64) -> ChangelogHistoryPointV3 {
 /// A retained chain of `lineage` whose tail is the retirement's observed point.
 fn chain(lineage: ChangelogLineageV3) -> ChangelogHistoryStateV3 {
     let tail = point(20, 7);
-    ChangelogHistoryStateV3::new(lineage, tail, tail, tail).unwrap()
+    ChangelogHistoryStateV3::new_unstepped_for_test(lineage, tail, tail, tail).unwrap()
 }
 
 /// The retirement of a promotion published in `lineage`.

@@ -138,7 +138,7 @@ fn current_dispatch_refuses_frozen_version_one_records() {
     let old_source = PrimaryFenceSourceEvidenceV1::new(
         legacy_fence,
         source.applied(),
-        crate::ChangelogHistoryStateV3::new(
+        crate::ChangelogHistoryStateV3::new_unstepped_for_test(
             legacy,
             history.anchor(),
             history.tail(),

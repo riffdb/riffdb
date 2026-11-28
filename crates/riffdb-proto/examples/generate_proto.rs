@@ -747,7 +747,8 @@ const DURABLE_RECORDS: &[DurableRecord] = &[
     durable(
         "changelog_history_state_v3.proto",
         "StoredChangelogHistoryStateV3",
-        PayloadBound::Exact(281),
+        // 281 plus the 11-byte minimum-resume epoch (ADR-0403 decision 9).
+        PayloadBound::Exact(292),
     ),
     durable(
         "replication_follower_state_v3.proto",

@@ -10,8 +10,13 @@ fn source_evidence_rpo_uses_only_checked_application_sequences() {
         let observed = point(u64::MAX - 1, head, 5);
         let fence = fence(observed, 4, 6, 7).unwrap();
         let anchor = point(1, 0, 0);
-        let history =
-            History::new(fence.lineage(), anchor, point(u64::MAX, head, 6), anchor).unwrap();
+        let history = History::new_unstepped_for_test(
+            fence.lineage(),
+            anchor,
+            point(u64::MAX, head, 6),
+            anchor,
+        )
+        .unwrap();
         for applied in [0, head / 2, head] {
             let candidate = point(u64::MAX - 2, applied, 4);
             let evidence = Evidence::new(fence.clone(), candidate, history).unwrap();
@@ -23,11 +28,12 @@ fn source_evidence_rpo_uses_only_checked_application_sequences() {
                 "PrimaryFenceSourceEvidenceV1([redacted])"
             );
         }
-        let before_fence = History::new(fence.lineage(), anchor, observed, anchor).unwrap();
+        let before_fence =
+            History::new_unstepped_for_test(fence.lineage(), anchor, observed, anchor).unwrap();
         assert!(Evidence::new(fence.clone(), anchor, before_fence).is_err());
         let beyond = point(u64::MAX - 2, head + 1, 4);
         assert!(Evidence::new(fence.clone(), beyond, history).is_err());
-        let different_head = History::new(
+        let different_head = History::new_unstepped_for_test(
             fence.lineage(),
             anchor,
             point(u64::MAX, head + 1, 6),
@@ -35,7 +41,8 @@ fn source_evidence_rpo_uses_only_checked_application_sequences() {
         )
         .unwrap();
         assert!(Evidence::new(fence.clone(), anchor, different_head).is_err());
-        let foreign = History::new(lineage(3, 3), anchor, history.tail(), anchor).unwrap();
+        let foreign =
+            History::new_unstepped_for_test(lineage(3, 3), anchor, history.tail(), anchor).unwrap();
         assert!(Evidence::new(fence, anchor, foreign).is_err());
     }
 }
@@ -66,7 +73,7 @@ fn source_evidence_carriage_refuses_frozen_fence_bytes_and_checks_component_cons
     let record = Evidence::new(
         expected.clone(),
         applied,
-        History::new(expected.lineage(), anchor, tail, anchor).unwrap(),
+        History::new_unstepped_for_test(expected.lineage(), anchor, tail, anchor).unwrap(),
     )
     .unwrap()
     .encode_fence_record()

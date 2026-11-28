@@ -397,15 +397,15 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredChangelogHistoryStateV3",
-        "11c4472baec1ada4897291ee4ebc86dd8ae8f4b3c878cd71d9bafb0c3b208098",
+        "114b67185811940cca5a9c45d2a38f9bd6aecaccc69f1878b3ec770a74c2b74e",
     ),
     (
         "riffdb.storage.v1.StoredReplicationFollowerStateV3",
-        "5aa878947408110dc323a3d8805604a07e64eaaf39fe1f554f2654825ce67dde",
+        "faadceb7a7f1475e0059eb100ad72a82e4cd23b16038e33dfe5c5d6a3d25a5ba",
     ),
     (
         "riffdb.storage.v1.StoredReplicationSourceHoldV1",
-        "742a2966ddf730bc5ac371c3881a321d362000c1d8ff1c11162bc6dc65ac61cc",
+        "9947e7fc63222316a0880d6be34c1d01914e90f72ae9aee91352777dc83e96d5",
     ),
     (
         "riffdb.storage.v1.StoredCommandCapsuleV7",
@@ -417,7 +417,7 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredReplicationSourceHoldV2",
-        "be8a329f7233292ae16e605e6a8d2b547ba19b848b878a2161cde5878f95155e",
+        "703c7a2643215c3bc5704d44ced5550b101cf1121a67cebfaff463fe1fe94712",
     ),
     (
         "riffdb.storage.v1.StoredApplicationExportOperationV2",
@@ -433,7 +433,7 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredReplicationAdministrationV1",
-        "06ec2dcfbce5316142fa66ec954e75623382fae5e4e98eaed793871f862fd46d",
+        "1ba785f43144e2cda2947f5e587cb2fc8f0048b7b5555a0c9dd29752cb275a75",
     ),
     (
         "riffdb.storage.v1.StoredAuthoritativeStateCatalogV2",
@@ -441,15 +441,15 @@ const FROZEN_READABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.ReplicationPrimaryAdmissionV1",
-        "2877bc84f263b3c4667291484a59730570a727edfe6dda1b24786eed93482ea7",
+        "56b02903ba9ac8a9e1cc30aad5bfac3a88761cca585be4b7250d64ca0e754210",
     ),
     (
         "riffdb.storage.v1.StoredPrimaryFenceAdministrationV1",
-        "65512bfab94d054534f7cadedd5b2dc8fabd4152125f565483eaf1f5348a92af",
+        "566313eb748609d63f609844eee49545cd0a69f95af70fb0ddd07e050f57f596",
     ),
     (
         "riffdb.storage.v1.StoredPromotionAdministrationV1",
-        "a94f474fa98024e74b298541dac061cf50c829604dd2876fc4a38db0d5ef3fa8",
+        "f198c7803152dd79f4791085e7755313c610c17a781a82fce6b503a3dd809835",
     ),
     (
         "riffdb.storage.v1.CapabilityRecordV1",
@@ -792,15 +792,15 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredChangelogHistoryStateV3",
-        "11c4472baec1ada4897291ee4ebc86dd8ae8f4b3c878cd71d9bafb0c3b208098",
+        "114b67185811940cca5a9c45d2a38f9bd6aecaccc69f1878b3ec770a74c2b74e",
     ),
     (
         "riffdb.storage.v1.StoredReplicationFollowerStateV3",
-        "5aa878947408110dc323a3d8805604a07e64eaaf39fe1f554f2654825ce67dde",
+        "faadceb7a7f1475e0059eb100ad72a82e4cd23b16038e33dfe5c5d6a3d25a5ba",
     ),
     (
         "riffdb.storage.v1.StoredReplicationSourceHoldV1",
-        "742a2966ddf730bc5ac371c3881a321d362000c1d8ff1c11162bc6dc65ac61cc",
+        "9947e7fc63222316a0880d6be34c1d01914e90f72ae9aee91352777dc83e96d5",
     ),
     (
         "riffdb.storage.v1.StoredCommandCapsuleV7",
@@ -812,7 +812,7 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredReplicationSourceHoldV2",
-        "be8a329f7233292ae16e605e6a8d2b547ba19b848b878a2161cde5878f95155e",
+        "703c7a2643215c3bc5704d44ced5550b101cf1121a67cebfaff463fe1fe94712",
     ),
     (
         "riffdb.storage.v1.StoredApplicationExportOperationV2",
@@ -828,7 +828,7 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.StoredReplicationAdministrationV1",
-        "06ec2dcfbce5316142fa66ec954e75623382fae5e4e98eaed793871f862fd46d",
+        "1ba785f43144e2cda2947f5e587cb2fc8f0048b7b5555a0c9dd29752cb275a75",
     ),
     (
         "riffdb.storage.v1.StoredAuthoritativeStateCatalogV2",
@@ -836,15 +836,15 @@ const FROZEN_WRITABLE: &[(&str, &str)] = &[
     ),
     (
         "riffdb.storage.v1.ReplicationPrimaryAdmissionV1",
-        "2877bc84f263b3c4667291484a59730570a727edfe6dda1b24786eed93482ea7",
+        "56b02903ba9ac8a9e1cc30aad5bfac3a88761cca585be4b7250d64ca0e754210",
     ),
     (
         "riffdb.storage.v1.StoredPrimaryFenceAdministrationV1",
-        "65512bfab94d054534f7cadedd5b2dc8fabd4152125f565483eaf1f5348a92af",
+        "566313eb748609d63f609844eee49545cd0a69f95af70fb0ddd07e050f57f596",
     ),
     (
         "riffdb.storage.v1.StoredPromotionAdministrationV1",
-        "a94f474fa98024e74b298541dac061cf50c829604dd2876fc4a38db0d5ef3fa8",
+        "f198c7803152dd79f4791085e7755313c610c17a781a82fce6b503a3dd809835",
     ),
     (
         "riffdb.storage.v1.StoredRecordRegistryV3",

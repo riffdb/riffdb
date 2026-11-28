@@ -122,13 +122,11 @@ pub(crate) fn observe_for_voters(
         // Startup and the source-control writer prove exact receipt ancestry.
         // This observational read checks shape/frontiers, never upgrades decoded
         // holds into retention permission or replays their receipt payloads.
-        ChangelogHistoryStateV3::new(
-            history.lineage(),
-            history.minimum_resume(),
-            history.tail(),
-            hold.fence(),
-        )
-        .map_err(value_error)?;
+        if !history.minimum_resume().precedes_or_equals(hold.fence())
+            || !hold.fence().precedes_or_equals(history.tail())
+        {
+            return Err(corrupt().into());
+        }
         if counted {
             count = count.checked_add(1).ok_or_else(limit)?;
             insert_top_acknowledged(&mut top_acknowledged, hold.fence());

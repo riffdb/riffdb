@@ -229,13 +229,13 @@ impl<'a> RecoveryWalk<'a> {
             }
             self.history = summary.advance_history(self.history).map_err(value_error)?;
             if let Some(proof) = frame.source_reclamation_proof() {
-                self.history = riffdb_storage_api::ChangelogHistoryStateV3::new(
-                    self.history.lineage(),
-                    self.history.anchor(),
-                    self.history.tail(),
-                    proof.retained().minimum_resume(),
-                )
-                .map_err(value_error)?;
+                self.history = self
+                    .history
+                    .with_minimum_resume(
+                        proof.retained().minimum_resume(),
+                        proof.retained().minimum_resume_epoch(),
+                    )
+                    .map_err(value_error)?;
             }
         }
         self.frames = self.frames.checked_add(1).ok_or_else(corrupt)?;
@@ -505,13 +505,12 @@ fn materialize_native_frame(
         crate::changelog_source_reclamation_journal::stage(transaction, proof, successor)?;
         // The checked cut changes the retained floor as well as the receipt
         // tail. Carry that exact physical successor into the next frame.
-        successor = ChangelogHistoryStateV3::new(
-            successor.lineage(),
-            successor.anchor(),
-            successor.tail(),
-            proof.retained().minimum_resume(),
-        )
-        .map_err(value_error)?;
+        successor = successor
+            .with_minimum_resume(
+                proof.retained().minimum_resume(),
+                proof.retained().minimum_resume_epoch(),
+            )
+            .map_err(value_error)?;
         if read_checkpoint_roots_for_write(transaction)? != Some(successor) {
             return Err(storage_error(StorageErrorKind::CorruptData));
         }

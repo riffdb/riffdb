@@ -66,7 +66,8 @@ fn history_follower_and_hold_codecs_preserve_both_catalog_bindings() {
         AuthoritativeStateCatalogV2.digest(),
     ] {
         let source = lineage(catalog);
-        let history = History::new(source, point(), point(), point()).unwrap();
+        let history =
+            History::new(source, point(), point(), point(), source.leadership_epoch()).unwrap();
         assert_eq!(
             *decode_changelog_history_state_v3(
                 encode_changelog_history_state_v3(history)
@@ -252,7 +253,8 @@ fn successor_history_validates_fence_and_preserves_exact_catalog_on_roundtrip() 
     let frame = ChangelogFrameV3::decode(&bytes).unwrap();
     let receipt = &frame.receipts()[0];
     let source = lineage(AuthoritativeStateCatalogV2.digest());
-    let history = History::new(source, point(), point(), point()).unwrap();
+    let history =
+        History::new(source, point(), point(), point(), source.leadership_epoch()).unwrap();
     let successor = history.advance(receipt).unwrap();
     successor.validate_terminal_receipt(receipt).unwrap();
     assert_eq!(successor.lineage(), source);
@@ -278,7 +280,8 @@ fn catalog_bound_roots_and_archive_have_canonical_vectors() {
         ("v2", AuthoritativeStateCatalogV2.digest()),
     ] {
         let source = lineage(catalog);
-        let history = History::new(source, point(), point(), point()).unwrap();
+        let history =
+            History::new(source, point(), point(), point(), source.leadership_epoch()).unwrap();
         let follower = ReplicationFollowerStateV3::attached(
             riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
                 .unwrap(),
@@ -345,7 +348,8 @@ fn bootstrap_manifest(source: Lineage) -> riffdb_storage_api::ReplicationBootstr
         ReplicationBootstrapFenceV3 as Fence, ReplicationBootstrapPageV3 as Page,
         ReplicationBootstrapTranscriptV3 as Transcript,
     };
-    let history = History::new(source, point(), point(), point()).unwrap();
+    let history =
+        History::new(source, point(), point(), point(), source.leadership_epoch()).unwrap();
     let fence = Fence::new(ReplicationSourceHoldIdV1::new([7; 16]).unwrap(), history);
     let mut transcript = Transcript::new(fence);
     let mut prior = fence.digest();

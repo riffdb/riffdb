@@ -212,10 +212,12 @@ impl ReplicationSourceControl {
         let mut rows = Vec::with_capacity(256);
         let mut bytes = 0_usize;
         let mut retained_floor = floor;
+        let mut reclaimed = crate::store::ReclaimedEpoch::new(history);
         for sequence in history.minimum_resume().sequence().get()..floor.sequence().get() {
             let sequence = riffdb_storage_api::ChangelogTransactionSequence::new(sequence)
                 .ok_or_else(corrupt)?;
             let receipt = source.receipt(sequence, None)?.ok_or_else(corrupt)?;
+            reclaimed.observe(&receipt)?;
             let canonical = receipt.encode().map_err(value_error)?;
             let next = bytes.checked_add(canonical.len()).ok_or_else(corrupt)?;
             if next > riffdb_storage_api::MAX_CHANGELOG_FRAME_BYTES {
@@ -230,13 +232,12 @@ impl ReplicationSourceControl {
         if rows.is_empty() {
             return Err(storage_error(StorageErrorKind::LimitExceeded));
         }
-        let retained = History::new(
-            history.lineage(),
-            history.anchor(),
-            history.tail(),
-            retained_floor,
-        )
-        .map_err(value_error)?;
+        let floor_receipt = source
+            .receipt(retained_floor.sequence(), None)?
+            .ok_or_else(corrupt)?;
+        let retained = history
+            .with_minimum_resume(retained_floor, reclaimed.at_floor(&floor_receipt)?)
+            .map_err(value_error)?;
         let prepared = PreparedCut {
             license,
             proof: SourceReclamationProof::new(history, retained, rows)
@@ -658,8 +659,13 @@ mod checkpoint_replacement_tests {
                 .unwrap()
             })
             .collect();
-        let retained =
-            History::new(history.lineage(), history.anchor(), history.tail(), floor).unwrap();
+        let retained = History::new_unstepped_for_test(
+            history.lineage(),
+            history.anchor(),
+            history.tail(),
+            floor,
+        )
+        .unwrap();
         let proof = SourceReclamationProof::new(history, retained, rows).unwrap();
         walk.release_completed_pin();
         drop(source);
@@ -770,8 +776,13 @@ mod checkpoint_replacement_tests {
                 .unwrap()
             })
             .collect();
-        let retained =
-            History::new(history.lineage(), history.anchor(), history.tail(), floor).unwrap();
+        let retained = History::new_unstepped_for_test(
+            history.lineage(),
+            history.anchor(),
+            history.tail(),
+            floor,
+        )
+        .unwrap();
         let proof = SourceReclamationProof::new(history, retained, rows).unwrap();
         walk.release_completed_pin();
         drop(source);

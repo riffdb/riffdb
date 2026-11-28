@@ -40,7 +40,7 @@ fn hold(fence: Point) -> Hold {
 }
 
 fn history(minimum: Point, tail: Point) -> History {
-    History::new(lineage(1, 1), minimum, tail, minimum).unwrap()
+    History::new_unstepped_for_test(lineage(1, 1), minimum, tail, minimum).unwrap()
 }
 
 #[test]
@@ -159,7 +159,8 @@ fn follower_budget_handles_the_complete_application_counter_range_without_wrappi
 fn follower_budget_observes_a_hold_from_before_an_epoch_step() {
     let budget = FollowerHoldBudget::new(10).unwrap();
     let anchor = point(1, 0, 0);
-    let stepped = History::new(lineage(1, 4), anchor, point(20, 3, 1), anchor).unwrap();
+    let stepped =
+        History::new_unstepped_for_test(lineage(1, 4), anchor, point(20, 3, 1), anchor).unwrap();
     let observation = budget.observe(hold(anchor), stepped).unwrap();
     assert_eq!(observation.application_lag_sequences(), 3);
 }

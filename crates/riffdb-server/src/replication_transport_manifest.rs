@@ -23,7 +23,7 @@ pub(super) fn bytes() -> Vec<u8> {
     );
     let fence = ReplicationBootstrapFenceV3::new(
         ReplicationSourceHoldIdV1::new([0x18; 16]).unwrap(),
-        ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
+        ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point).unwrap(),
     );
     let mut transcript = ReplicationBootstrapTranscriptV3::new(fence);
     let mut previous = fence.digest();

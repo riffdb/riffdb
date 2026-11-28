@@ -21,7 +21,7 @@ fn root_validation_rejects_checksum_valid_history_with_different_catalog_without
     let path = root.join("database.redb");
     let (store, history) = fresh(&path);
     let database: &Database = &store.shared.database;
-    let foreign = ChangelogHistoryStateV3::new(
+    let foreign = ChangelogHistoryStateV3::new_unstepped_for_test(
         successor_lineage(),
         history.anchor(),
         history.tail(),

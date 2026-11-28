@@ -1759,6 +1759,8 @@ pub struct StoredChangelogHistoryStateV3 {
     pub minimum_resume: ::core::option::Option<
         stored_changelog_history_state_v3::Position,
     >,
+    #[prost(uint64, tag = "8")]
+    pub minimum_resume_epoch: u64,
 }
 /// Nested message and enum types in `StoredChangelogHistoryStateV3`.
 pub mod stored_changelog_history_state_v3 {

@@ -69,7 +69,7 @@ fn migration_immutable_witness_accepts_receipted_progress_but_not_authority_chan
     let current = capture_v3_history(&store.shared.database.begin_read().unwrap())
         .unwrap()
         .unwrap();
-    let shortened = riffdb_storage_api::ChangelogHistoryStateV3::new(
+    let shortened = riffdb_storage_api::ChangelogHistoryStateV3::new_unstepped_for_test(
         current.lineage(),
         current.anchor(),
         current.tail(),

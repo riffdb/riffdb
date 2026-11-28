@@ -121,7 +121,8 @@ mod tests {
         };
         let old = point(2, 2);
         let head = point(8, 7);
-        let history = History::new(lineage, point(1, 0), head, point(1, 0)).unwrap();
+        let history =
+            History::new_unstepped_for_test(lineage, point(1, 0), head, point(1, 0)).unwrap();
         for expiry in [None, CommitSequence::new(6)] {
             let original = Policy::new(
                 hold(old),

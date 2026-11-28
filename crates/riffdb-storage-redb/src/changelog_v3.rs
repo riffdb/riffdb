@@ -199,6 +199,7 @@ impl ValidatedReceiptSummaryV3 {
             history.anchor(),
             self.point(),
             history.minimum_resume(),
+            history.minimum_resume_epoch(),
         )
     }
 }

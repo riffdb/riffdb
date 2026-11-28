@@ -76,7 +76,8 @@ fn empty_baseline_cursor(seed: u64) -> EmptyBaselineCursor {
         .map(AuthoritativeStateStepV3::EndNamespace)
         .collect();
     EmptyBaselineCursor {
-        history: ChangelogHistoryStateV3::new(lineage, point, point, point).unwrap(),
+        history: ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point, point, point)
+            .unwrap(),
         steps,
     }
 }
@@ -163,7 +164,8 @@ fn cursor_from_entities(
         steps.push_back(AuthoritativeStateStepV3::EndNamespace(ns));
     }
     ExactModelStateCursor {
-        history: ChangelogHistoryStateV3::new(lineage, anchor, tail, anchor).unwrap(),
+        history: ChangelogHistoryStateV3::new_unstepped_for_test(lineage, anchor, tail, anchor)
+            .unwrap(),
         steps,
     }
 }

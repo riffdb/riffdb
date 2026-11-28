@@ -19,4 +19,8 @@ message StoredChangelogHistoryStateV3 {
   Position anchor = 5;
   Position tail = 6;
   Position minimum_resume = 7;
+  // The boundary epoch in force at minimum_resume (ADR-0403 decision 9):
+  // the epoch of the nearest promotion or restore anchor or epoch step at or
+  // below it. Never 0, never above leadership_epoch.
+  uint64 minimum_resume_epoch = 8;
 }

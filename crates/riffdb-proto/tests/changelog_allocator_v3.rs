@@ -44,7 +44,7 @@ fn v3_catalog_and_leadership_roots_have_distinct_bounded_registry_identities() {
 // req: REP-003, STO-012, REC-001
 fn v3_history_and_follower_roots_have_bounded_noninterchangeable_identities() {
     for (name, tag, bound) in [
-        ("riffdb.storage.v1.StoredChangelogHistoryStateV3", 71, 281),
+        ("riffdb.storage.v1.StoredChangelogHistoryStateV3", 71, 292),
         (
             "riffdb.storage.v1.StoredReplicationFollowerStateV3",
             72,

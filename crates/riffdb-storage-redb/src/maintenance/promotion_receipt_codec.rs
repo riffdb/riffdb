@@ -83,6 +83,8 @@ pub(in crate::maintenance) fn encode_promotion_receipt(
             ] {
                 encode_point(&mut out, point)?;
             }
+            // The source history's minimum-resume epoch (ADR-0403 decision 9).
+            out.u64(history.minimum_resume_epoch().get())?;
             let lineage = selection.published_lineage();
             out.bytes(lineage.database_id().as_bytes())?;
             out.u64(lineage.history_incarnation())?;
@@ -175,6 +177,13 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
                 decode_point(&mut input)?,
             )
             .map_err(value_error)?;
+            // Fence evidence names its lineage epoch at the minimum resume
+            // point; any other recorded epoch is not this receipt.
+            if LeadershipEpochV1::new(input.u64()?).ok_or_else(corrupt)?
+                != evidence.source_history().minimum_resume_epoch()
+            {
+                return Err(corrupt());
+            }
             let lineage = Lineage::new_with_catalog(
                 DatabaseId::from_bytes(input.array()?).map_err(|_| corrupt())?,
                 input.u64()?,
@@ -305,6 +314,7 @@ fn decode_designated_selection(
         decode_point(input)?,
         decode_point(input)?,
         decode_point(input)?,
+        LeadershipEpochV1::new(input.u64()?).ok_or_else(corrupt)?,
     )
     .map_err(|_| corrupt())?;
     if history.tail() != applied {

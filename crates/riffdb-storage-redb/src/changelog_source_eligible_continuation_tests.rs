@@ -141,7 +141,7 @@ fn source_byte_continuation_matches_exact_pinned_full_walk() {
         .collect();
     let proof = SourceReclamationProof::new(
         before_cut,
-        History::new(
+        History::new_unstepped_for_test(
             before_cut.lineage(),
             before_cut.anchor(),
             before_cut.tail(),

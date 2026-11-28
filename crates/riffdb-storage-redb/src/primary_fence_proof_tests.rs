@@ -185,7 +185,7 @@ fn primary_fence_source_evidence_keeps_pruned_registration_evidence_but_requires
             }
         }
         let pruned =
-            History::new(before.lineage(), before.anchor(), before.tail(), applied).unwrap();
+            History::new_unstepped_for_test(before.lineage(), before.anchor(), before.tail(), applied).unwrap();
         let bytes = encode_changelog_history_state_v3(pruned).unwrap();
         write
             .open_table(crate::layout::META)

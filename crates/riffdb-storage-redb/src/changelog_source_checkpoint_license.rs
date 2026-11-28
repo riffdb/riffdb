@@ -303,7 +303,7 @@ mod tests {
             history.lineage().catalog_digest(),
         )
         .unwrap();
-        let changed = History::new(
+        let changed = History::new_unstepped_for_test(
             foreign,
             history.anchor(),
             history.tail(),

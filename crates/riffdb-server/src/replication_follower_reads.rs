@@ -394,7 +394,8 @@ mod publication_order_tests {
                 DualFrontier::new(None, AdministrationSequence::new(sequence)),
             )
         };
-        ChangelogHistoryStateV3::new(lineage, point(1), point(tail), point(1)).unwrap()
+        ChangelogHistoryStateV3::new_unstepped_for_test(lineage, point(1), point(tail), point(1))
+            .unwrap()
     }
 
     /// A follower that applies an epoch step keeps publishing reads: the

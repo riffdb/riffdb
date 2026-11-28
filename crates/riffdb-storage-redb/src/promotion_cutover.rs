@@ -599,17 +599,14 @@ pub(crate) fn history_of(
     receipt: &AuthoritativeTransactionV3,
 ) -> Result<ChangelogHistoryStateV3, StorageError> {
     let point = ChangelogHistoryPointV3::from_receipt(receipt).map_err(|_| corrupt())?;
-    ChangelogHistoryStateV3::new(
-        record
-            .attempt()
-            .selection()
-            .ok_or_else(corrupt)?
-            .published_lineage(),
-        point,
-        point,
-        point,
-    )
-    .map_err(|_| corrupt())
+    let lineage = record
+        .attempt()
+        .selection()
+        .ok_or_else(corrupt)?
+        .published_lineage();
+    // The promotion anchor is a boundary at the published epoch.
+    ChangelogHistoryStateV3::new(lineage, point, point, point, lineage.leadership_epoch())
+        .map_err(|_| corrupt())
 }
 
 /// Complete audit reciprocity is retained even when the physical anchor is

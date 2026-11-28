@@ -964,9 +964,13 @@ fn journal_recovery_validates_referenced_preimages_without_enumerating_untouched
         &riffdb_storage_api::AuthoritativeTransactionV3::decode(&canonical(4)).unwrap(),
     )
     .unwrap();
-    let retained =
-        ChangelogHistoryStateV3::new(history.lineage(), history.anchor(), history.tail(), floor)
-            .unwrap();
+    let retained = ChangelogHistoryStateV3::new_unstepped_for_test(
+        history.lineage(),
+        history.anchor(),
+        history.tail(),
+        floor,
+    )
+    .unwrap();
     let cut = JournalFrame::source_reclamation(
         crate::journal::SourceReclamationProof::new(history, retained, removed).unwrap(),
         [0x42; 32],
