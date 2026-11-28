@@ -258,6 +258,10 @@ jobs:
           ./scripts/check-shipped-binary-features --self-test
       - name: Run the production-feature-set refusal tests
         run: ./scripts/check-production-refusals
+      - name: Check production code does not print directly
+        run: |
+          ./scripts/check-production-prints
+          ./scripts/check-production-prints --self-test
       - name: Check requirement coverage
         run: ./scripts/check-requirement-coverage
       - name: Check ADR obligations

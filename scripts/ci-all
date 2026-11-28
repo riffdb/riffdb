@@ -48,6 +48,9 @@ cargo machete
 ./scripts/check-workspace-policy
 ./scripts/check-dead-code-allowances
 ./scripts/check-dead-code-allowances --self-test
+# Direct stdout/stderr prints bypass redacted operational logging (ADR-0341).
+./scripts/check-production-prints
+./scripts/check-production-prints --self-test
 ./scripts/check-consensus-confinement
 ./scripts/check-consensus-confinement --self-test
 # ADR-0399 decisions 6 to 8: no conversion, upgrade command, release edge or

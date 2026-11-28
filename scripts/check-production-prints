@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Refuse direct stdout/stderr printing from production crate source.
+
+`println!`, `eprintln!`, `print!`, `eprint!` and `dbg!` in production code
+bypass the redacted operational logging (ADR-0341 decision 3): a direct print
+reaches no redaction, no severity filter and no bounded sink, can carry a path,
+key, value or secret, and pollutes a daemon's stdout and stderr.
+
+Scanned: every `crates/*/src/**/*.rs` file a production build compiles.
+Exempt, and nothing else:
+
+  1. code compiled only for tests: a file every `mod` path to which is gated by
+     `#[cfg(test)]` or `test-fixtures`, and an item, statement, match arm or
+     variant so gated (scripts/lib/rust_production_source.py decides both);
+  2. the composition crates scripts/check-crate-graph names (test kits,
+     simulators, benchmark roots), which no production crate may depend on
+     except as a dev-dependency;
+  3. the ALLOWLIST below: binary entry points and CLI commands whose output is
+     their interface, each scoped to the named functions or to a whole file
+     that is itself an entry point, with the reason it is not library code;
+  4. the PENDING ledger below: known library prints whose removal needs a
+     decision this check cannot make, held at an exact per-file count.
+
+Comments and string literals never match. An allowlist entry that no longer
+covers a print is refused, and a pending count must match exactly, so neither
+list can outlive what it justifies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+from lib.rust_production_source import gated_lines, gated_modules, source_views, tracked_files
+
+ROOT = Path(__file__).resolve().parent.parent
+PRINT = re.compile(r"\b(e?println|e?print|dbg)!\s*[(\[{]")
+COMPOSITION = re.compile(r"^COMPOSITION\s*=\s*%w\[(.*?)\]", re.MULTILINE | re.DOTALL)
+
+# Permanent entries: (path, functions or None for the whole file, reason). A
+# function-scoped entry admits a print only inside the body of a function of
+# that name in that file.
+ALLOWLIST: tuple[tuple[str, tuple[str, ...] | None, str], ...] = (
+    (
+        "crates/riffdb-server/src/daemon.rs",
+        ("riffdbd_main",),
+        "riffdbd's process entry (called only from src/main.rs): ADR-0341 decision 4 "
+        "pre-subscriber emergency output when the operational log pipeline never started; "
+        "each line names only closed kinds and redacted-by-construction errors",
+    ),
+    (
+        "crates/riffdb-driver-host/src/main.rs",
+        None,
+        "riffdb-driverd binary entry point: version, usage and startup refusal output",
+    ),
+    (
+        "crates/riffdb-driver-host/src/operator_main.rs",
+        None,
+        "riffdb-operator-driverd binary entry point: version, usage and startup refusal output",
+    ),
+    (
+        "crates/riffdb-mcp-stdio/src/main.rs",
+        None,
+        "riffdb-mcp binary entry point: usage and refusals on stderr; stdout carries only the MCP protocol",
+    ),
+    (
+        "crates/riffdb-api-mcp/src/bin/riffdb-builder-mcp.rs",
+        None,
+        "riffdb-builder-mcp binary entry point (stdio feature only): startup refusal output",
+    ),
+    # riffdb-cli's library is linked by the `riffdb` binary alone (no workspace
+    # crate takes it as a normal dependency); its terminal output is the CLI's
+    # interface (ADR-0041).
+    ("crates/riffdb-cli/src/project.rs", None, "`riffdb dev` and project command progress and refusals"),
+    ("crates/riffdb-cli/src/batch.rs", None, "`riffdb batch --progress` per-item progress on stderr"),
+    ("crates/riffdb-cli/src/follower_switchover.rs", None, "switchover operation identities for the operator"),
+    ("crates/riffdb-cli/src/generated/app.rs", None, "generated CLI dispatch: rendered diagnostics and refusals"),
+)
+
+# Known library prints awaiting a decision this check cannot make: (path, exact
+# count, reason). The count is exact, so a new print in one of these files is
+# refused and a removed one must be struck from here; the ledger only shrinks.
+PENDING: tuple[tuple[str, int, str], ...] = tuple(
+    (path, count, reason)
+    for reason, entries in (
+        (
+            "numeric endurance/performance evidence line parsed from daemon stderr "
+            "(scripts/lib/ticketdesk_lifecycle_*, docs/configuration.md); storage cannot "
+            "reach ADR-0341's server-only pipeline, and moving the emission behind the "
+            "server's Diagnostic registry is a design change",
+            (
+                ("crates/riffdb-storage-redb/src/changelog_bootstrap_custody.rs", 1),
+                ("crates/riffdb-storage-redb/src/changelog_source_eligible_bytes.rs", 2),
+                ("crates/riffdb-storage-redb/src/checkpoint_rewrite.rs", 1),
+                ("crates/riffdb-storage-redb/src/extent_reclamation.rs", 1),
+                ("crates/riffdb-storage-redb/src/extent_reclamation/physical_bytes.rs", 2),
+                ("crates/riffdb-storage-redb/src/retention/logical_observer.rs", 2),
+                ("crates/riffdb-storage-redb/src/store_changelog_source_control.rs", 1),
+            ),
+        ),
+        (
+            "legacy-journal refusal prints a filesystem path; the file is guarantee tier",
+            (("crates/riffdb-storage-redb/src/store.rs", 2),),
+        ),
+        (
+            "public DriverSocket library API prints peer rejections; the crate is surface tier",
+            (("crates/riffdb-driver-host/src/socket.rs", 3),),
+        ),
+    )
+    for path, count in entries
+)
+
+
+def composition_crates(root: Path) -> set[str]:
+    try:
+        source = (root / "scripts/check-crate-graph").read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    found = COMPOSITION.search(source)
+    return set(found.group(1).split()) if found else set()
+
+
+def scanned_source(name: str, composition: set[str]) -> bool:
+    parts = name.split("/")
+    if len(parts) < 4 or parts[0] != "crates" or parts[2] != "src" or not name.endswith(".rs"):
+        return False
+    return parts[1] not in composition
+
+
+def function_spans(code: list[str], names: tuple[str, ...]) -> list[tuple[int, int]]:
+    """Zero-based inclusive line spans of the bodies of the named functions."""
+    spans: list[tuple[int, int]] = []
+    header = re.compile(r"\bfn\s+(?:" + "|".join(re.escape(name) for name in names) + r")\b")
+    for start, line in enumerate(code):
+        if not header.search(line):
+            continue
+        depth = 0
+        opened = False
+        for row in range(start, len(code)):
+            text = code[row] if row != start else code[row][header.search(line).end() :]
+            for char in text:
+                if char == "{":
+                    depth += 1
+                    opened = True
+                elif char == "}":
+                    depth -= 1
+                elif char == ";" and not opened and depth == 0:
+                    break
+                if opened and depth == 0:
+                    break
+            else:
+                continue
+            break
+        if opened:
+            spans.append((start, row))
+    return spans
+
+
+def check(
+    root: Path,
+    allowlist: tuple[tuple[str, tuple[str, ...] | None, str], ...] = ALLOWLIST,
+    pending_ledger: tuple[tuple[str, int, str], ...] = PENDING,
+) -> tuple[list[str], int]:
+    names = tracked_files(root)
+    composition = composition_crates(root)
+    gated_files = gated_modules(root, names)
+    allowlisted = {path: (functions, reason) for path, functions, reason in allowlist}
+    pending = {path: count for path, count, _ in pending_ledger}
+    used: set[str] = set()
+    counted: dict[str, int] = {}
+    errors: list[str] = []
+    scanned = 0
+    for name in names:
+        if not scanned_source(name, composition) or name in gated_files:
+            continue
+        views = source_views(root, name)
+        if views is None:
+            continue
+        scanned += 1
+        _, code = views
+        skipped = gated_lines(views)
+        entry = allowlisted.get(name)
+        spans = function_spans(code, entry[0]) if entry and entry[0] else None
+        for index, line in enumerate(code):
+            if index in skipped:
+                continue
+            for match in PRINT.finditer(line):
+                if name in pending:
+                    counted[name] = counted.get(name, 0) + 1
+                    continue
+                if entry is not None and (spans is None or any(a <= index <= b for a, b in spans)):
+                    used.add(name)
+                    continue
+                errors.append(
+                    f"{name}:{index + 1}: `{match.group(1)}!` in production code; route it through "
+                    "redacted operational logging, gate it to tests, or delete it"
+                )
+    for path, _, _ in allowlist:
+        if path not in used:
+            errors.append(f"{path}: allowlist entry covers no production print; remove it")
+    for path, count in pending.items():
+        found = counted.get(path, 0)
+        if found > count:
+            errors.append(f"{path}: {found} production prints where the pending ledger records {count}; "
+                          "a new print is refused")
+        elif found < count:
+            errors.append(f"{path}: {found} production prints where the pending ledger records {count}; "
+                          "lower the ledger to match")
+    return errors, scanned
+
+
+def self_test() -> None:
+    allowlist = (
+        ("crates/d/src/daemon.rs", ("daemon_main",), "entry"),
+        ("crates/d/src/main.rs", None, "entry"),
+    )
+    pending = (("crates/p/src/lib.rs", 2, "pending"),)
+    clean = {
+        "scripts/check-crate-graph": "COMPOSITION = %w[riffdb-testkit\n riffdb-bench-root].freeze\n",
+        "crates/d/src/lib.rs": "pub mod daemon;\n",
+        "crates/d/src/daemon.rs": "pub fn daemon_main() {\n    eprintln!(\"RDB-LOG-0000\");\n}\n",
+        "crates/d/src/main.rs": "fn main() { println!(\"usage\"); }\n",
+        "crates/p/src/lib.rs": "pub fn p() { eprintln!(\"a\"); eprintln!(\"b\"); }\n",
+        "crates/s/src/lib.rs": (
+            "#[cfg(test)]\nmod tests;\n"
+            "#[cfg(any(test, feature = \"test-fixtures\"))]\nmod fixtures;\n"
+            "// println!(\"a comment\")\n"
+            "/* dbg!(x) */\n"
+            "const TEMPLATE: &str = \"eprintln!(\\\"generated\\\")\";\n"
+            "const RAW: &str = r#\"dbg!(x)\"#;\n"
+            "pub fn f() -> u8 {\n"
+            "    #[cfg(test)]\n    eprintln!(\"test-only statement\");\n"
+            "    #[cfg(feature = \"test-fixtures\")]\n    {\n        println!(\"fixture-only block\");\n    }\n"
+            "    3\n}\n"
+            "#[cfg(test)]\nmod inline {\n    fn t() { dbg!(1); }\n}\n"
+        ),
+        "crates/s/src/tests.rs": "fn t() { println!(\"t\"); }\n",
+        "crates/s/src/fixtures.rs": "fn t() { eprint!(\"t\"); }\n",
+        "crates/riffdb-testkit/src/lib.rs": "pub fn t() { eprintln!(\"scratch\"); }\n",
+    }
+
+    def run(label: str, overrides: dict[str, str]) -> list[str]:
+        files = dict(clean)
+        for name, body in overrides.items():
+            files[name] = files.get(name, "") + body
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch) / label
+            for name, body in files.items():
+                target = base / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(body, encoding="utf-8")
+            return check(base, allowlist, pending)[0]
+
+    errors = run("clean", {})
+    if errors:
+        raise SystemExit(f"self-test: a clean tree was refused: {errors}")
+
+    planted = (
+        ("println", "crates/s/src/lib.rs", {"crates/s/src/lib.rs": "pub fn g() { println!(\"leak\"); }\n"}),
+        ("eprintln", "crates/s/src/lib.rs", {"crates/s/src/lib.rs": "pub fn g() { std::eprintln!(\"x\"); }\n"}),
+        ("print", "crates/s/src/lib.rs", {"crates/s/src/lib.rs": "pub fn g() { print!(\"leak\"); }\n"}),
+        ("eprint", "crates/s/src/lib.rs", {"crates/s/src/lib.rs": "pub fn g() { eprint!(\"leak\"); }\n"}),
+        ("dbg", "crates/s/src/lib.rs", {"crates/s/src/lib.rs": "pub fn g(x: u8) -> u8 { dbg!(x) }\n"}),
+        # A gate on something other than tests does not exempt.
+        ("eprintln", "crates/s/src/lib.rs",
+         {"crates/s/src/lib.rs": "#[cfg(unix)]\npub fn g() { eprintln!(\"leak\"); }\n"}),
+        # A gated brace macro invocation ends at its closing brace.
+        ("eprintln", "crates/s/src/lib.rs",
+         {"crates/s/src/lib.rs": "#[cfg(test)]\nthread_local! {\n    static T: u8 = 0;\n}\n"
+                                 "pub fn g() { eprintln!(\"leak\"); }\n"}),
+        # A test-named file compiled by an ungated `mod` is production code.
+        ("eprintln", "crates/s/src/helper_tests.rs",
+         {"crates/s/src/lib.rs": "mod helper_tests;\n",
+          "crates/s/src/helper_tests.rs": "fn h() { eprintln!(\"leak\"); }\n"}),
+        # An allowlisted file admits prints only inside the named function.
+        ("eprintln", "crates/d/src/daemon.rs",
+         {"crates/d/src/daemon.rs": "fn helper() { eprintln!(\"leak\"); }\n"}),
+    )
+    for macro, name, overrides in planted:
+        errors = run("planted", overrides)
+        if not any(error.startswith(name + ":") and f"`{macro}!`" in error for error in errors):
+            raise SystemExit(f"self-test: planted `{macro}!` in {name} was not refused: {errors}")
+
+    errors = run("grown", {"crates/p/src/lib.rs": "fn q() { println!(\"c\"); }\n"})
+    if not any("a new print is refused" in error for error in errors):
+        raise SystemExit(f"self-test: a new print in a pending file was not refused: {errors}")
+    shrunk = dict(clean)
+    clean = dict(clean, **{"crates/p/src/lib.rs": "pub fn p() { eprintln!(\"a\"); }\n"})
+    errors = run("shrunk", {})
+    if not any("lower the ledger to match" in error for error in errors):
+        raise SystemExit(f"self-test: a stale pending count was not refused: {errors}")
+    clean = dict(shrunk, **{"crates/d/src/main.rs": "fn main() {}\n"})
+    errors = run("stale", {})
+    if not any("allowlist entry covers no production print" in error for error in errors):
+        raise SystemExit(f"self-test: a stale allowlist entry was not refused: {errors}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--self-test", action="store_true", help="prove each rule refuses a planted violation")
+    args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        print("check-production-prints (self-test): every planted print is refused and gated code is exempt.")
+        return 0
+    errors, scanned = check(ROOT)
+    if errors:
+        for error in errors:
+            print(f"check-production-prints: {error}", file=sys.stderr)
+        print(f"check-production-prints: {len(errors)} problem(s) across {scanned} production source file(s).",
+              file=sys.stderr)
+        return 1
+    print(f"check-production-prints: no direct print in {scanned} production source file(s) "
+          f"outside {len(ALLOWLIST)} allowlisted entry point(s) and "
+          f"{sum(count for _, count, _ in PENDING)} pending print(s) in {len(PENDING)} file(s):")
+    for path, count, reason in PENDING:
+        print(f"- pending {path} ({count}): {reason}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
