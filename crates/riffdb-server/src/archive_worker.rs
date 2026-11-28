@@ -202,21 +202,26 @@ impl ArchiveWorkersStatus {
 
     /// The archive health component's status, read live from every
     /// collector on each call: absent with no archive configured, degraded
-    /// while any collector records a failure or could not start, healthy
+    /// while any collector records a failure, could not start or has ended
+    /// (its thread exited or panicked, closing its status sender), healthy
     /// otherwise. It is never unavailable and carries no detail.
     pub(crate) fn health(&self) -> Option<riffdb_service::HealthComponentStatus> {
         use riffdb_service::HealthComponentStatus;
-        let Ok(registered) = self.inner.lock() else {
-            return Some(HealthComponentStatus::Degraded);
+        // Registration only extends this list, so a poisoned guard still
+        // holds a whole value; a panic beside it reports degraded, never a
+        // component when nothing is configured.
+        let (registered, poisoned) = match self.inner.lock() {
+            Ok(registered) => (registered, false),
+            Err(poisoned) => (poisoned.into_inner(), true),
         };
         if !registered.configured {
             return None;
         }
-        let failed = registered.unavailable
-            || registered
-                .receivers
-                .iter()
-                .any(|receiver| receiver.borrow().failure.is_some());
+        let failed = poisoned
+            || registered.unavailable
+            || registered.receivers.iter().any(|receiver| {
+                receiver.has_changed().is_err() || receiver.borrow().failure.is_some()
+            });
         Some(if failed {
             HealthComponentStatus::Degraded
         } else {
@@ -415,9 +420,10 @@ impl RunningArchiveWorkers {
     }
 
     pub(crate) fn register_status(&self, target: &ArchiveWorkersStatus) {
-        let Ok(mut registered) = target.inner.lock() else {
-            return;
-        };
+        let mut registered = target
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         registered.configured |= self.configured;
         registered.unavailable |=
             self.unavailable || self.workers.iter().any(|worker| worker.thread.is_none());

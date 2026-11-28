@@ -317,11 +317,6 @@ fn required_health_snapshot(
     OperationalHealthSnapshot::new(components).map_err(|_| OperationalStatusError::Integrity)
 }
 
-/// ADR-0379 decision 11: a retired promotion whose receipt is absent reports
-/// a degraded `promotion_receipt` component, and one whose loss is
-/// acknowledged reports it healthy with the acknowledged finding. Readiness
-/// is never lowered. A present receipt, or no retired promotion, reports no
-/// component.
 /// ADR-0406: archive collection reports its own component, read live from
 /// every collector on each request, only when an archive is configured.
 /// Authoritative storage is never changed for it (ADR-0203 decision 5).
@@ -338,6 +333,11 @@ fn attach_archive(
     OperationalHealthSnapshot::new(components).map_err(|_| OperationalStatusError::Integrity)
 }
 
+/// ADR-0379 decision 11: a retired promotion whose receipt is absent reports
+/// a degraded `promotion_receipt` component, and one whose loss is
+/// acknowledged reports it healthy with the acknowledged finding. Readiness
+/// is never lowered. A present receipt, or no retired promotion, reports no
+/// component.
 fn attach_promotion_receipt(
     snapshot: OperationalHealthSnapshot,
     receipt: Option<riffdb_storage_redb::RetiredPromotionReceiptV1>,

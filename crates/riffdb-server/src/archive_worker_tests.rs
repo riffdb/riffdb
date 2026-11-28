@@ -331,3 +331,49 @@ async fn archive_worker_notifies_confirmed_frame_observer_for_each_persisted_fra
         assert_eq!(summary, expected);
     }
 }
+
+/// `ADR-0406`: a collector whose thread ended or panicked closes its status
+/// sender and reports the archive degraded; a poisoned registry still reports
+/// no component when nothing is configured, and degraded when one is.
+#[test]
+fn an_ended_collector_or_a_poisoned_registry_reports_the_archive_degraded() {
+    use riffdb_service::HealthComponentStatus::{Degraded, Healthy};
+    let idle = || Status {
+        position: None,
+        caught_up: false,
+        failure: None,
+    };
+    let status = ArchiveWorkersStatus::new();
+    assert_eq!(status.health(), None);
+    let (sender, receiver) = watch::channel(idle());
+    {
+        let mut registered = status.inner.lock().unwrap();
+        registered.configured = true;
+        registered.receivers.push(receiver);
+    }
+    assert_eq!(status.health(), Some(Healthy));
+    drop(sender);
+    assert_eq!(status.health(), Some(Degraded), "an ended collector");
+
+    let poison = |status: &ArchiveWorkersStatus| {
+        let inner = Arc::clone(&status.inner);
+        let _ = std::thread::spawn(move || {
+            let _guard = inner.lock().unwrap();
+            panic!("poison the archive registry");
+        })
+        .join();
+        assert!(status.inner.is_poisoned());
+    };
+    let unconfigured = ArchiveWorkersStatus::new();
+    poison(&unconfigured);
+    assert_eq!(unconfigured.health(), None, "nothing is configured");
+    let configured = ArchiveWorkersStatus::new();
+    let (_sender, receiver) = watch::channel(idle());
+    {
+        let mut registered = configured.inner.lock().unwrap();
+        registered.configured = true;
+        registered.receivers.push(receiver);
+    }
+    poison(&configured);
+    assert_eq!(configured.health(), Some(Degraded), "a poisoned registry");
+}
