@@ -125,6 +125,19 @@ fn fixture(
     StoredPromotionAdministrationV1,
     ChangelogHistoryStateV3,
 ) {
+    fixture_with(scope, pending, ServiceIngressKindV1::Grpc)
+}
+
+fn fixture_with(
+    scope: &crate::test_path::ScopedDirectory,
+    pending: fn(ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1,
+    ingress: ServiceIngressKindV1,
+) -> (
+    std::path::PathBuf,
+    RedbMaintenanceStorage,
+    StoredPromotionAdministrationV1,
+    ChangelogHistoryStateV3,
+) {
     let mut source = crate::RedbStore::open(scope.join("source.redb")).unwrap();
     let id = DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap();
     source.initialize_database(id).unwrap();
@@ -181,10 +194,11 @@ fn fixture(
         ))
         .unwrap();
     owner.persist_promotion_receipt(&published).unwrap();
-    let record = StoredPromotionAdministrationV1::new(
+    let record = StoredPromotionAdministrationV1::new_catalog_bound(
         attempt,
         Timestamp::new(1234, 2).unwrap(),
-        ServiceIngressKindV1::Grpc,
+        ingress,
+        None,
     )
     .unwrap();
     (database_path, owner, record, history)
@@ -265,6 +279,159 @@ fn promotion_cutover_atomically_stamps_lineage_audit_and_complete_anchor() {
         crate::changelog_v3_roots::validate_retained_history(&database.begin_read().unwrap())
             .unwrap(),
         Some(after)
+    );
+}
+
+/// A designation attempt (ADR-0405) over the fixture's attached follower at
+/// its tail: designee node 2 at the anchor, node 1 one frame behind, at
+/// epoch E three above the source's.
+fn pending_designated(history: ChangelogHistoryStateV3) -> ReplicationPromotionReceiptV1 {
+    use riffdb_storage_api::control_store::{
+        ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1,
+    };
+    let lineage = history.lineage();
+    let tail = history.tail();
+    let report = ControlReportDigestInputV1 {
+        vote_term: 4,
+        leadership_epoch: lineage.leadership_epoch().get(),
+        transaction_sequence: tail.sequence().get(),
+        history_incarnation: lineage.history_incarnation(),
+        history_hash: tail.history_hash(),
+        prepared_cutover: None,
+    };
+    let behind = ControlReportDigestInputV1 {
+        transaction_sequence: tail.sequence().get() - 1,
+        history_hash: [0x11; 32],
+        ..report
+    };
+    let epoch = LeadershipEpochV1::new(lineage.leadership_epoch().get() + 3).unwrap();
+    let evidence = DesignationFenceEvidenceV1::new(
+        ControlClusterIdV1::new([0xc1; 16]).unwrap(),
+        ControlNodeIdV1::new(2).unwrap(),
+        epoch,
+        ReplicationSourceHoldIdV1::new([0x73; 16]).unwrap(),
+        [
+            (ControlNodeIdV1::new(1).unwrap(), behind),
+            (ControlNodeIdV1::new(2).unwrap(), report),
+        ]
+        .into(),
+        history,
+    )
+    .unwrap();
+    let request = ReplicationPromotionRequestV1::for_designation(
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10]).unwrap(),
+        &evidence,
+    )
+    .unwrap();
+    let selection = ReplicationPromotionSelectionV1::new_designated(
+        request,
+        ReplicationFollowerStateV3::attached(
+            riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10])
+                .unwrap(),
+            lineage,
+            tail,
+            Some(history.anchor()),
+        )
+        .unwrap(),
+        evidence,
+    )
+    .unwrap();
+    let mut attempt = ReplicationPromotionReceiptV1::attempted(
+        request,
+        RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).unwrap(),
+        AuditPrincipalV1::new(
+            ActorId::new("riffdb-control-plane").unwrap(),
+            ActorKind::Service,
+            CapabilityId::from_unix_milliseconds_and_random(1234, [8; 10]).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        ),
+        None,
+        Timestamp::new(1234, 1).unwrap(),
+    );
+    for phase in [
+        ReplicationPromotionPhaseV1::Draining,
+        ReplicationPromotionPhaseV1::Offline,
+    ] {
+        attempt
+            .advance(ReplicationPromotionStepV1::Phase(phase))
+            .unwrap();
+    }
+    attempt.record_selection(selection).unwrap();
+    attempt
+        .advance(ReplicationPromotionStepV1::Phase(
+            ReplicationPromotionPhaseV1::CutoverPending,
+        ))
+        .unwrap();
+    attempt
+}
+
+/// ADR-0405 decisions 2, 5 and 6: a designation promotion's cutover stamps
+/// exactly the designation's epoch with a new incarnation from the drained
+/// anchor, writes no epoch step, and its record, frozen with the cluster id,
+/// designee and reports, validates cold from the store alone (no control
+/// store exists here).
+// req: CPC-028
+#[test]
+fn a_designation_promotion_cutover_stamps_exactly_e_and_validates_cold() {
+    let scope = crate::test_path::ScopedDirectory::new("promotion-cutover-designation");
+    let (database_path, mut owner, record, history) = fixture_with(
+        &scope,
+        pending_designated,
+        ServiceIngressKindV1::ControlPlane,
+    );
+    // An operator ingress never carries a designation.
+    assert!(
+        StoredPromotionAdministrationV1::new_catalog_bound(
+            record.attempt().clone(),
+            Timestamp::new(1234, 2).unwrap(),
+            ServiceIngressKindV1::Grpc,
+            None,
+        )
+        .is_err()
+    );
+    owner.apply_promotion_cutover(&record).unwrap();
+    drop(owner);
+    let database = redb::Database::open(&database_path).unwrap();
+    let read = database.begin_read().unwrap();
+    let after = crate::changelog_v3_roots::validate_retained_history(&read)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.lineage().leadership_epoch().get(),
+        history.lineage().leadership_epoch().get() + 3,
+        "exactly E, never the source's plus one"
+    );
+    assert_eq!(
+        after.lineage().history_incarnation(),
+        history.lineage().history_incarnation() + 1
+    );
+    assert_eq!(after.anchor(), after.tail());
+    let audit = read.open_table(crate::layout::AUDIT).unwrap();
+    let control = audit
+        .get(crate::keys::encode_audit_key(record.administration_sequence()).as_slice())
+        .unwrap()
+        .unwrap();
+    let StoredAdministrationAuditRecordV1::Promotion(decoded) =
+        crate::codec::decode_administration_audit_record_v1(control.value())
+            .unwrap()
+            .value()
+            .clone()
+    else {
+        panic!("the control row is the promotion record");
+    };
+    assert_eq!(*decoded, record);
+    let designation = decoded
+        .attempt()
+        .selection()
+        .unwrap()
+        .evidence()
+        .designation()
+        .unwrap()
+        .clone();
+    assert_eq!(designation.reports().len(), 2);
+    assert_eq!(designation.designee().get(), 2);
+    crate::changelog_v3_retained_validation::assert_full_pinned_oracle(
+        database.begin_read().unwrap(),
     );
 }
 

@@ -236,9 +236,10 @@ impl SourceInheritanceAdministrationV1 {
                 first
             }
             SourceInheritanceCauseV1::Promotion => {
-                if prior.leadership_epoch().get().checked_add(1)
-                    != Some(after.leadership_epoch().get())
-                {
+                // A promotion publishes its designated epoch, any epoch
+                // above the source's (ADR-0403 decision 8, ADR-0405
+                // decision 2); never a fixed successor.
+                if after.leadership_epoch() <= prior.leadership_epoch() {
                     return Err(StorageValueError::IdentityMismatch);
                 }
                 first
