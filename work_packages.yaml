@@ -39279,8 +39279,8 @@ work_packages:
     runs, with the CPC-014 claim, move to WP-975. Until WP-984 removes
     `voters` and `auto_failover`, a configuration relying on the removed
     custom election refuses to start.
-  requirements: [REP-003, REP-005, REP-006, CPC-004, CPC-005, CPC-006, CPC-008, CPC-020, CPC-027]
-  required_adrs: [ADR-0387, ADR-0337, ADR-0072, ADR-0353, ADR-0384, ADR-0402, ADR-0403, ADR-0296]
+  requirements: [REP-003, REP-005, REP-006, CPC-004, CPC-005, CPC-006, CPC-008, CPC-020, CPC-027, CPC-028]
+  required_adrs: [ADR-0387, ADR-0337, ADR-0072, ADR-0353, ADR-0384, ADR-0402, ADR-0403, ADR-0296, ADR-0405]
   allowed_paths:
   - work_packages.yaml
   - adr/README.md

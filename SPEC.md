@@ -1803,6 +1803,17 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   closed, before it admits a write; followers, archives and restores MUST change
   epoch only by applying that receipt, and a lagging follower MUST report its
   old epoch until it does (ADR-0403).
+- `CPC-028`: A `Fork` designee MUST promote only on its own applied latest
+  `Fork` designation: at exactly that designation's epoch, with a new history
+  incarnation, from a store whose tail equals the designation's anchor, after
+  checking under the report lock that its vote still maps to that epoch, and
+  serving no frontier report from that check until the cutover commits or fails
+  closed. Its promotion record and receipt MUST carry the cluster id, designee,
+  epoch and every frontier report the designation used, and restart and
+  recovery MUST revalidate them without the control store. A latest `Fork`
+  designee below its epoch MUST be designated again by `Fork`. While a control
+  plane is configured, an operator promotion other than a lossless switchover
+  MUST be refused before drain (ADR-0405).
 
 ### Follower columnar views (ADR-0178 amendment accepted 2026-09-15)
 

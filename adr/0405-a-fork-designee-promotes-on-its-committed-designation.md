@@ -1,11 +1,11 @@
 ---
 adr: "0405"
 title: A Fork Designee Promotes On Its Committed Designation
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-28
-accepted: null
-acceptance: null
+accepted: 2026-11-28
+acceptance: 'maintainer, in session, 2026-11-28: exact text accepted as it stands at cab4ce0e5'
 requires: [ADR-0072, ADR-0325, ADR-0326, ADR-0384, ADR-0387, ADR-0395, ADR-0399, ADR-0402, ADR-0403]
 amends:
   - ADR-0387 decision 4, by designating a latest `Fork` designee that has not reached its epoch again by `Fork`; decision 12, by refusing before drain an operator promotion that is not a lossless switchover while a control plane is configured; and annex 4.2 and 4.5, by decisions 4 and 6 here.
