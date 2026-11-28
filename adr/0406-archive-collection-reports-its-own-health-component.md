@@ -1,11 +1,11 @@
 ---
 adr: "0406"
 title: Archive Collection Reports Its Own Health Component
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-28
-accepted: null
-acceptance: null
+accepted: 2026-11-28
+acceptance: 'maintainer, in session, 2026-11-28: exact text accepted as it stands at 1e345a0d2'
 requires: [ADR-0182, ADR-0203, ADR-0404]
 amends:
   - ADR-0182 and ADR-0404 Amendment 1 decision 1, by reporting a stopped or failing archive collector through a dedicated health component instead of the authoritative storage component.
