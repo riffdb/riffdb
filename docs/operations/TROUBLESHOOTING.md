@@ -67,6 +67,12 @@ Restore and archive replay refuse an earlier backup the same way, before
 changing the target, in normal and in recovery mode: `riffdb backup operation`
 (or, in recovery mode, the restore itself) exits 1 naming both identities,
 `action=create_new_database` and `fix=create_a_new_database_with_this_release`.
+In recovery mode that answer requires a credential the live store, or else
+the backup, authorizes. Any other caller gets the `AuthorizationDenied` a
+missing backup name gets; the refusal is then only in the one `RDB-LOG-0004`
+record naming the backup, both identities, the action and the fix. If a
+recovery restore is denied for a backup you know exists, look for that record
+and restore with an authorized credential or a backup this release wrote.
 An archive worker over an earlier backup stops extending its archive and
 leaves it unchanged; its one `RDB-LOG-0004` record names the archive, both identities, the action and the fix, and authenticated health reports the `archive` component `degraded`. A follower refuses a replication
 frame that names an earlier release's storage catalog before applying any of

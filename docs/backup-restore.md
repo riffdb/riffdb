@@ -339,13 +339,20 @@ markers do not decode carries no identity and keeps the class
 `artifact_invalid`, as does a foreign marker or fence beside the restore
 target: that is not the backup's identity.
 
-In recovery mode the same restore, ordinary or from an archive, is refused
-from the backup's markers before the live target is authorized. Recovery
-admits no receipt before staged authorization, so the start response itself is
-the terminal failed-closed operation carrying the class and `format_refusal`,
-and the CLI exits 1 with the same line. It is never reported as
-`storage_unavailable` or as an authorization failure, and recovery stays open:
-restore a backup this release wrote.
+In recovery mode the same restore, ordinary or from an archive, is authorized
+first, by the same authority as any recovery restore (above), before anything
+reads the backup's markers. An authorized request is refused with a durable
+terminal receipt carrying its admission: the start response is the terminal
+failed-closed operation with the class and `format_refusal`, the CLI exits 1
+with the same line, a later `GetOfflineMaintenanceOperation` or
+`riffdb backup operation` finds it, and recovery stays open: restore a backup
+this release wrote. A request that no readable authority authorizes, including
+when the only authority would be a backup this release cannot read, receives
+exactly the `AuthorizationDenied` a missing backup name receives and writes
+nothing to the data directory or the backup root. With operational logging on,
+one `RDB-LOG-0004` record (`storage`, error) names the backup with `code`
+`RDB-FORMAT-0101`, both identities, the action and the fix, at most once per
+backup name and identity pair while the process runs.
 
 An archive worker (`[[maintenance.archives]]` with `backup = ...`) whose backup
 another release wrote stops extending that archive and changes nothing in it,

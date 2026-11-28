@@ -143,10 +143,14 @@ quality state under its own identity and must not be interpreted as projection
 or vector-index readiness.
 
 The `archive` component is reported only when at least one archive is
-configured (`[[maintenance.archives]]`). It is `healthy` while every collector
-is running or retrying without a recorded failure, and `degraded` while any
-collector records a sink, collector, integrity, history-gap or
-unsupported-format failure. It is never `unavailable` and carries no detail:
+configured for the database (`[[maintenance.archives]]` or
+`[[databases.<alias>.archives]]`). A restore-only binding, one without
+`backup = ...`, counts as configured: it runs no collector, so it reports
+`healthy` alone. The component is `healthy` while every collector is running
+or retrying without a recorded failure, and `degraded` while any collector
+records a sink, collector, integrity, history-gap or unsupported-format
+failure, or a collector could not start or has died. It is never
+`unavailable` and carries no detail:
 the archive's `RDB-LOG-0004` record and `riffdb-archive-v1` diagnostics name
 the failure. Each request reads the collectors' live status. A degraded archive
 makes aggregate authenticated health `degraded` while the database stays ready

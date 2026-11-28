@@ -138,13 +138,23 @@ survives a restart and every read of the operation reports it:
   `error.details.format_refusal` (`code`, `reason`, `retained`, `binary`,
   `action`, `fix`).
 
-In recovery mode (`ADR-0404` Amendment 1) a restore or archive restore of
-such a backup is refused from the backup's own markers before the live target
-is authorized. Recovery admits no receipt before staged authorization, so the
-start response itself is the terminal `FAILED_CLOSED` operation with the same
-class and `format_refusal`, and the CLI exits 1 with the same line. It is never
-reported as `storage_unavailable` or as an authorization failure, a retry
-decides it again, and recovery stays open for a restore of another backup.
+In recovery mode (`ADR-0404` Amendment 2) a restore or archive restore of
+such a backup is authorized before anything reads the backup's markers, by the
+live store's capability table when it is readable and otherwise by the backup
+itself:
+
+- Authorized: the request is refused with a durable terminal receipt carrying
+  its admission. The start response is the terminal `FAILED_CLOSED` operation
+  with the class and `format_refusal`, the CLI exits 1 with the same line, a
+  later `GetOfflineMaintenanceOperation` finds it, an authorized retry answers
+  the same receipt, and recovery stays open for a restore of another backup.
+- Not authorized by any readable authority (a backup this release cannot read
+  authorizes nobody): the reply is the `AuthorizationDenied` a missing backup
+  name receives, with nothing written to the data directory or the backup
+  root. One `RDB-LOG-0004` record (`storage`, error) names the backup and
+  carries `code` `RDB-FORMAT-0101`, `reason` `unsupported_format`, `retained`,
+  `binary`, `action` and `fix`, at most once per backup name and identity pair
+  per process.
 
 An archive worker whose configured backup another release wrote stops
 extending that archive and changes nothing in it, and one `RDB-LOG-0004` record
