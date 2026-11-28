@@ -328,12 +328,30 @@ fields under `error.details.format_refusal`, and
 `GetOfflineMaintenanceOperation` returns the failure class
 `OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT` with a
 `format_refusal` message. An earlier backup names `create_new_database` and
-`create_a_new_database_with_this_release`. An archive restore whose backup,
-or an archive extension whose input, carries a decoded identity of another
-release reports the refusal the same way. Nothing
-was staged or replaced, the server stays ready, and the refusal names no path,
-backup name or stored value. A backup whose markers do not decode carries no
-identity and keeps the class `artifact_invalid`. See
+`create_a_new_database_with_this_release`. An archive restore
+(`storage restore --archive`) whose backup carries a decoded identity of
+another release reports the refusal the same way. Nothing was staged or
+replaced and the server stays ready. `error.details` names the operation as
+every maintenance result does, its `backup_name` and, for an archive restore,
+`archive_restore.archive_name`; `format_refusal` carries only the identities,
+the action and the fix token, never a path or stored value. A backup whose
+markers do not decode carries no identity and keeps the class
+`artifact_invalid`, as does a foreign marker or fence beside the restore
+target: that is not the backup's identity.
+
+In recovery mode the same restore, ordinary or from an archive, is refused
+from the backup's markers before the live target is authorized. Recovery
+admits no receipt before staged authorization, so the start response itself is
+the terminal failed-closed operation carrying the class and `format_refusal`,
+and the CLI exits 1 with the same line. It is never reported as
+`storage_unavailable` or as an authorization failure, and recovery stays open:
+restore a backup this release wrote.
+
+An archive worker (`[[maintenance.archives]]` with `backup = ...`) whose backup
+another release wrote stops extending that archive and changes nothing in it,
+and one `RDB-LOG-0004` record names the archive with `code` `RDB-FORMAT-0101`,
+`reason` `unsupported_format`, both identities, the action and the fix token.
+Point the archive at a backup this release wrote. See
 [Storage format refusals](reference/ERRORS.md#restore-and-archive-format-refusals).
 
 The manifest authenticates the redb checkpoint, the complete fixed-size

@@ -63,10 +63,12 @@ earlier one, or another build of this one): this release does not read
 earlier databases, and it changed nothing. The refusal names the retained and binary identities and the action
 `create_new_database`. With operational logging on, the same refusal text
 appears as the `refusal` attribute of the `RDB-LOG-0004` start failure record.
-Restore and archive extension refuse an earlier backup or archive the same way,
-before changing the target, and `riffdb backup operation` exits 1 naming both
-identities, `action=create_new_database` and
-`fix=create_a_new_database_with_this_release`. A follower refuses a replication
+Restore and archive replay refuse an earlier backup the same way, before
+changing the target, in normal and in recovery mode: `riffdb backup operation`
+(or, in recovery mode, the restore itself) exits 1 naming both identities,
+`action=create_new_database` and `fix=create_a_new_database_with_this_release`.
+An archive worker over an earlier backup stops extending its archive and
+leaves it unchanged; its one `RDB-LOG-0004` record names the archive, both identities, the action and the fix. A follower refuses a replication
 frame that names an earlier release's storage catalog before applying any of
 it: the follower stream fails with `unsupported replication format` and the
 follower's store is unchanged. That refusal does not name the identities; the

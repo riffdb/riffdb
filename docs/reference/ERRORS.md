@@ -120,30 +120,49 @@ with this release, or have an operator review the database's marker files.
 
 ### Restore and archive format refusals
 
-A restore, archive replay or archive extension whose backup or archive carries
-a decoded format identity of another release is refused before anything is
-staged or replaced (`ADR-0404`). The operation's terminal receipt records the
-failure class `unsupported_format` with both identities and the action, so the
-refusal survives a restart and every read of the operation reports it:
+A restore or archive replay whose backup carries a decoded format identity of
+another release is refused before anything is staged or replaced (`ADR-0404`).
+The operation's terminal receipt records the failure class
+`unsupported_format` with both identities and the action, so the refusal
+survives a restart and every read of the operation reports it:
 
 - `GetOfflineMaintenanceOperation` returns phase `FAILED_CLOSED`, failure
   `OFFLINE_MAINTENANCE_FAILURE_CLASS_UNSUPPORTED_FORMAT` and a
   `format_refusal` with the retained and binary epoch and writer and the
   action `CREATE_NEW_DATABASE` or `USE_NEWER_RELEASE`.
-- `riffdb backup restore` (when the refusal is already terminal) and
-  `riffdb backup operation` exit with code 1 and the domain error
-  `unsupported_format`. The human line reads, in order,
+- `riffdb backup restore` and `riffdb storage restore --archive` (when the
+  refusal is already terminal) and `riffdb backup operation` exit with code 1
+  and the domain error `unsupported_format`. The human line reads, in order,
   `RDB-FORMAT-0101 unsupported_format: retained=alpha-E.W binary=alpha-E.W
   action=<action> fix=<fix>`; JSON output carries the same fields under
   `error.details.format_refusal` (`code`, `reason`, `retained`, `binary`,
   `action`, `fix`).
 
+In recovery mode (`ADR-0404` Amendment 1) a restore or archive restore of
+such a backup is refused from the backup's own markers before the live target
+is authorized. Recovery admits no receipt before staged authorization, so the
+start response itself is the terminal `FAILED_CLOSED` operation with the same
+class and `format_refusal`, and the CLI exits 1 with the same line. It is never
+reported as `storage_unavailable` or as an authorization failure, a retry
+decides it again, and recovery stays open for a restore of another backup.
+
+An archive worker whose configured backup another release wrote stops
+extending that archive and changes nothing in it, and one `RDB-LOG-0004` record
+(`replication`, error) names the archive and carries `code` `RDB-FORMAT-0101`, `reason`
+`unsupported_format`, `retained`, `binary`, `action` and `fix`. No receipt or
+operation records it.
+
 A newer identity names `use_newer_release` and
 `run_the_newer_release_that_wrote_this_database`; any other names
 `create_new_database` and `create_a_new_database_with_this_release`. The
-refusal names no path, backup or archive name, or stored value. A backup or
-archive whose markers do not decode carries no identity and keeps its existing
-failure class, `artifact_invalid`.
+refusal carries no path or stored value: the JSON `error.details` names the
+operation as every maintenance result does, its `backup_name` and, for an
+archive replay, `archive_restore.archive_name`, and `format_refusal` holds only
+the identities, the action and the fix token. A backup whose markers do not
+decode carries no identity and keeps its existing failure class,
+`artifact_invalid`, and so does a foreign marker or fence beside the restore
+target, which is not the backup's identity. Retiring a backup keeps the
+integrity failure it always had.
 
 An `IncompatibleFormat` refusal without a remedy has no in-place repair; see
 [Upgrade and Removal](../upgrade-removal.md) for supported formats. Under this

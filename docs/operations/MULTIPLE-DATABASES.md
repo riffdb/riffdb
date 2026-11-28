@@ -48,8 +48,9 @@ active peer aliases:
   [One store per data directory](STARTUP-INTEGRITY.md#one-store-per-data-directory)).
   An added database whose store another release's format wrote is rejected
   first, before its role state is read, with `unsupported_format`: the
-  `RDB-LOG-0101` event carries the `RDB-FORMAT-0101` refusal naming both
-  format identities and the action, and a store a newer release wrote also
+  `RDB-LOG-0101` event names the added database in `database_alias` and
+  carries the `RDB-FORMAT-0101` refusal naming both format identities and the
+  action, and a store a newer release wrote also
   names `"remedy":"use_newer_release"` and its fix (see
   [Storage format refusals](../reference/ERRORS.md#storage-format-refusals)).
   Removing a database releases its data directory once no other database of
