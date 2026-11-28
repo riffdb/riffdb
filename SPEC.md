@@ -10978,10 +10978,13 @@ behavior:
   database, and change no file in the data directory or backup root; restore of
   a newer backup MUST refuse the same way before replacing the target
   (ADR-0401).
-- `AFC-016`: An offline restore, archive replay or archive extension refused for
-  another release's format MUST record and report, through the operator API and
-  CLI, the retained and binary identities and the remedy, and MUST NOT report it
-  as an integrity, storage or internal failure (ADR-0404).
+- `AFC-016`: An offline restore or archive replay refused for another release's
+  format, in normal or recovery mode, MUST record and report, through the
+  operator API and CLI, the retained and binary identities and the remedy, and
+  MUST NOT report it as an integrity, storage, authorization or internal
+  failure; an archive worker refused for another release's format MUST stop
+  extending, report the archive degraded, and log the same identities and
+  remedy (ADR-0404).
 - `CVT-001`: A store created by the Fresh V3 recipe MUST bootstrap its first
   capability, deploy a contract, commit, serve composite views and consumers,
   export, scrub with authority withdrawal, back up and reopen under both commit

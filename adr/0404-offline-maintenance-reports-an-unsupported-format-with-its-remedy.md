@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-27
 accepted: 2026-11-27
-acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 004d9a875'
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 004d9a875; Amendment 1 accepted in session, 2026-11-28, exact text as it stands at a2086aac6'
 requires: [ADR-0399, ADR-0401]
 amends:
   - ADR-0399 decision 3 and ADR-0401 decision 2, by carrying a restore's or archive replay's format refusal, with both identities and its remedy, to the operator API and CLI instead of collapsing it into an integrity failure.
@@ -63,7 +63,7 @@ refusal. etcd and PostgreSQL restore tools name the version they cannot read.
    retained and binary identities and the remedy, and MUST NOT report it as an
    integrity, storage or internal failure."
 
-### Amendment 1: archive extension and recovery mode (proposed 2026-11-28)
+### Amendment 1: archive extension and recovery mode (accepted 2026-11-28)
 
 Decision 4 names archive extension, but extension is the background archive
 worker: it has no operation, receipt or start response to carry the refusal.
