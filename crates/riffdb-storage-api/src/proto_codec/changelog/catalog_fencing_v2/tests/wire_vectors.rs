@@ -30,6 +30,11 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "promotion-switchover",
             encode_promotion_administration_v2(&switchover(false)).unwrap(),
         ),
+        // ADR-0405 decision 10: the one revision-2 designation vector.
+        (
+            "promotion-designation",
+            encode_promotion_administration_v2(&designated(false)).unwrap(),
+        ),
     ];
     fn hex(bytes: &[u8]) -> String {
         let mut result = String::with_capacity(bytes.len() * 2);
@@ -73,6 +78,10 @@ fn catalog_bound_fencing_canonical_wire_vectors_preserve_both_framings() {
             "promotion-switchover" => assert_eq!(
                 decode_promotion_administration(&legacy).unwrap().value(),
                 &switchover(false)
+            ),
+            "promotion-designation" => assert_eq!(
+                decode_promotion_administration(&legacy).unwrap().value(),
+                &designated(false)
             ),
             _ => unreachable!("closed synthetic case inventory"),
         }

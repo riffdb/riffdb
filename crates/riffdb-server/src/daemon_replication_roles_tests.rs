@@ -32,7 +32,7 @@ fn daemon_recovers_committed_promotion_without_reading_old_peer_credentials() {
             let (mut owner, record) = fixture(scope.path());
             owner.apply_promotion_cutover(&record).unwrap();
             let selection = record.attempt().selection().unwrap();
-            let source = source(selection.evidence().fence().lineage());
+            let source = source(selection.source_history().lineage());
             drop(owner);
             let mut prepared = prepare(
                 &scope.path().join("candidate/follower.redb"),
@@ -71,9 +71,7 @@ fn daemon_does_not_resume_old_applier_over_an_unfinished_promotion_attempt() {
             .attempt()
             .selection()
             .unwrap()
-            .evidence()
-            .fence()
-            .lineage(),
+            .source_history().lineage(),
     );
     drop(owner);
     let path = scope.path().join("candidate/follower.redb");
@@ -126,9 +124,7 @@ fn daemon_does_not_resume_old_applier_after_a_selected_attempt_fails_or_is_denie
                     .attempt()
                     .selection()
                     .unwrap()
-                    .evidence()
-                    .fence()
-                    .lineage(),
+                    .source_history().lineage(),
             );
             drop(owner);
             let path = scope.path().join("candidate/follower.redb");
@@ -153,9 +149,7 @@ fn daemon_refuses_foreign_follower_configuration_before_reconciling_cutover() {
             .attempt()
             .selection()
             .unwrap()
-            .evidence()
-            .fence()
-            .lineage(),
+            .source_history().lineage(),
     );
     source.hold = ReplicationSourceHoldIdV1::new([0x74; 16]).unwrap();
     drop(owner);
@@ -185,9 +179,7 @@ fn daemon_refuses_committed_promotion_when_external_attempt_is_missing() {
             .attempt()
             .selection()
             .unwrap()
-            .evidence()
-            .fence()
-            .lineage(),
+            .source_history().lineage(),
     );
     drop(owner);
     std::fs::remove_file(

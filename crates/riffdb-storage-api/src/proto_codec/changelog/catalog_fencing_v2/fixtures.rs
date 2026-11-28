@@ -168,3 +168,112 @@ pub(super) fn pending(wide: bool, switchover: bool) -> Receipt {
     receipt.advance(Step::Phase(Phase::CutoverPending)).unwrap();
     receipt
 }
+
+/// The report of node `node` at the designation anchor `tail` of `source`.
+pub(super) fn report_at(
+    source: ChangelogLineageV3,
+    tail: Point,
+    vote_term: u64,
+) -> crate::control_store::ControlReportDigestInputV1 {
+    crate::control_store::ControlReportDigestInputV1 {
+        vote_term,
+        leadership_epoch: source.leadership_epoch().get(),
+        transaction_sequence: tail.sequence().get(),
+        history_incarnation: source.history_incarnation(),
+        history_hash: tail.history_hash(),
+        prepared_cutover: None,
+    }
+}
+
+/// Designation evidence (ADR-0405 decision 1) for designee node 2 at epoch
+/// `epoch` over an attached follower drained to its tail: a narrow record has
+/// two reports, the designee's at the anchor and node 1's behind it; a wide
+/// one has `MAX_CONTROL_MEMBERS_V1` reports, each with a prepared rank.
+pub(super) fn designation_evidence(
+    wide: bool,
+    epoch: u64,
+) -> (Follower, crate::DesignationFenceEvidenceV1) {
+    use crate::control_store::{ControlClusterIdV1, ControlNodeIdV1, MAX_CONTROL_MEMBERS_V1};
+    let source = lineage(if wide { u64::MAX - 1 } else { 2 }, 7);
+    let (anchor, tail) = if wide {
+        (point(1, 0, 0), point(u64::MAX - 1, u64::MAX, u64::MAX - 4))
+    } else {
+        (point(1, 0, 0), point(10, 11, 6))
+    };
+    let designee = ControlNodeIdV1::new(2).unwrap();
+    let mut reports = std::collections::BTreeMap::new();
+    let count = if wide { MAX_CONTROL_MEMBERS_V1 } else { 2 };
+    for node in 1..=count as u64 {
+        let mut report = report_at(source, tail, if wide { u64::MAX } else { 5 });
+        if node != 2 {
+            report.transaction_sequence -= 1;
+            report.history_hash = [node as u8; 32];
+        }
+        if wide {
+            report.prepared_cutover = Some((u64::MAX, [0xcc; 32]));
+        }
+        reports.insert(ControlNodeIdV1::new(node).unwrap(), report);
+    }
+    let evidence = crate::DesignationFenceEvidenceV1::new(
+        ControlClusterIdV1::new([0xc1; 16]).unwrap(),
+        designee,
+        LeadershipEpochV1::new(epoch).unwrap(),
+        ReplicationSourceHoldIdV1::new([2; 16]).unwrap(),
+        reports,
+        History::new(source, anchor, tail, anchor).unwrap(),
+    )
+    .unwrap();
+    let follower = Follower::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        source,
+        tail,
+        Some(anchor),
+    )
+    .unwrap();
+    (follower, evidence)
+}
+
+/// The control plane's own service principal (ADR-0405 decision 5).
+pub(super) fn control_plane_principal() -> AuditPrincipalV1 {
+    AuditPrincipalV1::new(
+        ActorId::new("riffdb-control-plane").unwrap(),
+        ActorKind::Service,
+        CapabilityId::from_unix_milliseconds_and_random(1234, [8; 10]).unwrap(),
+        NonZeroU64::new(1).unwrap(),
+    )
+}
+
+/// A designation attempt at `CutoverPending`, publishing epoch 9.
+pub(super) fn designated_pending(wide: bool) -> Receipt {
+    let (follower, evidence) = designation_evidence(wide, 9);
+    let request = Request::for_designation(
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10]).unwrap(),
+        &evidence,
+    )
+    .unwrap();
+    let mut receipt = Receipt::attempted(
+        request,
+        RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).unwrap(),
+        control_plane_principal(),
+        None,
+        Timestamp::new(1234, 999_999_999).unwrap(),
+    );
+    receipt.advance(Step::Phase(Phase::Draining)).unwrap();
+    receipt.advance(Step::Phase(Phase::Offline)).unwrap();
+    receipt
+        .record_selection(Selection::new_designated(request, follower, evidence).unwrap())
+        .unwrap();
+    receipt.advance(Step::Phase(Phase::CutoverPending)).unwrap();
+    receipt
+}
+
+/// The revision-2 designation record (ADR-0405 decision 10).
+pub(super) fn designated(wide: bool) -> Promotion {
+    Promotion::new_catalog_bound(
+        designated_pending(wide),
+        Timestamp::new(1235, 0).unwrap(),
+        ServiceIngressKindV1::ControlPlane,
+        None,
+    )
+    .unwrap()
+}

@@ -16,7 +16,12 @@ message StoredPromotionAdministrationV2 {
   AuditPrincipalV1 principal = 5;
   optional string approval_id = 6;
   TimestampV1 attempted_at = 7;
-  StoredPrimaryFenceAdministrationV2 fence = 8;
+  // ADR-0405 decision 10: exactly one fence proof. A designation fence
+  // never carries field 17.
+  oneof fence_evidence {
+    StoredPrimaryFenceAdministrationV2 fence = 8;
+    DesignationFence designation_fence = 18;
+  }
   StoredChangelogHistoryStateV3.Position applied = 9;
   StoredChangelogHistoryStateV3 source_history = 10;
   uint64 published_incarnation = 11;
@@ -30,4 +35,28 @@ message StoredPromotionAdministrationV2 {
   // the fact that minted the incarnation: the catalog origin or cut fact, or
   // the inheritance fact of the restore or promotion that minted it.
   optional StoredSourceInheritanceAdministrationV1.OriginReference incarnation_fact = 17;
+
+  // ADR-0405 decision 1: the committed Fork designation of the promoted
+  // node. Its epoch is published_epoch and its anchor source_history's tail.
+  message DesignationFence {
+    bytes cluster_id = 1;
+    uint64 designee = 2;
+    bytes hold_id = 3;
+    repeated Report reports = 4;
+  }
+  // One frontier report the designation's ranking used, as
+  // control_reports_digest_v1 reads it.
+  message Report {
+    uint64 node_id = 1;
+    uint64 vote_term = 2;
+    uint64 leadership_epoch = 3;
+    uint64 transaction_sequence = 4;
+    uint64 history_incarnation = 5;
+    bytes history_hash = 6;
+    optional PreparedCutover prepared_cutover = 7;
+  }
+  message PreparedCutover {
+    uint64 attempt = 1;
+    bytes cutover_hash = 2;
+  }
 }

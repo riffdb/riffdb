@@ -4152,7 +4152,7 @@ pub struct StoredPromotionAdministrationV1 {
     #[prost(enumeration = "ServiceIngressKindV1", tag = "15")]
     pub ingress: i32,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct StoredPromotionAdministrationV2 {
     #[prost(uint64, tag = "1")]
     pub administration_sequence: u64,
@@ -4168,8 +4168,6 @@ pub struct StoredPromotionAdministrationV2 {
     pub approval_id: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "7")]
     pub attempted_at: ::core::option::Option<TimestampV1>,
-    #[prost(message, optional, tag = "8")]
-    pub fence: ::core::option::Option<StoredPrimaryFenceAdministrationV2>,
     #[prost(message, optional, tag = "9")]
     pub applied: ::core::option::Option<stored_changelog_history_state_v3::Position>,
     #[prost(message, optional, tag = "10")]
@@ -4190,6 +4188,55 @@ pub struct StoredPromotionAdministrationV2 {
     pub incarnation_fact: ::core::option::Option<
         stored_source_inheritance_administration_v1::OriginReference,
     >,
+    #[prost(oneof = "stored_promotion_administration_v2::FenceEvidence", tags = "8, 18")]
+    pub fence_evidence: ::core::option::Option<
+        stored_promotion_administration_v2::FenceEvidence,
+    >,
+}
+/// Nested message and enum types in `StoredPromotionAdministrationV2`.
+pub mod stored_promotion_administration_v2 {
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct DesignationFence {
+        #[prost(bytes = "vec", tag = "1")]
+        pub cluster_id: ::prost::alloc::vec::Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub designee: u64,
+        #[prost(bytes = "vec", tag = "3")]
+        pub hold_id: ::prost::alloc::vec::Vec<u8>,
+        #[prost(message, repeated, tag = "4")]
+        pub reports: ::prost::alloc::vec::Vec<Report>,
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Report {
+        #[prost(uint64, tag = "1")]
+        pub node_id: u64,
+        #[prost(uint64, tag = "2")]
+        pub vote_term: u64,
+        #[prost(uint64, tag = "3")]
+        pub leadership_epoch: u64,
+        #[prost(uint64, tag = "4")]
+        pub transaction_sequence: u64,
+        #[prost(uint64, tag = "5")]
+        pub history_incarnation: u64,
+        #[prost(bytes = "vec", tag = "6")]
+        pub history_hash: ::prost::alloc::vec::Vec<u8>,
+        #[prost(message, optional, tag = "7")]
+        pub prepared_cutover: ::core::option::Option<PreparedCutover>,
+    }
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct PreparedCutover {
+        #[prost(uint64, tag = "1")]
+        pub attempt: u64,
+        #[prost(bytes = "vec", tag = "2")]
+        pub cutover_hash: ::prost::alloc::vec::Vec<u8>,
+    }
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum FenceEvidence {
+        #[prost(message, tag = "8")]
+        Fence(super::StoredPrimaryFenceAdministrationV2),
+        #[prost(message, tag = "18")]
+        DesignationFence(DesignationFence),
+    }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StoredPromotionRetirementAdministrationV1 {

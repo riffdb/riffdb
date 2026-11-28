@@ -23,15 +23,15 @@ pub fn encode_promotion_administration_v1(
     let attempt = value.attempt();
     let selection = attempt.selection().ok_or_else(DurableCodecError::corrupt)?;
     let published = selection.published_lineage();
+    // Revision 1 has no designation fence (ADR-0405 decision 10).
+    let fenced = selection
+        .evidence()
+        .primary_fence()
+        .ok_or_else(|| DurableCodecError::new(DurableCodecErrorKind::IncompatibleFormat))?;
     if published.catalog_digest() != crate::AuthoritativeStateCatalogV2.digest()
-        || selection
-            .evidence()
-            .source_history()
-            .lineage()
-            .catalog_digest()
+        || selection.source_history().lineage().catalog_digest()
             != crate::AuthoritativeStateCatalogV2.digest()
-        || selection.evidence().fence().lineage().catalog_digest()
-            != crate::AuthoritativeStateCatalogV2.digest()
+        || fenced.fence().lineage().catalog_digest() != crate::AuthoritativeStateCatalogV2.digest()
     {
         return Err(DurableCodecError::new(
             DurableCodecErrorKind::IncompatibleFormat,
@@ -61,9 +61,9 @@ pub fn encode_promotion_administration_v1(
             principal: Some(audit_principal_to_proto(attempt.principal())),
             approval_id: attempt.approval_id().map(|id| id.as_str().to_owned()),
             attempted_at: Some(timestamp_to_proto(attempt.timestamp())),
-            fence: Some(fence_to_wire(selection.evidence().fence())),
+            fence: Some(fence_to_wire(fenced.fence())),
             applied: Some(encode_position(selection.applied())),
-            source_history: Some(history_to_wire(selection.evidence().source_history())),
+            source_history: Some(history_to_wire(selection.source_history())),
             published_incarnation: published.history_incarnation(),
             published_epoch: published.leadership_epoch().get(),
             application_rpo: selection.application_rpo(),
@@ -122,7 +122,12 @@ pub fn decode_promotion_administration_v1(
         )
         .map_err(|_| DurableCodecError::corrupt())?;
         let selection =
-            Selection::from_canonical_parts(request, evidence, published, v.application_rpo)
+            Selection::from_canonical_parts(
+                request,
+                crate::ReplicationPromotionEvidenceV1::PrimaryFence(evidence),
+                published,
+                v.application_rpo,
+            )
                 .map_err(|_| DurableCodecError::corrupt())?;
         let attempt = Receipt::from_canonical_parts(
             request,

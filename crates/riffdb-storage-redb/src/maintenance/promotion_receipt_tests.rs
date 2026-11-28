@@ -289,6 +289,129 @@ fn promotion_receipt_v1_exact_compatibility_fixtures() {
     }
 }
 
+/// A designation attempt (ADR-0405): designee node 2 at its anchor, every
+/// other node behind it, published at exactly epoch 9; `reports` in all.
+fn designated_receipt(reports: usize) -> Receipt {
+    use riffdb_storage_api::control_store::{
+        ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1,
+    };
+    let lineage = Lineage::new_with_catalog(
+        DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap(),
+        2,
+        LeadershipEpochV1::new(7).unwrap(),
+        AuthoritativeStateCatalogV3.digest(),
+    )
+    .unwrap();
+    let anchor = point(1, 0, 0);
+    let tail = point(10, 11, 6);
+    let report = |behind: bool| ControlReportDigestInputV1 {
+        vote_term: 5,
+        leadership_epoch: 7,
+        transaction_sequence: if behind { 9 } else { 10 },
+        history_incarnation: 2,
+        history_hash: if behind { [0x77; 32] } else { tail.history_hash() },
+        prepared_cutover: behind.then_some((1, [0xc0; 32])),
+    };
+    let reports = (1..=reports as u64)
+        .map(|node| (ControlNodeIdV1::new(node).unwrap(), report(node != 2)))
+        .collect();
+    let evidence = riffdb_storage_api::DesignationFenceEvidenceV1::new(
+        ControlClusterIdV1::new([0xc1; 16]).unwrap(),
+        ControlNodeIdV1::new(2).unwrap(),
+        LeadershipEpochV1::new(9).unwrap(),
+        ReplicationSourceHoldIdV1::new([2; 16]).unwrap(),
+        reports,
+        History::new(lineage, anchor, tail, anchor).unwrap(),
+    )
+    .unwrap();
+    let request = Request::for_designation(
+        ReplicationPromotionOperationId::from_unix_milliseconds_and_random(1234, [6; 10]).unwrap(),
+        &evidence,
+    )
+    .unwrap();
+    let follower = Follower::attached(
+        riffdb_types::StoreInstanceId::from_unix_milliseconds_and_random(1, [0x5a; 10]).unwrap(),
+        lineage,
+        tail,
+        Some(anchor),
+    )
+    .unwrap();
+    let mut receipt = Receipt::attempted(
+        request,
+        RequestId::from_unix_milliseconds_and_random(1234, [7; 10]).unwrap(),
+        AuditPrincipalV1::new(
+            ActorId::new("riffdb-control-plane").unwrap(),
+            ActorKind::Service,
+            CapabilityId::from_unix_milliseconds_and_random(1234, [8; 10]).unwrap(),
+            NonZeroU64::new(1).unwrap(),
+        ),
+        None,
+        Timestamp::new(1234, 5).unwrap(),
+    );
+    for phase in [Phase::Draining, Phase::Offline] {
+        receipt.advance(Step::Phase(phase)).unwrap();
+    }
+    receipt
+        .record_selection(Selection::new_designated(request, follower, evidence).unwrap())
+        .unwrap();
+    for phase in [
+        Phase::CutoverPending,
+        Phase::CutoverCommitted,
+        Phase::Validated,
+        Phase::Succeeded,
+    ] {
+        receipt.advance(Step::Phase(phase)).unwrap();
+    }
+    receipt
+}
+
+/// ADR-0405 decision 10: a designation selection is framed as version 3,
+/// carries every report, RPO 0 and exactly E, round trips, and the widest
+/// record (`MAX_CONTROL_MEMBERS_V1` reports) fits the unchanged 8 KiB cap.
+/// Versions 1 and 2 are unchanged (their vectors above).
+// req: CPC-028
+#[test]
+fn promotion_receipt_v3_frames_a_designation_selection() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/replication");
+    let receipt = designated_receipt(2);
+    let encoded = encode_promotion_receipt(&receipt).unwrap();
+    let version = MAGIC_LEN..MAGIC_LEN + 4;
+    assert_eq!(&encoded[version.clone()], &3u32.to_be_bytes(), "version 3");
+    let decoded = decode_promotion_receipt(&encoded).unwrap();
+    assert_eq!(decoded, receipt);
+    let selection = decoded.selection().unwrap();
+    assert_eq!(
+        selection.evidence().designation().unwrap().reports().len(),
+        2
+    );
+    assert_eq!(selection.application_rpo(), 0);
+    assert_eq!(selection.published_lineage().leadership_epoch().get(), 9);
+    let hex = encoded
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        + "\n";
+    let path = root.join("promotion-receipt-v3-designation-succeeded.hex");
+    if std::env::var_os("RIFFDB_UPDATE_PROMOTION_RECEIPT_FIXTURES").is_some() {
+        fs::write(&path, &hex).unwrap();
+    }
+    assert_eq!(hex, fs::read_to_string(&path).unwrap());
+    let widest = designated_receipt(riffdb_storage_api::control_store::MAX_CONTROL_MEMBERS_V1);
+    let encoded = encode_promotion_receipt(&widest).unwrap();
+    assert!(encoded.len() <= 8 * 1024);
+    assert_eq!(decode_promotion_receipt(&encoded).unwrap(), widest);
+    // A version-3 framing of a fence selection, or a version-1 framing of a
+    // designation selection, is refused.
+    let mut relabelled = encode_promotion_receipt(&all_progress().pop().unwrap()).unwrap();
+    relabelled[version.clone()].copy_from_slice(&3u32.to_be_bytes());
+    assert!(decode_promotion_receipt(&checksum(relabelled)).is_err());
+    let mut relabelled = encode_promotion_receipt(&receipt).unwrap();
+    relabelled[version].copy_from_slice(&1u32.to_be_bytes());
+    assert!(decode_promotion_receipt(&checksum(relabelled)).is_err());
+}
+
+const MAGIC_LEN: usize = b"RIFFDB-PROMOTION-RECEIPT\0".len();
+
 /// The frozen succeeded receipt an earlier build wrote selects a catalog V2
 /// fence (a revision-1 record). It stays registered (VER-007) and its ledger
 /// file is refused as corrupt, never decoded (ADR-0399).

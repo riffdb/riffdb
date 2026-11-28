@@ -432,10 +432,14 @@ pub enum ServiceIngressKindV1 {
     InProcessTestComparison,
     /// Direct public HTTP/JSON REST application ingress (`ADR-0331`, `ADR-0361`).
     RestHttp,
+    /// The node's own control plane promoting its committed `Fork`
+    /// designation (`ADR-0405` decision 5). No request arrives by it: it is
+    /// never an invocation ingress and so is not in [`Self::ALL`].
+    ControlPlane,
 }
 
 impl ServiceIngressKindV1 {
-    /// Every accepted ingress kind, in tag order.
+    /// Every ingress kind an invocation can arrive by, in tag order.
     pub const ALL: [Self; 4] = [
         Self::Grpc,
         Self::McpHttp,
@@ -451,6 +455,7 @@ impl ServiceIngressKindV1 {
             Self::McpHttp => 0x02,
             Self::InProcessTestComparison => 0x03,
             Self::RestHttp => 0x04,
+            Self::ControlPlane => 0x05,
         }
     }
 
@@ -462,6 +467,7 @@ impl ServiceIngressKindV1 {
             0x02 => Some(Self::McpHttp),
             0x03 => Some(Self::InProcessTestComparison),
             0x04 => Some(Self::RestHttp),
+            0x05 => Some(Self::ControlPlane),
             _ => None,
         }
     }
@@ -999,8 +1005,16 @@ mod tests {
         for ingress in ServiceIngressKindV1::ALL {
             assert_eq!(ServiceIngressKindV1::from_tag(ingress.tag()), Some(ingress));
         }
+        // ADR-0405 decision 10: the control plane's own ingress is tag 5 and
+        // is no invocation ingress.
+        assert_eq!(ServiceIngressKindV1::ControlPlane.tag(), 5);
+        assert_eq!(
+            ServiceIngressKindV1::from_tag(5),
+            Some(ServiceIngressKindV1::ControlPlane)
+        );
+        assert!(!ServiceIngressKindV1::ALL.contains(&ServiceIngressKindV1::ControlPlane));
         assert_eq!(ServiceIngressKindV1::from_tag(0), None);
-        assert_eq!(ServiceIngressKindV1::from_tag(5), None);
+        assert_eq!(ServiceIngressKindV1::from_tag(6), None);
     }
 
     #[test]

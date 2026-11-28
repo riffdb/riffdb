@@ -45,3 +45,5 @@ mod wire_vectors;
 mod promotion_slots;
 #[path = "tests/structure.rs"]
 mod structure;
+#[path = "tests/designation.rs"]
+mod designation;

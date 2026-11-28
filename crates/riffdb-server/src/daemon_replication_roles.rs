@@ -124,7 +124,7 @@ pub(super) fn prepare_role(
             .selection()
             .ok_or(DaemonError::MaintenanceDriver)?;
         if source.is_some_and(|source| {
-            source.lineage != selection.evidence().fence().lineage()
+            source.lineage != selection.source_history().lineage()
                 || source.hold != record.attempt().request().target().hold_id()
         }) {
             return Err(DaemonError::MaintenanceDriver);
@@ -162,7 +162,7 @@ pub(super) fn prepare_role(
                 .selection()
                 .ok_or(DaemonError::MaintenanceDriver)?;
             if source.is_some_and(|source| {
-                source.lineage != selection.evidence().fence().lineage()
+                source.lineage != selection.source_history().lineage()
                     || source.hold != record.attempt().request().target().hold_id()
             }) {
                 return Err(DaemonError::MaintenanceDriver);
@@ -221,7 +221,7 @@ pub(super) fn prepare_role(
                 .ok_or(DaemonError::MaintenanceDriver)?;
             let selection = attempt.selection().ok_or(DaemonError::MaintenanceDriver)?;
             if source.is_some_and(|source| {
-                source.lineage != selection.evidence().fence().lineage()
+                source.lineage != selection.source_history().lineage()
                     || source.hold != attempt.request().target().hold_id()
             }) {
                 return Err(DaemonError::MaintenanceDriver);

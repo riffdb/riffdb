@@ -100,7 +100,7 @@ fn checksum_correct_promotion_catalog_identity_and_result_substitutions_refuse()
             0 => value.published_catalog_digest.clear(),
             1 => value.published_catalog_digest = AuthoritativeStateCatalogV2.digest().to_vec(),
             2 => {
-                value.fence.as_mut().unwrap().catalog_digest =
+                fence_mut(&mut value).catalog_digest =
                     AuthoritativeStateCatalogV2.digest().to_vec()
             }
             3 => {
@@ -110,10 +110,7 @@ fn checksum_correct_promotion_catalog_identity_and_result_substitutions_refuse()
             4 => value.published_incarnation += 1,
             // The designated epoch may be any above the source's, never its own.
             5 => {
-                value.published_epoch = value
-                    .fence
-                    .as_ref()
-                    .unwrap()
+                value.published_epoch = fence_mut(&mut value)
                     .target
                     .as_ref()
                     .unwrap()
@@ -121,12 +118,9 @@ fn checksum_correct_promotion_catalog_identity_and_result_substitutions_refuse()
             }
             6 => value.application_rpo += 1,
             7 => value.source_history.as_mut().unwrap().history_incarnation += 1,
-            8 => value.fence.as_mut().unwrap().registration_generation = 0,
+            8 => fence_mut(&mut value).registration_generation = 0,
             9 => {
-                value
-                    .fence
-                    .as_mut()
-                    .unwrap()
+                fence_mut(&mut value)
                     .target
                     .as_mut()
                     .unwrap()
@@ -137,8 +131,8 @@ fn checksum_correct_promotion_catalog_identity_and_result_substitutions_refuse()
             12 => value.attempt_steps = vec![1; MAX_REPLICATION_PROMOTION_STEPS_V1 + 1],
             13 => value.ingress = i32::from(ServiceIngressKindV1::McpHttp.tag()),
             14 => value.administration_sequence += 1,
-            15 => value.fence.as_mut().unwrap().administration_sequence += 1,
-            16 => value.fence = None,
+            15 => fence_mut(&mut value).administration_sequence += 1,
+            16 => value.fence_evidence = None,
             _ => unreachable!(),
         }
         let encoded = raw(PROMOTION_V2, value.encode_to_vec());
@@ -194,5 +188,14 @@ fn catalog_bound_promotion_refuses_incarnation_or_epoch_exhaustion() {
     for (incarnation, epoch) in [(u64::MAX, 7), (2, u64::MAX)] {
         let (request, follower, source) = evidence(incarnation, epoch, false);
         assert!(Selection::new_at_next_epoch(request, follower, source).is_err());
+    }
+}
+
+fn fence_mut(
+    value: &mut wire::StoredPromotionAdministrationV2,
+) -> &mut wire::StoredPrimaryFenceAdministrationV2 {
+    match value.fence_evidence.as_mut() {
+        Some(wire::stored_promotion_administration_v2::FenceEvidence::Fence(fence)) => fence,
+        _ => panic!("a fence-variant record"),
     }
 }

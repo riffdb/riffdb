@@ -218,7 +218,7 @@ pub(super) async fn await_retry(
             .into_evidence();
             let selection = match frozen {
                 Some(selection) => {
-                    if selection.evidence().fence() != proof.fence() {
+                    if selection.evidence().primary_fence().map(|f| f.fence()) != Some(proof.fence()) {
                         return Err(Failure::FenceInvalid);
                     }
                     selection

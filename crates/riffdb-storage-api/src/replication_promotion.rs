@@ -16,6 +16,9 @@ pub use administration::*;
 #[path = "replication_promotion_retirement.rs"]
 mod retirement;
 pub use retirement::*;
+#[path = "replication_promotion_designation.rs"]
+mod designation;
+pub use designation::*;
 
 use crate::{
     ChangelogHistoryPointV3, ChangelogLineageV3, ChangelogTransactionSequence,
@@ -69,6 +72,30 @@ impl ReplicationPromotionRequestV1 {
             lossless_switchover,
         }
     }
+    /// The request of a designation promotion (`ADR-0405` decision 2): the
+    /// source lineage with the designation's hold as target, the anchor's
+    /// sequence as generation and `operation_id` as fence operation id.
+    pub fn for_designation(
+        operation_id: ReplicationPromotionOperationId,
+        evidence: &DesignationFenceEvidenceV1,
+    ) -> Result<Self, StorageValueError> {
+        let source = evidence.source_history().lineage();
+        let target = ReplicationFollowerAuditTargetV1::new(
+            source.database_id(),
+            source.history_incarnation(),
+            source.leadership_epoch(),
+            evidence.hold_id(),
+        )
+        .ok_or(StorageValueError::InvalidShape)?;
+        let fence = ReplicationFenceOperationId::from_bytes(operation_id.into_bytes())
+            .map_err(|_| StorageValueError::InvalidShape)?;
+        Ok(Self::new(
+            operation_id,
+            fence,
+            target,
+            evidence.applied().sequence(),
+        ))
+    }
     /// Stable promotion identity, separate from source fencing and transport.
     #[must_use]
     pub const fn operation_id(self) -> ReplicationPromotionOperationId {
@@ -102,7 +129,7 @@ impl ReplicationPromotionRequestV1 {
 #[derive(Clone, Eq, PartialEq)]
 pub struct ReplicationPromotionSelectionV1 {
     request: ReplicationPromotionRequestV1,
-    evidence: PrimaryFenceSourceEvidenceV1,
+    evidence: ReplicationPromotionEvidenceV1,
     published_lineage: ChangelogLineageV3,
 }
 
@@ -138,7 +165,37 @@ impl ReplicationPromotionSelectionV1 {
             successor_lineage(lineage, target_epoch)?
         };
         let rpo = evidence.application_rpo();
-        Self::from_canonical_parts(request, evidence, published, rpo)
+        Self::from_canonical_parts(
+            request,
+            ReplicationPromotionEvidenceV1::PrimaryFence(evidence),
+            published,
+            rpo,
+        )
+    }
+
+    /// A designation selection (`ADR-0405` decision 2): the attached
+    /// follower's drained position must be the designation's anchor, and it
+    /// publishes the source incarnation plus one at exactly E with RPO 0.
+    /// The caller still owns the decision 3 checks against the applied
+    /// control state, drain and durability.
+    pub fn new_designated(
+        request: ReplicationPromotionRequestV1,
+        follower: ReplicationFollowerStateV3,
+        evidence: DesignationFenceEvidenceV1,
+    ) -> Result<Self, StorageValueError> {
+        let (lineage, applied, _) = follower
+            .attached_state()
+            .ok_or(StorageValueError::InvalidShape)?;
+        if lineage != evidence.source_history().lineage() || applied != evidence.applied() {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        let published = successor_lineage(lineage, evidence.epoch())?;
+        Self::from_canonical_parts(
+            request,
+            ReplicationPromotionEvidenceV1::Designation(evidence),
+            published,
+            0,
+        )
     }
 
     /// Fixture shorthand: [`Self::new`] at the source's next epoch, as an
@@ -163,30 +220,17 @@ impl ReplicationPromotionSelectionV1 {
     /// This is evidence reconstruction, not fresh authorization or peer proof.
     pub fn from_canonical_parts(
         request: ReplicationPromotionRequestV1,
-        evidence: PrimaryFenceSourceEvidenceV1,
+        evidence: ReplicationPromotionEvidenceV1,
         published_lineage: ChangelogLineageV3,
         application_rpo: u64,
     ) -> Result<Self, StorageValueError> {
-        let fence = evidence.fence();
-        let expected_lineage = if request.lossless_switchover {
-            if application_rpo != 0
-                || evidence.applied().sequence() <= fence.observed().sequence()
-                || evidence.applied().frontier().administration()
-                    < Some(fence.administration_sequence())
-            {
-                return Err(StorageValueError::IdentityMismatch);
+        match &evidence {
+            ReplicationPromotionEvidenceV1::PrimaryFence(fenced) => {
+                check_fenced(request, fenced, published_lineage, application_rpo)?;
             }
-            switchover_lineage(fence.lineage(), published_lineage.leadership_epoch())?
-        } else {
-            successor_lineage(fence.lineage(), published_lineage.leadership_epoch())?
-        };
-        if request.fence_operation_id != fence.operation_id()
-            || request.target != fence.target()
-            || request.generation != fence.generation()
-            || published_lineage != expected_lineage
-            || application_rpo != evidence.application_rpo()
-        {
-            return Err(StorageValueError::IdentityMismatch);
+            ReplicationPromotionEvidenceV1::Designation(designated) => {
+                check_designated(request, designated, published_lineage, application_rpo)?;
+            }
         }
         Ok(Self {
             request,
@@ -200,10 +244,22 @@ impl ReplicationPromotionSelectionV1 {
     pub const fn request(&self) -> ReplicationPromotionRequestV1 {
         self.request
     }
-    /// Exact source evidence, still requiring independent authenticated origin.
+    /// Exact fence evidence, still requiring independent authenticated
+    /// origin or, for a designation, the applied control state's check.
     #[must_use]
-    pub const fn evidence(&self) -> &PrimaryFenceSourceEvidenceV1 {
+    pub const fn evidence(&self) -> &ReplicationPromotionEvidenceV1 {
         &self.evidence
+    }
+    /// The source history the promotion succeeds.
+    #[must_use]
+    pub const fn source_history(&self) -> crate::ChangelogHistoryStateV3 {
+        self.evidence.source_history()
+    }
+    /// True when the committed designation, not the old primary's fence
+    /// record, is this selection's fence (`ADR-0405`).
+    #[must_use]
+    pub const fn is_designated(&self) -> bool {
+        matches!(self.evidence, ReplicationPromotionEvidenceV1::Designation(_))
     }
     /// Complete drained position, including history hash and both frontiers.
     #[must_use]
@@ -225,6 +281,68 @@ impl ReplicationPromotionSelectionV1 {
     pub const fn is_lossless_switchover(&self) -> bool {
         self.request.lossless_switchover
     }
+}
+
+fn check_fenced(
+    request: ReplicationPromotionRequestV1,
+    evidence: &PrimaryFenceSourceEvidenceV1,
+    published_lineage: ChangelogLineageV3,
+    application_rpo: u64,
+) -> Result<(), StorageValueError> {
+    let fence = evidence.fence();
+    let expected_lineage = if request.lossless_switchover {
+        if application_rpo != 0
+            || evidence.applied().sequence() <= fence.observed().sequence()
+            || evidence.applied().frontier().administration()
+                < Some(fence.administration_sequence())
+        {
+            return Err(StorageValueError::IdentityMismatch);
+        }
+        switchover_lineage(fence.lineage(), published_lineage.leadership_epoch())?
+    } else {
+        successor_lineage(fence.lineage(), published_lineage.leadership_epoch())?
+    };
+    if request.fence_operation_id != fence.operation_id()
+        || request.target != fence.target()
+        || request.generation != fence.generation()
+        || published_lineage != expected_lineage
+        || application_rpo != evidence.application_rpo()
+    {
+        return Err(StorageValueError::IdentityMismatch);
+    }
+    Ok(())
+}
+
+/// `ADR-0405` decision 2: never a lossless switchover; the request names the
+/// source lineage with the designation's hold as target, the anchor's
+/// sequence as generation and its own operation id as fence operation id, so
+/// the attempt cannot pair with an operator fence; it publishes the source
+/// incarnation plus one at exactly E with RPO 0.
+fn check_designated(
+    request: ReplicationPromotionRequestV1,
+    evidence: &DesignationFenceEvidenceV1,
+    published_lineage: ChangelogLineageV3,
+    application_rpo: u64,
+) -> Result<(), StorageValueError> {
+    let source = evidence.source_history().lineage();
+    let target = ReplicationFollowerAuditTargetV1::new(
+        source.database_id(),
+        source.history_incarnation(),
+        source.leadership_epoch(),
+        evidence.hold_id(),
+    )
+    .ok_or(StorageValueError::InvalidShape)?;
+    if request.lossless_switchover
+        || request.fence_operation_id.as_bytes() != request.operation_id.as_bytes()
+        || request.target != target
+        || request.generation != evidence.applied().sequence()
+        || application_rpo != 0
+        || published_lineage.leadership_epoch() != evidence.epoch()
+        || published_lineage != successor_lineage(source, evidence.epoch())?
+    {
+        return Err(StorageValueError::IdentityMismatch);
+    }
+    Ok(())
 }
 
 /// The designated epoch must be above the source's (`ADR-0403` decision 8).

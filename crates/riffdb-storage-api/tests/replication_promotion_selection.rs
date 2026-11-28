@@ -95,7 +95,7 @@ fn promotion_selection_derives_successors_and_exact_application_rpo() {
         let (request, follower, evidence) = fixture(2, 7, head, applied);
         let selected = Selection::new_at_next_epoch(request, follower, evidence.clone()).unwrap();
         assert_eq!(selected.request(), request);
-        assert_eq!(selected.evidence(), &evidence);
+        assert_eq!(selected.evidence().primary_fence(), Some(&evidence));
         assert_eq!(selected.applied(), point(8, applied, 4));
         assert_eq!(selected.application_rpo(), head - applied);
         let lineage = selected.published_lineage();
@@ -107,7 +107,7 @@ fn promotion_selection_derives_successors_and_exact_application_rpo() {
             AuthoritativeStateCatalogV2.digest()
         );
         assert_eq!(
-            Selection::from_canonical_parts(request, evidence, lineage, head - applied).unwrap(),
+            Selection::from_canonical_parts(request, fenced(evidence), lineage, head - applied).unwrap(),
             selected
         );
     }
@@ -286,10 +286,10 @@ fn promotion_stored_selection_rejects_chosen_counters_catalog_and_rpo() {
         )
         .unwrap(),
     ] {
-        assert!(Selection::from_canonical_parts(request, evidence.clone(), changed, 8).is_err());
+        assert!(Selection::from_canonical_parts(request, fenced(evidence.clone()), changed, 8).is_err());
     }
     for rpo in [0, 1, 7, 9, u64::MAX] {
-        assert!(Selection::from_canonical_parts(request, evidence.clone(), correct, rpo).is_err());
+        assert!(Selection::from_canonical_parts(request, fenced(evidence.clone()), correct, rpo).is_err());
     }
     assert_eq!(
         format!("{request:?}"),
@@ -333,7 +333,7 @@ fn promotion_selection_publishes_the_designated_epoch_and_refuses_one_not_above(
         assert!(
             Selection::from_canonical_parts(
                 request,
-                evidence.clone(),
+                fenced(evidence.clone()),
                 published,
                 selected.application_rpo()
             )
@@ -359,3 +359,7 @@ mod receipt;
 
 #[path = "replication_promotion/cutover.rs"]
 mod cutover;
+
+fn fenced(evidence: Evidence) -> riffdb_storage_api::ReplicationPromotionEvidenceV1 {
+    riffdb_storage_api::ReplicationPromotionEvidenceV1::PrimaryFence(evidence)
+}

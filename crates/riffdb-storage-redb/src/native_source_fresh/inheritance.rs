@@ -322,12 +322,15 @@ const PROMOTION_SELECTION_DOMAIN: &[u8] = b"riffdb/source-inheritance-selection/
 pub(crate) fn promotion_selection_commitment(
     selection: &ReplicationPromotionSelectionV1,
 ) -> Result<SourceInheritanceSelectionCommitmentV1, StorageError> {
-    let fence = selection
-        .evidence()
-        .encode_fence_record()
-        .map_err(value_error)?;
-    let history = encode_changelog_history_state_v3(selection.evidence().source_history())
-        .map_err(codec_error)?;
+    let fenced = match selection.evidence() {
+        riffdb_storage_api::ReplicationPromotionEvidenceV1::PrimaryFence(fenced) => fenced,
+        riffdb_storage_api::ReplicationPromotionEvidenceV1::Designation(designated) => {
+            return designation_selection_commitment(selection, designated);
+        }
+    };
+    let fence = fenced.encode_fence_record().map_err(value_error)?;
+    let history =
+        encode_changelog_history_state_v3(selection.source_history()).map_err(codec_error)?;
     let applied = selection.applied();
     let published = selection.published_lineage();
     let mut hash = Sha256::new();
@@ -343,6 +346,61 @@ pub(crate) fn promotion_selection_commitment(
         );
         hash.update(bytes);
     }
+    hash.update(applied.sequence().get().to_be_bytes());
+    hash.update(applied.history_hash());
+    hash.update(
+        applied
+            .frontier()
+            .application()
+            .map_or(0, |sequence| sequence.get())
+            .to_be_bytes(),
+    );
+    hash.update(
+        applied
+            .frontier()
+            .administration()
+            .map_or(0, AdministrationSequence::get)
+            .to_be_bytes(),
+    );
+    hash.update(published.history_incarnation().to_be_bytes());
+    hash.update(published.leadership_epoch().get().to_be_bytes());
+    hash.update(selection.application_rpo().to_be_bytes());
+    Ok(SourceInheritanceSelectionCommitmentV1::from_bytes(
+        hash.finalize().into(),
+    ))
+}
+
+const DESIGNATION_SELECTION_DOMAIN: &[u8] =
+    b"riffdb/source-inheritance-selection/designation/v1";
+
+/// The selection commitment of a designation promotion (`ADR-0405` decision
+/// 2), in its own domain: the operation id, the designation digest, the
+/// designee, the hold, the source history, the applied point, the published
+/// lineage and the RPO. Like the fence commitment it carries no time, path or
+/// receipt bytes, so a retry reconstructs it.
+fn designation_selection_commitment(
+    selection: &ReplicationPromotionSelectionV1,
+    designated: &riffdb_storage_api::DesignationFenceEvidenceV1,
+) -> Result<SourceInheritanceSelectionCommitmentV1, StorageError> {
+    let history =
+        encode_changelog_history_state_v3(selection.source_history()).map_err(codec_error)?;
+    let applied = selection.applied();
+    let published = selection.published_lineage();
+    let mut hash = Sha256::new();
+    hash.update(DESIGNATION_SELECTION_DOMAIN);
+    hash.update([0]);
+    hash.update([2]); // Promotion cause.
+    hash.update(selection.request().operation_id().as_bytes());
+    hash.update(designated.designation_digest());
+    hash.update(designated.designee().get().to_be_bytes());
+    hash.update(designated.hold_id().as_bytes());
+    let history = history.as_bytes();
+    hash.update(
+        u64::try_from(history.len())
+            .map_err(value_error)?
+            .to_be_bytes(),
+    );
+    hash.update(history);
     hash.update(applied.sequence().get().to_be_bytes());
     hash.update(applied.history_hash());
     hash.update(

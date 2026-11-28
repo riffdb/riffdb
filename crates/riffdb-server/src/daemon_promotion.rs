@@ -277,7 +277,7 @@ async fn execute(
     .await?;
     if frozen
         .as_ref()
-        .is_some_and(|s| s.evidence().fence() != initial.fence())
+        .is_some_and(|s| s.evidence().primary_fence().map(|f| f.fence()) != Some(initial.fence()))
     {
         return Err(Failure::FenceInvalid);
     }
@@ -358,7 +358,7 @@ async fn execute(
     }
     let selection = match frozen {
         Some(selected) => {
-            if selected.applied() != applied || selected.evidence().fence() != final_proof.fence() {
+            if selected.applied() != applied || selected.evidence().primary_fence().map(|f| f.fence()) != Some(final_proof.fence()) {
                 return Err(Failure::FenceInvalid);
             }
             // Later administration (including stream audit) may advance the

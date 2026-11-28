@@ -11,6 +11,14 @@ use super::{
     timestamp_from_proto, timestamp_to_proto, wire,
 };
 
+use crate::ReplicationPromotionEvidenceV1 as Evidence;
+use crate::control_store::{
+    ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1, MAX_CONTROL_MEMBERS_V1,
+};
+use crate::{DesignationFenceEvidenceV1, ReplicationSourceHoldIdV1};
+use riffdb_proto::storage::v1::stored_promotion_administration_v2 as wire_promotion;
+use wire_promotion::FenceEvidence;
+
 /// Encodes a complete catalog-V3 cutover, preserving all prior semantic checks.
 pub fn encode_promotion_administration_v2(
     value: &Promotion,
@@ -56,7 +64,19 @@ fn promotion_wire(
     }
     catalog_fencing_require_v3(published)?;
     catalog_fencing_require_v3(selection.evidence().source_history().lineage())?;
-    catalog_fencing_require_v3(selection.evidence().fence().lineage())?;
+    let fence_evidence = match selection.evidence() {
+        Evidence::PrimaryFence(fenced) => {
+            catalog_fencing_require_v3(fenced.fence().lineage())?;
+            FenceEvidence::Fence(catalog_fencing_v2_to_wire(fenced.fence()))
+        }
+        // ADR-0405 decision 10: a designation fence never carries field 17.
+        Evidence::Designation(designated) => {
+            if value.incarnation_fact().is_some() {
+                return Err(DurableCodecError::corrupt());
+            }
+            FenceEvidence::DesignationFence(designation_to_wire(designated))
+        }
+    };
     let steps = attempt
         .steps()
         .iter()
@@ -79,7 +99,7 @@ fn promotion_wire(
         principal: Some(audit_principal_to_proto(attempt.principal())),
         approval_id: attempt.approval_id().map(|id| id.as_str().to_owned()),
         attempted_at: Some(timestamp_to_proto(attempt.timestamp())),
-        fence: Some(catalog_fencing_v2_to_wire(selection.evidence().fence())),
+        fence_evidence: Some(fence_evidence),
         applied: Some(encode_position(selection.applied())),
         source_history: Some(history_to_wire(selection.evidence().source_history())),
         published_incarnation: published.history_incarnation(),
@@ -96,6 +116,79 @@ fn promotion_wire(
         }),
     })
 }
+fn designation_to_wire(value: &DesignationFenceEvidenceV1) -> wire_promotion::DesignationFence {
+    wire_promotion::DesignationFence {
+        cluster_id: value.cluster_id().as_bytes().to_vec(),
+        designee: value.designee().get(),
+        hold_id: value.hold_id().as_bytes().to_vec(),
+        reports: value
+            .reports()
+            .iter()
+            .map(|(node, report)| wire_promotion::Report {
+                node_id: node.get(),
+                vote_term: report.vote_term,
+                leadership_epoch: report.leadership_epoch,
+                transaction_sequence: report.transaction_sequence,
+                history_incarnation: report.history_incarnation,
+                history_hash: report.history_hash.to_vec(),
+                prepared_cutover: report.prepared_cutover.map(|(attempt, hash)| {
+                    wire_promotion::PreparedCutover {
+                        attempt,
+                        cutover_hash: hash.to_vec(),
+                    }
+                }),
+            })
+            .collect(),
+    }
+}
+
+/// Decodes the designation fence; reports must be in strictly ascending node
+/// id order, at most the membership maximum, and every check of
+/// `DesignationFenceEvidenceV1::new` reruns.
+fn designation_from_wire(
+    value: wire_promotion::DesignationFence,
+    epoch: LeadershipEpochV1,
+    source_history: crate::ChangelogHistoryStateV3,
+) -> Result<DesignationFenceEvidenceV1, DurableCodecError> {
+    if value.reports.len() > MAX_CONTROL_MEMBERS_V1 {
+        return Err(DurableCodecError::corrupt());
+    }
+    let mut reports = std::collections::BTreeMap::new();
+    let mut previous = None;
+    for report in value.reports {
+        let node = ControlNodeIdV1::new(report.node_id).ok_or_else(DurableCodecError::corrupt)?;
+        if previous.is_some_and(|before| before >= node) {
+            return Err(DurableCodecError::corrupt());
+        }
+        previous = Some(node);
+        let prepared_cutover = report
+            .prepared_cutover
+            .map(|rank| Ok::<_, DurableCodecError>((rank.attempt, fixed(rank.cutover_hash)?)))
+            .transpose()?;
+        reports.insert(
+            node,
+            ControlReportDigestInputV1 {
+                vote_term: report.vote_term,
+                leadership_epoch: report.leadership_epoch,
+                transaction_sequence: report.transaction_sequence,
+                history_incarnation: report.history_incarnation,
+                history_hash: fixed(report.history_hash)?,
+                prepared_cutover,
+            },
+        );
+    }
+    DesignationFenceEvidenceV1::new(
+        ControlClusterIdV1::new(fixed(value.cluster_id)?).ok_or_else(DurableCodecError::corrupt)?,
+        ControlNodeIdV1::new(value.designee).ok_or_else(DurableCodecError::corrupt)?,
+        epoch,
+        ReplicationSourceHoldIdV1::new(fixed(value.hold_id)?)
+            .ok_or_else(DurableCodecError::corrupt)?,
+        reports,
+        source_history,
+    )
+    .map_err(|_| DurableCodecError::corrupt())
+}
+
 /// Revalidates exact catalog/lineage/RPO/phases and checked successor allocation.
 pub fn decode_promotion_administration_v2(
     encoded: &[u8],
@@ -119,23 +212,45 @@ pub fn decode_promotion_administration_v2(
                 _ => Err(DurableCodecError::corrupt()),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let fence = catalog_fencing_v2_from_wire(require(value.fence)?)?;
-        let evidence = PrimaryFenceSourceEvidenceV1::new(
-            fence.clone(),
-            decode_position(require(value.applied)?)?,
-            history_from_wire(require(value.source_history)?)?,
-        )
-        .map_err(|_| DurableCodecError::corrupt())?;
-        let source = evidence.source_history().lineage();
-        let lossless_switchover = value.published_incarnation == source.history_incarnation();
-        let request = Request::new_with_mode(
+        let applied = decode_position(require(value.applied)?)?;
+        let source_history = history_from_wire(require(value.source_history)?)?;
+        let operation_id =
             ReplicationPromotionOperationId::from_bytes(fixed(value.promotion_operation_id)?)
-                .map_err(|_| DurableCodecError::corrupt())?,
-            fence.operation_id(),
-            fence.target(),
-            fence.generation(),
-            lossless_switchover,
-        );
+                .map_err(|_| DurableCodecError::corrupt())?;
+        let (evidence, request) = match require(value.fence_evidence)? {
+            FenceEvidence::Fence(fence) => {
+                let fence = catalog_fencing_v2_from_wire(fence)?;
+                let evidence =
+                    PrimaryFenceSourceEvidenceV1::new(fence.clone(), applied, source_history)
+                        .map_err(|_| DurableCodecError::corrupt())?;
+                let lossless_switchover = value.published_incarnation
+                    == evidence.source_history().lineage().history_incarnation();
+                let request = Request::new_with_mode(
+                    operation_id,
+                    fence.operation_id(),
+                    fence.target(),
+                    fence.generation(),
+                    lossless_switchover,
+                );
+                (Evidence::PrimaryFence(evidence), request)
+            }
+            FenceEvidence::DesignationFence(designated) => {
+                // Field 17 is refused beside field 18 (ADR-0405 decision 10).
+                if value.incarnation_fact.is_some() {
+                    return Err(DurableCodecError::corrupt());
+                }
+                let epoch = LeadershipEpochV1::new(value.published_epoch)
+                    .ok_or_else(DurableCodecError::corrupt)?;
+                let evidence = designation_from_wire(designated, epoch, source_history)?;
+                if evidence.applied() != applied {
+                    return Err(DurableCodecError::corrupt());
+                }
+                let request = Request::for_designation(operation_id, &evidence)
+                    .map_err(|_| DurableCodecError::corrupt())?;
+                (Evidence::Designation(evidence), request)
+            }
+        };
+        let source = evidence.source_history().lineage();
         catalog_fencing_require_v3(source)?;
         if published_catalog != source.catalog_digest() {
             return Err(DurableCodecError::corrupt());

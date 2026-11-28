@@ -4,7 +4,8 @@ use super::*;
 use riffdb_storage_api::{
     AuditPrincipalV1, ChangelogHistoryPointV3 as Point, ChangelogLineageV3 as Lineage,
     ChangelogTransactionSequence as Sequence, MAX_REPLICATION_PROMOTION_STEPS_V1,
-    PrimaryFenceSourceEvidenceV1 as Evidence, ReplicationPromotionFailureV1 as Failure,
+    DesignationFenceEvidenceV1, PrimaryFenceSourceEvidenceV1,
+    ReplicationPromotionEvidenceV1 as Evidence, ReplicationPromotionFailureV1 as Failure,
     ReplicationPromotionPhaseV1 as Phase, ReplicationPromotionReceiptV1 as Receipt,
     ReplicationPromotionRequestV1 as Request, ReplicationPromotionSelectionV1 as Selection,
     ReplicationPromotionStepV1 as Step,
@@ -13,12 +14,18 @@ use riffdb_types::{
     AdministrationSequence, DualFrontier, LeadershipEpochV1, ReplicationFenceOperationId,
     ReplicationFollowerAuditTargetV1, ReplicationPromotionOperationId, ReplicationSourceHoldIdV1,
 };
+use riffdb_storage_api::control_store::{
+    ControlClusterIdV1, ControlNodeIdV1, ControlReportDigestInputV1, MAX_CONTROL_MEMBERS_V1,
+};
 use std::num::NonZeroU64;
 
 pub(in crate::maintenance) const MAX_PROMOTION_RECEIPT_BYTES: usize = 8 * 1024;
 const MAGIC: &[u8] = b"RIFFDB-PROMOTION-RECEIPT\0";
 const VERSION: u32 = 1;
 const VERSION_LOSSLESS_SWITCHOVER: u32 = 2;
+/// A designation selection (`ADR-0405` decision 10): the committed `Fork`
+/// designation and its reports in place of the old primary's fence record.
+const VERSION_DESIGNATION: u32 = 3;
 
 pub(in crate::maintenance) fn encode_promotion_receipt(
     receipt: &Receipt,
@@ -26,7 +33,12 @@ pub(in crate::maintenance) fn encode_promotion_receipt(
     let mut out = Encoder::new_with_limit(MAX_PROMOTION_RECEIPT_BYTES - SHA256_BYTES);
     out.bytes(MAGIC)?;
     let request = receipt.request();
-    out.u32(if request.lossless_switchover() {
+    let designated = receipt
+        .selection()
+        .is_some_and(Selection::is_designated);
+    out.u32(if designated {
+        VERSION_DESIGNATION
+    } else if request.lossless_switchover() {
         VERSION_LOSSLESS_SWITCHOVER
     } else {
         VERSION
@@ -58,13 +70,18 @@ pub(in crate::maintenance) fn encode_promotion_receipt(
         None => out.u8(0)?,
         Some(selection) => {
             out.u8(1)?;
-            let evidence = selection.evidence();
-            out.framed_u16(&evidence.encode_fence_record().map_err(value_error)?)?;
+            let history = selection.source_history();
+            match selection.evidence() {
+                Evidence::PrimaryFence(fenced) => {
+                    out.framed_u16(&fenced.encode_fence_record().map_err(value_error)?)?;
+                }
+                Evidence::Designation(designated) => encode_designation(&mut out, designated)?,
+            }
             for point in [
-                evidence.applied(),
-                evidence.source_history().anchor(),
-                evidence.source_history().tail(),
-                evidence.source_history().minimum_resume(),
+                selection.applied(),
+                history.anchor(),
+                history.tail(),
+                history.minimum_resume(),
             ] {
                 encode_point(&mut out, point)?;
             }
@@ -111,9 +128,10 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
     if input.bytes(MAGIC.len())? != MAGIC {
         return Err(incompatible());
     }
-    let lossless_switchover = match input.u32()? {
-        VERSION => false,
-        VERSION_LOSSLESS_SWITCHOVER => true,
+    let (lossless_switchover, designated) = match input.u32()? {
+        VERSION => (false, false),
+        VERSION_LOSSLESS_SWITCHOVER => (true, false),
+        VERSION_DESIGNATION => (false, true),
         _ => return Err(incompatible()),
     };
     let operation =
@@ -144,11 +162,14 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
         _ => return Err(corrupt()),
     };
     let timestamp = Timestamp::new(input.i64()?, input.u32()?).map_err(|_| corrupt())?;
+    // Version 3 always carries its designation selection; the encoder's
+    // round trip below also refuses a version-3 framing of a fence selection.
     let selection = match input.u8()? {
-        0 => None,
+        0 if !designated => None,
+        1 if designated => Some(decode_designated_selection(&mut input, request)?),
         1 => {
             let fence_bytes = input.framed_u16(MAX_PROMOTION_RECEIPT_BYTES)?;
-            let evidence = Evidence::from_fence_record(
+            let evidence = PrimaryFenceSourceEvidenceV1::from_fence_record(
                 fence_bytes,
                 decode_point(&mut input)?,
                 decode_point(&mut input)?,
@@ -164,8 +185,13 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
             )
             .map_err(|_| corrupt())?;
             Some(
-                Selection::from_canonical_parts(request, evidence, lineage, input.u64()?)
-                    .map_err(value_error)?,
+                Selection::from_canonical_parts(
+                    request,
+                    Evidence::PrimaryFence(evidence),
+                    lineage,
+                    input.u64()?,
+                )
+                .map_err(value_error)?,
             )
         }
         _ => return Err(corrupt()),
@@ -195,6 +221,114 @@ pub(in crate::maintenance) fn decode_promotion_receipt(
         return Err(corrupt());
     }
     Ok(receipt)
+}
+
+/// The designation of a version-3 receipt: cluster id, designee, hold and
+/// source lineage, then the reports in ascending node id order, each with its
+/// node id, vote term, epoch, sequence, incarnation, history hash and an
+/// optional prepared-cutover rank. The designation epoch is the published
+/// lineage's, and the anchor is the source history's tail.
+fn encode_designation(
+    out: &mut Encoder,
+    designated: &DesignationFenceEvidenceV1,
+) -> Result<(), StorageError> {
+    out.bytes(designated.cluster_id().as_bytes())?;
+    out.u64(designated.designee().get())?;
+    out.bytes(designated.hold_id().as_bytes())?;
+    let lineage = designated.source_history().lineage();
+    out.bytes(lineage.database_id().as_bytes())?;
+    out.u64(lineage.history_incarnation())?;
+    out.u64(lineage.leadership_epoch().get())?;
+    out.bytes(&lineage.catalog_digest())?;
+    out.u8(u8::try_from(designated.reports().len()).map_err(|_| limit_exceeded())?)?;
+    for (node, report) in designated.reports() {
+        out.u64(node.get())?;
+        out.u64(report.vote_term)?;
+        out.u64(report.leadership_epoch)?;
+        out.u64(report.transaction_sequence)?;
+        out.u64(report.history_incarnation)?;
+        out.bytes(&report.history_hash)?;
+        match report.prepared_cutover {
+            None => out.u8(0)?,
+            Some((attempt, hash)) => {
+                out.u8(1)?;
+                out.u64(attempt)?;
+                out.bytes(&hash)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_lineage(input: &mut Decoder<'_>) -> Result<Lineage, StorageError> {
+    Lineage::new_with_catalog(
+        DatabaseId::from_bytes(input.array()?).map_err(|_| corrupt())?,
+        input.u64()?,
+        LeadershipEpochV1::new(input.u64()?).ok_or_else(corrupt)?,
+        input.array()?,
+    )
+    .map_err(|_| corrupt())
+}
+
+fn decode_designated_selection(
+    input: &mut Decoder<'_>,
+    request: Request,
+) -> Result<Selection, StorageError> {
+    let cluster = ControlClusterIdV1::new(input.array()?).ok_or_else(corrupt)?;
+    let designee = ControlNodeIdV1::new(input.u64()?).ok_or_else(corrupt)?;
+    let hold = ReplicationSourceHoldIdV1::new(input.array()?).ok_or_else(corrupt)?;
+    let source = decode_lineage(input)?;
+    let count = usize::from(input.u8()?);
+    if count > MAX_CONTROL_MEMBERS_V1 {
+        return Err(corrupt());
+    }
+    let mut reports = std::collections::BTreeMap::new();
+    for _ in 0..count {
+        let node = ControlNodeIdV1::new(input.u64()?).ok_or_else(corrupt)?;
+        let report = ControlReportDigestInputV1 {
+            vote_term: input.u64()?,
+            leadership_epoch: input.u64()?,
+            transaction_sequence: input.u64()?,
+            history_incarnation: input.u64()?,
+            history_hash: input.array()?,
+            prepared_cutover: match input.u8()? {
+                0 => None,
+                1 => Some((input.u64()?, input.array()?)),
+                _ => return Err(corrupt()),
+            },
+        };
+        if reports.insert(node, report).is_some() {
+            return Err(corrupt());
+        }
+    }
+    let applied = decode_point(input)?;
+    let history = riffdb_storage_api::ChangelogHistoryStateV3::new(
+        source,
+        decode_point(input)?,
+        decode_point(input)?,
+        decode_point(input)?,
+    )
+    .map_err(|_| corrupt())?;
+    if history.tail() != applied {
+        return Err(corrupt());
+    }
+    let published = decode_lineage(input)?;
+    let evidence = DesignationFenceEvidenceV1::new(
+        cluster,
+        designee,
+        published.leadership_epoch(),
+        hold,
+        reports,
+        history,
+    )
+    .map_err(value_error)?;
+    Selection::from_canonical_parts(
+        request,
+        Evidence::Designation(evidence),
+        published,
+        input.u64()?,
+    )
+    .map_err(value_error)
 }
 
 fn encode_point(out: &mut Encoder, point: Point) -> Result<(), StorageError> {

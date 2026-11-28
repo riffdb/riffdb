@@ -159,17 +159,27 @@ impl StoredPromotionAdministrationV1 {
             || attempt.is_terminal()
             || !matches!(
                 ingress,
-                ServiceIngressKindV1::Grpc | ServiceIngressKindV1::InProcessTestComparison
+                ServiceIngressKindV1::Grpc
+                    | ServiceIngressKindV1::InProcessTestComparison
+                    | ServiceIngressKindV1::ControlPlane
             )
         {
             return Err(StorageValueError::InvalidShape);
         }
         let selection = attempt.selection().ok_or(StorageValueError::InvalidShape)?;
+        // ADR-0405 decision 5: only the control plane's own trigger promotes
+        // on a designation, and it never arrives by an operator transport.
+        if selection.is_designated() != (ingress == ServiceIngressKindV1::ControlPlane) {
+            return Err(StorageValueError::InvalidShape);
+        }
         let catalog = crate::AuthoritativeStateCatalogV3.digest();
-        let source = selection.evidence().source_history().lineage();
+        let source = selection.source_history().lineage();
         if selection.published_lineage().catalog_digest() != catalog
             || source.catalog_digest() != catalog
-            || selection.evidence().fence().lineage().catalog_digest() != catalog
+            || selection
+                .evidence()
+                .primary_fence()
+                .is_some_and(|fenced| fenced.fence().lineage().catalog_digest() != catalog)
         {
             return Err(StorageValueError::IdentityMismatch);
         }
