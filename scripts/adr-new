@@ -181,7 +181,7 @@ options["requires"].each do |value|
   errors << "--requires expects ADR-NNNN, got #{value.inspect}" unless value.match?(/\AADR-\d{4}\z/)
 end
 options["packages"].each do |value|
-  errors << "--packages expects WP-NNN, got #{value.inspect}" unless value.match?(/\AWP-\d{3}\z/)
+  errors << "--packages expects WP-NNN, got #{value.inspect}" unless value.match?(/\AWP-\d{3,}\z/)
 end
 options["requirements"].each do |value|
   errors << "--requirements expects an identifier like REP-002, got #{value.inspect}" unless value.match?(/\A[A-Z]{2,5}-\d{3}\z/)

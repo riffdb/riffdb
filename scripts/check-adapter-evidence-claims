@@ -450,7 +450,7 @@ def validate_source_locators(
                 continue
 
             if relative == "work_packages.yaml":
-                if re.fullmatch(r"WP-[0-9]{3}\.closure", fragment) is None:
+                if re.fullmatch(r"WP-[0-9]{3,}\.closure", fragment) is None:
                     errors.append(
                         f"{claim['claim_id']}: malformed work-package fragment: {locator}"
                     )
