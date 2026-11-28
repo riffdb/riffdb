@@ -716,3 +716,71 @@ fn a_create_backup_receipt_never_records_the_unsupported_format_refusal() {
             .all(|transition| transition.failure().is_none())
     );
 }
+
+#[test]
+// req: AFC-016
+fn a_create_backup_receipt_carrying_the_unsupported_format_tag_is_corrupt() {
+    // ADR-0404: the decoder reads tag 9 and its payload only under a restore.
+    // A checksummed create-backup receipt hand-built with tag 9 and a valid
+    // payload decodes as corrupt, never as a recorded refusal.
+    use sha2::{Digest as _, Sha256};
+    let root = Root::new();
+    let (mut store, _) = root.open();
+    let backup = BackupNameV1::new("created").unwrap();
+    let confirmation = OfflineMaintenanceReplacementConfirmation::NotProvided;
+    let id =
+        OfflineMaintenanceOperationId::from_unix_milliseconds_and_random(1000, [15; 10]).unwrap();
+    let mut create = OfflineMaintenanceReceiptV1::accepted(
+        id,
+        OfflineMaintenanceOperationKind::CreateBackup,
+        backup.clone(),
+        offline_maintenance_input_hash(
+            OfflineMaintenanceOperationKind::CreateBackup,
+            &backup,
+            confirmation,
+        ),
+        confirmation,
+        OfflineMaintenanceAdmissionV1::new(
+            ActorId::new("operator").unwrap(),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(1000, [7; 10]).unwrap(),
+            None,
+        ),
+    )
+    .unwrap();
+    store.create_or_read_receipt(&create).unwrap();
+    create
+        .advance(OfflineMaintenanceReceiptTransitionV1::failed(
+            OfflineMaintenanceReceiptFailureV1::ArtifactInvalid,
+        ))
+        .unwrap();
+    store.replace_receipt(&create).unwrap();
+    let path = root
+        .0
+        .join("backups/.maintenance/receipts")
+        .join(format!("{id}.receipt-v1"));
+    let encoded = fs::read(&path).unwrap();
+    let mut body = encoded[..encoded.len() - 32].to_vec();
+    // The final transition's failure tag ends the body.
+    assert_eq!(
+        body.pop(),
+        Some(OfflineMaintenanceReceiptFailureV1::ArtifactInvalid.tag())
+    );
+    body.push(UNSUPPORTED_FORMAT_FAILURE_TAG);
+    let payload = OfflineMaintenanceReceiptFailureV1::UnsupportedFormat {
+        retained: format_identity(3, 1),
+        binary: format_identity(2, 4),
+        action: FormatRemedy::UseNewerRelease,
+    }
+    .unsupported_format_payload()
+    .unwrap();
+    assert!(OfflineMaintenanceReceiptFailureV1::from_unsupported_format_payload(payload).is_some());
+    body.extend_from_slice(&payload);
+    let checksum = Sha256::digest(&body);
+    body.extend_from_slice(&checksum);
+    fs::write(&path, &body).unwrap();
+    assert_eq!(
+        store.read_receipt(id).unwrap_err().kind(),
+        StorageErrorKind::CorruptData
+    );
+}
