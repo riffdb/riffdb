@@ -2006,6 +2006,7 @@ fn health_and_subscription_closed_bounds_are_checked() {
                     v1::HealthComponentKind::VectorStaleness,
                     v1::HealthComponentKind::Replication,
                     v1::HealthComponentKind::PromotionReceipt,
+                    v1::HealthComponentKind::Archive,
                 ]
                 .into_iter()
                 .map(|kind| v1::HealthComponent {
@@ -2018,7 +2019,8 @@ fn health_and_subscription_closed_bounds_are_checked() {
                         | v1::HealthComponentKind::Replication => {
                             v1::HealthComponentStatus::Unavailable as i32
                         }
-                        v1::HealthComponentKind::PromotionReceipt => {
+                        v1::HealthComponentKind::PromotionReceipt
+                        | v1::HealthComponentKind::Archive => {
                             v1::HealthComponentStatus::Degraded as i32
                         }
                         _ => v1::HealthComponentStatus::Healthy as i32,
@@ -2101,6 +2103,25 @@ fn health_and_subscription_closed_bounds_are_checked() {
             valid,
             "{kind:?} {status:?} {finding:?}"
         );
+    }
+    // ADR-0406: the archive component is healthy or degraded, never
+    // unavailable, and carries no detail.
+    for (status, valid) in [
+        (v1::HealthComponentStatus::Healthy, true),
+        (v1::HealthComponentStatus::Degraded, true),
+        (v1::HealthComponentStatus::Unavailable, false),
+    ] {
+        let mut value = authenticated.clone();
+        let Some(v1::health_response::Result::Authenticated(report)) = value.result.as_mut() else {
+            unreachable!()
+        };
+        report.components = vec![v1::HealthComponent {
+            component: v1::HealthComponentKind::Archive.into(),
+            status: status.into(),
+            replication: None,
+            promotion_receipt: None,
+        }];
+        assert_eq!(validate_public_message(&value).is_ok(), valid, "{status:?}");
     }
     let encoded = authenticated.encode_to_vec();
     assert_eq!(
