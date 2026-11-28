@@ -88,7 +88,9 @@ impl RedbFollowerAcknowledgementPreparation {
         }
         let started = std::time::Instant::now();
         let result = control.prepare_follower_acknowledgement(self.request.hold());
-        control.charge_acknowledgement_work(started, 1, 0, 0, &result, !foreground);
+        if !foreground {
+            control.charge_source_work(started);
+        }
         if result.is_err() {
             control.retire_online_validation();
         }

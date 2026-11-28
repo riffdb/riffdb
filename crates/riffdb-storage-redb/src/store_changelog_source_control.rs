@@ -355,11 +355,6 @@ impl ReplicationSourceControl {
         }
     }
 
-    pub(crate) fn acknowledgement_gate_census(&self) -> Result<[u64; 2], StorageError> {
-        let sample = self.shared.mutation_gate.source_census()?;
-        Ok([sample[5], sample[6]])
-    }
-
     /// Whether a follower acknowledgement is on the release path: its proof
     /// is complete and only checked continuation remains, or it is already
     /// prepared for its writer turn. Such work is neither delayed by nor
@@ -370,51 +365,6 @@ impl ReplicationSourceControl {
             || self.online_validation.as_ref().is_some_and(
                 crate::changelog_v3_retained_validation::RetainedHistoryValidation::is_complete,
             )
-    }
-
-    /// Reports one acknowledgement step's work, and charges it to source
-    /// maintenance pacing only when `paced` (ADR-0296 Amendment 1).
-    pub(crate) fn charge_acknowledgement_work(
-        &mut self,
-        started: std::time::Instant,
-        phase: u8,
-        writer_wait_us: u64,
-        gate_held_us: u64,
-        result: &Result<bool, Refusal>,
-        paced: bool,
-    ) {
-        let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        if paced {
-            self.charge_source_work(started);
-        }
-        let [initial_rows, continued_rows] = self
-            .online_validation
-            .as_ref()
-            .map_or([0; 2], |walk| walk.step_rows());
-        let result_class = match result {
-            Ok(true) => 0,
-            Ok(false) => 1,
-            Err(_) => 2,
-        };
-        let off_gate_us =
-            if elapsed == u64::MAX || writer_wait_us == u64::MAX || gate_held_us == u64::MAX {
-                u64::MAX
-            } else {
-                elapsed
-                    .saturating_sub(writer_wait_us)
-                    .saturating_sub(gate_held_us)
-            };
-        self.shared
-            .evidence
-            .record(crate::StorageEvidence::FollowerAckWork([
-                u64::from(phase),
-                result_class,
-                off_gate_us,
-                writer_wait_us,
-                gate_held_us,
-                initial_rows,
-                continued_rows,
-            ]));
     }
 
     /// A read-only capture is independent of the mutation-proof rest clock.
@@ -618,9 +568,7 @@ impl ReplicationSourceControl {
                 .load(Ordering::Acquire),
         );
         let eligible_started = std::time::Instant::now();
-        let eligible_result = self
-            .eligible_bytes
-            .advance(eligible_started, &self.shared.evidence);
+        let eligible_result = self.eligible_bytes.advance(eligible_started);
         self.note_source_pacing_excluded_wait(eligible_started);
         if let Err(error) = eligible_result {
             self.retire_online_validation();
@@ -812,10 +760,7 @@ impl ReplicationSourceControl {
                 .source_continuation_epoch
                 .load(Ordering::Acquire),
         );
-        if let Err(error) = self
-            .eligible_bytes
-            .advance(std::time::Instant::now(), &self.shared.evidence)
-        {
+        if let Err(error) = self.eligible_bytes.advance(std::time::Instant::now()) {
             self.retire_online_validation();
             return Err(error);
         }

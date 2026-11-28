@@ -594,14 +594,9 @@ writer; the closed acknowledgement enters the existing commit coordinator only
 after preparation. A completed candidate retains custody until admission,
 yield or cancellation. Ordinary queued writers keep their FIFO order. The
 32-frame report cadence and existing request deadlines are unchanged.
-The internal `riffdb-follower-ack-work-v1` diagnostic reports numeric `phase`
-(1 preparation, 2 admission), `result` (0 ready/completed, 1 yielded, 2 refused),
-`off_gate_us`, `writer_wait_us`, `gate_held_us`, `initial_rows` and
-`continued_rows`. Writer wait and gate residence come from the native FIFO
-census; off-gate elapsed work excludes both. Durations are
-elapsed observations, not CPU measurements or a latency promise; the maximum
-unsigned value means unknown. These observations contain no hold identity or
-payload and grant no authority to advance a hold.
+Once a follower's proof is complete, its acknowledgement's preparation and
+writer turn are neither delayed by nor charged to that rest; initial validation,
+background validation and reclamation stay paced (ADR-0296 Amendment 1).
 
 Held bootstrap manifest/page reads share that same source certificate through
 a closed native read protocol. The first complete proof advances in bounded

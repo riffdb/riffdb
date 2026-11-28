@@ -25,25 +25,9 @@ impl ReplicationRegistrationMaintenancePort for RedbOperationalPorts {
             return Ok(false);
         }
         // The prepared acknowledgement's writer turn is on the release path
-        // and is not paced (ADR-0296 Amendment 1).
-        let before = owner.acknowledgement_gate_census()?;
-        let started = std::time::Instant::now();
-        let result = owner.advance_prepared_follower_acknowledgement(request.hold());
-        let [wait, gate] = match owner.acknowledgement_gate_census() {
-            Ok(after) => std::array::from_fn(|index| {
-                if after[index] == u64::MAX
-                    || before[index] == u64::MAX
-                    || after[index] < before[index]
-                {
-                    u64::MAX
-                } else {
-                    after[index] - before[index]
-                }
-            }),
-            Err(_) => [u64::MAX; 2],
-        };
-        owner.charge_acknowledgement_work(started, 2, wait, gate, &result, false);
-        result
+        // and is neither delayed by nor charged to pacing (ADR-0296
+        // Amendment 1).
+        owner.advance_prepared_follower_acknowledgement(request.hold())
     }
 
     fn maintain_replication_registration(
