@@ -1820,6 +1820,10 @@ fn closed_oneof_and_enum_registries_are_exact() {
                 vec![("next_transaction_sequence", 1), ("exhausted", 2)],
             ),
             (
+                "riffdb.storage.v1.StoredPromotionAdministrationV2.fence_evidence".to_owned(),
+                vec![("fence", 8), ("designation_fence", 18)],
+            ),
+            (
                 "riffdb.storage.v1.StoredReplicationFollowerStateV3.state".to_owned(),
                 vec![("detached", 1), ("attached", 2)],
             ),

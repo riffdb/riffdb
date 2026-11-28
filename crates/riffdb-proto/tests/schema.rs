@@ -178,6 +178,7 @@ fn exact_value_execute_error_and_envelope_fields_are_frozen() {
                 ("validation", 5),
                 ("contract_mismatch", 6),
                 ("execution_failure", 8),
+                ("operator_remedy", 9),
                 ("incident_id", 7),
             ],
         ),
@@ -204,7 +205,14 @@ fn exact_value_execute_error_and_envelope_fields_are_frozen() {
     assert!(request.field[2].proto3_optional());
     assert_eq!(request.field[2].r#type(), Type::Uint64);
     let public_error = messages["riffdb.v1.PublicError"];
-    assert!(public_error.field[7].proto3_optional());
+    assert!(
+        public_error
+            .field
+            .iter()
+            .find(|field| field.name() == "incident_id")
+            .expect("incident id field")
+            .proto3_optional()
+    );
     let execution_failure = public_error
         .field
         .iter()
@@ -215,7 +223,7 @@ fn exact_value_execute_error_and_envelope_fields_are_frozen() {
         execution_failure.type_name(),
         ".riffdb.v1.CommandExecutionFailureDetails"
     );
-    for detail_name in ["validation", "contract_mismatch"] {
+    for detail_name in ["validation", "contract_mismatch", "operator_remedy"] {
         let detail = public_error
             .field
             .iter()
