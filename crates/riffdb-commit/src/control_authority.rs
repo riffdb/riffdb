@@ -585,6 +585,41 @@ mod tests {
         assert!(!admission.step_authorized(epoch(5)), "the vote moved on");
     }
 
+    /// CPC-005: a request is released only at the epoch it was admitted at.
+    /// Admitted at e, then the cell, the vote and the store's data epoch all
+    /// move to E: every check passes at E, yet the request admitted at e is
+    /// refused, so its outcome is unknown rather than released under a later
+    /// epoch's authority.
+    // req: CPC-005
+    #[test]
+    fn a_release_is_refused_once_the_admission_epoch_moved_on() {
+        let cell = Arc::new(AdmissionAuthorityCell::closed());
+        let writer = cell.try_claim_writer().unwrap();
+        let vote = Arc::new(ControlVoteCell::new());
+        let admission = ControlAdmission::new(
+            Arc::clone(&cell),
+            Arc::clone(&vote),
+            Arc::new(MonotonicLeaseClock::new()),
+            Some(epoch(3)),
+        );
+        vote.publish(epoch(3));
+        writer.open(epoch(3), AuthorityInstant::UNBOUNDED);
+        let admitted = admission.admit().unwrap();
+        assert_eq!(admitted.epoch(), epoch(3));
+        assert_eq!(admission.release(admitted), Ok(()));
+        vote.publish(epoch(7));
+        writer.open(epoch(7), AuthorityInstant::UNBOUNDED);
+        admission.set_data_epoch(epoch(7));
+        let later = admission.admit().unwrap();
+        assert_eq!(later.epoch(), epoch(7), "the check itself passes at 7");
+        assert_eq!(admission.release(later), Ok(()));
+        assert_eq!(
+            admission.release(admitted),
+            Err(AdmissionRefusal::Closed),
+            "a request admitted at 3 is never released at 7"
+        );
+    }
+
     #[test]
     fn a_cell_has_one_writer_for_life_and_dropping_it_closes_the_cell() {
         let cell = Arc::new(AdmissionAuthorityCell::closed());
