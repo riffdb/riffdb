@@ -1772,6 +1772,20 @@ fn expected_enum_values() -> BTreeSet<String> {
                 "ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE",
                 "ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED",
                 "ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_PROPOSED",
+                "ONLINE_CONTRACT_MIGRATION_PHASE_ACTIVATING",
+            ][..],
+        ),
+        (
+            "riffdb.v1.OnlineContractMigrationWithdrawal",
+            &[
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_UNSPECIFIED",
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_DEADLINE",
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PREPARE_REFUSED",
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PAUSED",
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_ABORTED",
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_MEMBERSHIP_CHANGE",
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART",
             ][..],
         ),
         (

@@ -487,7 +487,7 @@ impl QuorumProposal {
 // next attempt, prepared at P, is held: the primary activates it, sends the
 // held notice on the open stream, swaps and serves the successor, and the
 // stream audits admitted while it was proposed commit after C, once each.
-// req: CQA-003, CQA-005, CQA-006, MIG-022, MIG-023, REP-006
+// req: CQA-003, CQA-005, CQA-006, CQA-007, MIG-022, MIG-023, MIG-024, REP-006
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_refused_attempts() {
@@ -568,6 +568,26 @@ async fn a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_ref
     cluster.take_edge("ProposalDurable").await;
     let (third, predecessor) = cluster.proposal();
     assert_eq!(third.attempt, 3);
+    // Status names the proposed phase while the attempt waits.
+    let status = cluster.status().await;
+    assert_eq!(
+        status.online_phase,
+        v1::OnlineContractMigrationPhase::Proposed as i32
+    );
+    assert_eq!(status.proposal_attempts, 3);
+    assert_eq!(
+        status.last_withdrawal,
+        v1::OnlineContractMigrationWithdrawal::PrepareRefused as i32
+    );
+    assert_eq!(
+        (
+            status.followers_stage_ready,
+            status.followers_prepared,
+            status.followers_required
+        ),
+        (1, 0, 1),
+        "one ready follower, none prepared, one required"
+    );
     assert_eq!(
         active_contract_version(&mut cluster.client, &cluster.app_meta).await,
         1,
@@ -589,6 +609,16 @@ async fn a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_ref
     assert_eq!(
         cluster.receipt().current_phase(),
         OnlineMigrationPhaseV1::Activating
+    );
+    let status = cluster.status().await;
+    assert_eq!(
+        status.online_phase,
+        v1::OnlineContractMigrationPhase::Activating as i32
+    );
+    assert_eq!(
+        (status.followers_prepared, status.followers_required),
+        (1, 1),
+        "the follower prepared the held attempt"
     );
     let intents = OnlineMigrationProposalSidecarV1::decode_recovering(
         &fs::read(cluster.operation_directory().join("online-proposal-v1"))
@@ -691,6 +721,27 @@ impl QuorumProposal {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// The operation as `GetContractMigrationOperation` reports it.
+    async fn status(&mut self) -> v1::ContractMigrationOperation {
+        let response = self
+            .client
+            .get_contract_migration_operation(
+                v1::GetContractMigrationOperationRequest {
+                    request_id: next_request_id(),
+                    operation_id: self.operation_id.as_bytes().to_vec(),
+                },
+                &self.app_meta,
+            )
+            .await
+            .expect("GetContractMigrationOperation answers while proposed");
+        let Some(v1::get_contract_migration_operation_response::Result::Found(operation)) =
+            response.result
+        else {
+            panic!("the proposed migration is observable");
+        };
+        operation
     }
 
     /// Restarts the killed primary with no parked edge.

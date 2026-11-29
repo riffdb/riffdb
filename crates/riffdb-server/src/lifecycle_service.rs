@@ -4268,6 +4268,8 @@ mod tests {
             Online::Paused,
             Online::CatchingUp,
             Online::CuttingOver,
+            Online::Proposed,
+            Online::Activating,
         ] {
             assert!(!releases_migration_outcome(
                 Phase::Transforming,

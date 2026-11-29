@@ -432,6 +432,15 @@ pub(crate) struct MaintenanceController {
     active_online_worker: Arc<Mutex<Option<Arc<OnlineWorkerSyncHandle>>>>,
     active_proposal: Arc<Mutex<Option<Arc<CutoverProposalSignal>>>>,
     cutover_finished: Arc<(Mutex<u64>, Condvar)>,
+    /// The serving generation's follower quorum, for the status counts.
+    cutover_quorum: Arc<Mutex<Option<PublishedCutoverQuorum>>>,
+}
+
+/// A generation's follower quorum and the ports its head is read from.
+#[derive(Clone)]
+pub(crate) struct PublishedCutoverQuorum {
+    quorum: Arc<crate::cutover_quorum::CutoverQuorum>,
+    ports: riffdb_storage_redb::RedbSharedPorts,
 }
 
 impl MaintenanceController {
@@ -464,7 +473,45 @@ impl MaintenanceController {
             active_online_worker: Arc::new(Mutex::new(None)),
             active_proposal: Arc::new(Mutex::new(None)),
             cutover_finished: Arc::new((Mutex::new(0), Condvar::new())),
+            cutover_quorum: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Publishes the serving generation's follower quorum (`None` without
+    /// one), which the status read counts against (`ADR-0380` decision 17).
+    pub(crate) fn publish_cutover_quorum(
+        &self,
+        quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+        ports: riffdb_storage_redb::RedbSharedPorts,
+    ) {
+        let published = quorum.map(|quorum| PublishedCutoverQuorum { quorum, ports });
+        *self
+            .cutover_quorum
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = published;
+    }
+
+    /// The ready, prepared and required follower counts for `operation`, read
+    /// against the published head; zero without a quorum.
+    pub(crate) fn cutover_quorum_counts(
+        &self,
+        operation: ContractMigrationOperationId,
+    ) -> crate::cutover_quorum::CutoverQuorumCounts {
+        let published = self
+            .cutover_quorum
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        published.map_or_else(Default::default, |published| {
+            let head = published
+                .ports
+                .observe_replication_source_progress_for_voters_v3(None)
+                .ok()
+                .map(|progress| progress.history().tail());
+            published
+                .quorum
+                .counts(operation, head, std::time::Instant::now())
+        })
     }
 
     /// Registers the withdrawal signal of the cutover attempt the driver is
@@ -1484,11 +1531,14 @@ fn resolve_published_contract_migration(
     };
     let lineage = status::bundle_lineage(&receipt, &migration_bundle)
         .map_err(|_| ContractMigrationStartPortError::Integrity)?;
-    let observation = observation_from_status(&status::MigrationStatus {
-        receipt,
-        online,
-        lineage,
-    })
+    let observation = observation_from_status(
+        &status::MigrationStatus {
+            receipt,
+            online,
+            lineage,
+        },
+        Default::default(),
+    )
     .map_err(|_| ContractMigrationStartPortError::Integrity)?;
     ContractMigrationStartResult::new(disposition, observation)
         .map_err(|_| ContractMigrationStartPortError::Integrity)
@@ -2109,7 +2159,7 @@ pub(crate) fn report_online_receipt_fixture(
         online: Some(online.clone()),
         lineage,
     };
-    observation_from_status(&status).ok()
+    observation_from_status(&status, Default::default()).ok()
 }
 
 fn contract_migration_start_result(
@@ -2134,12 +2184,14 @@ fn contract_migration_observation(
             .map_err(|_| ContractMigrationObservationPortError::Unavailable)?,
         lineage: receipt_lineage(maintenance, receipt)?,
     };
-    observation_from_status(&status)
+    observation_from_status(&status, Default::default())
 }
 
-/// Builds one observation from a single read of a migration's receipts.
+/// Builds one observation from a single read of a migration's receipts and
+/// the follower counts of its proposal.
 fn observation_from_status(
     status: &status::MigrationStatus,
+    counts: crate::cutover_quorum::CutoverQuorumCounts,
 ) -> Result<ContractMigrationOperationObservation, ContractMigrationObservationPortError> {
     let receipt = &status.receipt;
     let kind = match receipt.operation_kind() {
@@ -2183,11 +2235,9 @@ fn observation_from_status(
             O::Backfilling => OnlineContractMigrationObservationPhase::Backfilling,
             O::Paused => OnlineContractMigrationObservationPhase::Paused,
             O::CatchingUp => OnlineContractMigrationObservationPhase::CatchingUp,
-            // The proposal phases are the final phase until status names them
-            // (ADR-0380 decision 17).
-            O::CuttingOver | O::Proposed | O::Activating => {
-                OnlineContractMigrationObservationPhase::CuttingOver
-            }
+            O::CuttingOver => OnlineContractMigrationObservationPhase::CuttingOver,
+            O::Proposed => OnlineContractMigrationObservationPhase::Proposed,
+            O::Activating => OnlineContractMigrationObservationPhase::Activating,
             O::Complete => OnlineContractMigrationObservationPhase::Complete,
             O::FailedClosed => OnlineContractMigrationObservationPhase::FailedClosed,
             O::Aborted => OnlineContractMigrationObservationPhase::Aborted,
@@ -2200,10 +2250,30 @@ fn observation_from_status(
                 delta_commits_applied: online.delta_commits_applied(),
                 lag_commits: online.lag_commits(),
                 catch_up_lagging: online.catch_up_lagging(),
+                followers_stage_ready: counts.stage_ready,
+                followers_prepared: counts.prepared,
+                followers_required: counts.required,
+                proposal_attempts: online.proposal_attempts(),
+                last_withdrawal: online.last_withdrawal().map(online_withdrawal),
             })
             .map_err(|_| ContractMigrationObservationPortError::Integrity)?;
     }
     Ok(obs)
+}
+
+const fn online_withdrawal(
+    reason: riffdb_storage_api::OnlineMigrationWithdrawalReasonV1,
+) -> riffdb_service::OnlineContractMigrationWithdrawal {
+    use riffdb_service::OnlineContractMigrationWithdrawal as Public;
+    use riffdb_storage_api::OnlineMigrationWithdrawalReasonV1 as Stored;
+    match reason {
+        Stored::Deadline => Public::Deadline,
+        Stored::PrepareRefused => Public::PrepareRefused,
+        Stored::Paused => Public::Paused,
+        Stored::Aborted => Public::Aborted,
+        Stored::MembershipChange => Public::MembershipChange,
+        Stored::Restart => Public::Restart,
+    }
 }
 
 const fn migration_observation_phase(

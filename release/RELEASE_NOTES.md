@@ -468,6 +468,21 @@ are not part of the `v0.2.5` artifacts.
   `riffdb role bind --principal-facts` as the remedy. No wire message, stored
   record, role identity or lock changes. See
   `docs/getting-started/APPLICATION-MANIFEST.md`.
+- **Online contract migration status reports quorum proposals (ADR-0380).**
+  `riffdb.v1.OnlineContractMigrationPhase` gains `PROPOSED = 9` and
+  `ACTIVATING = 10`. `ContractMigrationOperation` gains
+  `followers_stage_ready = 18`, `followers_prepared = 19`,
+  `followers_required = 20`, `proposal_attempts = 21` and
+  `last_withdrawal = 22`, with the new `OnlineContractMigrationWithdrawal`
+  enum. `riffdb migrate status` prints them. Clients built before this change
+  receive the unrecognised phase values 9 and 10 for a proposed or activating
+  cutover. While a proposal is open, stream-open and stream-terminal audits are
+  written ahead into the proposal sidecar and committed after it ends, once
+  each. A new stream is refused retryably when the sidecar is full. Release
+  limit: followers do not yet prepare a proposed cutover. Until they do, an
+  online migration on a quorum-acknowledgement primary with registered
+  followers stays in `CatchingUp`, and the predecessor keeps serving. See
+  `docs/contracts/MIGRATIONS.md`.
 
 ## Product Binaries
 

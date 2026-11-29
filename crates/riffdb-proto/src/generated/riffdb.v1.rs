@@ -733,6 +733,16 @@ pub struct ContractMigrationOperation {
     pub lag_commits: u64,
     #[prost(bool, tag = "17")]
     pub catch_up_lagging: bool,
+    #[prost(uint32, tag = "18")]
+    pub followers_stage_ready: u32,
+    #[prost(uint32, tag = "19")]
+    pub followers_prepared: u32,
+    #[prost(uint32, tag = "20")]
+    pub followers_required: u32,
+    #[prost(uint64, tag = "21")]
+    pub proposal_attempts: u64,
+    #[prost(enumeration = "OnlineContractMigrationWithdrawal", tag = "22")]
+    pub last_withdrawal: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CheckContractMigrationRequest {
@@ -2500,6 +2510,8 @@ pub enum OnlineContractMigrationPhase {
     Complete = 6,
     FailedClosed = 7,
     Aborted = 8,
+    Proposed = 9,
+    Activating = 10,
 }
 impl OnlineContractMigrationPhase {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2517,6 +2529,8 @@ impl OnlineContractMigrationPhase {
             Self::Complete => "ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE",
             Self::FailedClosed => "ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED",
             Self::Aborted => "ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED",
+            Self::Proposed => "ONLINE_CONTRACT_MIGRATION_PHASE_PROPOSED",
+            Self::Activating => "ONLINE_CONTRACT_MIGRATION_PHASE_ACTIVATING",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2531,6 +2545,57 @@ impl OnlineContractMigrationPhase {
             "ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE" => Some(Self::Complete),
             "ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED" => Some(Self::FailedClosed),
             "ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED" => Some(Self::Aborted),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_PROPOSED" => Some(Self::Proposed),
+            "ONLINE_CONTRACT_MIGRATION_PHASE_ACTIVATING" => Some(Self::Activating),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum OnlineContractMigrationWithdrawal {
+    Unspecified = 0,
+    Deadline = 1,
+    PrepareRefused = 2,
+    Paused = 3,
+    Aborted = 4,
+    MembershipChange = 5,
+    Restart = 6,
+}
+impl OnlineContractMigrationWithdrawal {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_UNSPECIFIED",
+            Self::Deadline => "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_DEADLINE",
+            Self::PrepareRefused => {
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PREPARE_REFUSED"
+            }
+            Self::Paused => "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PAUSED",
+            Self::Aborted => "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_ABORTED",
+            Self::MembershipChange => {
+                "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_MEMBERSHIP_CHANGE"
+            }
+            Self::Restart => "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_UNSPECIFIED" => Some(Self::Unspecified),
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_DEADLINE" => Some(Self::Deadline),
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PREPARE_REFUSED" => {
+                Some(Self::PrepareRefused)
+            }
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PAUSED" => Some(Self::Paused),
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_ABORTED" => Some(Self::Aborted),
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_MEMBERSHIP_CHANGE" => {
+                Some(Self::MembershipChange)
+            }
+            "ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART" => Some(Self::Restart),
             _ => None,
         }
     }

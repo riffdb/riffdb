@@ -3470,6 +3470,16 @@ struct MigrationOperationDto<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     catch_up_lagging: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    followers_stage_ready: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    followers_prepared: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    followers_required: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proposal_attempts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_withdrawal: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     client_cutover_notice: Option<&'static str>,
 }
 
@@ -3538,7 +3548,22 @@ impl<'a> MigrationOperationDto<'a> {
                 v1::OnlineContractMigrationPhase::Complete => Some("complete"),
                 v1::OnlineContractMigrationPhase::FailedClosed => Some("failed_closed"),
                 v1::OnlineContractMigrationPhase::Aborted => Some("aborted"),
+                v1::OnlineContractMigrationPhase::Proposed => Some("proposed"),
+                v1::OnlineContractMigrationPhase::Activating => Some("activating"),
             };
+        let last_withdrawal = match v1::OnlineContractMigrationWithdrawal::try_from(
+            operation.last_withdrawal,
+        )
+        .ok()?
+        {
+            v1::OnlineContractMigrationWithdrawal::Unspecified => None,
+            v1::OnlineContractMigrationWithdrawal::Deadline => Some("deadline"),
+            v1::OnlineContractMigrationWithdrawal::PrepareRefused => Some("prepare_refused"),
+            v1::OnlineContractMigrationWithdrawal::Paused => Some("paused"),
+            v1::OnlineContractMigrationWithdrawal::Aborted => Some("aborted"),
+            v1::OnlineContractMigrationWithdrawal::MembershipChange => Some("membership_change"),
+            v1::OnlineContractMigrationWithdrawal::Restart => Some("restart"),
+        };
         let is_online = online_phase.is_some();
         Some(Self {
             status,
@@ -3560,6 +3585,11 @@ impl<'a> MigrationOperationDto<'a> {
             delta_commits_applied: is_online.then_some(operation.delta_commits_applied),
             lag_commits: is_online.then_some(operation.lag_commits),
             catch_up_lagging: is_online.then_some(operation.catch_up_lagging),
+            followers_stage_ready: is_online.then_some(operation.followers_stage_ready),
+            followers_prepared: is_online.then_some(operation.followers_prepared),
+            followers_required: is_online.then_some(operation.followers_required),
+            proposal_attempts: is_online.then_some(operation.proposal_attempts),
+            last_withdrawal,
             client_cutover_notice: None,
         })
     }
@@ -4212,6 +4242,11 @@ mod tests {
             delta_commits_applied: 0,
             lag_commits: 0,
             catch_up_lagging: false,
+            followers_stage_ready: 0,
+            followers_prepared: 0,
+            followers_required: 0,
+            proposal_attempts: 0,
+            last_withdrawal: v1::OnlineContractMigrationWithdrawal::Unspecified as i32,
         };
         let dto = MigrationOperationDto::new("found", &operation).expect("checked operation");
         let json = serde_json::to_value(dto).expect("migration JSON");
@@ -4226,9 +4261,38 @@ mod tests {
         assert!(!encoded.contains("row"));
         assert!(!encoded.contains("credential"));
 
-        let mut malformed = operation;
+        let mut malformed = operation.clone();
         malformed.failure = v1::ContractMigrationFailureClass::StageCorrupt as i32;
         assert!(MigrationOperationDto::new("found", &malformed).is_none());
+
+        // A quorum proposal reports its attempt, the follower counts and the
+        // last withdrawal (ADR-0380 decision 17).
+        let mut proposed = operation;
+        proposed.phase = v1::ContractMigrationPhase::Publishing as i32;
+        proposed.online_phase = v1::OnlineContractMigrationPhase::Proposed as i32;
+        proposed.followers_stage_ready = 2;
+        proposed.followers_prepared = 1;
+        proposed.followers_required = 2;
+        proposed.proposal_attempts = 3;
+        proposed.last_withdrawal = v1::OnlineContractMigrationWithdrawal::Deadline as i32;
+        let json = serde_json::to_value(
+            MigrationOperationDto::new("found", &proposed).expect("proposed operation"),
+        )
+        .expect("migration JSON");
+        assert_eq!(json["online_phase"], "proposed");
+        assert_eq!(json["followers_stage_ready"], 2);
+        assert_eq!(json["followers_prepared"], 1);
+        assert_eq!(json["followers_required"], 2);
+        assert_eq!(json["proposal_attempts"], 3);
+        assert_eq!(json["last_withdrawal"], "deadline");
+        proposed.online_phase = v1::OnlineContractMigrationPhase::Activating as i32;
+        proposed.last_withdrawal = v1::OnlineContractMigrationWithdrawal::Unspecified as i32;
+        let json = serde_json::to_value(
+            MigrationOperationDto::new("found", &proposed).expect("activating operation"),
+        )
+        .expect("migration JSON");
+        assert_eq!(json["online_phase"], "activating");
+        assert!(json.get("last_withdrawal").is_none());
     }
 
     #[test]

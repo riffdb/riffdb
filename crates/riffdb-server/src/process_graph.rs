@@ -995,6 +995,7 @@ impl ProductionGraphBuilder {
             Arc::new(TokioRequestDeadlineScheduler);
         let cursor_tokens: Arc<dyn CursorTokenGenerator> =
             Arc::new(ProductionCursorTokenGenerator::new());
+        maintenance.publish_cutover_quorum(cutover_quorum.clone(), storage.shared_read_ports());
         let migration = maintenance.migration_coordinator(&blocking, storage.clone());
         let offline_maintenance = maintenance.coordinator(&blocking);
         let installation = Arc::new(ServerApplicationInstallationCoordinator::new(

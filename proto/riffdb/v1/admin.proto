@@ -722,6 +722,18 @@ enum OnlineContractMigrationPhase {
   ONLINE_CONTRACT_MIGRATION_PHASE_COMPLETE = 6;
   ONLINE_CONTRACT_MIGRATION_PHASE_FAILED_CLOSED = 7;
   ONLINE_CONTRACT_MIGRATION_PHASE_ABORTED = 8;
+  ONLINE_CONTRACT_MIGRATION_PHASE_PROPOSED = 9;
+  ONLINE_CONTRACT_MIGRATION_PHASE_ACTIVATING = 10;
+}
+
+enum OnlineContractMigrationWithdrawal {
+  ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_UNSPECIFIED = 0;
+  ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_DEADLINE = 1;
+  ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PREPARE_REFUSED = 2;
+  ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_PAUSED = 3;
+  ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_ABORTED = 4;
+  ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_MEMBERSHIP_CHANGE = 5;
+  ONLINE_CONTRACT_MIGRATION_WITHDRAWAL_RESTART = 6;
 }
 
 message ContractMigrationOperation {
@@ -742,6 +754,11 @@ message ContractMigrationOperation {
   uint64 delta_commits_applied = 15;
   uint64 lag_commits = 16;
   bool catch_up_lagging = 17;
+  uint32 followers_stage_ready = 18;
+  uint32 followers_prepared = 19;
+  uint32 followers_required = 20;
+  uint64 proposal_attempts = 21;
+  OnlineContractMigrationWithdrawal last_withdrawal = 22;
 }
 
 message CheckContractMigrationRequest {

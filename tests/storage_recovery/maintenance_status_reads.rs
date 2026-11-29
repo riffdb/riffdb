@@ -114,7 +114,8 @@ fn online_rank(operation: &v1::ContractMigrationOperation) -> u8 {
     match P::try_from(operation.online_phase).expect("online phase") {
         P::Unspecified | P::Snapshotting => 0,
         P::Backfilling | P::Paused => 1,
-        P::CatchingUp | P::CuttingOver => 2,
+        // A withdrawn proposal returns to catching up, so it shares the rank.
+        P::CatchingUp | P::CuttingOver | P::Proposed | P::Activating => 2,
         P::Complete | P::FailedClosed | P::Aborted => 3,
     }
 }

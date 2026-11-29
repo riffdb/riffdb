@@ -163,7 +163,6 @@ pub(crate) enum HeldState {
 
 /// Readiness and preparation counts for the status read (`ADR-0380`
 /// decision 17).
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CutoverQuorumCounts {
     pub(crate) stage_ready: u32,
@@ -465,7 +464,6 @@ impl CutoverQuorum {
     /// The counts the status read reports for `operation` (`ADR-0380`
     /// decision 17): ready and prepared members of the counting sets, and the
     /// threshold the largest set needs.
-    #[cfg(test)]
     pub(crate) fn counts(
         &self,
         operation: ContractMigrationOperationId,

@@ -200,7 +200,8 @@ pub(super) fn contract_migration_status(
     let Some(status) = migration_status(controller.storage.receipts(), operation_id)? else {
         return Ok(None);
     };
-    let observed = super::observation_from_status(&status)?;
+    let counts = controller.cutover_quorum_counts(operation_id);
+    let observed = super::observation_from_status(&status, counts)?;
     Ok(Some((status.lineage, observed)))
 }
 

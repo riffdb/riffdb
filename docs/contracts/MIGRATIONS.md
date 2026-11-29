@@ -108,6 +108,49 @@ while ordinary read and write admission on the target database remains `Ready`:
    subsequent pass under sustained saturation, `CuttingOver` uses the full `3s`
    hold ceiling so convergence remains guaranteed.
 
+### Quorum cutover: `Proposed` and `Activating`
+
+On a primary configured for quorum acknowledgement (`required_followers`
+greater than zero) with registered followers, the cutover activates only once
+the followers have durably prepared it (`ADR-0380`). After `CatchingUp`
+converges, the primary waits until enough followers report their stage ready,
+then:
+
+- **`Proposed`** — the primary composes the cutover at its current tail `P`
+  and waits up to the proposal deadline for followers to prepare it. Reads,
+  read-only commands, status, pause, resume, abort and primary fence are
+  answered throughout. Writes and event-consumer acknowledgements park on the
+  gate; they complete on whichever generation survives, and fail only on their
+  own deadline or the waiter cap. While a proposal is open, stream-open and
+  stream-terminal audits are written ahead into the proposal sidecar and
+  synced before the stream is answered. They commit after the proposal ends.
+  If the sidecar is full (4,096 intents or 4 MiB), a new stream is refused
+  retryably.
+- **`Activating`** — once the activation threshold `min(K + 1, |S|)` of
+  followers has prepared the attempt, the primary records `Activating`, tells
+  each open replication stream the attempt is held, swaps and serves the
+  successor. The written-ahead audits commit after the cutover, once each.
+
+An attempt that is not prepared by its deadline, that a follower refuses,
+or that is interrupted by a pause, abort or restart, is withdrawn. The
+withdrawal is a replicated record committed before the operation returns to
+`CatchingUp`. The stage is kept, the predecessor keeps serving, and the
+primary proposes again once followers are ready, after a backoff from 1 s to
+60 s.
+
+`GetContractMigrationOperation` and `riffdb migrate status` report the
+`proposed` and `activating` phases with `followers_stage_ready`,
+`followers_prepared`, `followers_required` (zero without a follower quorum),
+`proposal_attempts` and `last_withdrawal` (`deadline`, `prepare_refused`,
+`paused`, `aborted`, `membership_change` or `restart`). The CLI's progress
+line prints them while a proposal is open, for example
+`online_phase=proposed proposal_attempts=2 followers_stage_ready=1/1 followers_prepared=0/1 last_withdrawal=deadline`.
+
+Current release limit: followers do not yet prepare a proposed cutover. Until
+they do, a quorum primary with registered followers never proposes, and its
+migration waits in `CatchingUp` while the predecessor keeps serving. A
+primary without a follower quorum cuts over as described above.
+
 When a successor contract retains forward command shims for predecessor client
 versions, deployed `v1` and `v2` application instances serve concurrently across
 cutover. Adding an enum variant (`AddedEnumVariant`, `RequiresExplicitVersion`)
