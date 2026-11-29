@@ -133,8 +133,18 @@ query GetOrder($order_id: Order.order_id) {
             python.contains(&format!("async def {verb}_checkout_order(")),
             "async {verb}"
         );
-        assert!(python.contains(&format!("\"value\": \"{verb}\"")));
+        if verb == "start" {
+            assert!(python.contains("\"value\": \"start\""));
+        } else {
+            assert!(python.contains(&format!("saga_operation_input(\"{verb}\", saga_id")));
+        }
     }
+    // ADR-0409 decision 3: cancel takes only the saga identity.
+    assert!(
+        python
+            .contains("def cancel_checkout_order(self, saga_id: str) -> SagaInstanceView | None:")
+    );
+    assert!(!python.contains("cancel_idempotency_key"));
     assert!(python.contains("command_name=\"CheckoutOrder\""));
     assert!(
         !python[python.find("class CheckoutOrderInput:").unwrap()..]

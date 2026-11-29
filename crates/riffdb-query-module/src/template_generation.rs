@@ -1307,11 +1307,20 @@ mod tests {
         assert!(rust.contains("pub async fn resume_checkout_order("));
 
         assert!(ts.contains("export interface CheckoutOrderInput"));
-        assert!(ts.contains("export function startCheckoutOrder("));
-        assert!(ts.contains("export function getCheckoutOrder("));
-        assert!(ts.contains("export function awaitCheckoutOrder("));
-        assert!(ts.contains("export function cancelCheckoutOrder("));
-        assert!(ts.contains("export function resumeCheckoutOrder("));
+        assert!(ts.contains("export function startCheckoutOrderRequest("));
+        assert!(ts.contains("export function checkoutOrderOperationRequest("));
+        for verb in ["get", "await", "cancel", "resume"] {
+            assert!(
+                ts.contains(&format!("public async {verb}CheckoutOrder(")),
+                "{verb}"
+            );
+        }
+        assert!(ts.contains("public async startCheckoutOrder("));
+        // ADR-0409 decisions 2, 3 and 5: one wire spelling, no cancel key,
+        // and no outcome union the server never sends.
+        assert!(ts.contains("commandName: \"CheckoutOrder\""));
+        assert!(!ts.contains("__saga_start__") && !ts.contains("await_millis: awaitMillis"));
+        assert!(!ts.contains("cancelIdempotencyKey") && !ts.contains("FailedAndCompensated"));
 
         assert!(py.contains("class CheckoutOrderInput:"));
         assert!(py.contains("def start_checkout_order("));
@@ -1330,7 +1339,9 @@ mod tests {
             !go.contains("riffdb.Response"),
             "Go saga methods must return riffdb.Result, not nonexistent riffdb.Response (F-177)"
         );
-        assert!(go.contains("(riffdb.Result, error)"));
-        assert!(go.contains("riffdb.String(riffdb.DefaultIdempotencyKey(cancelIdempotencyKey))"));
+        assert!(go.contains("(riffdb.SagaStartResult, error)"));
+        assert!(go.contains("(*riffdb.SagaInstanceView, error)"));
+        assert!(!go.contains("cancelIdempotencyKey") && !go.contains("\"await_millis\""));
+        assert!(rust.contains("self.client.cancel_saga(Some(\"CheckoutOrder\"), saga_id"));
     }
 }
