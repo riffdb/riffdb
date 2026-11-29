@@ -719,7 +719,7 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // attribution joins the direct-attribution list; no table recipe
         // changed.
         "changelog_v3_write.rs",
-        "9e4631a8c551c03c4167172c6922cfe70e3656eb8a3ff487c3acb8be9e3ad413",
+        "b14796dec97edacf3c36c575a6fa3eede543fc6283fd3e017e7e9c67d68f59ab",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -764,10 +764,10 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // no table recipe changed. Renewed for WP-953 (ADR-0380 decision 7):
         // a direct write may seal its receipt and abort, restoring the
         // journal checkpoint; it opens no table and commits nothing.
-        // no table recipe changed. Renewed for WP-983: store.rs re-exports
+        // Renewed for WP-983: store.rs re-exports
         // the retained epoch-step reader; no table recipe changed.
         "store.rs",
-        "a42e2b0f9437b5b924a0a98eb92cefddf8b9238e038b9a31d139475f44dd6575",
+        "f78df35750eb53e1f4af6e46b1178476b1318b28afad91c512f3d52d1cce3a5e",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,
