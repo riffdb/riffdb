@@ -439,6 +439,73 @@ fn a_designation_promotion_cutover_stamps_exactly_e_and_validates_cold() {
     );
 }
 
+/// Probe of ADR-0387 premise U6 ("a prefix follower resumes across a `Fork`
+/// through the inheritance fact"), answered by WP-984. A Fork designee is a
+/// former follower, which keeps no changelog history rows and no source
+/// holds; its promotion starts a new incarnation whose history begins at the
+/// anchor, at sequence 1, with no predecessor sequence in the anchor's
+/// binding. So the designee can stream no frame of the predecessor
+/// incarnation: only a follower whose durable tail equals the designee's
+/// drained head (the inheritance fact's predecessor tail) could cross the
+/// anchor, and a follower strictly behind it has no source for the frames it
+/// lacks. The promoted store also holds no registration of any member (U5).
+#[test]
+fn u6_a_fork_designee_serves_nothing_below_its_anchor_and_holds_no_registration() {
+    use redb::ReadableTableMetadata as _;
+    let scope = crate::test_path::ScopedDirectory::new("promotion-cutover-u6-probe");
+    let (database_path, mut owner, record, history) = fixture_with(
+        &scope,
+        pending_designated,
+        ServiceIngressKindV1::ControlPlane,
+    );
+    // Before the cutover the designee is a follower holding no history row
+    // and no registration.
+    {
+        let database = redb::Database::open(&database_path).unwrap();
+        let read = database.begin_read().unwrap();
+        for table in [
+            crate::changelog_v3_activation::HISTORY,
+            crate::changelog_v3_activation::SOURCE_HOLDS,
+        ] {
+            assert!(read.open_table(table).unwrap().is_empty().unwrap());
+        }
+    }
+    owner.apply_promotion_cutover(&record).unwrap();
+    drop(owner);
+    let database = redb::Database::open(&database_path).unwrap();
+    let read = database.begin_read().unwrap();
+    let after = crate::changelog_v3_roots::validate_retained_history(&read)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.lineage().history_incarnation(),
+        history.lineage().history_incarnation() + 1
+    );
+    // The new history's resumable window is exactly its anchor.
+    assert_eq!(after.minimum_resume(), after.anchor());
+    assert_eq!(after.anchor(), after.tail());
+    assert_eq!(after.tail().sequence().get(), 1);
+    let rows = read
+        .open_table(crate::changelog_v3_activation::HISTORY)
+        .unwrap();
+    assert_eq!(rows.len().unwrap(), 1, "only the anchor is history");
+    let anchor = rows.get(1u64.to_be_bytes().as_slice()).unwrap().unwrap();
+    let anchor = AuthoritativeTransactionV3::decode(anchor.value()).unwrap();
+    assert_eq!(anchor.attribution(), ChangelogAttributionV3::Promotion);
+    assert_eq!(
+        anchor.binding().predecessor,
+        None,
+        "the anchor chains to no predecessor sequence"
+    );
+    assert!(
+        read.open_table(crate::changelog_v3_activation::SOURCE_HOLDS)
+            .unwrap()
+            .is_empty()
+            .unwrap(),
+        "no registration survives the promotion"
+    );
+}
+
 /// ADR-0403 decisions 1, 3, 9 and 10: a Fork promotion's anchor is a
 /// boundary at its designated epoch E, so the next term's `Continue`
 /// designation of the promoted node steps from E to E2 at that anchor, and
