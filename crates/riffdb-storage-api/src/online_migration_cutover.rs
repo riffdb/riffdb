@@ -532,8 +532,11 @@ impl OnlineMigrationProposalSidecarV1 {
     /// is a torn append that never synced, so its request was never
     /// answered: it is reported as torn and dropped, and `valid_len` names
     /// where it began. A final frame is cut short when its checksummed
-    /// header is intact and its payload runs past the end of the file, or
-    /// when fewer bytes than a frame header remain. A frame header is
+    /// header is intact and its payload runs past the end of the file or is
+    /// followed only by zeros, when fewer bytes than a frame header remain,
+    /// or when everything after the last whole frame is zero (a file
+    /// extended before its data was written). No synced frame can be all
+    /// zeros, since a zero length is invalid. A frame header is
     /// checked, including its length bound, before the length is trusted,
     /// so damage to a synced frame is refused and never drops an intent.
     pub fn decode_recovering(bytes: &[u8]) -> Result<DecodedProposalSidecarV1, StorageValueError> {
@@ -602,6 +605,11 @@ enum FrameRead<'a> {
 }
 
 fn next_frame(remaining: &[u8], ordinal: NonZeroU64) -> Result<FrameRead<'_>, StorageValueError> {
+    // A file extended before its data was written leaves zeros. No synced
+    // frame is all zeros: its length is nonzero.
+    if remaining.iter().all(|byte| *byte == 0) {
+        return Ok(FrameRead::Torn);
+    }
     let Some(header) = remaining
         .get(..PROPOSAL_INTENT_FRAME_HEADER)
         .and_then(|header| <[u8; PROPOSAL_INTENT_FRAME_HEADER]>::try_from(header).ok())
@@ -617,6 +625,14 @@ fn next_frame(remaining: &[u8], ordinal: NonZeroU64) -> Result<FrameRead<'_>, St
     let length = usize::try_from(length).map_err(|_| StorageValueError::LimitExceeded)?;
     if length == 0 || length > MAX_PROPOSAL_AUDIT_INTENT_BYTES {
         return Err(StorageValueError::LimitExceeded);
+    }
+    // An intact final header followed only by zeros is the same extended,
+    // never-written append; a synced payload starts with a record magic.
+    if remaining[PROPOSAL_INTENT_FRAME_HEADER..]
+        .iter()
+        .all(|byte| *byte == 0)
+    {
+        return Ok(FrameRead::Torn);
     }
     let frame_len = length
         .checked_add(PROPOSAL_INTENT_FRAME_OVERHEAD)

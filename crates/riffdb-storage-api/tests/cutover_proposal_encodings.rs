@@ -18,9 +18,9 @@ use riffdb_storage_api::{
     ContractMigrationAdmissionV1, ContractMigrationArtifactFileV1, ContractMigrationArtifactsV1,
     ContractMigrationCutoverV1, ContractMigrationOperationArtifactsV1,
     ContractMigrationReceiptFailureV1, CutoverHeldNoticeV1, HeldCutoverV1,
-    MAX_PROPOSAL_AUDIT_INTENTS, OfflineBackupManifestIdentityV1, OnlineContractMigrationReceiptV1,
-    OnlineMigrationAbortV1, OnlineMigrationPhaseV1, OnlineMigrationPrepareV1,
-    OnlineMigrationPreparedMarkerV1, OnlineMigrationProposalSidecarV1,
+    MAX_PROPOSAL_AUDIT_INTENT_BYTES, MAX_PROPOSAL_AUDIT_INTENTS, OfflineBackupManifestIdentityV1,
+    OnlineContractMigrationReceiptV1, OnlineMigrationAbortV1, OnlineMigrationPhaseV1,
+    OnlineMigrationPrepareV1, OnlineMigrationPreparedMarkerV1, OnlineMigrationProposalSidecarV1,
     OnlineMigrationReplicationEventV1, OnlineMigrationStageFormatV1, OnlineMigrationStageKindV1,
     OnlineMigrationWithdrawalReasonV1, PrimaryFenceSourceEvidenceV1, PrimaryFenceSourceEvidenceV2,
     ProposalAuditIntentV1, ServiceAuditAppendIntentV1, StoredPrimaryFenceAdministrationV1,
@@ -676,10 +676,81 @@ fn damage_before_the_final_frame_is_refused_and_never_drops_a_synced_intent() {
         assert_eq!(decoded.sidecar.intents().len(), 2, "cut at {cut}");
         assert_eq!(decoded.valid_len, final_start, "cut at {cut}");
     }
-    // A zero-filled tail is not a frame with an intact header: refused.
-    let mut zero_tail = whole;
+}
+
+/// Appends one frame header with a correct checksum for `ordinal` and
+/// `length`, as a forger who knows the format would.
+fn forged_frame_header(ordinal: u64, length: u32) -> Vec<u8> {
+    let mut material = ordinal.to_be_bytes().to_vec();
+    material.extend_from_slice(&length.to_be_bytes());
+    let mut header = length.to_be_bytes().to_vec();
+    header.extend_from_slice(&crc32c(&material).to_be_bytes());
+    header
+}
+
+// req: CQA-002
+#[test]
+fn a_zero_filled_tail_is_torn_and_a_checksummed_header_out_of_bounds_is_refused() {
+    let (whole, _, final_start) = three_intent_sidecar();
+
+    // A crash mid-append on a filesystem that extends the file before its
+    // data leaves zeros: after the last whole frame, or after an intact
+    // final header. Either is torn at the last whole frame.
+    let mut zero_tail = whole.clone();
     zero_tail.extend_from_slice(&[0; 32]);
-    assert!(OnlineMigrationProposalSidecarV1::decode_recovering(&zero_tail).is_err());
+    let decoded = OnlineMigrationProposalSidecarV1::decode_recovering(&zero_tail).unwrap();
+    assert!(decoded.torn_tail);
+    assert_eq!(decoded.sidecar.intents().len(), 3);
+    assert_eq!(decoded.valid_len, whole.len());
+    for zeros in [1, 7, 8, 64] {
+        let mut zero_frame = whole[..final_start].to_vec();
+        zero_frame.extend(std::iter::repeat_n(0_u8, zeros));
+        let decoded = OnlineMigrationProposalSidecarV1::decode_recovering(&zero_frame).unwrap();
+        assert!(decoded.torn_tail, "{zeros} zero bytes");
+        assert_eq!(decoded.valid_len, final_start, "{zeros} zero bytes");
+    }
+    for keep in [whole.len() - final_start, 40, 9] {
+        let mut zero_payload = whole.clone();
+        zero_payload.truncate(final_start + keep);
+        for byte in &mut zero_payload[final_start + 8..] {
+            *byte = 0;
+        }
+        let decoded = OnlineMigrationProposalSidecarV1::decode_recovering(&zero_payload).unwrap();
+        assert!(
+            decoded.torn_tail,
+            "intact header, {keep} bytes zeroed after it"
+        );
+        assert_eq!(decoded.sidecar.intents().len(), 2);
+        assert_eq!(decoded.valid_len, final_start);
+    }
+    // Any non-zero byte among the zeros is damage, not a torn append.
+    let mut mixed = whole.clone();
+    mixed.extend_from_slice(&[0; 16]);
+    mixed.push(1);
+    assert!(OnlineMigrationProposalSidecarV1::decode_recovering(&mixed).is_err());
+    let mut mixed_payload = whole.clone();
+    for byte in &mut mixed_payload[final_start + 8..] {
+        *byte = 0;
+    }
+    let last = mixed_payload.len() - 1;
+    mixed_payload[last] = 1;
+    assert!(OnlineMigrationProposalSidecarV1::decode_recovering(&mixed_payload).is_err());
+
+    // A header whose checksum is right but whose length is zero, or over
+    // the bound, is refused rather than taken for a torn append, with or
+    // without bytes after it.
+    let max = u32::try_from(MAX_PROPOSAL_AUDIT_INTENT_BYTES).unwrap();
+    for length in [0, max + 1, u32::MAX] {
+        for trailing in [0_usize, 16] {
+            let mut forged = whole.clone();
+            forged.extend_from_slice(&forged_frame_header(4, length));
+            forged.extend(std::iter::repeat_n(0x5a_u8, trailing));
+            assert!(
+                OnlineMigrationProposalSidecarV1::decode_recovering(&forged).is_err(),
+                "a checksummed length {length} with {trailing} bytes after it"
+            );
+        }
+    }
 }
 
 fn fence_point(sequence: u64, app: u64, admin: u64) -> ChangelogHistoryPointV3 {

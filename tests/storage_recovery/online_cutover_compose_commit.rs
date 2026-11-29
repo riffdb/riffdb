@@ -21,9 +21,10 @@ use riffdb_storage_redb::{
     RedbBootstrapMaterializer, RedbBootstrapStage, RedbFollowerApplier, RedbFollowerStore,
     complete_interrupted_follower_online_migration_cutover_if_needed,
     discard_follower_online_migration_stage, discard_follower_prepared_marker,
-    follower_online_migration_stage_path, publish_follower_online_migration_stage,
-    read_follower_prepared_marker, read_online_migration_sync_event_fixture,
-    snapshot_follower_for_online_migration, sweep_orphaned_follower_online_migration_stages,
+    follower_online_migration_stage_path, follower_prepared_marker_path,
+    publish_follower_online_migration_stage, read_follower_prepared_marker,
+    read_online_migration_sync_event_fixture, snapshot_follower_for_online_migration,
+    sweep_orphaned_follower_online_migration_stages,
 };
 use riffdb_types::LeadershipEpochV1;
 
@@ -1202,4 +1203,74 @@ fn commit_refuses_another_attempts_sidecar_a_stale_predecessor_and_a_foreign_sta
     drop(stage);
     drop(shared);
     let _ = ports.complete_graceful_close();
+}
+
+// req: CQA-001, MIG-023
+#[test]
+fn a_follower_stage_is_refused_with_another_followers_store_at_the_same_p() {
+    let root = TestRoot::new("cutover-follower-path");
+    let layout = Layout::under(&root.0);
+    let (built, _) = build_harness(&layout, false);
+    let maintenance = layout.maintenance();
+    let composed = layout
+        .source_stage(&maintenance)
+        .compose_cutover(&migration_cutover(built.digest))
+        .expect("compose");
+    let notice =
+        CutoverHeldNoticeV1::new(harness_operation(), NonZeroU64::MIN, composed.position());
+
+    // Follower B is an exact copy of follower A's closed store: the same
+    // lineage, at the same P, with no stage of its own.
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let other_store_path = other.join("follower.redb");
+    copy_store_files(&layout.follower, &other_store_path);
+    let other_store = open_follower_applier(&other_store_path);
+    assert_eq!(
+        other_store.durable_history().unwrap().tail(),
+        built.predecessor
+    );
+
+    let store = open_follower_applier(&layout.follower);
+    let follower = layout.follower_stage(built.predecessor, &store);
+    assert_eq!(
+        other_store.durable_history().unwrap().lineage(),
+        follower.stage_v3_history().unwrap().unwrap().lineage()
+    );
+    let prepared = marker(&composed, 1, &follower);
+    let before = stage_state(&follower);
+    assert!(
+        follower
+            .prepare_follower_cutover(&other_store, &[], &prepared)
+            .is_err(),
+        "prepared A's stage against B's store"
+    );
+    assert!(
+        read_follower_prepared_marker(&other_store_path, harness_operation())
+            .unwrap()
+            .is_none()
+    );
+    // Even with A's marker present beside B's store, commit is refused.
+    follower
+        .prepare_follower_cutover(&store, &[], &prepared)
+        .expect("prepare A against its own store");
+    std::fs::copy(
+        follower_prepared_marker_path(&layout.follower, harness_operation()),
+        follower_prepared_marker_path(&other_store_path, harness_operation()),
+    )
+    .unwrap();
+    assert!(
+        follower
+            .commit_prepared_follower_cutover(&other_store, &[], &notice)
+            .is_err(),
+        "committed A's stage against B's store"
+    );
+    assert_eq!(stage_state(&follower), before);
+    // A's own store commits.
+    assert_eq!(
+        follower
+            .commit_prepared_follower_cutover(&store, &[], &notice)
+            .expect("commit A against its own store"),
+        composed.position()
+    );
 }
