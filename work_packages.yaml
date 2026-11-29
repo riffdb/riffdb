@@ -36863,6 +36863,112 @@ work_packages:
   - Compose clears the stage journal row or leaves any durable change on the stage.
   - A Prepare, Cutover, or Abort sync row or a Changelog V3 frame changes bytes.
   - Any verify-first item in ADR-0380 Consequences proves false.
+  closure:
+    status: complete
+    completed_at: '2026-11-28'
+    requirements_satisfied: [MIG-022, MIG-023, REP-005, CQA-001, CQA-002]
+    evidence: >-
+      Compose and commit (crates/riffdb-storage-redb/src/migration_cutover_stage.rs).
+      RedbContractMigrationStage::compose_cutover builds C with the writes finalize_migration
+      commits (now shared as write_cutover_records), seals and aborts it
+      (CapturedImmediateWrite::compose_and_abort), then probes C's bytes at P in a second
+      aborted stage transaction; nothing becomes durable and the 0x67 row stays.
+      apply_cutover_on_stage is the single commit: one stage-local write clears the row,
+      checks every predecessor, applies C's mutations and stages the history advance (source
+      roots on a source stage, attached follower roots on a follower stage). The existing
+      follower frame path, apply_replicated_cutover_receipt_on_follower_stage, now calls it
+      unchanged in effect. The only public commit entries are
+      RedbOnlineMigrationController::commit_activated_cutover, which reads the durable
+      Activating receipt and takes C from the synced sidecar of that attempt, and
+      RedbContractMigrationStage::commit_prepared_follower_cutover, which reads the durable
+      prepared marker and needs a CutoverHeldNoticeV1 naming its attempt and C. The controller
+      also gains propose_cutover (compose, sidecar, then Proposed), activate_cutover and
+      withdraw_cutover (the withdrawal sync row commits before the receipt changes);
+      RedbSharedPorts::emit_online_migration_withdrawal_v3 rewrites the retained Prepare as
+      sync event format 2 in its own ContractMigrationBatch transaction.
+      Encodings (crates/riffdb-storage-api/src/online_migration_cutover.rs and
+      online_migration.rs): receipt RDBOMRV1 format 2 (phases Proposed = 9 and Activating =
+      10, proposal_attempts, last withdrawal reason), proposal sidecar RDBOMXV1 with audit
+      intent frames and torn-tail recovery, prepared marker RDBOMPV1, stage format sidecar
+      RDBOMFV1 (protocol revision 2), RDBOMHV1 held-cutover envelope with
+      PrimaryFenceSourceEvidenceV2, and sync event format 2 (a withdrawn Prepare only).
+      Frozen vectors are fixtures/storage/online-migration-receipt-v2-{proposed,withdrawn,
+      activating}.hex, online-migration-proposal-sidecar-v1.hex,
+      online-migration-prepared-marker-v1.hex, online-migration-stage-format-v1.hex,
+      online-migration-sync-event-v2-withdrawn-prepare.hex and
+      held-cutover-evidence-v1{,-none}.hex.
+      Proofs. CQA-001:
+      a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_the_same_bytes
+      (tests/storage_recovery/online_cutover_compose_commit.rs, in the
+      online_migration_stage_recovery target) drives a real primary, a follower bootstrapped
+      from it that receives the frames through P (the Prepare among them) and backfills its own
+      stage, which is the storage-level follower harness. Compose four times leaves history and
+      journal row equal and the stage ReadyForCutover; propose, withdraw, propose, activate and
+      commit apply C, whose committed receipt equals the composed bytes; a twin of the ready
+      stage finalized as today reaches the same position; the follower's trial apply and
+      marker leave its stage at P, two wrong notices are refused, and the named notice commits
+      C at the same position; the withdrawal row reads back as format 2. RED: the tests could
+      not compile at ea0c706de (no compose, commit, controller or codec entries); with compose
+      mutated to clear the row first, as finalize does today, the test fails at compose with
+      Integrity; GREEN after. a_process_killed_at_each_cutover_edge_reopens_whole_and_finishes
+      kills a real child (SIGABRT, no unwinding) after each new durable edge (sidecar
+      durable, receipt Proposed, receipt Activating, C committed on the source stage,
+      withdrawal row committed, marker durable, C committed on the follower stage) and each
+      reopen is whole and finishes. CQA-002: cutover_proposal_encodings_match_their_frozen_vectors
+      and a_torn_final_sidecar_append_is_dropped_and_any_other_damage_is_refused
+      (crates/riffdb-storage-api/tests/cutover_proposal_encodings.rs) decode and re-encode
+      every vector byte for byte and refuse an in-flight format 1 receipt, unknown format
+      revisions, a stage format of protocol revision 1, a format 2 Cutover sync row, damaged
+      frames and duplicate intents; RED with no vectors present (NotFound), GREEN after.
+      The OAB-004 format 1 vector still decodes and re-encodes byte for byte.
+    decisions_taken:
+    - Commit re-validates the ready journal row and P inside its own stage-local write, so a
+      stale or foreign C is refused before any mutation.
+    - Source compose builds C in a ContractMigrationCutover attributed write and aborts it,
+      then probes the bytes in an aborted stage-local write; both sides of the source path
+      therefore run the same predecessor and root checks as the commit.
+    - Receipt format 1 is read only when terminal and re-encodes as read (the OAB-004 vector);
+      every receipt this binary writes is format 2; an in-flight format 1 receipt is refused
+      (ADR-0380 decision 19 as ADR-0399 amends it). Receipt equality ignores the stored format.
+    - Withdrawal reasons are a closed tag set derived from the record's withdrawal causes
+      (deadline 1, prepare refused 2, paused 3, aborted 4, membership change 5, restart 6).
+    - Sync event format 2 is OnlineMigrationPrepareV1 with withdrawn_attempt appended; only a
+      withdrawn Prepare is written as format 2, so Prepare, Cutover and Abort rows keep their
+      bytes, and the decoder refuses format 2 for any other tag.
+    - The sidecar header carries its own CRC32C; each intent frame is a u32 length, the intent
+      lowered to the current service-audit record with its 1-based ordinal as sequence, and a
+      CRC32C over ordinal and payload. Only a final incomplete, zero-filled or checksum-failing
+      frame is a torn append. The current audit encoder selection moved to storage-api
+      (encode_service_audit_record_current) and the redb writer uses it.
+    - File placement. The sidecar is online-proposal-v1 beside the receipt in the operation's
+      online_migrations directory; the marker is <stage>.online-prepared-v1 beside the
+      follower stage and is removed whenever that stage is discarded or swept. Both are
+      written to a temporary file, synced, renamed and the directory synced.
+    - propose_cutover replaces an earlier sidecar only when it holds no audit intent and names
+      no later attempt; withdraw_cutover keeps the stage and the sidecar.
+    - The held-cutover envelope is a separate RDBOMHV1 encoding beside unchanged V1 evidence;
+      PrimaryFenceSourceEvidenceV2 checks the held cutover belongs to the fenced history.
+    - Until WP-958's restart path exists, reconcile_after_reopen fails closed on a Proposed or
+      Activating receipt, and the server's pause, resume, abort and status treat both as the
+      final phase (no action; reported as CuttingOver).
+    - The reviewed raw-recipe digests for changelog_v3_write.rs and store.rs are renewed;
+      sealing moved into a free function still opening only META, and compose seals then
+      aborts; no table recipe changed.
+    hazards:
+    - Nothing yet produces Proposed or Activating outside the storage harness. WP-958 owns the
+      driver, the hold, the intent appends and commits, the held notice, restart resolution
+      and status fields; until then the server's cutover still uses finalize_migration.
+    - The vote check of ADR-0387 decision 6(a) and the report lock for the marker belong to
+      the caller; prepare_follower_cutover performs neither.
+    - The stage format sidecar has its codec and vector only; writing it at stage creation
+      and discarding a stage without it is WP-960's.
+    - Decision 18's proto fields (StreamChangelogRequest 15 to 18, response items 8 and 9,
+      operation status 18 to 22, PROPOSED and ACTIVATING, promotion accept-loss fields) are
+      not added here.
+    - The brief names WP-982 as the owner of the prepared-cutover rank; the code from
+      89597a6ed names WP-959. No rank was built here.
+    - replication_primary_fence_evidence.rs still carries from_quorum_fence_certificate
+      (QuorumFenceCertificateV1), which ADR-0387 removes; nothing here uses it.
 - id: WP-954
   name: Saga compensation under the capability pinned per step, and operator abandon
   tier: guarantee
