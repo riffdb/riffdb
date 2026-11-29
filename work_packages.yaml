@@ -38957,7 +38957,7 @@ work_packages:
 - id: WP-973
   name: Campaign workload, saga example application, and TicketDesk additions
   tier: guarantee
-  depends_on: [WP-972]
+  depends_on: [WP-972, WP-1001]
   objective: Implement ADR-0385 decisions 6 and 7. Add the per-key append entity,
     the grouped projection, the over-bound projection, and the columnar view to
     a TicketDesk campaign application with a chain of successor contracts; add
@@ -42140,3 +42140,43 @@ work_packages:
         failed once in a full parallel cargo test run of riffdb-storage-redb, then passed
         alone and in both acceptance nextest runs. It shares a global HistoryResolver
         registry, so it is likely a parallelism flake.
+- id: WP-1001
+  name: An empty vector lineage reports VectorStaleness healthy
+  status: planned
+  tier: guarantee
+  depends_on: []
+  objective: After exact acceptance of ADR-0136 Amendment 1, read an absent lineage vector
+    health observation as the canonical empty observation, Healthy subject to the existing
+    Projection rule, with one bounded first-key probe that keeps a partition observation
+    without its health cross-link Unavailable. No durable write is added. A fresh database
+    whose contract declares a vector field then passes the ADR-0343 role-provisioning gate.
+  requirements: [VEC-003, VEC-004]
+  required_adrs: [ADR-0136, ADR-0343]
+  allowed_paths:
+  - work_packages.yaml
+  - crates/riffdb-storage-api/src/vector_evidence.rs
+  - crates/riffdb-storage-redb/src/shared_ports.rs
+  - crates/riffdb-server/src/operational_status.rs
+  - crates/riffdb-server/src/storage.rs
+  - crates/riffdb-server/src/read_adapters_follower.rs
+  - crates/riffdb-cli/tests/provisioning_lifecycle.rs
+  - tests/server_composition/**
+  - docs/getting-started/VECTOR-SEARCH.md
+  - docs/operations/**
+  deliverables:
+  - A public-boundary test, written first and run RED against the unpatched daemon, in which a fresh database deployed with a vector-field contract and no vector entity reports VectorStaleness Healthy and riffdb application deploy --provision-role succeeds.
+  - The absent-observation read and its one first-key partition-observation probe behind VectorObservationRepository, with no count, scan or durable write.
+  - Real-store tests that a partition observation row with no health observation, and a malformed, other-lineage or drifted health observation, each report VectorStaleness Unavailable.
+  - The handbook's health component description updated for an empty vector lineage.
+  acceptance_commands:
+  - ./scripts/acceptance --wp WP-1001
+  - ./scripts/check-adr-obligations
+  - ./scripts/ci-all
+  exit_gate: On a fresh database whose contract declares a vector field, health reports
+    VectorStaleness Healthy and riffdb application deploy --provision-role succeeds, while
+    every missing-cross-link, malformed, mismatched or drifted observation still reports
+    Unavailable.
+  standing_design_tests:
+    interface_safety: Health stays a read-only status; no surface gains a way to seed, skip or override the vector observation, and every invalid observation stays fail-closed.
+    scale: One exact keyed read plus at most one first-key probe per health request, independent of entity and partition counts.
+  human_review_triggers: *id001

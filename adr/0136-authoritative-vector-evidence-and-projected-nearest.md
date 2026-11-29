@@ -368,6 +368,52 @@ vectors and evidence, not graph bytes. A follower may serve a vector query only
 at a locally proven projection and policy frontier satisfying the same rules;
 otherwise it returns typed freshness/lifecycle refusal.
 
+### Amendment 1: a lineage with no vector transition is healthy (proposed 2026-11-29)
+
+Decision 8 makes `VectorStaleness` `Unavailable` when "the observer/evidence/
+index state is missing". The first vector entity transition writes the
+lineage's health observation, so a database whose contract declares a vector
+field but holds no vector entity has no observation and reports
+`Unavailable`. ADR-0343's role-provisioning gate tolerates no `Unavailable`
+component, so `riffdb application deploy --provision-role` is refused on every
+fresh database whose contract declares a vector field. Zero entities means
+zero stale entities (VEC-003) and no breached threshold (VEC-004). The command
+path already reads an absent observation as `VectorHealthObservationV1::empty`;
+only the health read disagrees with it.
+
+1. **Empty lineage.** A lineage with no committed vector transition has the
+   canonical empty observation: zero partitions and zero breached partitions
+   for every declared vector field. It is current at every authoritative head
+   until the first vector transition commits. `VectorStaleness` is then
+   `Healthy`, subject to the existing rule that it is `Degraded` while the
+   `Projection` component is not `Healthy`. "No observer" in decision 8 means
+   an observation that cannot be proven, not a lineage with no vector entity.
+2. **Missing still fails closed.** "Missing or invalid" means a partition
+   observation or evidence row without its cross-link. It also means a health
+   observation that is malformed, names another lineage, names a field the
+   active contract does not declare, or carries a drifted threshold. Each
+   remains `Unavailable`. When the health observation is absent, the health
+   read makes one bounded existence probe for a partition observation row
+   under the lineage. It reads the first key only and never counts or scans.
+   A row found is a missing cross-link and is `Unavailable`. Evidence rows are
+   keyed by entity, not by lineage, so an evidence row without its partition
+   observation cannot be probed this way. It remains an authoritative
+   `MissingCrossLink` or `CrossLinkMismatch` finding of the existing startup
+   and scrub validation.
+3. **No durable write.** Deploy, provisioning and startup write no
+   observation. The first vector transition still writes the first row,
+   atomically with that transition. Stored bytes, backup, changelog and export
+   are unchanged.
+4. **Requirement.** This serves VEC-003 and VEC-004 and adds no requirement.
+   WP-1001 delivers it.
+5. **Proof.** A public-boundary test is written first and run RED against the
+   unpatched daemon. A fresh database is deployed with a contract that declares
+   a vector field and holds no vector entity. It must report `VectorStaleness`
+   `Healthy`, and `riffdb application deploy --provision-role` must succeed.
+   Tests over a real store also prove two cases. A partition observation row
+   with no health observation reports `Unavailable`. A malformed, other-lineage
+   or drifted health observation still reports `Unavailable`.
+
 ## Options Considered
 
 1. **Infer model and staleness from current entity values.** Rejected: entity
