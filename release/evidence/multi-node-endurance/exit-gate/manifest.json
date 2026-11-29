@@ -3,11 +3,11 @@
   "kind": "shake_down",
   "release_candidate": {
     "version": "0.2.5",
-    "artifact_sha256": "98b86093a0d325c0f19d5c43f5bad0c79c39992083047040efa17659352b75fb",
+    "artifact_sha256": "278069f1f077971334c77d822979b464e1fb9463f438cf7aa6878703ad71fd1c",
     "binaries": {
-      "riffdb": "26b0c3749d90f904aa93401b8e8d8f9b60871e8a678e07c8cd97a73809a39584",
+      "riffdb": "aabf6d00f3b958360535e2f6995a22af9a0a4d2a15ef1dc9cd193c6696ac764b",
       "riffdb-driverd": "3b7312f60a959c957a7d6dcf4f7e715f9989ddcfe330efc375b3ee4634cafd23",
-      "riffdbd": "71d10bb7a4db66e32783689f439d532d6e2d1d94e4a060ba3886950cc8840506"
+      "riffdbd": "91be752d654bcb411707ee2a5e3af9357be60fc91ace5b0c418787c7623fd5ef"
     }
   },
   "topology": {
@@ -30,7 +30,9 @@
       "quorum_ack_followers": 1,
       "auto_failover": false,
       "control_plane": false,
-      "measured_minutes": 1
+      "measured_minutes": 1,
+      "max_operation_gap_seconds": 15,
+      "min_operations_per_hour": 600
     },
     {
       "profile": "b",
@@ -44,7 +46,9 @@
       "quorum_ack_followers": 0,
       "auto_failover": false,
       "control_plane": false,
-      "measured_minutes": 1
+      "measured_minutes": 1,
+      "max_operation_gap_seconds": 15,
+      "min_operations_per_hour": 600
     }
   ],
   "databases": [

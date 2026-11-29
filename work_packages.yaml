@@ -38582,8 +38582,11 @@ work_packages:
       database. Every scheduled action needs a result unless a stop precedes it. Runs are
       counted per scenario (twice in a campaign unless once-only). Witnesses lie in their
       action's window and phase and are never reused. History faults equal the injecting
-      actions that ran, and a complete history fails on a fault without an observed
-      recovery, whose window then excuses nothing (history::meta). Roles, phases, and the
+      actions that ran, each injection and recovery lies inside its action's window through
+      the history files' clock anchors, and a fault without an observed recovery has a
+      window ending at its injection, which excuses nothing after it and leaves its scenario
+      unwitnessed (history::meta). Outside fault windows no operation gap may exceed the
+      profile's frozen bound, and no measured hour may fall below its floor. Roles, phases, and the
       stop must agree with the evidence. The frozen digests must match; the source must be
       clean; closed packages are read with git show at the receipt's revision; and a
       campaign's shake-down receipt must resolve and validate. The adversarial review's
@@ -38598,17 +38601,29 @@ work_packages:
       git, and committed-check counterexamples are boundary tests in
       tests/multi_node_endurance_harness.rs and the --self-test of
       ./scripts/check-multi-node-endurance; their RED rests on the review's probes and the
-      code it cited, not on a rerun. The local exit gate, ./scripts/check-multi-node-endurance-local, ran from a
-      clean tree at 01b47a2f80ed11fc7ece1d05f8523f69131f40ca with release binaries built with RIFFDB_GIT_REVISION=01b47a2f8; the gate
+      code it cited, not on a rerun. The second review's counterexamples were run RED against
+      the unpatched validator (each new rule disabled in place, the self-test then failing
+      exactly these eight cases), namely two operations 23 hours apart, a sparse measured hour, a
+      recovery 640 s after its healing action, an injection outside its action's window,
+      disagreeing clock anchors, an anchor outside the attempt, one boot identity on every
+      machine, and an unrecovered fault classifying as anything but partial. A replace ref
+      over the package read was RED with --no-replace-objects and GIT_NO_REPLACE_OBJECTS
+      removed. All are GREEN (103 self-test cases), with the gap-inside-a-fault-window, an
+      excused retry, and unwitnessed heal and restart as controls; the disclosure allow-list,
+      the new token shapes, and the content-found topologies (JSON lines, upper-case
+      extension, embedded, JSON in a string, YAML) are boundary tests, and the committed check
+      now covers all 6,101 tracked files. The local exit gate, ./scripts/check-multi-node-endurance-local, ran from a
+      clean tree at 2eb60353eb63b8468f706310b35d3a011d8f55bd with release binaries built with RIFFDB_GIT_REVISION=2eb60353e; the gate
       refuses a daemon whose reported build revision differs. Profile A (a1 primary, a2 to a5
       followers) and profile B (b1 hardened primary, b2 follower) ran in podman containers
       with every link relayed; a2-a1 and b2-b1 were severed (each witnessed by the follower
       staying at or below the head at the cut across three writes while its peers caught up)
       and healed, a3 and b1 were killed (witnessed by SIGKILL's exit status) and restarted. The
-      gate records an eight-element read tail so the committed history stays inside the 4 MiB
-      evidence bound. Its whole attempt
-      directory and ledger (3.6 MB) are committed in release/evidence/multi-node-endurance/exit-gate/:
-      shake_down with no findings, 5,406 recorded operations passing the checker, each of N1,
+      gate records an eight-element read tail and paces its workload at one step per 100 ms
+      so the committed history stays well inside the 4 MiB evidence bound. Its whole attempt
+      directory and ledger (771 KB) are committed in release/evidence/multi-node-endurance/exit-gate/:
+      shake_down with no findings, 1,090 recorded operations passing the checker under the
+      15-second gap bound and 600-per-hour floor, each of N1,
       K1, N2, K2 run once and witnessed, and multi-node-endurance validate on that directory
       with --repository reproduces the class, as ./scripts/check-multi-node-endurance now
       checks. ./scripts/check-multi-node-endurance is in ./scripts/ci-all.

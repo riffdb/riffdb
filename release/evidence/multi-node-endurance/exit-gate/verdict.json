@@ -8,7 +8,7 @@
   "findings": [],
   "history": {
     "checker": "riffdb-history-oracle/v2",
-    "operations": 5406,
+    "operations": 1090,
     "passed": true,
     "counts": {},
     "first_violation": null,

@@ -4,12 +4,12 @@
     {
       "attempt": 1,
       "kind": "shake_down",
-      "candidate_sha256": "98b86093a0d325c0f19d5c43f5bad0c79c39992083047040efa17659352b75fb",
-      "registered_ms": 1795931150640,
+      "candidate_sha256": "278069f1f077971334c77d822979b464e1fb9463f438cf7aa6878703ad71fd1c",
+      "registered_ms": 1795946351082,
       "frozen": {
-        "manifest_sha256": "17cb1341db4aee8a06516818f3a01f7a334c414ffdf5854277e102dd0282d35b",
+        "manifest_sha256": "22a607db999b6a248de7252d37900992a7895a121e808dc1bfc349c1c52e4ce9",
         "catalog_sha256": "7a2e2bfa52261953d1b0873c1a6a637559c5ddbd983acfbd61b0daf449f84f45",
-        "schedule_sha256": "ed80028d5c028c95ded671c46df0f912d3b6f9dd6b229988cb8858d048f5aa64"
+        "schedule_sha256": "6309791288d7e7e6a0c4b99c5efdcd5102c114ed574558be20878581a063952a"
       },
       "maintainer_approval": null,
       "outcome": {

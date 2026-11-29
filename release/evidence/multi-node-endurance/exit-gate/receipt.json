@@ -3,28 +3,28 @@
   "kind": "shake_down",
   "attempt": 1,
   "source": {
-    "revision": "01b47a2f80ed11fc7ece1d05f8523f69131f40ca",
+    "revision": "2eb60353eb63b8468f706310b35d3a011d8f55bd",
     "clean": true,
     "cargo_lock_sha256": "0125db9ee1aa32fe3cb46bc80f7e0281509db4397fa470439129c55f9df79e30"
   },
   "candidate": {
     "version": "0.2.5",
-    "artifact_sha256": "98b86093a0d325c0f19d5c43f5bad0c79c39992083047040efa17659352b75fb",
+    "artifact_sha256": "278069f1f077971334c77d822979b464e1fb9463f438cf7aa6878703ad71fd1c",
     "binaries": {
-      "riffdb": "26b0c3749d90f904aa93401b8e8d8f9b60871e8a678e07c8cd97a73809a39584",
+      "riffdb": "aabf6d00f3b958360535e2f6995a22af9a0a4d2a15ef1dc9cd193c6696ac764b",
       "riffdb-driverd": "3b7312f60a959c957a7d6dcf4f7e715f9989ddcfe330efc375b3ee4634cafd23",
-      "riffdbd": "71d10bb7a4db66e32783689f439d532d6e2d1d94e4a060ba3886950cc8840506"
+      "riffdbd": "91be752d654bcb411707ee2a5e3af9357be60fc91ace5b0c418787c7623fd5ef"
     }
   },
   "bindings": {
-    "manifest_sha256": "17cb1341db4aee8a06516818f3a01f7a334c414ffdf5854277e102dd0282d35b",
+    "manifest_sha256": "22a607db999b6a248de7252d37900992a7895a121e808dc1bfc349c1c52e4ce9",
     "catalog_sha256": "7a2e2bfa52261953d1b0873c1a6a637559c5ddbd983acfbd61b0daf449f84f45",
-    "schedule_sha256": "ed80028d5c028c95ded671c46df0f912d3b6f9dd6b229988cb8858d048f5aa64",
+    "schedule_sha256": "6309791288d7e7e6a0c4b99c5efdcd5102c114ed574558be20878581a063952a",
     "topology_shape_sha256": "226f5b2b4364ac6871705a3eef0fff9e4457c39abc84b1bf5beeef8d8c41d1ef",
-    "provider_summary_sha256": "57abd08d6cdc25da3d6545923ae84914c92e6934cf999e7a08f5ae6827f5906a",
-    "action_results_sha256": "929630aadb47f54bbfd10a12ea846afd1a05d2a9ec6e762875e8de6b821b5a16",
-    "observations_sha256": "23a7ef495369096e092a9bfc972cc325cfc4688be7c984c7655eab839b11c2fb",
-    "history_sha256": "dd73ac6f164f42c42b24412c8543aef752e5ba40e2953fa2d8bb41607dd84e62"
+    "provider_summary_sha256": "c7b387b97a7d2845d2dd71a18bfd7e6ca48959241dd1529948c1a37c05d71d99",
+    "action_results_sha256": "e7d4833efbd11b42c725da2e1a5e50e5c5db68c4dc7e59a0ce59942ffe563492",
+    "observations_sha256": "2f743f70b3b157c6a35febc9a49f169593e848dd23238a2fd54fa55f235bd11a",
+    "history_sha256": "00a4dcd91137c5af45f9f835dce15fb549ac3dcef3ce96f1342a8588ff00e8a0"
   },
   "checker": "riffdb-history-oracle/v2",
   "shake_down_receipt_sha256": null,
@@ -34,13 +34,13 @@
       "preflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969344114,
+        "total_ticks": 12018019920,
         "steal_ticks": 0
       },
       "postflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969810480,
+        "total_ticks": 12018485927,
         "steal_ticks": 0
       },
       "interfering_processes": 0
@@ -50,13 +50,13 @@
       "preflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969344114,
+        "total_ticks": 12018019920,
         "steal_ticks": 0
       },
       "postflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969810480,
+        "total_ticks": 12018485927,
         "steal_ticks": 0
       },
       "interfering_processes": 0
@@ -66,13 +66,13 @@
       "preflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969344114,
+        "total_ticks": 12018019920,
         "steal_ticks": 0
       },
       "postflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969810480,
+        "total_ticks": 12018485927,
         "steal_ticks": 0
       },
       "interfering_processes": 0
@@ -82,13 +82,13 @@
       "preflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969344114,
+        "total_ticks": 12018019920,
         "steal_ticks": 0
       },
       "postflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969810480,
+        "total_ticks": 12018485927,
         "steal_ticks": 0
       },
       "interfering_processes": 0
@@ -98,13 +98,13 @@
       "preflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969344114,
+        "total_ticks": 12018019920,
         "steal_ticks": 0
       },
       "postflight": {
         "boot_sha256": "27a87f1bb2dc94c64a2a9e8329076bc09d3e57d2ef70e92848a1421c7a7366c2",
         "logical_cpus": 32,
-        "total_ticks": 11969810480,
+        "total_ticks": 12018485927,
         "steal_ticks": 0
       },
       "interfering_processes": 0
@@ -113,132 +113,132 @@
   "phases": [
     {
       "phase": "profile_a",
-      "started_ms": 1795931155025,
-      "ended_ms": 1795931230981
+      "started_ms": 1795946355765,
+      "ended_ms": 1795946432973
     },
     {
       "phase": "profile_b",
-      "started_ms": 1795931230981,
-      "ended_ms": 1795931296019
+      "started_ms": 1795946432973,
+      "ended_ms": 1795946496250
     }
   ],
   "roles": [
     {
       "slot": "a1",
       "role": "primary",
-      "at_ms": 1795931155810
+      "at_ms": 1795946356776
     },
     {
       "slot": "a1",
       "role": "down",
-      "at_ms": 1795931157810
+      "at_ms": 1795946358760
     },
     {
       "slot": "a1",
       "role": "primary",
-      "at_ms": 1795931157970
+      "at_ms": 1795946358926
     },
     {
       "slot": "a2",
       "role": "follower",
-      "at_ms": 1795931159604
+      "at_ms": 1795946360563
     },
     {
       "slot": "a3",
       "role": "follower",
-      "at_ms": 1795931160563
+      "at_ms": 1795946361536
     },
     {
       "slot": "a4",
       "role": "follower",
-      "at_ms": 1795931161563
+      "at_ms": 1795946362615
     },
     {
       "slot": "a5",
       "role": "follower",
-      "at_ms": 1795931162549
+      "at_ms": 1795946363578
     },
     {
       "slot": "a3",
       "role": "down",
-      "at_ms": 1795931195062
+      "at_ms": 1795946397782
     },
     {
       "slot": "a3",
       "role": "follower",
-      "at_ms": 1795931199419
+      "at_ms": 1795946400270
     },
     {
       "slot": "a1",
       "role": "down",
-      "at_ms": 1795931229091
+      "at_ms": 1795946432194
     },
     {
       "slot": "a2",
       "role": "down",
-      "at_ms": 1795931229446
+      "at_ms": 1795946432378
     },
     {
       "slot": "a3",
       "role": "down",
-      "at_ms": 1795931229832
+      "at_ms": 1795946432569
     },
     {
       "slot": "a4",
       "role": "down",
-      "at_ms": 1795931230172
+      "at_ms": 1795946432795
     },
     {
       "slot": "a5",
       "role": "down",
-      "at_ms": 1795931230966
+      "at_ms": 1795946432969
     },
     {
       "slot": "b1",
       "role": "primary",
-      "at_ms": 1795931231393
+      "at_ms": 1795946433209
     },
     {
       "slot": "b1",
       "role": "down",
-      "at_ms": 1795931233182
+      "at_ms": 1795946434362
     },
     {
       "slot": "b1",
       "role": "primary",
-      "at_ms": 1795931233814
+      "at_ms": 1795946434519
     },
     {
       "slot": "b2",
       "role": "follower",
-      "at_ms": 1795931235156
+      "at_ms": 1795946435498
     },
     {
       "slot": "b1",
       "role": "down",
-      "at_ms": 1795931265544
+      "at_ms": 1795946465974
     },
     {
       "slot": "b1",
       "role": "primary",
-      "at_ms": 1795931270700
+      "at_ms": 1795946470926
     },
     {
       "slot": "b1",
       "role": "down",
-      "at_ms": 1795931295743
+      "at_ms": 1795946496062
     },
     {
       "slot": "b2",
       "role": "down",
-      "at_ms": 1795931296018
+      "at_ms": 1795946496249
     }
   ],
   "history_phase": null,
   "measured": [
     {
       "profile": "a",
-      "seconds": 65
+      "seconds": 60
     },
     {
       "profile": "b",
@@ -247,7 +247,7 @@
   ],
   "history": {
     "checker": "riffdb-history-oracle/v2",
-    "operations": 5406,
+    "operations": 1090,
     "passed": true,
     "counts": {},
     "first_violation": null,
