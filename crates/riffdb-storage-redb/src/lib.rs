@@ -498,20 +498,21 @@ pub use media::{
     RealJournalMedia, RedbStorageMedia,
 };
 pub use migration_stage::{
-    RedbContractMigrationContext, RedbContractMigrationImmutableWitness,
+    OnlineSourceStageStanding, RedbContractMigrationContext, RedbContractMigrationImmutableWitness,
     RedbContractMigrationPreflight, RedbContractMigrationStage, RedbMigrationProjectionPorts,
-    complete_interrupted_follower_online_migration_cutover_if_needed, decode_delta_transaction,
-    discard_follower_online_migration_stage, discard_follower_prepared_marker,
-    extract_online_migration_sync_events, follower_online_migration_delta_spill_path,
-    follower_online_migration_stage_path, follower_prepared_marker_path,
+    RedbProposalAuditLog, complete_interrupted_follower_online_migration_cutover_if_needed,
+    decode_delta_transaction, discard_follower_online_migration_stage,
+    discard_follower_prepared_marker, extract_online_migration_sync_events,
+    follower_online_migration_delta_spill_path, follower_online_migration_stage_path,
+    follower_prepared_marker_path, online_source_stage_standing,
     publish_follower_online_migration_stage, read_follower_prepared_marker,
     snapshot_follower_for_online_migration, sweep_orphaned_follower_online_migration_stages,
     try_resume_follower_online_migration_stage,
 };
-pub use online_migration::RedbOnlineMigrationController;
 #[cfg(feature = "test-fixtures")]
 #[doc(hidden)]
 pub use online_migration::read_online_migration_sync_event_fixture;
+pub use online_migration::{ActivatingCutoverResolution, RedbOnlineMigrationController};
 pub use outbox_ports::RedbOutboxPorts;
 pub use retention::{
     ONLINE_RETENTION_STEP_SEQUENCES, OnlineRetentionHold, OnlineRetentionPhases,

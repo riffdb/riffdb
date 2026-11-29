@@ -5,7 +5,8 @@ use riffdb_storage_api::{
     BackupBuildMetadataV1, CatalogRepository, ChangelogHistoryPointV3, ComposedCutoverV1,
     ContractMigrationReceiptFailureV1, MigrationCutover, OnlineContractMigrationReceiptV1,
     OnlineMigrationPhaseV1, OnlineMigrationProposalSidecarV1, OnlineMigrationWithdrawalReasonV1,
-    StorageError, StorageErrorKind,
+    ProposalAuditIntentV1, ServiceAuditAppendRepository, ServiceAuditAppendResult, StorageError,
+    StorageErrorKind,
 };
 use riffdb_types::ContractMigrationOperationId;
 
@@ -13,10 +14,24 @@ use crate::error::storage_error;
 use crate::maintenance::{DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES, RedbMaintenanceStorage};
 use crate::migration_stage::RedbContractMigrationStage;
 use crate::migration_stage::cutover_stage::{
-    CutoverEdge, cutover_edge, read_proposal_sidecar, write_file_durably,
+    CutoverEdge, OnlineSourceStageStanding, RedbProposalAuditLog, cutover_edge,
+    online_source_stage_standing, read_proposal_sidecar, remove_file_durably, write_file_durably,
 };
 use crate::shared_ports::RedbSharedPorts;
 use crate::store::{RedbCommitProfile, RedbStore};
+
+/// What start-up did with an `Activating` cutover before the predecessor
+/// store could be opened (`ADR-0380` decision 16).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActivatingCutoverResolution {
+    /// No active receipt is `Activating`.
+    NotActivating,
+    /// The successor is in place over the database; open it.
+    Published,
+    /// The stage is at `P` and this node may not commit `C` itself: it must
+    /// not open the database as a source or serve until `C` arrives.
+    AwaitingDesignee,
+}
 
 /// Storage-level coordinator driving online `Snapshotting`, crash-resumable
 /// `Backfilling` / `Paused` custody, and fail-closed stage cleanup (`ADR-0352`).
@@ -271,12 +286,207 @@ impl RedbOnlineMigrationController {
             OnlineMigrationPhaseV1::Complete
             | OnlineMigrationPhaseV1::FailedClosed
             | OnlineMigrationPhaseV1::Aborted => Ok(Some(receipt)),
-            // ADR-0380 decision 16 restarts a proposed or activating cutover;
-            // until that restart path exists such a receipt fails closed.
-            OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating => {
-                Err(storage_error(StorageErrorKind::InvariantViolation))
+            // ADR-0380 decision 16: the predecessor opened as usual, and its
+            // activation committed a transaction after P, which ended the
+            // attempt. The withdrawal is committed now, with the stage kept;
+            // a database that refuses the write keeps the receipt Proposed
+            // and tries again at its next start.
+            OnlineMigrationPhaseV1::Proposed => match Self::withdraw_cutover(
+                maintenance,
+                shared_ports,
+                operation_id,
+                OnlineMigrationWithdrawalReasonV1::Restart,
+            ) {
+                Ok(withdrawn) => Ok(Some(withdrawn)),
+                Err(error) if error.kind() == StorageErrorKind::Unavailable => Ok(Some(receipt)),
+                Err(error) => Err(error),
+            },
+            // Start-up resolved the cutover before the store opened
+            // (`resolve_activating_cutover_before_source_open`), so the
+            // database is the successor. Its intents commit before the
+            // receipt completes; with none left it completes here.
+            OnlineMigrationPhaseV1::Activating => {
+                let active = shared_ports.read_active_catalog()?;
+                if !active
+                    .is_some_and(|active| active.bundle_hash() == receipt.artifacts().candidate())
+                {
+                    return Err(storage_error(StorageErrorKind::InvariantViolation));
+                }
+                if Self::proposal_audit_intents(maintenance, operation_id)?.is_empty() {
+                    return Self::complete_activated_cutover(
+                        maintenance,
+                        shared_ports,
+                        operation_id,
+                    )
+                    .map(Some);
+                }
+                Ok(Some(receipt))
             }
         }
+    }
+
+    /// Resolves an `Activating` cutover at start-up, before the predecessor
+    /// store is opened as a source, which it must never be (`ADR-0380`
+    /// decision 16).
+    ///
+    /// The source stage's standing decides: a stage at `P` with its journal
+    /// row commits `C` from the sidecar and is renamed over the database,
+    /// but only when `may_commit_held_cutover` (no control plane, or a vote
+    /// read under the report lock that still maps to the proposing epoch);
+    /// otherwise it stays at `P` and the node must not serve. A stage at `C`
+    /// is renamed. No stage means the rename already happened.
+    pub fn resolve_activating_cutover_before_source_open(
+        maintenance: &RedbMaintenanceStorage,
+        commit_profile: RedbCommitProfile,
+        may_commit_held_cutover: bool,
+    ) -> Result<ActivatingCutoverResolution, StorageError> {
+        let Some(receipt) = maintenance.active_online_contract_migration_receipt()? else {
+            return Ok(ActivatingCutoverResolution::NotActivating);
+        };
+        if receipt.current_phase() != OnlineMigrationPhaseV1::Activating {
+            return Ok(ActivatingCutoverResolution::NotActivating);
+        }
+        let operation_id = receipt.operation_id();
+        let sidecar = read_proposal_sidecar(
+            &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
+        )?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if Some(sidecar.attempt()) != receipt.proposal_attempt()
+            || sidecar.operation_id() != operation_id
+            || sidecar.database_id() != receipt.database_id()
+        {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        let stage_path = maintenance.online_contract_migration_stage_path(operation_id)?;
+        match online_source_stage_standing(&stage_path, operation_id, sidecar.cutover())? {
+            OnlineSourceStageStanding::Absent => return Ok(ActivatingCutoverResolution::Published),
+            OnlineSourceStageStanding::AtPredecessor => {
+                if !may_commit_held_cutover {
+                    return Ok(ActivatingCutoverResolution::AwaitingDesignee);
+                }
+                let stage = Self::open_stage(maintenance, operation_id, commit_profile)?;
+                let required = stage
+                    .durable_online_journal()?
+                    .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?
+                    .required_projections()
+                    .to_vec();
+                let _ =
+                    Self::commit_activated_cutover(maintenance, &stage, operation_id, &required)?;
+                stage.persist_locator_snapshot()?;
+                drop(stage);
+            }
+            OnlineSourceStageStanding::AtCutover => {}
+        }
+        maintenance.publish_online_contract_migration_stage(operation_id)?;
+        Ok(ActivatingCutoverResolution::Published)
+    }
+
+    /// Completes an `Activating` cutover once the successor is open and its
+    /// audit intents have committed: the source hold is released, the stage
+    /// files are gone, the receipt is `Complete`, and only then is the
+    /// sidecar removed (`ADR-0380` decision 10).
+    pub fn complete_activated_cutover(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<OnlineContractMigrationReceiptV1, StorageError> {
+        let receipt = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if receipt.current_phase() != OnlineMigrationPhaseV1::Activating {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let active = shared_ports.read_active_catalog()?;
+        if !active.is_some_and(|active| active.bundle_hash() == receipt.artifacts().candidate()) {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let edge = shared_ports
+            .read_contract_migration_edge(receipt.artifacts().parent())?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let _ = shared_ports.release_online_migration_source_hold_v3(&receipt.source_hold_id());
+        maintenance.discard_online_contract_migration_stage(operation_id)?;
+        let completed = receipt
+            .clone()
+            .mark_complete(edge.retirement().administration_sequence())
+            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
+        maintenance.replace_online_contract_migration_receipt(&completed, &receipt)?;
+        remove_file_durably(
+            &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
+        )?;
+        Ok(completed)
+    }
+
+    /// Opens the proposal sidecar of a `Proposed` or `Activating` receipt to
+    /// append write-ahead audit intents (`ADR-0380` decision 6). Opening
+    /// truncates a torn final append, so no new frame follows torn bytes.
+    pub fn open_proposal_audit_log(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<RedbProposalAuditLog, StorageError> {
+        let receipt = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if !matches!(
+            receipt.current_phase(),
+            OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating
+        ) {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let log = RedbProposalAuditLog::open(
+            &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
+        )?;
+        if Some(log.sidecar().attempt()) != receipt.proposal_attempt()
+            || log.sidecar().operation_id() != operation_id
+        {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        Ok(log)
+    }
+
+    /// The audit intents the operation's sidecar holds, in commit order;
+    /// empty when there is no sidecar.
+    pub fn proposal_audit_intents(
+        maintenance: &RedbMaintenanceStorage,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<Vec<ProposalAuditIntentV1>, StorageError> {
+        Ok(read_proposal_sidecar(
+            &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
+        )?
+        .map(|sidecar| sidecar.intents().to_vec())
+        .unwrap_or_default())
+    }
+
+    /// Commits the sidecar's audit intents through `repository`, in order and
+    /// exactly once by identity (`ADR-0380` decision 6): an intent whose
+    /// request already holds that phase appends nothing. Then, once the
+    /// receipt has left the proposal, the sidecar is removed. A `Proposed`
+    /// receipt keeps its intents; they commit after its withdrawal.
+    pub fn commit_proposal_audit_intents(
+        maintenance: &RedbMaintenanceStorage,
+        repository: &mut impl ServiceAuditAppendRepository,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<usize, StorageError> {
+        let receipt = maintenance
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        if receipt.current_phase() == OnlineMigrationPhaseV1::Proposed {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let intents = Self::proposal_audit_intents(maintenance, operation_id)?;
+        let mut appended = 0;
+        for intent in &intents {
+            match repository.append_service_audit(intent.intent())? {
+                ServiceAuditAppendResult::Appended(_) => appended += 1,
+                ServiceAuditAppendResult::PhaseConflict
+                | ServiceAuditAppendResult::MatchingStart => {}
+            }
+        }
+        if receipt.current_phase() != OnlineMigrationPhaseV1::Activating {
+            remove_file_durably(
+                &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
+            )?;
+        }
+        Ok(appended)
     }
 
     /// Replaces every replicated `Prepare` that no local migration owns with

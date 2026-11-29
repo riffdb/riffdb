@@ -43,7 +43,7 @@ fn follower_inputs() -> StartupValidationInputs {
 }
 
 /// Opens a follower store through the complete structural walk.
-fn open_follower_applier(path: &Path) -> RedbFollowerApplier {
+pub(super) fn open_follower_applier(path: &Path) -> RedbFollowerApplier {
     let mut session = RedbFollowerStore::open(path)
         .unwrap()
         .begin_structural_evidence(follower_inputs())
@@ -73,7 +73,10 @@ fn open_follower_applier(path: &Path) -> RedbFollowerApplier {
 }
 
 /// Bootstraps a follower at `path` from the primary's current history.
-fn bootstrap_follower(ports: &RedbOperationalPorts, path: &Path) -> ChangelogHistoryPointV3 {
+pub(super) fn bootstrap_follower(
+    ports: &RedbOperationalPorts,
+    path: &Path,
+) -> ChangelogHistoryPointV3 {
     let mut build = ports
         .begin_replication_bootstrap_v3(
             &path.with_extension("source-transfer"),
@@ -113,7 +116,7 @@ fn bootstrap_follower(ports: &RedbOperationalPorts, path: &Path) -> ChangelogHis
 
 /// Ships the primary's receipts after `from` through exactly `through` to
 /// the follower as one frame, and returns the follower's applied point.
-fn ship_frames_through(
+pub(super) fn ship_frames_through(
     ports: &RedbOperationalPorts,
     follower: &Path,
     from: ChangelogHistoryPointV3,
@@ -153,7 +156,9 @@ fn ship_frames_through(
     applied
 }
 
-fn backfill_to_ready(stage: &mut RedbContractMigrationStage) -> ContractMigrationValidationDigest {
+pub(super) fn backfill_to_ready(
+    stage: &mut RedbContractMigrationStage,
+) -> ContractMigrationValidationDigest {
     let f = fixtures();
     for _ in 0..64 {
         let (done, digest) = drive_one_backfill_step(&f.plan, stage).expect("drive backfill");
@@ -164,7 +169,7 @@ fn backfill_to_ready(stage: &mut RedbContractMigrationStage) -> ContractMigratio
     panic!("backfill did not finish within its bound");
 }
 
-fn migration_cutover(digest: ContractMigrationValidationDigest) -> MigrationCutover {
+pub(super) fn migration_cutover(digest: ContractMigrationValidationDigest) -> MigrationCutover {
     let f = fixtures();
     MigrationCutover::new(
         f.plan.parent_bundle_hash(),
@@ -178,14 +183,14 @@ fn migration_cutover(digest: ContractMigrationValidationDigest) -> MigrationCuto
 }
 
 /// Where one harness keeps its primary, backups and follower.
-struct Layout {
-    database: PathBuf,
-    backups: PathBuf,
-    follower: PathBuf,
+pub(super) struct Layout {
+    pub(super) database: PathBuf,
+    pub(super) backups: PathBuf,
+    pub(super) follower: PathBuf,
 }
 
 impl Layout {
-    fn under(directory: &Path) -> Self {
+    pub(super) fn under(directory: &Path) -> Self {
         Self {
             database: directory.join("database.redb"),
             backups: directory.join("backups"),
@@ -193,13 +198,16 @@ impl Layout {
         }
     }
 
-    fn maintenance(&self) -> RedbMaintenanceStorage {
+    pub(super) fn maintenance(&self) -> RedbMaintenanceStorage {
         RedbMaintenanceStorage::open(&self.database, &self.backups)
             .expect("open maintenance")
             .0
     }
 
-    fn source_stage(&self, maintenance: &RedbMaintenanceStorage) -> RedbContractMigrationStage {
+    pub(super) fn source_stage(
+        &self,
+        maintenance: &RedbMaintenanceStorage,
+    ) -> RedbContractMigrationStage {
         RedbOnlineMigrationController::open_stage(
             maintenance,
             harness_operation(),
@@ -209,7 +217,7 @@ impl Layout {
     }
 
     /// Opens the follower's stage for the `Prepare` its live `store` holds.
-    fn follower_stage(
+    pub(super) fn follower_stage(
         &self,
         anchor: ChangelogHistoryPointV3,
         store: &RedbFollowerApplier,
@@ -228,22 +236,25 @@ impl Layout {
     }
 }
 
-fn harness_operation() -> ContractMigrationOperationId {
+pub(super) fn harness_operation() -> ContractMigrationOperationId {
     operation_id(0x53)
 }
 
 /// What a built harness knows: `P`, and the validation digest of its stages.
-struct Built {
-    baseline: ChangelogHistoryPointV3,
-    predecessor: ChangelogHistoryPointV3,
-    digest: ContractMigrationValidationDigest,
+pub(super) struct Built {
+    pub(super) baseline: ChangelogHistoryPointV3,
+    pub(super) predecessor: ChangelogHistoryPointV3,
+    pub(super) digest: ContractMigrationValidationDigest,
 }
 
 /// Builds a primary with rows, a follower bootstrapped from it, an online
 /// migration whose source stage is ready in `CatchingUp`, the follower at
 /// `P` with its own ready stage, and closes everything. The primary's open
 /// ports are returned when `keep_ports` asks for them.
-fn build_harness(layout: &Layout, keep_ports: bool) -> (Built, Option<RedbOperationalPorts>) {
+pub(super) fn build_harness(
+    layout: &Layout,
+    keep_ports: bool,
+) -> (Built, Option<RedbOperationalPorts>) {
     let f = fixtures();
     initialize_and_activate_v1(&layout.database, primary_database_id());
     let ports = open_operational_standard(&layout.database, primary_database_id());
@@ -305,7 +316,7 @@ fn build_harness(layout: &Layout, keep_ports: bool) -> (Built, Option<RedbOperat
 }
 
 /// The logical state of a stage that compose must leave unchanged.
-fn stage_state(
+pub(super) fn stage_state(
     stage: &RedbContractMigrationStage,
 ) -> (
     riffdb_storage_api::ChangelogHistoryStateV3,
@@ -317,20 +328,20 @@ fn stage_state(
     )
 }
 
-fn sidecar(maintenance: &RedbMaintenanceStorage) -> OnlineMigrationProposalSidecarV1 {
+pub(super) fn sidecar(maintenance: &RedbMaintenanceStorage) -> OnlineMigrationProposalSidecarV1 {
     let path = maintenance.online_contract_migration_proposal_sidecar_path(harness_operation());
     OnlineMigrationProposalSidecarV1::decode_canonical(&std::fs::read(path).expect("sidecar"))
         .expect("sidecar decodes")
 }
 
-fn receipt(maintenance: &RedbMaintenanceStorage) -> OnlineContractMigrationReceiptV1 {
+pub(super) fn receipt(maintenance: &RedbMaintenanceStorage) -> OnlineContractMigrationReceiptV1 {
     maintenance
         .read_online_contract_migration_receipt(harness_operation())
         .unwrap()
         .expect("receipt")
 }
 
-fn marker(
+pub(super) fn marker(
     composed: &ComposedCutoverV1,
     attempt: u64,
     stage: &RedbContractMigrationStage,
@@ -570,7 +581,7 @@ fn a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_th
 }
 
 /// Copies a closed or idle store and the files it owns to `to`.
-fn copy_store_files(from: &Path, to: &Path) {
+pub(super) fn copy_store_files(from: &Path, to: &Path) {
     let from_name = from.file_name().unwrap().to_string_lossy().into_owned();
     let to_name = to.file_name().unwrap().to_string_lossy().into_owned();
     for entry in std::fs::read_dir(from.parent().unwrap()).unwrap() {
@@ -676,7 +687,7 @@ fn online_cutover_kill_child() {
 
 /// The validation digest of the ready source stage, read the way the
 /// driver reads it.
-fn ready_digest(
+pub(super) fn ready_digest(
     layout: &Layout,
     maintenance: &RedbMaintenanceStorage,
 ) -> ContractMigrationValidationDigest {
@@ -867,7 +878,7 @@ fn a_process_killed_at_each_cutover_edge_reopens_whole_and_finishes() {
 
 /// Ships every primary receipt after `from` to the follower as one frame and
 /// returns the follower's applied point.
-fn ship_all_after(
+pub(super) fn ship_all_after(
     ports: &RedbOperationalPorts,
     follower: &Path,
     from: ChangelogHistoryPointV3,
@@ -1072,33 +1083,31 @@ fn commit_refuses_another_attempts_sidecar_a_stale_predecessor_and_a_foreign_sta
         RedbOnlineMigrationController::propose_cutover(&maintenance, &stage, operation, &cutover)
             .expect("propose attempt 1");
     let first_attempt = std::fs::read(&sidecar_path).unwrap();
-    // Start-up reconciliation refuses a proposed receipt and changes nothing.
-    assert!(
-        RedbOnlineMigrationController::reconcile_after_reopen(
-            &maintenance,
-            &shared,
-            &build_metadata()
-        )
-        .is_err()
-    );
-    assert_eq!(
-        receipt(&maintenance).current_phase(),
-        OnlineMigrationPhaseV1::Proposed
-    );
-    let _ = RedbOnlineMigrationController::withdraw_cutover(
+    // Start-up reconciliation withdraws a proposed receipt (decision 16).
+    let withdrawn = RedbOnlineMigrationController::reconcile_after_reopen(
         &maintenance,
         &shared,
-        operation,
-        OnlineMigrationWithdrawalReasonV1::Deadline,
+        &build_metadata(),
     )
-    .expect("withdraw attempt 1");
+    .expect("reconcile withdraws")
+    .expect("receipt");
+    assert_eq!(
+        withdrawn.current_phase(),
+        OnlineMigrationPhaseV1::CatchingUp
+    );
+    assert_eq!(
+        withdrawn.last_withdrawal(),
+        Some(OnlineMigrationWithdrawalReasonV1::Restart)
+    );
     let (_, composed) =
         RedbOnlineMigrationController::propose_cutover(&maintenance, &stage, operation, &cutover)
             .expect("propose attempt 2");
     let second_attempt = std::fs::read(&sidecar_path).unwrap();
     let _ = RedbOnlineMigrationController::activate_cutover(&maintenance, operation)
         .expect("activate attempt 2");
-    // ... and an activating one.
+    // An activating receipt over a database that is not yet the successor
+    // is refused and changes nothing: start-up resolves it before the
+    // predecessor opens.
     assert!(
         RedbOnlineMigrationController::reconcile_after_reopen(
             &maintenance,

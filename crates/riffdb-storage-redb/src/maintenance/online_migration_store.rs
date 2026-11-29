@@ -568,8 +568,12 @@ impl RedbMaintenanceStorage {
         let receipt = self
             .read_online_contract_migration_receipt(operation_id)?
             .ok_or_else(corrupt)?;
-        if receipt.current_phase() != OnlineMigrationPhaseV1::CuttingOver
-            || receipt.stage_identity().is_none()
+        // `Activating` publishes a stage holding the held `C` (`ADR-0380`
+        // decision 10); `CuttingOver` is the final phase of ADR-0352.
+        if !matches!(
+            receipt.current_phase(),
+            OnlineMigrationPhaseV1::CuttingOver | OnlineMigrationPhaseV1::Activating
+        ) || receipt.stage_identity().is_none()
         {
             return Err(invariant());
         }
@@ -622,7 +626,10 @@ impl RedbMaintenanceStorage {
         let Some(receipt) = self.active_online_contract_migration_receipt()? else {
             return Ok(false);
         };
-        if receipt.current_phase() != OnlineMigrationPhaseV1::CuttingOver {
+        if !matches!(
+            receipt.current_phase(),
+            OnlineMigrationPhaseV1::CuttingOver | OnlineMigrationPhaseV1::Activating
+        ) {
             return Ok(false);
         }
         let stage = self.contract_migration_stage_path(receipt.operation_id())?;

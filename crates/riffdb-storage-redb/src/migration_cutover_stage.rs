@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use riffdb_storage_api::{
     AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogHistoryPointV3, ComposedCutoverV1,
-    ContractMigrationJournalStepV1, CutoverHeldNoticeV1,
+    ContractMigrationJournalStepV1, CutoverHeldNoticeV1, DecodedProposalSidecarV1,
     MAX_ONLINE_MIGRATION_PREPARED_MARKER_BYTES, MAX_PROPOSAL_SIDECAR_BYTES, MigrationCutover,
     MigrationStageError, OnlineMigrationPreparedMarkerV1, OnlineMigrationProposalSidecarV1,
     StorageError, StorageErrorKind, StoredContractMigrationJournalV2,
@@ -493,12 +493,178 @@ fn read_prepared_marker(
 pub(crate) fn read_proposal_sidecar(
     path: &Path,
 ) -> Result<Option<OnlineMigrationProposalSidecarV1>, StorageError> {
+    Ok(read_proposal_sidecar_recovering(path)?.map(|decoded| decoded.sidecar))
+}
+
+/// Reads a proposal sidecar as appends leave it, with the length of its
+/// whole frames and whether a torn final append was dropped.
+pub(crate) fn read_proposal_sidecar_recovering(
+    path: &Path,
+) -> Result<Option<DecodedProposalSidecarV1>, StorageError> {
     let Some(bytes) = read_bounded_regular_file(path, MAX_PROPOSAL_SIDECAR_BYTES)? else {
         return Ok(None);
     };
     OnlineMigrationProposalSidecarV1::decode_recovering(&bytes)
-        .map(|decoded| Some(decoded.sidecar))
+        .map(Some)
         .map_err(|_| storage_error(StorageErrorKind::CorruptData))
+}
+
+/// An open proposal sidecar that write-ahead audit intents are appended to
+/// (`ADR-0380` decision 6).
+///
+/// Opening it recovers the file: a torn final append, which was never
+/// synced and so never answered, is cut off by truncating the file to the
+/// length of its whole frames and syncing it, before any new frame is
+/// written. Each append writes one frame and syncs it. A failed write poisons
+/// the log, because the file may now end in a torn frame; the next open
+/// recovers it again.
+pub struct RedbProposalAuditLog {
+    path: PathBuf,
+    sidecar: OnlineMigrationProposalSidecarV1,
+    length: u64,
+    poisoned: bool,
+}
+
+impl RedbProposalAuditLog {
+    /// Opens and recovers the sidecar at `path`.
+    pub(crate) fn open(path: &Path) -> Result<Self, StorageError> {
+        let decoded = read_proposal_sidecar_recovering(path)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let length = u64::try_from(decoded.valid_len)
+            .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let on_disk = file
+            .metadata()
+            .map_err(|_| storage_error(StorageErrorKind::Unavailable))?
+            .len();
+        if on_disk < length {
+            return Err(storage_error(StorageErrorKind::CorruptData));
+        }
+        if decoded.torn_tail || on_disk != length {
+            file.set_len(length)
+                .and_then(|()| file.sync_all())
+                .map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            sidecar: decoded.sidecar,
+            length,
+            poisoned: false,
+        })
+    }
+
+    /// Borrows the sidecar through its last whole intent.
+    #[must_use]
+    pub const fn sidecar(&self) -> &OnlineMigrationProposalSidecarV1 {
+        &self.sidecar
+    }
+
+    /// Appends `intent` as one frame and syncs it, returning its 1-based
+    /// position. A full log or a repeated identity is refused unchanged.
+    pub fn append(
+        &mut self,
+        intent: riffdb_storage_api::ProposalAuditIntentV1,
+    ) -> Result<std::num::NonZeroU64, StorageError> {
+        use std::io::{Seek as _, SeekFrom};
+        if self.poisoned {
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        let mut next = self.sidecar.clone();
+        let frame = next.push_intent(intent).map_err(|error| match error {
+            riffdb_storage_api::StorageValueError::LimitExceeded
+            | riffdb_storage_api::StorageValueError::SizeOverflow => {
+                storage_error(StorageErrorKind::LimitExceeded)
+            }
+            _ => storage_error(StorageErrorKind::InvariantViolation),
+        })?;
+        let frame_len = u64::try_from(frame.len())
+            .map_err(|_| storage_error(StorageErrorKind::LimitExceeded))?;
+        let written = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&self.path)?;
+            if file.metadata()?.len() != self.length {
+                return Err(std::io::Error::other("sidecar length moved"));
+            }
+            let _ = file.seek(SeekFrom::Start(self.length))?;
+            file.write_all(&frame)?;
+            file.sync_data()
+        })();
+        if written.is_err() {
+            self.poisoned = true;
+            return Err(storage_error(StorageErrorKind::Unavailable));
+        }
+        self.length = self.length.saturating_add(frame_len);
+        self.sidecar = next;
+        u64::try_from(self.sidecar.intents().len())
+            .ok()
+            .and_then(std::num::NonZeroU64::new)
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
+    }
+}
+
+/// Where a closed source stage stands relative to its proposal's `P` and
+/// `C`, read without opening it as a stage (`ADR-0380` decision 16).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnlineSourceStageStanding {
+    /// No stage file: it has been renamed over the database.
+    Absent,
+    /// The stage is exactly at `P` and still holds its ready journal row.
+    AtPredecessor,
+    /// The stage holds `C` and no journal row.
+    AtCutover,
+}
+
+/// Reads where the closed source stage at `stage_path` stands for the
+/// composed `cutover` of `operation_id`. Anything other than `P` with the
+/// journal row or `C` without it is refused as corrupt.
+pub fn online_source_stage_standing(
+    stage_path: &Path,
+    operation_id: ContractMigrationOperationId,
+    cutover: &ComposedCutoverV1,
+) -> Result<OnlineSourceStageStanding, StorageError> {
+    use redb::ReadableDatabase as _;
+    match std::fs::symlink_metadata(stage_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Err(storage_error(StorageErrorKind::CorruptData)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OnlineSourceStageStanding::Absent);
+        }
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    }
+    let database = match redb::ReadOnlyDatabase::open(stage_path) {
+        Ok(database) => database,
+        Err(redb::DatabaseError::RepairAborted) => {
+            drop(redb::Database::open(stage_path).map_err(crate::error::database_error)?);
+            redb::ReadOnlyDatabase::open(stage_path).map_err(crate::error::database_error)?
+        }
+        Err(error) => return Err(crate::error::database_error(error)),
+    };
+    let read = database
+        .begin_read()
+        .map_err(crate::error::transaction_error)?;
+    let tail = crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?
+        .tail();
+    let has_row = match read.open_table(CONTRACT_MIGRATION_JOURNAL) {
+        Ok(table) => {
+            let key = encode_contract_migration_journal_v2_key(operation_id);
+            table
+                .get(key.as_slice())
+                .map_err(crate::error::precommit_storage_error)?
+                .is_some()
+        }
+        Err(redb::TableError::TableDoesNotExist(_)) => false,
+        Err(error) => return Err(crate::error::table_error(error)),
+    };
+    match (tail, has_row) {
+        (tail, true) if tail == cutover.predecessor() => {
+            Ok(OnlineSourceStageStanding::AtPredecessor)
+        }
+        (tail, false) if tail == cutover.position() => Ok(OnlineSourceStageStanding::AtCutover),
+        _ => Err(storage_error(StorageErrorKind::CorruptData)),
+    }
 }
 
 fn read_bounded_regular_file(path: &Path, max: usize) -> Result<Option<Vec<u8>>, StorageError> {
