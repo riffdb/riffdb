@@ -10,6 +10,7 @@ requires: [ADR-0387, ADR-0384, ADR-0395, ADR-0399]
 amends:
   - ADR-0387 decisions 4, 5, 6(a) and 10 and annex 4.1, 4.2 and 4.6, by defining how a `Continue` designee reaches its designated epoch and what a frame's epoch means; decision 4's "[R]" note is corrected.
   - ADR-0384 decision 3, by raising catalog V3's source count from 36 to 37 for the `EpochStep` attribution.
+  - ADR-0405 decision 10, by Amendment 1 here: the history-bearing promotion receipt vectors change once for the retained-floor epoch.
 supersedes: []
 requirements: [CPC-027]
 packages: [WP-983]
@@ -109,6 +110,35 @@ CockroachDB replicate epoch and lease changes as log commands.
     it admits a write; followers, archives and restores MUST change epoch only
     by applying that receipt, and a lagging follower MUST report its old epoch
     until it does."
+
+### Amendment 1: the history records the epoch at its retained floor (proposed 2026-11-29)
+
+Decision 9 requires the retained step chain to reach the lineage epoch, but
+once reclamation removes the boundary below `minimum_resume` no retained
+receipt says which epoch the chain starts from, so a history whose lineage
+epoch was raised with no retained step still validated. Raft's snapshot
+metadata solves the same problem by recording the last included term. WP-983
+added the field; its review found that this changes bytes ADR-0405 decision
+10 says stay identical.
+
+1. **Field.** `StoredChangelogHistoryStateV3` gains `minimum_resume_epoch`
+   (field 8): the boundary epoch in force at `minimum_resume`, including a step
+   at that receipt. Decode refuses 0 or an epoch above the lineage epoch.
+2. **Maintenance.** Restore, promotion, demotion and fresh anchors start it at
+   their lineage epoch; `advance`, the epoch step and successors preserve it;
+   every reclamation recomputes it over the receipts it removes, and the
+   journaled reclamation proof is refused when it disagrees.
+3. **Validation.** The retained walk starts its step chain at that epoch; the
+   receipt at `minimum_resume` must step to it, each later step must start
+   from the epoch reached, and the walk must end at the lineage epoch, or the
+   history is `CorruptData`.
+4. **Format.** The history record bound rises from 281 to 292 bytes, and the
+   promotion receipt writes the source history's epoch after its points, so
+   ADR-0405 decision 10's "fence-variant vectors stay byte-identical" and
+   "versions 1 and 2 are unchanged" are superseded for this field only: the
+   history-bearing vectors are regenerated once for human fixture review, with
+   no version bump, and `release/version-topology-v1.json` records the break.
+   Earlier main-built stores are refused by the exact-registry check (ADR-0399).
 
 ## Options considered
 
