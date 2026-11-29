@@ -568,7 +568,9 @@ impl ReplicationSourceControl {
                 .load(Ordering::Acquire),
         );
         let eligible_started = std::time::Instant::now();
-        let eligible_result = self.eligible_bytes.advance(eligible_started);
+        let eligible_result = self
+            .eligible_bytes
+            .advance(eligible_started, &self.shared.evidence);
         self.note_source_pacing_excluded_wait(eligible_started);
         if let Err(error) = eligible_result {
             self.retire_online_validation();
@@ -760,7 +762,9 @@ impl ReplicationSourceControl {
                 .source_continuation_epoch
                 .load(Ordering::Acquire),
         );
-        if let Err(error) = self.eligible_bytes.advance(std::time::Instant::now()) {
+        if let Err(error) = self
+            .eligible_bytes
+            .advance(std::time::Instant::now(), &self.shared.evidence) {
             self.retire_online_validation();
             return Err(error);
         }
