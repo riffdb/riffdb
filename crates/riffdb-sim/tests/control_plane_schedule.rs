@@ -30,11 +30,11 @@
 //!   epoch; the primary counts acknowledgements of its own epoch per
 //!   configuration and rechecks its vote cell after durability;
 //! - annex 4.2 and ADR-0402: sealed reports from a majority of every
-//!   configuration, ranked by lineage (annex 4.2's definition: the history
-//!   extends or is a prefix of the latest anchor history), then (epoch,
-//!   sequence), then the prepared-cutover rank only among equal reports; the
-//!   tied latest designee preferred, a transfer to a report ahead or tied
-//!   latest, and the drain before the designation;
+//!   configuration, ranked by (epoch, sequence) of the last durable received
+//!   frame, with no lineage test reordering them (ADR-0408 decision 1), then
+//!   the prepared-cutover rank only among reports of equal (epoch, sequence,
+//!   hash); the tied latest designee preferred, a transfer to a report ahead
+//!   or tied latest, and the drain before the designation;
 //! - ADR-0403's epoch step for `Continue` and ADR-0405's `Fork` promotion
 //!   with its frozen check, its evidence refused when a ranked report is
 //!   above the anchor (decision 1), and crash completion;
