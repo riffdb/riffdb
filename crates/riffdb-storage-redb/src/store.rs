@@ -487,6 +487,10 @@ pub(crate) struct SharedRedb {
     pub(crate) extent_profile: crate::journal::JournalExtentProfile,
     pub(crate) mutation_gate: ExclusiveGate,
     pub(crate) write_fenced: AtomicBool,
+    /// `ADR-0380` decision 5: set while a held contract cutover is
+    /// `Activating` on this predecessor. Reversible; refuses authoritative
+    /// write sites only, never a read site.
+    pub(crate) cutover_sealed: AtomicBool,
     /// True when redb invoked repair while opening this handle. Engine repair
     /// always disqualifies carried clean-close evidence for this generation.
     engine_repaired_at_open: bool,
@@ -819,6 +823,12 @@ impl SharedRedb {
 
     pub(crate) fn fence_writes(&self) {
         self.write_fenced.store(true, Ordering::Release);
+    }
+
+    /// Whether an authoritative write site must refuse because a held
+    /// cutover is `Activating` (`ADR-0380` decision 5).
+    pub(crate) fn cutover_sealed(&self) -> bool {
+        self.cutover_sealed.load(Ordering::SeqCst)
     }
 
     /// Hands one published durable-frontier advancement to the ADR-0100
@@ -3651,7 +3661,7 @@ impl RedbOperationalPorts {
         if let Some(timing) = timing.as_deref_mut() {
             timing.gate_wait_us = elapsed_us(began, gate_acquired);
         }
-        if self.shared.write_fenced.load(Ordering::Acquire) {
+        if self.shared.write_fenced.load(Ordering::Acquire) || self.shared.cutover_sealed() {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         let publish_span = stage(Stage::PrefixPublish);
@@ -3836,6 +3846,7 @@ impl RedbOperationalPorts {
     pub(crate) fn begin_deferred_epoch(&self) -> Result<RedbDurabilityEpoch, StorageError> {
         let lease = self.shared.mutation_gate.acquire()?;
         if self.shared.write_fenced.load(Ordering::Acquire)
+            || self.shared.cutover_sealed()
             || self.shared.application_commit_profile != RedbCommitProfile::Standard
         {
             return Err(storage_error(StorageErrorKind::Unavailable));
@@ -3911,6 +3922,7 @@ impl RedbOperationalPorts {
         let acquired = Instant::now();
         timing.gate_wait_us = elapsed_us(waiting, acquired);
         if self.shared.write_fenced.load(Ordering::Acquire)
+            || self.shared.cutover_sealed()
             || self.shared.application_commit_profile != RedbCommitProfile::Standard
         {
             return Err(storage_error(StorageErrorKind::Unavailable));

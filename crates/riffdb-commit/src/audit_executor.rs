@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::num::NonZeroU16;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
@@ -1863,6 +1863,51 @@ impl CoordinatorFenceHandle {
     }
 }
 
+/// Least-authority handle to the coordinator's cutover backstop (`ADR-0380`
+/// decision 5).
+///
+/// While sealed, the sole writer refuses every unit that could commit an
+/// authoritative transaction with a request-scoped, retryable
+/// storage-unavailable refusal, between units and without storage access.
+/// Read-only commands and idempotency inspection still run. Sealing never
+/// changes the coordinator's lifecycle, never fences it, and is reversed by
+/// [`Self::unseal`].
+#[derive(Clone)]
+pub struct CoordinatorCutoverSealHandle {
+    submission_gate: Arc<SubmissionGate>,
+}
+
+impl CoordinatorCutoverSealHandle {
+    /// Refuses every later authoritative unit until [`Self::unseal`].
+    pub fn seal(&self) {
+        self.submission_gate
+            .cutover_sealed
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Admits authoritative units again.
+    pub fn unseal(&self) {
+        self.submission_gate
+            .cutover_sealed
+            .store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the backstop is set.
+    #[must_use]
+    pub fn is_sealed(&self) -> bool {
+        self.submission_gate.is_cutover_sealed()
+    }
+}
+
+impl fmt::Debug for CoordinatorCutoverSealHandle {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CoordinatorCutoverSealHandle")
+            .field("sealed", &self.is_sealed())
+            .finish()
+    }
+}
+
 impl fmt::Debug for CoordinatorFenceHandle {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -2461,6 +2506,15 @@ impl RunningCommandCoordinator {
     pub fn fence_handle(&self) -> CoordinatorFenceHandle {
         CoordinatorFenceHandle {
             lifecycle: Arc::clone(&self.command_executor.lifecycle),
+            submission_gate: Arc::clone(&self.command_executor.submission_gate),
+        }
+    }
+
+    /// Returns the handle that sets and clears the cutover backstop
+    /// (`ADR-0380` decision 5).
+    #[must_use]
+    pub fn cutover_seal_handle(&self) -> CoordinatorCutoverSealHandle {
+        CoordinatorCutoverSealHandle {
             submission_gate: Arc::clone(&self.command_executor.submission_gate),
         }
     }
@@ -4084,6 +4138,12 @@ impl CommandWriter {
                 reject_work_unit(unit, &self.lifecycle);
             } else if !self.admits(&unit) {
                 reject_work_unit_not_admitted(unit);
+            } else if self.lifecycle.submission_gate.is_cutover_sealed()
+                && work_unit_may_commit(&unit)
+            {
+                // `ADR-0380` decision 5: a request-scoped refusal that neither
+                // fences nor stops the coordinator.
+                reject_work_unit_cutover_sealed(unit);
             } else {
                 let _panic_guard = ActorMessagePanicGuard::new(self.lifecycle.clone());
                 match unit {
@@ -5108,6 +5168,102 @@ fn reject_work_unit_not_admitted(unit: WorkUnit) {
     }
 }
 
+/// Whether a unit could commit an authoritative transaction: everything but
+/// a read-only command and an idempotency inspection.
+fn work_unit_may_commit(unit: &WorkUnit) -> bool {
+    !matches!(
+        unit,
+        WorkUnit::Single(
+            CoordinatorMessage::ReadOnlyCommand { .. }
+                | CoordinatorMessage::IdempotencyInspection { .. }
+        ) | WorkUnit::Shutdown
+    )
+}
+
+fn cutover_sealed_storage_error() -> StorageError {
+    StorageError::new(riffdb_storage_api::StorageErrorKind::Unavailable, None)
+}
+
+fn reject_work_unit_cutover_sealed(unit: WorkUnit) {
+    match unit {
+        WorkUnit::CommandGroup(group) => {
+            for (_, _, _, _, completion) in group {
+                let _ = completion.send(Err(CommandExecutionError::storage_unavailable()));
+            }
+        }
+        WorkUnit::AuditGroup(group) => {
+            for (_, completion) in group {
+                let _ = completion.send(Err(AdministrationAuditExecutionError::Storage(
+                    cutover_sealed_storage_error(),
+                )));
+            }
+        }
+        WorkUnit::Single(message) => reject_message_cutover_sealed(message),
+        WorkUnit::Shutdown => {}
+    }
+}
+
+fn reject_message_cutover_sealed(message: CoordinatorMessage) {
+    let control = ControlPlaneExecutionError::storage_unavailable;
+    match message {
+        CoordinatorMessage::AdministrationAudit { completion, .. } => {
+            let _ = completion.send(Err(AdministrationAuditExecutionError::Storage(
+                cutover_sealed_storage_error(),
+            )));
+        }
+        CoordinatorMessage::Command { completion, .. } => {
+            let _ = completion.send(Err(CommandExecutionError::storage_unavailable()));
+        }
+        CoordinatorMessage::ReadOnlyCommand { completion, .. } => {
+            let _ = completion.send(Err(CommandExecutionError::storage_unavailable()));
+        }
+        CoordinatorMessage::IdempotencyInspection { completion, .. } => {
+            let _ = completion.send(Err(CommandIdempotencyInspectionError::coordinator_stopped()));
+        }
+        CoordinatorMessage::CatalogDeployment { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::QueryModuleDeployment { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::ReactiveModulePublication { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::CapabilityCreate { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        // Dropping the drained pause restores primary admission: the fence
+        // was refused before storage, so nothing was fenced.
+        CoordinatorMessage::PrimaryFence { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::ReplicationAdministration { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::FollowerAcknowledgement { completion, .. } => {
+            let _ = completion.send(Err(cutover_sealed_storage_error().into()));
+        }
+        CoordinatorMessage::ReplicationMaintenance { completion } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::CapabilityRevoke { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::CapabilityBootstrap { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        CoordinatorMessage::CapabilityBootstrapTerminal { completion, .. } => {
+            let _ = completion.send(Err(control()));
+        }
+        // A sealed predecessor steps no epoch: the control plane retries
+        // once the cutover ends (`ADR-0380` decision 13).
+        CoordinatorMessage::EpochStep { completion, .. } => {
+            let _ = completion.send(Err(cutover_sealed_storage_error()));
+        }
+        CoordinatorMessage::Shutdown => {}
+    }
+}
+
 fn reject_message_stopped_or_fenced(
     message: CoordinatorMessage,
     lifecycle: &ActorLifecyclePublisher,
@@ -5340,6 +5496,10 @@ impl Drop for ActorMessagePanicGuard {
 struct SubmissionGate {
     state: AtomicUsize,
     primary: Arc<PrimaryAdmissionGate>,
+    /// `ADR-0380` decision 5: while a held contract cutover is `Activating`,
+    /// the writer refuses every authoritative unit. Reversible, and never a
+    /// lifecycle transition.
+    cutover_sealed: AtomicBool,
 }
 
 impl SubmissionGate {
@@ -5347,7 +5507,12 @@ impl SubmissionGate {
         Self {
             state: AtomicUsize::new(0),
             primary: Arc::new(primary),
+            cutover_sealed: AtomicBool::new(false),
         }
+    }
+
+    fn is_cutover_sealed(&self) -> bool {
+        self.cutover_sealed.load(Ordering::SeqCst)
     }
 
     fn begin(self: &Arc<Self>) -> Option<ActiveSubmission> {

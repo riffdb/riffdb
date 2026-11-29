@@ -12,7 +12,7 @@ use riffdb_storage_api::{
     ChangelogHistoryPointV3, OnlineMigrationPhaseV1, OnlineMigrationWithdrawalReasonV1,
 };
 use riffdb_storage_redb::{
-    RedbContractMigrationStage, RedbOnlineMigrationController, RedbSharedPorts,
+    CutoverSealOutcome, RedbContractMigrationStage, RedbOnlineMigrationController, RedbSharedPorts,
 };
 use riffdb_types::{ContractMigrationOperationId, ProjectionId};
 
@@ -127,39 +127,47 @@ impl CutoverProposalSignal {
     }
 }
 
-/// What the driver did with a `Proposed` attempt once it was held.
+/// What the activation critical section found for a held attempt.
 pub(crate) enum ActivationDecision {
-    /// The receipt is durably `Activating` and `C` is committed on the stage.
-    Activated,
+    /// The receipt is durably `Activating` and the store and coordinator
+    /// backstops are set; `C` is still to be committed on the stage.
+    Activating(Box<ActivatingOnlineCutover>),
     /// An operator asked for a withdrawal before activation.
     Withdraw(CutoverWithdrawalCause),
     /// The predecessor committed a transaction after `P`, which ended the
-    /// attempt (`ADR-0380` decision 1); the receipt stays `Proposed`.
+    /// attempt (`ADR-0380` decision 1); the receipt stays `Proposed` and
+    /// nothing was set.
     Ended,
 }
 
-/// Activates a held attempt and commits `C` on the stage (`ADR-0380`
-/// decision 10), unless an operator's withdrawal request came first. The
-/// choice and the durable `Activating` phase are made under the online
-/// receipt lock, the lock pause and abort take to read the phase, so an
-/// operator either sees `Proposed` and has its request honoured here, or sees
-/// `Activating` and the swap completes.
+/// A durably `Activating` attempt whose `C` has not been committed on the
+/// stage yet.
+pub(crate) struct ActivatingOnlineCutover {
+    pub(crate) operation_id: ContractMigrationOperationId,
+    stage: RedbContractMigrationStage,
+    required_projections: Vec<ProjectionId>,
+}
+
+/// Writes `Activating` for a held attempt on the live predecessor
+/// (`ADR-0380` decisions 1, 5 and 10), unless an operator's withdrawal
+/// request came first or the predecessor moved past `P`.
 ///
-/// The stage is not gracefully closed after `C`. Its clean close commits a
-/// `CleanClose` transaction after `C` on the stage, so a process killed
-/// before the rename restarts with a stage at neither `P` nor `C`, which
-/// `online_source_stage_standing` refuses and start-up cannot resolve. The
-/// successor's start-up activation records its own lifecycle after `C`.
-///
-/// `predecessor_ports` is the predecessor with every writer stopped. Its
-/// tail must still be `P`: a transaction after `P` (a primary fence, or a
-/// defect in a lane that should have been held) ended the attempt, and the
-/// swap would discard it, so nothing is activated.
+/// The choice is made under the online receipt lock, the lock pause and
+/// abort take to read the phase, so an operator either sees `Proposed` and
+/// has the request honoured here, or sees `Activating` and the swap
+/// completes. Inside it, the predecessor's sole-writer lease is the critical
+/// section: the tail must equal `P` under that lease, and before the lease is
+/// released the store flag is set, `seal_coordinator` sets the coordinator's
+/// rejection, and `Activating` is written. No authoritative commit can land
+/// between the check and the phase, or after it. A fence committed before the lease leaves the tail past `P`, so
+/// nothing is activated; one that reaches the coordinator after it is refused
+/// retryably and completes on the successor.
 pub(crate) fn activate_held_cutover(
     maintenance_storage: &SharedMaintenanceStorage,
     signal: &CutoverProposalSignal,
     predecessor_ports: &RedbSharedPorts,
     proposed: ProposedOnlineCutover,
+    seal_coordinator: impl FnOnce(),
 ) -> Result<ActivationDecision, ()> {
     let ProposedOnlineCutover {
         operation_id,
@@ -168,37 +176,73 @@ pub(crate) fn activate_held_cutover(
         attempt,
         predecessor,
     } = proposed;
-    {
+    let sealed = {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         if let Some(cause) = signal.requested() {
             return Ok(ActivationDecision::Withdraw(cause));
         }
-        if predecessor_ports
-            .changelog_history_tail_v3()
+        predecessor_ports
+            .seal_for_held_cutover(predecessor, || -> Result<(), ()> {
+                let slot = maintenance_storage.read().map_err(|_| ())?;
+                let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+                let current = maintenance
+                    .read_online_contract_migration_receipt(operation_id)
+                    .map_err(|_| ())?
+                    .ok_or(())?;
+                if current.current_phase() != OnlineMigrationPhaseV1::Proposed
+                    || current.proposal_attempt() != Some(attempt)
+                {
+                    return Err(());
+                }
+                seal_coordinator();
+                #[cfg(feature = "test-fixtures")]
+                crate::online_cutover_probe::observe(
+                    crate::online_cutover_probe::OnlineCutoverTestPoint::SealedBeforeActivating,
+                    None,
+                );
+                let _ = RedbOnlineMigrationController::activate_cutover(maintenance, operation_id)
+                    .map_err(|_| ())?;
+                Ok(())
+            })
             .map_err(|_| ())?
-            != predecessor
-        {
-            return Ok(ActivationDecision::Ended);
+    };
+    match sealed {
+        CutoverSealOutcome::TailMoved => Ok(ActivationDecision::Ended),
+        CutoverSealOutcome::Sealed(Err(())) => Err(()),
+        CutoverSealOutcome::Sealed(Ok(())) => {
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::ActivatingDurable,
+                None,
+            );
+            Ok(ActivationDecision::Activating(Box::new(
+                ActivatingOnlineCutover {
+                    operation_id,
+                    stage,
+                    required_projections,
+                },
+            )))
         }
-        let slot = maintenance_storage.read().map_err(|_| ())?;
-        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
-        let current = maintenance
-            .read_online_contract_migration_receipt(operation_id)
-            .map_err(|_| ())?
-            .ok_or(())?;
-        if current.current_phase() != OnlineMigrationPhaseV1::Proposed
-            || current.proposal_attempt() != Some(attempt)
-        {
-            return Err(());
-        }
-        let _ = RedbOnlineMigrationController::activate_cutover(maintenance, operation_id)
-            .map_err(|_| ())?;
     }
-    #[cfg(feature = "test-fixtures")]
-    crate::online_cutover_probe::observe(
-        crate::online_cutover_probe::OnlineCutoverTestPoint::ActivatingDurable,
-        None,
-    );
+}
+
+/// Commits `C` on the stage of an `Activating` attempt (`ADR-0380` decision
+/// 10), once the predecessor's graph has stopped.
+///
+/// The stage is not gracefully closed after `C`. Its clean close commits a
+/// `CleanClose` transaction after `C` on the stage, so a process killed
+/// before the rename restarts with a stage at neither `P` nor `C`, which
+/// `online_source_stage_standing` refuses and start-up cannot resolve. The
+/// successor's start-up activation records its own lifecycle after `C`.
+pub(crate) fn commit_activated_cutover_on_stage(
+    maintenance_storage: &SharedMaintenanceStorage,
+    activating: ActivatingOnlineCutover,
+) -> Result<(), ()> {
+    let ActivatingOnlineCutover {
+        operation_id,
+        stage,
+        required_projections,
+    } = activating;
     {
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
@@ -217,7 +261,7 @@ pub(crate) fn activate_held_cutover(
         crate::online_cutover_probe::OnlineCutoverTestPoint::CutoverCommittedBeforeRename,
         None,
     );
-    Ok(ActivationDecision::Activated)
+    Ok(())
 }
 
 /// Renames the stage holding `C` over the database while the receipt is

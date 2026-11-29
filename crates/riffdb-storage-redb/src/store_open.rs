@@ -697,6 +697,7 @@ impl RedbStore {
                 extent_profile,
                 mutation_gate: ExclusiveGate::default(),
                 write_fenced: AtomicBool::new(open_mode.is_private_validation()),
+                cutover_sealed: AtomicBool::new(false),
                 engine_repaired_at_open: repair_observed.load(Ordering::Acquire)
                     | initialize_marker_witness.is_some()
                     | (!refuse_repair && take_engine_repaired_by_prior_open(path)),

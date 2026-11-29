@@ -1710,6 +1710,16 @@ impl RunningProductionGraph {
     /// (`ADR-0380` decision 4): the saga worker, the outbox worker, the
     /// retention lane, columnar control and registration maintenance. Each
     /// held writer keeps its state and resumes where it stopped.
+    /// The coordinator's cutover backstop (`ADR-0380` decision 5), while
+    /// the coordinator runs.
+    pub(crate) fn coordinator_cutover_seal(
+        &self,
+    ) -> Option<riffdb_commit::CoordinatorCutoverSealHandle> {
+        self.coordinator
+            .as_ref()
+            .map(RunningCommandCoordinator::cutover_seal_handle)
+    }
+
     pub(crate) fn writer_holds(&self) -> crate::writer_hold::GenerationWriterHolds {
         let mut holds = vec![
             self.saga_worker.writer_hold(),

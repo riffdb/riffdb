@@ -1047,6 +1047,11 @@ impl CommandExecutionError {
         Self::without_detail(CommandExecutionErrorKind::StorageUnavailable)
     }
 
+    /// A proven-not-committed, retryable refusal (`ADR-0380` decision 5).
+    pub(super) const fn storage_unavailable() -> Self {
+        Self::without_detail(CommandExecutionErrorKind::StorageUnavailable)
+    }
+
     pub(super) fn from_read_only(error: ReadOnlyExecutionCoreError) -> Self {
         let kind = match error.kind() {
             ReadOnlyExecutionCoreErrorKind::Cancelled => CommandExecutionErrorKind::Cancelled,

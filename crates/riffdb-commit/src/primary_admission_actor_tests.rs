@@ -418,3 +418,69 @@ fn a_fenced_primary_with_open_control_admission_still_audits_its_denials() {
     drop(held_command);
     running.shutdown().unwrap();
 }
+
+// req: MIG-022
+#[test]
+fn a_sealed_coordinator_refuses_authoritative_units_retryably_and_admits_them_after_unseal() {
+    let probe = Probe::new();
+    let running = RunningCommandCoordinator::start_audit_only(
+        capacity(3),
+        RecordingRepository::appending(probe.clone()),
+        TestClock::fixed(fixed_timestamp()),
+    )
+    .unwrap();
+    let audit = running.administration_audit_executor();
+    let control = running.control_plane_executor();
+    let seal = running.cutover_seal_handle();
+    seal.seal();
+    assert!(seal.is_sealed());
+    let refused = block_on(
+        block_on(audit.reserve_capacity())
+            .unwrap()
+            .submit(input(0xc1))
+            .unwrap()
+            .completion(),
+    );
+    assert!(
+        matches!(
+            &refused,
+            Err(AdministrationAuditExecutionError::Storage(error))
+                if error.kind() == StorageErrorKind::Unavailable
+        ),
+        "a sealed coordinator refuses the audit retryably"
+    );
+    assert_eq!(
+        probe.calls.load(Ordering::Acquire),
+        0,
+        "nothing reached storage"
+    );
+    let maintenance = block_on(
+        block_on(control.reserve_capacity())
+            .unwrap()
+            .submit_replication_maintenance()
+            .unwrap()
+            .completion(),
+    );
+    assert!(matches!(
+        maintenance
+            .as_ref()
+            .map_err(ControlPlaneExecutionError::kind),
+        Err(crate::ControlPlaneExecutionErrorKind::StorageUnavailable)
+    ));
+    // The backstop is request-scoped: it neither fences nor stops anything.
+    assert_eq!(
+        control.lifecycle_state(),
+        CoordinatorLifecycleState::Accepting
+    );
+    seal.unseal();
+    block_on(
+        block_on(audit.reserve_capacity())
+            .unwrap()
+            .submit(input(0xc2))
+            .unwrap()
+            .completion(),
+    )
+    .unwrap();
+    assert_eq!(probe.calls.load(Ordering::Acquire), 1);
+    running.shutdown().unwrap();
+}

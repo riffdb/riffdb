@@ -86,7 +86,7 @@ impl Barrier {
     }
     pub(super) fn acquire(shared: Arc<SharedRedb>) -> Result<Self, StorageError> {
         let lease = shared.mutation_gate.acquire()?;
-        if shared.write_fenced.load(Ordering::Acquire) {
+        if shared.write_fenced.load(Ordering::Acquire) || shared.cutover_sealed() {
             return Err(storage_error(StorageErrorKind::Unavailable));
         }
         // No drain or write may follow final CLEAN, even through a retained handle.

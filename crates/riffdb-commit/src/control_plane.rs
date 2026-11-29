@@ -849,6 +849,11 @@ impl ControlPlaneExecutionError {
         Self::without_detail(ControlPlaneExecutionErrorKind::StorageUnavailable)
     }
 
+    /// A proven-not-committed, retryable refusal (`ADR-0380` decision 5).
+    pub(crate) const fn storage_unavailable() -> Self {
+        Self::without_detail(ControlPlaneExecutionErrorKind::StorageUnavailable)
+    }
+
     const fn without_detail(kind: ControlPlaneExecutionErrorKind) -> Self {
         Self {
             kind,

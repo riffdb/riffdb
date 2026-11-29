@@ -4,9 +4,9 @@
 use super::*;
 use crate::cutover_hold_gate::CutoverHoldRoute;
 use crate::online_cutover_proposal::{
-    ActivationDecision, CutoverProposalSignal, CutoverWithdrawalCause, activate_held_cutover,
-    complete_on_successor, proposal_retry_delay, publish_activated_cutover,
-    withdraw_proposed_cutover,
+    ActivatingOnlineCutover, ActivationDecision, CutoverProposalSignal, CutoverWithdrawalCause,
+    activate_held_cutover, commit_activated_cutover_on_stage, complete_on_successor,
+    proposal_retry_delay, publish_activated_cutover, withdraw_proposed_cutover,
 };
 use crate::online_migration_driver::{
     CUTOVER_CONVERGENCE_BUDGET, MAX_DEFERRED_CUTOVER_ATTEMPTS, OnlineCutoverStageOutcome,
@@ -14,15 +14,15 @@ use crate::online_migration_driver::{
     propose_online_stage_under_cutover_hold,
 };
 
-/// What the swap does once the final phase has run on the predecessor.
+/// How an attempt ended.
 #[derive(Clone, Copy)]
 enum CutoverSwap {
     /// `C` is committed on the stage under a durable `Activating` receipt:
     /// rename, open the successor, complete there.
     Activated,
-    /// The attempt was withdrawn on the predecessor, which reopens.
+    /// The attempt was withdrawn on the live predecessor.
     Withdrawn(CutoverWithdrawalCause),
-    /// The final phase ended before a proposal; the predecessor reopens.
+    /// The final phase ended without an activation on the live predecessor.
     KeepV1(KeepV1Reason),
 }
 
@@ -40,23 +40,27 @@ enum KeepV1Reason {
 
 /// What the proposal came to while the predecessor was still serving.
 enum Settled {
-    /// `Held(C)`: the attempt goes on to the swap.
-    Activate(Box<crate::online_cutover_proposal::ProposedOnlineCutover>),
-    /// The attempt ended on the live predecessor: no proposal was made, or
-    /// an operator's pause or abort withdrew it (`ADR-0380` decisions 12
-    /// and 16). Nothing closed, so nothing reopens.
+    /// `Held(C)` and durably `Activating`, with the store and coordinator
+    /// backstops set: the swap goes on.
+    Activating(Box<ActivatingOnlineCutover>),
+    /// The attempt ended on the live predecessor: no proposal was made, an
+    /// operator's pause or abort withdrew it, or the predecessor moved past
+    /// `P` (`ADR-0380` decisions 1, 12 and 16). Nothing closed, so nothing
+    /// reopens.
     Ended(CutoverSwap),
 }
 
 /// Settles the proposal on the live predecessor. Under local
 /// acknowledgement, or without replication, `Held(C)` is immediate (decision
-/// 13), so the attempt goes on to the swap unless an operator's pause or
-/// abort reached it first; that withdrawal commits on the predecessor, which
-/// keeps serving.
+/// 13); the attempt is then activated in the critical section of
+/// [`activate_held_cutover`], unless an operator's pause or abort reached it
+/// first or the predecessor committed past `P`. Either of those is a
+/// withdrawal committed on the predecessor, which keeps serving.
 async fn settle_on_live_predecessor(
     maintenance: &MaintenanceController,
     predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
-    signal: &CutoverProposalSignal,
+    signal: &Arc<CutoverProposalSignal>,
+    coordinator_seal: Option<riffdb_commit::CoordinatorCutoverSealHandle>,
     stage_outcome: OnlineCutoverStageOutcome,
 ) -> Result<Settled, ()> {
     let proposed = match stage_outcome {
@@ -71,10 +75,36 @@ async fn settle_on_live_predecessor(
             return Ok(Settled::Ended(CutoverSwap::KeepV1(KeepV1Reason::Terminal)));
         }
     };
-    let Some(cause) = signal.requested() else {
-        return Ok(Settled::Activate(proposed));
+    let operation_id = proposed.operation_id;
+    let coordinator_seal = coordinator_seal.ok_or(())?;
+    let storage = maintenance.storage();
+    let ports = predecessor_ports.clone();
+    let activation_signal = Arc::clone(signal);
+    let decision = tokio::task::spawn_blocking(move || {
+        activate_held_cutover(&storage, &activation_signal, &ports, *proposed, || {
+            coordinator_seal.seal();
+        })
+    })
+    .await
+    .map_err(|_| ())??;
+    let cause = match decision {
+        ActivationDecision::Activating(activating) => {
+            return Ok(Settled::Activating(activating));
+        }
+        ActivationDecision::Withdraw(cause) => cause,
+        ActivationDecision::Ended => {
+            let cause = CutoverWithdrawalCause::Superseded;
+            return Ok(Settled::Ended(
+                match withdraw(maintenance, predecessor_ports, operation_id, cause).await {
+                    Ok(()) => CutoverSwap::Withdrawn(cause),
+                    // Nothing activated, and nothing past the fence may
+                    // commit: end the attempt where it stands.
+                    Err(()) => CutoverSwap::KeepV1(KeepV1Reason::Fenced),
+                },
+            ));
+        }
     };
-    withdraw(maintenance, predecessor_ports, proposed.operation_id, cause).await?;
+    withdraw(maintenance, predecessor_ports, operation_id, cause).await?;
     Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)))
 }
 
@@ -91,43 +121,6 @@ async fn withdraw(
     .await
     .map_err(|_| ())??;
     Ok(())
-}
-
-/// Activates the held attempt on the stopped predecessor (`ADR-0380`
-/// decision 10). A pause or abort that arrived after the settlement, or a
-/// transaction the predecessor committed past `P`, withdraws it instead; the
-/// predecessor then reopens.
-async fn activate_on_quiesced_predecessor(
-    maintenance: &MaintenanceController,
-    predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
-    signal: Arc<CutoverProposalSignal>,
-    proposed: Box<crate::online_cutover_proposal::ProposedOnlineCutover>,
-) -> Result<CutoverSwap, ()> {
-    let operation_id = proposed.operation_id;
-    let storage = maintenance.storage();
-    let ports = predecessor_ports.clone();
-    let decision = tokio::task::spawn_blocking(move || {
-        activate_held_cutover(&storage, &signal, &ports, *proposed)
-    })
-    .await
-    .map_err(|_| ())??;
-    let cause = match decision {
-        ActivationDecision::Activated => return Ok(CutoverSwap::Activated),
-        ActivationDecision::Withdraw(cause) => cause,
-        ActivationDecision::Ended => {
-            let cause = CutoverWithdrawalCause::Superseded;
-            return Ok(
-                match withdraw(maintenance, predecessor_ports, operation_id, cause).await {
-                    Ok(()) => CutoverSwap::Withdrawn(cause),
-                    // Nothing activated, and nothing past the fence may
-                    // commit: end the attempt where it stands.
-                    Err(()) => CutoverSwap::KeepV1(KeepV1Reason::Fenced),
-                },
-            );
-        }
-    };
-    withdraw(maintenance, predecessor_ports, operation_id, cause).await?;
-    Ok(CutoverSwap::Withdrawn(cause))
 }
 
 /// The retry delay before the next proposal after a withdrawn attempt.
@@ -390,17 +383,20 @@ pub(crate) async fn execute_single_db_online_cutover(
     };
 
     // 3. Settle on the live predecessor: an attempt that ends before the swap
-    // (no proposal, or a withdrawal) resumes the writers and releases the
-    // parked callers onto the predecessor, which never closed.
-    let proposed = match settle_on_live_predecessor(
+    // (no proposal, a withdrawal, or a predecessor past P) resumes the
+    // writers and releases the parked callers onto the predecessor, which
+    // never closed. A held attempt is durably `Activating` with the store and
+    // coordinator backstops set.
+    let activating = match settle_on_live_predecessor(
         maintenance,
         graph.shared_read_ports(),
         &signal,
+        graph.coordinator_cutover_seal(),
         stage_outcome,
     )
     .await
     {
-        Ok(Settled::Activate(proposed)) => proposed,
+        Ok(Settled::Activating(activating)) => activating,
         Ok(Settled::Ended(swap)) => {
             maintenance.end_cutover_proposal(operation_id);
             finish_swap(maintenance, graph.shared_read_ports(), operation_id, swap).await?;
@@ -445,9 +441,9 @@ pub(crate) async fn execute_single_db_online_cutover(
         }
     };
 
-    // 4. Held(C) (immediate under local acknowledgement or without
-    // replication, decision 13): close reads for the swap, stop the graph's
-    // writers, check that the predecessor is still at P, and activate.
+    // 4. `Activating` is durable and nothing more can commit on the
+    // predecessor (decision 10): close reads for the swap, stop the graph and
+    // commit C on the stage.
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
     let _ = cutover_route.clear_active_for_swap();
@@ -458,27 +454,17 @@ pub(crate) async fn execute_single_db_online_cutover(
             .fail_hold(riffdb_errors::PublicError::storage_unavailable());
         return Err(DaemonError::GraphShutdown(err));
     }
-    let swap = match activate_on_quiesced_predecessor(
-        maintenance,
-        graph.shared_read_ports(),
-        signal,
-        proposed,
-    )
-    .await
-    {
-        Ok(swap) => swap,
-        Err(()) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
-            return Err(DaemonError::MaintenanceDriver);
-        }
-    };
-    if !matches!(swap, CutoverSwap::Activated) {
-        maintenance.end_cutover_proposal(operation_id);
+    if commit_on_stage(maintenance, activating).await.is_err() {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        return Err(DaemonError::MaintenanceDriver);
     }
 
-    // 5. Finish closing v1 storage handle so redb file lock is released cleanly.
+    // 5. Close the predecessor so its redb file lock is released. Its writers
+    // have stopped; the store flag is cleared so the close can record its
+    // clean close after P, which the rename discards.
+    graph.shared_read_ports().release_cutover_seal();
     if let Err(err) = graph.shutdown_for_maintenance(recovery).await {
         cutover_route
             .gate()
@@ -486,8 +472,7 @@ pub(crate) async fn execute_single_db_online_cutover(
         return Err(DaemonError::GraphShutdown(err));
     }
 
-    // 6. Rename (when activated) and open the target generation: the
-    // successor, or the preserved predecessor.
+    // 6. Rename and open the successor.
     let gen_inputs = match GenerationInputs::load(config) {
         Ok(inputs) => inputs,
         Err(err) => {
@@ -501,12 +486,9 @@ pub(crate) async fn execute_single_db_online_cutover(
     let storage_for_pub = maintenance.storage();
     let startup_inputs = gen_inputs.startup_inputs.clone();
     let db_ids = gen_inputs.identifiers.database_ids();
-    let activated = matches!(swap, CutoverSwap::Activated);
     let open_res = tokio::task::spawn_blocking(move || {
-        if activated {
-            publish_activated_cutover(&storage_for_pub, operation_id)
-                .map_err(|()| DaemonError::MaintenanceDriver)?;
-        }
+        publish_activated_cutover(&storage_for_pub, operation_id)
+            .map_err(|()| DaemonError::MaintenanceDriver)?;
         let startup = open_redb_startup_with_extent_profile(
             db_config.database_path(),
             startup_inputs,
@@ -584,7 +566,7 @@ pub(crate) async fn execute_single_db_online_cutover(
         maintenance,
         next_graph.shared_read_ports(),
         operation_id,
-        swap,
+        CutoverSwap::Activated,
     )
     .await
     {
@@ -594,43 +576,20 @@ pub(crate) async fn execute_single_db_online_cutover(
         return Err(err);
     }
 
-    // 7. Install routes (the successor, or the preserved predecessor) and
-    // release the parked callers.
+    // 7. Install the successor's routes and release the parked callers.
     cutover_route.install_and_release(next_graph.active_generation_routes());
+    Ok((next_graph, next_routing, None))
+}
 
-    match swap {
-        CutoverSwap::KeepV1(KeepV1Reason::Deferred) => {
-            #[cfg(feature = "test-fixtures")]
-            crate::online_cutover_probe::observe(
-                crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
-                Some(cutover_route.gate()),
-            );
-            let worker = spawn_online_migration_with_attempts(
-                config,
-                &next_graph,
-                maintenance,
-                operation_id,
-                deferred_attempts.saturating_add(1),
-            )?;
-            Ok((next_graph, next_routing, Some(worker)))
-        }
-        CutoverSwap::Withdrawn(cause) if cause.retries() => {
-            let worker = spawn_online_migration_after_delay(
-                config,
-                &next_graph,
-                maintenance,
-                operation_id,
-                0,
-                withdrawn_retry_delay(maintenance, operation_id),
-            )?;
-            Ok((next_graph, next_routing, Some(worker)))
-        }
-        CutoverSwap::Activated
-        | CutoverSwap::Withdrawn(_)
-        | CutoverSwap::KeepV1(
-            KeepV1Reason::Paused | KeepV1Reason::Terminal | KeepV1Reason::Fenced,
-        ) => Ok((next_graph, next_routing, None)),
-    }
+/// Commits `C` on the stage once the predecessor's graph has stopped.
+async fn commit_on_stage(
+    maintenance: &MaintenanceController,
+    activating: Box<ActivatingOnlineCutover>,
+) -> Result<(), ()> {
+    let storage = maintenance.storage();
+    tokio::task::spawn_blocking(move || commit_activated_cutover_on_stage(&storage, *activating))
+        .await
+        .map_err(|_| ())?
 }
 
 /// Spawns a non-blocking background online migration worker for one database in
@@ -841,11 +800,12 @@ pub(crate) async fn execute_multi_db_online_cutover(
             &maintenance,
             predecessor_ports.clone(),
             &signal,
+            live_graph.coordinator_cutover_seal(),
             stage_outcome,
         )
         .await
         {
-            Ok(Settled::Activate(proposed)) => Ok((signal, proposed)),
+            Ok(Settled::Activating(activating)) => Ok(activating),
             Ok(Settled::Ended(swap)) => {
                 maintenance.end_cutover_proposal(operation_id);
                 finish_swap(&maintenance, predecessor_ports.clone(), operation_id, swap).await?;
@@ -862,8 +822,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
     } else {
         Err(None)
     };
-    let (signal, proposed) = match settled {
-        Ok(held) => held,
+    let activating = match settled {
+        Ok(activating) => activating,
         // The attempt ended before the swap: the predecessor never closed, so
         // the writers resume and the parked callers go on to it.
         Err(swap) => {
@@ -896,8 +856,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
         }
     };
 
-    // Held(C): close reads for the swap, stop the predecessor's writers,
-    // check that it is still at P, and activate.
+    // `Held(C)` and durably `Activating`, with nothing more able to commit on
+    // the predecessor (decision 10): close reads for the swap, stop the
+    // predecessor's graph and commit C on the stage.
     cutover_route.gate().begin_hold();
     cutover_route.gate().wait_for_in_flight_drain().await;
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
@@ -935,34 +896,21 @@ pub(crate) async fn execute_multi_db_online_cutover(
         return Err(DaemonError::GraphShutdown(err));
     }
     let commit_profile = config.redb_commit_profile();
-    let swap = match activate_on_quiesced_predecessor(
-        &maintenance,
-        old_graph.shared_read_ports(),
-        signal,
-        proposed,
-    )
-    .await
-    {
-        Ok(swap) => swap,
-        Err(()) => {
-            cutover_route
-                .gate()
-                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
-            return Err(DaemonError::MaintenanceDriver);
-        }
-    };
-    if !matches!(swap, CutoverSwap::Activated) {
-        maintenance.end_cutover_proposal(operation_id);
+    if commit_on_stage(&maintenance, activating).await.is_err() {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        return Err(DaemonError::MaintenanceDriver);
     }
-
+    // The predecessor's writers have stopped: clear the store flag so its
+    // close can record the clean close the rename discards.
+    old_graph.shared_read_ports().release_cutover_seal();
     if let Err(err) = old_graph.shutdown_for_maintenance(recovery).await {
         cutover_route
             .gate()
             .fail_hold(riffdb_errors::PublicError::storage_unavailable());
         return Err(DaemonError::GraphShutdown(err));
     }
-    let activated = matches!(swap, CutoverSwap::Activated);
-
     let gen_inputs = match GenerationInputs::load(config) {
         Ok(inputs) => inputs,
         Err(err) => {
@@ -977,10 +925,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
     let startup_inputs = gen_inputs.startup_inputs.clone();
     let db_ids = gen_inputs.identifiers.database_ids();
     let open_res = tokio::task::spawn_blocking(move || {
-        if activated {
-            publish_activated_cutover(&storage_for_pub, operation_id)
-                .map_err(|()| DaemonError::MaintenanceDriver)?;
-        }
+        publish_activated_cutover(&storage_for_pub, operation_id)
+            .map_err(|()| DaemonError::MaintenanceDriver)?;
         let startup = open_redb_startup_with_extent_profile(
             db_config.database_path(),
             startup_inputs,
@@ -1049,7 +995,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         &maintenance,
         next_graph.shared_read_ports(),
         operation_id,
-        swap,
+        CutoverSwap::Activated,
     )
     .await
     {
@@ -1069,30 +1015,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
     }
 
-    match swap {
-        CutoverSwap::KeepV1(KeepV1Reason::Deferred) => {
-            #[cfg(feature = "test-fixtures")]
-            crate::online_cutover_probe::observe(
-                crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
-                Some(cutover_route.gate()),
-            );
-            Ok(Some((
-                operation_id,
-                deferred_attempts.saturating_add(1),
-                std::time::Duration::ZERO,
-            )))
-        }
-        CutoverSwap::Withdrawn(cause) if cause.retries() => Ok(Some((
-            operation_id,
-            0,
-            withdrawn_retry_delay(&maintenance, operation_id),
-        ))),
-        CutoverSwap::Activated
-        | CutoverSwap::Withdrawn(_)
-        | CutoverSwap::KeepV1(
-            KeepV1Reason::Paused | KeepV1Reason::Terminal | KeepV1Reason::Fenced,
-        ) => Ok(None),
-    }
+    Ok(None)
 }
 
 fn restore_multi_db_routes(

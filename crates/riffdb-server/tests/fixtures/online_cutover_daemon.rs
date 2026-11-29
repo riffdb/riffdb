@@ -112,6 +112,7 @@ fn main() -> std::process::ExitCode {
                 // `RIFFDB_CUTOVER_PARK_AT` names parks until released or
                 // until the test kills the process there.
                 Point::ProposalDurable
+                | Point::SealedBeforeActivating
                 | Point::ActivatingDurable
                 | Point::CutoverCommittedBeforeRename
                 | Point::RenamedBeforeSuccessorOpen

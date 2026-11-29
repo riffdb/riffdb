@@ -61,6 +61,16 @@ use crate::store::{RedbOperationalPorts, SharedRedb};
 #[derive(Clone)]
 pub struct RedbSharedPorts(Arc<SharedRedb>);
 
+/// What [`RedbSharedPorts::seal_for_held_cutover`] found under the
+/// sole-writer lease.
+#[derive(Debug)]
+pub enum CutoverSealOutcome<T> {
+    /// The tail was `P`: the store flag is set and the critical section ran.
+    Sealed(T),
+    /// The store committed past `P`, or is write-fenced: nothing was set.
+    TailMoved,
+}
+
 impl RedbSharedPorts {
     /// Checks whether the shared saga schedule contains claimable work.
     pub fn has_claimable_saga(&self) -> Result<bool, StorageError> {
@@ -631,6 +641,62 @@ impl RedbSharedPorts {
         crate::changelog_v3_roots::read_checkpoint_roots(&root)?
             .map(riffdb_storage_api::ChangelogHistoryStateV3::tail)
             .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData, None))
+    }
+
+    /// The `Activating` critical section of a held contract cutover
+    /// (`ADR-0380` decisions 1, 5 and 10).
+    ///
+    /// Under the store's sole-writer lease, which every authoritative commit
+    /// of this store takes, the coordinator's included, it publishes and
+    /// checkpoints every submitted frame, reads the durable tail and compares
+    /// it with `expected` (`P`). Only when they are equal does it set the
+    /// reversible store flag that refuses every later authoritative write
+    /// site and run `under_seal` (which sets the coordinator backstop and
+    /// writes `Activating`) before the lease is released. So no transaction
+    /// can land between the check and the durable `Activating` phase, and
+    /// none can land after it. A write-fenced store, or one past `P`, is
+    /// reported as [`CutoverSealOutcome::TailMoved`] with nothing set.
+    ///
+    /// The flag stays set when `under_seal` fails: `Activating` may already
+    /// be durable, so the store fails closed.
+    pub fn seal_for_held_cutover<T, E>(
+        &self,
+        expected: riffdb_storage_api::ChangelogHistoryPointV3,
+        under_seal: impl FnOnce() -> Result<T, E>,
+    ) -> Result<CutoverSealOutcome<Result<T, E>>, StorageError> {
+        let _lease = self.0.mutation_gate.acquire()?;
+        if self
+            .0
+            .write_fenced
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(CutoverSealOutcome::TailMoved);
+        }
+        self.0.publish_pending_journal_prefix()?;
+        self.0.checkpoint_published_journal_suffix_for_barrier()?;
+        if self.changelog_history_tail_v3()? != expected {
+            return Ok(CutoverSealOutcome::TailMoved);
+        }
+        self.0
+            .cutover_sealed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(CutoverSealOutcome::Sealed(under_seal()))
+    }
+
+    /// Whether the `Activating` store flag is set (`ADR-0380` decision 5).
+    #[must_use]
+    pub fn is_cutover_sealed(&self) -> bool {
+        self.0.cutover_sealed()
+    }
+
+    /// Clears the `Activating` store flag. The swap calls it only once every
+    /// writer of this predecessor has stopped, so that closing the store can
+    /// record its clean close, which the rename then discards (`ADR-0380`
+    /// decision 10).
+    pub fn release_cutover_seal(&self) {
+        self.0
+            .cutover_sealed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Commits the withdrawal of cutover attempt `attempt` (`ADR-0380`

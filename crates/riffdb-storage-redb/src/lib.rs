@@ -519,7 +519,7 @@ pub use retention::{
     ONLINE_RETENTION_STEP_SEQUENCES, OnlineRetentionHold, OnlineRetentionPhases,
     OnlineRetentionStep, RedbOfflineRetention, RedbOnlineRetentionLane, RetentionStatusV1,
 };
-pub use shared_ports::RedbSharedPorts;
+pub use shared_ports::{CutoverSealOutcome, RedbSharedPorts};
 pub use startup::{
     BackgroundScrubHistoricalPage, BackgroundScrubPage, OfflineIntegrityScrubReceiptV1,
     RedbBackgroundScrubSession, RedbCompletionAuthority, RedbHistoricalEvidenceEnd,

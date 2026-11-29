@@ -670,3 +670,92 @@ async fn a_fence_committed_while_proposed_ends_the_attempt_instead_of_activating
     assert_eq!(receipt.last_withdrawal(), None);
     assert!(parked.stage_exists(), "the unpublished stage is kept");
 }
+
+// A primary fence that reaches the coordinator once the activation critical
+// section has checked the tail at `P` is refused retryably, before storage:
+// the coordinator backstop is set in the same critical section as the store
+// flag and the durable `Activating` phase, so the fence can neither commit
+// past `P` and be discarded by the rename nor be lost. The swap completes,
+// and the fence retried afterwards commits on the successor.
+// req: MIG-022, MIG-023, CQA-007
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fence_racing_activating_is_refused_retryably_and_completes_on_the_successor() {
+    const ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
+    let mut parked = ParkedProposal::start_fenceable(
+        "proposal-fence-activating",
+        0xa4,
+        &[ParkAt::Edge("SealedBeforeActivating")],
+    )
+    .await;
+    let (fence_meta, target, registration_generation) =
+        parked.fence.clone().expect("fenceable start");
+    let fence_request = || v1::FenceReplicationPrimaryRequest {
+        request_id: next_request_id(),
+        operation_id: next_request_id(),
+        target: Some(target.clone()),
+        registration_generation,
+    };
+    // The gate still admits controls here: the fence reaches the sealed
+    // coordinator while the critical section holds the writer lease.
+    let mut racing = {
+        let mut client = parked.client.clone();
+        let meta = fence_meta.clone();
+        let request = fence_request();
+        tokio::spawn(async move { client.fence_replication_primary(request, &meta).await })
+    };
+    let first = tokio::time::timeout(ANSWER, &mut racing).await;
+    release_barrier_file(
+        &parked.barrier_dir,
+        &ParkAt::Edge("SealedBeforeActivating").release(),
+    );
+    let (answered_while_sealed, racing) = match first {
+        Ok(joined) => (true, joined.expect("the racing fence task")),
+        Err(_) => (false, racing.await.expect("the racing fence task")),
+    };
+    assert!(
+        answered_while_sealed,
+        "the fence waited for the writer lease instead of being refused by the backstop"
+    );
+    match racing {
+        Err(error) => assert_eq!(
+            error.public_error().map(riffdb_errors::PublicError::kind),
+            Some(riffdb_errors::PublicErrorKind::StorageUnavailable),
+            "the racing fence is refused retryably: {error:?}"
+        ),
+        Ok(response) => panic!(
+            "a fence admitted past the tail check committed on the predecessor, \
+             and the rename discards it: {response:?}"
+        ),
+    }
+
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, parked.operation_id)
+            .await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    assert!(
+        parked
+            .barrier_dir
+            .join("reached.ActivatingDurable")
+            .exists(),
+        "the swap went on after the refusal"
+    );
+    parked.assert_successor_serves().await;
+    let retried = tokio::time::timeout(
+        ANSWER,
+        parked
+            .client
+            .fence_replication_primary(fence_request(), &fence_meta),
+    )
+    .await
+    .expect("the retried fence is answered")
+    .expect("the retried fence commits on the successor");
+    assert!(matches!(
+        retried.result,
+        Some(v1::fence_replication_primary_response::Result::Receipt(_))
+    ));
+    parked.stop();
+    let receipt = parked.receipt();
+    assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::Complete);
+    assert_eq!(receipt.proposal_attempts(), 1);
+}

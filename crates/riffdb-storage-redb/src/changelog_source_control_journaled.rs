@@ -335,6 +335,12 @@ impl ReplicationSourceControl {
         let Some(lease) = self.shared.mutation_gate.acquire_source()? else {
             return self.journaled_yield(AdmissionYield::BusyWriter);
         };
+        // `ADR-0380` decision 5: a cut that meets an `Activating` cutover
+        // yields like a busy writer, so the lane is never stopped by it.
+        if self.shared.cutover_sealed() {
+            drop(lease);
+            return self.journaled_yield(AdmissionYield::BusyWriter);
+        }
         let source = match capture(&self.shared)? {
             AdmissionAttempt::Admitted(source) => source,
             AdmissionAttempt::Yielded(reason) => return self.journaled_yield(reason),
