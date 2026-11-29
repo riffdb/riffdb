@@ -1167,3 +1167,138 @@ async fn a_continued_primary_writes_after_a_leadership_blip_without_reattaching_
         );
     }
 }
+
+/// A retained receipt: its sequence, attribution and, for an epoch step,
+/// (from-epoch, to-epoch).
+type RetainedReceipt = (
+    u64,
+    riffdb_storage_api::ChangelogAttributionV3,
+    Option<(u64, u64)>,
+);
+
+/// Every receipt retained in the stopped store at `path`, in order.
+fn retained_receipts(path: &std::path::Path) -> Vec<RetainedReceipt> {
+    use riffdb_storage_api::{ChangelogAttributionV3, OwnedSnapshotReader as _};
+    let ports = open_primary(path);
+    let pin = ports
+        .open_owned_snapshot()
+        .unwrap()
+        .pin_derived_source_v3()
+        .unwrap();
+    let start = pin.at(pin.history().minimum_resume()).unwrap();
+    let mut receipts = pin.receipts_after(&start).unwrap();
+    let mut retained = Vec::new();
+    while let Some(receipt) = receipts.next_receipt().unwrap() {
+        let step = (receipt.attribution() == ChangelogAttributionV3::EpochStep).then(|| {
+            let step = riffdb_storage_redb::archive_epoch_step_of_receipt_v1(&receipt).unwrap();
+            (step.from_epoch().get(), step.to_epoch().get())
+        });
+        retained.push((
+            receipt.binding().sequence.get(),
+            receipt.attribution(),
+            step,
+        ));
+    }
+    retained
+}
+
+/// ADR-0403 decisions 3 and 5 over real daemons: the primary hands
+/// leadership away and back, applies its own `Continue` designation, and is
+/// killed (an abort) before it writes the step. It restarts over the same
+/// store and environment, steps once, and releases a new write. Every
+/// retained step leaves the previous boundary's epoch for a higher one, no
+/// to-epoch repeats, and the store's lineage is the last step's epoch.
+// req: CPC-027
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_primary_killed_between_designation_and_step_steps_once_on_restart() {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(49, false).await;
+    let transfer = voters.fixture.root().join("transfer");
+    let transfer_path = transfer.to_str().unwrap().to_owned();
+    let abort = voters.fixture.root().join("step-abort");
+    let abort_path = abort.to_str().unwrap().to_owned();
+    let seed = [
+        ("RIFFDB_TEST_TRANSFER", transfer_path.as_str()),
+        ("RIFFDB_TEST_STEP_ABORT", abort_path.as_str()),
+    ];
+    voters.form_with(&seed, &[], deadline).await;
+    let before = released_on(&voters, 1, 0x7a, deadline).await;
+    assert!(!before.replayed);
+    // Armed only now: the seed's first designation has already stepped.
+    std::fs::write(&abort, b"").unwrap();
+    std::fs::write(&transfer, b"2").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\ttransferred\t2"),
+        deadline,
+    );
+    expect_line(
+        voters.node(1),
+        "riffdbd-test-abort-v1\tepoch-step-before",
+        deadline,
+    );
+    let exit = voters.nodes[0]
+        .take()
+        .unwrap()
+        .wait_for_exit(GROUP_TIMEOUT)
+        .unwrap();
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(exit.status.signal(), Some(6), "the exit is the abort");
+    }
+    assert!(!abort.exists(), "the crash point fires once");
+    std::fs::remove_file(&transfer).unwrap();
+    voters.start(1, &seed);
+    expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    let after = released_on(&voters, 1, 0x7b, deadline).await;
+    assert!(!after.replayed, "a new write after the restart");
+    assert!(after.commit_sequence > before.commit_sequence);
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    let path = voters.fixture.database(name(1));
+    let receipts = retained_receipts(&path);
+    let steps = receipts
+        .iter()
+        .filter_map(|(sequence, _, step)| step.map(|(from, to)| (*sequence, from, to)))
+        .collect::<Vec<_>>();
+    // ADR-0408 decision 7: the restarted designee wrote its step before any
+    // other receipt, so the receipt before the last step is not a lifecycle
+    // receipt written at the old epoch after its vote moved. (The formation
+    // step may follow the first start's activation, written before any vote.)
+    let last = receipts
+        .iter()
+        .rposition(|(_, _, step)| step.is_some())
+        .expect("a retained step");
+    assert!(
+        last > 0
+            && !matches!(
+                receipts[last - 1].1,
+                riffdb_storage_api::ChangelogAttributionV3::DirtyActivation
+                    | riffdb_storage_api::ChangelogAttributionV3::CleanClose
+            ),
+        "a lifecycle receipt at the old epoch precedes the restart's step: {receipts:?}"
+    );
+    let lineage = open_primary(&path)
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    assert_eq!(
+        lineage.history_incarnation(),
+        voters.lineage.history_incarnation(),
+        "Continue keeps the incarnation"
+    );
+    assert!(
+        steps.len() >= 2,
+        "the formation step and one after the restart: {steps:?}"
+    );
+    for pair in steps.windows(2) {
+        assert_eq!(pair[1].1, pair[0].2, "each step leaves the previous epoch");
+        assert!(pair[1].2 > pair[0].2, "no to-epoch repeats: {steps:?}");
+    }
+    assert_eq!(
+        steps.last().unwrap().2,
+        lineage.leadership_epoch().get(),
+        "the lineage is the last step's epoch"
+    );
+}

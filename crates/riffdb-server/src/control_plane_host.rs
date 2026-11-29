@@ -574,6 +574,13 @@ pub(crate) fn open_store(
     // starts (decision 6a, CPC-006); the plane publishes later votes.
     ControlPlane::publish_persisted_vote(&store, &vote)
         .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+    // From here the store writes no lifecycle receipt below the vote's
+    // epoch, so a restart after the vote moved writes nothing at the old
+    // epoch before its step (ADR-0408 decision 7).
+    let lifecycle_vote = Arc::clone(&vote);
+    riffdb_storage_redb::install_lifecycle_vote_epoch_source(Arc::new(move || {
+        lifecycle_vote.epoch()
+    }));
     // The join step: checked against this node's configuration, replacing
     // any stored one, and a no-op once a membership recording the node is
     // applied.
@@ -827,6 +834,9 @@ impl riffdb_replication::ControlDesignee for StoreDesignee {
                     &designation.reports_digest,
                 ),
             };
+            // A crash point between the applied designation and its step
+            // (ADR-0403 decision 5); a no-op outside test fixtures.
+            crate::daemon::promotion_retry::edge("epoch-step-before");
             stepper(request).await == Some(designation.epoch)
         })
     }

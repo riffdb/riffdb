@@ -279,6 +279,17 @@ pub fn writer_overlay_census_v1() -> u64 {
     checkpoint_census::peak_overlay_charge()
 }
 
+/// Installs, once per process, the source of the epoch this node's persisted
+/// control-plane vote maps to. While it maps above the store's lineage
+/// epoch, the store writes no `CleanClose` or `DirtyActivation` receipt
+/// (ADR-0408 decision 7); without it every lifecycle receipt is written.
+/// Returns whether this call installed it.
+pub fn install_lifecycle_vote_epoch_source(
+    source: std::sync::Arc<dyn Fn() -> Option<riffdb_types::LeadershipEpochV1> + Send + Sync>,
+) -> bool {
+    store::changelog_lifecycle::install_vote_epoch(source)
+}
+
 /// The epoch step a canonical `EpochStep` receipt records, for archive
 /// consumers that cross a step (ADR-0403 decisions 6 and 9); `None` for any
 /// other receipt or a noncanonical one.
