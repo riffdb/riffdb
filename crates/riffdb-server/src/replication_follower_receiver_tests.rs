@@ -796,6 +796,99 @@ async fn follower_worker_terminal_source_refusal_stops_without_retry_and_release
     assert!(crate::startup::open_redb_follower_startup(&fixture.path, inputs()).is_ok());
 }
 
+/// A source that answers its first `refusals` opens with `refusal`, then
+/// serves, parking at its tail.
+struct RefusingWorkerPeer {
+    peer: FinitePeer,
+    calls: std::sync::atomic::AtomicUsize,
+    refusals: usize,
+    refusal: riffdb_service::ReplicationStreamErrorV3,
+    waiting: tokio::sync::Notify,
+}
+impl ReplicationSourcePort for RefusingWorkerPeer {
+    fn open(
+        &self,
+        request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.refusals {
+                return Err(Failure::Source(self.refusal));
+            }
+            if request.after_sequence == self.peer.history().tail().sequence().get() {
+                self.waiting.notify_one();
+                return std::future::pending().await;
+            }
+            self.peer.open(request).await
+        })
+    }
+}
+
+/// Under a control plane a follower behind its source's epoch step (the
+/// source answers `StaleEpoch`) reconnects at the bounded backoff and
+/// resumes, keeping its store and reads, as a Raft follower behind a term
+/// does; only a foreign lineage is terminal.
+// req: CPC-027, REP-003
+#[tokio::test(start_paused = true)]
+async fn a_control_plane_follower_behind_a_step_reconnects_and_only_a_foreign_lineage_is_terminal()
+{
+    use riffdb_service::ReplicationStreamErrorV3 as Refusal;
+    for (refusal, terminal) in [
+        (Refusal::StaleEpoch, false),
+        (Refusal::ForeignLineage, true),
+    ] {
+        let (fixture, build) = fixture().await;
+        let mut receiver = build
+            .publish_and_follow(fixture.path.clone())
+            .await
+            .unwrap();
+        let epoch = fixture
+            .manifest
+            .fence()
+            .history()
+            .lineage()
+            .leadership_epoch();
+        let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+        vote.publish(epoch);
+        receiver.set_control_vote(Some(vote));
+        let peer = Arc::new(RefusingWorkerPeer {
+            peer: fixture.peer,
+            calls: 0.into(),
+            refusals: 3,
+            refusal,
+            waiting: tokio::sync::Notify::new(),
+        });
+        let mut worker =
+            super::worker::RunningFollowerReceiver::start(receiver, peer.clone()).unwrap();
+        if terminal {
+            assert_eq!(worker.finished().await, Err(Failure::Source(refusal)));
+            assert_eq!(peer.calls.load(Ordering::SeqCst), 1, "no retry");
+            assert_eq!(fixture.jobs.capacity.available_permits(), 1);
+            continue;
+        }
+        // Bounded on the paused clock: the backoff totals under a minute.
+        tokio::select! {
+            () = peer.waiting.notified() => {}
+            result = worker.finished() => {
+                panic!("the follower stopped after {refusal:?}: {result:?}")
+            }
+            () = tokio::time::sleep(Duration::from_secs(600)) => {
+                panic!("the follower never reached the tail after {refusal:?}")
+            }
+        }
+        assert!(
+            peer.calls.load(Ordering::SeqCst) > 3,
+            "the follower reconnected after {refusal:?} and reached the tail"
+        );
+        worker.shutdown().await.unwrap();
+        assert_eq!(fixture.jobs.capacity.available_permits(), 1);
+        let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
+        assert_eq!(
+            checked.applier.durable_history().unwrap(),
+            peer.peer.history()
+        );
+    }
+}
+
 #[tokio::test]
 async fn dropping_follower_worker_requests_stop_and_preserves_drain_custody() {
     let (fixture, build) = fixture().await;

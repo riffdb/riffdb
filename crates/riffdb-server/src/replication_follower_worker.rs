@@ -140,6 +140,12 @@ async fn run(
             // store and its reads stay, so the member still reports its
             // durable frontier; it retries at the bounded backoff.
             Err(_) if receiver.fenced_by_vote() && receiver.owner.is_some() => {}
+            // Under a control plane a source's stale-epoch refusal means this
+            // follower is behind the source's epoch step (or the source is
+            // behind a designation): it reconnects at the bounded backoff and
+            // resumes, as a Raft follower behind a term does. Only a foreign
+            // lineage is terminal.
+            Err(error) if receiver.behind_a_step(error) && receiver.owner.is_some() => {}
             Err(error) => break Err(error),
         }
         // EOF is also paced: an idle or repeatedly closing source cannot cause

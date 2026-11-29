@@ -256,6 +256,19 @@ impl FollowerReceiver {
         self.vote = vote;
     }
 
+    /// Whether `error` is a source's stale-epoch refusal of a follower under
+    /// a control plane: a follower behind the source's epoch step, which
+    /// reconnects rather than fails (only a foreign lineage is terminal).
+    pub(crate) fn behind_a_step(&self, error: Failure) -> bool {
+        self.under_control_plane()
+            && error == Failure::Source(riffdb_service::ReplicationStreamErrorV3::StaleEpoch)
+    }
+
+    /// Whether this receiver runs under a configured control plane.
+    pub(crate) fn under_control_plane(&self) -> bool {
+        self.vote.is_some()
+    }
+
     /// Whether the persisted vote maps above this receiver's epoch. The
     /// receiver then pauses: it applies and acknowledges nothing of that
     /// epoch, but keeps its durable store and published reads, so the
@@ -503,7 +516,10 @@ impl FollowerReceiver {
                         return Err(error);
                     }
                     Opened::Failed(error) => {
-                        if transient(error) {
+                        // Under a control plane a source's stale-epoch
+                        // refusal is a follower behind a step: it keeps its
+                        // store and reconnects (CPC-027).
+                        if transient(error) || self.behind_a_step(error) {
                             self.owner = Some(owner);
                             publication_attempt.complete();
                         }
