@@ -182,7 +182,7 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
     config: &ServerConfig,
     graph: &RunningProductionGraph,
     maintenance: &MaintenanceController,
-) -> Result<Option<RunningOnlineMigrationWorker>, DaemonError> {
+) -> Result<ReconciledOnlineMigration, DaemonError> {
     let build =
         contract_migration_backup_build_metadata().map_err(|_| DaemonError::MaintenanceDriver)?;
     let shared_ports = graph.shared_read_ports();
@@ -191,7 +191,7 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
         .reconcile_online_migration_after_reopen(&shared_ports, &build)
         .map_err(DaemonError::MaintenanceStorage)?;
     let Some(receipt) = reconciled else {
-        return Ok(None);
+        return Ok(ReconciledOnlineMigration::default());
     };
     match receipt.current_phase() {
         riffdb_storage_api::OnlineMigrationPhaseV1::Snapshotting
@@ -207,65 +207,72 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
                 build,
             );
             maintenance.register_online_worker(worker.sync_handle());
-            Ok(Some(worker))
+            Ok(ReconciledOnlineMigration {
+                worker: Some(worker),
+                activating_completion: None,
+            })
         }
         riffdb_storage_api::OnlineMigrationPhaseV1::Paused => {
             let _ = maintenance
                 .claim_resumed_online_migration(receipt.database_id(), receipt.operation_id());
-            Ok(None)
+            Ok(ReconciledOnlineMigration::default())
         }
         riffdb_storage_api::OnlineMigrationPhaseV1::Activating => {
             // The successor is open but could not complete the receipt yet
             // (its locator index is still being built, or it refused the
-            // intents' write). Completion is retried, bounded, off the
-            // start-up path (`ADR-0380` decision 10).
-            tokio::spawn(complete_activating_after_reopen(
-                maintenance.clone(),
-                shared_ports,
-                build,
-            ));
-            Ok(None)
+            // intents' write). Completion is retried until it settles, off
+            // the start-up path, and cancelled at shutdown (`ADR-0380`
+            // decision 10).
+            Ok(ReconciledOnlineMigration {
+                worker: None,
+                activating_completion: Some(spawn_activating_completion(
+                    maintenance.clone(),
+                    shared_ports,
+                    build,
+                )),
+            })
         }
         riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
         | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
         | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
         | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
-        | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => Ok(None),
+        | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => {
+            Ok(ReconciledOnlineMigration::default())
+        }
     }
 }
 
-/// Retries the start-up completion of an `Activating` receipt on the opened
-/// successor with a bounded backoff: at most
-/// `ACTIVATING_COMPLETION_ATTEMPTS` attempts, each wait doubling from 10 ms
-/// to at most one second. It stops at the first phase other than
-/// `Activating` or at any error; a receipt still `Activating` afterwards is
-/// completed by the next start.
-pub(crate) async fn complete_activating_after_reopen(
+/// What the start-up reconcile left running: the catch-up worker, or the
+/// completion of an `Activating` receipt.
+#[derive(Default)]
+pub(crate) struct ReconciledOnlineMigration {
+    pub(crate) worker: Option<RunningOnlineMigrationWorker>,
+    pub(crate) activating_completion:
+        Option<crate::activating_completion::ActivatingCompletionTask>,
+}
+
+/// Spawns the start-up completion of an `Activating` receipt on the opened
+/// successor. It retries until the receipt leaves `Activating`, with a capped
+/// backoff, and the caller cancels it at shutdown
+/// ([`crate::activating_completion`]).
+pub(crate) fn spawn_activating_completion(
     maintenance: MaintenanceController,
     shared_ports: riffdb_storage_redb::RedbSharedPorts,
     build: riffdb_storage_api::BackupBuildMetadataV1,
-) {
-    const ACTIVATING_COMPLETION_ATTEMPTS: u32 = 64;
-    let mut wait = std::time::Duration::from_millis(10);
-    for _ in 0..ACTIVATING_COMPLETION_ATTEMPTS {
-        tokio::time::sleep(wait).await;
-        wait = wait
-            .saturating_mul(2)
-            .min(std::time::Duration::from_secs(1));
+) -> crate::activating_completion::ActivatingCompletionTask {
+    crate::activating_completion::ActivatingCompletionTask::spawn(move || {
         let maintenance = maintenance.clone();
         let ports = shared_ports.clone();
         let build = build.clone();
-        let reconciled = tokio::task::spawn_blocking(move || {
-            maintenance.reconcile_online_migration_after_reopen(&ports, &build)
-        })
-        .await;
-        match reconciled {
-            Ok(Ok(Some(receipt)))
-                if receipt.current_phase()
-                    == riffdb_storage_api::OnlineMigrationPhaseV1::Activating => {}
-            _ => return,
+        async move {
+            crate::activating_completion::classify_reconcile(
+                tokio::task::spawn_blocking(move || {
+                    maintenance.reconcile_online_migration_after_reopen(&ports, &build)
+                })
+                .await,
+            )
         }
-    }
+    })
 }
 
 /// Spawns a background `RunningOnlineMigrationWorker` for a newly accepted

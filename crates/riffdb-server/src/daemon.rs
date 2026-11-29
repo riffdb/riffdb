@@ -2311,6 +2311,7 @@ async fn run_multi_database_server(
     let mut shutdown_input = Some(shutdown_input);
     let (event_sender, mut event_receiver) =
         tokio::sync::mpsc::channel(riffdb_types::MAX_DATABASES_PER_PROCESS.saturating_mul(2));
+    let mut activating_completions = Vec::new();
     for (database_index, graph_entry) in graphs.iter().enumerate() {
         if graph_entry.maintenance_lifecycle.online_execution_enabled()
             && let (Some(graph), Some(maintenance)) =
@@ -2350,7 +2351,7 @@ async fn run_multi_database_server(
                         );
                     }
                     riffdb_storage_api::OnlineMigrationPhaseV1::Activating => {
-                        tokio::spawn(online_migration::complete_activating_after_reopen(
+                        activating_completions.push(online_migration::spawn_activating_completion(
                             maintenance.clone(),
                             shared_ports,
                             build,
@@ -2952,6 +2953,9 @@ async fn run_multi_database_server(
     drop(shutdown_thread);
     for monitor in monitors {
         monitor.abort();
+    }
+    for completion in activating_completions {
+        completion.cancel_and_join().await;
     }
     if let Some(hosted) = hosted_mcp.as_mut() {
         hosted.begin_shutdown();
@@ -5110,14 +5114,17 @@ async fn supervise_ready_process(
     >,
     recovery: &MaintenanceRecoveryController,
 ) -> Result<ReadyProcessCompletion, DaemonError> {
-    let mut online_migration_worker = if maintenance_lifecycle.online_execution_enabled() {
+    let online_migration::ReconciledOnlineMigration {
+        worker: mut online_migration_worker,
+        mut activating_completion,
+    } = if maintenance_lifecycle.online_execution_enabled() {
         online_migration::reconcile_and_spawn_online_migration_if_active(
             config,
             &graph,
             maintenance,
         )?
     } else {
-        None
+        online_migration::ReconciledOnlineMigration::default()
     };
     // Live diagnostic copies survive a later harness/daemon failure. They do
     // not run on the writer, change checkpoint selection, or replace the final
@@ -5398,6 +5405,9 @@ async fn supervise_ready_process(
     };
     if let Some(task) = online_maintenance_task.take() {
         let _ = task.await;
+    }
+    if let Some(completion) = activating_completion.take() {
+        completion.cancel_and_join().await;
     }
     if let Some(worker) = online_migration_worker.take() {
         worker.cancel_and_join().await;
