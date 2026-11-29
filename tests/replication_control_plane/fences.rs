@@ -687,30 +687,25 @@ async fn a_designee_whose_second_check_fails_stays_an_attached_follower() {
     assert!(!acknowledged.replayed);
     voters.kill(1);
 
-    // A survivor is designated and holds with its follower taken offline;
-    // its vote then maps to exactly the designation's epoch.
-    let mut votes = [0_u64; 2];
-    let record = |votes: &mut [u64; 2], id: u64, line: &str| {
-        if line.starts_with(&format!("{OBSERVED}\tvoted\t")) {
-            votes[usize::try_from(id - 2).unwrap()] = last_number(line);
-        }
-    };
-    let (held, _) = await_line(
+    // A survivor is designated and holds with its follower taken offline,
+    // reporting the epoch its persisted vote maps to there: the
+    // designation's, which its second check will require.
+    let (held, line) = await_line(
         &voters,
         deadline,
         "no designee took its follower offline",
         |id, line| {
-            record(&mut votes, id, line);
             assert!(
                 !(line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
                     && line.ends_with("\tDesignated")),
                 "node {id} promoted through the hold: {line}"
             );
         },
-        |_, line| line == format!("{OBSERVED}\tedge-held\tlive-offline"),
+        |_, line| line.starts_with(&format!("{OBSERVED}\tedge-held\tlive-offline\t")),
     );
+    let designated = last_number(&line);
+    assert!(designated > 0, "the held designee has voted: {line}");
     let index = usize::try_from(held - 2).unwrap();
-    let designated = votes[index];
     let other = 5 - held;
 
     // Still the leader, it hands leadership to the other survivor, and its

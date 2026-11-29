@@ -139,6 +139,15 @@ pub mod test_fixtures {
         crate::control_plane_host::fixture::install_from_environment(observe)
     }
 
+    /// The epoch this process's persisted vote maps to, as its vote cell
+    /// publishes it; `None` without a control plane or before any vote.
+    #[must_use]
+    pub fn control_vote_epoch() -> Option<u64> {
+        crate::control_plane_host::vote_cell()
+            .and_then(|cell| cell.epoch())
+            .map(|epoch| epoch.get())
+    }
+
     /// Reports one stored online contract-migration receipt exactly as
     /// `GetContractMigrationOperation` reads it, with the lineage its
     /// migration bundle would supply (ADR-0388). `None` when the receipt

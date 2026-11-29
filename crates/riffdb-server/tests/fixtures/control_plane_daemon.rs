@@ -6,7 +6,8 @@
 //! while it exists, the process removes it and aborts before its next epoch
 //! step, so a restart over the same environment steps normally.
 //! `RIFFDB_TEST_EDGE_HOLD` is `<edge>:<file>`: while the file exists, the
-//! promotion holds at that edge, reporting `edge-held` once, until the test
+//! promotion holds at that edge, reporting `edge-held` once with the epoch
+//! its persisted vote maps to, until the test
 //! removes it (at most two minutes), so the test can move the vote meanwhile.
 
 use std::time::{Duration, Instant};
@@ -26,7 +27,10 @@ fn hold_at(point: &str) {
     if edge != point || !file.exists() {
         return;
     }
-    println!("{OBSERVED}\tedge-held\t{point}");
+    // The vote cell at the hold: the epoch the second check will require,
+    // unless the vote moves before the hold is released.
+    let voted = riffdb_server::test_fixtures::control_vote_epoch().unwrap_or_default();
+    println!("{OBSERVED}\tedge-held\t{point}\t{voted}");
     // The promotion owner runs on the daemon's main thread, apart from the
     // runtime's workers, so the control plane keeps running meanwhile.
     let deadline = Instant::now() + Duration::from_secs(120);
