@@ -52,9 +52,8 @@
 //! - every designee holding every released commit (quorum, ReadIndex-confirmed
 //!   local and activated cutovers), and K + 1 holders meeting every majority
 //!   of each configuration a quorum release counts;
-//! - no report off the latest designated lineage outranking one on it, every
-//!   report `riffdb-replication`'s rule puts on it being on it, and the
-//!   designee at or above every report on it;
+//! - the designee at or above every report its designation used by (epoch,
+//!   sequence), with no lineage test reordering reports (ADR-0408 decision 1);
 //! - the prepared-cutover rank ordering only reports of equal (epoch,
 //!   sequence, hash);
 //! - a transfer target designating at the report it was ranked at (frozen
@@ -62,10 +61,11 @@
 //! - no truncation removing a released commit;
 //! - a node's reported epoch being the latest boundary of its history.
 //!
-//! Findings are recorded where they arise: `GAP_OPEN` (a commit held in the
-//! majority only off the latest lineage is lost under the annex's ranking)
-//! and `Variant::ChainRuleLineage` (`riffdb-replication`'s lineage rule rules
-//! some on-lineage reports off).
+//! The two schedules that broke decision 6(d) under the annex's earlier
+//! rules (lineage precedence, and the primary counted as a holder in a
+//! configuration it is not a voter of) are pinned by seed and are negative
+//! controls (`Variant::LineagePrecedence`,
+//! `Variant::PrimaryCountedOutsideConfiguration`); ADR-0408 restated both.
 //!
 //! Beyond the bound every property but real-time exclusion is asserted, and
 //! real-time overlap must be reached in some run, which shows the bound is
@@ -119,8 +119,12 @@ enum Variant {
     TransferWithAdmissionOpen,
     /// A member applies and acknowledges frames of an epoch below its vote.
     AppliesBelowVote,
-    /// Ranking ignores the latest designated lineage.
-    IgnoresLineage,
+    /// ADR-0387's earlier rule: a report off the latest designated lineage
+    /// never outranks one on it, and none off it is chosen.
+    LineagePrecedence,
+    /// A release, and the barrier, count the primary as a holder in every
+    /// configuration, a voter of it or not (ADR-0408 decision 4's opposite).
+    PrimaryCountedOutsideConfiguration,
     /// Ranking by sequence alone, with no lineage.
     RanksBySequence,
     /// The prepared-cutover rank is compared before (epoch, sequence).
@@ -139,12 +143,6 @@ enum Variant {
     RaisedFromHeader,
     /// A `Fork` designee promotes at the epoch its vote maps to.
     PromotesAtVote,
-    /// Lineage by `riffdb_replication::designation::report_lineage` as it
-    /// stands: a report at the anchor's epoch beyond the anchor, or at an
-    /// epoch between the anchor's and the latest designation's, is off the
-    /// lineage although its history may extend the anchor history (annex
-    /// 4.2's definition), and an automatic `Fork` to such a head is refused.
-    ChainRuleLineage,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -454,55 +452,15 @@ fn apply(log: &[LogEntry], commit: usize) -> Applied {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Lineage {
-    On,
-    Off,
-    Unproven,
-}
-
 fn link_of(chain: &[Designation], epoch: u64) -> Option<&Designation> {
     chain.iter().rev().find(|link| link.epoch == epoch)
 }
 
-/// `riffdb_replication::designation::report_lineage`, over the model's
-/// chain: where a report stands against the latest designated lineage. Every
-/// report it rules on is on the lineage by annex 4.2's definition (the
-/// ranking check asserts this), but it rules off some that are on.
-fn report_lineage(position: Pos, chain: &[Designation]) -> Lineage {
-    let Some(latest) = chain.last() else {
-        return Lineage::On;
-    };
-    if position.epoch >= latest.epoch {
-        return Lineage::On;
-    }
-    let mut current = latest;
-    for _ in 0..chain.len() {
-        let anchor = current.anchor;
-        if anchor.epoch >= current.epoch {
-            return Lineage::Unproven;
-        }
-        match position.epoch.cmp(&anchor.epoch) {
-            std::cmp::Ordering::Greater => return Lineage::Off,
-            std::cmp::Ordering::Equal => {
-                return match position.seq.cmp(&anchor.seq) {
-                    std::cmp::Ordering::Less => Lineage::On,
-                    std::cmp::Ordering::Equal if position.hash == anchor.hash => Lineage::On,
-                    _ => Lineage::Off,
-                };
-            }
-            std::cmp::Ordering::Less => match link_of(chain, anchor.epoch) {
-                Some(previous) => current = previous,
-                None => return Lineage::Unproven,
-            },
-        }
-    }
-    Lineage::Unproven
-}
-
 /// `riffdb_replication::designation::automatic_fork_permitted` (decision 9,
 /// annex 4.8): a `Fork` to a designee at `head` discards only epochs
-/// designated under quorum with automatic failover.
+/// designated under quorum with automatic failover. A head beyond a
+/// designation's anchor at the anchor's epoch, a deposed primary's, forks at
+/// that anchor (ADR-0408).
 fn automatic_fork_permitted(chain: &[Designation], head: Pos) -> bool {
     let Some(latest) = chain.last() else {
         return true;
@@ -536,7 +494,7 @@ fn automatic_fork_permitted(chain: &[Designation], head: Pos) -> bool {
                         link_of(chain, anchor.epoch).is_some_and(|link| link.policy.automatic())
                     }
                     std::cmp::Ordering::Equal => head.hash == anchor.hash,
-                    std::cmp::Ordering::Greater => false,
+                    std::cmp::Ordering::Greater => true,
                 };
             }
             std::cmp::Ordering::Less => match link_of(chain, anchor.epoch) {
@@ -2564,47 +2522,29 @@ impl World {
         self.decide(id);
     }
 
-    /// Annex 4.2: a report is on the latest designated lineage when its
-    /// history extends or is a prefix of the latest anchor history.
-    fn on_lineage(&self, pos: Pos, chain: &[Designation]) -> bool {
-        if self.variant == Variant::ChainRuleLineage {
-            report_lineage(pos, chain) == Lineage::On
-        } else {
-            self.truly_on(pos, *chain.last().expect("the seed designation"))
-        }
-    }
-
-    /// Annex 4.8: an automatic `Fork` to `head` discards only epochs
-    /// designated under quorum with automatic failover. A head extending the
-    /// latest anchor keeps the anchor history and may discard frames of its
-    /// own epoch beyond it and of every epoch designated after it.
-    fn fork_permitted(&self, chain: &[Designation], head: Pos) -> bool {
-        let latest = *chain.last().expect("the seed designation");
-        if self.variant != Variant::ChainRuleLineage
-            && head.seq > latest.anchor.seq
-            && self.truly_on(head, latest)
-        {
-            return chain
-                .iter()
-                .filter(|link| link.epoch >= head.epoch)
-                .all(|link| link.policy.automatic());
-        }
+    /// Annex 4.8, by `riffdb-replication`'s rule: an automatic `Fork` to
+    /// `head` discards only epochs designated under quorum with automatic
+    /// failover.
+    fn fork_permitted(chain: &[Designation], head: Pos) -> bool {
         automatic_fork_permitted(chain, head)
     }
 
-    fn rank_key(&self, report: &Report, chain: &[Designation]) -> Option<(u64, u64, u64)> {
+    /// ADR-0408 decision 1: (epoch, sequence), then the prepared-cutover
+    /// rank; no lineage test reorders reports.
+    fn rank_key(&self, report: &Report, latest: Designation) -> Option<(u64, u64, u64)> {
         let prepared = if self.variant == Variant::IgnoresPreparedRank {
             0
         } else {
             report.prepared.map_or(0, |attempt| attempt + 1)
         };
-        let on = self.on_lineage(report.pos, chain);
         let pos = report.pos;
         match self.variant {
-            Variant::IgnoresLineage => Some((pos.epoch, pos.seq, prepared)),
+            Variant::LineagePrecedence => self
+                .truly_on(pos, latest)
+                .then_some((pos.epoch, pos.seq, prepared)),
             Variant::RanksBySequence => Some((pos.seq, 0, prepared)),
-            Variant::RankBeforeSequence => on.then_some((prepared, pos.epoch, pos.seq)),
-            _ => on.then_some((pos.epoch, pos.seq, prepared)),
+            Variant::RankBeforeSequence => Some((prepared, pos.epoch, pos.seq)),
+            _ => Some((pos.epoch, pos.seq, prepared)),
         }
     }
 
@@ -2645,7 +2585,7 @@ impl World {
         }
         let keys = sealed
             .iter()
-            .map(|report| self.rank_key(report, &chain))
+            .map(|report| self.rank_key(report, latest))
             .collect::<Vec<_>>();
         let Some(best) = keys.iter().flatten().max().copied() else {
             self.give_up(id);
@@ -2668,7 +2608,7 @@ impl World {
             .iter()
             .find(|report| report.node == designee)
             .expect("the designee reported");
-        self.check_ranking(&sealed, &keys, &chain, chosen, latest);
+        self.check_ranking(&sealed, chosen, latest);
         self.note(|_| {
             format!("{id} at {term} ranks {sealed:?}: designee {designee}, latest {latest:?}")
         });
@@ -2741,7 +2681,7 @@ impl World {
         if kind == DesignationKind::Continue && top.len() > 1 {
             self.reached.tie_continue = true;
         }
-        if kind == DesignationKind::Fork && !self.fork_permitted(&chain, anchor) {
+        if kind == DesignationKind::Fork && !Self::fork_permitted(&chain, anchor) {
             self.reached.operator_stop = true;
             self.nodes[id].leader.as_mut().expect("leader").phase = Phase::Stalled;
             return;
@@ -2754,12 +2694,6 @@ impl World {
                 .filter(|report| self.history(report.pos.hash).contains(&lost.1))
                 .map(|report| (report.node, self.truly_on(report.pos, latest)))
                 .collect::<Vec<_>>();
-            if GAP_OPEN && !holders.is_empty() && holders.iter().all(|(_, on)| !on) {
-                panic!(
-                    "{GAP}: designee {id} at {term} lacks released {lost:?}, held in the \
-                     reporting majority only by {holders:?}, off the latest lineage"
-                );
-            }
             panic!(
                 "designee {id} at {term} lacks released {lost:?}; reporters holding it, \
                  with whether each is on the latest lineage: {holders:?}"
@@ -2786,60 +2720,36 @@ impl World {
         self.note(|_| format!("{id} designates itself at {term}: {kind:?} anchor {anchor:?}"));
     }
 
-    /// The ranking properties, against ground truth: no off-lineage report
-    /// outranks an on-lineage one, and the chosen report is at or above
-    /// every on-lineage report by (epoch, sequence).
-    fn check_ranking(
-        &mut self,
-        sealed: &[Report],
-        keys: &[Option<(u64, u64, u64)>],
-        chain: &[Designation],
-        chosen: Report,
-        latest: Designation,
-    ) {
+    /// The ranking property (CPC-004, ADR-0408 decision 1): the chosen
+    /// report is at or above every report the designation used by (epoch,
+    /// sequence). `LineagePrecedence` breaks it by definition; its control
+    /// shows the loss that follows, so this check stands aside for it.
+    fn check_ranking(&mut self, sealed: &[Report], chosen: Report, latest: Designation) {
         let truly_on = sealed
             .iter()
             .map(|report| self.truly_on(report.pos, latest))
             .collect::<Vec<_>>();
         for (a, on_a) in sealed.iter().zip(&truly_on) {
-            if !on_a {
-                continue;
-            }
-            for ((b, on_b), key_b) in sealed.iter().zip(&truly_on).zip(keys) {
-                if *on_b {
-                    continue;
-                }
-                if (b.pos.epoch, b.pos.seq) > (a.pos.epoch, a.pos.seq) {
-                    self.reached.off_lineage_ahead = true;
-                }
-                let key_a = keys[sealed.iter().position(|r| r.node == a.node).expect("a")];
-                assert!(
-                    *key_b <= key_a,
-                    "a report off the latest designated lineage outranks one on it: \
-                     {b:?} over {a:?}"
-                );
+            if *on_a
+                && sealed
+                    .iter()
+                    .zip(&truly_on)
+                    .any(|(b, on_b)| !on_b && (b.pos.epoch, b.pos.seq) > (a.pos.epoch, a.pos.seq))
+            {
+                self.reached.off_lineage_ahead = true;
             }
         }
-        for (report, on) in sealed.iter().zip(&truly_on) {
-            if report_lineage(report.pos, chain) == Lineage::On {
-                assert!(
-                    *on,
-                    "a report off the latest designated lineage was ranked on it: {report:?}"
-                );
-            }
-        }
-        for (report, on) in sealed.iter().zip(&truly_on) {
-            if !on {
-                continue;
-            }
-            if (chosen.pos.epoch, chosen.pos.seq) < (report.pos.epoch, report.pos.seq) {
+        for report in sealed {
+            if self.variant != Variant::LineagePrecedence
+                && (chosen.pos.epoch, chosen.pos.seq) < (report.pos.epoch, report.pos.seq)
+            {
                 let prepared = if chosen.prepared.is_some() && report.prepared.is_none() {
                     " (a prepared-cutover rank ordered reports of unequal epoch, sequence or hash)"
                 } else {
                     ""
                 };
                 panic!(
-                    "the designee ranks below a report on the latest designated lineage{prepared}: \
+                    "the designee ranks below a report it used by (epoch, sequence){prepared}: \
                      {chosen:?} under {report:?}"
                 );
             }
@@ -2851,12 +2761,7 @@ impl World {
                 self.reached.prepared_below = true;
             }
         }
-        let best = sealed
-            .iter()
-            .zip(&truly_on)
-            .filter(|(_, on)| **on)
-            .map(|(report, _)| report.pos)
-            .max();
+        let best = sealed.iter().map(|report| report.pos).max();
         if let Some(best) = best {
             let tied = sealed.iter().filter(|report| report.pos == best);
             let prepared = tied
@@ -3056,12 +2961,13 @@ impl World {
         configs
     }
 
-    /// K voters of every configuration, other than the primary,
-    /// acknowledged `seq` under its epoch.
+    /// ADR-0408 decision 4: K + 1 holders of `seq` among every
+    /// configuration's voters, each other voter acknowledging under the
+    /// primary's epoch, and the primary counting only where it is a voter.
     fn quorum_acknowledged(&self, id: Id, seq: u64, configs: &[BTreeSet<Id>], k: usize) -> bool {
         let node = &self.nodes[id];
         configs.iter().all(|config| {
-            config
+            let acknowledged = config
                 .iter()
                 .filter(|voter| {
                     **voter != id
@@ -3070,8 +2976,10 @@ impl World {
                             .get(voter)
                             .is_some_and(|(epoch, acked)| *epoch == node.lineage && *acked >= seq)
                 })
-                .count()
-                >= k
+                .count();
+            let primary =
+                self.variant == Variant::PrimaryCountedOutsideConfiguration || config.contains(&id);
+            acknowledged + usize::from(primary) > k
         })
     }
 
@@ -3506,24 +3414,18 @@ fn run(variant: Variant, profile: Profile, seed: u64) -> Reached {
 
 /// Runs runs the property explorations and returns, per counter, how many
 /// runs reached it.
-fn explore(profile: Profile, base: u64, count: u64) -> (u64, Vec<Reached>) {
+fn explore(profile: Profile, base: u64, pinned: &[u64], count: u64) -> (u64, Vec<Reached>) {
     let mut runs = Vec::new();
-    let mut gaps = 0;
-    for seed in seeds(base, count) {
+    for seed in pinned.iter().copied().chain(seeds(base, count)) {
         let outcome = catch_unwind(AssertUnwindSafe(|| run(Variant::Correct, profile, seed)));
         match outcome {
             Ok(reached) => runs.push(reached),
-            Err(payload) if panic_message(&*payload).starts_with(GAP) => {
-                eprintln!("seed {seed:#x} reached the {}", panic_message(&*payload));
-                gaps += 1;
-            }
             Err(payload) => {
                 eprintln!("seed {seed:#x} failed");
                 std::panic::resume_unwind(payload);
             }
         }
     }
-    eprintln!("{gaps} runs reached the {GAP}");
     (runs.len() as u64, runs)
 }
 
@@ -3533,19 +3435,22 @@ fn count(runs: &[Reached], reached: impl Fn(&Reached) -> bool) -> usize {
 
 /// The first seed of the budget whose run a broken rule fails, and the
 /// failed check's message.
-fn caught(variant: Variant, profile: Profile, base: u64, budget: u64) -> Option<(u64, String)> {
-    for seed in seeds(base, budget) {
+fn caught(
+    variant: Variant,
+    profile: Profile,
+    pinned: &[u64],
+    base: u64,
+    budget: u64,
+) -> Option<(u64, String)> {
+    for seed in pinned.iter().copied().chain(seeds(base, budget)) {
         let outcome = catch_unwind(AssertUnwindSafe(|| run(variant, profile, seed)));
         if let Err(payload) = outcome {
             // A control counts only where the correct model keeps every
-            // property on the same seed (reaching the open gap breaks none
-            // before it), so what is caught is the control's own departure,
-            // and never the open gap itself.
+            // property on the same seed, so what is caught is the control's
+            // own departure.
             let message = panic_message(&*payload);
             let correct = catch_unwind(AssertUnwindSafe(|| run(Variant::Correct, profile, seed)));
-            if message.starts_with(GAP)
-                || correct.is_err_and(|payload| !panic_message(&*payload).starts_with(GAP))
-            {
+            if correct.is_err() {
                 continue;
             }
             return Some((seed, message));
@@ -3555,7 +3460,12 @@ fn caught(variant: Variant, profile: Profile, base: u64, budget: u64) -> Option<
 }
 
 fn assert_caught_by(variant: Variant, profile: Profile, expected: &str) {
-    let (seed, message) = caught(variant, profile, 0x0983_0001, 2_000)
+    assert_caught_after(variant, profile, &[], expected);
+}
+
+/// As `assert_caught_by`, with `pinned` seeds searched first.
+fn assert_caught_after(variant: Variant, profile: Profile, pinned: &[u64], expected: &str) {
+    let (seed, message) = caught(variant, profile, pinned, 0x0983_0001, 2_000)
         .unwrap_or_else(|| panic!("{variant:?} is caught within the budget"));
     assert!(
         message.contains(expected),
@@ -3565,18 +3475,11 @@ fn assert_caught_by(variant: Variant, profile: Profile, expected: &str) {
 
 const SEEDS: u64 = 300;
 
-/// Finding (ADR-0387 annex section 5): the proof's last step assumes the
-/// holder h of a quorum-acknowledged commit c in the reporting majority is
-/// on the latest designated lineage. A holder that kept a divergent suffix
-/// it never truncated (a deposed primary's unreplicated frames past a later
-/// anchor) holds c below that anchor but is off the lineage by annex 4.2's
-/// definition, so a lagging on-lineage report that lacks c outranks it. The
-/// accepted text admits this schedule; until it is amended, the explorations
-/// count runs that reach it, by this exact shape, instead of failing, and
-/// `the_annex_ranking_loses_a_commit_held_only_off_the_lineage` pins one.
-/// Set it to false to make the gap fatal again.
-const GAP_OPEN: bool = true;
-const GAP: &str = "section 5 gap";
+/// The schedules ADR-0408 restated the rules for, pinned in the exploration
+/// bases: the lineage-precedence loss (failover), a second failover loss, and
+/// a growth schedule.
+const FAILOVER_PINNED: [u64; 2] = [0x3db8_44f0_3cfd_1b76, 0xda88_bb5a_1ce6_d937];
+const GROWTH_PINNED: [u64; 1] = [0xb087_ac66_c9cc_af5f];
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
@@ -3592,7 +3495,7 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 #[test]
 fn failover_schedules_keep_one_writer_and_every_released_commit() {
-    let (total, runs) = explore(FAILOVER, 0x0387_0001, SEEDS);
+    let (total, runs) = explore(FAILOVER, 0x0387_0001, &FAILOVER_PINNED, SEEDS);
     let report = [
         ("lease race", count(&runs, |r| r.lease_race)),
         ("lagging reporter", count(&runs, |r| r.lagging_reporter)),
@@ -3628,10 +3531,6 @@ fn failover_schedules_keep_one_writer_and_every_released_commit() {
             count(&runs, |r| r.transfer_frozen),
         ),
         (
-            "promotion evidence refused",
-            count(&runs, |r| r.evidence_refused),
-        ),
-        (
             "joint: failover over a lagging reporter, then truncation",
             count(&runs, |r| {
                 r.failover_after_release && r.lagging_reporter && r.truncated_kept_released
@@ -3646,7 +3545,7 @@ fn failover_schedules_keep_one_writer_and_every_released_commit() {
 
 #[test]
 fn reconfiguration_schedules_keep_every_released_commit() {
-    let (total, runs) = explore(RECONFIGURATION, 0x0387_0002, SEEDS);
+    let (total, runs) = explore(RECONFIGURATION, 0x0387_0002, &[], SEEDS);
     let report = [
         ("membership changed", count(&runs, |r| r.membership_changed)),
         ("barrier waited", count(&runs, |r| r.barrier_waited)),
@@ -3670,7 +3569,7 @@ fn reconfiguration_schedules_keep_every_released_commit() {
 
 #[test]
 fn beyond_the_clock_bound_only_real_time_exclusion_is_lost() {
-    let (total, runs) = explore(BEYOND, 0x0387_0003, SEEDS);
+    let (total, runs) = explore(BEYOND, 0x0387_0003, &[], SEEDS);
     let report = [
         ("overlap", count(&runs, |r| r.overlap)),
         (
@@ -3697,7 +3596,7 @@ fn beyond_the_clock_bound_only_real_time_exclusion_is_lost() {
 
 #[test]
 fn lease_races_keep_real_time_exclusion_within_the_bound() {
-    let (total, runs) = explore(LEASE_RACE, 0x0387_0004, SEEDS);
+    let (total, runs) = explore(LEASE_RACE, 0x0387_0004, &[], SEEDS);
     let report = [
         (
             "deposed primary unaware",
@@ -3716,7 +3615,7 @@ fn lease_races_keep_real_time_exclusion_within_the_bound() {
 
 #[test]
 fn growth_schedules_keep_k_in_range_for_every_configuration() {
-    let (total, runs) = explore(GROWTH, 0x0387_0005, SEEDS);
+    let (total, runs) = explore(GROWTH, 0x0387_0005, &GROWTH_PINNED, SEEDS);
     let report = [
         ("membership changed", count(&runs, |r| r.membership_changed)),
         (
@@ -3731,26 +3630,70 @@ fn growth_schedules_keep_k_in_range_for_every_configuration() {
     }
 }
 
-/// The open gap of `GAP_OPEN`, pinned. Node 0, the epoch 1 primary, writes to
-/// 56 while only 36 reaches node 2, whose acknowledgement releases 34. Node 2
-/// is designated `Fork` at (1, 36), promotes at epoch 3 and continues at 7
-/// and 9; node 0 never receives its stream and keeps (1, 56); node 1 lags at
-/// (1, 33). In term 10 the reporting majority is {0, 1}: node 0 diverges from
-/// the anchor (3, 37) at 37, so it is off the lineage although it holds 34,
-/// and node 1, on it as a prefix, is designated without 34.
+/// ADR-0408's lineage-precedence schedule, pinned. Node 0, the epoch 1
+/// primary, writes to 56 while only 36 reaches node 2, whose acknowledgement
+/// releases 34. Node 2 is designated `Fork` at (1, 36), promotes at epoch 3
+/// and continues; node 0 keeps (1, 56); node 1 lags at (1, 33). In term 10
+/// the reporting majority is {0, 1}: ranked by (epoch, sequence), node 0,
+/// which holds 34, is designated, and no released commit is lost.
 #[test]
-fn the_annex_ranking_loses_a_commit_held_only_off_the_lineage() {
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        run(Variant::Correct, FAILOVER, 0x3db8_44f0_3cfd_1b76)
-    }));
-    let message = outcome.err().map(|payload| panic_message(&*payload));
+fn the_lineage_precedence_schedule_keeps_every_released_commit() {
+    let reached = run(Variant::Correct, FAILOVER, FAILOVER_PINNED[0]);
+    assert!(reached.failover_after_release && reached.off_lineage_ahead);
+    let lost = catch_unwind(AssertUnwindSafe(|| {
+        run(Variant::LineagePrecedence, FAILOVER, FAILOVER_PINNED[0])
+    }))
+    .err()
+    .map(|payload| panic_message(&*payload));
     assert!(
-        message
-            .as_deref()
-            .is_some_and(|message| message.starts_with(GAP)
-                && message.contains("designee 1 at 10 lacks released (34,")
-                && message.contains("[(0, false)]")),
-        "the pinned schedule no longer reaches the section 5 gap: {message:?}"
+        lost.as_deref()
+            .is_some_and(|message| message.contains("designee 1 at 10 lacks released (34,")),
+        "the old rule no longer loses 34 on the pinned schedule: {lost:?}"
+    );
+}
+
+/// The loss of `variant` on `profile`'s pinned `seed`, if it loses one.
+fn loss(variant: Variant, profile: Profile, seed: u64) -> Option<String> {
+    catch_unwind(AssertUnwindSafe(|| run(variant, profile, seed)))
+        .err()
+        .map(|payload| panic_message(&*payload))
+}
+
+/// ADR-0408's joint-configuration schedule, pinned: a primary that is a
+/// voter of the old half only releases 84 with K = 1 per configuration.
+/// Counting each configuration's own holders, no designee lacks it; counting
+/// the primary in the half it is not a voter of loses it.
+#[test]
+fn the_joint_configuration_failover_schedule_keeps_every_released_commit() {
+    let reached = run(Variant::Correct, FAILOVER, FAILOVER_PINNED[1]);
+    assert!(reached.failover_after_release);
+    let lost = loss(
+        Variant::PrimaryCountedOutsideConfiguration,
+        FAILOVER,
+        FAILOVER_PINNED[1],
+    );
+    assert!(
+        lost.as_deref()
+            .is_some_and(|message| message.contains("designee 1 at 8 lacks released (84,")),
+        "counting the primary outside its configuration no longer loses 84: {lost:?}"
+    );
+}
+
+/// The growth schedule of the same shape, pinned: a joint configuration
+/// [{0, 1, 2}, {0, 2, 4}] during a membership change.
+#[test]
+fn the_joint_configuration_growth_schedule_keeps_every_released_commit() {
+    let reached = run(Variant::Correct, GROWTH, GROWTH_PINNED[0]);
+    assert!(reached.joint_release);
+    let lost = loss(
+        Variant::PrimaryCountedOutsideConfiguration,
+        GROWTH,
+        GROWTH_PINNED[0],
+    );
+    assert!(
+        lost.as_deref()
+            .is_some_and(|message| message.contains("designee 2 at 7 lacks released (94,")),
+        "counting the primary outside its configuration no longer loses 94: {lost:?}"
     );
 }
 
@@ -3800,11 +3743,20 @@ fn a_frame_applied_below_the_vote_is_caught() {
 }
 
 #[test]
-fn a_ranking_without_lineage_is_caught() {
-    assert_caught_by(
-        Variant::IgnoresLineage,
-        FAILOVER,
-        "off the latest designated lineage",
+fn lineage_precedence_is_caught() {
+    assert_caught_by(Variant::LineagePrecedence, FAILOVER, "lacks released");
+}
+
+#[test]
+/// The joint-configuration loss is rarer than 1 in 2,000 runs from the
+/// control base, so the search starts from the pinned growth seed, part of
+/// the exploration bases (ADR-0408 Checks).
+fn a_primary_counted_outside_its_configuration_is_caught() {
+    assert_caught_after(
+        Variant::PrimaryCountedOutsideConfiguration,
+        GROWTH,
+        &GROWTH_PINNED,
+        "lacks released",
     );
 }
 
@@ -3813,7 +3765,7 @@ fn a_ranking_by_sequence_alone_is_caught() {
     assert_caught_by(
         Variant::RanksBySequence,
         FAILOVER,
-        "the latest designated lineage",
+        "the designee ranks below a report it used",
     );
 }
 
@@ -3903,7 +3855,8 @@ fn replay_one_seed_with_its_trace() {
         Variant::LeaseOnMonotonicClock,
         Variant::TransferWithAdmissionOpen,
         Variant::AppliesBelowVote,
-        Variant::IgnoresLineage,
+        Variant::LineagePrecedence,
+        Variant::PrimaryCountedOutsideConfiguration,
         Variant::RanksBySequence,
         Variant::RankBeforeSequence,
         Variant::IgnoresPreparedRank,
@@ -3913,7 +3866,6 @@ fn replay_one_seed_with_its_trace() {
         Variant::TruncatesToBoundary,
         Variant::RaisedFromHeader,
         Variant::PromotesAtVote,
-        Variant::ChainRuleLineage,
     ]
     .into_iter()
     .find(|variant| format!("{variant:?}") == parts[1])
@@ -3928,13 +3880,4 @@ fn replay_one_seed_with_its_trace() {
     if let Err(payload) = outcome {
         std::panic::resume_unwind(payload);
     }
-}
-
-#[test]
-fn lineage_by_the_chain_rule_alone_loses_a_released_commit() {
-    assert_caught_by(
-        Variant::ChainRuleLineage,
-        FAILOVER,
-        "the designee ranks below a report on the latest designated lineage",
-    );
 }
