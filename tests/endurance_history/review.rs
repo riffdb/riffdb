@@ -105,6 +105,45 @@ fn b_read(
     record
 }
 
+/// A primary-policy read of `key` in profile B's database.
+fn b_key_read(
+    op: &'static str,
+    node: &'static str,
+    key: &'static str,
+    snapshot: u64,
+    tail: &'static [(u64, &'static str)],
+    invoke: u64,
+    ret: u64,
+) -> Record {
+    let mut record = b_read(op, node, snapshot, tail, invoke, ret);
+    if let Record::Read(r) = &mut record {
+        r.key = key.into();
+    }
+    record
+}
+
+/// The history declares the profile A database as profile B, and a fence
+/// and promotion there claim to accept the loss of e6.
+fn lying_profile(h: &mut History) {
+    for record in h.worker("orchestrator") {
+        if let Record::Profile(p) = record
+            && p.database == "default"
+        {
+            p.profile = Profile::B;
+        }
+    }
+    final_logs(h, "k1", &["e1", "e2"]);
+    h.worker("orchestrator")
+        .push(fence("default", 1, 13, 14, 5900));
+    h.worker("orchestrator").push(Record::Promotion(Promotion {
+        database: "default".into(),
+        new_incarnation: 2,
+        applied_sequence: 13,
+        rpo_sequences: 1,
+        observed_ns: t(5950),
+    }));
+}
+
 struct Counterexample {
     name: &'static str,
     class: &'static str,
@@ -474,6 +513,117 @@ fn counterexamples() -> Vec<Counterexample> {
                 final_logs(h, "k1", &["e1", "e2", "e7"]);
             },
         },
+        // Round two of the review.
+        Counterexample {
+            name: "an unknown write read at or below the frontier, then missed after promotion",
+            class: "stale_read",
+            complete: true,
+            continuous: true,
+            plant: |h| {
+                let mut write = unknown_write(
+                    "b",
+                    "b-primary",
+                    "kb3",
+                    "ebu",
+                    "RDB-UNCERTAIN-0101",
+                    2000,
+                    2010,
+                );
+                if let Record::Write(w) = &mut write {
+                    w.op = "wbu".into();
+                }
+                let seen = b_key_read("rbu0", "b-primary", "kb3", 3, &[(1, "ebu")], 2050, 2060);
+                let missed = b_key_read("rbu1", "b-follower", "kb3", 5, &[], 3500, 3510);
+                h.worker("rust-b").extend([write, seen, missed]);
+                h.worker("orchestrator").push(support::log(
+                    "cp-b",
+                    "b",
+                    "b-follower",
+                    "kb3",
+                    &["ebu"],
+                ));
+            },
+        },
+        Counterexample {
+            name: "an execution failure in a fault-free window",
+            class: "unexpected_error",
+            complete: true,
+            continuous: true,
+            plant: |h| {
+                h.worker("rust-1").push(support::failed(
+                    "wc0",
+                    0,
+                    "k8",
+                    "ec0",
+                    ResultClass::Failed,
+                    "RDB-COMMAND-0102",
+                    100_000,
+                    100_005,
+                ));
+            },
+        },
+        Counterexample {
+            name: "a freshness refusal on a causal read in a fault-free window",
+            class: "unexpected_error",
+            complete: true,
+            continuous: true,
+            plant: |h| {
+                let mut refused = read(Rd {
+                    op: "rf",
+                    node: "follower",
+                    key: "k1",
+                    policy: ReadPolicy::Causal,
+                    token: Some(14),
+                    snapshot: 0,
+                    tail: &[],
+                    length: 0,
+                    version: 1,
+                    // Past the last recovery (1,500 ms) plus the 60 s grace.
+                    invoke: 100_000,
+                    ret: 100_010,
+                });
+                if let Record::Read(r) = &mut refused {
+                    r.result = ResultClass::Failed;
+                    r.error = Some("RDB-PROJECTION-0103".into());
+                    r.snapshot = None;
+                    r.length = None;
+                    r.contract_version = None;
+                }
+                h.worker("go-1").push(refused);
+            },
+        },
+        Counterexample {
+            name: "an internal defect inside a restart window",
+            class: "unexpected_error",
+            complete: true,
+            continuous: true,
+            plant: |h| {
+                h.worker("rust-1").push(support::failed(
+                    "wi",
+                    0,
+                    "k8",
+                    "ei",
+                    ResultClass::Failed,
+                    "RDB-INTERNAL-0001",
+                    1200,
+                    1210,
+                ));
+            },
+        },
+        Counterexample {
+            name: "a history declaring a profile the manifest does not bind",
+            class: "profile_mismatch",
+            complete: true,
+            continuous: true,
+            plant: lying_profile,
+        },
+        Counterexample {
+            name: "a lying profile B declaration does not excuse a lost profile A write",
+            class: "lost_acknowledged_write",
+            complete: true,
+            continuous: false,
+            plant: lying_profile,
+        },
     ]
 }
 
@@ -578,6 +728,32 @@ fn accepted() -> Vec<Accepted> {
                         l.length = 3;
                     }
                 }
+            },
+        },
+        Accepted {
+            name: "a freshness refusal on a causal follower read inside a restart window",
+            plant: |h| {
+                let mut refused = read(Rd {
+                    op: "rf",
+                    node: "follower",
+                    key: "k1",
+                    policy: ReadPolicy::Causal,
+                    token: Some(14),
+                    snapshot: 0,
+                    tail: &[],
+                    length: 0,
+                    version: 1,
+                    invoke: 1200,
+                    ret: 1210,
+                });
+                if let Record::Read(r) = &mut refused {
+                    r.result = ResultClass::Failed;
+                    r.error = Some("RDB-PROJECTION-0103".into());
+                    r.snapshot = None;
+                    r.length = None;
+                    r.contract_version = None;
+                }
+                h.worker("go-1").push(refused);
             },
         },
         Accepted {

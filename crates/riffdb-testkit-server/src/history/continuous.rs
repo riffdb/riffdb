@@ -8,8 +8,10 @@
 //! by history length. A checkpoint log shorter than a position the window
 //! saw is a lost acknowledged or vanished unknown write. An accepted profile
 //! B promotion forgets only what its range may have lost: each key's
-//! positions after the last write at or below the follower frontier. Anything
-//! the window cannot decide is left to the complete check.
+//! positions after the last acknowledged write, or the longest read, at or
+//! below the follower frontier; what survives floors the new lineage's
+//! linearizable reads. Anything the window cannot decide is left to the
+//! complete check.
 
 use super::global::{Global, RealTimeFloor};
 use super::meta::{Config, Meta};
@@ -28,6 +30,9 @@ struct KeyWindow {
     positions: BTreeMap<u64, (String, OpRef)>,
     /// Acknowledged appends of the current lineage: sequence to position.
     writes: BTreeMap<u64, (u64, OpRef)>,
+    /// Read lengths by snapshot, kept as a staircase: each entry's length
+    /// exceeds every entry at a lower snapshot.
+    observed: BTreeMap<u64, (u64, OpRef)>,
     floor: RealTimeFloor,
     touched_ns: u64,
 }
@@ -39,6 +44,39 @@ impl KeyWindow {
             .range(..=sequence)
             .map(|(_, &(position, at))| (position, at))
             .max_by_key(|&(position, _)| position)
+    }
+
+    /// Notes a read of `length` at `snapshot` of the current lineage.
+    fn observe(&mut self, snapshot: u64, length: u64, at: OpRef) {
+        if self
+            .observed
+            .range(..=snapshot)
+            .next_back()
+            .is_some_and(|(_, &(known, _))| known >= length)
+        {
+            return;
+        }
+        self.observed
+            .retain(|&s, &mut (known, _)| s < snapshot || known > length);
+        self.observed.insert(snapshot, (length, at));
+        if self.observed.len() > MAX_KEY_POSITIONS {
+            // Forgetting the lowest only weakens what a promotion carries.
+            self.observed.pop_first();
+        }
+    }
+
+    /// The longest prefix known to survive a fence at `frontier`: the last
+    /// acknowledged write, or the longest read, at or below it.
+    fn surviving(&self, frontier: u64) -> Option<(u64, OpRef)> {
+        let read = self
+            .observed
+            .range(..=frontier)
+            .next_back()
+            .map(|(_, &observed)| observed);
+        match (self.covered(frontier), read) {
+            (Some(write), Some(read)) => Some(if read.0 > write.0 { read } else { write }),
+            (write, read) => write.or(read),
+        }
     }
 }
 
@@ -93,7 +131,7 @@ impl ContinuousChecker {
     #[must_use]
     pub fn new(config: Config) -> Self {
         Self {
-            meta: Meta::default(),
+            meta: Meta::new(&config),
             global: Global::new(config.clone()),
             config,
             keys: HashMap::new(),
@@ -240,6 +278,9 @@ impl ContinuousChecker {
         }
         let window_ns = self.config.window_ns;
         let window = self.key(&r.database, &r.key, r.return_ns);
+        if let Some(snapshot) = r.snapshot {
+            window.observe(snapshot, length, at);
+        }
         if r.policy == ReadPolicy::Primary {
             if let Some((h, h_at)) = window.floor.before(r.invoke_ns)
                 && length < h
@@ -368,8 +409,9 @@ impl ContinuousChecker {
             if db != database {
                 continue;
             }
-            let survivor = window.covered(after);
+            let survivor = window.surviving(after);
             window.writes.retain(|&sequence, _| sequence <= after);
+            window.observed.retain(|&snapshot, _| snapshot <= after);
             let cut = survivor.map_or(0, |(position, _)| position);
             let _lost = window.positions.split_off(&(cut + 1));
             window.floor = RealTimeFloor::default();

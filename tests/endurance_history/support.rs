@@ -9,6 +9,7 @@
 //! promotion, a same-key outcome lookup, and a final quiescent checkpoint
 //! with every node's full logs.
 
+use riffdb_testkit_server::history::Config;
 use riffdb_testkit_server::history::record::*;
 use std::fs::File;
 use std::io::{BufWriter, Write as _};
@@ -17,6 +18,15 @@ use std::path::{Path, PathBuf};
 pub(crate) const MS: u64 = 1_000_000;
 pub(crate) const S: u64 = 1_000 * MS;
 const T0: u64 = 10_000 * S;
+
+/// The checker configuration with the run manifest's profile binding for
+/// every database the synthetic histories use.
+pub(crate) fn config() -> Config {
+    Config::default()
+        .with_profile("default", Profile::A)
+        .with_profile("b", Profile::B)
+        .with_profile("selftest", Profile::A)
+}
 
 /// A time `ms` milliseconds into the run.
 pub(crate) const fn t(ms: u64) -> u64 {
@@ -245,7 +255,7 @@ pub(crate) fn clean() -> History {
             "k1",
             "e4",
             ResultClass::Failed,
-            "RDB-COMMAND-0102",
+            "RDB-INPUT-0101",
             400,
             405,
         ),

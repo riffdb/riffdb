@@ -13,13 +13,13 @@
 //! provably happened before any request byte could reach a server, which is
 //! `failed` because nothing was submitted.
 //!
-//! Decision 16 also requires every error to be expected. Outside an observed
-//! fault window (plus the 60-second retry grace), only the refusals the
-//! workload provokes on purpose are expected: invalid input, an execution
-//! failure, a reused idempotency key, follower and fencing refusals, a pruned
-//! history, an unsatisfied freshness floor, a revoked or denied capability,
-//! a stale contract or cursor, and a retired snapshot. Storage, uncertainty,
-//! deadline, capacity, cancellation, protocol, and internal errors are not.
+//! Decision 16 also requires the table to say in which scenarios each kind
+//! is expected ([`expectation`]). Some codes are expected nowhere, inside a
+//! fault window too: an internal defect, a protocol violation, a command
+//! execution failure, every other code whose recovery is to contact an
+//! operator, and the request, query, and size refusals the workload never
+//! provokes. Every other code is expected only for the operation, node role,
+//! and scenario that provokes it; anywhere else it is unexpected.
 
 use super::record::ResultClass;
 use riffdb_errors::{APPLICATION_ERROR_CODES, ApplicationErrorCode, ApplicationRecoveryAction};
@@ -48,26 +48,77 @@ fn registered(code: &str) -> Option<ApplicationErrorCode> {
         .find(|candidate| candidate.as_str() == code)
 }
 
-/// Whether a typed error is expected in a fault-free window.
+/// Where the error table expects a typed error (ADR-0385 decision 16).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Expectation {
+    /// Nowhere, inside a fault window too.
+    Never,
+    /// A write: the workload submits invalid input and reuses idempotency
+    /// keys with another input on purpose.
+    Write,
+    /// A write or probe sent to a node other than its database's current
+    /// primary (the node of the latest acknowledged write or accepted probe).
+    NonPrimary,
+    /// A write or probe after its database was fenced.
+    Fenced,
+    /// A causal or bounded read at a node other than the primary, during a
+    /// recorded fault window plus the grace.
+    LaggingRead,
+    /// A read after the first recorded retention prune.
+    Pruned,
+    /// Any operation once a contract migration of its database is prepared.
+    Migrating,
+    /// Any operation after a restore or an accepted promotion of its
+    /// database, which starts a new incarnation.
+    Reincarnated,
+    /// Any operation during a recorded fault window plus the grace.
+    Fault,
+}
+
+/// The scenario a typed error is expected in; `None` for a code outside
+/// the closed table.
 #[must_use]
-pub fn expected_without_fault(code: &str) -> bool {
+pub fn expectation(code: &str) -> Option<Expectation> {
     use ApplicationErrorCode as C;
-    registered(code).is_some_and(|code| {
-        matches!(
-            code,
-            C::InputInvalid
-                | C::CommandExecutionFailed
-                | C::IdempotencyKeyReuse
-                | C::FollowerMode
-                | C::PrimaryFenced
-                | C::HistoryPruned
-                | C::FreshnessUnsatisfied
-                | C::AuthorizationDenied
-                | C::CapabilityRevoked
-                | C::ContractMismatch
-                | C::CursorInvalid
-                | C::SnapshotRetired
-        )
+    use Expectation as E;
+    if code == NOT_SUBMITTED {
+        return Some(E::Fault);
+    }
+    let code = registered(code)?;
+    // A fenced primary refuses admission for good and asks for an operator;
+    // a fence is the scenario that provokes it, so it alone of those codes
+    // is expected, and only after a fence.
+    if code == C::PrimaryFenced {
+        return Some(E::Fenced);
+    }
+    if code.recovery_action() == ApplicationRecoveryAction::ContactOperator {
+        return Some(E::Never);
+    }
+    Some(match code {
+        C::InputInvalid | C::IdempotencyKeyReuse => E::Write,
+        C::FollowerMode => E::NonPrimary,
+        C::FreshnessUnsatisfied => E::LaggingRead,
+        C::HistoryPruned | C::SnapshotRetired => E::Pruned,
+        C::ContractMismatch | C::CursorInvalid | C::QueryUnavailable | C::ModuleUnavailable => {
+            E::Migrating
+        }
+        C::HistoryIncarnationMismatch => E::Reincarnated,
+        C::StorageUnavailable
+        | C::OutcomeUnknown
+        | C::OperationCancelled
+        | C::DeadlineExceeded
+        | C::Overloaded
+        | C::ProjectionDiverged
+        | C::AuthorizationDenied
+        | C::CapabilityRevoked => E::Fault,
+        C::InvalidRequest
+        | C::QueryInvalid
+        | C::ResponseTooLarge
+        | C::ProjectedSourceRequired
+        | C::InternalDefect
+        | C::CommandExecutionFailed
+        | C::ProtocolInvalid
+        | C::PrimaryFenced => E::Never,
     })
 }
 

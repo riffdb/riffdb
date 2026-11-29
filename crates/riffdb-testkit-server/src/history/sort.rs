@@ -24,8 +24,20 @@ pub(crate) const MAX_FAN_IN: usize = 64;
 
 /// An estimate of a fact's heap footprint beyond its inline size.
 pub(crate) trait Footprint {
-    /// Bytes the fact owns on the heap.
+    /// Bytes the fact's heap allocations cost, each counted with
+    /// [`allocation`].
     fn heap_bytes(&self) -> usize;
+}
+
+/// What one heap allocation of `len` bytes costs: the allocator rounds it
+/// up to a 16-byte granule and adds a 16-byte header. An empty string or
+/// vector allocates nothing.
+pub(crate) const fn allocation(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        len.div_ceil(16) * 16 + 16
+    }
 }
 
 /// Accumulates facts and spills sorted runs.

@@ -3,13 +3,13 @@
 //! These consume records in order time with state bounded by databases,
 //! nodes, consumers, one window of probe rounds per database, pending
 //! faults, and the latency windows: the one-primary rule, contract-version
-//! monotonicity, the result table and which errors a fault-free window
-//! expects, retries, recovery ceilings, latency of every attempt, causal
+//! monotonicity, the result table and the scenario each error is expected
+//! in, retries, recovery ceilings, latency of every attempt, causal
 //! tokens, read shape, consumer checkpoints, retention, projections, sagas,
 //! conservation, ANN scope and recall, checkpoints, and each fence and
 //! promotion against its database's profile.
 
-use super::classify::{class_of, expected_without_fault, history_pruned_code};
+use super::classify::{Expectation, class_of, expectation, history_pruned_code};
 use super::histogram::{LatencyHistogram, MAX_NS};
 use super::meta::{Config, Meta};
 use super::record::{
@@ -87,6 +87,22 @@ struct ProbeRounds {
     opened: VecDeque<(u64, u64)>,
 }
 
+/// The operation a typed error answered, and where it was sent.
+struct Answered<'a> {
+    op: Op,
+    node: &'a str,
+    database: &'a str,
+    invoke_ns: u64,
+    return_ns: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Write,
+    Read(ReadPolicy),
+    Probe,
+}
+
 #[derive(Default)]
 struct AnnAggregate {
     hits: u64,
@@ -103,6 +119,9 @@ pub(crate) struct Global {
     windows: BTreeMap<u64, LatencyWindow>,
     highest_incarnation: HashMap<String, (u64, OpRef)>,
     probe_rounds: HashMap<String, ProbeRounds>,
+    /// Each database's current primary: the node of its latest acknowledged
+    /// write or accepted probe.
+    primaries: HashMap<String, String>,
     versions: HashMap<(String, String), RealTimeFloor>,
     pending_recoveries: Vec<PendingRecovery>,
     consumer_positions: HashMap<(String, String), (u64, OpRef)>,
@@ -118,6 +137,7 @@ impl Global {
             windows: BTreeMap::new(),
             highest_incarnation: HashMap::new(),
             probe_rounds: HashMap::new(),
+            primaries: HashMap::new(),
             versions: HashMap::new(),
             pending_recoveries: Vec::new(),
             consumer_positions: HashMap::new(),
@@ -140,7 +160,17 @@ impl Global {
             Record::Probe(p) => {
                 self.totals.probes += 1;
                 if let Some(error) = &p.error {
-                    self.error(meta, error, None, p.invoke_ns, p.return_ns, at, v);
+                    let answered = Answered {
+                        op: Op::Probe,
+                        node: &p.node,
+                        database: &p.database,
+                        invoke_ns: p.invoke_ns,
+                        return_ns: p.return_ns,
+                    };
+                    self.error(meta, error, None, &answered, at, v);
+                }
+                if p.accepted {
+                    self.primaries.insert(p.database.clone(), p.node.clone());
                 }
                 self.latency(p.invoke_ns, p.return_ns, None, at, v);
                 let window_ns = self.config.window_ns;
@@ -265,11 +295,19 @@ impl Global {
         // Every attempt is a latency sample, whatever its result.
         self.latency(w.invoke_ns, w.return_ns, Some(true), at, v);
         if let Some(error) = &w.error {
-            self.error(meta, error, Some(w.result), w.invoke_ns, w.return_ns, at, v);
+            let answered = Answered {
+                op: Op::Write,
+                node: &w.node,
+                database: &w.database,
+                invoke_ns: w.invoke_ns,
+                return_ns: w.return_ns,
+            };
+            self.error(meta, error, Some(w.result), &answered, at, v);
         }
         if w.result != ResultClass::Ok {
             return;
         }
+        self.primaries.insert(w.database.clone(), w.node.clone());
         let incarnation = w.incarnation.unwrap_or(0);
         match self.highest_incarnation.get(&w.database) {
             Some(&(highest, highest_at)) if incarnation < highest => {
@@ -326,7 +364,14 @@ impl Global {
         self.attempt(meta, r.attempt, r.invoke_ns, at, v);
         self.latency(r.invoke_ns, r.return_ns, Some(false), at, v);
         if let Some(error) = &r.error {
-            self.error(meta, error, None, r.invoke_ns, r.return_ns, at, v);
+            let answered = Answered {
+                op: Op::Read(r.policy),
+                node: &r.node,
+                database: &r.database,
+                invoke_ns: r.invoke_ns,
+                return_ns: r.return_ns,
+            };
+            self.error(meta, error, None, &answered, at, v);
         }
         if r.result != ResultClass::Ok {
             return;
@@ -360,28 +405,65 @@ impl Global {
     }
 
     /// Checks one typed error: in the closed table, classified as the table
-    /// says, and expected unless a fault window (plus the grace) overlaps
-    /// the operation.
-    #[allow(clippy::too_many_arguments, reason = "one error's context")]
+    /// says, and answering the operation, node role, and scenario the table
+    /// expects it in.
     fn error(
         &self,
         meta: &Meta,
         error: &str,
         recorded: Option<ResultClass>,
-        invoke_ns: u64,
-        return_ns: u64,
+        op: &Answered<'_>,
         at: OpRef,
         v: &mut Violations,
     ) {
         if !typed(error, recorded, at, v) {
             return;
         }
-        if !expected_without_fault(error)
-            && !meta.overlaps_fault(invoke_ns, return_ns, self.config.retry_grace_ns)
-        {
+        let Some(expected) = expectation(error) else {
+            return;
+        };
+        let faulted =
+            || meta.overlaps_fault(op.invoke_ns, op.return_ns, self.config.retry_grace_ns);
+        let primary = self.primaries.get(op.database).map(String::as_str);
+        let to_follower = primary.is_some_and(|primary| primary != op.node);
+        let (fits, scope) = match expected {
+            Expectation::Never => (false, ""),
+            Expectation::Write => (op.op == Op::Write, " but on a write"),
+            Expectation::NonPrimary => (
+                matches!(op.op, Op::Write | Op::Probe) && to_follower,
+                " but on a write or probe sent to a node other than the primary",
+            ),
+            Expectation::Fenced => (
+                matches!(op.op, Op::Write | Op::Probe) && meta.fenced_by(op.database, op.return_ns),
+                " but on a write or probe after its database was fenced",
+            ),
+            Expectation::LaggingRead => (
+                matches!(op.op, Op::Read(ReadPolicy::Causal | ReadPolicy::Bounded))
+                    && primary != Some(op.node)
+                    && faulted(),
+                " but on a causal or bounded follower read during a fault window",
+            ),
+            Expectation::Pruned => (
+                matches!(op.op, Op::Read(_))
+                    && meta
+                        .first_prune_ns
+                        .is_some_and(|prune| prune <= op.return_ns),
+                " but on a read after a retention prune",
+            ),
+            Expectation::Migrating => (
+                meta.migrating(op.database, op.return_ns),
+                " but once a contract migration is prepared",
+            ),
+            Expectation::Reincarnated => (
+                meta.reincarnated(op.database, op.return_ns),
+                " but after a restore or accepted promotion",
+            ),
+            Expectation::Fault => (faulted(), " but during a fault window plus 60 s"),
+        };
+        if !fits {
             v.push(Violation::new(
                 V::UnexpectedError,
-                format!("{error} outside every observed fault window plus 60 s"),
+                format!("{error} is expected nowhere{scope}"),
                 &[at],
             ));
         }

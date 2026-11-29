@@ -25,7 +25,7 @@ use riffdb_testkit_server::history::histogram::{LatencyHistogram, MAX_NS, MIN_NS
 use riffdb_testkit_server::history::record::*;
 use riffdb_testkit_server::history::recorder::{Recorder, monotonic_ns};
 use riffdb_testkit_server::history::{
-    Config, Report, ViolationClass as V, check_complete, check_continuous,
+    Report, ViolationClass as V, check_complete, check_continuous,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,7 +35,7 @@ fn run(history: &History, dir: &Path) -> (Report, Report) {
     let files: Vec<PathBuf> = history.write(dir);
     let scratch = dir.join("scratch");
     std::fs::create_dir(&scratch).unwrap();
-    let config = Config::default();
+    let config = support::config();
     let complete = check_complete(&files, &scratch, &config).unwrap();
     assert_eq!(
         std::fs::read_dir(&scratch).unwrap().count(),
@@ -629,13 +629,13 @@ fn history_oracle_refuses_malformed_and_out_of_order_files() {
     let mut text = std::fs::read_to_string(&files[0]).unwrap();
     text.push_str("{\"kind\":\"write\",\"unknown_field\":1}\n");
     std::fs::write(&files[0], &text).unwrap();
-    let report = check_complete(&files, &scratch, &Config::default()).unwrap();
+    let report = check_complete(&files, &scratch, &support::config()).unwrap();
     assert!(report.has(V::MalformedHistory), "{:?}", report.counts);
 
     let headless = dir.join("headless.history.jsonl");
     let body: String = text.lines().skip(1).map(|l| format!("{l}\n")).collect();
     std::fs::write(&headless, body).unwrap();
-    let report = check_continuous(&[headless], &scratch, &Config::default()).unwrap();
+    let report = check_continuous(&[headless], &scratch, &support::config()).unwrap();
     assert!(report.has(V::MalformedHistory), "{:?}", report.counts);
 }
 
@@ -737,7 +737,7 @@ fn every_language_recorder_writes_the_shared_format_on_the_shared_clock() {
                 idempotency_key: "rust-i1".into(),
                 input_digest: digest("rust-e1"),
                 result: ResultClass::Failed,
-                error: Some("RDB-COMMAND-0102".into()),
+                error: Some("RDB-INPUT-0101".into()),
                 commit_sequence: None,
                 incarnation: None,
                 contract_version: None,
@@ -792,6 +792,6 @@ fn every_language_recorder_writes_the_shared_format_on_the_shared_clock() {
     }
     let scratch = dir.join("scratch");
     std::fs::create_dir(&scratch).unwrap();
-    let report = check_continuous(&files, &scratch, &Config::default()).unwrap();
+    let report = check_continuous(&files, &scratch, &support::config()).unwrap();
     assert!(report.passed(), "{report:#?}");
 }

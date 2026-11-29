@@ -119,11 +119,14 @@ pub enum ViolationClass {
     ReadSnapshotInconsistent,
     /// A response's replay flag disagrees with the attempts before it (OUT-001).
     ReplayFlagInconsistent,
-    /// A typed error the fault-free table does not expect, outside every
-    /// observed fault window plus 60 seconds.
+    /// A typed error outside the operation, node role, and scenario the
+    /// error table expects it in.
     UnexpectedError,
     /// A same-key outcome lookup disagrees with the operation's outcome.
     OutcomeLookupDisagrees,
+    /// A history's profile declaration disagrees with the run manifest's
+    /// binding, or names a database the manifest does not bind.
+    ProfileMismatch,
 }
 
 /// One violated invariant.

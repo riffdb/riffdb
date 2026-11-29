@@ -1,10 +1,13 @@
 //! The complete check's memory does not grow with history length.
 //!
-//! A child process checks a history of `n` acknowledged appends to one hot
-//! key, the worst case for every per-key join, and reports its peak resident
-//! set. The peak for a history four times longer must stay within a few
-//! mebibytes of the shorter one's. Debug builds compare 50,000 with 200,000
-//! appends; release builds compare 250,000 with 1,000,000.
+//! A child process checks a history on one hot key, the worst case for every
+//! per-key join, and reports its peak resident set. Two shapes are checked:
+//! `n` acknowledged appends, and 256 appends followed by `n` reads that each
+//! return the full 256-entry window, the largest fact a sort holds. The
+//! peak for a history four times longer must stay within a few mebibytes of
+//! the shorter one's. Debug builds compare 50,000 with 200,000 appends and
+//! 2,000 with 8,000 reads; release builds compare 250,000 with 1,000,000
+//! appends and 8,000 with 32,000 reads.
 
 use riffdb_testkit::scratch::ScratchDir;
 use riffdb_testkit_server::history::record::*;
@@ -16,6 +19,8 @@ use std::process::Command;
 
 const CHILD: &str = "RIFFDB_HISTORY_MEMORY_CHILD";
 const TEST: &str = "memory::complete_check_memory_does_not_grow_with_history_length";
+/// The window every read of the read-heavy shape returns.
+const WINDOW: u64 = 256;
 const MS: u64 = 1_000_000;
 const T0: u64 = 10_000 * 1_000 * MS;
 
@@ -36,8 +41,10 @@ fn header(out: &mut BufWriter<File>, worker: &str) {
     );
 }
 
-/// Writes `n` appends to one key, 10 ms apart, and the final checkpoint.
-fn hot_key_history(dir: &Path, n: u64) -> Vec<PathBuf> {
+/// Writes `appends` appends to one key, 10 ms apart, then `reads` reads of
+/// its whole window, then the final checkpoint.
+fn hot_key_history(dir: &Path, appends: u64, reads: u64) -> Vec<PathBuf> {
+    let n = appends;
     let writes = dir.join("hot.history.jsonl");
     let mut out = BufWriter::new(File::create(&writes).unwrap());
     header(&mut out, "hot");
@@ -67,6 +74,36 @@ fn hot_key_history(dir: &Path, n: u64) -> Vec<PathBuf> {
             }),
         );
     }
+    let tail: Vec<TailEntry> = (n.saturating_sub(WINDOW) + 1..=n)
+        .map(|position| TailEntry {
+            position,
+            element: format!("e{position}"),
+        })
+        .collect();
+    for j in 1..=reads {
+        let invoke = T0 + (n + j) * 10 * MS;
+        line(
+            &mut out,
+            &Record::Read(Read {
+                op: format!("r{j}"),
+                attempt: 0,
+                invoke_ns: invoke,
+                return_ns: invoke + MS,
+                node: "primary".into(),
+                database: "default".into(),
+                key: "hot".into(),
+                policy: ReadPolicy::Available,
+                token_sequence: None,
+                result: ResultClass::Ok,
+                error: None,
+                snapshot: Some(n),
+                contract_version: Some(1),
+                length: Some(n),
+                window: WINDOW as u16,
+                tail: tail.clone(),
+            }),
+        );
+    }
     out.flush().unwrap();
     let orchestrator = dir.join("orchestrator.history.jsonl");
     let mut out = BufWriter::new(File::create(&orchestrator).unwrap());
@@ -78,7 +115,7 @@ fn hot_key_history(dir: &Path, n: u64) -> Vec<PathBuf> {
             profile: Profile::A,
         }),
     );
-    let started = T0 + (n + 1) * 10 * MS;
+    let started = T0 + (n + reads + 1) * 10 * MS;
     line(
         &mut out,
         &Record::Checkpoint(Checkpoint {
@@ -127,35 +164,36 @@ fn peak_rss_kib() -> u64 {
         .expect("VmHWM in /proc/self/status")
 }
 
-fn child(dir: &str, n: u64) {
+fn child(dir: &str, appends: u64, reads: u64) {
     let dir = Path::new(dir);
-    let files = hot_key_history(dir, n);
+    let files = hot_key_history(dir, appends, reads);
     let scratch = dir.join("scratch");
     std::fs::create_dir(&scratch).unwrap();
     let before = peak_rss_kib();
     let config = Config {
         sort_bytes: 2 << 20,
-        ..Config::default()
+        ..super::support::config()
     };
     let report = check_complete(&files, &scratch, &config).unwrap();
     assert!(report.passed(), "{:?}", report.violations);
-    assert_eq!(report.totals.write_attempts, n);
+    assert_eq!(report.totals.write_attempts, appends);
+    assert_eq!(report.totals.read_attempts, reads);
     assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
     println!("peak_rss_kib={} before={before}", peak_rss_kib());
 }
 
-/// Checks a history of `n` appends in a child process; its peak RSS in KiB.
-fn measure(n: u64) -> u64 {
+/// Checks a hot-key history in a child process; its peak RSS in KiB.
+fn measure(appends: u64, reads: u64) -> u64 {
     let dir = ScratchDir::new("history-memory").unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args([TEST, "--exact", "--nocapture", "--test-threads", "1"])
-        .env(CHILD, format!("{}:{n}", dir.path().display()))
+        .env(CHILD, format!("{}:{appends}:{reads}", dir.path().display()))
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "child for {n} appends failed: {stdout}{}",
+        "child for {appends} appends and {reads} reads failed: {stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
     // The harness prints the line after the test's name.
@@ -170,20 +208,28 @@ fn measure(n: u64) -> u64 {
 #[test]
 fn complete_check_memory_does_not_grow_with_history_length() {
     if let Ok(spec) = std::env::var(CHILD) {
-        let (dir, n) = spec.rsplit_once(':').unwrap();
-        child(dir, n.parse().unwrap());
+        let (rest, reads) = spec.rsplit_once(':').unwrap();
+        let (dir, appends) = rest.rsplit_once(':').unwrap();
+        child(dir, appends.parse().unwrap(), reads.parse().unwrap());
         return;
     }
-    let (short, long) = if cfg!(debug_assertions) {
-        (50_000, 200_000)
+    let (short, long, few, many) = if cfg!(debug_assertions) {
+        (50_000, 200_000, 2_000, 8_000)
     } else {
-        (250_000, 1_000_000)
+        (250_000, 1_000_000, 8_000, 32_000)
     };
-    let small = measure(short);
-    let large = measure(long);
+    let small = measure(short, 0);
+    let large = measure(long, 0);
     println!("peak RSS: {short} appends {small} KiB, {long} appends {large} KiB");
     assert!(
         large <= small + 16 * 1024,
         "peak RSS grew from {small} KiB at {short} appends to {large} KiB at {long}"
+    );
+    let small = measure(WINDOW, few);
+    let large = measure(WINDOW, many);
+    println!("peak RSS: {few} full-window reads {small} KiB, {many} reads {large} KiB");
+    assert!(
+        large <= small + 16 * 1024,
+        "peak RSS grew from {small} KiB at {few} reads to {large} KiB at {many}"
     );
 }

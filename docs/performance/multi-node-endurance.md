@@ -709,29 +709,38 @@ one that committed, else the first submitted. A lookup must return the
 acknowledged outcome, find nothing for a failed write, and, for an unknown
 write, agree with whether it is in the final log.
 
-A fence excuses nothing by itself. Only a promotion receipt in a database
-declared profile B accepts the loss of its fence's range, keyed by profile,
-database, and fenced incarnation; a fence without a promotion, a fence or
-promotion outside profile B, and a profile A receipt with a non-zero RPO are
-violations. An unknown write read and then absent is excused only if every
-read that saw it ran on the fenced primary above the follower frontier; one
-seen at or below the frontier must survive. Each accepted promotion starts a
-new lineage: real-time and snapshot order are checked within a lineage, and
-every surviving write carries into the next.
+Each database's profile comes from the checker's caller, which passes the
+frozen run manifest's binding (`Config::profiles`), never from the history.
+A history's `profile` record is only a cross-check: one that disagrees with
+the binding, or names a database the binding omits, is a profile mismatch,
+and a database with operations but no binding is malformed. A fence excuses
+nothing by itself. Only a promotion receipt in a database bound to profile B
+accepts the loss of its fence's range, keyed by profile, database, and fenced
+incarnation; a fence without a promotion, a fence or promotion outside
+profile B, and a profile A receipt with a non-zero RPO are violations. An
+unknown write read and then absent is excused only if every read that saw it
+ran on the fenced primary above the follower frontier; one seen at or below
+the frontier must survive. Each accepted promotion starts a new lineage:
+real-time and snapshot order are checked within a lineage, and every
+surviving write, and the longest read at a snapshot at or below the
+follower frontier, carries into the next.
 
 `check_complete` streams the files in order time once, then joins facts by
 external sort over scratch files: by idempotency key, by key and position, by
 element, by key and time, by key and commit sequence, by commit sequence, and
 by event. Each sort holds at most `Config::sort_bytes` (32 MiB by default) of
-estimated fact size before spilling a run; runs merge in a tree of fan-in
+estimated fact size, counting each heap allocation rounded to the
+allocator's 16-byte granule plus a 16-byte header, before spilling a run; runs merge in a tree of fan-in
 64, so each fact is rewritten once per level. Each join folds its group into
 a fixed summary instead of collecting it, so memory is bounded by the seven
 sort budgets, one key's 256-entry ring, the real-time floor of one latency
 window, and the fault, checkpoint, fence, and promotion metadata, never by
 history length or by one key's or element's share of it. The
-`endurance_history` test checks a history of appends to one hot key in a
-child process: the peak resident set at 200,000 appends stays within 16 MiB
-of that at 50,000 (debug builds), or at 1,000,000 of 250,000 (release). Run
+`endurance_history` test checks two hot-key histories in a child process:
+appends, and full-window reads, the largest fact a sort holds. The peak
+resident set at 200,000 appends stays within 16 MiB of that at 50,000, and
+at 8,000 reads of that at 2,000 (debug builds); in release, 1,000,000
+appends against 250,000, and 32,000 reads against 8,000. Run
 files are removed as they are merged and when a check ends, on failure too.
 
 `check_continuous` keeps only what a sliding window (600 seconds by default)
@@ -740,8 +749,9 @@ there the per-key order, real-time order of primary reads, failed and
 misplaced elements, causal tokens and snapshots against the acknowledged
 writes it holds, idempotency and replay flags, lookups, and checkpoint logs
 shorter than a position it saw. An accepted profile B promotion forgets only
-each key's positions after its last acknowledged write at or below the
-follower frontier. Anything the window cannot decide, such as a lost write it
+each key's positions after its last acknowledged write, or its longest read,
+at or below the follower frontier, and what survives floors the new
+lineage's linearizable reads. Anything the window cannot decide, such as a lost write it
 no longer holds or a replica difference, is left to the complete check.
 
 The result-class table is computed from the public error registry: a code
@@ -751,12 +761,25 @@ registry is an untyped error. The recorders add one code of their own,
 `client.not_submitted`, `failed`, for a client failure that provably
 happened before any request byte was sent (TLS configuration or handshake,
 request identity generation); any other transport failure leaves the commit
-`unknown`. Outside an observed fault window plus 60 seconds, only the
-refusals the workload provokes on purpose are expected (invalid input, an
-execution failure, a reused idempotency key, follower and fencing refusals,
-a pruned history, an unsatisfied freshness floor, a revoked or denied
-capability, a stale contract or cursor, a retired snapshot); any other error
-there is unexpected. The latency histogram is log-linear with 128 sub-buckets
+`unknown`.
+
+The table also says in which scenario each code is expected, and an error
+anywhere else is unexpected:
+
+| Expected | Codes |
+| --- | --- |
+| Nowhere, inside a fault window too | internal defect, protocol violation, command execution failure, every other code whose recovery is to contact an operator, invalid request, invalid query, response too large, projected source required |
+| On a write | invalid input, idempotency key reuse |
+| On a write or probe sent to a node other than the current primary | follower mode |
+| On a write or probe after its database was fenced | primary fenced |
+| On a causal or bounded read at a node other than the primary, during a fault window plus 60 seconds | freshness unsatisfied |
+| On a read after the first retention prune | history pruned, snapshot retired |
+| Once a contract migration of its database is prepared | contract mismatch, cursor invalid, query unavailable, module unavailable |
+| After a restore or an accepted promotion | history incarnation mismatch |
+| During a fault window plus 60 seconds | storage unavailable, outcome unknown, cancelled, deadline exceeded, overloaded, projection diverged, authorization denied, capability revoked, `client.not_submitted` |
+
+The current primary is the node of the database's latest acknowledged write
+or accepted probe. The latency histogram is log-linear with 128 sub-buckets
 per octave from 1 microsecond to 120 seconds (relative error below 1/128),
 keeps the exact maximum, and refuses a sample outside that range. Every
 attempt is a sample, whatever its result. One-primary probe rounds are kept

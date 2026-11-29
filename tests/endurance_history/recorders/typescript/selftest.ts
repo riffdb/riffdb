@@ -47,7 +47,7 @@ if (path === undefined) {
 }
 const recorder = new Recorder(path, `${LANG}-selftest`, LANG);
 // An element spelled like the encoder's old bigint marker must stay a string.
-recorder.finish(write(`${LANG}-w1`, "#123#", "failed", { error: "RDB-COMMAND-0102" }));
+recorder.finish(write(`${LANG}-w1`, "#123#", "failed", { error: "RDB-INPUT-0101" }));
 recorder.finish(
   write(`${LANG}-w2`, `${LANG}-e2`, "ok", {
     commit_sequence: 1,

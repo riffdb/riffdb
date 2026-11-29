@@ -48,7 +48,7 @@ func run(path string) error {
 		return err
 	}
 	if err := recorder.Finish(write(lang+"-w1", lang+"-e1", "failed",
-		history.Record{"error": "RDB-COMMAND-0102"})); err != nil {
+		history.Record{"error": "RDB-INPUT-0101"})); err != nil {
 		return err
 	}
 	if err := recorder.Finish(write(lang+"-w2", lang+"-e2", "ok", history.Record{

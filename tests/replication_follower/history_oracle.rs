@@ -888,7 +888,9 @@ fn plant(files: &[PathBuf], dir: &Path, change: Planting) -> Vec<PathBuf> {
 
 fn check(files: &[PathBuf], scratch: &Path) -> (Report, Report) {
     std::fs::create_dir_all(scratch).unwrap();
-    let config = Config::default();
+    // The run manifest binds the database to profile B; the history's own
+    // declaration is only a cross-check.
+    let config = Config::default().with_profile(DATABASE, Profile::B);
     (
         check_complete(files, scratch, &config).unwrap(),
         check_continuous(files, scratch, &config).unwrap(),

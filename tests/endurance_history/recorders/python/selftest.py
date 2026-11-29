@@ -43,7 +43,7 @@ def write(op, element, result, extra):
 def main(path):
     recorder = Recorder(path, f"{LANG}-selftest", LANG)
     recorder.finish(write(f"{LANG}-w1", f"{LANG}-e1", "failed",
-                          {"error": "RDB-COMMAND-0102"}))
+                          {"error": "RDB-INPUT-0101"}))
     recorder.finish(write(f"{LANG}-w2", f"{LANG}-e2", "ok", {
         "commit_sequence": 1, "incarnation": 1, "contract_version": 1,
         "outcome_digest": digest(f"{LANG}-outcome"), "position": 1,

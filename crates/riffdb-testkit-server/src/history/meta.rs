@@ -11,6 +11,12 @@
 //! primary_head]` of the fenced incarnation, keyed by profile, database, and
 //! incarnation; a profile A fence or promotion excuses no write, because a
 //! quorum-acknowledged write has RPO zero.
+//!
+//! Each database's profile comes from the caller's [`Config::profiles`], the
+//! frozen run manifest's binding (ADR-0385 decision 19), never from the
+//! history: a `profile` record is only a cross-check, and one that disagrees
+//! with the binding, or names a database the binding omits, is a
+//! [`ViolationClass::ProfileMismatch`].
 
 use super::record::{FaultClass, Profile, Record, ResultClass};
 use super::report::{OpRef, Violation, ViolationClass, Violations};
@@ -22,9 +28,13 @@ use std::path::PathBuf;
 /// The most fault windows, checkpoints, fences, or promotions one history may hold.
 pub(crate) const MAX_META: usize = 100_000;
 
-/// Frozen checker thresholds (ADR-0385 decisions 15 and 16).
+/// Frozen checker thresholds (ADR-0385 decisions 15 and 16) and the run
+/// manifest's database-to-profile binding (decision 19).
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Each database's profile, from the frozen run manifest. A database
+    /// with operations and no binding is a malformed history.
+    pub profiles: BTreeMap<String, Profile>,
     /// Estimated bytes of facts each of the complete check's seven sorts
     /// holds in memory before spilling a run.
     pub sort_bytes: usize,
@@ -51,6 +61,7 @@ impl Default for Config {
     fn default() -> Self {
         const S: u64 = 1_000_000_000;
         Self {
+            profiles: BTreeMap::new(),
             sort_bytes: 32 << 20,
             window_ns: 600 * S,
             latency_window_ns: 300 * S,
@@ -65,6 +76,13 @@ impl Default for Config {
 }
 
 impl Config {
+    /// These thresholds with `database` bound to `profile`.
+    #[must_use]
+    pub fn with_profile(mut self, database: &str, profile: Profile) -> Self {
+        self.profiles.insert(database.to_owned(), profile);
+        self
+    }
+
     /// The recovery ceiling of a fault class, if it is gated.
     #[must_use]
     pub const fn ceiling(&self, class: FaultClass) -> Option<u64> {
@@ -164,9 +182,25 @@ pub(crate) struct Meta {
 }
 
 impl Meta {
+    /// Empty metadata under the manifest's profile binding.
+    pub(crate) fn new(config: &Config) -> Self {
+        Self {
+            profiles: config
+                .profiles
+                .iter()
+                .map(|(d, p)| (d.clone(), *p))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     /// Reads every file once.
-    pub(crate) fn scan(files: &[PathBuf], violations: &mut Violations) -> io::Result<Self> {
-        let mut meta = Self::default();
+    pub(crate) fn scan(
+        files: &[PathBuf],
+        config: &Config,
+        violations: &mut Violations,
+    ) -> io::Result<Self> {
+        let mut meta = Self::new(config);
         let mut ignored = Violations::default();
         let mut merged = Merged::open(files, &mut ignored)?;
         while let Some(located) = merged.next(&mut ignored)? {
@@ -256,17 +290,25 @@ impl Meta {
             Record::Consumers(c) => {
                 self.consumers.insert(c.database.clone(), c.names.clone());
             }
-            Record::Profile(p) => {
-                if let Some(previous) = self.profiles.insert(p.database.clone(), p.profile)
-                    && previous != p.profile
-                {
-                    violations.push(Violation::new(
-                        ViolationClass::MalformedHistory,
-                        format!("database {} is declared under two profiles", p.database),
-                        &[at],
-                    ));
-                }
-            }
+            Record::Profile(p) => match self.profiles.get(&p.database) {
+                Some(bound) if *bound == p.profile => {}
+                Some(bound) => violations.push(Violation::new(
+                    ViolationClass::ProfileMismatch,
+                    format!(
+                        "the history declares {} profile {:?}; the manifest binds {bound:?}",
+                        p.database, p.profile
+                    ),
+                    &[at],
+                )),
+                None => violations.push(Violation::new(
+                    ViolationClass::ProfileMismatch,
+                    format!(
+                        "the history declares {}, which the manifest does not bind",
+                        p.database
+                    ),
+                    &[at],
+                )),
+            },
             Record::Fence(f) => self.fences.push(FenceMeta {
                 database: f.database.clone(),
                 incarnation: f.fenced_incarnation,
@@ -356,6 +398,17 @@ impl Meta {
         u32::try_from(count).unwrap_or(u32::MAX)
     }
 
+    /// Whether a read of `database` in `lineage` at `snapshot` saw only what
+    /// survives the promotion that ends the lineage: its snapshot is at or
+    /// below that fence's follower frontier, which the new primary holds.
+    pub(crate) fn survives(&self, database: &str, lineage: u32, snapshot: u64) -> bool {
+        self.losses
+            .iter()
+            .filter(|loss| loss.database == database)
+            .nth(lineage as usize)
+            .is_some_and(|loss| snapshot <= loss.after)
+    }
+
     /// Whether an unknown write invoked at `invoke_ns`, observed by reads
     /// and then absent, may have been lost to an accepted fence: it was
     /// invoked before the fence, and every read that observed it ran on the
@@ -375,6 +428,31 @@ impl Meta {
                     && loss.after < seen.min_snapshot
                     && seen.max_snapshot <= loss.through
             })
+    }
+
+    /// Whether `database` was fenced at or before `time_ns`.
+    pub(crate) fn fenced_by(&self, database: &str, time_ns: u64) -> bool {
+        self.fences
+            .iter()
+            .any(|fence| fence.database == database && fence.fenced_ns <= time_ns)
+    }
+
+    /// Whether a contract migration of `database` was prepared at or before
+    /// `time_ns`.
+    pub(crate) fn migrating(&self, database: &str, time_ns: u64) -> bool {
+        self.migrations
+            .get(database)
+            .is_some_and(|prepared| prepared.values().any(|&at| at <= time_ns))
+    }
+
+    /// Whether `database` began a new incarnation at or before `time_ns`: a
+    /// restore, or an accepted promotion.
+    pub(crate) fn reincarnated(&self, database: &str, time_ns: u64) -> bool {
+        self.lineage(database, time_ns) > 0
+            || self
+                .faults
+                .iter()
+                .any(|fault| fault.class == FaultClass::Restore && fault.injected_ns <= time_ns)
     }
 
     /// Whether `invoke_ns` lies in a fault window extended by `grace_ns`.

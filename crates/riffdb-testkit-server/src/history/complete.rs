@@ -34,7 +34,7 @@ use super::global::Global;
 use super::meta::{Config, Meta, Observations};
 use super::record::{MAX_TAIL, ReadPolicy, Record, ResultClass, TailEntry};
 use super::report::{OpRef, Report, Violation, ViolationClass as V, Violations, excerpt};
-use super::sort::{ExternalSorter, Footprint};
+use super::sort::{ExternalSorter, Footprint, allocation};
 use super::stream::Merged;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -157,8 +157,13 @@ struct RtFact {
     phase: u8,
     version: u64,
     write: bool,
-    /// A write that survives into every later lineage.
+    /// A version known to survive into every later lineage: a write in the
+    /// final log, or a read at a snapshot at or below the next promotion's
+    /// follower frontier.
     survives: bool,
+    /// Whether the contribution floors its own lineage; a follower read
+    /// only carries what survives.
+    counts: bool,
     at: OpRef,
 }
 
@@ -172,6 +177,9 @@ struct CausalFact {
     /// its snapshot.
     phase: u8,
     value: u64,
+    /// A read at a snapshot at or below the next promotion's follower
+    /// frontier: its length carries into later lineages.
+    survives: bool,
     at: OpRef,
 }
 
@@ -200,20 +208,20 @@ struct EventFact {
 }
 
 fn opt(value: Option<&String>) -> usize {
-    value.map_or(0, String::len)
+    value.map_or(0, |v| allocation(v.len()))
 }
 
 impl Footprint for IdemFact {
     fn heap_bytes(&self) -> usize {
-        self.database.len()
-            + self.idempotency_key.len()
-            + self.worker.len()
-            + self.op.len()
+        allocation(self.database.len())
+            + allocation(self.idempotency_key.len())
+            + allocation(self.worker.len())
+            + allocation(self.op.len())
             + opt(self.error.as_ref())
             + opt(self.outcome.as_ref())
-            + self.input.len()
-            + self.key.len()
-            + self.element.len()
+            + allocation(self.input.len())
+            + allocation(self.key.len())
+            + allocation(self.element.len())
     }
 }
 
@@ -222,48 +230,53 @@ impl Footprint for ElemFact {
         let key = match &self.payload {
             ElemPayload::Write { key, .. }
             | ElemPayload::Final { key, .. }
-            | ElemPayload::Observed { key, .. } => key.len(),
+            | ElemPayload::Observed { key, .. } => allocation(key.len()),
         };
-        self.database.len() + self.element.len() + key
+        allocation(self.database.len()) + allocation(self.element.len()) + key
     }
 }
 
 impl Footprint for PosFact {
     fn heap_bytes(&self) -> usize {
         let payload = match &self.payload {
-            PosPayload::Final { node, element } => node.len() + element.len(),
+            PosPayload::Final { node, element } => {
+                allocation(node.len()) + allocation(element.len())
+            }
             PosPayload::Interim {
                 checkpoint,
                 node,
                 element,
-            } => checkpoint.len() + node.len() + element.len(),
-            PosPayload::Read { tail, .. } => tail
-                .iter()
-                .map(|t| std::mem::size_of::<TailEntry>() + t.element.len())
-                .sum(),
+            } => allocation(checkpoint.len()) + allocation(node.len()) + allocation(element.len()),
+            PosPayload::Read { tail, .. } => {
+                allocation(std::mem::size_of_val(tail.as_slice()))
+                    + tail
+                        .iter()
+                        .map(|t| allocation(t.element.len()))
+                        .sum::<usize>()
+            }
             PosPayload::Length {
                 checkpoint, node, ..
-            } => checkpoint.len() + node.len(),
+            } => allocation(checkpoint.len()) + allocation(node.len()),
         };
-        self.database.len() + self.key.len() + payload
+        allocation(self.database.len()) + allocation(self.key.len()) + payload
     }
 }
 
 impl Footprint for RtFact {
     fn heap_bytes(&self) -> usize {
-        self.database.len() + self.scope.len()
+        allocation(self.database.len()) + allocation(self.scope.len())
     }
 }
 
 impl Footprint for CausalFact {
     fn heap_bytes(&self) -> usize {
-        self.database.len() + self.key.len()
+        allocation(self.database.len()) + allocation(self.key.len())
     }
 }
 
 impl Footprint for SeqFact {
     fn heap_bytes(&self) -> usize {
-        self.database.len() + self.element.len()
+        allocation(self.database.len()) + allocation(self.element.len())
     }
 }
 
@@ -271,10 +284,10 @@ impl Footprint for EventFact {
     fn heap_bytes(&self) -> usize {
         let payload = match &self.payload {
             EventPayload::Intent { .. } => 0,
-            EventPayload::Effect { consumer } => consumer.len(),
-            EventPayload::Outbox { checkpoint } => checkpoint.len(),
+            EventPayload::Effect { consumer } => allocation(consumer.len()),
+            EventPayload::Outbox { checkpoint } => allocation(checkpoint.len()),
         };
-        self.database.len() + self.event_id.len() + payload
+        allocation(self.database.len()) + allocation(self.event_id.len()) + payload
     }
 }
 
@@ -299,7 +312,7 @@ struct Sorters {
 /// every defect in the history itself is a violation in the report.
 pub fn check_complete(files: &[PathBuf], scratch: &Path, config: &Config) -> io::Result<Report> {
     let mut v = Violations::default();
-    let meta = Meta::scan(files, &mut v)?;
+    let meta = Meta::scan(files, config, &mut v)?;
     let budget = config.sort_bytes;
     let mut s = Sorters {
         idem: ExternalSorter::new(scratch, "idem", budget),
@@ -366,18 +379,22 @@ pub fn check_complete(files: &[PathBuf], scratch: &Path, config: &Config) -> io:
                 let length = r.length.unwrap_or(0);
                 let snapshot = r.snapshot.unwrap_or(0);
                 let lineage = meta.lineage(&r.database, r.return_ns);
-                if r.policy == ReadPolicy::Primary {
-                    linearizable(
-                        &mut s.rt,
-                        &r.database,
-                        &r.key,
-                        lineage,
-                        r.invoke_ns,
-                        r.return_ns,
-                        length,
-                        at,
-                    )?;
-                }
+                let survives = meta.survives(&r.database, lineage, snapshot);
+                let span = ReadSpan {
+                    database: &r.database,
+                    key: &r.key,
+                    invoke: r.invoke_ns,
+                    ret: r.return_ns,
+                };
+                linearizable(
+                    &mut s.rt,
+                    &span,
+                    lineage,
+                    length,
+                    r.policy == ReadPolicy::Primary,
+                    survives,
+                    at,
+                )?;
                 let mut causal = |sequence, phase| {
                     s.causal.push(CausalFact {
                         database: r.database.clone(),
@@ -386,6 +403,7 @@ pub fn check_complete(files: &[PathBuf], scratch: &Path, config: &Config) -> io:
                         sequence,
                         phase,
                         value: length,
+                        survives: survives && phase == 2,
                         at,
                     })
                 };
@@ -428,14 +446,19 @@ pub fn check_complete(files: &[PathBuf], scratch: &Path, config: &Config) -> io:
                         },
                         at,
                     })?;
+                    let span = ReadSpan {
+                        database: &l.database,
+                        key: &l.key,
+                        invoke: checkpoint.started_ns,
+                        ret: checkpoint.reached_ns,
+                    };
                     linearizable(
                         &mut s.rt,
-                        &l.database,
-                        &l.key,
+                        &span,
                         meta.lineage(&l.database, checkpoint.reached_ns),
-                        checkpoint.started_ns,
-                        checkpoint.reached_ns,
                         l.length,
+                        true,
+                        false,
                         at,
                     )?;
                 }
@@ -504,7 +527,9 @@ pub fn check_complete(files: &[PathBuf], scratch: &Path, config: &Config) -> io:
         if !meta.profiles.contains_key(database) {
             v.push(Violation::new(
                 V::MalformedHistory,
-                format!("database {database} has operations but no declared profile"),
+                format!(
+                    "database {database} has operations but no profile in the manifest binding"
+                ),
                 &[],
             ));
         }
@@ -528,29 +553,43 @@ pub fn check_complete(files: &[PathBuf], scratch: &Path, config: &Config) -> io:
     })
 }
 
-#[allow(clippy::too_many_arguments, reason = "one read's fields")]
-fn linearizable(
-    rt: &mut ExternalSorter<RtFact>,
-    database: &str,
-    key: &str,
-    lineage: u32,
+/// One read's interval and what it returned.
+struct ReadSpan<'a> {
+    database: &'a str,
+    key: &'a str,
     invoke: u64,
     ret: u64,
+}
+
+/// A read's real-time facts: a primary read queries the floor at its invoke
+/// and contributes at its return; any read whose snapshot survives the next
+/// promotion carries its length into later lineages.
+fn linearizable(
+    rt: &mut ExternalSorter<RtFact>,
+    r: &ReadSpan<'_>,
+    lineage: u32,
     version: u64,
+    primary: bool,
+    survives: bool,
     at: OpRef,
 ) -> io::Result<()> {
-    for (time, phase) in [(invoke, 0), (ret, 1)] {
-        rt.push(RtFact {
-            database: database.to_owned(),
-            scope: key.to_owned(),
-            lineage,
-            time,
-            phase,
-            version,
-            write: false,
-            survives: false,
-            at,
-        })?;
+    let fact = |time, phase| RtFact {
+        database: r.database.to_owned(),
+        scope: r.key.to_owned(),
+        lineage,
+        time,
+        phase,
+        version,
+        write: false,
+        survives,
+        counts: primary,
+        at,
+    };
+    if primary {
+        rt.push(fact(r.invoke, 0))?;
+    }
+    if primary || survives {
+        rt.push(fact(r.ret, 1))?;
     }
     Ok(())
 }
@@ -1422,6 +1461,7 @@ fn element(
         version,
         write: true,
         survives: true,
+        counts: true,
         at: write.at,
     };
     rt.push(rt_fact(key, write.first_invoke, 0, final_position))?;
@@ -1436,6 +1476,7 @@ fn element(
             sequence: *sequence,
             phase: 0,
             value: final_position,
+            survives: true,
             at: write.at,
         })?;
         seq.push(SeqFact {
@@ -1469,6 +1510,11 @@ impl Lineages {
         if self.highest.is_none_or(|(h, _, _)| version > h) {
             self.highest = Some((version, write, at));
         }
+        self.carry(version, survives, at);
+    }
+
+    /// Carries a surviving version into later lineages only.
+    fn carry(&mut self, version: u64, survives: bool, at: OpRef) {
         if survives && self.carried.is_none_or(|(c, _)| version > c) {
             self.carried = Some((version, at));
         }
@@ -1483,7 +1529,11 @@ fn real_time(sorter: ExternalSorter<RtFact>, v: &mut Violations) -> io::Result<(
         |(global, lineages), fact| {
             lineages.enter(fact.lineage);
             if fact.phase == 1 {
-                lineages.contribute(fact.version, fact.write, fact.survives, fact.at);
+                if fact.counts {
+                    lineages.contribute(fact.version, fact.write, fact.survives, fact.at);
+                } else {
+                    lineages.carry(fact.version, fact.survives, fact.at);
+                }
                 return Ok(());
             }
             let Some((h, by_write, h_at)) = lineages.highest else {
@@ -1549,6 +1599,9 @@ fn causal(sorter: ExternalSorter<CausalFact>, v: &mut Violations) -> io::Result<
             let Some((h, _, h_at)) = lineages.highest else {
                 return Ok(());
             };
+            if fact.survives {
+                lineages.carry(fact.value, true, fact.at);
+            }
             if fact.value >= h {
                 return Ok(());
             }
