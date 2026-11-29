@@ -2802,6 +2802,15 @@ messages
   riffdb.v1.CreateOfflineBackupResponse fields=2
     1 disposition optional .riffdb.v1.OfflineMaintenanceStartDisposition
     2 operation optional .riffdb.v1.OfflineMaintenanceOperation
+  riffdb.v1.CutoverAttempt fields=4
+    1 operation_id optional bytes
+    2 attempt optional uint64
+    3 cutover_sequence optional uint64
+    4 cutover_history_hash optional bytes
+  riffdb.v1.CutoverPrepareRefusal fields=3
+    1 operation_id optional bytes
+    2 attempt optional uint64
+    3 refusal_class optional .riffdb.v1.CutoverPrepareRefusalClass
   riffdb.v1.Date fields=1
     1 days_since_unix_epoch optional sint32
   riffdb.v1.Decimal fields=3
@@ -3674,7 +3683,7 @@ messages
   riffdb.v1.StorageScrubHealth fields=2
     1 state optional .riffdb.v1.StorageScrubHealthState
     2 incident_id optional bytes proto3-optional oneof=_incident_id
-  riffdb.v1.StreamChangelogRequest fields=13
+  riffdb.v1.StreamChangelogRequest fields=17
     1 request_id optional bytes
     2 database_id optional bytes
     3 history_incarnation optional uint64
@@ -3688,13 +3697,19 @@ messages
     11 attachment optional .riffdb.v1.ReplicationBootstrapAttachment
     12 follower_hold_id optional bytes
     13 fence_evidence optional .riffdb.v1.ReplicationFenceEvidenceRequest
-  riffdb.v1.StreamChangelogResponse fields=6
+    15 stage_ready_operation_id optional bytes
+    16 prepared_cutover optional .riffdb.v1.CutoverAttempt
+    17 replication_protocol optional uint32
+    18 prepare_refused optional .riffdb.v1.CutoverPrepareRefusal
+  riffdb.v1.StreamChangelogResponse fields=8
     1 frame optional bytes oneof=item
     2 refusal optional .riffdb.v1.ReplicationRefusal oneof=item
     3 bootstrap_manifest optional bytes oneof=item
     4 bootstrap_page optional bytes oneof=item
     6 fence_evidence optional .riffdb.v1.ReplicationFenceEvidence oneof=item
+    8 cutover_held optional .riffdb.v1.CutoverAttempt oneof=item
     5 source_head optional .riffdb.v1.ReplicationSourceHead
+    9 replication_protocol optional uint32
   riffdb.v1.SubscribeCommitsRequest fields=4
     1 request_id optional bytes
     2 after_sequence optional uint64 proto3-optional oneof=_after_sequence
@@ -4466,6 +4481,11 @@ enums
     2 CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_ACCEPTED
     3 CONTRACT_MIGRATION_START_DISPOSITION_TERMINAL
     4 CONTRACT_MIGRATION_START_DISPOSITION_ALREADY_APPLIED
+  riffdb.v1.CutoverPrepareRefusalClass values=4
+    0 CUTOVER_PREPARE_REFUSAL_CLASS_UNSPECIFIED
+    1 CUTOVER_PREPARE_REFUSAL_CLASS_TRIAL_FAILED
+    2 CUTOVER_PREPARE_REFUSAL_CLASS_VOTE_ABOVE_STREAM_EPOCH
+    3 CUTOVER_PREPARE_REFUSAL_CLASS_NOT_AT_PREDECESSOR
   riffdb.v1.DiscoveryRepresentation values=3
     0 DISCOVERY_REPRESENTATION_UNSPECIFIED
     1 DISCOVERY_REPRESENTATION_FULL
