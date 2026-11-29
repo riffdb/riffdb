@@ -1,17 +1,21 @@
-//! A real primary and follower, driven through public APIs only, recorded
-//! with the client history recorder and checked by the consistency oracle in
-//! both modes (END-021, ADR-0385 decisions 12 to 16).
+//! A real primary and follower, driven through public APIs, recorded with
+//! the client history recorder and checked by the consistency oracle in both
+//! modes (END-021, ADR-0385 decisions 12 to 16). Only the checkpoint's
+//! per-node digests read the stopped stores: the follower has no export.
 //!
 //! Two writers append unique elements to three per-key logs on the primary;
 //! a reader takes linearizable reads at the primary, causal reads at the
 //! follower with the writers' latest tokens, and available reads at the
 //! follower. Between two load phases the follower restarts (a recorded
 //! fault) while one acknowledged append is retried with its idempotency key
-//! and one key is reused with a different input. A one-primary probe round
-//! writes to both nodes, and the final quiescent checkpoint pages every log
-//! from both nodes at one token. The clean history passes; the same history
-//! with a planted lost write, stale read, dirty read, or duplicate fails
-//! with that class.
+//! and one key is reused with a different input. Every key's same-key
+//! outcome lookup is recorded, then a one-primary probe round writes to both
+//! nodes. The final quiescent checkpoint pages every log from both nodes at
+//! one token, stops both, and takes each node's applied frontier and content
+//! digest from its own store, independently of the paged logs. The clean
+//! history passes; the same history with a planted lost write, stale read,
+//! dirty read, duplicate, diverged replica, or disagreeing lookup fails with
+//! that class.
 // req: END-015, END-021, REP-004
 
 use super::support::*;
@@ -21,15 +25,18 @@ use riffdb_client_rust::{
     app_v1, v1,
 };
 use riffdb_errors::ApplicationErrorCode;
+use riffdb_storage_api::{AuthoritativeStateCursorV3, AuthoritativeStateStepV3};
 use riffdb_testkit::scratch::ScratchDir;
 use riffdb_testkit_server::history::record::{
-    Checkpoint, CheckpointNode, Fault, FaultClass, HISTORY_CLOCK, HISTORY_SCHEMA, Header, Language,
-    LogChunk, Probe, Read, ReadPolicy, Record, Recovered, ResultClass, TailEntry, Write,
+    Checkpoint, CheckpointNode, DatabaseProfile, Fault, FaultClass, HISTORY_CLOCK, HISTORY_SCHEMA,
+    Header, Language, LogChunk, Lookup, Probe, Profile, Read, ReadPolicy, Record, Recovered,
+    ResultClass, TailEntry, Write,
 };
 use riffdb_testkit_server::history::recorder::{Recorder, hex, monotonic_ns};
 use riffdb_testkit_server::history::{
     Config, Report, ViolationClass as V, check_complete, check_continuous, classify,
 };
+use riffdb_testkit_server::process::ChildProcessController;
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -149,8 +156,7 @@ fn fresh_request_id() -> Vec<u8> {
     .to_vec()
 }
 
-/// The typed code of a client failure; a failure with no typed answer after
-/// submission is client uncertainty (SPEC 7.6).
+/// The typed code of a client failure (SPEC 7.6).
 fn error_code(error: &ClientError) -> &'static str {
     match error {
         ClientError::Application(error) => error.code().as_str(),
@@ -158,7 +164,17 @@ fn error_code(error: &ClientError) -> &'static str {
             .application_code_hint()
             .unwrap_or_else(|| ApplicationErrorCode::from_public_kind(error.kind()))
             .as_str(),
-        _ => ApplicationErrorCode::OutcomeUnknown.as_str(),
+        // Both arise before any request byte is sent: TLS failures only while
+        // configuring or connecting the channel, before the handshake
+        // completes, and identity generation before submission.
+        ClientError::Tls(_) | ClientError::IdentifierGeneration(_) => classify::NOT_SUBMITTED,
+        // A connection failure is also how the client reports an
+        // unclassified transport status after the request was sent, and the
+        // others arrive after submission: the commit is unknown.
+        ClientError::ConnectionFailure
+        | ClientError::DetailsFree(_)
+        | ClientError::Protocol(_)
+        | ClientError::OutcomeUnknown(_) => ApplicationErrorCode::OutcomeUnknown.as_str(),
     }
 }
 
@@ -355,6 +371,11 @@ impl Append {
     }
 }
 
+/// The digest of a stored outcome, whether returned or looked up.
+fn outcome_digest(response: &v1::ExecuteCommandResponse) -> String {
+    sha256_hex(format!("{}|{:?}", response.outcome_type, response.outcome).as_bytes())
+}
+
 fn appended_length(response: &v1::ExecuteCommandResponse) -> Option<u64> {
     let Some(v1::value::Kind::RecordValue(record)) = response.outcome.as_ref()?.kind.as_ref()
     else {
@@ -410,9 +431,7 @@ async fn append(
                     write.contract_version = Some(response.contract_version);
                     write.replayed = response.status
                         == v1::execute_command_response::CompletionStatus::Replayed as i32;
-                    write.outcome_digest = Some(sha256_hex(
-                        format!("{}|{:?}", response.outcome_type, response.outcome).as_bytes(),
-                    ));
+                    write.outcome_digest = Some(outcome_digest(response));
                     write.position = appended_length(response);
                 }
                 Err(error) => {
@@ -689,9 +708,85 @@ async fn full_log(
     (head.unwrap_or(token), elements)
 }
 
-async fn checkpoint(fixture: &Fixture, shared: &Shared, recorder: &Recorder, head: u64) {
+/// One node's applied application frontier and a digest of every replicated
+/// authoritative row, read from its stopped store: independent of the paged
+/// logs, which come through the query path.
+fn state_digest(cursor: &mut dyn AuthoritativeStateCursorV3) -> (u64, String) {
+    let applied = cursor
+        .history()
+        .tail()
+        .frontier()
+        .application()
+        .map_or(0, |sequence| sequence.get());
+    let mut digest = Sha256::new();
+    while let Some(step) = cursor.next_item().unwrap() {
+        match step {
+            AuthoritativeStateStepV3::Row(row) => {
+                digest.update(row.namespace().tag().to_be_bytes());
+                for part in [row.key(), row.value()] {
+                    digest.update((part.len() as u64).to_be_bytes());
+                    digest.update(part);
+                }
+            }
+            AuthoritativeStateStepV3::EndNamespace(namespace) => {
+                digest.update(b"end");
+                digest.update(namespace.tag().to_be_bytes());
+            }
+        }
+    }
+    (applied, hex(&digest.finalize()))
+}
+
+/// Looks up every appended idempotency key's stored outcome on the primary
+/// with the same-key lookup, and records each answer.
+async fn lookups(fixture: &Fixture, shared: &Shared, recorder: &Recorder, keys: &[String]) {
+    let mut client = fixture.client("primary").await;
+    for key in keys {
+        let invoke = monotonic_ns();
+        let response = client
+            .get_outcome(
+                v1::GetOutcomeRequest {
+                    request_id: fresh_request_id(),
+                    contract_lineage: LINEAGE.into(),
+                    command_name: "Append".into(),
+                    idempotency_key: key.clone(),
+                    outcome_uri: None,
+                },
+                &shared.caller,
+            )
+            .await
+            .expect("a same-key lookup on the primary answers");
+        recorder
+            .finish(|returned| {
+                let found = match &response.result {
+                    Some(v1::get_outcome_response::Result::Found(found)) => Some(found),
+                    _ => None,
+                };
+                Record::Lookup(Lookup {
+                    node: "primary".into(),
+                    database: DATABASE.into(),
+                    idempotency_key: key.clone(),
+                    invoke_ns: invoke,
+                    return_ns: returned,
+                    found: found.is_some(),
+                    commit_sequence: found.map(|f| f.commit_sequence),
+                    outcome_digest: found.map(outcome_digest),
+                })
+            })
+            .unwrap();
+    }
+}
+
+/// The final quiescent checkpoint: every log paged from both nodes at the
+/// head, then both nodes stopped and each one's own state digested.
+async fn checkpoint(
+    fixture: &Fixture,
+    shared: &Shared,
+    recorder: &Recorder,
+    head: u64,
+    nodes: [&mut ChildProcessController; 2],
+) {
     let started = monotonic_ns();
-    let mut nodes = Vec::new();
     let mut logs = Vec::new();
     for node in ["primary", "follower"] {
         let mut client = if node == "primary" {
@@ -699,26 +794,38 @@ async fn checkpoint(fixture: &Fixture, shared: &Shared, recorder: &Recorder, hea
         } else {
             fixture.application_client_for("follower").await
         };
-        let mut applied = None;
-        let mut content = Sha256::new();
         for log in 0..KEYS {
-            let (at, elements) =
+            let (_, elements) =
                 full_log(&mut client, &shared.caller, shared.module, log, head).await;
-            assert!(applied.is_none_or(|a| a == at));
-            applied = Some(at);
-            content.update(key_name(log).as_bytes());
-            for element in &elements {
-                content.update(element.as_bytes());
-            }
             logs.push((node, log, elements));
         }
-        nodes.push(CheckpointNode {
-            node: node.into(),
-            applied_sequence: applied.unwrap(),
-            content_digest: hex(&content.finalize()),
-            projections: Vec::new(),
-        });
     }
+    let [primary, follower] = nodes;
+    stop(follower);
+    stop(primary);
+    let ports = open_primary(&fixture.database("primary"));
+    let snapshot = ports.published_changelog_snapshot_v3().unwrap();
+    let (primary_applied, primary_digest) =
+        state_digest(snapshot.authoritative_state_v3().unwrap().as_mut());
+    drop(snapshot);
+    drop(ports);
+    let applier = super::oracle::follower(&fixture.database("follower"));
+    let mut cursor = applier.authoritative_state_v3().unwrap();
+    let (follower_applied, follower_digest) = state_digest(cursor.as_mut());
+    drop(cursor);
+    applier.close().unwrap();
+    let nodes = [
+        ("primary", primary_applied, primary_digest),
+        ("follower", follower_applied, follower_digest),
+    ]
+    .into_iter()
+    .map(|(node, applied_sequence, content_digest)| CheckpointNode {
+        node: node.into(),
+        applied_sequence,
+        content_digest,
+        projections: Vec::new(),
+    })
+    .collect();
     recorder
         .finish(|reached| {
             Record::Checkpoint(Checkpoint {
@@ -819,27 +926,35 @@ async fn history_oracle_accepts_a_clean_two_node_history() {
     let reads = Recorder::create(&path("reader"), "reader", Language::Rust).unwrap();
     let orchestrator =
         Recorder::create(&path("orchestrator"), "orchestrator", Language::Rust).unwrap();
+    // A primary and one follower under local acknowledgement: profile B.
+    orchestrator
+        .record(&Record::Profile(DatabaseProfile {
+            database: DATABASE.into(),
+            profile: Profile::B,
+        }))
+        .unwrap();
     let shared = Shared {
         module,
         caller,
         latest: AtomicU64::new(0),
     };
 
-    let (first, _, _) = tokio::join!(
+    let (first, first_b, _) = tokio::join!(
         writer(&fixture, &shared, &writer_a, 1, 0),
         writer(&fixture, &shared, &writer_b, 2, 0),
         reader(&fixture, &shared, &reads, 0),
     );
 
-    // Fault: the follower restarts. Meanwhile an acknowledged append is
-    // retried with its idempotency key, and the key is reused with another
-    // input, which must be refused.
+    // Fault: the follower restarts (not the primary restart the 120 s
+    // ceiling gates). Meanwhile an acknowledged append is retried with its
+    // idempotency key, and the key is reused with another input, which must
+    // be refused.
     let injected = monotonic_ns();
     stop(&mut follower);
     orchestrator
         .record(&Record::Fault(Fault {
             id: "follower-restart".into(),
-            class: FaultClass::Restart,
+            class: FaultClass::Other,
             injected_ns: injected,
         }))
         .unwrap();
@@ -873,11 +988,20 @@ async fn history_oracle_accepts_a_clean_two_node_history() {
         })
         .unwrap();
 
-    let _ = tokio::join!(
+    let (second, second_b, _) = tokio::join!(
         writer(&fixture, &shared, &writer_a, 1, 1),
         writer(&fixture, &shared, &writer_b, 2, 1),
         reader(&fixture, &shared, &reads, 1),
     );
+
+    // Every key's same-key lookup, before the probe commit, so the follower
+    // applying the probe has applied everything the lookups recorded.
+    let keys: Vec<String> = [&first, &first_b, &second, &second_b]
+        .into_iter()
+        .flatten()
+        .map(|(append, _)| append.idempotency_key.clone())
+        .collect();
+    lookups(&fixture, &shared, &orchestrator, &keys).await;
 
     // One probe round: exactly one node accepts.
     let accepted = probe(&fixture, &shared, &orchestrator, "primary", 1).await;
@@ -888,12 +1012,17 @@ async fn history_oracle_accepts_a_clean_two_node_history() {
             .is_none(),
         "the follower refuses its probe"
     );
-    checkpoint(&fixture, &shared, &orchestrator, head).await;
+    checkpoint(
+        &fixture,
+        &shared,
+        &orchestrator,
+        head,
+        [&mut primary, &mut follower],
+    )
+    .await;
     for recorder in [&writer_a, &writer_b, &reads, &orchestrator] {
         recorder.flush().unwrap();
     }
-    stop(&mut follower);
-    stop(&mut primary);
 
     let files: Vec<PathBuf> = ["writer-a", "writer-b", "reader", "orchestrator"]
         .into_iter()
@@ -917,7 +1046,34 @@ async fn history_oracle_accepts_a_clean_two_node_history() {
 
     // The same history with each negative control planted fails with it.
     let refused = hex(&element_id(9, 0));
-    let controls: [(&str, V, bool, Planting); 4] = [
+    let controls: [(&str, V, bool, Planting); 6] = [
+        (
+            "diverged",
+            V::ReplicaDigestsDiffer,
+            true,
+            Box::new(|h| {
+                for record in &mut h[3] {
+                    if let Record::Checkpoint(c) = record {
+                        c.nodes[1].content_digest = sha256_hex(b"another state");
+                    }
+                }
+            }),
+        ),
+        (
+            "looked-up",
+            V::OutcomeLookupDisagrees,
+            true,
+            Box::new(|h| {
+                let lookup = h[3]
+                    .iter_mut()
+                    .find_map(|record| match record {
+                        Record::Lookup(lookup) => Some(lookup),
+                        _ => None,
+                    })
+                    .expect("a recorded lookup");
+                lookup.outcome_digest = Some(sha256_hex(b"another outcome"));
+            }),
+        ),
         (
             "lost",
             V::LostAcknowledgedWrite,
