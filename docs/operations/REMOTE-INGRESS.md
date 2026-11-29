@@ -158,8 +158,14 @@ and keeps serving; `authoritative_storage` is never changed by it.
 
 On a primary, vector staleness is observed from the active contract's retained
 vector health summaries. A breached threshold reports `degraded`; unavailable
-or inconsistent observations report `unavailable`. Contracts without vector
-fields omit that component. Once authoritative serving is available, a
+or inconsistent observations report `unavailable`. A database whose contract
+declares a vector field but holds no vector entity has no summary yet; it
+reports `healthy` (zero partitions, zero stale entities) until the first vector
+write (`degraded` while `projection` is not healthy), so a fresh deployment passes the
+role-provisioning readiness gate. A partition observation without its summary,
+or a summary that is malformed, names another lineage or an undeclared field,
+or carries a drifted threshold, still reports `unavailable`. Contracts without
+vector fields omit that component. Once authoritative serving is available, a
 non-healthy projection, outbox, vector-staleness, replication, or archive component makes
 aggregate authenticated health `degraded`. Container routing must use
 authenticated readiness, while process restart may use unauthenticated

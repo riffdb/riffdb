@@ -899,6 +899,343 @@ async fn remote_generated_vector_client_writes_inspects_and_queries_exact_projec
     Ok(())
 }
 
+/// ADR-0136 Amendment 1 over a real store and the real daemon: a lineage
+/// declaring a vector field with no vector transition reports
+/// `VectorStaleness` healthy, while a partition observation without its health
+/// cross-link and a malformed, other-lineage, drifted or undeclared health
+/// observation each report it unavailable.
+// req: VEC-003, VEC-004
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vector_staleness_reads_an_empty_lineage_healthy_and_every_unproven_observation_unavailable()
+-> TestResult<()> {
+    use riffdb_storage_api::{
+        VectorHealthFieldObservationV1, VectorHealthObservationV1,
+        decode_vector_health_observation_v1, encode_vector_health_observation_v1,
+    };
+    use vector_documents::{
+        CONTRACT_BUNDLE_HASH, CreateEmbeddedDocumentInput, CreateEmbeddedDocumentOutcome,
+        VectorDocumentsClient,
+    };
+
+    const VECTOR_OBSERVATIONS: redb::TableDefinition<&[u8], &[u8]> =
+        redb::TableDefinition::new("vector_observations");
+    const HEALTH_KEY_PREFIX: [u8; 5] = [0, 0, b'V', b'H', 1];
+
+    let temporary = TemporaryDirectory::new()?;
+    let database_path = temporary.path().join("vector-health.redb");
+    let capability_keys_path = temporary.path().join("vector-health-capability.keys");
+    let idempotency_keys_path = temporary.path().join("vector-health-idempotency.keys");
+    let bootstrap_path = temporary.path().join("vector-health-bootstrap.credential");
+    write_protected_file(&capability_keys_path, CAPABILITY_KEY_DOCUMENT)?;
+    write_protected_file(&idempotency_keys_path, IDEMPOTENCY_KEY_DOCUMENT)?;
+    let generated_bootstrap =
+        generate_bootstrap_credential(BOOTSTRAP_UNIX_MILLISECONDS, &SystemEntropy)?;
+    write_protected_file(
+        &bootstrap_path,
+        generated_bootstrap.render_document().expose_secret(),
+    )?;
+    drop(generated_bootstrap);
+    let retained_bootstrap = load_bootstrap_credential_file(&bootstrap_path)?;
+    let reservation = TcpListener::bind("127.0.0.1:0")?;
+    let mcp_address = reservation.local_addr()?;
+    drop(reservation);
+    let mcp_audience = format!("http://{mcp_address}{MCP_ROUTE}");
+    let spawn = || -> TestResult<(ServerProcess, SocketAddr)> {
+        let mut process = ServerProcess::spawn(
+            &database_path,
+            &capability_keys_path,
+            &idempotency_keys_path,
+            mcp_address,
+        )?;
+        let address = process.wait_for_ready_address()?;
+        process.close_stdin()?;
+        Ok((process, address))
+    };
+    let stop = |mut process: ServerProcess| -> TestResult<()> {
+        process.signal_sigterm()?;
+        process.wait_for_successful_exit(PROCESS_STOP_TIMEOUT)
+    };
+
+    let (process, grpc_address) = spawn()?;
+    let mut administration = connect(grpc_address).await?;
+    assert_created_bootstrap(
+        bounded_rpc(
+            "vector health bootstrap capability creation",
+            administration.create_bootstrap_capability(
+                vector_bootstrap_request(&retained_bootstrap, &mcp_audience)?,
+                &bootstrap_metadata(&retained_bootstrap)?,
+            ),
+        )
+        .await?,
+    )?;
+    let metadata = CallMetadata::authenticated(bearer_credential(&retained_bootstrap)?);
+    let deployed = bounded_rpc(
+        "vector health contract deployment",
+        administration.deploy_contract(
+            v1::DeployContractRequest {
+                request_id: fresh_request_id_bytes()?,
+                source: VECTOR_DOCUMENTS_CONTRACT.to_owned(),
+                expected_active_version: None,
+                expected_active_bundle_hash: Vec::new(),
+                expected_candidate_bundle_hash: CONTRACT_BUNDLE_HASH.to_vec(),
+                retire_serving_versions_before: None,
+            },
+            &metadata,
+        ),
+    )
+    .await?;
+    if !matches!(
+        deployed.result,
+        Some(v1::deploy_contract_response::Result::Activated(_))
+    ) {
+        return Err(test_failure("vector health contract was not activated"));
+    }
+    drop(administration);
+    stop(process)?;
+
+    // Fresh lineage: the contract declares a vector field, no entity exists.
+    let (process, grpc_address) = spawn()?;
+    let mut administration = connect(grpc_address).await?;
+    let empty = vector_staleness_once_projection_settles(&mut administration, &metadata).await?;
+    if empty != v1::HealthComponentStatus::Healthy {
+        return Err(test_failure(format!(
+            "an empty vector lineage reported VectorStaleness {empty:?}, not Healthy"
+        )));
+    }
+
+    // One real vector transition writes the partition and health rows.
+    let endpoint = Endpoint::from_shared(format!("http://{grpc_address}"))?
+        .connect_timeout(RPC_TIMEOUT)
+        .timeout(RPC_TIMEOUT);
+    let stable = bounded_rpc(
+        "stable vector health application connection",
+        StableApplicationClient::connect(endpoint),
+    )
+    .await?;
+    let mut application = VectorDocumentsClient::new(stable, metadata.clone(), one_attempt());
+    let created = bounded_rpc(
+        "vector health embedded-document command",
+        application.create_embedded_document(CreateEmbeddedDocumentInput::for_embedding(
+            "bounded vector health body".to_owned(),
+            "Vector health".to_owned(),
+            CanonicalVector::new(vec![0.0, 1.0, 0.0, 0.0])?,
+            "33333333-3333-4333-8333-333333333333".to_owned(),
+            "wp1001-vector-health-create".to_owned(),
+            "11111111-1111-4111-8111-111111111111".to_owned(),
+        )),
+    )
+    .await?;
+    if !matches!(
+        created.outcome,
+        CreateEmbeddedDocumentOutcome::Created { .. }
+    ) {
+        return Err(test_failure("vector health command did not create"));
+    }
+    let populated =
+        vector_staleness_once_projection_settles(&mut administration, &metadata).await?;
+    if populated != v1::HealthComponentStatus::Healthy {
+        return Err(test_failure(format!(
+            "a populated, current vector lineage reported VectorStaleness {populated:?}"
+        )));
+    }
+    drop(application);
+    drop(administration);
+    stop(process)?;
+
+    // Capture the real rows the transition wrote.
+    let (health_key, health_bytes, partition_rows) = {
+        let database = redb::Database::create(&database_path)?;
+        let transaction = database.begin_write()?;
+        let captured = {
+            use redb::ReadableTable as _;
+            let table = transaction.open_table(VECTOR_OBSERVATIONS)?;
+            let mut health = None;
+            let mut partitions = 0_usize;
+            for row in table.iter()? {
+                let (key, value) = row?;
+                if key.value().starts_with(&HEALTH_KEY_PREFIX) {
+                    health = Some((key.value().to_vec(), value.value().to_vec()));
+                } else {
+                    partitions += 1;
+                }
+            }
+            let (key, value) =
+                health.ok_or_else(|| test_failure("the vector write left no health row"))?;
+            (key, value, partitions)
+        };
+        transaction.abort()?;
+        captured
+    };
+    if partition_rows == 0 {
+        return Err(test_failure("the vector write left no partition row"));
+    }
+    let decoded = decode_vector_health_observation_v1(&health_bytes)
+        .map_err(|_| test_failure("the captured health row did not decode"))?;
+    let original = decoded.value().clone();
+    let field = original
+        .fields()
+        .next()
+        .ok_or_else(|| test_failure("the captured health row has no field summary"))?
+        .clone();
+    let rebuilt = |lineage: &str,
+                   entity: riffdb_types::EntityTypeId,
+                   vector_field: riffdb_types::FieldId,
+                   threshold: u64|
+     -> TestResult<Vec<u8>> {
+        let summary = VectorHealthFieldObservationV1::from_parts(
+            entity,
+            vector_field,
+            threshold,
+            field.partition_count(),
+            field.breached_partition_count(),
+        )
+        .map_err(|_| test_failure("invalid rebuilt field summary"))?;
+        let observation = VectorHealthObservationV1::from_parts(
+            riffdb_types::ContractLineage::new(lineage)
+                .map_err(|_| test_failure("invalid rebuilt lineage"))?,
+            vec![summary],
+            original.revision(),
+        )
+        .map_err(|_| test_failure("invalid rebuilt health observation"))?;
+        Ok(encode_vector_health_observation_v1(&observation)
+            .map_err(|_| test_failure("rebuilt health observation did not encode"))?
+            .into_bytes())
+    };
+    let lineage = original.lineage().as_str().to_owned();
+    let threshold = field.stale_entity_count_threshold();
+    let undeclared = riffdb_types::FieldId::new(field.vector_field().get().saturating_add(1000))
+        .ok_or_else(|| test_failure("invalid undeclared field identity"))?;
+    let cases: Vec<(&str, Option<Vec<u8>>)> = vec![
+        ("partition row without its health observation", None),
+        ("malformed health observation", Some(vec![0xff, 0x00, 0x7f])),
+        (
+            "health observation naming another lineage",
+            Some(rebuilt(
+                "OtherLineage",
+                field.entity_type(),
+                field.vector_field(),
+                threshold,
+            )?),
+        ),
+        (
+            "health observation with a drifted threshold",
+            Some(rebuilt(
+                &lineage,
+                field.entity_type(),
+                field.vector_field(),
+                threshold.saturating_add(1),
+            )?),
+        ),
+        (
+            "health observation naming an undeclared field",
+            Some(rebuilt(
+                &lineage,
+                field.entity_type(),
+                undeclared,
+                threshold,
+            )?),
+        ),
+    ];
+    let write_health_row = |value: Option<&[u8]>| -> TestResult<()> {
+        let database = redb::Database::create(&database_path)?;
+        let transaction = database.begin_write()?;
+        {
+            let mut table = transaction.open_table(VECTOR_OBSERVATIONS)?;
+            match value {
+                Some(value) => {
+                    table.insert(health_key.as_slice(), value)?;
+                }
+                None => {
+                    table.remove(health_key.as_slice())?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    };
+    for (case, value) in cases {
+        write_health_row(value.as_deref())?;
+        let (process, grpc_address) = spawn()?;
+        let mut administration = connect(grpc_address).await?;
+        let status = vector_staleness_now(&mut administration, &metadata).await?;
+        drop(administration);
+        stop(process)?;
+        if status != v1::HealthComponentStatus::Unavailable {
+            return Err(test_failure(format!(
+                "{case} reported VectorStaleness {status:?}, not Unavailable"
+            )));
+        }
+        write_health_row(Some(&health_bytes))?;
+    }
+
+    // Control: the restored real rows prove healthy again, so each
+    // Unavailable above came from its planted row alone.
+    let (process, grpc_address) = spawn()?;
+    let mut administration = connect(grpc_address).await?;
+    let restored = vector_staleness_once_projection_settles(&mut administration, &metadata).await?;
+    drop(administration);
+    stop(process)?;
+    if restored != v1::HealthComponentStatus::Healthy {
+        return Err(test_failure(format!(
+            "the restored vector observation reported VectorStaleness {restored:?}"
+        )));
+    }
+    Ok(())
+}
+
+async fn vector_staleness_now(
+    administration: &mut RiffDbClient,
+    metadata: &CallMetadata,
+) -> TestResult<v1::HealthComponentStatus> {
+    let health = bounded_rpc(
+        "vector staleness Health",
+        administration.health(
+            v1::HealthRequest {
+                request_id: Some(fresh_request_id_bytes()?),
+            },
+            metadata,
+        ),
+    )
+    .await?;
+    let Some(v1::health_response::Result::Authenticated(report)) = health.result.as_ref() else {
+        return Err(test_failure(
+            "vector staleness Health was not authenticated",
+        ));
+    };
+    component_status(report, v1::HealthComponentKind::VectorStaleness)
+}
+
+/// Aggregate vector health also depends on both projection workers; observe
+/// their readiness explicitly rather than assuming a scheduling order.
+async fn vector_staleness_once_projection_settles(
+    administration: &mut RiffDbClient,
+    metadata: &CallMetadata,
+) -> TestResult<v1::HealthComponentStatus> {
+    bounded_rpc("projection workers before vector health", async {
+        loop {
+            let health = administration
+                .health(
+                    v1::HealthRequest {
+                        request_id: Some(fresh_request_id_bytes()?),
+                    },
+                    metadata,
+                )
+                .await?;
+            let Some(v1::health_response::Result::Authenticated(report)) = health.result.as_ref()
+            else {
+                return Err(test_failure("vector health omitted authenticated Health"));
+            };
+            if component_status(report, v1::HealthComponentKind::Projection)?
+                == v1::HealthComponentStatus::Healthy
+            {
+                return component_status(report, v1::HealthComponentKind::VectorStaleness);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
 async fn execute_projection_fixture(
     client: &mut RiffDbClient,
     metadata: &CallMetadata,

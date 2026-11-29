@@ -400,6 +400,10 @@ fn attach_storage_scrub(
 /// Resolves the active vector contract and its maintained global observation
 /// through exact keyed reads only. Any missing, stale, malformed, or
 /// inconsistent proof fails closed as `Unavailable`; no probe scans data.
+///
+/// ADR-0136 Amendment 1: an absent lineage observation is the canonical empty
+/// observation (zero partitions, none breached) unless one first-key probe
+/// finds a partition observation row, which is a missing cross-link.
 fn vector_staleness_readiness(storage: &SharedRedbOperationalPorts) -> VectorStalenessReadiness {
     let Ok(Some(active)) = CatalogRepository::read_active_catalog(storage) else {
         return VectorStalenessReadiness::NotApplicable;
@@ -418,10 +422,23 @@ fn vector_staleness_readiness(storage: &SharedRedbOperationalPorts) -> VectorSta
     if specs.is_empty() {
         return VectorStalenessReadiness::NotApplicable;
     }
-    let Ok(Some(observation)) =
-        VectorObservationRepository::read_vector_health_observation(storage, active.lineage())
-    else {
-        return VectorStalenessReadiness::Unavailable;
+    let observation = match VectorObservationRepository::read_vector_health_observation(
+        storage,
+        active.lineage(),
+    ) {
+        Ok(Some(observation)) => observation,
+        Ok(None) => {
+            return match VectorObservationRepository::vector_partition_observation_exists(
+                storage,
+                active.lineage(),
+            ) {
+                // No vector transition has committed: the canonical empty
+                // observation has no field summary and no breach.
+                Ok(false) => VectorStalenessReadiness::Healthy,
+                Ok(true) | Err(_) => VectorStalenessReadiness::Unavailable,
+            };
+        }
+        Err(_) => return VectorStalenessReadiness::Unavailable,
     };
     if observation.lineage() != active.lineage() {
         return VectorStalenessReadiness::Unavailable;

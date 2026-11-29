@@ -651,6 +651,175 @@ fn stateful_provisioning_redeploy_live_reload_and_restart_lifecycle() -> TestRes
     Ok(())
 }
 
+/// ADR-0136 Amendment 1: a lineage that declares a vector field but holds no
+/// vector entity has the canonical empty observation. Health reports
+/// `vector_staleness` healthy and the ADR-0343 role-provisioning gate admits
+/// `application deploy --provision-role` on a fresh database.
+// req: VEC-003, VEC-004
+#[test]
+fn fresh_vector_contract_reports_healthy_staleness_and_provisions_role() -> TestResult<()> {
+    const VECTOR_ENTITY: &str = "  entity Note {\n    \
+        key (note_id: uuid)\n    \
+        field body: string<256>\n    \
+        vector_field embedding(4, cosine, (body), staleness_slo 60,\n      \
+        model \"embed-v1\", current_version \"2026-08-21\",\n      \
+        replay_age_seconds 86400, replay_bytes 1073741824,\n      \
+        replay_backlog 100000)\n  }\n\n  \
+        aggregate NoteRoot {\n    root Note\n    partition_by note_id\n    \
+        conflict_key (note_id)\n  }\n\n  aggregate ItemRoot {\n";
+
+    let bins = WorkspaceBinaries::resolve()?;
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-prov-vector-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let sock_dir = tempfile::Builder::new()
+        .prefix("rdb-pv-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+
+    // The agent-alpha application with one vector entity added; no command
+    // writes it and nothing is seeded, so the lineage holds no vector entity
+    // and no vector health observation.
+    let app_src = work.path().join("vector-alpha-src");
+    copy_dir_recursive(&workspace_root().join("examples/agent-alpha"), &app_src)?;
+    let contract_path = app_src.join("riffdb/contract.riff");
+    let contract = fs::read_to_string(&contract_path)?;
+    let vector_contract = contract.replacen("  aggregate ItemRoot {\n", VECTOR_ENTITY, 1);
+    if vector_contract == contract {
+        return Err(err(
+            "agent-alpha contract no longer has the anchor aggregate",
+        ));
+    }
+    fs::write(&contract_path, vector_contract)?;
+    let locked = run_cli(&bins.riffdb, &app_src, &["application", "lock", "--write"])?;
+    if !locked.status.success() {
+        return Err(err(format!(
+            "locking the vector contract failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&locked.stdout),
+            String::from_utf8_lossy(&locked.stderr),
+        )));
+    }
+
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let mut server = DaemonProcess::spawn(&bins.riffdbd, &server_config)?;
+    server.wait_ready()?;
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let ca_pem = path_str(&certs.ca_pem)?.to_owned();
+
+    let creds_dir = work.path().join("creds");
+    fs::create_dir_all(&creds_dir)?;
+    fs::set_permissions(&creds_dir, fs::Permissions::from_mode(0o700))?;
+    let op_cred = creds_dir.join("operator-default.credential");
+    let op_cred_str = path_str(&op_cred)?.to_owned();
+    let boot = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "--endpoint",
+            &endpoint,
+            "--tls-trust-root",
+            &ca_pem,
+            "--database",
+            "default",
+            "capability",
+            "bootstrap",
+            "--operator",
+            "--bearer-output",
+            &op_cred_str,
+        ],
+    )?;
+    assert_eq!(boot["ok"], true);
+
+    let deployments = work.path().join("deployments");
+    fs::create_dir_all(&deployments)?;
+    fs::set_permissions(&deployments, fs::Permissions::from_mode(0o700))?;
+    let driver_toml = work.path().join("driverd.toml");
+    let driver_env = work.path().join("driver.env");
+    let driver_sock = sock_dir.path().join("d.sock");
+    let deploy = run_cli(
+        &bins.riffdb,
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "--endpoint",
+            &endpoint,
+            "--tls-trust-root",
+            &ca_pem,
+            "--database",
+            "default",
+            "--credential-file",
+            &op_cred_str,
+            "application",
+            "deploy",
+            path_str(&app_src.join("riffdb.application.json"))?,
+            "--lock",
+            path_str(&app_src.join("riffdb.application.lock.json"))?,
+            "--provision-role",
+            "AgentAlphaApplication",
+            "--deployment-dir",
+            path_str(&deployments)?,
+            "--driver-config-output",
+            path_str(&driver_toml)?,
+            "--driver-env-output",
+            path_str(&driver_env)?,
+            "--driver-socket",
+            path_str(&driver_sock)?,
+        ],
+    )?;
+    let deploy_json: Value = serde_json::from_slice(&deploy.stdout).map_err(|e| {
+        err(format!(
+            "deploy emitted no JSON ({e}): stdout={} stderr={}",
+            String::from_utf8_lossy(&deploy.stdout),
+            String::from_utf8_lossy(&deploy.stderr),
+        ))
+    })?;
+    assert_eq!(
+        deploy_json["ok"], true,
+        "fresh vector deploy --provision-role was refused: {deploy_json}"
+    );
+    assert!(deploy.status.success());
+    assert_mode_0600(&driver_toml)?;
+
+    let health = run_cli_json(
+        &bins.riffdb,
+        work.path(),
+        &[
+            "--output",
+            "json",
+            "--endpoint",
+            &endpoint,
+            "--tls-trust-root",
+            &ca_pem,
+            "--database",
+            "default",
+            "--credential-file",
+            &op_cred_str,
+            "server",
+            "health",
+        ],
+    )?;
+    assert_eq!(health["ok"], true);
+    let vector = health["result"]["components"]
+        .as_array()
+        .and_then(|components| {
+            components
+                .iter()
+                .find(|component| component["component"] == "vector_staleness")
+        })
+        .ok_or_else(|| err(format!("health omitted vector_staleness: {health}")))?;
+    assert_eq!(vector["status"], "healthy", "{health}");
+    assert_eq!(health["result"]["status"], "ready", "{health}");
+
+    server.stop()?;
+    Ok(())
+}
+
 #[cfg(feature = "test-fixtures")]
 fn verify_abort_retention_fixture(work: &Path) -> TestResult<()> {
     let abort_dir = work.join("abort-retention");

@@ -889,6 +889,41 @@ impl VectorObservationRepository for RedbSharedPorts {
     ) -> Result<Option<riffdb_storage_api::VectorHealthObservationV1>, StorageError> {
         VectorObservationRepository::read_vector_health_observation(&self.operational(), lineage)
     }
+
+    fn vector_partition_observation_exists(
+        &self,
+        lineage: &ContractLineage,
+    ) -> Result<bool, StorageError> {
+        // Partition rows are keyed by the length-prefixed lineage; the
+        // lineage-wide health row begins with a zero length, so it never falls
+        // in this range. One overlay-aware first-key read, never a count.
+        let prefix = crate::keys::encode_vector_observation_lineage_prefix(lineage)
+            .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+        let upper = prefix_upper_bound(&prefix);
+        Ok(!self
+            .operational()
+            .begin_composite_read()?
+            .read_range_to(
+                crate::journal::JournalTable::VectorObservations,
+                &prefix,
+                upper.as_deref(),
+                1,
+            )?
+            .is_empty())
+    }
+}
+
+/// The least key greater than every key starting with `prefix`, or `None`
+/// when no such bound exists.
+fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last != u8::MAX {
+            end.push(last.saturating_add(1));
+            return Some(end);
+        }
+    }
+    None
 }
 
 impl VectorEvidenceIndexRepository for RedbSharedPorts {

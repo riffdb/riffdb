@@ -176,6 +176,29 @@ pub trait VectorObservationRepository {
         &self,
         lineage: &ContractLineage,
     ) -> Result<Option<VectorHealthObservationV1>, crate::StorageError>;
+
+    /// Whether any partition observation row exists under `lineage`.
+    ///
+    /// ADR-0136 Amendment 1 decision 2: when the lineage health observation is
+    /// absent, health makes this one existence probe. It reads the first key
+    /// of the lineage's partition-observation range only and never counts or
+    /// scans. A row found is a partition observation without its health
+    /// cross-link; none found means no vector transition has committed, which
+    /// is the canonical empty observation.
+    ///
+    /// The provided implementation cannot prove absence and fails closed, so
+    /// a repository that does not implement the probe reports `Unavailable`
+    /// health rather than an empty lineage.
+    fn vector_partition_observation_exists(
+        &self,
+        lineage: &ContractLineage,
+    ) -> Result<bool, crate::StorageError> {
+        let _ = lineage;
+        Err(crate::StorageError::new(
+            crate::StorageErrorKind::InvariantViolation,
+            None,
+        ))
+    }
 }
 
 /// Pure-read port for one exact partition-ordered authoritative evidence index.
