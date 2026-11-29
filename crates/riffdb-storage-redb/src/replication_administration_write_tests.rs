@@ -238,6 +238,76 @@ fn registration_and_retirement_are_atomic_and_replay_the_original_receipt() {
     assert!(!ports.bootstrap_id_is_held(target.hold_id()).unwrap());
 }
 
+/// ADR-0403 decisions 1 and 8: a registration made before an epoch step,
+/// for a follower that never acknowledged on the stepped chain (a dead
+/// follower, the usual reason to retire one), is retired by an operator who
+/// names the source's current epoch. The hold keeps the lineage it was
+/// registered under, which the current one continues; a target below the
+/// hold's epoch, or above the source's, is still refused.
+// req: CPC-027, REP-006
+#[test]
+fn a_registration_made_before_an_epoch_step_is_retired_at_the_stepped_epoch() {
+    use riffdb_storage_api::{EpochStepOutcomeV1, EpochStepRequestV1};
+    let (_scope, ports, target) = fixture();
+    let ResultV1::Applied(original) = execute(&ports, register(target)) else {
+        panic!("registration");
+    };
+    let before = history(&ports);
+    let to = LeadershipEpochV1::new(before.lineage().leadership_epoch().get() + 2).unwrap();
+    assert!(matches!(
+        ports
+            .step_epoch(EpochStepRequestV1 {
+                to_epoch: to,
+                history_incarnation: before.lineage().history_incarnation(),
+                anchor_sequence: before.tail().sequence(),
+                anchor_hash: before.tail().history_hash(),
+                designation_digest: [0x6d; 32],
+            })
+            .unwrap(),
+        EpochStepOutcomeV1::Stepped(_)
+    ));
+    let at = |epoch| {
+        ReplicationFollowerAuditTargetV1::new(
+            target.database_id(),
+            target.history_incarnation(),
+            epoch,
+            target.hold_id(),
+        )
+        .unwrap()
+    };
+    let stepped = at(to);
+    // The pre-step target names an epoch the source has left.
+    assert!(matches!(
+        execute(
+            &ports,
+            Request::retire(request_id(31), target, original.generation())
+        ),
+        ResultV1::Refused(_)
+    ));
+    let ResultV1::Applied(released) = execute(
+        &ports,
+        Request::retire(request_id(32), stepped, original.generation()),
+    ) else {
+        panic!("retirement at the stepped epoch");
+    };
+    assert_eq!(
+        released.after().phase(),
+        riffdb_storage_api::FollowerRegistrationPhaseV1::Retired
+    );
+    assert_eq!(released.after().hold().lineage(), before.lineage());
+    assert_eq!(
+        execute(
+            &ports,
+            Request::retire(request_id(33), stepped, original.generation())
+        ),
+        ResultV1::Replayed(released)
+    );
+    crate::changelog_v3_roots::validate_retained_history(
+        &ports.shared.database.begin_read().unwrap(),
+    )
+    .unwrap();
+}
+
 fn history(ports: &RedbOperationalPorts) -> riffdb_storage_api::ChangelogHistoryStateV3 {
     crate::changelog_v3_roots::validate_retained_history(
         &ports.shared.database.begin_read().unwrap(),
