@@ -38627,7 +38627,7 @@ work_packages:
       K1, N2, K2 run once and witnessed, and multi-node-endurance validate on that directory
       with --repository reproduces the class, as ./scripts/check-multi-node-endurance now
       checks. ./scripts/check-multi-node-endurance is in ./scripts/ci-all.
-      ./scripts/acceptance --wp WP-971 at 44e9c8fdd passes 23 of 26 steps (nextest 1,188 of 1,189);
+      ./scripts/acceptance --wp WP-971 at b0d46b13e passes 23 of 26 steps (nextest 1,189 of 1,190);
       the three failures are the known missing-tsc ones outside this package
       (zero_downtime_evolution, the handbook's TypeScript recipes, check-generated's TypeScript
       syntax step). check-requirement-coverage, check-adr-obligations, and
