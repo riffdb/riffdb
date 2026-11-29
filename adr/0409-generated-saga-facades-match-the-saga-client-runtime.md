@@ -85,6 +85,49 @@ surface. ADR-0399 lets these signatures break before 1.0.
    needs no migration path. No durable format, Protobuf field or MCP tool
    changes.
 
+### Amendment 1: by-identity operations answer with the instance's identity (proposed 2026-11-29)
+
+WP-1002's review found that every binding pins all five operations to its
+generated contract version, but the service answers `get`, `await`, `cancel`
+and `resume` with the active bundle's version and the instance's start plan
+hash. Python refuses either mismatch as `ProtocolError`, and the TypeScript CLI
+transport refuses a plan-hash mismatch. Once v2 is active, a v1 client can no
+longer read, cancel or resume its own saga, and a v2 client cannot read a
+v1-pinned one. A refused cancel or resume has already committed, so the caller
+sees a protocol error instead of the view. ADR-0334 §5 lets in-flight sagas
+finish on their pinned plans, so they must stay readable and controllable. A
+resource read by identity is answered with the resource's own version, not the
+caller's. Temporal does the same: describing a pinned workflow execution
+reports the version it is pinned to, whatever the caller's version.
+
+1. **Start is a command.** `start` still carries the facade's contract version
+   and runs that version's plan, or is refused with `contract_mismatch`. Its
+   result names that version and plan hash, and the binding checks both
+   against its generated constants.
+2. **The other four operations act by identity.** `get`, `await`, `cancel` and
+   `resume` address an existing instance by `saga_id`. They carry no expected
+   contract version, and the service applies no serving-window check to them.
+   A compiled saga name sent as the command must be the instance's saga name,
+   or the request is refused as invalid input.
+3. **Instance identity in the view.** Their result carries the contract version
+   and plan hash the instance is pinned to, the same values its start returned.
+   It never carries the active bundle's version. In all four bindings the view
+   gains `contract_version` and `plan_hash` as data, and no binding checks them
+   against generated constants.
+4. **Nothing weakens.** A facade still never starts a plan it was not generated
+   for. A by-identity operation runs no facade-compiled plan: it reads or
+   transitions the instance under its pinned plan, as ADR-0334 already
+   requires. Authorization, owner isolation, resume's capability rules,
+   bounded waits and DRV-001's repeat-by-identity recovery are unchanged. No
+   freshness token or read bound is added or relaxed. An uncertain cancel or
+   resume stays `OutcomeUnknown`, never a protocol error.
+5. **Proof.** A public-boundary test starts the conformance saga under v1 in
+   every binding. It then activates a v2 with v1 still in the serving window.
+   Through the v1 facade, `get`, `cancel` and `resume` succeed and report
+   version 1 and the v1 plan hash. A v2 facade reads the same instance with
+   the same identity. A service test asserts that the by-identity result
+   identity equals the start result identity after activation.
+
 ## Standing design tests
 
 - **Interface safety (AGENTS.md boundary 11):** this narrows the surface. A
