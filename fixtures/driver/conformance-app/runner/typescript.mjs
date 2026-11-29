@@ -11,6 +11,26 @@ const {
 } = runtime;
 const { DriverConformanceClient } = generated;
 
+// ADR-0409 Checks: the shared saga corpus gives the same closed error class in
+// every binding; this is the generated TypeScript facade's cell.
+{
+  const corpus = JSON.parse(await readFile(new URL("../saga-corpus-v1.json", import.meta.url), "utf8"));
+  if (corpus.schema !== "riffdb.saga-drift-corpus/v1") throw new Error("invalid saga corpus");
+  const classify = (run, refused) => {
+    try { return run(); } catch { return refused; }
+  };
+  for (const wait of corpus.waits) {
+    const observed = classify(() => { generated.bookSlotOperationRequest("await", "id", BigInt(wait.millis)); return "none"; }, "invalid_input");
+    if (observed !== wait.expected_error_class) throw new Error(`TypeScript saga wait ${wait.millis} classified ${observed}`);
+  }
+  const wire = (value) => (typeof value === "number" ? BigInt(value) : value);
+  for (const view of corpus.views) {
+    const record = Object.fromEntries(Object.entries({ outcome: "SagaStatus", ...corpus.base_view, ...view.overrides }).map(([name, value]) => [name, wire(value)]));
+    const observed = classify(() => (generated.decodeSagaView(record) === null ? "absent" : "none"), "invalid_response");
+    if (observed !== view.expected_error_class) throw new Error(`TypeScript saga view ${JSON.stringify(view.overrides)} classified ${observed}`);
+  }
+}
+
 async function loadIdentity(filePath) {
   const doc = JSON.parse(await readFile(filePath, "utf8"));
   return { ...doc, contractVersion: BigInt(doc.contractVersion) };

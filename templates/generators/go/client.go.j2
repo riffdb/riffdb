@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"sync"
-{% if features.reactive %}	"time"
+{% if features.reactive or sagas is defined %}	"time"
 {% endif %}
 	riffdb "riffdb.dev/application"
 )

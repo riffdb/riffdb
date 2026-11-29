@@ -47,72 +47,148 @@ pub struct {{ saga.input_name }} {
 {% for input in saga.inputs %}    pub {{ input.name }}: {{ input.type }},
 {% endfor %}}
 
-const {{ saga.constant }}_SAGA_PLAN_HASH: [u8; 32] = [{{ saga.plan_hash_bytes }}];
-{% endfor %}#[allow(dead_code)]
+pub const {{ saga.constant }}_SAGA_PLAN_HASH: [u8; 32] = [{{ saga.plan_hash_bytes }}];
+
+fn encode_{{ saga.method }}_saga_input(input: &{{ saga.input_name }}) -> Result<v1::Value, GeneratedCommandError> {
+    Ok(wire_record(vec![
+{% for input in saga.inputs %}        wire_named_field("{{ input.wire_name }}", {{ input.encode }}),
+{% endfor %}    ]))
+}
+{% endfor %}
+#[allow(dead_code)]
 impl {{ languages.rust.client.name }} {
-{% for saga in languages.rust.sagas %}    pub async fn start_{{ saga.method }}(&mut self, input: &{{ saga.input_name }}) -> Result<riffdb_client_rust::ClientStartSagaResult, ApplicationClientError> {
-        let fields = vec![
-{% for input in saga.inputs %}            wire_named_field("{{ input.wire_name }}", {{ input.encode }}),
-{% endfor %}        ];
-        self.client.start_saga("{{ saga.name }}", Some(CONTRACT_VERSION), wire_record(fields), &self.metadata, self.command_attempts).await.map_err(Into::into)
+{% for saga in languages.rust.sagas %}    /// Starts or replays one `{{ saga.name }}` saga under its saga identity; `wait` is at most 30 s.
+    pub async fn start_{{ saga.method }}(&mut self, input: &{{ saga.input_name }}, wait: Option<std::time::Duration>) -> Result<riffdb_client_rust::ClientStartSagaResult, ApplicationClientError> {
+{% if saga.idempotency_field %}        if input.{{ saga.idempotency_field }}.is_empty() {
+            return Err(ApplicationClientError::InvalidInput);
+        }
+{% endif %}        let record = encode_{{ saga.method }}_saga_input(input).map_err(|_| ApplicationClientError::InvalidInput)?;
+        let ApplicationValue::Record(fields) = riffdb_client_rust::raise_value(record).map_err(|_| ApplicationClientError::InvalidInput)? else {
+            return Err(ApplicationClientError::InvalidInput);
+        };
+        self.client.start_saga("{{ saga.name }}", None, fields, wait, self.command_attempts, &self.metadata).await
     }
 
+    /// Reads one `{{ saga.name }}` saga; `None` means no visible instance has this identity.
     pub async fn get_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.get_saga(saga_id, &self.metadata).await.map_err(Into::into)
+        self.client.get_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
     }
 
-    pub async fn await_{{ saga.method }}(&mut self, saga_id: &str, await_millis: u64) -> Result<riffdb_client_rust::ClientSagaInstanceView, ApplicationClientError> {
-        self.client.await_saga(saga_id, await_millis, &self.metadata).await.map_err(Into::into)
+    /// Awaits one `{{ saga.name }}` saga for at most `wait` (at most 30 s).
+    pub async fn await_{{ saga.method }}(&mut self, saga_id: &str, wait: std::time::Duration) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
+        self.client.await_saga(Some("{{ saga.name }}"), saga_id, wait, self.command_attempts, &self.metadata).await
     }
 
-    pub async fn cancel_{{ saga.method }}(&mut self, saga_id: &str, cancel_idempotency_key: &str) -> Result<riffdb_client_rust::ClientSagaInstanceView, ApplicationClientError> {
-        self.client.cancel_saga(saga_id, cancel_idempotency_key, &self.metadata, self.command_attempts).await.map_err(Into::into)
+    /// Requests cancellation and compensation of one `{{ saga.name }}` saga; repeating it under the same identity is its recovery.
+    pub async fn cancel_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
+        self.client.cancel_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
     }
 
-    pub async fn resume_{{ saga.method }}(&mut self, saga_id: &str) -> Result<riffdb_client_rust::ClientSagaInstanceView, ApplicationClientError> {
-        self.client.resume_saga(saga_id, &self.metadata).await.map_err(Into::into)
+    /// Resumes one blocked `{{ saga.name }}` saga under the caller's authority.
+    pub async fn resume_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
+        self.client.resume_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
     }
 {% endfor %}}
 "#;
 
 const TYPESCRIPT_SAGAS: &str = r#"
+export const MAX_SAGA_WAIT_MILLIS = 30000n;
+export type SagaStatus = "running_forward" | "compensating" | "completed" | "aborted_clean" | "aborted_uncompensated" | "compensated" | "blocked_retryable" | "blocked_authority" | "compensation_failed";
+export type SagaDisposition = "admitted" | "replayed" | "observed";
+export interface SagaStep {
+  readonly stepIndex: number;
+  readonly stepName: string;
+  readonly direction: string;
+  readonly commandName: string;
+  readonly outcomeId: number;
+  readonly outcomeName: string;
+  readonly effectDisposition: string;
+  readonly stepIdempotencyKey: string;
+}
 export interface SagaInstanceView {
-  readonly outcome: "Started" | "Completed" | "FailedAndCompensated" | "CompensationEscalated" | "InProgress" | "NotFound";
-  readonly saga_id: string;
-  readonly saga_name: string;
-  readonly status: string;
-  readonly disposition?: string;
-  readonly current_step_ordinal: bigint;
-  readonly current_step_name: string;
-  readonly final_outcome_tag: string;
-  readonly escalation_reason: string;
-  readonly step_ledger_json: string;
-  readonly started_at_commit_seq: bigint;
-  readonly updated_at_commit_seq: bigint;
-  readonly replayed?: boolean;
+  readonly sagaId: string;
+  readonly sagaName: string;
+  readonly executionRole: string;
+  readonly status: SagaStatus;
+  readonly disposition: SagaDisposition;
+  readonly revision: bigint;
+  readonly fencingToken: bigint;
+  readonly currentStepIndex: number;
+  readonly cancelRequested: boolean;
+  readonly retryCount: number;
+  readonly stepCount: bigint;
+  readonly terminalOutcomeName: string | null;
+  readonly diagnosticReason: string | null;
+  readonly stepLedger: ReadonlyArray<SagaStep>;
+  readonly stepLedgerJson: string;
+  readonly terminalOutcomeJson: string;
+}
+export interface SagaStartResult { readonly disposition: SagaDisposition; readonly instance: SagaInstanceView; }
+type SagaRecordField = { readonly name: string; readonly schema: ApplicationValueSchema; readonly wireId?: number };
+type SagaWireView = { readonly outcome: string; readonly saga_id: string; readonly saga_name: string; readonly execution_role: string; readonly status: string; readonly disposition: string; readonly revision: bigint; readonly fencing_token: bigint; readonly current_step_index: bigint; readonly cancel_requested: boolean; readonly retry_count: bigint; readonly step_count: bigint; readonly terminal_outcome_name: string | null; readonly diagnostic_reason: string | null; readonly step_ledger_json: string; readonly terminal_outcome_json: string };
+const SAGA_STATUSES: ReadonlySet<string> = new Set<string>(["running_forward", "compensating", "completed", "aborted_clean", "aborted_uncompensated", "compensated", "blocked_retryable", "blocked_authority", "compensation_failed"]);
+const SAGA_DISPOSITIONS: ReadonlySet<string> = new Set<string>(["admitted", "replayed", "observed"]);
+const SAGA_OPTIONAL_TEXT: ApplicationValueSchema = { kind: "optional", value: { kind: "string" } };
+const SAGA_VIEW_SCHEMAS: Readonly<Record<string, ApplicationValueSchema>> = { SagaStatus: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }, { name: "saga_name", schema: { kind: "string" } }, { name: "execution_role", schema: { kind: "string" } }, { name: "status", schema: { kind: "string" } }, { name: "disposition", schema: { kind: "string" } }, { name: "revision", schema: { kind: "u64" } }, { name: "fencing_token", schema: { kind: "u64" } }, { name: "current_step_index", schema: { kind: "u64" } }, { name: "cancel_requested", schema: { kind: "bool" } }, { name: "retry_count", schema: { kind: "u64" } }, { name: "step_count", schema: { kind: "u64" } }, { name: "terminal_outcome_name", schema: SAGA_OPTIONAL_TEXT }, { name: "diagnostic_reason", schema: SAGA_OPTIONAL_TEXT }, { name: "step_ledger_json", schema: { kind: "string" } }, { name: "terminal_outcome_json", schema: { kind: "string" } }] } };
+const SAGA_OPERATION_FIELD: SagaRecordField = { name: "__saga_op", schema: { kind: "string" } };
+const SAGA_IDENTITY_FIELD: SagaRecordField = { name: "saga_id", schema: { kind: "string" } };
+const SAGA_WAIT_FIELD: SagaRecordField = { name: "__await_millis", schema: { kind: "u64" } };
+function sagaWaitMillis(wait: bigint): bigint {
+  if (typeof wait !== "bigint" || wait < 0n || wait > MAX_SAGA_WAIT_MILLIS) throw new Error("saga wait must be between zero and 30000 milliseconds");
+  return wait;
+}
+function invalidSagaView(): Error { return new Error("RiffDB returned an invalid saga view"); }
+function sagaIndex(value: unknown, maximum: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > maximum) throw invalidSagaView();
+  return value;
+}
+function sagaText(value: unknown): string {
+  if (typeof value !== "string") throw invalidSagaView();
+  return value;
+}
+export function decodeSagaView(outcome: unknown): SagaInstanceView | null {
+  if (typeof outcome !== "object" || outcome === null) throw invalidSagaView();
+  const wire = outcome as SagaWireView;
+  if (wire.disposition === "not_found") {
+    if (wire.status !== "not_found") throw invalidSagaView();
+    return null;
+  }
+  if (!SAGA_DISPOSITIONS.has(wire.disposition) || !SAGA_STATUSES.has(wire.status)) throw invalidSagaView();
+  if (wire.step_ledger_json.length > 65536 || wire.terminal_outcome_json.length > 65536) throw invalidSagaView();
+  let entries: unknown;
+  try { entries = JSON.parse(wire.step_ledger_json); } catch { throw invalidSagaView(); }
+  if (!Array.isArray(entries)) throw invalidSagaView();
+  const stepLedger = entries.map((entry: unknown): SagaStep => {
+    if (typeof entry !== "object" || entry === null) throw invalidSagaView();
+    const step = entry as Record<string, unknown>;
+    return { stepIndex: sagaIndex(step["step_index"], 0xffff), stepName: sagaText(step["step_name"]), direction: sagaText(step["direction"]), commandName: sagaText(step["command_name"]), outcomeId: sagaIndex(step["outcome_id"], 0xffffffff), outcomeName: sagaText(step["outcome_name"]), effectDisposition: sagaText(step["effect_disposition"]), stepIdempotencyKey: sagaText(step["step_idempotency_key"]) };
+  });
+  if (BigInt(stepLedger.length) !== wire.step_count || wire.current_step_index > 0xffffn || wire.retry_count > 0xffn) throw invalidSagaView();
+  return { sagaId: wire.saga_id, sagaName: wire.saga_name, executionRole: wire.execution_role, status: wire.status as SagaStatus, disposition: wire.disposition as SagaDisposition, revision: wire.revision, fencingToken: wire.fencing_token, currentStepIndex: Number(wire.current_step_index), cancelRequested: wire.cancel_requested, retryCount: Number(wire.retry_count), stepCount: wire.step_count, terminalOutcomeName: wire.terminal_outcome_name, diagnosticReason: wire.diagnostic_reason, stepLedger, stepLedgerJson: wire.step_ledger_json, terminalOutcomeJson: wire.terminal_outcome_json };
+}
+export function decodeSagaStart(outcome: unknown): SagaStartResult {
+  const instance = decodeSagaView(outcome);
+  if (instance === null) throw invalidSagaView();
+  return { disposition: instance.disposition, instance };
 }
 {% for saga in languages.typescript.sagas %}
 export interface {{ saga.name }}Input {
 {% for input in saga.inputs %}  readonly {{ input.name }}: {{ input.type }};
 {% endfor %}}
 export const {{ saga.constant }}_SAGA_PLAN_HASH = "{{ saga.plan_hash }}" as const;
-export function start{{ saga.pascal }}(input: {{ saga.name }}Input): CommandRequest<{{ saga.name }}Input, SagaInstanceView> {
+const {{ saga.constant }}_SAGA_INPUT_FIELDS: ReadonlyArray<SagaRecordField> = {{ saga.input_fields }};
+export function start{{ saga.pascal }}Request(input: {{ saga.name }}Input, waitMillis?: bigint): CommandRequest<Record<string, unknown>, SagaWireView> {
   const idempotencyKey = input.{{ saga.idempotency }};
   if (typeof idempotencyKey !== "string" || idempotencyKey.length === 0) throw new Error("saga start requires an idempotency key");
-  return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_start__{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input, idempotencyKey, inputSchema: {{ saga.input_schema }}, outcomeSchemas: {}, decodeError: decodeApplicationError };
+  const fields = waitMillis === undefined ? [...{{ saga.constant }}_SAGA_INPUT_FIELDS, SAGA_OPERATION_FIELD] : [...{{ saga.constant }}_SAGA_INPUT_FIELDS, SAGA_OPERATION_FIELD, SAGA_WAIT_FIELD];
+  const request: Record<string, unknown> = waitMillis === undefined ? { ...input, __saga_op: "start" } : { ...input, __saga_op: "start", __await_millis: sagaWaitMillis(waitMillis) };
+  return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: request, idempotencyKey, inputSchema: { kind: "record", fields }, outcomeSchemas: SAGA_VIEW_SCHEMAS, decodeError: decodeApplicationError };
 }
-export function get{{ saga.pascal }}(sagaId: string): CommandRequest<{ readonly saga_id: string }, SagaInstanceView> {
-  return { driverOperation: { name: "{{ saga.operation }}_get", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_get__", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: { saga_id: sagaId }, idempotencyKey: sagaId, inputSchema: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }] }, outcomeSchemas: {}, decodeError: decodeApplicationError };
-}
-export function await{{ saga.pascal }}(sagaId: string, awaitMillis = 5000n): CommandRequest<{ readonly saga_id: string; readonly await_millis: bigint }, SagaInstanceView> {
-  return { driverOperation: { name: "{{ saga.operation }}_await", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_await__", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: { saga_id: sagaId, await_millis: awaitMillis }, idempotencyKey: sagaId, inputSchema: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }, { name: "await_millis", schema: { kind: "u64" } }] }, outcomeSchemas: {}, decodeError: decodeApplicationError };
-}
-export function cancel{{ saga.pascal }}(sagaId: string, cancelIdempotencyKey?: string): CommandRequest<{ readonly saga_id: string; readonly idempotency_key: string }, SagaInstanceView> {
-  const key = cancelIdempotencyKey && cancelIdempotencyKey.length > 0 ? cancelIdempotencyKey : globalThis.crypto.randomUUID();
-  return { driverOperation: { name: "{{ saga.operation }}_cancel", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_cancel__", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: { saga_id: sagaId, idempotency_key: key }, idempotencyKey: key, inputSchema: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }, { name: "idempotency_key", schema: { kind: "string" } }] }, outcomeSchemas: {}, decodeError: decodeApplicationError };
-}
-export function resume{{ saga.pascal }}(sagaId: string): CommandRequest<{ readonly saga_id: string }, SagaInstanceView> {
-  return { driverOperation: { name: "{{ saga.operation }}_resume", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "__saga_resume__", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: { saga_id: sagaId }, idempotencyKey: sagaId, inputSchema: { kind: "record", fields: [{ name: "saga_id", schema: { kind: "string" } }] }, outcomeSchemas: {}, decodeError: decodeApplicationError };
+export function {{ saga.function }}OperationRequest(operation: "get" | "await" | "cancel" | "resume", sagaId: string, waitMillis?: bigint): CommandRequest<Record<string, unknown>, SagaWireView> {
+  if ((operation === "await") !== (waitMillis !== undefined)) throw new Error("only a saga await carries a wait");
+  const fields = waitMillis === undefined ? [SAGA_OPERATION_FIELD, SAGA_IDENTITY_FIELD] : [SAGA_OPERATION_FIELD, SAGA_IDENTITY_FIELD, SAGA_WAIT_FIELD];
+  const request: Record<string, unknown> = waitMillis === undefined ? { __saga_op: operation, saga_id: sagaId } : { __saga_op: operation, saga_id: sagaId, __await_millis: sagaWaitMillis(waitMillis) };
+  return { driverOperation: { name: "{{ saga.operation }}", inputSchemaHash: "{{ saga.schema_hash }}" }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, commandName: "{{ saga.name }}", planHash: {{ saga.constant }}_SAGA_PLAN_HASH, input: request, idempotencyKey: sagaId, inputSchema: { kind: "record", fields }, outcomeSchemas: SAGA_VIEW_SCHEMAS, decodeError: decodeApplicationError };
 }
 {% endfor %}
 "#;
@@ -124,9 +200,7 @@ class {{ saga.name }}Input:
 {% for input in saga.inputs %}    {{ input.name }}: {{ input.type }}{% if input.wire_name is defined %} = field(metadata={"wire": {{ input.wire_name }}}){% endif %}
 {% endfor %}
 {{ saga.constant }}_SAGA_PLAN_HASH: Final[str] = "{{ saga.plan_hash }}"
-
-{% for action in ["start", "get", "await", "cancel", "resume"] %}{{ action }}_{{ saga.method }} = {{ languages.python.class_name }}Client.{{ action }}_{{ saga.method }}
-{% endfor %}{% endfor %}
+{% endfor %}
 "#;
 
 const GO_SAGAS: &str = r#"
@@ -138,11 +212,16 @@ var {{ saga.name }}SagaOperation = riffdb.Operation{Name: {{ saga.operation }}, 
 func encode{{ saga.name }}SagaInput(input {{ saga.name }}Input) map[string]riffdb.Value { return map[string]riffdb.Value{
 {% for field in saga.inputs %}	{{ field.wire_name }}: {{ field.encode }},
 {% endfor %}} }
-func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input) (riffdb.Result, error) { {% if saga.idempotency_field %}if input.{{ saga.idempotency_field }} == "" { return riffdb.Result{}, errors.New("saga start requires an idempotency key") }; {% endif %}return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, encode{{ saga.name }}SagaInput(input), riffdb.Options{MaximumAttempts: client.commandAttempts}) }
-func (client *Client) Get{{ saga.name }}(ctx context.Context, sagaID string) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("get"), "saga_id": riffdb.String(sagaID)}, riffdb.Options{}) }
-func (client *Client) Await{{ saga.name }}(ctx context.Context, sagaID string, awaitMillis uint64) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("await"), "saga_id": riffdb.String(sagaID), "await_millis": riffdb.U64(awaitMillis)}, riffdb.Options{}) }
-func (client *Client) Cancel{{ saga.name }}(ctx context.Context, sagaID string, cancelIdempotencyKey string) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("cancel"), "saga_id": riffdb.String(sagaID), "idempotency_key": riffdb.String(riffdb.DefaultIdempotencyKey(cancelIdempotencyKey))}, riffdb.Options{MaximumAttempts: client.commandAttempts}) }
-func (client *Client) Resume{{ saga.name }}(ctx context.Context, sagaID string) (riffdb.Result, error) { return client.session.Invoke(ctx, {{ saga.name }}SagaOperation, map[string]riffdb.Value{"__saga_op": riffdb.String("resume"), "saga_id": riffdb.String(sagaID)}, riffdb.Options{}) }
+// Start{{ saga.name }} starts or replays one saga under its saga identity; a non-nil wait is at most 30 s.
+func (client *Client) Start{{ saga.name }}(ctx context.Context, input {{ saga.name }}Input, wait *time.Duration) (riffdb.SagaStartResult, error) { {% if saga.idempotency_field %}if input.{{ saga.idempotency_field }} == "" { return riffdb.SagaStartResult{}, errors.New("saga start requires an idempotency key") }; {% endif %}request, err := riffdb.SagaStartInput(encode{{ saga.name }}SagaInput(input), wait); if err != nil { return riffdb.SagaStartResult{}, err }; response, err := client.session.Invoke(ctx, {{ saga.name }}SagaOperation, request, riffdb.Options{MaximumAttempts: client.commandAttempts}); if err != nil { return riffdb.SagaStartResult{}, err }; return riffdb.DecodeSagaStart(response.Value) }
+// Get{{ saga.name }} reads one saga; nil means no visible instance has this identity.
+func (client *Client) Get{{ saga.name }}(ctx context.Context, sagaID string) (*riffdb.SagaInstanceView, error) { return riffdb.InvokeSagaOperation(ctx, client.session, {{ saga.name }}SagaOperation, "get", sagaID, nil, client.commandAttempts) }
+// Await{{ saga.name }} awaits one saga for at most wait (at most 30 s).
+func (client *Client) Await{{ saga.name }}(ctx context.Context, sagaID string, wait time.Duration) (*riffdb.SagaInstanceView, error) { return riffdb.InvokeSagaOperation(ctx, client.session, {{ saga.name }}SagaOperation, "await", sagaID, &wait, client.commandAttempts) }
+// Cancel{{ saga.name }} requests cancellation and compensation; repeating it under the same identity is its recovery.
+func (client *Client) Cancel{{ saga.name }}(ctx context.Context, sagaID string) (*riffdb.SagaInstanceView, error) { return riffdb.InvokeSagaOperation(ctx, client.session, {{ saga.name }}SagaOperation, "cancel", sagaID, nil, client.commandAttempts) }
+// Resume{{ saga.name }} resumes one blocked saga under the caller's authority.
+func (client *Client) Resume{{ saga.name }}(ctx context.Context, sagaID string) (*riffdb.SagaInstanceView, error) { return riffdb.InvokeSagaOperation(ctx, client.session, {{ saga.name }}SagaOperation, "resume", sagaID, nil, client.commandAttempts) }
 {% endfor %}
 "#;
 
@@ -688,6 +767,9 @@ pub fn generate_canonical_generation_model(
                     "input_name": format!("{name}Input"),
                     "constant": screaming_snake(name),
                     "plan_hash_bytes": saga.plan_hash().as_bytes().iter().map(|byte| format!("0x{byte:02x}")).collect::<Vec<_>>().join(", "),
+                    "idempotency_field": saga_idempotency_field(saga)
+                        .filter(|field| field.value_type().tag() == ValueTypeTag::String)
+                        .map(|field| rust_identifier(field.name())),
                     "inputs": saga.inputs().iter().map(|field| json!({
                         "name": rust_identifier(field.name()),
                         "wire_name": field.name(),
@@ -730,7 +812,7 @@ pub fn generate_canonical_generation_model(
                         "name": ts_identifier(field.name()),
                         "type": ts_contract_type(field.value_type(), contract),
                     })).collect::<Vec<_>>(),
-                    "input_schema": serde_json::to_string(&input_schema).expect("generated saga input schema"),
+                    "input_fields": serde_json::to_string(&input_schema["fields"]).expect("generated saga input fields"),
                 })
             })
             .collect::<Vec<_>>();

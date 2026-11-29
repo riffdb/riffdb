@@ -236,6 +236,22 @@ fi
     exit 1
 }
 
+# A renewal capability for the application role (same principal, actor kind,
+# audience, and grant) outlives the revocation in fault cell 4, so the Rust
+# runner can resume a saga parked in `blocked_authority` (ADR-0409).
+renewal_credential="$work_root/renewal-role.credential"
+(
+    cd "$work_root/application"
+    "$cli_bin" --config "$work_root/operator-client.toml" role bind \
+        riffdb.application.json \
+        --role DriverConformanceApplication \
+        --principal app:driver-conformance \
+        --actor-kind service \
+        --lifetime-seconds 3600 \
+        --audience "$(jq -r '.role.authentication_audience' "$deployment_root/deployment-state.json")" \
+        --credential-output "$renewal_credential" >/dev/null
+)
+
 cat >"$work_root/app-cli.toml" <<EOF
 [client]
 endpoint = "https://127.0.0.1:$port"
@@ -688,7 +704,9 @@ capability_id="$(jq -r '.role.capability_id' "$deployment_root/deployment-state.
     01900000-0000-7000-8000-000000000901 --reason policy_change >/dev/null
 
 RIFFDB_CONFORMANCE_EXPECT_REVOKED=1 "$go_runner" >"$work_root/go-revoked.json"
-RIFFDB_CONFORMANCE_EXPECT_REVOKED=1 run_rust_surface >"$work_root/rust-revoked.json"
+RIFFDB_CONFORMANCE_EXPECT_REVOKED=1 \
+    RIFFDB_CONFORMANCE_RENEWAL_CREDENTIAL="$renewal_credential" \
+    run_rust_surface >"$work_root/rust-revoked.json"
 RIFFDB_CONFORMANCE_EXPECT_REVOKED=1 \
     node "$application_source/runner/typescript.mjs" \
     >"$work_root/typescript-revoked.json"
@@ -728,6 +746,8 @@ for surface in "${surfaces[@]}"; do
             "$work_root/$surface-revoked.json" >/dev/null
     fi
 done
+jq -e '.saga_blocked_authority == true and .saga_cancelled == "compensated" and .saga_resumed == "completed"' \
+    "$work_root/rust-revoked.json" >/dev/null
 
 ./scripts/check-driver-conformance-manifests
 

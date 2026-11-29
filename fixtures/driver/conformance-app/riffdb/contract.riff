@@ -37,6 +37,12 @@ contract DriverConformance version 1 {
     index by_seq (organization_id, note_seq)
   }
 
+  entity Slot {
+    key (organization_id: uuid, slot_id: uuid)
+    field capacity: i64
+    field held: i64
+  }
+
   aggregate ItemRoot {
     root Item
     partition_by organization_id
@@ -60,6 +66,13 @@ contract DriverConformance version 1 {
     root WideNote
     partition_by organization_id
     conflict_key (organization_id, note_seq)
+  }
+
+  aggregate SlotRoot {
+    root Slot
+    partition_by organization_id
+    conflict_key (organization_id, slot_id)
+    invariant within_capacity: held <= capacity
   }
 
   workflow BudgetAccountLifecycle {
@@ -172,5 +185,88 @@ contract DriverConformance version 1 {
     set note.note_text = note_text
     set note.note_blob = note_blob
     return WideNoteWritten { note_seq: note.note_seq }
+  }
+
+  command RaiseCreditLimit {
+    input request_id: string<128>
+    input organization_id: uuid
+    input account_id: uuid
+    input credit_limit: i64
+    idempotency_key request_id
+    mutate BudgetAccount(organization_id, account_id) as account
+      else AccountMissing {}
+    overwrite account.credit_limit = credit_limit
+    return CreditLimitRaised { credit_limit: account.credit_limit }
+  }
+
+  command OpenSlot {
+    input request_id: string<128>
+    input organization_id: uuid
+    input slot_id: uuid
+    input capacity: i64
+    idempotency_key request_id
+    create Slot(organization_id, slot_id) as slot
+      else SlotExists {}
+    set slot.capacity = capacity
+    set slot.held = 0
+    return SlotOpened { held: slot.held }
+  }
+
+  command HoldSlot {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input slot_id: uuid
+    input quantity: i64
+    idempotency_key idempotency_key
+    mutate Slot(organization_id, slot_id) as slot
+      else SlotMissing {}
+    set slot.held = slot.held + quantity
+    return SlotHeld { quantity: quantity }
+  }
+
+  command ReleaseSlot {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input slot_id: uuid
+    input quantity: i64
+    idempotency_key idempotency_key
+    mutate Slot(organization_id, slot_id) as slot
+      else SlotMissing {}
+    set slot.held = slot.held - quantity
+    return SlotReleased { held: slot.held }
+  }
+
+  role SlotBookingOrchestrator {
+    commands (
+      HoldSlot,
+      ReleaseSlot,
+      RecordSpend
+    )
+  }
+
+  saga BookSlot {
+    partition_by organization_id
+    input idempotency_key: string<128>
+    input saga_id: uuid
+    input organization_id: uuid
+    input slot_id: uuid
+    input account_id: uuid
+    input quantity: i64
+    input amount: i64
+    idempotency_key idempotency_key
+    execution_role SlotBookingOrchestrator
+
+    step hold {
+      command HoldSlot(idempotency_key, organization_id, slot_id, quantity)
+      compensate ReleaseSlot(idempotency_key, organization_id, slot_id, hold.quantity)
+      on SlotHeld (effectful) => next charge
+      on SlotMissing (no_effect) => abort SlotUnavailable { slot_id: slot_id }
+    }
+
+    step charge {
+      command RecordSpend(idempotency_key, organization_id, account_id, amount)
+      on SpendRecorded (effectful) => complete SlotBooked { spent: charge.spent }
+      on AccountMissing (no_effect) => compensate BookingRolledBack { slot_id: slot_id }
+    }
   }
 }

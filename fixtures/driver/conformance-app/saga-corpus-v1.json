@@ -1,0 +1,47 @@
+{
+  "schema": "riffdb.saga-drift-corpus/v1",
+  "closed_error_classes": ["none", "absent", "invalid_input", "invalid_response"],
+  "max_wait_millis": 30000,
+  "waits": [
+    { "millis": 0, "expected_error_class": "none" },
+    { "millis": 30000, "expected_error_class": "none" },
+    { "millis": 30001, "expected_error_class": "invalid_input" }
+  ],
+  "base_view": {
+    "saga_id": "018f0f8b-7c6d-7e31-8a4f-000000000303",
+    "saga_name": "BookSlot",
+    "execution_role": "SlotBookingOrchestrator",
+    "status": "completed",
+    "disposition": "observed",
+    "revision": 4,
+    "fencing_token": 1,
+    "current_step_index": 1,
+    "cancel_requested": false,
+    "retry_count": 0,
+    "step_count": 1,
+    "terminal_outcome_name": "SlotBooked",
+    "diagnostic_reason": null,
+    "step_ledger_json": "[{\"step_index\":0,\"step_name\":\"hold\",\"direction\":\"forward\",\"command_name\":\"HoldSlot\",\"outcome_id\":1,\"outcome_name\":\"SlotHeld\",\"effect_disposition\":\"effectful\",\"step_idempotency_key\":\"018f0f8b-7c6d-7e31-8a4f-000000000304\"}]",
+    "terminal_outcome_json": "{}"
+  },
+  "views": [
+    { "overrides": {}, "expected_error_class": "none" },
+    { "overrides": { "status": "running_forward", "disposition": "admitted" }, "expected_error_class": "none" },
+    { "overrides": { "status": "compensating" }, "expected_error_class": "none" },
+    { "overrides": { "status": "aborted_clean" }, "expected_error_class": "none" },
+    { "overrides": { "status": "aborted_uncompensated" }, "expected_error_class": "none" },
+    { "overrides": { "status": "compensated", "disposition": "replayed" }, "expected_error_class": "none" },
+    { "overrides": { "status": "blocked_retryable" }, "expected_error_class": "none" },
+    { "overrides": { "status": "blocked_authority" }, "expected_error_class": "none" },
+    { "overrides": { "status": "compensation_failed" }, "expected_error_class": "none" },
+    { "overrides": { "status": "not_found", "disposition": "not_found" }, "expected_error_class": "absent" },
+    { "overrides": { "status": "completed", "disposition": "not_found" }, "expected_error_class": "invalid_response" },
+    { "overrides": { "status": "not_found", "disposition": "observed" }, "expected_error_class": "invalid_response" },
+    { "overrides": { "status": "Completed" }, "expected_error_class": "invalid_response" },
+    { "overrides": { "status": "finished" }, "expected_error_class": "invalid_response" },
+    { "overrides": { "status": "InProgress" }, "expected_error_class": "invalid_response" },
+    { "overrides": { "disposition": "started" }, "expected_error_class": "invalid_response" },
+    { "overrides": { "step_count": 2 }, "expected_error_class": "invalid_response" },
+    { "overrides": { "retry_count": 256 }, "expected_error_class": "invalid_response" }
+  ]
+}

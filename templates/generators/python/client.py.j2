@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
+{% if languages.python.sagas is defined %}from datetime import timedelta
+{% endif %}from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias{% if features.vector_inspection %}, cast{% endif %}
 from uuid import UUID
 
 from riffdb_application import (
-AsyncApplicationTransport, AttemptBudget, CommandBatchOptions,{% if languages.python.sagas is defined %} InvalidInput,{% endif %}
+AsyncApplicationTransport, AttemptBudget, CommandBatchOptions,{% if languages.python.sagas is defined %} InvalidInput,
+SagaInstanceView, SagaStartResult, decode_saga_start, decode_saga_view, saga_operation_input, saga_wait_millis,{% endif %}
 CommandBatchProgress, CommandBatchResult, Money, QueryOptions, RiffDate,
 SyncApplicationTransport, Timestamp, TypedCommandResult, TypedQueryResult,{% if features.vector_inspection %}
 TypedVectorInspectionResult, VectorInspectionOptions, VectorModelVersionResult,
@@ -301,28 +303,30 @@ class {{ outcome.name }}:
                 raise ValueError({{ command.collection.message }})
 {% endif %}{% endif %}        return {{ client.await }}self._transport._command_batch(inputs, options, self.{{ command.method }}, progress)
 
-{% endif %}{% endfor %}{% if languages.python.sagas is defined %}{% for saga in languages.python.sagas %}    {% if client.async %}async {% endif %}def start_{{ saga.method }}(self, input: {{ saga.name }}Input) -> TypedCommandResult[dict[str, object]]:
+{% endif %}{% endfor %}{% if languages.python.sagas is defined %}{% for saga in languages.python.sagas %}    {% if client.async %}async {% endif %}def start_{{ saga.method }}(self, input: {{ saga.name }}Input, wait: timedelta | None = None) -> SagaStartResult:
+        """Starts or replays one saga under its saga identity; `wait` is at most 30 s."""
 {% if saga.idempotency_field %}        if not input.{{ saga.idempotency_field }}:
             raise InvalidInput("saga start requires an idempotency key")
 {% endif %}        encoded = encode_record(input)
         encoded["__saga_op"] = {"kind": "string", "value": "start"}
-        return {{ client.await }}self._transport._execute_command(
+        if wait is not None:
+            encoded["__await_millis"] = {"kind": "u64", "value": saga_wait_millis(wait)}
+        result = {{ client.await }}self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name={{ saga.wire_name }}, plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
             input=encoded, attempts=self._command_attempts,
         )
+        return decode_saga_start(result.outcome)
 
-{% for action in ["get", "await", "cancel", "resume"] %}    {% if client.async %}async {% endif %}def {{ action }}_{{ saga.method }}(self, saga_id: str{% if action == "await" %}, await_millis: int = 5000{% elif action == "cancel" %}, cancel_idempotency_key: str{% endif %}) -> TypedCommandResult[dict[str, object]]:
-        return {{ client.await }}self._transport._execute_command(
+{% for action in ["get", "await", "cancel", "resume"] %}    {% if client.async %}async {% endif %}def {{ action }}_{{ saga.method }}(self, saga_id: str{% if action == "await" %}, wait: timedelta{% endif %}) -> SagaInstanceView | None:
+        """{% if action == "get" %}Reads one saga; None means no visible instance has this identity.{% elif action == "await" %}Awaits one saga for at most `wait` (at most 30 s).{% elif action == "cancel" %}Requests cancellation and compensation; repeating it is its recovery.{% else %}Resumes one blocked saga under the caller's authority.{% endif %}"""
+        request = saga_operation_input("{{ action }}", saga_id{% if action == "await" %}, wait{% endif %})
+        result = {{ client.await }}self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
             command_name={{ saga.wire_name }}, plan_hash={{ saga.constant }}_SAGA_PLAN_HASH,
-            input={
-                "__saga_op": {"kind": "string", "value": "{{ action }}"},
-                "saga_id": {"kind": "string", "value": saga_id},
-{% if action == "await" %}                "__await_millis": {"kind": "u64", "value": await_millis},
-{% elif action == "cancel" %}                "idempotency_key": {"kind": "string", "value": cancel_idempotency_key},
-{% endif %}            }, attempts=self._command_attempts,
+            input=request, attempts=self._command_attempts,
         )
+        return decode_saga_view(result.outcome)
 
 {% endfor %}{% endfor %}{% endif %}{% endfor %}{% if features.reactive %}
 from collections.abc import AsyncIterator

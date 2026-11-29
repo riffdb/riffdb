@@ -5,10 +5,10 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Generic, Never, Self, TypeVar
+from typing import Generic, Literal, Never, Self, TypeVar, get_args
 from uuid import UUID
 
 from . import _native
@@ -568,6 +568,191 @@ class ProtocolError(Exception):
 
 class ConnectionFailure(Exception):
     pass
+
+# Compiled saga views (ADR-0334, ADR-0409). The generated saga facade sends
+# the request the Rust client sends and decodes the result here, so every
+# binding shares one closed status and disposition set.
+MAX_SAGA_WAIT: timedelta = timedelta(seconds=30)
+_MAX_SAGA_JSON_CHARS = 65536
+
+SagaStatus = Literal[
+    "running_forward",
+    "compensating",
+    "completed",
+    "aborted_clean",
+    "aborted_uncompensated",
+    "compensated",
+    "blocked_retryable",
+    "blocked_authority",
+    "compensation_failed",
+]
+SagaDisposition = Literal["admitted", "replayed", "observed"]
+_SAGA_STATUSES: frozenset[str] = frozenset(get_args(SagaStatus))
+_SAGA_DISPOSITIONS: frozenset[str] = frozenset(get_args(SagaDisposition))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SagaStep:
+    step_index: int
+    step_name: str
+    direction: str
+    command_name: str
+    outcome_id: int
+    outcome_name: str
+    effect_disposition: str
+    step_idempotency_key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SagaInstanceView:
+    saga_id: str
+    saga_name: str
+    execution_role: str
+    status: SagaStatus
+    disposition: SagaDisposition
+    revision: int
+    fencing_token: int
+    current_step_index: int
+    cancel_requested: bool
+    retry_count: int
+    step_count: int
+    terminal_outcome_name: str | None
+    diagnostic_reason: str | None
+    step_ledger: tuple[SagaStep, ...]
+    step_ledger_json: str
+    terminal_outcome_json: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SagaStartResult:
+    disposition: SagaDisposition
+    instance: SagaInstanceView
+
+
+def saga_wait_millis(wait: timedelta) -> int:
+    """Encodes a saga wait as `__await_millis`, refusing one above 30 s."""
+    if not isinstance(wait, timedelta) or wait < timedelta(0) or wait > MAX_SAGA_WAIT:
+        raise InvalidInput("saga wait must be between zero and 30 seconds")
+    return wait // timedelta(milliseconds=1)
+
+
+def saga_operation_input(
+    operation: str, saga_id: str, wait: timedelta | None = None
+) -> dict[str, object]:
+    """Builds the get, await, cancel or resume request for one saga identity."""
+    if operation not in ("get", "await", "cancel", "resume") or not isinstance(saga_id, str):
+        raise InvalidInput("invalid generated saga operation")
+    if (operation == "await") != (wait is not None):
+        raise InvalidInput("only a saga await carries a wait")
+    request: dict[str, object] = {
+        "__saga_op": {"kind": "string", "value": operation},
+        "saga_id": {"kind": "string", "value": saga_id},
+    }
+    if wait is not None:
+        request["__await_millis"] = {"kind": "u64", "value": saga_wait_millis(wait)}
+    return request
+
+
+def _saga_text(fields: dict[str, object], name: str) -> str:
+    value = fields[name]
+    if not isinstance(value, str):
+        raise ValueError
+    return value
+
+
+def _saga_unsigned(fields: dict[str, object], name: str, maximum: int) -> int:
+    value = fields[name]
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError
+    return value
+
+
+def _saga_optional_text(fields: dict[str, object], name: str) -> str | None:
+    value = fields[name]
+    if value is None or isinstance(value, str):
+        return value
+    raise ValueError
+
+
+def _saga_ledger(text: str) -> tuple[SagaStep, ...]:
+    if len(text) > _MAX_SAGA_JSON_CHARS:
+        raise ValueError
+    entries = json.loads(text)
+    if not isinstance(entries, list):
+        raise ValueError
+    steps = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError
+        steps.append(
+            SagaStep(
+                step_index=_saga_unsigned(entry, "step_index", 0xFFFF),
+                step_name=_saga_text(entry, "step_name"),
+                direction=_saga_text(entry, "direction"),
+                command_name=_saga_text(entry, "command_name"),
+                outcome_id=_saga_unsigned(entry, "outcome_id", 0xFFFF_FFFF),
+                outcome_name=_saga_text(entry, "outcome_name"),
+                effect_disposition=_saga_text(entry, "effect_disposition"),
+                step_idempotency_key=_saga_text(entry, "step_idempotency_key"),
+            )
+        )
+    return tuple(steps)
+
+
+def decode_saga_view(outcome: object) -> SagaInstanceView | None:
+    """Decodes a saga result: None for `not_found`, ProtocolError for anything
+    outside the closed status and disposition sets (ADR-0409 decisions 4, 5)."""
+    try:
+        if not isinstance(outcome, dict):
+            raise ValueError
+        disposition = _saga_text(outcome, "disposition")
+        status = _saga_text(outcome, "status")
+        if disposition == "not_found":
+            if status != "not_found":
+                raise ValueError
+            return None
+        if disposition not in _SAGA_DISPOSITIONS or status not in _SAGA_STATUSES:
+            raise ValueError
+        step_ledger_json = _saga_text(outcome, "step_ledger_json")
+        terminal_outcome_json = _saga_text(outcome, "terminal_outcome_json")
+        if len(terminal_outcome_json) > _MAX_SAGA_JSON_CHARS:
+            raise ValueError
+        step_count = _saga_unsigned(outcome, "step_count", 2**64 - 1)
+        cancel_requested = outcome["cancel_requested"]
+        if not isinstance(cancel_requested, bool):
+            raise ValueError
+        view = SagaInstanceView(
+            saga_id=_saga_text(outcome, "saga_id"),
+            saga_name=_saga_text(outcome, "saga_name"),
+            execution_role=_saga_text(outcome, "execution_role"),
+            status=status,  # type: ignore[arg-type]
+            disposition=disposition,  # type: ignore[arg-type]
+            revision=_saga_unsigned(outcome, "revision", 2**64 - 1),
+            fencing_token=_saga_unsigned(outcome, "fencing_token", 2**64 - 1),
+            current_step_index=_saga_unsigned(outcome, "current_step_index", 0xFFFF),
+            cancel_requested=cancel_requested,
+            retry_count=_saga_unsigned(outcome, "retry_count", 0xFF),
+            step_count=step_count,
+            terminal_outcome_name=_saga_optional_text(outcome, "terminal_outcome_name"),
+            diagnostic_reason=_saga_optional_text(outcome, "diagnostic_reason"),
+            step_ledger=_saga_ledger(step_ledger_json),
+            step_ledger_json=step_ledger_json,
+            terminal_outcome_json=terminal_outcome_json,
+        )
+        if len(view.step_ledger) != step_count:
+            raise ValueError
+        return view
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise ProtocolError("RiffDB returned an invalid saga view") from None
+
+
+def decode_saga_start(outcome: object) -> SagaStartResult:
+    """Decodes a saga start result, which always carries an instance."""
+    view = decode_saga_view(outcome)
+    if view is None:
+        raise ProtocolError("RiffDB returned no saga instance for a start")
+    return SagaStartResult(disposition=view.disposition, instance=view)
+
 
 
 class OutcomeUnknown(Exception):
@@ -1558,6 +1743,16 @@ __all__ = [
     "QueryResponseIdentity",
     "RiffDate",
     "RiffDbApplicationError",
+    "MAX_SAGA_WAIT",
+    "SagaDisposition",
+    "SagaInstanceView",
+    "SagaStartResult",
+    "SagaStatus",
+    "SagaStep",
+    "decode_saga_start",
+    "decode_saga_view",
+    "saga_operation_input",
+    "saga_wait_millis",
     "SourceSpan",
     "SyncApplicationTransport",
     "Timestamp",

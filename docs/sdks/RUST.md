@@ -181,6 +181,15 @@ expected_contract_version, input)` has no recovery argument. Kernel saga
 operations store no command outcome; an uncertain saga operation reports
 `OutcomeUnknown` and is resolved by reading the saga by its identity.
 
+A generated Rust saga facade calls the `StableApplicationClient` saga methods
+directly. `start_<saga>(&input, wait)` returns a `ClientStartSagaResult`;
+`get_<saga>`, `await_<saga>(saga_id, wait)`, `cancel_<saga>` and
+`resume_<saga>` return `Option<ClientSagaInstanceView>`, where `None` means no
+visible instance has the identity. A wait above 30 seconds is refused with
+`InvalidInput` before anything is sent, and cancel takes only the saga
+identity. See
+[Invoking, awaiting, cancelling, and resuming sagas](../contracts/WORKFLOWS.md#invoking-awaiting-cancelling-and-resuming-sagas).
+
 Contextual reactions are resolved differently, because the server, not the
 caller, binds a reaction command's idempotency value from its causation token.
 When `execute_contextual_reaction` or `execute_generated_contextual_reaction`

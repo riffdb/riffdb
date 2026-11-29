@@ -16,7 +16,7 @@ use riffdb_commit::{
 };
 use riffdb_conflict::{ConflictManager, ConflictManagerConfig, ShardedConflictManager};
 use riffdb_contract_compiler::compile_contract_source;
-use riffdb_errors::IncidentIdSource;
+use riffdb_errors::{IncidentIdSource, PublicErrorKind, ValidationCode};
 use riffdb_idempotency::IdempotencyDigestProvider;
 use riffdb_observability::{
     AuthoritativeComponent, AuthoritativeCondition, MAX_TRACE_RECORDS, Observability,
@@ -1924,7 +1924,8 @@ async fn run_command_surface_dispatches_saga_start_get_await_cancel_and_resume_w
     };
     assert_eq!(get_ro.outcome().outcome_name().as_str(), "SagaStatus");
 
-    // 3. Start without inline wait via `__saga_start__CheckoutOrder`, then explicit `__saga_cancel__`
+    // 3. Start without inline wait via the named saga and `__saga_op`, then
+    // explicit by-identity `__saga_cancel__`
     let cancel_saga_id =
         SagaId::from_unix_milliseconds_and_random(501, [0x82; 10]).expect("saga id");
     server
@@ -1932,9 +1933,10 @@ async fn run_command_surface_dispatches_saga_start_get_await_cancel_and_resume_w
         .execute_command(
             server.request_context(&principal, 5),
             ExecuteCommandRequest::new(
-                SourceName::new("__saga_start__CheckoutOrder").unwrap(),
+                SourceName::new("CheckoutOrder").unwrap(),
                 None,
                 submitted_record(vec![
+                    ("__saga_op", SubmittedValue::string("start").unwrap()),
                     (
                         "idempotency_key",
                         SubmittedValue::string("cmd-saga-cancel-1").unwrap(),
@@ -1954,7 +1956,7 @@ async fn run_command_surface_dispatches_saga_start_get_await_cancel_and_resume_w
             .unwrap(),
         )
         .await
-        .expect("execute_command __saga_start__CheckoutOrder");
+        .expect("execute_command CheckoutOrder start");
 
     let cancel_result = server
         .service
@@ -1978,6 +1980,199 @@ async fn run_command_surface_dispatches_saga_start_get_await_cancel_and_resume_w
     assert_eq!(cancel_ro.outcome().outcome_name().as_str(), "SagaStatus");
 
     server.spawner.wait_for_idle().await;
+}
+
+fn validation_codes(error: &riffdb_service::ServiceFailure) -> Vec<ValidationCode> {
+    let public = error.public_error().expect("a public saga refusal");
+    assert_eq!(public.kind(), PublicErrorKind::Validation, "{error:?}");
+    match public.details() {
+        riffdb_errors::PublicErrorDetails::Validation(issues) => {
+            issues.as_slice().iter().map(|issue| issue.code()).collect()
+        }
+        other => panic!("expected validation details, got {other:?}"),
+    }
+}
+
+fn assert_invalid_saga_input(error: &riffdb_service::ServiceFailure, expected: ValidationCode) {
+    assert_eq!(validation_codes(error), vec![expected], "{error:?}");
+}
+
+// ADR-0409 decision 2: each saga hint has one spelling. A named
+// `__saga_<op>__<Name>` command, and any `__saga_start__` form, is invalid
+// input; the by-identity form with an empty suffix stays the operator path.
+// req: DRV-001, GEN-005
+#[tokio::test]
+async fn a_named_saga_operation_command_form_is_refused_as_invalid_input() {
+    let server = SagaTestServer::new("saga-named-operation-form");
+    let principal = server.issue_principal("named-form-orchestrator", 3600, 1);
+    let saga_id = SagaId::from_unix_milliseconds_and_random(510, [0x8a; 10]).expect("saga id");
+    for (ordinal, command) in [
+        "__saga_start__CheckoutOrder",
+        "__saga_start__",
+        "__saga_get__CheckoutOrder",
+        "__saga_await__CheckoutOrder",
+        "__saga_cancel__CheckoutOrder",
+        "__saga_resume__CheckoutOrder",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = server
+            .service
+            .execute_command(
+                server.request_context(&principal, 10 + ordinal as u64),
+                ExecuteCommandRequest::new(
+                    SourceName::new(command).unwrap(),
+                    None,
+                    submitted_record(vec![(
+                        "saga_id",
+                        SubmittedValue::string(saga_id.to_string()).unwrap(),
+                    )]),
+                )
+                .unwrap(),
+            )
+            .await
+            .expect_err("a named saga operation form is refused");
+        assert_invalid_saga_input(&error, ValidationCode::InvalidValue);
+    }
+    // The by-identity form with an empty suffix still answers, here with the
+    // absent `not_found` view.
+    let absent = server
+        .service
+        .execute_command(
+            server.request_context(&principal, 20),
+            ExecuteCommandRequest::new(
+                SourceName::new("__saga_get__").unwrap(),
+                None,
+                submitted_record(vec![(
+                    "saga_id",
+                    SubmittedValue::string(saga_id.to_string()).unwrap(),
+                )]),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("the by-identity get form is accepted");
+    let riffdb_service::ExecuteCommandResult::ReadOnlyExecuted(absent) = absent else {
+        panic!("expected ReadOnlyExecuted");
+    };
+    assert_eq!(absent.outcome().outcome_name().as_str(), "SagaStatus");
+    // `__saga_id` is no longer an identity hint: the named get without
+    // `saga_id` is missing its identity.
+    let error = server
+        .service
+        .execute_command(
+            server.request_context(&principal, 21),
+            ExecuteCommandRequest::new(
+                SourceName::new("CheckoutOrder").unwrap(),
+                None,
+                submitted_record(vec![
+                    ("__saga_op", SubmittedValue::string("get").unwrap()),
+                    (
+                        "__saga_id",
+                        SubmittedValue::string(saga_id.to_string()).unwrap(),
+                    ),
+                ]),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect_err("`__saga_id` is not a saga identity hint");
+    assert_invalid_saga_input(&error, ValidationCode::MissingRequiredValue);
+}
+
+// ADR-0409 decision 2: `await_millis` is ordinary saga input, never a wait.
+// A start that carries it for a saga that does not declare it is refused as
+// undeclared input rather than read as a wait, and an `await` reads only
+// `__await_millis`, so an over-cap `await_millis` is not range-checked as one.
+// req: DRV-001, GEN-005
+#[tokio::test]
+async fn await_millis_is_saga_input_and_never_a_wait() {
+    let server = SagaTestServer::new("saga-await-millis-input");
+    let principal = server.issue_principal("await-millis-orchestrator", 3600, 1);
+    let saga_id = SagaId::from_unix_milliseconds_and_random(520, [0x8b; 10]).expect("saga id");
+    let start_fields = |wait_field: &'static str| {
+        vec![
+            ("__saga_op", SubmittedValue::string("start").unwrap()),
+            (
+                "idempotency_key",
+                SubmittedValue::string("await-millis-input").unwrap(),
+            ),
+            (
+                "saga_id",
+                SubmittedValue::string(saga_id.to_string()).unwrap(),
+            ),
+            ("order_id", SubmittedValue::U64(951)),
+            ("sku", SubmittedValue::U64(751)),
+            ("user_id", SubmittedValue::U64(851)),
+            ("quantity", SubmittedValue::U64(1)),
+            ("amount", SubmittedValue::U64(10)),
+            ("reject_order", SubmittedValue::Bool(false)),
+            (wait_field, SubmittedValue::U64(30_001)),
+        ]
+    };
+    // As a wait hint 30 001 ms would be out of range; as saga input it is an
+    // undeclared field of `CheckoutOrder`.
+    let error = server
+        .service
+        .execute_command(
+            server.request_context(&principal, 1),
+            ExecuteCommandRequest::new(
+                SourceName::new("CheckoutOrder").unwrap(),
+                None,
+                submitted_record(start_fields("await_millis")),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect_err("undeclared `await_millis` input is refused");
+    assert!(
+        !validation_codes(&error).contains(&ValidationCode::OutOfRange),
+        "`await_millis` was read as a wait: {error:?}"
+    );
+    // The same over-cap value under the one wait spelling is a wait, and is
+    // refused as out of range.
+    let error = server
+        .service
+        .execute_command(
+            server.request_context(&principal, 2),
+            ExecuteCommandRequest::new(
+                SourceName::new("CheckoutOrder").unwrap(),
+                None,
+                submitted_record(start_fields("__await_millis")),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect_err("an over-cap `__await_millis` is refused");
+    assert_invalid_saga_input(&error, ValidationCode::OutOfRange);
+    // An await that carries an over-cap `await_millis` beside a zero
+    // `__await_millis` is not range-checked on `await_millis`.
+    let awaited = server
+        .service
+        .execute_command(
+            server.request_context(&principal, 3),
+            ExecuteCommandRequest::new(
+                SourceName::new("CheckoutOrder").unwrap(),
+                None,
+                submitted_record(vec![
+                    ("__saga_op", SubmittedValue::string("await").unwrap()),
+                    (
+                        "saga_id",
+                        SubmittedValue::string(saga_id.to_string()).unwrap(),
+                    ),
+                    ("__await_millis", SubmittedValue::U64(0)),
+                    ("await_millis", SubmittedValue::U64(30_001)),
+                ]),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("`await_millis` is not read as the wait");
+    let riffdb_service::ExecuteCommandResult::ReadOnlyExecuted(awaited) = awaited else {
+        panic!("expected ReadOnlyExecuted");
+    };
+    assert_eq!(awaited.outcome().outcome_name().as_str(), "SagaStatus");
 }
 
 #[tokio::test]

@@ -3544,27 +3544,22 @@ pub(crate) async fn try_execute_saga_command(
     request: &ExecuteCommandRequest,
 ) -> ServiceResult<Option<ExecuteCommandResult>> {
     let command_str = request.command().as_str();
-    let explicit_op = if let Some(rest) = command_str.strip_prefix("__saga_start__") {
-        if rest.is_empty() {
-            return Err(invalid_saga_request(ValidationCode::InvalidValue).into());
-        }
-        Some(SagaCommandDispatchOp::Start(rest.to_owned()))
+    // `ADR-0409` decision 2: a saga operation names the compiled saga and
+    // carries `__saga_op`. The `__saga_<op>__` form is accepted only with an
+    // empty suffix, for the operator CLI's by-identity path; a named suffix,
+    // and a start without a saga name, are invalid input.
+    let explicit_op = if command_str.starts_with("__saga_start__") {
+        return Err(invalid_saga_request(ValidationCode::InvalidValue).into());
     } else if let Some(rest) = command_str.strip_prefix("__saga_get__") {
-        Some(SagaCommandDispatchOp::Get(
-            (!rest.is_empty()).then(|| rest.to_owned()),
-        ))
+        by_identity_saga_operation(rest, SagaCommandDispatchOp::Get(None))?
     } else if let Some(rest) = command_str.strip_prefix("__saga_await__") {
-        Some(SagaCommandDispatchOp::Await(
-            (!rest.is_empty()).then(|| rest.to_owned()),
-        ))
+        by_identity_saga_operation(rest, SagaCommandDispatchOp::Await(None))?
     } else if let Some(rest) = command_str.strip_prefix("__saga_cancel__") {
-        Some(SagaCommandDispatchOp::Cancel(
-            (!rest.is_empty()).then(|| rest.to_owned()),
-        ))
+        by_identity_saga_operation(rest, SagaCommandDispatchOp::Cancel(None))?
+    } else if let Some(rest) = command_str.strip_prefix("__saga_resume__") {
+        by_identity_saga_operation(rest, SagaCommandDispatchOp::Resume(None))?
     } else {
-        command_str
-            .strip_prefix("__saga_resume__")
-            .map(|rest| SagaCommandDispatchOp::Resume((!rest.is_empty()).then(|| rest.to_owned())))
+        None
     };
 
     let active = match wait_with_control(
@@ -3827,6 +3822,19 @@ pub(crate) async fn try_execute_saga_command(
     }
 }
 
+/// Accepts the by-identity `__saga_<op>__` form only with an empty suffix
+/// (`ADR-0409` decision 2).
+fn by_identity_saga_operation(
+    suffix: &str,
+    operation: SagaCommandDispatchOp,
+) -> ServiceResult<Option<SagaCommandDispatchOp>> {
+    if suffix.is_empty() {
+        Ok(Some(operation))
+    } else {
+        Err(invalid_saga_request(ValidationCode::InvalidValue).into())
+    }
+}
+
 fn submitted_field_matches(
     field: &SubmittedField,
     target_name: &str,
@@ -3866,9 +3874,9 @@ fn extract_submitted_await_window(
     default_for_mcp: bool,
 ) -> ServiceResult<Option<Duration>> {
     for field in submitted.fields() {
-        if submitted_field_matches(field, "__await_millis", None)
-            || submitted_field_matches(field, "await_millis", None)
-        {
+        // `ADR-0409` decision 2: `__await_millis` is the one wait hint;
+        // `await_millis` is ordinary saga input.
+        if submitted_field_matches(field, "__await_millis", None) {
             let millis = match field.value() {
                 SubmittedValue::U64(v) => *v,
                 SubmittedValue::I64(v) if *v >= 0 => *v as u64,
@@ -3895,9 +3903,7 @@ fn extract_submitted_saga_id(
 ) -> ServiceResult<Option<SagaId>> {
     let saga_id_field_id = saga_plan.map(SagaPlanV1::saga_id_field);
     for field in submitted.fields() {
-        if submitted_field_matches(field, "__saga_id", None)
-            || submitted_field_matches(field, "saga_id", saga_id_field_id)
-        {
+        if submitted_field_matches(field, "saga_id", saga_id_field_id) {
             return match field.value() {
                 SubmittedValue::Uuid(bytes) => SagaId::from_bytes(*bytes)
                     .map(Some)
@@ -3920,20 +3926,14 @@ fn sanitize_saga_start_submitted_record(
     saga_id: SagaId,
 ) -> ServiceResult<SubmittedRecord> {
     let saga_id_field_id = saga_plan.saga_id_field();
-    let has_declared_await_millis = saga_plan
-        .inputs()
-        .iter()
-        .any(|f| f.name() == "await_millis");
     let mut cleaned = Vec::with_capacity(submitted.fields().len());
     let mut saw_saga_id = false;
     for field in submitted.fields() {
+        // Only the two hints are stripped; every other field, `await_millis`
+        // included, is saga input and normalized against the saga's inputs.
         if submitted_field_matches(field, "__saga_op", None)
             || submitted_field_matches(field, "__await_millis", None)
-            || submitted_field_matches(field, "__saga_id", None)
         {
-            continue;
-        }
-        if !has_declared_await_millis && submitted_field_matches(field, "await_millis", None) {
             continue;
         }
         if submitted_field_matches(field, "saga_id", Some(saga_id_field_id)) {

@@ -362,3 +362,11 @@ publishes them. Maintainers can run the same focused checks with:
 Generated synchronous and asynchronous clients expose saga start, get, await,
 cancel, and resume methods. Both direct TLS and the driver socket use the same
 compiled saga. Retain the caller-owned start key with the input for retries.
+`start_<saga>(input, wait=None)` returns a `SagaStartResult`; `get_<saga>`,
+`await_<saga>(saga_id, wait)`, `cancel_<saga>` and `resume_<saga>` return a
+`SagaInstanceView`, or `None` when no visible instance has the identity. A wait
+is a `datetime.timedelta`, and one above 30 seconds raises `InvalidInput`
+before anything is sent. Cancel takes only the saga identity; repeating it is
+its recovery. `status` and `disposition` are closed `Literal` types, and any
+other value raises `ProtocolError`. See
+[Invoking, awaiting, cancelling, and resuming sagas](contracts/WORKFLOWS.md#invoking-awaiting-cancelling-and-resuming-sagas).

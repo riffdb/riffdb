@@ -288,6 +288,36 @@ riffdb saga cancel --saga-id 018f0000-0000-7000-8000-010203040506
 riffdb saga resume --saga-id 018f0000-0000-7000-8000-010203040506
 ```
 
+Every generated binding (Rust, Go, TypeScript, Python) exposes the same five
+operations and sends the request the Rust client sends:
+
+| Operation | Takes | Returns |
+| --- | --- | --- |
+| `start` | the saga input, an optional wait | disposition and instance view |
+| `get` | the saga identity | the instance view, or absent |
+| `await` | the saga identity, a required wait | the instance view, or absent |
+| `cancel` | the saga identity only | the instance view, or absent |
+| `resume` | the saga identity | the instance view, or absent |
+
+- **Wire shape.** The command name is the compiled saga name. The operation is
+  `__saga_op`, the identity is `saga_id`, and the wait is `__await_millis`.
+  Each hint has only this spelling: `await_millis` is an ordinary saga input
+  name, and a named `__saga_<op>__<Name>` command is refused as invalid input.
+  The by-identity `__saga_<op>__` form with an empty suffix is the operator
+  CLI's path.
+- **Waits.** A wait is a Rust `Duration`, a Go `time.Duration`, a Python
+  `timedelta`, or TypeScript `bigint` milliseconds. A wait above 30 seconds is
+  refused before anything is sent.
+- **Cancel.** Cancel carries no idempotency key. Repeating it under the same
+  saga identity is its recovery and returns the same terminal view.
+- **Absent view.** The absent value (Rust `None`, Go `nil`, TypeScript `null`,
+  Python `None`) means no visible instance has the identity, and nothing else.
+- **View.** `status` is one of `running_forward`, `compensating`, `completed`,
+  `aborted_clean`, `aborted_uncompensated`, `compensated`, `blocked_retryable`,
+  `blocked_authority`, and `compensation_failed`. `disposition` is one of
+  `admitted`, `replayed`, and `observed`. Any other value is an invalid
+  response error.
+
 A saga with a known failed compensation remains in `CompensationFailed` when
 cancelled or resumed. Both operations return the same retained failure and
 step ledger. The compensating command has a fixed idempotency identity, which

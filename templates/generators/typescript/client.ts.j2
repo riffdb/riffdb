@@ -457,7 +457,29 @@ export function {{ command.function }}(input: {{ command.name }}Input): CommandR
     return { items, checkpoint };
   }
 
-{% endif %}{% endfor %}{% for inspection in languages.typescript.client.vector_inspections %}  public async {{ inspection.method }}{{ inspection.suffix }}(partition: {{ inspection.partition_type }}, limit = 50, options: VectorInspectionOptions = {}): Promise<TypedVectorInspectionResult<{{ inspection.result_type }}>> {
+{% endif %}{% endfor %}{% if languages.typescript.sagas is defined %}{% for saga in languages.typescript.sagas %}  public async start{{ saga.pascal }}(input: {{ saga.name }}Input, waitMillis?: bigint): Promise<SagaStartResult> {
+    const result = await this.transport.executeCommand(start{{ saga.pascal }}Request(input, waitMillis), this.commandAttemptBudget);
+    if (result.contractVersion !== CONTRACT_VERSION || result.planHash !== {{ saga.constant }}_SAGA_PLAN_HASH) throw new Error("RiffDB application identity mismatch");
+    return decodeSagaStart(result.outcome);
+  }
+
+  public async get{{ saga.pascal }}(sagaId: string): Promise<SagaInstanceView | null> {
+    return decodeSagaView((await this.transport.executeCommand({{ saga.function }}OperationRequest("get", sagaId), this.commandAttemptBudget)).outcome);
+  }
+
+  public async await{{ saga.pascal }}(sagaId: string, waitMillis: bigint): Promise<SagaInstanceView | null> {
+    return decodeSagaView((await this.transport.executeCommand({{ saga.function }}OperationRequest("await", sagaId, waitMillis), this.commandAttemptBudget)).outcome);
+  }
+
+  public async cancel{{ saga.pascal }}(sagaId: string): Promise<SagaInstanceView | null> {
+    return decodeSagaView((await this.transport.executeCommand({{ saga.function }}OperationRequest("cancel", sagaId), this.commandAttemptBudget)).outcome);
+  }
+
+  public async resume{{ saga.pascal }}(sagaId: string): Promise<SagaInstanceView | null> {
+    return decodeSagaView((await this.transport.executeCommand({{ saga.function }}OperationRequest("resume", sagaId), this.commandAttemptBudget)).outcome);
+  }
+
+{% endfor %}{% endif %}{% for inspection in languages.typescript.client.vector_inspections %}  public async {{ inspection.method }}{{ inspection.suffix }}(partition: {{ inspection.partition_type }}, limit = 50, options: VectorInspectionOptions = {}): Promise<TypedVectorInspectionResult<{{ inspection.result_type }}>> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new Error("invalid vector inspection limit");
     if (this.transport.executeVectorInspection === undefined) throw new Error("RiffDB transport does not support vector inspection");
     return this.transport.executeVectorInspection<{{ inspection.partition_type }}, {{ inspection.result_type }}>({ driverOperation: { name: {{ inspection.operation }}, inputSchemaHash: {{ inspection.schema_hash }} }, contractLineage: CONTRACT_LINEAGE, contractVersion: CONTRACT_VERSION, contractBundleHash: CONTRACT_BUNDLE_HASH, entity: {{ inspection.entity }}, field: {{ inspection.field }}, inspectionKind: {{ inspection.kind }}, partition, partitionSchema: {{ inspection.partition_schema }}, limit }, options);

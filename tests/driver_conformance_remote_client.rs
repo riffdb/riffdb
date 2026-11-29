@@ -1,4 +1,5 @@
 //! Installed Rust client cell for the shared remote driver corpus.
+// req: DRV-001, GEN-004, GEN-005
 
 #![forbid(unsafe_code)]
 #![allow(dead_code, unreachable_pub)]
@@ -9,11 +10,12 @@ use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use riffdb_client_rust::{
-    ApplicationClientError, AttemptBudget, CallMetadata, ClientError, DatabaseAlias, QueryOptions,
-    StableApplicationClient, load_protected_bearer_credential,
+    ApplicationClientError, AttemptBudget, CallMetadata, ClientError, ClientSagaDisposition,
+    ClientSagaInstanceView, ClientSagaStatus, DatabaseAlias, QueryOptions, StableApplicationClient,
+    load_protected_bearer_credential,
 };
 use riffdb_config::{
     CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
@@ -258,12 +260,18 @@ async fn run_async() -> TestResult<()> {
         if code != "RDB-AUTH-0215" {
             return Err(format!("unexpected Rust revocation code: {code}").into());
         }
+        let renewal_path = PathBuf::from(required("RIFFDB_CONFORMANCE_RENEWAL_CREDENTIAL")?);
+        let mut renewal = connect_client(&endpoint, &trust_root, &renewal_path, 3).await?;
+        settle_blocked_authority_sagas(&mut renewal).await?;
         println!(
             "{}",
             serde_json::json!({
                 "schema": "riffdb.driver-conformance-fault/v1",
                 "fault": "revocation",
                 "code": code,
+                "saga_blocked_authority": true,
+                "saga_cancelled": "compensated",
+                "saga_resumed": "completed",
             })
         );
         return Ok(());
@@ -652,6 +660,8 @@ async fn run_async() -> TestResult<()> {
         .into());
     }
 
+    run_saga_scenarios(&mut client).await?;
+
     let reuse = client
         .create_item(generated::CreateItemInput {
             title: "Changed input".to_owned(),
@@ -699,6 +709,288 @@ async fn run_async() -> TestResult<()> {
             "wide_cursor_total": observed_seqs.len(),
         })
     );
+    Ok(())
+}
+
+// ADR-0409: the generated saga facade drives a real daemon through the saga
+// client runtime. The happy path, cancel to `compensated`, the absent view,
+// and the client-side wait cap run in the normal pass; the
+// `blocked_authority` resume runs in the revoked pass, after the starting
+// capability is revoked, under a renewal capability for the same role.
+const SAGA_ORGANIZATION: &str = "018f0f8b-7c6d-7e31-8a4f-000000000100";
+const BOOKED_SAGA: &str = "018f0f8b-7c6d-7e31-8a4f-000000000303";
+const CANCELLED_SAGA: &str = "018f0f8b-7c6d-7e31-8a4f-000000000313";
+const AUTHORITY_SAGA: &str = "018f0f8b-7c6d-7e31-8a4f-000000000323";
+const CANCELLED_ACCOUNT: &str = "018f0f8b-7c6d-7e31-8a4f-000000000312";
+const AUTHORITY_ACCOUNT: &str = "018f0f8b-7c6d-7e31-8a4f-000000000322";
+const UNKNOWN_SAGA: &str = "018f0f8b-7c6d-7e31-8a4f-000000000399";
+
+fn book_slot_input(
+    saga_id: &str,
+    slot_id: &str,
+    account_id: &str,
+    amount: i64,
+) -> generated::BookSlotInput {
+    generated::BookSlotInput {
+        amount,
+        saga_id: saga_id.to_owned(),
+        slot_id: slot_id.to_owned(),
+        quantity: 2,
+        account_id: account_id.to_owned(),
+        idempotency_key: format!("driver-conformance-rust-saga-{saga_id}"),
+        organization_id: SAGA_ORGANIZATION.to_owned(),
+    }
+}
+
+async fn open_saga_resources(
+    client: &mut generated::DriverConformanceClient,
+    slot_id: &str,
+    account_id: &str,
+    credit_limit: i64,
+) -> TestResult<()> {
+    client
+        .open_slot(generated::OpenSlotInput {
+            slot_id: slot_id.to_owned(),
+            capacity: 10,
+            request_id: format!("driver-conformance-rust-slot-{slot_id}"),
+            organization_id: SAGA_ORGANIZATION.to_owned(),
+        })
+        .await?;
+    client
+        .open_budget_account(generated::OpenBudgetAccountInput {
+            note: "saga account".to_owned(),
+            account_id: account_id.to_owned(),
+            request_id: format!("driver-conformance-rust-account-{account_id}"),
+            credit_limit,
+            organization_id: SAGA_ORGANIZATION.to_owned(),
+        })
+        .await?;
+    Ok(())
+}
+
+/// Awaits the saga in bounded windows until it reaches one of `wanted`.
+async fn await_saga_status(
+    client: &mut generated::DriverConformanceClient,
+    saga_id: &str,
+    wanted: &[ClientSagaStatus],
+    deadline: Duration,
+) -> TestResult<ClientSagaInstanceView> {
+    let deadline = Instant::now() + deadline;
+    loop {
+        let view = client
+            .await_book_slot(saga_id, Duration::from_secs(2))
+            .await?
+            .ok_or("Rust saga await lost a started saga")?;
+        if wanted.contains(&view.status) {
+            return Ok(view);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Rust saga {saga_id} did not reach {wanted:?}; last status {:?}",
+                view.status
+            )
+            .into());
+        }
+    }
+}
+
+fn compensations(view: &ClientSagaInstanceView) -> usize {
+    view.step_ledger
+        .iter()
+        .filter(|step| step.direction == "compensate")
+        .count()
+}
+
+async fn run_saga_scenarios(client: &mut generated::DriverConformanceClient) -> TestResult<()> {
+    // Start, replay, get, and await to `completed`.
+    open_saga_resources(
+        client,
+        "018f0f8b-7c6d-7e31-8a4f-000000000301",
+        "018f0f8b-7c6d-7e31-8a4f-000000000302",
+        100,
+    )
+    .await?;
+    let booked = book_slot_input(
+        BOOKED_SAGA,
+        "018f0f8b-7c6d-7e31-8a4f-000000000301",
+        "018f0f8b-7c6d-7e31-8a4f-000000000302",
+        40,
+    );
+    let started = client
+        .start_book_slot(&booked, Some(Duration::from_secs(10)))
+        .await?;
+    if started.disposition != ClientSagaDisposition::Admitted
+        || started.instance.saga_name != "BookSlot"
+    {
+        return Err(format!("Rust saga start was not admitted: {started:?}").into());
+    }
+    let replayed = client.start_book_slot(&booked, None).await?;
+    if replayed.disposition != ClientSagaDisposition::Replayed
+        || replayed.instance.saga_id != started.instance.saga_id
+    {
+        return Err(format!("Rust saga restart did not replay: {replayed:?}").into());
+    }
+    let completed = await_saga_status(
+        client,
+        BOOKED_SAGA,
+        &[ClientSagaStatus::Completed],
+        Duration::from_secs(60),
+    )
+    .await?;
+    if completed.terminal_outcome_name.as_deref() != Some("SlotBooked")
+        || completed.step_ledger.len() != 2
+        || compensations(&completed) != 0
+    {
+        return Err(format!("Rust completed saga has the wrong ledger: {completed:?}").into());
+    }
+    let read = client
+        .get_book_slot(BOOKED_SAGA)
+        .await?
+        .ok_or("Rust saga get lost a completed saga")?;
+    if read.status != ClientSagaStatus::Completed
+        || read.disposition != ClientSagaDisposition::Observed
+        || read.revision != completed.revision
+    {
+        return Err(format!("Rust saga get diverged from await: {read:?}").into());
+    }
+
+    // An unknown identity is the absent view, not an error.
+    if client.get_book_slot(UNKNOWN_SAGA).await?.is_some() {
+        return Err("Rust saga get of an unknown identity was not absent".into());
+    }
+    // A wait above 30 s is refused before anything is sent.
+    if !matches!(
+        client
+            .await_book_slot(BOOKED_SAGA, Duration::from_millis(30_001))
+            .await,
+        Err(ApplicationClientError::InvalidInput)
+    ) || !matches!(
+        client
+            .start_book_slot(&booked, Some(Duration::from_millis(30_001)))
+            .await,
+        Err(ApplicationClientError::InvalidInput)
+    ) {
+        return Err("Rust saga wait above 30 s was not refused before sending".into());
+    }
+
+    // The charge breaks each account's invariant, so both sagas park in
+    // `blocked_retryable` with an effectful hold and a pending charge. The
+    // revoked pass cancels one and resumes the other.
+    for (saga_id, slot_id, account_id) in [
+        (
+            CANCELLED_SAGA,
+            "018f0f8b-7c6d-7e31-8a4f-000000000311",
+            CANCELLED_ACCOUNT,
+        ),
+        (
+            AUTHORITY_SAGA,
+            "018f0f8b-7c6d-7e31-8a4f-000000000321",
+            AUTHORITY_ACCOUNT,
+        ),
+    ] {
+        open_saga_resources(client, slot_id, account_id, 5).await?;
+        client
+            .start_book_slot(&book_slot_input(saga_id, slot_id, account_id, 50), None)
+            .await?;
+        await_saga_status(
+            client,
+            saga_id,
+            &[ClientSagaStatus::BlockedRetryable],
+            Duration::from_secs(60),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Moves a parked saga whose capability was revoked to `blocked_authority`.
+/// Resuming a saga that is not blocked on authority keeps the revoked
+/// authority, so its next attempt parks it there.
+async fn park_on_revoked_authority(
+    renewal: &mut generated::DriverConformanceClient,
+    saga_id: &str,
+) -> TestResult<()> {
+    let parked = renewal
+        .get_book_slot(saga_id)
+        .await?
+        .ok_or("Rust renewal get lost the saga")?;
+    if parked.status == ClientSagaStatus::BlockedRetryable {
+        renewal.resume_book_slot(saga_id).await?;
+    }
+    await_saga_status(
+        renewal,
+        saga_id,
+        &[ClientSagaStatus::BlockedAuthority],
+        Duration::from_secs(90),
+    )
+    .await?;
+    Ok(())
+}
+
+/// After the starting capability is revoked, both parked sagas move to
+/// `blocked_authority`. Under the renewal capability, cancel drops one saga's
+/// pending charge and compensates its hold, and resume replaces the other's
+/// authority so it completes once the account can take the charge.
+async fn settle_blocked_authority_sagas(
+    renewal: &mut generated::DriverConformanceClient,
+) -> TestResult<()> {
+    park_on_revoked_authority(renewal, CANCELLED_SAGA).await?;
+    park_on_revoked_authority(renewal, AUTHORITY_SAGA).await?;
+
+    renewal
+        .cancel_book_slot(CANCELLED_SAGA)
+        .await?
+        .ok_or("Rust saga cancel lost the saga")?;
+    let compensated = await_saga_status(
+        renewal,
+        CANCELLED_SAGA,
+        &[ClientSagaStatus::Compensated],
+        Duration::from_secs(60),
+    )
+    .await?;
+    if !compensated.cancel_requested || compensations(&compensated) != 1 {
+        return Err(format!("Rust cancelled saga has the wrong ledger: {compensated:?}").into());
+    }
+    // Repeating cancel under the same identity is its recovery: the same
+    // terminal view and no second compensation.
+    let again = renewal
+        .cancel_book_slot(CANCELLED_SAGA)
+        .await?
+        .ok_or("Rust repeated cancel lost the saga")?;
+    if again.status != ClientSagaStatus::Compensated
+        || again.revision != compensated.revision
+        || compensations(&again) != 1
+    {
+        return Err(format!("Rust repeated cancel was not idempotent: {again:?}").into());
+    }
+
+    renewal
+        .raise_credit_limit(generated::RaiseCreditLimitInput {
+            account_id: AUTHORITY_ACCOUNT.to_owned(),
+            request_id: "driver-conformance-rust-raise-limit".to_owned(),
+            credit_limit: 1_000,
+            organization_id: SAGA_ORGANIZATION.to_owned(),
+        })
+        .await?;
+    let resumed = renewal
+        .resume_book_slot(AUTHORITY_SAGA)
+        .await?
+        .ok_or("Rust saga resume lost the saga")?;
+    if resumed.status == ClientSagaStatus::BlockedAuthority {
+        return Err("Rust saga resume did not replace the revoked authority".into());
+    }
+    let completed = await_saga_status(
+        renewal,
+        AUTHORITY_SAGA,
+        &[ClientSagaStatus::Completed],
+        Duration::from_secs(60),
+    )
+    .await?;
+    if completed.terminal_outcome_name.as_deref() != Some("SlotBooked")
+        || compensations(&completed) != 0
+    {
+        return Err(format!("Rust resumed saga has the wrong ledger: {completed:?}").into());
+    }
     Ok(())
 }
 

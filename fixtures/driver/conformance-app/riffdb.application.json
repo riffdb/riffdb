@@ -43,10 +43,13 @@
         "WideNotesPage"
       ],
       "commands": [
+        "BookSlot",
         "ConsumeToken",
         "CreateItem",
         "IssueToken",
         "OpenBudgetAccount",
+        "OpenSlot",
+        "RaiseCreditLimit",
         "RecordSpend",
         "ReviseBudgetNote",
         "WriteWideNote"

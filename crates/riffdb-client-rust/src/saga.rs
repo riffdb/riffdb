@@ -94,8 +94,6 @@ pub enum ClientSagaDisposition {
     Replayed,
     /// An existing saga instance was read, awaited, cancelled, or resumed.
     Observed,
-    /// No visible saga instance exists for the requested ID.
-    NotFound,
 }
 
 impl ClientSagaDisposition {
@@ -106,7 +104,6 @@ impl ClientSagaDisposition {
             "admitted" => Some(Self::Admitted),
             "replayed" => Some(Self::Replayed),
             "observed" => Some(Self::Observed),
-            "not_found" => Some(Self::NotFound),
             _ => None,
         }
     }
@@ -118,7 +115,6 @@ impl ClientSagaDisposition {
             Self::Admitted => "admitted",
             Self::Replayed => "replayed",
             Self::Observed => "observed",
-            Self::NotFound => "not_found",
         }
     }
 }
@@ -217,12 +213,18 @@ pub fn decode_saga_command_result(
     };
 
     let disposition_str = get_str("disposition")?;
+    let status_str = get_str("status")?;
+    // The `not_found` disposition, and only it, is the absent view
+    // (`ADR-0409` decision 4); its status is `not_found` as well.
+    if disposition_str == "not_found" {
+        return if status_str == "not_found" {
+            Ok(None)
+        } else {
+            Err(ApplicationClientError::InvalidResponse)
+        };
+    }
     let disposition = ClientSagaDisposition::parse(&disposition_str)
         .ok_or(ApplicationClientError::InvalidResponse)?;
-    let status_str = get_str("status")?;
-    if disposition == ClientSagaDisposition::NotFound || status_str == "not_found" {
-        return Ok(None);
-    }
     let status =
         ClientSagaStatus::parse(&status_str).ok_or(ApplicationClientError::InvalidResponse)?;
     let saga_id = get_str("saga_id")?;
@@ -602,6 +604,19 @@ fn parse_step_ledger_json(
     Ok(entries)
 }
 
+/// Longest wait a caller may ask `start_saga` or `await_saga` to hold
+/// (`ADR-0334`). A longer wait is refused before anything is sent
+/// (`ADR-0409` decision 6).
+pub(crate) const MAX_SAGA_WAIT: Duration = Duration::from_secs(30);
+
+/// Encodes a bounded saga wait as the one `__await_millis` hint.
+fn saga_wait_millis(wait: Duration) -> Result<u64, ApplicationClientError> {
+    if wait > MAX_SAGA_WAIT {
+        return Err(ApplicationClientError::InvalidInput);
+    }
+    u64::try_from(wait.as_millis()).map_err(|_| ApplicationClientError::InvalidInput)
+}
+
 fn decode_mutating_saga_result(
     result: &ApplicationCommandResult,
 ) -> Result<Option<ClientSagaInstanceView>, ApplicationClientError> {
@@ -631,8 +646,7 @@ impl StableApplicationClient {
             );
         }
         if let Some(window) = await_window {
-            let millis = u64::try_from(window.as_millis())
-                .map_err(|_| ApplicationClientError::InvalidInput)?;
+            let millis = saga_wait_millis(window)?;
             input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         }
         let cmd = ApplicationCommand::saga_operation(saga_name, None, input)?;
@@ -678,8 +692,7 @@ impl StableApplicationClient {
         attempts: AttemptBudget,
         metadata: &CallMetadata,
     ) -> Result<Option<ClientSagaInstanceView>, ApplicationClientError> {
-        let millis = u64::try_from(max_wait.as_millis())
-            .map_err(|_| ApplicationClientError::InvalidInput)?;
+        let millis = saga_wait_millis(max_wait)?;
         let mut input = BTreeMap::new();
         input.insert(
             "__saga_op".to_owned(),
@@ -761,12 +774,17 @@ impl RiffDbClient {
             );
         }
         if let Some(window) = await_window {
-            let millis = u64::try_from(window.as_millis())
-                .map_err(|_| ApplicationClientError::InvalidInput)?;
+            let millis = saga_wait_millis(window)?;
             input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         }
-        let cmd =
-            ApplicationCommand::saga_operation(format!("__saga_start__{saga_name}"), None, input)?;
+        // The command name is the compiled saga name and the operation goes
+        // in `__saga_op`; the server refuses a named `__saga_start__<Name>`
+        // (`ADR-0409` decision 2).
+        input.insert(
+            "__saga_op".to_owned(),
+            ApplicationValue::String("start".to_owned()),
+        );
+        let cmd = ApplicationCommand::saga_operation(saga_name, None, input)?;
         let idempotent = cmd.into_idempotent_command()?;
         let response = self
             .execute_with_retry(&idempotent, attempts, metadata)
@@ -814,8 +832,7 @@ impl RiffDbClient {
         attempts: AttemptBudget,
         metadata: &CallMetadata,
     ) -> Result<Option<ClientSagaInstanceView>, ApplicationClientError> {
-        let millis = u64::try_from(max_wait.as_millis())
-            .map_err(|_| ApplicationClientError::InvalidInput)?;
+        let millis = saga_wait_millis(max_wait)?;
         let mut input = BTreeMap::new();
         input.insert(
             "saga_id".to_owned(),
@@ -984,5 +1001,131 @@ mod tests {
                 _
             )))
         ));
+    }
+
+    fn status_result(status: &str, disposition: &str) -> ApplicationCommandResult {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "status".to_owned(),
+            ApplicationValue::String(status.to_owned()),
+        );
+        fields.insert(
+            "disposition".to_owned(),
+            ApplicationValue::String(disposition.to_owned()),
+        );
+        ApplicationCommandResult {
+            outcome: Some("SagaStatus".to_owned()),
+            outcome_value: Some(ApplicationValue::Record(fields)),
+            commit_sequence: None,
+            contract_version: 1,
+            plan_hash: [0u8; 32],
+            replayed: false,
+            outcome_uri: None,
+        }
+    }
+
+    // ADR-0409 decisions 4 and 5: only the `not_found` disposition is the
+    // absent view, and an unknown status or disposition is an invalid
+    // response, never a passthrough.
+    // req: DRV-001, GEN-005
+    #[test]
+    fn saga_view_status_and_disposition_are_closed_and_absence_is_not_found_only() {
+        assert_eq!(
+            decode_saga_command_result(&status_result("not_found", "not_found"))
+                .expect("not_found decodes"),
+            None
+        );
+        for (status, disposition) in [
+            ("completed", "not_found"),
+            ("not_found", "observed"),
+            ("finished", "observed"),
+            ("Completed", "observed"),
+            ("completed", "started"),
+        ] {
+            assert!(
+                matches!(
+                    decode_saga_command_result(&status_result(status, disposition)),
+                    Err(ApplicationClientError::InvalidResponse)
+                ),
+                "{status}/{disposition} must be an invalid response"
+            );
+        }
+        assert_eq!(ClientSagaDisposition::parse("not_found"), None);
+        for value in ["admitted", "replayed", "observed"] {
+            assert_eq!(
+                ClientSagaDisposition::parse(value).map(ClientSagaDisposition::as_str),
+                Some(value)
+            );
+        }
+    }
+
+    // ADR-0409 decision 6: a wait above ADR-0334's 30 s is refused before
+    // anything is sent.
+    // req: DRV-001
+    #[test]
+    fn saga_wait_above_thirty_seconds_is_refused_before_sending() {
+        assert_eq!(saga_wait_millis(Duration::from_secs(30)).ok(), Some(30_000));
+        assert_eq!(saga_wait_millis(Duration::ZERO).ok(), Some(0));
+        assert!(matches!(
+            saga_wait_millis(Duration::from_millis(30_001)),
+            Err(ApplicationClientError::InvalidInput)
+        ));
+    }
+
+    fn saga_corpus() -> serde_json::Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/driver/conformance-app/saga-corpus-v1.json");
+        serde_json::from_slice(&std::fs::read(path).expect("read the saga drift corpus"))
+            .expect("valid saga drift corpus")
+    }
+
+    fn corpus_value(value: &serde_json::Value) -> ApplicationValue {
+        match value {
+            serde_json::Value::Null => ApplicationValue::Null,
+            serde_json::Value::Bool(value) => ApplicationValue::Bool(*value),
+            serde_json::Value::Number(value) => {
+                ApplicationValue::U64(value.as_u64().expect("corpus integer"))
+            }
+            serde_json::Value::String(value) => ApplicationValue::String(value.clone()),
+            other => panic!("unsupported saga corpus value {other}"),
+        }
+    }
+
+    // ADR-0409 Checks: the shared saga corpus gives the same closed error
+    // class in every binding; this is the Rust client's cell.
+    // req: GEN-005, DRV-001
+    #[test]
+    fn rust_client_returns_the_shared_saga_corpus_error_classes() {
+        let corpus = saga_corpus();
+        assert_eq!(corpus["schema"], "riffdb.saga-drift-corpus/v1");
+        for case in corpus["waits"].as_array().expect("waits") {
+            let millis = case["millis"].as_u64().expect("wait millis");
+            let class = match saga_wait_millis(Duration::from_millis(millis)) {
+                Ok(_) => "none",
+                Err(ApplicationClientError::InvalidInput) => "invalid_input",
+                Err(other) => panic!("unexpected wait refusal {other:?}"),
+            };
+            assert_eq!(class, case["expected_error_class"], "wait {millis}");
+        }
+        for case in corpus["views"].as_array().expect("views") {
+            let mut fields = corpus["base_view"]
+                .as_object()
+                .expect("base view")
+                .iter()
+                .map(|(name, value)| (name.clone(), corpus_value(value)))
+                .collect::<BTreeMap<_, _>>();
+            for (name, value) in case["overrides"].as_object().expect("overrides") {
+                fields.insert(name.clone(), corpus_value(value));
+            }
+            let mut result = status_result("completed", "observed");
+            result.outcome_value = Some(ApplicationValue::Record(fields));
+            let class = match decode_saga_command_result(&result) {
+                Ok(Some(_)) => "none",
+                Ok(None) => "absent",
+                Err(ApplicationClientError::InvalidResponse) => "invalid_response",
+                Err(other) => panic!("unexpected decode failure {other:?}"),
+            };
+            assert_eq!(class, case["expected_error_class"], "{case}");
+        }
     }
 }

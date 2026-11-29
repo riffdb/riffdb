@@ -74,10 +74,13 @@ def render() -> bytes:
         for command in role["definition"]["commands"]
     }
     if set(commands) != {
+        "BookSlot",
         "ConsumeToken",
         "CreateItem",
         "IssueToken",
         "OpenBudgetAccount",
+        "OpenSlot",
+        "RaiseCreditLimit",
         "RecordSpend",
         "ReviseBudgetNote",
         "WriteWideNote",

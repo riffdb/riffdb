@@ -1333,9 +1333,13 @@ async fn run_multi_version_coexistence_in(
 
     // Also start and complete a brand-new v1-pinned saga while v2 is active!
     let new_v1_saga_cmd = ApplicationCommand::new(
-        "__saga_start__CrossOrgCredit".to_owned(),
+        "CrossOrgCredit".to_owned(),
         Some(1),
         BTreeMap::from([
+            (
+                "__saga_op".to_owned(),
+                ApplicationValue::String("start".to_owned()),
+            ),
             (
                 "request_id".to_owned(),
                 ApplicationValue::String("saga-v1-under-v2".to_owned()),
