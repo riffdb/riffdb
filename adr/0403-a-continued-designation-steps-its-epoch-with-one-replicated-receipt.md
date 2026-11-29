@@ -5,7 +5,7 @@ status: accepted
 tier: guarantee
 date: 2026-11-27
 accepted: 2026-11-27
-acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 1657ce3fa'
+acceptance: 'maintainer, in session, 2026-11-27: exact text accepted as it stands at 1657ce3fa; Amendment 1 accepted in session, 2026-11-29, exact text as it stands at b78853fde'
 requires: [ADR-0387, ADR-0384, ADR-0395, ADR-0399]
 amends:
   - ADR-0387 decisions 4, 5, 6(a) and 10 and annex 4.1, 4.2 and 4.6, by defining how a `Continue` designee reaches its designated epoch and what a frame's epoch means; decision 4's "[R]" note is corrected.
@@ -111,7 +111,7 @@ CockroachDB replicate epoch and lease changes as log commands.
     by applying that receipt, and a lagging follower MUST report its old epoch
     until it does."
 
-### Amendment 1: the history records the epoch at its retained floor (proposed 2026-11-29)
+### Amendment 1: the history records the epoch at its retained floor (accepted 2026-11-29)
 
 Decision 9 requires the retained step chain to reach the lineage epoch, but
 once reclamation removes the boundary below `minimum_resume` no retained
