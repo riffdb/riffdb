@@ -42184,7 +42184,8 @@ work_packages:
     status: complete
     completed_at: '2026-11-29'
     requirements_satisfied: [VEC-003, VEC-004]
-    evidence: ADR-0136 Amendment 1; implementation commit 2ce8e40b3;
+    evidence: ADR-0136 Amendment 1; implementation commit 2ce8e40b3 and review
+      commit a5f305ef3;
       crates/riffdb-cli/tests/provisioning_lifecycle.rs
       fresh_vector_contract_reports_healthy_staleness_and_provisions_role (RED before
       the fix with database_readiness_unavailable, GREEN after);
@@ -42193,13 +42194,24 @@ work_packages:
       (RED before the fix with an empty lineage reporting VectorStaleness Unavailable,
       GREEN after; real-store partition-row-without-health, malformed, other-lineage,
       drifted-threshold and undeclared-field cases each Unavailable, with a restored-row
-      Healthy control).
+      Healthy control); crates/riffdb-storage-redb/src/shared_ports.rs
+      partition_observation_probe_reads_only_this_lineage_partition_range (pins the
+      probe range; a whole-table probe fails it); crates/riffdb-server/src/operational_status.rs
+      vector_health_read_classification_fails_closed_except_for_the_empty_lineage
+      (a probe error or missing cross-link mapped to Healthy fails it).
     decisions_taken:
-    - The first-key probe is VectorObservationRepository::vector_partition_observation_exists,
-      a provided trait method whose default fails closed (InvariantViolation, so health
+    - The health read and probe are one repository method,
+      VectorObservationRepository::read_vector_health_observation_with_probe, returning
+      VectorHealthObservationReadV1 {Present, Empty, MissingCrossLink} from one read
+      capture, so a concurrent first vector write cannot yield a spurious Unavailable.
+      It is a provided method whose default fails closed (InvariantViolation, so health
       reports Unavailable). RedbSharedPorts and the server's SharedRedbOperationalPorts
       override it; RedbOperationalPorts, RedbOwnedSnapshot and the query-executor test
       double are not health readers and stay outside allowed_paths.
+    - The classification is a private pure function, vector_staleness_from_read, so
+      every fail-closed branch is unit-tested without widening a public surface.
+    - shared_ports keeps its own prefix_upper_bound because startup.rs's
+      next_prefix_upper_bound is private and outside allowed_paths.
     - The probe is the existing overlay-aware read_range_to with max_rows 1 over the
       length-prefixed lineage range of the vector observation table, which excludes the
       zero-prefixed health row; no count, scan or durable write.
