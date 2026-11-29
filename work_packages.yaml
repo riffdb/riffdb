@@ -39402,6 +39402,67 @@ work_packages:
   human_review_triggers:
   - The SPEC text says more than ADR-0399 decision 10 states.
   - Any page presents a conversion, online, offline or mixed-version upgrade as available.
+  closure:
+    status: complete
+    completed_at: '2026-11-29'
+    requirements_satisfied: [AFC-013, AFC-014]
+    requirements_partial: []
+    evidence: Commit 551e12268 (documentation only). ./scripts/acceptance --wp WP-979 passed
+      check-allowed-paths, cargo fmt --check, check-version-topology and check-helm-render;
+      check-generated and handbook check failed only at the known Node/tsc steps (Node
+      rejects TypeScript 'as const' in the generated query client; tsc missing under
+      clients/typescript/runtime/node_modules), and check-container-startup failed only
+      because target/release/riffdb is not built. The handbook steps after the recipes
+      were run by hand - mdbook test passed, mdbook build passed, and lychee --offline
+      --include-fragments reported only the two Rustdoc links that the skipped cargo doc
+      step publishes. ./scripts/check-adr-obligations passed (337 proven, 0 outstanding).
+      AFC-013 and AFC-014 keep their existing tags (tests/replication_follower/refused_start.rs,
+      crates/riffdb-cli/tests/release_source_upgrade.rs, scripts/check-no-upgrade-path).
+    decision: The handbook and release notes state that this release refuses every
+      earlier store, backup and archive with RDB-FORMAT-0101 unsupported_format and provides
+      no upgrade; no page presents a conversion, online, offline or mixed-version upgrade as
+      available. upgrade-removal.md carries a Releases Before 1.0 section with the refusal and
+      the ADR-0399 decision 4 remedy, binary replacement with rollback on a refusal, and a
+      same-format rolling restart with switchover; the removed preflight, online epoch,
+      corrupt_swap_journal, conversion and backup-bound sections were already gone at the base.
+    decisions_taken:
+    - SPEC.md is unchanged. It already carries ADR-0399 decision 10's passages verbatim
+      (AFC-005, AFC-006, AFC-009, AFC-013, AFC-014, CVT-012, CVT-013, PRT-001, PRT-009,
+      SGC-011, CQA-016, END-013, END-016, END-017, VER-006, VER-008 and both 13.5
+      paragraphs), and the brief requires nothing further. No SPEC/ADR conflict was found.
+      GOV-001 still names the AFC-005/AFC-006 ceremony for the historical ADR-0181 epoch
+      reset; it is left as written.
+    - The ADR-0399 decision 13 release-note sentence was already in release/RELEASE_NOTES.md
+      verbatim. The entry gains downgrade posture, decoder retirement (as VER-006 notice) and
+      the export path, for VER-008; two post-0.2.5 entries no longer mention the offline
+      conversion; the v0.2.5 Compatibility section stays accurate for that artifact and points
+      at the breaking entry.
+    - upgrade-removal.md no longer says riffdb backup restore omits the identities and the
+      remedy, which WP-999 (ADR-0404) made untrue.
+    - compatibility.md's primary fencing section describes catalog V3 with catalog-bound
+      revision-2 admission, fence and promotion records (SPEC 13.5) and catalog V1 and V2 as
+      reserved identities, replacing the catalog V2 creation text.
+    - docs/configuration.md, CONTRIBUTING.md (no pinned binaries, frozen marker fixtures),
+      TROUBLESHOOTING.md (cargo riffdb upgrade restores binaries on a refusal),
+      FOLLOWER-ADMINISTRATION.md, HELM-OPERATIONS.md and alpha-endurance.md (its receipt was
+      recorded on catalog V2 stores) are updated; CATALOG-V3-SITE-INVENTORY.md is marked
+      historical, and CATALOG-V3-PENDING-REQUIREMENTS.md already was.
+    remaining:
+    - WP-984 (membership and cluster operator surface) owns documenting ADR-0399 decision 11's
+      0.3.0 cluster formation (cluster init, bootstrap, member add) and the refusal of
+      server.replication.voters; HELM-OPERATIONS.md still describes voters as configured
+      today, which is current behaviour on main.
+    - WP-983 owns any change to switchover, failover and designation text the control plane
+      brings; the same-format rolling restart is documented as it runs on main.
+    - WP-971, WP-972 and WP-975 own docs/performance/multi-node-endurance.md's history phase
+      (ADR-0385 as ADR-0399 decision 11 amends it); the page carries a superseded-in-part note.
+    hazards:
+    - release/version-topology-v1.json still lists tag-76/77/78 revision-1 as the writable
+      identity, and durable.replication_primary_admission's posture says "Fresh V2 sources",
+      while the code writes catalog-bound records on catalog V3 (SPEC 13.5). It is a reviewed
+      fixture, so it was not edited here; it needs its owner's review.
+    - crates/riffdb-storage-redb/src/journal.rs FILE_HEADER_BYTES is an unused-constant
+      warning on main, seen during the handbook build; not introduced by this package.
 
 - id: WP-980
   name: Probe OpenRaft 0.10 fit for the control plane before any binding
