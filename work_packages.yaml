@@ -39492,6 +39492,77 @@ work_packages:
   - OperatorAborted is reported for any outcome other than an operator abort.
   - OperatorAborted becomes durable bytes, a changelog payload value, or a format version change.
   - An aborted receipt omits a pre-migration backup the abort kept.
+  closure:
+    status: complete
+    completed_at: '2026-11-28'
+    requirements_satisfied: [MIG-024, OAB-001, OAB-002, OAB-003, OAB-004, OAB-005]
+    evidence: >-
+      Fixtures (66e76a243) and implementation (74b528557, fe445574b) at base 80c1700e0.
+      ContractMigrationReceiptFailureV1 gains OperatorAborted, admin.proto gains
+      CONTRACT_MIGRATION_FAILURE_CLASS_OPERATOR_ABORTED = 10 (additive; the regenerated
+      descriptors, schema hashes, inventory and public client vectors change only by that
+      value), the generated DTO and gRPC conversion map it one to one, and
+      online_receipt_to_compat_v1 maps online phase Aborted to Accepted ->
+      FailedClosed(OperatorAborted) with the online receipt's backup name and manifest and
+      no stage. The online receipt, OnlineMigrationAbortV1 and stored migration receipt
+      encoders refuse it; no decoder, magic, format version, tag or durable fixture changed.
+      RED then GREEN, each at its public boundary: OAB-001
+      abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_receipt_is_terminal
+      (tests/storage_recovery/online_migration_cutover_matrix.rs, tightened) was RED with
+      failure 2 (INVALID_PREDECESSOR) instead of 10 over a real daemon and is GREEN,
+      naming pre-migration-<operation-id> and its 32-byte manifest hash, which equals the
+      stored receipt's, and preflight_backup_format finds the backup after the daemon
+      stops. OAB-002 abort_before_the_backup_is_published_reports_operator_aborted_without_a_backup
+      (same file) was RED with failure 2 and is GREEN with no backup and no backup
+      directory. OAB-003 cli_migration_status_reports_operator_aborted_and_the_retained_backup
+      (crates/riffdb-cli/tests/online_migration_workflow.rs, against
+      riffdbd-online-cutover-fixture parked in the Snapshotting stage copy) was RED with
+      failure "invalid_predecessor" and is GREEN with operator_aborted, the backup name and
+      a 64-hex manifest hash. OAB-004
+      an_aborted_online_receipt_written_before_operator_aborted_reads_as_operator_aborted
+      (crates/riffdb-server/tests/operator_aborted_receipt.rs) reads
+      fixtures/storage/online-migration-receipt-v1-operator-aborted.hex, encoded by the
+      unpatched encoder at the base; it was RED (failure 2, no backup) and is GREEN: the
+      golden decodes and re-encodes byte for byte and reports OPERATOR_ABORTED with its
+      backup. OAB-005 operator_aborted_is_refused_by_every_durable_failure_encoder
+      (crates/riffdb-storage-redb/tests/maintenance.rs) was RED as a compile failure (no
+      OperatorAborted variant) and is GREEN: all three encoders refuse it, the stored
+      receipt is unchanged, and an operator abort still encodes with no class.
+      public_client_vectors passes with value 10 registered. ./scripts/acceptance --wp
+      WP-986 ran 12 steps: allowed paths, fmt, check-version-topology,
+      check-production-refusals, file size, panic allowances and the print guard pass;
+      nextest ran 7272 tests, 7271 passed, the one failure zero_downtime_evolution (no
+      tsc); check-generated and handbook check stop only at their TypeScript/Node steps;
+      clippy failed once on is_multiple_of in the new test, fixed in fe445574b and re-run
+      clean over all 29 crates. check-requirement-coverage (877 of 877 claimed) and
+      check-adr-obligations (337 of 337 proven) pass.
+    decisions_taken:
+      - An Aborted online receipt that carries a stored failure class is outside the closed
+        shape (mark_aborted never sets one); the derivation refuses it as an integrity
+        failure rather than report it.
+      - The aborted derived receipt keeps the two-transition shape (Accepted ->
+        FailedClosed) a FailedClosed online receipt already uses.
+      - The stored migration receipt encoder's refusal surfaces as CorruptData through the
+        codec's existing value_error mapping of InvalidShape; the storage-api encoders
+        return StorageValueError::InvalidShape.
+      - OAB-002 reaches an abort before the backup by accepting and pausing the receipt
+        offline (a Paused receipt without a backup is a state startup keeps), then
+        aborting over the real daemon, because the live worker publishes the backup before
+        its first stop check.
+      - OAB-004 reports through a test-fixtures hook,
+        riffdb_server::test_fixtures::report_online_contract_migration_receipt, which runs
+        the GetContractMigrationOperation read path with an explicit lineage. The golden is
+        not added to the durable fixture inventory, so the compatibility fixture digest
+        written into markers and backup manifests is unchanged (precedent being the
+        redb-4.2.0 storage fixtures).
+      - MIGRATIONS.md's `riffdb migration status` recipe now passes --operation-id, the
+        only form the CLI accepts.
+    hazards:
+      - Clients built before this change receive the unrecognised enum value 10 for an
+        aborted operation (pre-1.0 break, stated in the release notes).
+      - The OAB-003 test needs riffdbd-online-cutover-fixture; when the workspace has not
+        built it with test-fixtures, the test builds it into an isolated target, which is
+        slow.
 - id: WP-987
   name: Detect out-of-band rollback of a control-plane member
   tier: guarantee
