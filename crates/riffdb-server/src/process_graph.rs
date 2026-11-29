@@ -1129,6 +1129,10 @@ impl ProductionGraphBuilder {
                 replication_quorum.commit_acknowledgement,
                 follower_ack_receiver,
             )
+            .with_designation_policy(
+                crate::control_plane_host::designation_policy(),
+                replication_quorum.quorum_ack_timeout(),
+            )
             .with_quorum_voters(crate::control_plane_host::quorum_configurations())
             .with_control_admission(
                 control_admission

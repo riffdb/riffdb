@@ -149,6 +149,15 @@ lists any `voters` refuses to start with `RDB-CONFIG-0001`, naming both
 settings; remove them. Failover is the operator-driven fence and promotion
 below.
 
+Once a control plane is configured, the acknowledgement mode and
+`quorum_ack_followers` are cluster state, not node configuration: each
+primary releases by the policy its own designation carries, whatever its
+`[server.replication]` section says. A node whose section sets
+`commit_acknowledgement` or `quorum_ack_followers` to anything other than
+the replicated policy refuses to start with `RDB-CONFIG-0001`; set them to
+the policy or remove them. `quorum_ack_timeout_ms` stays a node setting
+(default 5000) and bounds each quorum release.
+
 `retire_follower` commits on the primary and then waits for the configured
 quorum acknowledgement like any other administrative write. If the quorum is
 unreachable, the retirement still commits locally on the primary, the call

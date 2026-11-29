@@ -8,7 +8,8 @@
 //! creates and removes, and each daemon reports when the hold takes effect.
 
 use super::failover::{
-    Seen, Voters, assert_promoted_once, await_designee, name, released_on, retained_receipts, seen,
+    Seen, Voters, application_head, assert_promoted_once, await_designee, name, released_on,
+    retained_receipts, seen, unreleased_on,
 };
 use super::*;
 
@@ -199,7 +200,8 @@ async fn a_member_refuses_a_frame_delivered_after_its_vote_and_acknowledges_none
 /// stepper follow: its frontier reports carry the new incarnation at the
 /// designated epoch, and once leadership moves away and back it is continued
 /// by an epoch step written through the new graph's stepper, after which it
-/// reports the stepped epoch and releases a new write.
+/// reports the stepped epoch and admits a new write. Neither write is
+/// released before a follower re-attaches, which is WP-984's.
 // req: CPC-028, CPC-027
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph() {
@@ -248,8 +250,8 @@ async fn a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph() {
         "the Fork's incarnation"
     );
     assert!(promoted.leadership_epoch > before[index].leadership_epoch);
-    let fresh = released_on(&voters, designee, 0x7e, deadline).await;
-    assert!(!fresh.replayed, "a write at the designated epoch");
+    // A write at the designated epoch.
+    unreleased_on(&voters, designee, 0x7e, deadline).await;
     // The reports follow the new graph's head as it writes.
     let written = loop {
         let report = report_of(&voters, designee, deadline).await;
@@ -291,9 +293,14 @@ async fn a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph() {
         continued.history_incarnation, promoted.history_incarnation,
         "Continue keeps the incarnation"
     );
-    let after = released_on(&voters, designee, 0x7f, deadline).await;
-    assert!(!after.replayed);
-    assert!(after.commit_sequence > fresh.commit_sequence);
+    unreleased_on(&voters, designee, 0x7f, deadline).await;
+    let after = loop {
+        let report = report_of(&voters, designee, deadline).await;
+        if report.transaction_sequence > written.transaction_sequence {
+            break report;
+        }
+    };
+    assert_eq!(after.leadership_epoch, continued.leadership_epoch);
     voters.stop(other);
     voters.stop(designee);
 
@@ -392,8 +399,9 @@ async fn a_followers_report_and_acknowledgement_use_its_durable_frontier_while_p
 /// ADR-0405 decision 6: a designee killed at `CutoverPending` is completed
 /// by the designation recovery path at restart, which records its `Primary`
 /// role state for its store; it then stops cleanly and starts again as the
-/// primary of the promoted store, replaying the acknowledged write and
-/// releasing a new one, with exactly one Promotion transaction.
+/// primary of the promoted store, admitting the acknowledged write's retry
+/// and a new one (released once a follower re-attaches, WP-984's), with
+/// exactly one Promotion transaction.
 // req: CPC-028, REP-005
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
@@ -423,8 +431,7 @@ async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
     voters.start(designee, &[]);
     let (completed, _) = await_designee(&voters, None, deadline);
     assert_eq!(completed, designee);
-    let replay = released_on(&voters, designee, 0x74, deadline).await;
-    assert!(replay.replayed);
+    unreleased_on(&voters, designee, 0x74, deadline).await;
     voters.stop(designee);
 
     let recorded = records_primary(&role_state).expect("restart recovery records the role");
@@ -440,12 +447,11 @@ async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
     // the primary of the promoted store.
     voters.start(designee, &[]);
     expect_line(voters.node(designee), "riffdbd-ready-v1\t", deadline);
-    let again = released_on(&voters, designee, 0x74, deadline).await;
-    assert!(again.replayed);
-    assert_eq!(again.commit_sequence, acknowledged.commit_sequence);
-    let fresh = released_on(&voters, designee, 0x75, deadline).await;
-    assert!(!fresh.replayed, "the restarted primary admits a write");
+    unreleased_on(&voters, designee, 0x74, deadline).await;
+    // The restarted primary admits a write.
+    unreleased_on(&voters, designee, 0x75, deadline).await;
     voters.stop(5 - designee);
     voters.stop(designee);
     assert_promoted_once(&voters, designee);
+    assert!(application_head(&voters, designee) > acknowledged.commit_sequence);
 }

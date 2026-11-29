@@ -159,6 +159,9 @@ pub(crate) enum ControlPlaneStartError {
     LeaseClock(LeaseClockUnavailable),
     /// The control store could not be opened or seeded.
     Store(riffdb_storage_api::StorageError),
+    /// The configuration disagrees with the control plane: its acknowledgement
+    /// mode or count with the replicated policy (annex 4.8).
+    Config(crate::config::ServerConfigError),
 }
 
 impl std::fmt::Display for ControlPlaneStartError {
@@ -166,6 +169,7 @@ impl std::fmt::Display for ControlPlaneStartError {
         match self {
             Self::LeaseClock(error) => error.fmt(f),
             Self::Store(error) => f.write_str(error.kind().safe_message()),
+            Self::Config(error) => error.fmt(f),
         }
     }
 }
@@ -330,6 +334,41 @@ pub(crate) fn quorum_configurations() -> Option<QuorumConfigurations> {
         plane.map_or_else(Vec::new, |plane| {
             voter_configurations(&plane.applied().membership, plane.node_id())
         })
+    }))
+}
+
+/// Reads the replicated policy of this node's own applied designation at an
+/// epoch: the mode and K every release under that epoch counts by (ADR-0387
+/// decision 9, annex 4.8, ADR-0408 decision 4). `None` when the applied
+/// latest designation is not this node's at that epoch, so a release fails
+/// closed.
+pub(crate) type DesignationPolicy = Arc<
+    dyn Fn(
+            riffdb_types::LeadershipEpochV1,
+        ) -> Option<riffdb_storage_api::control_store::ControlReplicationPolicyV1>
+        + Send
+        + Sync,
+>;
+
+/// The policy releases count by: `None` without a configured control plane,
+/// when the server configuration's mode and K govern. With one, the policy
+/// the applied designation of the primary's epoch carries, never the
+/// configuration's; none until the plane runs.
+pub(crate) fn designation_policy() -> Option<DesignationPolicy> {
+    SETTINGS.get()?;
+    Some(Arc::new(|epoch| {
+        let plane = RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)?;
+        plane
+            .applied()
+            .designation
+            .filter(|designation| {
+                designation.node_id == plane.node_id() && designation.epoch == epoch
+            })
+            .map(|designation| designation.policy)
     }))
 }
 
@@ -542,10 +581,32 @@ static OPENED: OnceLock<()> = OnceLock::new();
 /// plane governs exactly one database, so a second database is refused.
 pub(crate) fn open_store(
     owner: &riffdb_storage_redb::RedbMaintenanceStorage,
+    replication: &crate::config::ReplicationQuorumConfig,
 ) -> Result<(), ControlPlaneStartError> {
     use riffdb_storage_api::{StorageError, StorageErrorKind};
     let Some(settings) = SETTINGS.get() else {
         return Ok(());
+    };
+    // Annex 4.8: a configured acknowledgement mode or count that disagrees
+    // with the replicated policy refuses start, before anything is created.
+    // The policy is the store's applied one or, before the plane first
+    // applies, the one this node seeds the cluster with; a joiner that has
+    // applied nothing has none yet, and its releases read the designation's.
+    let applied_policy = |store: Option<&dyn ControlStorePort>| {
+        let applied = match store {
+            Some(store) => store.read_state_machine()?.policy,
+            None => None,
+        };
+        Ok::<_, StorageError>(applied.or(settings.seed.as_ref().map(|(init, _)| init.policy)))
+    };
+    let check = |policy: Option<riffdb_storage_api::control_store::ControlReplicationPolicyV1>| {
+        if policy.is_some_and(|policy| replication.disagrees_with(&policy)) {
+            Err(ControlPlaneStartError::Config(
+                crate::config::ServerConfigError::ControlPlanePolicyDisagrees,
+            ))
+        } else {
+            Ok(())
+        }
     };
     // Off Linux there is no CLOCK_BOOTTIME: the configured control plane
     // refuses to start, and never falls back to CLOCK_MONOTONIC.
@@ -557,9 +618,13 @@ pub(crate) fn open_store(
         return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
     }
     let store = match owner.open_control_store() {
-        Ok(store) => store,
+        Ok(store) => {
+            check(applied_policy(Some(&store as &dyn ControlStorePort))?)?;
+            store
+        }
         Err(error) if error.kind() == StorageErrorKind::InvariantViolation => {
             // No store yet: this node's first start.
+            check(applied_policy(None)?)?;
             let store = owner.create_control_store(settings.node_entropy, settings.cluster_id)?;
             if let Some((init, member)) = &settings.seed {
                 ControlPlane::seed_cluster(&store, *init, member.clone())

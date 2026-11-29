@@ -1086,7 +1086,17 @@ pub(crate) struct ProductionApplicationService {
     idempotency_digests: Arc<dyn IdempotencyDigestProvider>,
     database_id: DatabaseId,
     environment: Environment,
+    /// The configured mode and K, which govern release only without a
+    /// control plane.
     commit_acknowledgement: crate::config::CommitAcknowledgementMode,
+    /// Under a control plane, the replicated policy of the applied
+    /// designation at the epoch a request was admitted at: its mode and K
+    /// govern that request's release, never the configuration's (ADR-0387
+    /// decision 9, annex 4.8); `None` without one.
+    designation_policy: Option<crate::control_plane_host::DesignationPolicy>,
+    /// How long a quorum release waits when the designation's policy asks
+    /// for quorum acknowledgement.
+    quorum_timeout: std::time::Duration,
     follower_ack_receiver: Option<tokio::sync::watch::Receiver<u64>>,
     /// The voter configurations acknowledgements count over: the control
     /// plane's applied configurations, read at each check, each counted on
@@ -1118,6 +1128,8 @@ impl ProductionApplicationService {
             database_id,
             environment,
             commit_acknowledgement: crate::config::CommitAcknowledgementMode::Local,
+            designation_policy: None,
+            quorum_timeout: std::time::Duration::from_millis(5_000),
             follower_ack_receiver: None,
             quorum_voters: None,
             control: None,
@@ -1151,6 +1163,38 @@ impl ProductionApplicationService {
         self.commit_acknowledgement = commit_acknowledgement;
         self.follower_ack_receiver = follower_ack_receiver;
         self
+    }
+
+    /// Under a control plane, releases count by the policy of the applied
+    /// designation at each request's admitted epoch, waiting at most
+    /// `quorum_timeout` for quorum acknowledgement.
+    pub(crate) fn with_designation_policy(
+        mut self,
+        designation_policy: Option<crate::control_plane_host::DesignationPolicy>,
+        quorum_timeout: std::time::Duration,
+    ) -> Self {
+        self.designation_policy = designation_policy;
+        self.quorum_timeout = quorum_timeout;
+        self
+    }
+
+    /// The mode and K a request admitted under `admission` is released by:
+    /// without a control plane the configured ones; with one, the policy of
+    /// this node's applied designation at the admitted epoch. `None` when
+    /// that policy cannot be read, so the release fails closed.
+    fn release_mode(&self, admission: Admission) -> Option<crate::config::CommitAcknowledgementMode> {
+        use riffdb_storage_api::control_store::ControlAcknowledgementModeV1 as Mode;
+        let Some(policy) = &self.designation_policy else {
+            return Some(self.commit_acknowledgement);
+        };
+        let policy = policy(admission?.epoch())?;
+        match policy.mode {
+            Mode::Local => Some(crate::config::CommitAcknowledgementMode::Local),
+            Mode::Quorum => Some(crate::config::CommitAcknowledgementMode::Quorum {
+                required_followers: std::num::NonZeroU32::new(policy.acknowledgement_count)?,
+                timeout: self.quorum_timeout,
+            }),
+        }
     }
 
     pub(crate) fn with_quorum_voters(
@@ -1309,7 +1353,7 @@ impl ProductionApplicationService {
             // acknowledged is never shown, and a write committed after the
             // snapshot never delays it. A read whose head is unknown waits
             // for the current durable tail, which bounds it.
-            if self.quorum_acknowledged() {
+            if self.quorum_acknowledged(admission) {
                 let waited = match snapshot_head(&result) {
                     Some(None) => Ok(()),
                     Some(Some(head)) => self.wait_for_commit_quorum(admission, head).await,
@@ -1326,11 +1370,13 @@ impl ProductionApplicationService {
         })
     }
 
-    /// Whether results are released under quorum acknowledgement.
-    fn quorum_acknowledged(&self) -> bool {
-        matches!(
-            self.commit_acknowledgement,
-            crate::config::CommitAcknowledgementMode::Quorum { .. }
+    /// Whether a request admitted under `admission` is released under quorum
+    /// acknowledgement. A policy that cannot be read counts as quorum, whose
+    /// wait then fails closed.
+    fn quorum_acknowledged(&self, admission: Admission) -> bool {
+        !matches!(
+            self.release_mode(admission),
+            Some(crate::config::CommitAcknowledgementMode::Local)
         )
     }
 
@@ -1388,7 +1434,9 @@ impl ProductionApplicationService {
         let crate::config::CommitAcknowledgementMode::Quorum {
             required_followers,
             timeout,
-        } = self.commit_acknowledgement
+        } = self
+            .release_mode(admission)
+            .ok_or_else(PublicError::outcome_unknown)?
         else {
             return if self.locally_released(admission).await {
                 Ok(())
@@ -1434,7 +1482,9 @@ impl ProductionApplicationService {
         let crate::config::CommitAcknowledgementMode::Quorum {
             required_followers,
             timeout,
-        } = self.commit_acknowledgement
+        } = self
+            .release_mode(admission)
+            .ok_or_else(PublicError::outcome_unknown)?
         else {
             return if self.locally_released(admission).await {
                 Ok(())
@@ -1837,7 +1887,9 @@ impl CommandApplication for ProductionApplicationService {
                     // quorum acknowledgement an already acknowledged head
                     // needs no new acknowledgement, so it takes its own round;
                     // under local acknowledgement the release above took it.
-                    if self.quorum_acknowledged() && !self.locally_released(admission).await {
+                    if self.quorum_acknowledged(admission)
+                        && !self.locally_released(admission).await
+                    {
                         return Err(PublicError::outcome_unknown().into());
                     }
                 }
@@ -2228,11 +2280,12 @@ impl AdministrationApplication for ProductionApplicationService {
         );
         let (await_quorum, quorum_reachable) = match &invocation {
             CreateCapabilityInvocation::Bootstrap { .. } => (false, true),
-            CreateCapabilityInvocation::Normal { .. } => match self.commit_acknowledgement {
-                crate::config::CommitAcknowledgementMode::Local => (false, true),
-                crate::config::CommitAcknowledgementMode::Quorum {
+            CreateCapabilityInvocation::Normal { .. } => match self.release_mode(admission) {
+                None => return unavailable(),
+                Some(crate::config::CommitAcknowledgementMode::Local) => (false, true),
+                Some(crate::config::CommitAcknowledgementMode::Quorum {
                     required_followers, ..
-                } => {
+                }) => {
                     let Ok(progress) = self
                         .storage
                         .shared_read_ports()
@@ -3844,6 +3897,162 @@ mod tests {
             .wait_for_current_changelog_quorum(None)
             .await
             .expect("the tail is held in each configuration");
+    }
+
+    /// ADR-0387 decision 9, annex 4.8 and REP-006: under a control plane a
+    /// release counts by the mode and K of the applied designation at the
+    /// request's admitted epoch, never the server configuration's. Five
+    /// voters, the primary one of them, under a configured K of 1 and a
+    /// replicated K of 2: one acknowledging voter does not release, two do.
+    /// Configured `local` under a replicated quorum of one: nothing is
+    /// released before a voter acknowledges. A request whose epoch has no
+    /// designation of this node, or whose policy cannot be read, is never
+    /// released.
+    // req: REP-006
+    #[tokio::test]
+    async fn a_release_counts_by_the_designations_policy_not_the_configuration() {
+        use std::num::NonZeroU32;
+        use std::time::Duration;
+
+        use riffdb_errors::PublicErrorKind;
+        use riffdb_storage_api::control_store::{
+            ControlAcknowledgementModeV1, ControlReplicationPolicyV1,
+        };
+        use riffdb_storage_api::{
+            ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+        };
+        use riffdb_types::CommitSequence;
+
+        use crate::control_plane_host::VoterConfiguration;
+
+        let real = crate::real_storage_support::RealStorage::open("quorum-designation-policy");
+        let shared = real.storage.shared_read_ports();
+        let initial = shared
+            .observe_replication_source_progress_v3()
+            .expect("observe initial source progress")
+            .history();
+        let lineage = initial.lineage();
+        let epoch = lineage.leadership_epoch();
+        let holds = [0xA1_u8, 0xB2, 0xC3, 0xD4]
+            .map(|byte| ReplicationSourceHoldIdV1::new([byte; 16]).expect("hold"));
+        let hold = |id, point| {
+            ReplicationSourceHoldV1::new(
+                id,
+                ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                lineage,
+                point,
+            )
+        };
+        for id in holds {
+            assert!(
+                shared
+                    .register_replication_source_hold_v3(hold(id, initial.tail()))
+                    .expect("register hold")
+            );
+        }
+        let commit = CommitSequence::new(1).expect("commit sequence 1");
+        let committed = shared
+            .record_application_commit_sequence_for_test(commit)
+            .expect("advance application commit 1")
+            .tail();
+
+        // The control plane admits at the store's epoch for as long as the
+        // writer lives.
+        let cell = Arc::new(riffdb_commit::AdmissionAuthorityCell::closed());
+        let writer = cell.try_claim_writer().expect("the cell's writer");
+        let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+        vote.publish(epoch);
+        writer.open(epoch, riffdb_commit::AuthorityInstant::UNBOUNDED);
+        let admission = Arc::new(riffdb_commit::ControlAdmission::new(
+            cell,
+            vote,
+            Arc::new(riffdb_commit::MonotonicLeaseClock::new()),
+            Some(epoch),
+        ));
+        let gate = riffdb_commit::ControlReleaseGate::new(Arc::new(ConfirmingRound));
+        let admitted = Some(admission.admit().expect("admitted"));
+
+        let (ack_tx, ack_rx) = tokio::sync::watch::channel(1_u64);
+        let service = |configured, replicated: Option<ControlReplicationPolicyV1>| {
+            let inner: Arc<dyn riffdb_service::ApplicationService> = Arc::new(
+                LifecycleApplicationService::new(Arc::new(RecordingRoute::default())),
+            );
+            ProductionApplicationService::new(
+                inner,
+                real.storage.clone(),
+                Arc::new(DeterministicDigestProvider),
+                real.database_id,
+                Environment::new("production").expect("environment"),
+            )
+            .with_commit_quorum(configured, Some(ack_rx.clone()))
+            .with_designation_policy(
+                Some(Arc::new(move |at| replicated.filter(|_| at == epoch))),
+                Duration::from_millis(60),
+            )
+            .with_quorum_voters(Some(Arc::new(move || {
+                vec![VoterConfiguration {
+                    holds: holds.to_vec(),
+                    primary_is_voter: true,
+                }]
+            })))
+            .with_control_admission(Some((Arc::clone(&admission), Arc::clone(&gate))))
+        };
+        let quorum = |count| ControlReplicationPolicyV1 {
+            mode: ControlAcknowledgementModeV1::Quorum,
+            acknowledgement_count: count,
+            auto_failover: true,
+        };
+        let configured_one = crate::config::CommitAcknowledgementMode::Quorum {
+            required_followers: NonZeroU32::new(1).expect("K = 1"),
+            timeout: Duration::from_millis(60),
+        };
+
+        // Configured local, replicated quorum of one: no voter holds it yet.
+        let refused = service(crate::config::CommitAcknowledgementMode::Local, Some(quorum(1)))
+            .wait_for_commit_quorum(admitted, commit)
+            .await
+            .expect_err("the replicated quorum of one governs, not the configured local");
+        assert_eq!(refused.kind(), PublicErrorKind::OutcomeUnknown);
+
+        // Configured K = 1, replicated K = 2: one holder is not enough.
+        assert!(
+            shared
+                .advance_replication_source_hold_v3(hold(holds[0], committed))
+                .expect("advance the first voter")
+        );
+        let _ = ack_tx.send(2);
+        let refused = service(configured_one, Some(quorum(2)))
+            .wait_for_commit_quorum(admitted, commit)
+            .await
+            .expect_err("the replicated K of 2 governs, not the configured 1");
+        assert_eq!(refused.kind(), PublicErrorKind::OutcomeUnknown);
+        let refused = service(configured_one, Some(quorum(2)))
+            .wait_for_current_changelog_quorum(admitted)
+            .await
+            .expect_err("the changelog tail counts by the replicated K too");
+        assert_eq!(refused.kind(), PublicErrorKind::OutcomeUnknown);
+        // No designation of this node at the admitted epoch: never released.
+        let refused = service(configured_one, None)
+            .wait_for_commit_quorum(admitted, commit)
+            .await
+            .expect_err("a release with no designation policy fails closed");
+        assert_eq!(refused.kind(), PublicErrorKind::OutcomeUnknown);
+
+        assert!(
+            shared
+                .advance_replication_source_hold_v3(hold(holds[1], committed))
+                .expect("advance the second voter")
+        );
+        let _ = ack_tx.send(3);
+        service(configured_one, Some(quorum(2)))
+            .wait_for_commit_quorum(admitted, commit)
+            .await
+            .expect("two voters and the primary hold it");
+        service(crate::config::CommitAcknowledgementMode::Local, Some(quorum(1)))
+            .wait_for_commit_quorum(admitted, commit)
+            .await
+            .expect("the replicated quorum of one is met");
+        drop(writer);
     }
 
     // req: MIG-022

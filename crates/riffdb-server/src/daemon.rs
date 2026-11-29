@@ -672,6 +672,18 @@ pub fn riffdbd_main() -> ExitCode {
     }
 }
 
+/// A configured control plane that refuses to start: a configuration that
+/// disagrees with it is a typed configuration error; anything else stops
+/// the maintenance driver.
+fn control_plane_start_error(error: crate::control_plane_host::ControlPlaneStartError) -> DaemonError {
+    match error {
+        crate::control_plane_host::ControlPlaneStartError::Config(config) => {
+            DaemonError::Config(config)
+        }
+        _ => DaemonError::MaintenanceDriver,
+    }
+}
+
 #[cfg(feature = "test-fixtures")]
 fn test_failure_evidence(error: &DaemonError) -> String {
     let mut evidence = format!("riffdbd-test-failure-v1\tkind={}", error.kind());
@@ -900,8 +912,13 @@ async fn run_server(
     maintenance_lifecycle.set_online_execution_enabled(
         !recovery.is_armed() && !maintenance_storage.has_test_controller(),
     );
-    crate::control_plane_host::open_store(&maintenance_storage)
-        .map_err(|_| DaemonError::MaintenanceDriver)?;
+    let replication = config
+        .databases()
+        .first()
+        .map(|database| database.replication().clone())
+        .unwrap_or_default();
+    crate::control_plane_host::open_store(&maintenance_storage, &replication)
+        .map_err(control_plane_start_error)?;
     let (maintenance_triggers, mut maintenance_receiver) = maintenance_trigger_channel();
     let maintenance = MaintenanceController::new(
         shared_maintenance_storage(maintenance_storage),
@@ -1672,9 +1689,11 @@ async fn run_multi_database_server(
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
                 return Err(DaemonError::MaintenanceDriver);
             }
-            if crate::control_plane_host::open_store(&maintenance_storage).is_err() {
+            if let Err(error) =
+                crate::control_plane_host::open_store(&maintenance_storage, database.replication())
+            {
                 shutdown_multi_before_ready(&mut transport, graphs).await?;
-                return Err(DaemonError::MaintenanceDriver);
+                return Err(control_plane_start_error(error));
             }
             let (maintenance_triggers, maintenance_receiver) = maintenance_trigger_channel();
             let maintenance = MaintenanceController::new_with_migration_exclusion(
@@ -1774,9 +1793,11 @@ async fn run_multi_database_server(
         pending.maintenance_lifecycle.set_online_execution_enabled(
             !recovery.is_armed() && !maintenance_storage.has_test_controller(),
         );
-        if crate::control_plane_host::open_store(&maintenance_storage).is_err() {
+        if let Err(error) =
+            crate::control_plane_host::open_store(&maintenance_storage, database.replication())
+        {
             shutdown_multi_before_ready(&mut transport, graphs).await?;
-            return Err(DaemonError::MaintenanceDriver);
+            return Err(control_plane_start_error(error));
         }
         let (maintenance_triggers, mut maintenance_receiver) = maintenance_trigger_channel();
         let maintenance = MaintenanceController::new_with_migration_exclusion(

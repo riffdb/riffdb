@@ -2178,17 +2178,22 @@ pub(crate) enum ServerConfigError {
     RoleStateWithoutStore {
         alias: DatabaseAlias,
     },
+    /// `commit_acknowledgement` or `quorum_ack_followers` disagrees with the
+    /// control plane's replicated policy, which governs release (ADR-0387
+    /// annex 4.8).
+    ControlPlanePolicyDisagrees,
 }
 
 impl ServerConfigError {
-    /// The closed reason of a data directory ownership refusal, naming no
-    /// path, identity or stored value.
+    /// The closed reason of a data directory ownership or control-plane
+    /// startup refusal, naming no path, identity or stored value.
     #[cfg(feature = "test-fixtures")]
     pub(crate) const fn ownership_reason(&self) -> Option<&'static str> {
         match self {
             Self::DataDirectoryInUse { .. } => Some("data_directory_in_use"),
             Self::RoleStateOfAnotherStore { .. } => Some("role_state_of_another_store"),
             Self::RoleStateWithoutStore { .. } => Some("role_state_without_store"),
+            Self::ControlPlanePolicyDisagrees => Some("control_plane_policy_disagrees"),
             _ => None,
         }
     }
@@ -2264,6 +2269,9 @@ impl fmt::Display for ServerConfigError {
                     formatter,
                     "the replication role state beside database '{alias}' records a primary store that is not there; restore that store, or remove the role state to start a new database"
                 );
+            }
+            Self::ControlPlanePolicyDisagrees => {
+                "`commit_acknowledgement` and `quorum_ack_followers` in [server.replication] disagree with the control plane's replicated policy; set them to it, remove them, or change the policy with `riffdb cluster policy`"
             }
         })
     }

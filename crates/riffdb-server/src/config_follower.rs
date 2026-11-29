@@ -122,16 +122,57 @@ pub(crate) enum CommitAcknowledgementMode {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReplicationQuorumConfig {
     pub(crate) commit_acknowledgement: CommitAcknowledgementMode,
+    /// Whether `commit_acknowledgement` was written in the configuration.
+    /// Under a control plane the replicated policy governs release; a mode
+    /// written here must agree with it or the daemon refuses to start
+    /// (ADR-0387 annex 4.8), while an unwritten one claims nothing.
+    pub(crate) commit_acknowledgement_configured: bool,
     pub(crate) auto_failover: bool,
     pub(crate) lease_duration: Duration,
     pub(crate) election_timeout: Duration,
     pub(crate) voters: Vec<String>,
 }
 
+impl ReplicationQuorumConfig {
+    /// How long a quorum release waits for its acknowledgements: the
+    /// configured `quorum_ack_timeout_ms`, or its 5,000 ms default when no
+    /// quorum mode is configured and a control plane's replicated policy
+    /// asks for one.
+    pub(crate) fn quorum_ack_timeout(&self) -> Duration {
+        match self.commit_acknowledgement {
+            CommitAcknowledgementMode::Quorum { timeout, .. } => timeout,
+            CommitAcknowledgementMode::Local => Duration::from_millis(5_000),
+        }
+    }
+
+    /// Whether a configured `commit_acknowledgement` disagrees with the
+    /// control plane's replicated policy, mode and K (ADR-0387 annex 4.8).
+    /// An unwritten mode claims nothing. `auto_failover` is not compared:
+    /// until WP-984 restores it, the setting refuses to start whenever it is
+    /// true, so it can never agree with a policy that permits failover.
+    pub(crate) fn disagrees_with(
+        &self,
+        policy: &riffdb_storage_api::control_store::ControlReplicationPolicyV1,
+    ) -> bool {
+        use riffdb_storage_api::control_store::ControlAcknowledgementModeV1 as Mode;
+        if !self.commit_acknowledgement_configured {
+            return false;
+        }
+        !match (self.commit_acknowledgement, policy.mode) {
+            (CommitAcknowledgementMode::Local, Mode::Local) => true,
+            (CommitAcknowledgementMode::Quorum { required_followers, .. }, Mode::Quorum) => {
+                required_followers.get() == policy.acknowledgement_count
+            }
+            _ => false,
+        }
+    }
+}
+
 impl Default for ReplicationQuorumConfig {
     fn default() -> Self {
         Self {
             commit_acknowledgement: CommitAcknowledgementMode::Local,
+            commit_acknowledgement_configured: false,
             auto_failover: false,
             lease_duration: Duration::from_millis(3_000),
             election_timeout: Duration::from_millis(6_000),
@@ -165,6 +206,7 @@ impl ReplicationQuorumDocument {
         {
             return Err(ServerConfigError::RemovedCustomElection);
         }
+        let commit_acknowledgement_configured = self.commit_acknowledgement.is_some();
         let commit_acknowledgement = match self.commit_acknowledgement.as_deref() {
             None | Some("local") => {
                 if self.quorum_ack_followers.is_some() || self.quorum_ack_timeout_ms.is_some() {
@@ -211,6 +253,7 @@ impl ReplicationQuorumDocument {
         // refusal above leaves empty.
         Ok(ReplicationQuorumConfig {
             commit_acknowledgement,
+            commit_acknowledgement_configured,
             auto_failover,
             lease_duration: Duration::from_millis(lease_ms),
             election_timeout: Duration::from_millis(election_ms),

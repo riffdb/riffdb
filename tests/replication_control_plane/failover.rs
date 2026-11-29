@@ -374,6 +374,73 @@ pub(super) async fn released_on(
     }
 }
 
+/// One write of `probe` on node `id`, admitted but never released: the
+/// designation's policy counts K follower acknowledgements at its epoch
+/// (ADR-0387 annex 4.8, ADR-0408 decision 4), and no survivor re-attaches to
+/// a designee before WP-984, so the answer is `OutcomeUnknown`. Retried
+/// while the node is unavailable; a release fails the test.
+pub(super) async fn unreleased_on(voters: &Voters, id: u64, probe: u8, deadline: Instant) {
+    use riffdb_ticketdesk::*;
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(id)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    loop {
+        let attempt = client
+            .create_organization(CreateOrganizationInput {
+                name: "failover probe".into(),
+                organization_id: riffdb_app_baseline_core::format_uuid([probe; 16]),
+                idempotency_key: format!("acknowledgement-probe-{probe:02x}"),
+            })
+            .await;
+        let error = match attempt {
+            Ok(result) => panic!(
+                "node {id} released probe {probe:02x} without its policy's acknowledgements: {result:?}"
+            ),
+            Err(error) => error,
+        };
+        let unknown = matches!(
+            &error,
+            riffdb_client_rust::ApplicationClientError::Client(
+                riffdb_client_rust::ClientError::OutcomeUnknown(_)
+            )
+        ) || matches!(
+            &error,
+            riffdb_client_rust::ApplicationClientError::Client(client)
+                if client.public_error().map(|public| public.kind())
+                    == Some(riffdb_errors::PublicErrorKind::OutcomeUnknown)
+                    || client.application_error().map(|error| error.code())
+                        == Some(riffdb_errors::ApplicationErrorCode::OutcomeUnknown)
+        );
+        if unknown {
+            return;
+        }
+        assert!(
+            matches!(
+                &error,
+                riffdb_client_rust::ApplicationClientError::Client(client)
+                    if client.public_error().map(|public| public.kind())
+                        == Some(riffdb_errors::PublicErrorKind::StorageUnavailable)
+                        || client.application_error().map(|error| error.code())
+                            == Some(riffdb_errors::ApplicationErrorCode::StorageUnavailable)
+            ),
+            "unexpected probe failure on node {id}: {error:?}"
+        );
+        assert!(Instant::now() < deadline, "node {id} never admitted probe {probe:02x}");
+    }
+}
+
+/// The application commit head of node `id`'s store, read while it is
+/// stopped.
+pub(super) fn application_head(voters: &Voters, id: u64) -> Option<u64> {
+    open_primary(&voters.fixture.database(name(id)))
+        .shared_ports()
+        .read_application_frontier()
+        .unwrap()
+        .map(|head| head.get())
+}
+
 /// The designee's store after it stopped: exactly one Promotion
 /// transaction, a valid store at `epoch` with a new incarnation, and a
 /// record whose evidence holds both survivors' reports and RPO 0.
@@ -440,7 +507,8 @@ pub(super) fn assert_promoted_once(voters: &Voters, designee: u64) -> ChangelogL
 /// ADR-0405's check: the primary is killed after a quorum-acknowledged
 /// write; the survivors designate by `Fork`, and the designee promotes and
 /// admits a write at the designated epoch with a new incarnation that reads
-/// the earlier one; its receipt holds both reports and RPO 0; an operator
+/// the earlier one, without releasing it before a follower re-attaches
+/// (WP-984); its receipt holds both reports and RPO 0; an operator
 /// `PromoteFollower` on the other survivor is refused before drain with the
 /// control-plane remedy and leaves that follower intact.
 // req: CPC-028, REP-005
@@ -456,14 +524,11 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
 
     let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
-    // The earlier write is read back from the new primary: its retry
-    // replays the committed outcome.
-    let replay = released_on(&voters, designee, 0x72, deadline).await;
-    assert!(replay.replayed, "the designee holds the acknowledged write");
-    assert_eq!(replay.commit_sequence, acknowledged.commit_sequence);
-    // A new write is admitted and released at the designated epoch.
-    let fresh = released_on(&voters, designee, 0x73, deadline).await;
-    assert!(!fresh.replayed);
+    // The earlier write's retry and a new write are admitted at the
+    // designated epoch but not released: the designation's quorum:1 policy
+    // needs a follower acknowledgement, and re-attachment is WP-984's.
+    unreleased_on(&voters, designee, 0x72, deadline).await;
+    unreleased_on(&voters, designee, 0x73, deadline).await;
 
     // An operator promotion on the other survivor is refused before drain.
     let mut client = voters.fixture.client(name(other)).await;
@@ -536,9 +601,10 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
     );
 
     let lineage = assert_promoted_once(&voters, designee);
-    // The fresh write committed at the designated epoch, above the old one.
+    // The unreleased write committed durably at the designated epoch, above
+    // the acknowledged one the designee holds (RPO 0).
     assert!(lineage.leadership_epoch() > voters.lineage.leadership_epoch());
-    assert!(fresh.commit_sequence > acknowledged.commit_sequence);
+    assert!(application_head(&voters, designee) > acknowledged.commit_sequence);
 }
 
 /// ADR-0405 decision 6: a designee killed at `edge` of its promotion
@@ -566,12 +632,12 @@ async fn a_designee_killed_at(edge: &str) {
     voters.start(designee, &[]);
     let (completed, _) = await_designee(&voters, None, deadline);
     assert_eq!(completed, designee, "the same survivor completes");
-    let replay = released_on(&voters, designee, 0x74, deadline).await;
-    assert!(replay.replayed);
-    assert_eq!(replay.commit_sequence, acknowledged.commit_sequence);
+    // The retry is admitted but not released before WP-984's re-attachment.
+    unreleased_on(&voters, designee, 0x74, deadline).await;
     voters.stop(5 - designee);
     voters.stop(designee);
     assert_promoted_once(&voters, designee);
+    assert!(application_head(&voters, designee) >= acknowledged.commit_sequence);
 }
 
 // req: CPC-028
@@ -601,9 +667,10 @@ async fn a_designee_killed_after_its_cutover_commits_promotes_once() {
 /// ADR-0387 decisions 5 and 6: after the primary of three voters dies, the
 /// two survivors designate a new primary whose designation records both
 /// survivors' frontier reports and whose store holds the quorum-acknowledged
-/// write (it replays it at the same commit sequence). The deposed primary,
-/// restarted over its own store, releases nothing: every write it answers
-/// is refused, never a fresh commit, while the designee keeps releasing.
+/// write (RPO 0 in its receipt). The deposed primary, restarted over its own
+/// store, releases nothing: every write it answers is refused, never a fresh
+/// commit, while the designee keeps admitting; it releases once a follower
+/// re-attaches, which is WP-984's.
 // req: REP-005, REP-006
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
@@ -615,9 +682,7 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     assert!(!acknowledged.replayed);
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
-    let replay = released_on(&voters, designee, 0x72, deadline).await;
-    assert!(replay.replayed, "the designee holds the acknowledged write");
-    assert_eq!(replay.commit_sequence, acknowledged.commit_sequence);
+    unreleased_on(&voters, designee, 0x72, deadline).await;
 
     // The deposed primary restarts over its store at its old epoch.
     let deposed = voters.fixture.database(name(1));
@@ -664,8 +729,8 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
         );
     }
     drop(deposed);
-    let fresh = released_on(&voters, designee, 0x73, deadline).await;
-    assert!(!fresh.replayed, "the designee keeps admitting writes");
+    // The designee keeps admitting writes; release waits for WP-984.
+    unreleased_on(&voters, designee, 0x73, deadline).await;
     voters.stop(1);
     assert_eq!(
         deposed_head(),
@@ -818,8 +883,7 @@ async fn a_restored_designation_promoted_store_follows_the_role_state_rules() {
     voters.kill(1);
     let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
-    let fresh = released_on(&voters, designee, 0x75, deadline).await;
-    assert!(!fresh.replayed);
+    unreleased_on(&voters, designee, 0x75, deadline).await;
     let role_state = voters
         .fixture
         .data_directory(name(designee))

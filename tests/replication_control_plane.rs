@@ -1335,17 +1335,24 @@ async fn operational_health_counts_degraded_registrations_over_the_configured_vo
     let members = format!("{},{held}", record(1));
     let added = format!("{};voter:{},learner:{held}", hex(&CLUSTER), record(1));
     let node = |id: u64| &certificates.nodes[usize::try_from(id - 1).unwrap()];
-    let mut seed = spawn(
-        &fixture,
-        &certificates,
-        node(1),
-        "primary",
-        1,
-        cluster(1),
-        None,
-        Some((database.as_str(), members.as_str())),
-        None,
-    );
+    // The replicated policy is the configured quorum of one: a configuration
+    // that disagreed with it would refuse to start (annex 4.8).
+    let mut seed = ChildProcessController::spawn(
+        &spec(
+            &fixture,
+            &certificates,
+            node(1),
+            "primary",
+            1,
+            cluster(1),
+            None,
+            Some((database.as_str(), members.as_str())),
+            None,
+        )
+        .env("RIFFDB_TEST_CONTROL_POLICY", "quorum:1")
+        .unwrap(),
+    )
+    .unwrap();
     expect_line(&seed, "riffdbd-ready-v1\t", deadline);
     let mut follower = ChildProcessController::spawn(
         &spec(
@@ -1598,4 +1605,137 @@ async fn a_deployment_without_a_control_plane_has_no_control_store_raft_task_or_
         }
     }
     assert!(!control.exists());
+}
+
+/// Replaces the `[server.replication]` section `append_replication` wrote
+/// for `name`, if any, with `section`, or removes it when `section` is
+/// empty.
+fn replace_replication(fixture: &Fixture, name: &str, section: &str) {
+    let config = fixture.config(name);
+    let mut document = std::fs::read_to_string(&config).unwrap();
+    if let Some(start) = document.find("\n[server.replication]\n") {
+        document.truncate(start);
+    }
+    std::fs::write(&config, document).unwrap();
+    if !section.is_empty() {
+        append_replication(fixture, name, section);
+    }
+}
+
+/// Reads `process`'s lines until its failure line, which it returns,
+/// failing if it becomes ready first or at `deadline`.
+fn expect_refused_start(process: &ChildProcessController, deadline: Instant) -> String {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "the daemon neither started nor failed");
+        match process.wait_for_readiness("riffdb", remaining) {
+            Ok(line) if line.starts_with("riffdbd-test-failure-v1") => return line,
+            Ok(line) => assert!(
+                !line.starts_with("riffdbd-ready-v1"),
+                "the daemon started: {line}"
+            ),
+            Err(ChildProcessError::UnexpectedReadiness) => {}
+            Err(error) => panic!("waiting for the refusal: {error:?}"),
+        }
+    }
+}
+
+/// ADR-0387 decision 9 and annex 4.8, REP-006: under a control plane the
+/// acknowledgement mode and K are the replicated policy's, never the server
+/// configuration's, and a configured mode or count that disagrees with it
+/// refuses start with a typed configuration error, before any control store
+/// is created. Configured `local` under a replicated `quorum:1:auto`, and a
+/// configured K of 1 under a replicated K of 2, are both refused; a node
+/// whose configuration names the replicated policy, or names no mode at all,
+/// starts; and once the store has applied its policy, a restart whose
+/// configuration now disagrees is refused by the applied state.
+// req: REP-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configured_acknowledgement_disagreeing_with_the_replicated_policy_refuses_start() {
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let port = fixture.reserve_port();
+    let deadline = Instant::now() + 3 * GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+
+    let database = hex(lineage.database_id().as_bytes());
+    let members = format!("1@https://127.0.0.1:{}", port.port());
+    let control = riffdb_storage_redb::control_store_path(&fixture.database("primary"));
+    let seed = |policy: &str| {
+        ChildProcessController::spawn(
+            &spec(
+                &fixture,
+                &certificates,
+                &certificates.nodes[0],
+                "primary",
+                1,
+                port.port(),
+                None,
+                Some((database.as_str(), members.as_str())),
+                None,
+            )
+            .env("RIFFDB_TEST_CONTROL_POLICY", policy)
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let refusal = "riffdbd-test-failure-v1\tkind=config reason=control_plane_policy_disagrees";
+    for (section, policy, case) in [
+        (
+            "commit_acknowledgement = \"local\"\n",
+            "quorum:1:auto",
+            "configured local under a replicated quorum of one",
+        ),
+        (
+            "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\n",
+            "quorum:2",
+            "configured K = 1 under a replicated K = 2",
+        ),
+    ] {
+        replace_replication(&fixture, "primary", section);
+        let mut refused = seed(policy);
+        assert_eq!(expect_refused_start(&refused, deadline), refusal, "{case}");
+        assert!(
+            !refused.wait_for_exit(GROUP_TIMEOUT).unwrap().status.success(),
+            "{case}"
+        );
+        assert!(!control.exists(), "{case} created the control store");
+    }
+
+    // A configuration naming the replicated policy starts, as does one that
+    // names no mode, which claims nothing.
+    replace_replication(
+        &fixture,
+        "primary",
+        "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 2\n",
+    );
+    let mut agreeing = seed("quorum:2");
+    expect_formed_and_designated(&agreeing, 1, deadline);
+    stop(&mut agreeing);
+    replace_replication(&fixture, "primary", "");
+    let mut silent = seed("quorum:2");
+    expect_formed_and_designated(&silent, 1, deadline);
+    stop(&mut silent);
+    assert!(control.exists());
+
+    // The store has applied quorum:2 by now; a configuration that disagrees
+    // with it is refused whatever the seed setting says.
+    replace_replication(&fixture, "primary", "commit_acknowledgement = \"local\"\n");
+    let mut restarted = seed("local");
+    assert_eq!(expect_refused_start(&restarted, deadline), refusal);
+    assert!(
+        !restarted
+            .wait_for_exit(GROUP_TIMEOUT)
+            .unwrap()
+            .status
+            .success()
+    );
 }
