@@ -116,6 +116,9 @@ fn reviewed_dependency_owners_and_lock_entries_are_frozen() {
                 "riffdb-mcp-stdio",
                 "riffdb-proto",
                 "riffdb-service",
+                // WP-971's endurance evidence check decodes committed base64
+                // so no topology can hide in it; unpublished test support.
+                "riffdb-testkit-server",
             ]
             .as_slice(),
             ["riffdb-auth", "riffdb-proto", "riffdb-service"].as_slice(),
