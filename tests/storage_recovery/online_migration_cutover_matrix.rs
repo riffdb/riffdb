@@ -371,6 +371,10 @@ fn a_format_refusal_reaches_the_operational_log_start_failure_record() {
 #[path = "online_migration_cutover_projection.rs"]
 mod rebuilt_projection;
 
+#[cfg(feature = "test-fixtures")]
+#[path = "online_cutover_proposal_driver.rs"]
+mod proposal_driver;
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {

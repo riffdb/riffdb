@@ -30,6 +30,7 @@ mod consumer_token;
 mod control_plane_host;
 mod cursor;
 pub mod cutover_hold_gate;
+mod cutover_report_lock;
 mod daemon;
 mod data_directory;
 mod demotion_admission;
@@ -61,6 +62,7 @@ mod maintenance_status_probe;
 mod notifications;
 #[cfg(feature = "test-fixtures")]
 mod online_cutover_probe;
+mod online_cutover_proposal;
 mod online_migration_driver;
 mod operational_logging;
 mod operational_status;

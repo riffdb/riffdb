@@ -291,13 +291,22 @@ impl RedbOnlineMigrationController {
             // attempt. The withdrawal is committed now, with the stage kept;
             // a database that refuses the write keeps the receipt Proposed
             // and tries again at its next start.
+            // The intents admitted during the attempt commit right after the
+            // withdrawal, exactly once by identity.
             OnlineMigrationPhaseV1::Proposed => match Self::withdraw_cutover(
                 maintenance,
                 shared_ports,
                 operation_id,
                 OnlineMigrationWithdrawalReasonV1::Restart,
             ) {
-                Ok(withdrawn) => Ok(Some(withdrawn)),
+                Ok(withdrawn) => {
+                    let _ = Self::commit_proposal_audit_intents_on_store(
+                        maintenance,
+                        shared_ports,
+                        operation_id,
+                    )?;
+                    Ok(Some(withdrawn))
+                }
                 Err(error) if error.kind() == StorageErrorKind::Unavailable => Ok(Some(receipt)),
                 Err(error) => Err(error),
             },
@@ -312,15 +321,21 @@ impl RedbOnlineMigrationController {
                 {
                     return Err(storage_error(StorageErrorKind::InvariantViolation));
                 }
-                if Self::proposal_audit_intents(maintenance, operation_id)?.is_empty() {
-                    return Self::complete_activated_cutover(
-                        maintenance,
-                        shared_ports,
-                        operation_id,
-                    )
-                    .map(Some);
+                // Intents commit on the successor before the receipt
+                // completes. A database that refuses the write keeps the
+                // receipt Activating, and its next start drains them.
+                match Self::commit_proposal_audit_intents_on_store(
+                    maintenance,
+                    shared_ports,
+                    operation_id,
+                ) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == StorageErrorKind::Unavailable => {
+                        return Ok(Some(receipt));
+                    }
+                    Err(error) => return Err(error),
                 }
-                Ok(Some(receipt))
+                Self::complete_activated_cutover(maintenance, shared_ports, operation_id).map(Some)
             }
         }
     }
@@ -487,6 +502,19 @@ impl RedbOnlineMigrationController {
             )?;
         }
         Ok(appended)
+    }
+
+    /// Commits the sidecar's audit intents through `shared_ports`' own store
+    /// (`commit_proposal_audit_intents`), outside the commit coordinator: they
+    /// are the first transactions after the withdrawal or after `C`, before
+    /// the coordinator admits anything (`ADR-0380` decision 6).
+    pub fn commit_proposal_audit_intents_on_store(
+        maintenance: &RedbMaintenanceStorage,
+        shared_ports: &RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<usize, StorageError> {
+        let mut ports = shared_ports.operational();
+        Self::commit_proposal_audit_intents(maintenance, &mut ports, operation_id)
     }
 
     /// Replaces every replicated `Prepare` that no local migration owns with

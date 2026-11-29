@@ -62,6 +62,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::maintenance_lifecycle::{MaintenanceLifecycle, MaintenanceReceiptClaim};
 use crate::maintenance_migration::classify_preflight_finding;
+use crate::online_cutover_proposal::{CutoverProposalSignal, CutoverWithdrawalCause};
 use crate::online_migration_driver::{OnlineWorkerStopReason, OnlineWorkerSyncHandle};
 use crate::port_driver::{BlockingPortDriver, BlockingPortExecutor};
 use crate::storage::SharedRedbOperationalPorts;
@@ -429,6 +430,7 @@ pub(crate) struct MaintenanceController {
     recovery_admission: Arc<Mutex<()>>,
     migration_exclusion: Arc<MigrationProcessExclusion>,
     active_online_worker: Arc<Mutex<Option<Arc<OnlineWorkerSyncHandle>>>>,
+    active_proposal: Arc<Mutex<Option<Arc<CutoverProposalSignal>>>>,
     cutover_finished: Arc<(Mutex<u64>, Condvar)>,
 }
 
@@ -460,8 +462,62 @@ impl MaintenanceController {
             recovery_admission: Arc::new(Mutex::new(())),
             migration_exclusion,
             active_online_worker: Arc::new(Mutex::new(None)),
+            active_proposal: Arc::new(Mutex::new(None)),
             cutover_finished: Arc::new((Mutex::new(0), Condvar::new())),
         }
+    }
+
+    /// Registers the withdrawal signal of the cutover attempt the driver is
+    /// about to propose, before its receipt can be `Proposed`.
+    pub(crate) fn begin_cutover_proposal(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Arc<CutoverProposalSignal> {
+        let signal = CutoverProposalSignal::new(operation_id);
+        if let Ok(mut slot) = self.active_proposal.lock() {
+            *slot = Some(Arc::clone(&signal));
+        }
+        signal
+    }
+
+    /// Ends the driver's attempt: the receipt has left `Proposed` and
+    /// `Activating`. Wakes every control call waiting on it.
+    pub(crate) fn end_cutover_proposal(&self, operation_id: ContractMigrationOperationId) {
+        if let Ok(mut slot) = self.active_proposal.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|signal| signal.operation_id() == operation_id)
+        {
+            *slot = None;
+        }
+        if let Ok(mut epoch) = self.cutover_finished.0.lock() {
+            *epoch = epoch.wrapping_add(1);
+            self.cutover_finished.1.notify_all();
+        }
+    }
+
+    /// Asks the driver to withdraw the attempt in flight (`ADR-0380`
+    /// decision 12). Refuses retryably when no attempt is registered.
+    fn request_cutover_withdrawal(
+        &self,
+        operation_id: ContractMigrationOperationId,
+        cause: CutoverWithdrawalCause,
+    ) -> Result<(), ContractMigrationControlPortError> {
+        let signal = self
+            .active_proposal
+            .lock()
+            .map_err(|_| ContractMigrationControlPortError::Integrity)?
+            .as_ref()
+            .filter(|signal| signal.operation_id() == operation_id)
+            .cloned()
+            .ok_or(ContractMigrationControlPortError::Unavailable)?;
+        signal.request(cause);
+        #[cfg(feature = "test-fixtures")]
+        crate::online_cutover_probe::observe(
+            crate::online_cutover_probe::OnlineCutoverTestPoint::WithdrawalRequested,
+            None,
+        );
+        Ok(())
     }
 
     /// Registers the synchronization handle for the currently running background online migration worker.
@@ -543,8 +599,12 @@ impl MaintenanceController {
                     .read_online_contract_migration_receipt(operation_id)
                     .map_err(|_| ContractMigrationControlPortError::Unavailable)?
                     .ok_or(ContractMigrationControlPortError::InvalidState)?;
-                if online.current_phase() != riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
-                {
+                if !matches!(
+                    online.current_phase(),
+                    riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
+                        | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
+                        | riffdb_storage_api::OnlineMigrationPhaseV1::Activating
+                ) {
                     return Ok(online.current_phase());
                 }
             }
@@ -1646,7 +1706,20 @@ fn control_contract_migration(
         online.current_phase()
     };
 
-    if current_phase == O::CuttingOver {
+    // ADR-0380 decision 12: pause and abort of a Proposed attempt are a
+    // withdrawal the driver commits, then the pause or abort; the call
+    // reports once the receipt has left the proposal. An attempt already
+    // Activating completes its swap first.
+    if current_phase == O::Proposed {
+        match action {
+            ContractMigrationControlAction::Pause => controller
+                .request_cutover_withdrawal(operation_id, CutoverWithdrawalCause::Pause)?,
+            ContractMigrationControlAction::Abort => controller
+                .request_cutover_withdrawal(operation_id, CutoverWithdrawalCause::Abort)?,
+            ContractMigrationControlAction::Resume => {}
+        }
+    }
+    if matches!(current_phase, O::CuttingOver | O::Proposed | O::Activating) {
         current_phase =
             controller.wait_until_not_cutting_over(operation_id, Duration::from_secs(5))?;
     }

@@ -12,8 +12,24 @@ pub enum OnlineCutoverTestPoint {
     BeforeHoldBegin,
     /// Immediately after `CutoverHoldGate::begin_hold()`, before `wait_for_in_flight_drain()`.
     HoldBegunBeforeDrain,
-    /// Immediately after `finalize_online_stage_under_cutover_hold` captures `final_point`.
+    /// Immediately after `propose_online_stage_under_cutover_hold` captures `final_point`.
     AfterFinalTailCapture,
+    /// After the receipt is durably `Proposed` (sidecar synced), before the
+    /// driver decides between activation and withdrawal. No gate.
+    ProposalDurable,
+    /// After the receipt is durably `Activating`, before `C` commits on the
+    /// stage. No gate.
+    ActivatingDurable,
+    /// After `C` committed on the stage, before the rename. No gate.
+    CutoverCommittedBeforeRename,
+    /// After the rename, before the successor opens. No gate.
+    RenamedBeforeSuccessorOpen,
+    /// A pause or abort found the receipt `Proposed` and asked the driver
+    /// to withdraw. No gate.
+    WithdrawalRequested,
+    /// After the withdrawal committed and the receipt left `Proposed`,
+    /// before the gate releases. No gate.
+    WithdrawalCommitted,
     /// Immediately after `CuttingOver` defers back to `CatchingUp` when hold budget is exceeded.
     DeferredBackToCatchingUp,
     /// After each bounded slice of the `Snapshotting` stage copy, on the

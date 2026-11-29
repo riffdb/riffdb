@@ -346,6 +346,30 @@ impl MigrationDeltaCatchUpApplier {
         required_projections: Vec<ProjectionId>,
         validation_digest: ContractMigrationValidationDigest,
     ) -> Result<AdministrationSequence, MigrationFinding> {
+        let cutover = Self::converged_cutover(
+            plan,
+            stage,
+            final_point,
+            required_projections,
+            validation_digest,
+        )?;
+        let applied = stage
+            .finalize_migration(cutover)
+            .map_err(MigrationFinding::from_stage_error)?;
+        Ok(applied.administration_sequence())
+    }
+
+    /// Checks a converged online stage exactly as
+    /// [`Self::finalize_converged_cutover`] does and returns the
+    /// `ContractMigrationCutover` it would commit, committing nothing. The
+    /// primary's proposal composes `C` from it (`ADR-0380` decision 7).
+    pub fn converged_cutover<S: OnlineMigrationDeltaStagePort>(
+        plan: &ValidatedMigrationPlan,
+        stage: &mut S,
+        final_point: ChangelogHistoryPointV3,
+        required_projections: Vec<ProjectionId>,
+        validation_digest: ContractMigrationValidationDigest,
+    ) -> Result<MigrationCutover, MigrationFinding> {
         validate_stage_identity(plan, stage)?;
         let stage_point = stage
             .stage_delta_v3_point()
@@ -370,22 +394,17 @@ impl MigrationDeltaCatchUpApplier {
             .candidate()
             .to_stored()
             .map_err(|_| MigrationFinding::from_stage_error(MigrationStageError::Integrity))?;
-        let applied = stage
-            .finalize_migration(
-                MigrationCutover::new(
-                    plan.parent_bundle_hash(),
-                    candidate,
-                    plan.migration_bundle_hash(),
-                    required_projections,
-                    plan.parent_lineage_hashes().to_vec(),
-                    validation_digest,
-                )
-                .with_serving_floor_preservation(
-                    plan.preserves_serving_floor(),
-                    plan.canonical_migration_bundle().to_vec(),
-                ),
-            )
-            .map_err(MigrationFinding::from_stage_error)?;
-        Ok(applied.administration_sequence())
+        Ok(MigrationCutover::new(
+            plan.parent_bundle_hash(),
+            candidate,
+            plan.migration_bundle_hash(),
+            required_projections,
+            plan.parent_lineage_hashes().to_vec(),
+            validation_digest,
+        )
+        .with_serving_floor_preservation(
+            plan.preserves_serving_floor(),
+            plan.canonical_migration_bundle().to_vec(),
+        ))
     }
 }

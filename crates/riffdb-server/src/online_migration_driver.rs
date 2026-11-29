@@ -20,10 +20,7 @@ use riffdb_storage_api::{
 use riffdb_storage_redb::{
     RedbCommitProfile, RedbContractMigrationStage, RedbOnlineMigrationController, RedbSharedPorts,
 };
-use riffdb_types::{
-    AdministrationSequence, ContractMigrationOperationId, ContractMigrationValidationDigest,
-    ProjectionId,
-};
+use riffdb_types::{ContractMigrationOperationId, ContractMigrationValidationDigest, ProjectionId};
 
 use crate::maintenance_adapter::SharedMaintenanceStorage;
 use crate::projection_worker::MigrationProjectionBuilder;
@@ -61,11 +58,9 @@ pub(crate) enum OnlineMigrationBackgroundOutcome {
 /// Outcome of the pre-swap final delta replay + `ContractMigrationCutover` commit
 /// inside `CuttingOver` while `v1` is held quiescent behind `CutoverHoldGate`.
 pub(crate) enum OnlineCutoverStageOutcome {
-    /// Final delta frames replayed and `ContractMigrationCutover` committed on stage;
-    /// caller may now close `v1`, swap `.redb` files, and open `v2`.
-    StageFinalized {
-        administration_sequence: AdministrationSequence,
-    },
+    /// Final delta frames replayed, `C` composed at `P` and the receipt
+    /// durably `Proposed`; nothing is committed yet (`ADR-0380` decision 7).
+    Proposed(Box<crate::online_cutover_proposal::ProposedOnlineCutover>),
     /// Multi-slice delta catch-up exceeded the `250ms` pre-finalization budget;
     /// reopen `v1` and resume `CatchingUp` with zero failed requests.
     DeferredBudgetExceededKeepV1,
@@ -589,13 +584,13 @@ pub(crate) fn drive_online_migration_to_convergence(
     Err(())
 }
 
-/// Replays the final `<= 32` delta frames `(stage_seq .. final_seq]` and commits
-/// `ContractMigrationCutover` on the sibling stage while `v1` is held quiescent
-/// behind `CutoverHoldGate` (`ADR-0352` Decision 1.4, `MIG-022`).
+/// Replays the final `<= 32` delta frames `(stage_seq .. final_seq]` while `v1`
+/// is held quiescent behind `CutoverHoldGate`, composes `ContractMigrationCutover`
+/// at the final tail `P` and proposes it (`ADR-0380` decision 7, `MIG-022`).
 ///
 /// If any final delta row or pending-admission check fails, the sibling stage
 /// fails closed before `v1` is closed, preserving `v1` availability with zero errors.
-pub(crate) fn finalize_online_stage_under_cutover_hold(
+pub(crate) fn propose_online_stage_under_cutover_hold(
     maintenance_storage: &SharedMaintenanceStorage,
     v1_shared_ports: &RedbSharedPorts,
     prepared: PreparedOnlineMigrationCutover,
@@ -749,14 +744,14 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
         crate::online_cutover_probe::OnlineCutoverTestPoint::AfterFinalTailCapture,
         None,
     );
-    let admin_seq = match MigrationDeltaCatchUpApplier::finalize_converged_cutover(
+    let cutover = match MigrationDeltaCatchUpApplier::converged_cutover(
         &plan,
         &mut stage,
         final_point,
-        required_projections,
+        required_projections.clone(),
         validation_digest,
     ) {
-        Ok(seq) => seq,
+        Ok(cutover) => cutover,
         Err(finding) => {
             drop(stage);
             fail_closed_locked(
@@ -770,12 +765,9 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
         }
     };
 
-    stage.persist_locator_snapshot().map_err(|_| ())?;
-    let ports = stage.into_ports();
-    let _ = ports.complete_graceful_close();
-    drop(ports);
-
-    {
+    // ADR-0380 decision 7: compose C at P, sync the sidecar, then make the
+    // receipt Proposed. Nothing is committed on the stage or the database.
+    let attempt = {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
@@ -791,46 +783,29 @@ pub(crate) fn finalize_online_stage_under_cutover_hold(
             }
             _ => {}
         }
-        RedbOnlineMigrationController::transition_phase(
+        let (proposed, _) = RedbOnlineMigrationController::propose_cutover(
             maintenance,
+            &stage,
             operation_id,
-            OnlineMigrationPhaseV1::CuttingOver,
+            &cutover,
         )
         .map_err(|_| ())?;
-    }
+        proposed.proposal_attempt().ok_or(())?
+    };
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalDurable,
+        None,
+    );
 
-    Ok(OnlineCutoverStageOutcome::StageFinalized {
-        administration_sequence: admin_seq,
-    })
-}
-
-/// Publishes the finalized stage `.redb` after `v1` has closed, releases the
-/// source hold, and marks the durable `OnlineContractMigrationReceiptV1` `Complete`.
-pub(crate) fn publish_and_complete_online_cutover(
-    maintenance_storage: &SharedMaintenanceStorage,
-    operation_id: ContractMigrationOperationId,
-    administration_sequence: AdministrationSequence,
-) -> Result<(), ()> {
-    let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
-    let slot = maintenance_storage.read().map_err(|_| ())?;
-    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
-    let receipt = maintenance
-        .read_online_contract_migration_receipt(operation_id)
-        .map_err(|_| ())?
-        .ok_or(())?;
-    if receipt.current_phase() == OnlineMigrationPhaseV1::CuttingOver {
-        maintenance
-            .publish_online_contract_migration_stage(operation_id)
-            .map_err(|_| ())?;
-        let completed = receipt
-            .clone()
-            .mark_complete(administration_sequence)
-            .map_err(|_| ())?;
-        maintenance
-            .replace_online_contract_migration_receipt(&completed, &receipt)
-            .map_err(|_| ())?;
-    }
-    Ok(())
+    Ok(OnlineCutoverStageOutcome::Proposed(Box::new(
+        crate::online_cutover_proposal::ProposedOnlineCutover {
+            operation_id,
+            stage,
+            required_projections,
+            attempt,
+        },
+    )))
 }
 
 pub(crate) fn reconstruct_online_plan(
@@ -1069,6 +1044,7 @@ pub(crate) struct OnlineWorkerSyncHandle {
     operation_id: ContractMigrationOperationId,
     stop_reason: AtomicU8,
     finished: (Mutex<bool>, Condvar),
+    wake: (Mutex<bool>, Condvar),
 }
 
 impl OnlineWorkerSyncHandle {
@@ -1077,7 +1053,35 @@ impl OnlineWorkerSyncHandle {
             operation_id,
             stop_reason: AtomicU8::new(0),
             finished: (Mutex::new(false), Condvar::new()),
+            wake: (Mutex::new(false), Condvar::new()),
         })
+    }
+
+    /// Wakes a worker waiting out its retry delay.
+    fn wake(&self) {
+        if let Ok(mut woken) = self.wake.0.lock() {
+            *woken = true;
+            self.wake.1.notify_all();
+        }
+    }
+
+    /// Waits out a proposal retry delay (`ADR-0380` decision 12), returning
+    /// early on a stop request or cancellation.
+    fn wait_retry_delay(&self, delay: Duration, cancel: &AtomicBool) {
+        let deadline = Instant::now() + delay;
+        let Ok(mut woken) = self.wake.0.lock() else {
+            return;
+        };
+        while !*woken && self.stop_reason().is_none() && !cancel.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let Ok((guard, _)) = self.wake.1.wait_timeout(woken, deadline - now) else {
+                return;
+            };
+            woken = guard;
+        }
     }
 
     pub(crate) const fn operation_id(&self) -> ContractMigrationOperationId {
@@ -1104,6 +1108,7 @@ impl OnlineWorkerSyncHandle {
         // Abort outranks Pause: a later Pause never downgrades a pending
         // Abort, and nothing withdraws a request once made.
         self.stop_reason.fetch_max(code, Ordering::AcqRel);
+        self.wake();
         let deadline = Instant::now() + timeout;
         let Ok(mut done) = self.finished.0.lock() else {
             return false;
@@ -1178,6 +1183,29 @@ impl RunningOnlineMigrationWorker {
         build: BackupBuildMetadataV1,
         deferred_attempts: u8,
     ) -> Self {
+        Self::spawn_after_delay(
+            maintenance_storage,
+            shared_ports,
+            operation_id,
+            commit_profile,
+            build,
+            deferred_attempts,
+            Duration::ZERO,
+        )
+    }
+
+    /// Spawns the worker after `retry_delay`, the backoff after a withdrawn
+    /// proposal (`ADR-0380` decision 12). A stop request or cancellation ends
+    /// the wait early.
+    pub(crate) fn spawn_after_delay(
+        maintenance_storage: SharedMaintenanceStorage,
+        shared_ports: RedbSharedPorts,
+        operation_id: ContractMigrationOperationId,
+        commit_profile: RedbCommitProfile,
+        build: BackupBuildMetadataV1,
+        deferred_attempts: u8,
+        retry_delay: Duration,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let sync_handle = OnlineWorkerSyncHandle::new(operation_id);
@@ -1186,6 +1214,9 @@ impl RunningOnlineMigrationWorker {
             let _guard = WorkerFinishedGuard {
                 handle: Arc::clone(&worker_sync),
             };
+            if !retry_delay.is_zero() {
+                worker_sync.wait_retry_delay(retry_delay, &worker_cancel);
+            }
             drive_online_migration_to_convergence(
                 &maintenance_storage,
                 &shared_ports,
@@ -1210,6 +1241,7 @@ impl RunningOnlineMigrationWorker {
 
     pub(crate) async fn cancel_and_join(self) {
         self.cancel.store(true, Ordering::Release);
+        self.sync_handle.wake();
         let _ = self.join.await;
     }
 }

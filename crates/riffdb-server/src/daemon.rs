@@ -922,6 +922,10 @@ async fn run_server(
         .unwrap_or_default();
     crate::control_plane_host::open_store(&maintenance_storage, &replication)
         .map_err(control_plane_start_error)?;
+    online_migration::resolve_activating_cutover_at_startup(
+        &maintenance_storage,
+        config.redb_commit_profile(),
+    )?;
     let (maintenance_triggers, mut maintenance_receiver) = maintenance_trigger_channel();
     let maintenance = MaintenanceController::new(
         shared_maintenance_storage(maintenance_storage),
@@ -1801,6 +1805,13 @@ async fn run_multi_database_server(
         {
             shutdown_multi_before_ready(&mut transport, graphs).await?;
             return Err(control_plane_start_error(error));
+        }
+        if let Err(error) = online_migration::resolve_activating_cutover_at_startup(
+            &maintenance_storage,
+            config.redb_commit_profile(),
+        ) {
+            shutdown_multi_before_ready(&mut transport, graphs).await?;
+            return Err(error);
         }
         let (maintenance_triggers, mut maintenance_receiver) = maintenance_trigger_channel();
         let maintenance = MaintenanceController::new_with_migration_exclusion(
@@ -2696,7 +2707,7 @@ async fn run_multi_database_server(
                                 graphs[database_index].routing.clone(),
                                 event_sender.clone(),
                             ));
-                            if let Some((op_id, next_attempts)) = deferred
+                            if let Some((op_id, next_attempts, retry_delay)) = deferred
                                 && let Ok(task) =
                                     online_migration::spawn_multi_db_online_migration_with_attempts(
                                         &config,
@@ -2705,6 +2716,7 @@ async fn run_multi_database_server(
                                         event_sender.clone(),
                                         op_id,
                                         next_attempts,
+                                        retry_delay,
                                     )
                             {
                                 monitors.push(task);
@@ -7680,6 +7692,9 @@ pub(crate) enum DaemonError {
         origin: MaintenanceStartupOrigin,
     },
     MaintenanceDriver,
+    /// The store holds an `Activating` cutover this node may not commit
+    /// itself; it serves nothing until `C` arrives (`ADR-0380` decision 16).
+    UnheldCutoverAwaitingDesignee,
     RecoveryHostStart(RecoveryHostStartError),
     RecoveryHostShutdown(RecoveryHostShutdownError),
     RestoreRetryHostStart(RestoreRetryHostStartError),
@@ -7744,6 +7759,7 @@ impl DaemonError {
                 "maintenance_storage"
             }
             Self::MaintenanceDriver => "maintenance_driver",
+            Self::UnheldCutoverAwaitingDesignee => "unheld_cutover_awaiting_designee",
             Self::RecoveryHostStart(_) => "recovery_host_start",
             Self::RecoveryHostShutdown(_) => "recovery_host_shutdown",
             Self::RestoreRetryHostStart(_) => "restore_retry_host_start",
@@ -7859,6 +7875,7 @@ impl Error for DaemonError {
             | Self::McpDependencies
             | Self::BuildInfo
             | Self::MaintenanceDriver
+            | Self::UnheldCutoverAwaitingDesignee
             | Self::ShutdownReaderPanicked
             | Self::ShutdownInput
             | Self::NotificationShutdown

@@ -208,27 +208,23 @@ fn a_primary_restarted_while_proposed_withdraws_past_p_and_keeps_the_stage() {
         stage_before
     );
 
-    // The intents commit after the withdrawal, exactly once by identity: one
-    // already in the log appends nothing, and a second drain finds none.
-    let first = stream_intent(5, ServiceAuditPhaseV1::Started);
-    assert!(matches!(
-        ports.append_service_audit(first.intent()).unwrap(),
-        ServiceAuditAppendResult::Appended(_)
-    ));
-    let appended = RedbOnlineMigrationController::commit_proposal_audit_intents(
-        &maintenance,
-        &mut ports,
-        harness_operation(),
-    )
-    .expect("drain the intents");
-    assert_eq!(
-        appended, 1,
-        "only the intent not yet committed was appended"
-    );
+    // The intents committed right after the withdrawal, exactly once by
+    // identity: the reconcile drained the sidecar, an intent committed again
+    // appends nothing, and a second drain finds none.
     assert!(
         !sidecar_path(&maintenance).exists(),
-        "the drained sidecar is gone"
+        "the reconcile drained the sidecar"
     );
+    for seed in [5, 6] {
+        let again = stream_intent(seed, ServiceAuditPhaseV1::Started);
+        assert!(
+            !matches!(
+                ports.append_service_audit(again.intent()).unwrap(),
+                ServiceAuditAppendResult::Appended(_)
+            ),
+            "intent {seed} was committed by the reconcile"
+        );
+    }
     assert_eq!(
         RedbOnlineMigrationController::commit_proposal_audit_intents(
             &maintenance,

@@ -110,6 +110,13 @@ pub(crate) struct ControlPlaneSettings {
 
 static SETTINGS: OnceLock<ControlPlaneSettings> = OnceLock::new();
 
+/// Whether this process runs under a configured control plane. The held
+/// cutover decision of `ADR-0380` decision 16 reads it to choose its report
+/// lock (`crate::cutover_report_lock`).
+pub(crate) fn configured() -> bool {
+    SETTINGS.get().is_some()
+}
+
 /// The cluster listener of the configured control plane: direct TLS on the
 /// configured address, presenting the node's member leaf and requiring a
 /// client certificate verified against the member CA (ADR-0393 decision 1).

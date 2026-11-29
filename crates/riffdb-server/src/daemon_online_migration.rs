@@ -3,11 +3,128 @@
 
 use super::*;
 use crate::cutover_hold_gate::CutoverHoldRoute;
+use crate::online_cutover_proposal::{
+    ActivationDecision, CutoverProposalSignal, CutoverWithdrawalCause, activate_held_cutover,
+    complete_on_successor, proposal_retry_delay, publish_activated_cutover,
+    withdraw_proposed_cutover,
+};
 use crate::online_migration_driver::{
     CUTOVER_CONVERGENCE_BUDGET, MAX_DEFERRED_CUTOVER_ATTEMPTS, OnlineCutoverStageOutcome,
     OnlineMigrationBackgroundOutcome, PreparedOnlineMigrationCutover, RunningOnlineMigrationWorker,
-    finalize_online_stage_under_cutover_hold, publish_and_complete_online_cutover,
+    propose_online_stage_under_cutover_hold,
 };
+
+/// What the swap does once the final phase has run on the predecessor.
+#[derive(Clone, Copy)]
+enum CutoverSwap {
+    /// `C` is committed on the stage under a durable `Activating` receipt:
+    /// rename, open the successor, complete there.
+    Activated,
+    /// The attempt was withdrawn on the predecessor, which reopens.
+    Withdrawn(CutoverWithdrawalCause),
+    /// The final phase ended before a proposal; the predecessor reopens.
+    KeepV1(KeepV1Reason),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum KeepV1Reason {
+    Deferred,
+    Paused,
+    Terminal,
+}
+
+/// Decides the swap after the proposal (`ADR-0380` decisions 10 and 12).
+/// Under local acknowledgement, or without replication, `Held(C)` is
+/// immediate (decision 13), so the attempt activates unless an operator's
+/// pause or abort reached it first, in which case it is withdrawn on the
+/// still-open predecessor before anything else changes.
+async fn settle_proposed_cutover(
+    maintenance: &MaintenanceController,
+    predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
+    signal: Arc<CutoverProposalSignal>,
+    stage_outcome: OnlineCutoverStageOutcome,
+) -> Result<CutoverSwap, ()> {
+    let proposed = match stage_outcome {
+        OnlineCutoverStageOutcome::Proposed(proposed) => proposed,
+        OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1 => {
+            return Ok(CutoverSwap::KeepV1(KeepV1Reason::Deferred));
+        }
+        OnlineCutoverStageOutcome::PausedKeepV1 => {
+            return Ok(CutoverSwap::KeepV1(KeepV1Reason::Paused));
+        }
+        OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
+            return Ok(CutoverSwap::KeepV1(KeepV1Reason::Terminal));
+        }
+    };
+    let operation_id = proposed.operation_id;
+    let storage = maintenance.storage();
+    let decision =
+        tokio::task::spawn_blocking(move || activate_held_cutover(&storage, &signal, *proposed))
+            .await
+            .map_err(|_| ())??;
+    match decision {
+        ActivationDecision::Activated => Ok(CutoverSwap::Activated),
+        ActivationDecision::Withdraw(cause) => {
+            let storage = maintenance.storage();
+            let _ = tokio::task::spawn_blocking(move || {
+                withdraw_proposed_cutover(&storage, &predecessor_ports, operation_id, cause)
+            })
+            .await
+            .map_err(|_| ())??;
+            Ok(CutoverSwap::Withdrawn(cause))
+        }
+    }
+}
+
+/// The retry delay before the next proposal after a withdrawn attempt.
+fn withdrawn_retry_delay(
+    maintenance: &MaintenanceController,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+) -> std::time::Duration {
+    let storage = maintenance.storage();
+    let attempts = storage
+        .read()
+        .ok()
+        .and_then(|slot| {
+            slot.ordinary_ref()
+                .ok()?
+                .read_online_contract_migration_receipt(operation_id)
+                .ok()?
+        })
+        .map_or(1, |receipt| receipt.proposal_attempts());
+    proposal_retry_delay(u32::try_from(attempts).unwrap_or(u32::MAX))
+}
+
+/// After the target generation opened: on the successor, commit the
+/// attempt's audit intents and complete the receipt (`ADR-0380` decision
+/// 10); release the migration claim of a terminal receipt.
+async fn finish_swap(
+    maintenance: &MaintenanceController,
+    next_ports: riffdb_storage_redb::RedbSharedPorts,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+    swap: CutoverSwap,
+) -> Result<(), DaemonError> {
+    match swap {
+        CutoverSwap::Activated => {
+            let storage = maintenance.storage();
+            tokio::task::spawn_blocking(move || {
+                complete_on_successor(&storage, &next_ports, operation_id)
+            })
+            .await
+            .map_err(|_| DaemonError::MaintenanceDriver)?
+            .map_err(|()| DaemonError::MaintenanceDriver)?;
+            maintenance.end_cutover_proposal(operation_id);
+            let _ = maintenance.finish_migration(operation_id);
+        }
+        CutoverSwap::Withdrawn(CutoverWithdrawalCause::Abort)
+        | CutoverSwap::KeepV1(KeepV1Reason::Terminal) => {
+            let _ = maintenance.finish_migration(operation_id);
+        }
+        CutoverSwap::Withdrawn(_)
+        | CutoverSwap::KeepV1(KeepV1Reason::Deferred | KeepV1Reason::Paused) => {}
+    }
+    Ok(())
+}
 
 /// Reconciles any persisted `OnlineContractMigrationReceiptV1` after `v1` opens
 /// on startup (`MIG-021`), re-pinning the V3 hold and spawning the background
@@ -75,15 +192,34 @@ fn spawn_online_migration_with_attempts(
     operation_id: riffdb_types::ContractMigrationOperationId,
     deferred_attempts: u8,
 ) -> Result<RunningOnlineMigrationWorker, DaemonError> {
+    spawn_online_migration_after_delay(
+        config,
+        graph,
+        maintenance,
+        operation_id,
+        deferred_attempts,
+        std::time::Duration::ZERO,
+    )
+}
+
+fn spawn_online_migration_after_delay(
+    config: &ServerConfig,
+    graph: &RunningProductionGraph,
+    maintenance: &MaintenanceController,
+    operation_id: riffdb_types::ContractMigrationOperationId,
+    deferred_attempts: u8,
+    retry_delay: std::time::Duration,
+) -> Result<RunningOnlineMigrationWorker, DaemonError> {
     let build =
         contract_migration_backup_build_metadata().map_err(|_| DaemonError::MaintenanceDriver)?;
-    let worker = RunningOnlineMigrationWorker::spawn_with_deferred_attempts(
+    let worker = RunningOnlineMigrationWorker::spawn_after_delay(
         maintenance.storage(),
         graph.shared_read_ports(),
         operation_id,
         config.redb_commit_profile(),
         build,
         deferred_attempts,
+        retry_delay,
     );
     maintenance.register_online_worker(worker.sync_handle());
     Ok(worker)
@@ -180,10 +316,11 @@ pub(crate) async fn execute_single_db_online_cutover(
     let convergence_deadline =
         enforce_convergence_budget.then(|| hold_started + CUTOVER_CONVERGENCE_BUDGET);
 
-    // 3. Replay final <= 32 delta commits and commit `ContractMigrationCutover` on stage
-    // while v1 has zero active writers.
+    // 3. Replay the final <= 32 delta commits, compose C at P and propose it,
+    // then activate it (Held is immediate here) or withdraw it.
+    let signal = maintenance.begin_cutover_proposal(operation_id);
     let stage_outcome = match tokio::task::spawn_blocking(move || {
-        finalize_online_stage_under_cutover_hold(
+        propose_online_stage_under_cutover_hold(
             &storage,
             &v1_shared_ports,
             prepared,
@@ -201,6 +338,25 @@ pub(crate) async fn execute_single_db_online_cutover(
             return Err(DaemonError::MaintenanceDriver);
         }
     };
+    let swap = match settle_proposed_cutover(
+        maintenance,
+        graph.shared_read_ports(),
+        signal,
+        stage_outcome,
+    )
+    .await
+    {
+        Ok(swap) => swap,
+        Err(()) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    };
+    if !matches!(swap, CutoverSwap::Activated) {
+        maintenance.end_cutover_proposal(operation_id);
+    }
 
     // 4. Finish closing v1 storage handle so redb file lock is released cleanly.
     if let Err(err) = graph.shutdown_for_maintenance(recovery).await {
@@ -210,16 +366,8 @@ pub(crate) async fn execute_single_db_online_cutover(
         return Err(DaemonError::GraphShutdown(err));
     }
 
-    let admin_seq = match &stage_outcome {
-        OnlineCutoverStageOutcome::StageFinalized {
-            administration_sequence,
-        } => Some(*administration_sequence),
-        OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1
-        | OnlineCutoverStageOutcome::PausedKeepV1
-        | OnlineCutoverStageOutcome::FailedClosedKeepV1 => None,
-    };
-
-    // 5. Publish stage (when finalized) and open target generation (`v2` or preserved `v1`).
+    // 5. Rename (when activated) and open the target generation: the
+    // successor, or the preserved predecessor.
     let gen_inputs = match GenerationInputs::load(config) {
         Ok(inputs) => inputs,
         Err(err) => {
@@ -233,9 +381,10 @@ pub(crate) async fn execute_single_db_online_cutover(
     let storage_for_pub = maintenance.storage();
     let startup_inputs = gen_inputs.startup_inputs.clone();
     let db_ids = gen_inputs.identifiers.database_ids();
+    let activated = matches!(swap, CutoverSwap::Activated);
     let open_res = tokio::task::spawn_blocking(move || {
-        if let Some(seq) = admin_seq {
-            publish_and_complete_online_cutover(&storage_for_pub, operation_id, seq)
+        if activated {
+            publish_activated_cutover(&storage_for_pub, operation_id)
                 .map_err(|()| DaemonError::MaintenanceDriver)?;
         }
         let startup = open_redb_startup_with_extent_profile(
@@ -311,38 +460,57 @@ pub(crate) async fn execute_single_db_online_cutover(
         }
     };
 
-    match stage_outcome {
-        OnlineCutoverStageOutcome::StageFinalized { .. }
-        | OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
-            let _ = maintenance.finish_migration(operation_id);
-        }
-        OnlineCutoverStageOutcome::PausedKeepV1
-        | OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1 => {}
+    if let Err(err) = finish_swap(
+        maintenance,
+        next_graph.shared_read_ports(),
+        operation_id,
+        swap,
+    )
+    .await
+    {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        return Err(err);
     }
 
-    // 6. Install routes (`v2` on StageFinalized, or preserved `v1` on KeepV1) and unpark FIFO waiters!
+    // 6. Install routes (the successor, or the preserved predecessor) and
+    // release the parked callers.
     cutover_route.install_and_release(next_graph.active_generation_routes());
 
-    if matches!(
-        stage_outcome,
-        OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1
-    ) {
-        #[cfg(feature = "test-fixtures")]
-        crate::online_cutover_probe::observe(
-            crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
-            Some(cutover_route.gate()),
-        );
-        let worker = spawn_online_migration_with_attempts(
-            config,
-            &next_graph,
-            maintenance,
-            operation_id,
-            deferred_attempts.saturating_add(1),
-        )?;
-        return Ok((next_graph, next_routing, Some(worker)));
+    match swap {
+        CutoverSwap::KeepV1(KeepV1Reason::Deferred) => {
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
+                Some(cutover_route.gate()),
+            );
+            let worker = spawn_online_migration_with_attempts(
+                config,
+                &next_graph,
+                maintenance,
+                operation_id,
+                deferred_attempts.saturating_add(1),
+            )?;
+            Ok((next_graph, next_routing, Some(worker)))
+        }
+        CutoverSwap::Withdrawn(cause) if cause.retries() => {
+            let worker = spawn_online_migration_after_delay(
+                config,
+                &next_graph,
+                maintenance,
+                operation_id,
+                0,
+                withdrawn_retry_delay(maintenance, operation_id),
+            )?;
+            Ok((next_graph, next_routing, Some(worker)))
+        }
+        CutoverSwap::Activated
+        | CutoverSwap::Withdrawn(_)
+        | CutoverSwap::KeepV1(KeepV1Reason::Paused | KeepV1Reason::Terminal) => {
+            Ok((next_graph, next_routing, None))
+        }
     }
-
-    Ok((next_graph, next_routing, None))
 }
 
 /// Spawns a non-blocking background online migration worker for one database in
@@ -361,6 +529,7 @@ pub(crate) fn spawn_multi_db_online_migration(
         event_sender,
         operation_id,
         0,
+        std::time::Duration::ZERO,
     )
 }
 
@@ -371,6 +540,7 @@ pub(crate) fn spawn_multi_db_online_migration_with_attempts(
     event_sender: tokio::sync::mpsc::Sender<MultiDatabaseEvent>,
     operation_id: riffdb_types::ContractMigrationOperationId,
     deferred_attempts: u8,
+    retry_delay: std::time::Duration,
 ) -> Result<tokio::task::JoinHandle<()>, DaemonError> {
     let maintenance = generation
         .maintenance
@@ -381,12 +551,13 @@ pub(crate) fn spawn_multi_db_online_migration_with_attempts(
         .graph
         .as_ref()
         .ok_or(DaemonError::MaintenanceDriver)?;
-    let worker = spawn_online_migration_with_attempts(
+    let worker = spawn_online_migration_after_delay(
         config,
         v1_graph,
         &maintenance,
         operation_id,
         deferred_attempts,
+        retry_delay,
     )?;
     let expected_generation = generation.generation;
     Ok(tokio::spawn(async move {
@@ -428,7 +599,14 @@ pub(crate) async fn execute_multi_db_online_cutover(
     hosted_http: &Option<HostedHttp>,
     recovery: &MaintenanceRecoveryController,
     prepared: PreparedOnlineMigrationCutover,
-) -> Result<Option<(riffdb_types::ContractMigrationOperationId, u8)>, DaemonError> {
+) -> Result<
+    Option<(
+        riffdb_types::ContractMigrationOperationId,
+        u8,
+        std::time::Duration,
+    )>,
+    DaemonError,
+> {
     let operation_id = prepared.operation_id;
     let deferred_attempts = prepared.deferred_attempts;
     let enforce_convergence_budget = deferred_attempts < MAX_DEFERRED_CUTOVER_ATTEMPTS;
@@ -519,7 +697,11 @@ pub(crate) async fn execute_multi_db_online_cutover(
             crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
             Some(cutover_route.gate()),
         );
-        return Ok(Some((operation_id, deferred_attempts.saturating_add(1))));
+        return Ok(Some((
+            operation_id,
+            deferred_attempts.saturating_add(1),
+            std::time::Duration::ZERO,
+        )));
     }
 
     crate::hibernation::prepare_for_offline_or_shutdown(generation);
@@ -562,8 +744,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
     let commit_profile = config.redb_commit_profile();
     let convergence_deadline =
         enforce_convergence_budget.then(|| hold_started + CUTOVER_CONVERGENCE_BUDGET);
+    let signal = maintenance.begin_cutover_proposal(operation_id);
     let stage_outcome = match tokio::task::spawn_blocking(move || {
-        finalize_online_stage_under_cutover_hold(
+        propose_online_stage_under_cutover_hold(
             &storage,
             &v1_shared_ports,
             prepared,
@@ -581,6 +764,25 @@ pub(crate) async fn execute_multi_db_online_cutover(
             return Err(DaemonError::MaintenanceDriver);
         }
     };
+    let swap = match settle_proposed_cutover(
+        &maintenance,
+        old_graph.shared_read_ports(),
+        signal,
+        stage_outcome,
+    )
+    .await
+    {
+        Ok(swap) => swap,
+        Err(()) => {
+            cutover_route
+                .gate()
+                .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+            return Err(DaemonError::MaintenanceDriver);
+        }
+    };
+    if !matches!(swap, CutoverSwap::Activated) {
+        maintenance.end_cutover_proposal(operation_id);
+    }
 
     if let Err(err) = old_graph.shutdown_for_maintenance(recovery).await {
         cutover_route
@@ -588,15 +790,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
             .fail_hold(riffdb_errors::PublicError::storage_unavailable());
         return Err(DaemonError::GraphShutdown(err));
     }
-
-    let admin_seq = match &stage_outcome {
-        OnlineCutoverStageOutcome::StageFinalized {
-            administration_sequence,
-        } => Some(*administration_sequence),
-        OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1
-        | OnlineCutoverStageOutcome::PausedKeepV1
-        | OnlineCutoverStageOutcome::FailedClosedKeepV1 => None,
-    };
+    let activated = matches!(swap, CutoverSwap::Activated);
 
     let gen_inputs = match GenerationInputs::load(config) {
         Ok(inputs) => inputs,
@@ -612,8 +806,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
     let startup_inputs = gen_inputs.startup_inputs.clone();
     let db_ids = gen_inputs.identifiers.database_ids();
     let open_res = tokio::task::spawn_blocking(move || {
-        if let Some(seq) = admin_seq {
-            publish_and_complete_online_cutover(&storage_for_pub, operation_id, seq)
+        if activated {
+            publish_activated_cutover(&storage_for_pub, operation_id)
                 .map_err(|()| DaemonError::MaintenanceDriver)?;
         }
         let startup = open_redb_startup_with_extent_profile(
@@ -680,17 +874,22 @@ pub(crate) async fn execute_multi_db_online_cutover(
         }
     };
 
+    if let Err(err) = finish_swap(
+        &maintenance,
+        next_graph.shared_read_ports(),
+        operation_id,
+        swap,
+    )
+    .await
+    {
+        cutover_route
+            .gate()
+            .fail_hold(riffdb_errors::PublicError::storage_unavailable());
+        return Err(err);
+    }
     let next_active = next_graph.active_generation_routes();
     if let Some(hibernatable) = generation.hibernatable.as_ref() {
         hibernatable.install_active(next_active.clone());
-    }
-    match stage_outcome {
-        OnlineCutoverStageOutcome::StageFinalized { .. }
-        | OnlineCutoverStageOutcome::FailedClosedKeepV1 => {
-            let _ = maintenance.finish_migration(operation_id);
-        }
-        OnlineCutoverStageOutcome::PausedKeepV1
-        | OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1 => {}
     }
     cutover_route.install_and_release(next_active);
 
@@ -699,19 +898,28 @@ pub(crate) async fn execute_multi_db_online_cutover(
         restore_multi_db_routes(generation, routes, hosted_mcp, hosted_http)?;
     }
 
-    if matches!(
-        stage_outcome,
-        OnlineCutoverStageOutcome::DeferredBudgetExceededKeepV1
-    ) {
-        #[cfg(feature = "test-fixtures")]
-        crate::online_cutover_probe::observe(
-            crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
-            Some(cutover_route.gate()),
-        );
-        return Ok(Some((operation_id, deferred_attempts.saturating_add(1))));
+    match swap {
+        CutoverSwap::KeepV1(KeepV1Reason::Deferred) => {
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::DeferredBackToCatchingUp,
+                Some(cutover_route.gate()),
+            );
+            Ok(Some((
+                operation_id,
+                deferred_attempts.saturating_add(1),
+                std::time::Duration::ZERO,
+            )))
+        }
+        CutoverSwap::Withdrawn(cause) if cause.retries() => Ok(Some((
+            operation_id,
+            0,
+            withdrawn_retry_delay(&maintenance, operation_id),
+        ))),
+        CutoverSwap::Activated
+        | CutoverSwap::Withdrawn(_)
+        | CutoverSwap::KeepV1(KeepV1Reason::Paused | KeepV1Reason::Terminal) => Ok(None),
     }
-
-    Ok(None)
 }
 
 fn restore_multi_db_routes(
@@ -742,4 +950,30 @@ fn restore_multi_db_routes(
     routes
         .replace(&generation.alias, generation.grpc_route())
         .map_err(|_| DaemonError::GrpcConfiguration)
+}
+
+/// Resolves an `Activating` cutover at start-up, after the control store
+/// opened and before the database is opened as a source (`ADR-0380`
+/// decision 16). The node commits `C` from its sidecar only when the vote
+/// read under the report lock allows it; otherwise it must not serve until
+/// `C` arrives from the designee, and start-up refuses.
+pub(crate) fn resolve_activating_cutover_at_startup(
+    maintenance: &riffdb_storage_redb::RedbMaintenanceStorage,
+    commit_profile: riffdb_storage_redb::RedbCommitProfile,
+) -> Result<(), DaemonError> {
+    use crate::cutover_report_lock::{ControlReportLock as _, ProcessReportLock};
+    let resolution = ProcessReportLock::current().with_vote(|vote| {
+        riffdb_storage_redb::RedbOnlineMigrationController::resolve_activating_cutover_before_source_open(
+            maintenance,
+            commit_profile,
+            vote.may_commit_held_cutover(),
+        )
+    });
+    match resolution.map_err(DaemonError::MaintenanceStorage)? {
+        riffdb_storage_redb::ActivatingCutoverResolution::NotActivating
+        | riffdb_storage_redb::ActivatingCutoverResolution::Published => Ok(()),
+        riffdb_storage_redb::ActivatingCutoverResolution::AwaitingDesignee => {
+            Err(DaemonError::UnheldCutoverAwaitingDesignee)
+        }
+    }
 }

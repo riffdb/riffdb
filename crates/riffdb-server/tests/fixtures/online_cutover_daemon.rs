@@ -62,6 +62,8 @@ fn main() -> std::process::ExitCode {
         let tail_paused_once = Arc::new(AtomicBool::new(false));
         let snapshot_paused_once = Arc::new(AtomicBool::new(false));
         let held_guard = Arc::new(Mutex::new(None));
+        let park_at = std::env::var("RIFFDB_CUTOVER_PARK_AT").ok();
+        let parked_once = AtomicBool::new(false);
 
         assert!(install_online_cutover_probe(move |point, gate| {
             match point {
@@ -101,6 +103,23 @@ fn main() -> std::process::ExitCode {
                 }
                 Point::DeferredBackToCatchingUp => {
                     write_marker(&dir, "reached.DeferredBackToCatchingUp");
+                }
+                // ADR-0380 proposal edges: each is reported, and the one
+                // `RIFFDB_CUTOVER_PARK_AT` names parks until released or
+                // until the test kills the process there.
+                Point::ProposalDurable
+                | Point::ActivatingDurable
+                | Point::CutoverCommittedBeforeRename
+                | Point::RenamedBeforeSuccessorOpen
+                | Point::WithdrawalRequested
+                | Point::WithdrawalCommitted => {
+                    let name = format!("{point:?}");
+                    write_marker(&dir, &format!("reached.{name}"));
+                    if park_at.as_deref() == Some(name.as_str())
+                        && !parked_once.swap(true, Ordering::AcqRel)
+                    {
+                        wait_for_marker(&dir, &format!("release.{name}"), Duration::from_secs(120));
+                    }
                 }
                 // Parks until the test kills the process: the backup is
                 // published and the receipt does not name it yet.

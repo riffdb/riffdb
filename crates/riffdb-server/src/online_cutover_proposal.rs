@@ -1,0 +1,321 @@
+//! The primary's contract cutover proposal (`ADR-0380` decisions 7, 10, 12
+//! and 16): after the final delta the driver composes `C` at `P` and makes the
+//! receipt `Proposed`, then either activates it once it is held, commits `C`
+//! on the stage, renames and completes on the successor, or withdraws it with
+//! the stage kept and proposes again later.
+
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use riffdb_storage_api::{OnlineMigrationPhaseV1, OnlineMigrationWithdrawalReasonV1};
+use riffdb_storage_redb::{
+    RedbContractMigrationStage, RedbOnlineMigrationController, RedbSharedPorts,
+};
+use riffdb_types::{ContractMigrationOperationId, ProjectionId};
+
+use crate::maintenance_adapter::SharedMaintenanceStorage;
+
+/// The first retry delay after a withdrawal (`ADR-0380` decision 12).
+pub(crate) const PROPOSAL_RETRY_INITIAL: Duration = Duration::from_secs(1);
+/// The longest retry delay after repeated withdrawals.
+pub(crate) const PROPOSAL_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The retry delay before proposing again after `consecutive` withdrawals in
+/// a row: 1 s, doubling, at most 60 s, and unbounded in count.
+#[must_use]
+pub(crate) fn proposal_retry_delay(consecutive: u32) -> Duration {
+    let doublings = consecutive.saturating_sub(1).min(6);
+    PROPOSAL_RETRY_INITIAL
+        .saturating_mul(1_u32 << doublings)
+        .min(PROPOSAL_RETRY_MAX)
+}
+
+/// A composed and durably `Proposed` cutover, with the source stage still at
+/// `P` and open.
+pub(crate) struct ProposedOnlineCutover {
+    pub(crate) operation_id: ContractMigrationOperationId,
+    pub(crate) stage: RedbContractMigrationStage,
+    pub(crate) required_projections: Vec<ProjectionId>,
+    pub(crate) attempt: NonZeroU64,
+}
+
+/// Why the driver withdraws a `Proposed` attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CutoverWithdrawalCause {
+    /// An operator paused the migration; the driver pauses it after the
+    /// withdrawal.
+    Pause,
+    /// An operator aborted the migration; the driver aborts it after the
+    /// withdrawal, which discards the stage as abort does.
+    Abort,
+}
+
+impl CutoverWithdrawalCause {
+    const fn reason(self) -> OnlineMigrationWithdrawalReasonV1 {
+        match self {
+            Self::Pause => OnlineMigrationWithdrawalReasonV1::Paused,
+            Self::Abort => OnlineMigrationWithdrawalReasonV1::Aborted,
+        }
+    }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Pause => 1,
+            Self::Abort => 2,
+        }
+    }
+
+    /// Whether the driver proposes again after this withdrawal: an
+    /// operator's pause or abort ends the attempts.
+    pub(crate) const fn retries(self) -> bool {
+        match self {
+            Self::Pause | Self::Abort => false,
+        }
+    }
+}
+
+/// The operator's request to withdraw the attempt in flight, read by the
+/// driver under the online receipt lock immediately before it activates.
+#[derive(Debug)]
+pub(crate) struct CutoverProposalSignal {
+    operation_id: ContractMigrationOperationId,
+    requested: Mutex<Option<CutoverWithdrawalCause>>,
+}
+
+impl CutoverProposalSignal {
+    pub(crate) fn new(operation_id: ContractMigrationOperationId) -> Arc<Self> {
+        Arc::new(Self {
+            operation_id,
+            requested: Mutex::new(None),
+        })
+    }
+
+    pub(crate) const fn operation_id(&self) -> ContractMigrationOperationId {
+        self.operation_id
+    }
+
+    /// Requests a withdrawal. Abort outranks pause, and nothing takes a
+    /// request back once made.
+    pub(crate) fn request(&self, cause: CutoverWithdrawalCause) {
+        let mut slot = self
+            .requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none_or(|current| current.rank() < cause.rank()) {
+            *slot = Some(cause);
+        }
+    }
+
+    pub(crate) fn requested(&self) -> Option<CutoverWithdrawalCause> {
+        *self
+            .requested
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What the driver did with a `Proposed` attempt once it was held.
+pub(crate) enum ActivationDecision {
+    /// The receipt is durably `Activating` and `C` is committed on the stage.
+    Activated,
+    /// An operator asked for a withdrawal before activation.
+    Withdraw(CutoverWithdrawalCause),
+}
+
+/// Activates a held attempt and commits `C` on the stage (`ADR-0380`
+/// decision 10), unless an operator's withdrawal request came first. The
+/// choice and the durable `Activating` phase are made under the online
+/// receipt lock, the lock pause and abort take to read the phase, so an
+/// operator either sees `Proposed` and has its request honoured here, or sees
+/// `Activating` and the swap completes.
+///
+/// The stage is not gracefully closed after `C`. Its clean close commits a
+/// `CleanClose` transaction after `C` on the stage, so a process killed
+/// before the rename restarts with a stage at neither `P` nor `C`, which
+/// `online_source_stage_standing` refuses and start-up cannot resolve. The
+/// successor's start-up activation records its own lifecycle after `C`.
+pub(crate) fn activate_held_cutover(
+    maintenance_storage: &SharedMaintenanceStorage,
+    signal: &CutoverProposalSignal,
+    proposed: ProposedOnlineCutover,
+) -> Result<ActivationDecision, ()> {
+    let ProposedOnlineCutover {
+        operation_id,
+        stage,
+        required_projections,
+        attempt,
+    } = proposed;
+    {
+        let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
+        if let Some(cause) = signal.requested() {
+            return Ok(ActivationDecision::Withdraw(cause));
+        }
+        let slot = maintenance_storage.read().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        let current = maintenance
+            .read_online_contract_migration_receipt(operation_id)
+            .map_err(|_| ())?
+            .ok_or(())?;
+        if current.current_phase() != OnlineMigrationPhaseV1::Proposed
+            || current.proposal_attempt() != Some(attempt)
+        {
+            return Err(());
+        }
+        let _ = RedbOnlineMigrationController::activate_cutover(maintenance, operation_id)
+            .map_err(|_| ())?;
+    }
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::ActivatingDurable,
+        None,
+    );
+    {
+        let slot = maintenance_storage.read().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        let _ = RedbOnlineMigrationController::commit_activated_cutover(
+            maintenance,
+            &stage,
+            operation_id,
+            &required_projections,
+        )
+        .map_err(|_| ())?;
+    }
+    stage.persist_locator_snapshot().map_err(|_| ())?;
+    drop(stage);
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::CutoverCommittedBeforeRename,
+        None,
+    );
+    Ok(ActivationDecision::Activated)
+}
+
+/// Renames the stage holding `C` over the database while the receipt is
+/// `Activating`; the predecessor is closed.
+pub(crate) fn publish_activated_cutover(
+    maintenance_storage: &SharedMaintenanceStorage,
+    operation_id: ContractMigrationOperationId,
+) -> Result<(), ()> {
+    let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
+    let slot = maintenance_storage.read().map_err(|_| ())?;
+    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+    let receipt = maintenance
+        .read_online_contract_migration_receipt(operation_id)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    if receipt.current_phase() != OnlineMigrationPhaseV1::Activating {
+        return Err(());
+    }
+    maintenance
+        .publish_online_contract_migration_stage(operation_id)
+        .map_err(|_| ())?;
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::RenamedBeforeSuccessorOpen,
+        None,
+    );
+    Ok(())
+}
+
+/// On the opened successor: commits the attempt's audit intents and then
+/// marks the receipt `Complete` (`ADR-0380` decisions 6 and 10).
+pub(crate) fn complete_on_successor(
+    maintenance_storage: &SharedMaintenanceStorage,
+    successor_ports: &RedbSharedPorts,
+    operation_id: ContractMigrationOperationId,
+) -> Result<(), ()> {
+    let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
+    let slot = maintenance_storage.read().map_err(|_| ())?;
+    let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+    let _ = RedbOnlineMigrationController::commit_proposal_audit_intents_on_store(
+        maintenance,
+        successor_ports,
+        operation_id,
+    )
+    .map_err(|_| ())?;
+    let _ = RedbOnlineMigrationController::complete_activated_cutover(
+        maintenance,
+        successor_ports,
+        operation_id,
+    )
+    .map_err(|_| ())?;
+    Ok(())
+}
+
+/// Withdraws a `Proposed` attempt on the still-open predecessor (`ADR-0380`
+/// decision 12): the withdrawal row commits first, then the receipt leaves
+/// `Proposed` (and is paused or aborted when an operator asked), then the
+/// attempt's audit intents commit. The stage is kept unless the cause is an
+/// abort. Returns the receipt's phase afterwards.
+pub(crate) fn withdraw_proposed_cutover(
+    maintenance_storage: &SharedMaintenanceStorage,
+    predecessor_ports: &RedbSharedPorts,
+    operation_id: ContractMigrationOperationId,
+    cause: CutoverWithdrawalCause,
+) -> Result<OnlineMigrationPhaseV1, ()> {
+    let phase = {
+        let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
+        let slot = maintenance_storage.read().map_err(|_| ())?;
+        let maintenance = slot.ordinary_ref().map_err(|_| ())?;
+        let _ = RedbOnlineMigrationController::withdraw_cutover(
+            maintenance,
+            predecessor_ports,
+            operation_id,
+            cause.reason(),
+        )
+        .map_err(|_| ())?;
+        let after = match cause {
+            CutoverWithdrawalCause::Pause => {
+                RedbOnlineMigrationController::pause(maintenance, operation_id).map_err(|_| ())?
+            }
+            CutoverWithdrawalCause::Abort => {
+                RedbOnlineMigrationController::abort(maintenance, predecessor_ports, operation_id)
+                    .map_err(|_| ())?
+            }
+        };
+        let _ = RedbOnlineMigrationController::commit_proposal_audit_intents_on_store(
+            maintenance,
+            predecessor_ports,
+            operation_id,
+        )
+        .map_err(|_| ())?;
+        after.current_phase()
+    };
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::WithdrawalCommitted,
+        None,
+    );
+    Ok(phase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_retry_delay_doubles_from_one_second_to_sixty() {
+        let delays: Vec<u64> = (1..=9).map(|n| proposal_retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(proposal_retry_delay(0), PROPOSAL_RETRY_INITIAL);
+        assert_eq!(proposal_retry_delay(u32::MAX), PROPOSAL_RETRY_MAX);
+    }
+
+    #[test]
+    fn abort_outranks_pause_and_no_request_is_taken_back() {
+        let signal = CutoverProposalSignal::new(
+            ContractMigrationOperationId::from_unix_milliseconds_and_random(
+                1_785_000_000_000,
+                [7; 10],
+            )
+            .unwrap(),
+        );
+        assert_eq!(signal.requested(), None);
+        signal.request(CutoverWithdrawalCause::Pause);
+        assert_eq!(signal.requested(), Some(CutoverWithdrawalCause::Pause));
+        signal.request(CutoverWithdrawalCause::Abort);
+        signal.request(CutoverWithdrawalCause::Pause);
+        assert_eq!(signal.requested(), Some(CutoverWithdrawalCause::Abort));
+    }
+}
