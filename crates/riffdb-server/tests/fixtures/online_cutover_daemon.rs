@@ -126,6 +126,7 @@ fn main() -> std::process::ExitCode {
                 | Point::CutoverCommittedBeforeRename
                 | Point::RenamedBeforeSuccessorOpen
                 | Point::WithdrawalRequested
+                | Point::WithdrawalBeforeIntents
                 | Point::WithdrawalCommitted => {
                     let name = format!("{point:?}");
                     let occurrence = {

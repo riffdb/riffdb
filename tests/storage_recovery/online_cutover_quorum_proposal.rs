@@ -455,7 +455,8 @@ impl QuorumProposal {
         while self.follower.tail() != point {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the follower never reached P"
+                "the follower never reached P: tail {:?}, P {point:?}",
+                self.follower.tail()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -768,6 +769,58 @@ impl QuorumProposal {
             );
         }
     }
+}
+
+// A primary killed after its withdrawal committed and before the attempt's
+// written-ahead intents did restarts with the receipt catching up and the
+// intents still in the sidecar: start-up commits them once each, so the next
+// proposal is not refused over them (`ADR-0380` decisions 6 and 12).
+// req: CQA-005, CQA-006, CQA-008
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_killed_between_its_withdrawal_and_the_intents_commits_them_at_restart() {
+    let mut cluster = QuorumProposal::start(
+        "quorum-audit-withdrawn",
+        0xc1,
+        &["ProposalDurable@1", "WithdrawalBeforeIntents"],
+    )
+    .await;
+    let ready = Reports {
+        stage_ready: Some(cluster.operation_id),
+        ..Reports::default()
+    };
+    let readiness = cluster.follower.open(ready.clone());
+    cluster.take_edge("ProposalDurable").await;
+    let reopened = cluster.follower.open(ready);
+    let intents = cluster.wait_for_written_ahead_open().await;
+    // Unprepared, the attempt is withdrawn at its deadline.
+    cluster.release("ProposalDurable@1");
+    cluster.take_edge("WithdrawalBeforeIntents").await;
+    drop(readiness);
+    drop(reopened);
+    let _ = cluster
+        .primary
+        .kill(RPC_TIMEOUT)
+        .expect("kill between the withdrawal and the intents");
+    let receipt = cluster.receipt();
+    assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::CatchingUp);
+    assert_eq!(
+        receipt.last_withdrawal(),
+        Some(OnlineMigrationWithdrawalReasonV1::Deadline)
+    );
+    let intents_at_kill = cluster.intents();
+    assert!(intents_at_kill.len() >= intents.len());
+
+    cluster.restart().await;
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while !cluster.intents().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "start-up never committed the withdrawn attempt's intents"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cluster.stop_and_assert_committed(&intents_at_kill);
 }
 
 // A primary killed while Proposed, with a stream open written ahead into its

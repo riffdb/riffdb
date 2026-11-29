@@ -846,6 +846,25 @@ impl MaintenanceController {
         lease.retain();
         Ok(())
     }
+
+    /// Resumes catch-up for a migration whose proposal start-up withdrew
+    /// after the process was already serving: claims it and asks the driver
+    /// to start its worker, as an accepted online apply does.
+    pub(crate) fn resume_withdrawn_online_migration(
+        &self,
+        database_id: DatabaseId,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<(), ()> {
+        self.claim_resumed_online_migration(database_id, operation_id)?;
+        let (ready, start_ready) = tokio::sync::oneshot::channel();
+        let _ = ready.send(());
+        self.triggers
+            .try_send(MaintenanceTrigger::OnlineContractMigrationApply {
+                operation_id,
+                start_ready,
+            })
+            .map_err(|_| ())
+    }
 }
 
 impl fmt::Debug for MaintenanceController {

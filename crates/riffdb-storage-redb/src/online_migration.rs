@@ -198,6 +198,20 @@ impl RedbOnlineMigrationController {
             OnlineMigrationPhaseV1::Backfilling
             | OnlineMigrationPhaseV1::Paused
             | OnlineMigrationPhaseV1::CatchingUp => {
+                // A withdrawal whose intents did not commit before the
+                // process stopped, or before a refusal, left them in the
+                // sidecar: they commit now, once each by identity. A store
+                // that refuses the write keeps them, and the next proposal
+                // refuses to start over them (`ADR-0380` decision 6).
+                match Self::commit_proposal_audit_intents_on_store(
+                    maintenance,
+                    shared_ports,
+                    operation_id,
+                ) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == StorageErrorKind::Unavailable => {}
+                    Err(error) => return Err(error),
+                }
                 if receipt.current_phase() == OnlineMigrationPhaseV1::Paused
                     && receipt.backup_name().is_none()
                 {

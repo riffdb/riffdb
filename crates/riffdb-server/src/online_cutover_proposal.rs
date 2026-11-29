@@ -376,6 +376,11 @@ pub(crate) fn withdraw_proposed_cutover(
                     .map_err(|_| ())?
             }
         };
+        #[cfg(feature = "test-fixtures")]
+        crate::online_cutover_probe::observe(
+            crate::online_cutover_probe::OnlineCutoverTestPoint::WithdrawalBeforeIntents,
+            None,
+        );
         let _ = RedbOnlineMigrationController::commit_proposal_audit_intents_on_store(
             maintenance,
             predecessor_ports,

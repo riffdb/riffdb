@@ -808,6 +808,86 @@ async fn a_promoted_primary_killed_while_activating_restarts_on_the_successor() 
     cluster.fixture.stop(&mut cluster.primary);
 }
 
+// A promoted primary killed while its cutover is `Proposed` restarts through
+// the promoted start-up path, whose restored-source open builds its locator
+// index in the background. Start-up must still withdraw the attempt (reason
+// `restart`) without exiting, propose again and complete on the successor
+// (`ADR-0380` decisions 12 and 16).
+// req: CQA-005, CQA-008, MIG-023, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_primary_killed_while_proposed_withdraws_and_completes_after_restart() {
+    let mut cluster =
+        MidBackfillCluster::start_with("promoted-proposed-kill", None, "", false).await;
+    let fence_operation = cluster.fence_primary().await;
+    cluster
+        .promote_follower(&fence_operation, false)
+        .await
+        .expect("promote the caught-up follower");
+    cluster.fixture.stop(&mut cluster.follower);
+    let barrier_dir = cluster
+        .fixture
+        .root
+        .path()
+        .join("promoted-proposal-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+    cluster.follower = cluster.fixture.start_backfill_held_follower_with(
+        &cluster.hold_dir,
+        &[
+            ("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR", barrier_dir.as_os_str()),
+            (
+                "RIFFDB_CUTOVER_PARK_AT",
+                std::ffi::OsStr::new("ProposalDurable"),
+            ),
+        ],
+    );
+    let mut promoted = cluster.fixture.client("follower").await;
+    let accepted = promoted
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("online migration accepted on the promoted primary");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&barrier_dir, "reached.ProposalDurable").await;
+    drop(promoted);
+    let _ = cluster
+        .follower
+        .kill(RPC_TIMEOUT)
+        .expect("kill the promoted primary while proposed");
+
+    cluster.follower = cluster
+        .fixture
+        .start_backfill_held_follower(&cluster.hold_dir);
+    assert_eq!(
+        cluster.terminal_online_phase_on("follower").await,
+        v1::OnlineContractMigrationPhase::Complete as i32,
+        "the restarted promoted primary withdraws, proposes again and completes"
+    );
+    let operation = cluster
+        .operation_on("follower")
+        .await
+        .expect("status")
+        .expect("the operation is retained");
+    assert!(operation.proposal_attempts >= 2, "{operation:?}");
+    assert_eq!(
+        operation.last_withdrawal,
+        v1::OnlineContractMigrationWithdrawal::Restart as i32
+    );
+    let mut restarted = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut restarted, &cluster.app).await,
+        2
+    );
+    exec_save_row(&mut restarted, &cluster.app, Some(2), 7_006, 52).await;
+    drop(restarted);
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.fixture.stop(&mut cluster.primary);
+}
+
 // An unretired promotion is reconciled by opening the store it promoted, and
 // a primary that proposed a cutover retired its promotion before it served
 // (`ADR-0379`). An `Activating` receipt beside an unretired promotion is

@@ -1,5 +1,9 @@
-//! Start-up completion of an `Activating` contract cutover (`ADR-0380`
-//! decisions 10 and 16).
+//! Start-up completion of an `Activating` contract cutover, and start-up
+//! withdrawal of a `Proposed` one (`ADR-0380` decisions 10, 12 and 16).
+//!
+//! A `Proposed` receipt is withdrawn the same way: a restored-source open
+//! refuses the withdrawal until its locator index is built, so the reconcile
+//! is retried until the receipt leaves `Proposed`.
 //!
 //! Start-up has already renamed the stage over the predecessor and opened the
 //! successor, but the successor could not complete the receipt yet: its
@@ -102,8 +106,11 @@ pub(crate) fn classify_reconcile(
 ) -> ActivatingCompletionAttempt {
     match reconciled {
         Ok(Ok(Some(receipt)))
-            if receipt.current_phase()
-                == riffdb_storage_api::OnlineMigrationPhaseV1::Activating =>
+            if matches!(
+                receipt.current_phase(),
+                riffdb_storage_api::OnlineMigrationPhaseV1::Activating
+                    | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
+            ) =>
         {
             ActivatingCompletionAttempt::Pending
         }

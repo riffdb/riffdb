@@ -328,14 +328,63 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
                 )),
             })
         }
+        riffdb_storage_api::OnlineMigrationPhaseV1::Proposed => {
+            // The withdrawal was refused (a restored-source open still
+            // building its locator index): it is retried off the start-up
+            // path, and catch-up resumes once it commits (`ADR-0380`
+            // decisions 12 and 16).
+            Ok(ReconciledOnlineMigration {
+                worker: None,
+                activating_completion: Some(spawn_proposed_withdrawal(
+                    maintenance.clone(),
+                    shared_ports,
+                    build,
+                )),
+            })
+        }
         riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
-        | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
         | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
         | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
         | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => {
             Ok(ReconciledOnlineMigration::default())
         }
     }
+}
+
+/// Spawns the start-up withdrawal of a `Proposed` receipt that start-up
+/// could not withdraw yet. It retries the reconcile under the completion
+/// backoff until the receipt leaves `Proposed`; a withdrawn receipt resumes
+/// catch-up through the driver, and the caller cancels the task at shutdown.
+pub(crate) fn spawn_proposed_withdrawal(
+    maintenance: MaintenanceController,
+    shared_ports: riffdb_storage_redb::RedbSharedPorts,
+    build: riffdb_storage_api::BackupBuildMetadataV1,
+) -> crate::activating_completion::ActivatingCompletionTask {
+    crate::activating_completion::ActivatingCompletionTask::spawn(move || {
+        let maintenance = maintenance.clone();
+        let ports = shared_ports.clone();
+        let build = build.clone();
+        async move {
+            let reconcile = maintenance.clone();
+            let reconciled = tokio::task::spawn_blocking(move || {
+                reconcile.reconcile_online_migration_after_reopen(&ports, &build)
+            })
+            .await;
+            if let Ok(Ok(Some(receipt))) = &reconciled
+                && matches!(
+                    receipt.current_phase(),
+                    riffdb_storage_api::OnlineMigrationPhaseV1::Backfilling
+                        | riffdb_storage_api::OnlineMigrationPhaseV1::CatchingUp
+                )
+            {
+                let _ = maintenance.resume_withdrawn_online_migration(
+                    receipt.database_id(),
+                    receipt.operation_id(),
+                );
+            }
+            crate::activating_completion::classify_reconcile(reconciled)
+        }
+    })
 }
 
 /// What the start-up reconcile left running: the catch-up worker, or the

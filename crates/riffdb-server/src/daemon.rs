@@ -2357,8 +2357,14 @@ async fn run_multi_database_server(
                             build,
                         ));
                     }
+                    riffdb_storage_api::OnlineMigrationPhaseV1::Proposed => {
+                        activating_completions.push(online_migration::spawn_proposed_withdrawal(
+                            maintenance.clone(),
+                            shared_ports,
+                            build,
+                        ));
+                    }
                     riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
-                    | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
                     | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
                     | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
                     | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => {}

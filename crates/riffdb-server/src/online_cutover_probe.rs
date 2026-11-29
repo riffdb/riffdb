@@ -36,6 +36,9 @@ pub enum OnlineCutoverTestPoint {
     /// to withdraw. No gate.
     WithdrawalRequested,
     /// After the withdrawal committed and the receipt left `Proposed`,
+    /// before the attempt's written-ahead audit intents commit. No gate.
+    WithdrawalBeforeIntents,
+    /// After the withdrawal committed and the receipt left `Proposed`,
     /// before the gate releases. No gate.
     WithdrawalCommitted,
     /// Immediately after `CuttingOver` defers back to `CatchingUp` when hold budget is exceeded.
