@@ -12,7 +12,7 @@ use super::manifest::Manifest;
 use super::topology::{MachineRole, Topology};
 use super::{Finding, FindingCode, SCHEDULE_SCHEMA, is_identifier, is_sha256_hex};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The most actions a schedule may hold.
 pub const MAX_ACTIONS: usize = 20_000;
@@ -109,6 +109,22 @@ impl Action {
         }
     }
 
+    /// Whether the action injects a fault: its history carries a `fault`
+    /// record named by the action's identifier.
+    #[must_use]
+    pub const fn injects(&self) -> bool {
+        matches!(
+            self,
+            Self::Sever { .. }
+                | Self::Delay { .. }
+                | Self::Partition { .. }
+                | Self::StorageStall { .. }
+                | Self::ClockStep { .. }
+                | Self::Kill { .. }
+                | Self::Stop { .. }
+        )
+    }
+
     /// The slot the action targets, if one.
     #[must_use]
     pub fn slot(&self) -> Option<&str> {
@@ -146,6 +162,9 @@ pub struct ScheduledAction {
     pub at_second: u32,
     /// The catalog scenario it serves, if any.
     pub scenario: Option<String>,
+    /// Which run of its scenario it belongs to, from 1; present exactly
+    /// when `scenario` is (ADR-0385 decision 11 counts runs, not actions).
+    pub run: Option<u32>,
     /// What it does.
     pub action: Action,
 }
@@ -195,6 +214,25 @@ impl Schedule {
         if self.actions.len() > MAX_ACTIONS {
             drift(format!("the schedule holds {} actions", self.actions.len()));
         }
+        // Each scheduled scenario runs 1..=n, contiguously, and a campaign
+        // runs every scenario at least twice unless the catalog marks it
+        // once-only (ADR-0385 decision 11).
+        let mut runs: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+        for scheduled in &self.actions {
+            if let (Some(scenario), Some(run)) = (&scheduled.scenario, scheduled.run) {
+                runs.entry(scenario.as_str()).or_default().insert(run);
+            }
+        }
+        for (scenario, numbers) in &runs {
+            let n = u32::try_from(numbers.len()).unwrap_or(u32::MAX);
+            let contiguous = numbers.iter().copied().eq(1..=n);
+            let required = required_runs(manifest, catalog, scenario);
+            if !contiguous || n < required {
+                drift(format!(
+                    "scenario {scenario:.16} is scheduled for {n} runs, not 1 to {required} or more"
+                ));
+            }
+        }
         let order = |phase: Phase| manifest.phases.iter().position(|p| p.phase == phase);
         let mut ids = BTreeSet::new();
         let mut previous: Option<(usize, u32)> = None;
@@ -221,6 +259,11 @@ impl Schedule {
             {
                 drift(format!(
                     "action {id:.64} serves a scenario the catalog lacks"
+                ));
+            }
+            if scheduled.scenario.is_some() != scheduled.run.is_some_and(|r| r > 0) {
+                drift(format!(
+                    "action {id:.64} names a scenario without a run, or a run without a scenario"
                 ));
             }
             let links = scheduled.action.links();
@@ -266,5 +309,17 @@ impl Schedule {
             }
         }
         out
+    }
+}
+
+/// The runs `scenario` needs: two in a campaign unless the catalog marks it
+/// once-only, otherwise one.
+#[must_use]
+pub fn required_runs(manifest: &Manifest, catalog: &Catalog, scenario: &str) -> u32 {
+    let once = catalog.scenario(scenario).is_none_or(|s| s.once_only);
+    if manifest.kind == super::manifest::AttemptKind::Campaign && !once {
+        2
+    } else {
+        1
     }
 }

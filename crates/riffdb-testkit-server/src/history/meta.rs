@@ -208,6 +208,19 @@ impl Meta {
                 break;
             }
         }
+        // A complete history closes every fault window with an observed
+        // recovery. One that never closes fails the history, and its window
+        // shrinks to the injection, so it excuses nothing after it.
+        for fault in &mut meta.faults {
+            if fault.recovered_ns.is_none() {
+                violations.push(Violation::new(
+                    ViolationClass::MalformedHistory,
+                    format!("fault {} has no recovered witness", fault.id),
+                    &[fault.at],
+                ));
+                fault.recovered_ns = Some(fault.injected_ns);
+            }
+        }
         Ok(meta)
     }
 

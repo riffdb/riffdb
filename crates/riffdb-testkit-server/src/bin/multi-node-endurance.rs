@@ -7,24 +7,26 @@
 //! multi-node-endurance self-test --work <dir>
 //! multi-node-endurance check-committed <file>...
 //! multi-node-endurance check-evidence <file>...
-//! multi-node-endurance validate --attempt <dir> --ledger <file> --work-packages <file>
+//! multi-node-endurance validate --attempt <dir> --ledger <file> --repository <dir>
 //! multi-node-endurance bind-provider --topology <cloud.json> --export <raw.json> --out <summary.json>
 //! multi-node-endurance plan --topology <cloud.json> --schedule <schedule.json>
 //! multi-node-endurance exit-gate --repository <dir> --binaries <dir> --fixtures <dir>
-//!     --work <dir> --revision <40-hex> --cargo-lock <file> [--dirty]
+//!     --work <dir> --cargo-lock <file>
 //! ```
 //!
-//! Output names findings by code and slot only. `plan` is a dry run: it
-//! prints the remote steps of a cloud attempt and runs nothing.
+//! Output names findings by code and slot only. `plan` is plan-only: it
+//! prints the remote steps of a cloud attempt, and no executor for them
+//! exists. `exit-gate` takes its revision from the clean repository and
+//! refuses a daemon built from another; `validate` reads the closed packages
+//! from the repository at the receipt's revision.
 
-use riffdb_testkit_server::endurance::attempt::validate_directory;
-use riffdb_testkit_server::endurance::catalog::closed_packages;
+use riffdb_testkit_server::endurance::attempt::{clean_revision, validate_directory};
 use riffdb_testkit_server::endurance::fault::cloud_plan;
 use riffdb_testkit_server::endurance::gate::{GateConfig, run};
 use riffdb_testkit_server::endurance::provider::bind_gce_export;
 use riffdb_testkit_server::endurance::receipt::Source;
 use riffdb_testkit_server::endurance::schedule::Schedule;
-use riffdb_testkit_server::endurance::topology::{Topology, check_committed};
+use riffdb_testkit_server::endurance::topology::{Topology, check_committed, read_committed};
 use riffdb_testkit_server::endurance::validate::Verdict;
 use riffdb_testkit_server::endurance::{
     canonical_bytes, disclosure, load, read_bounded, selftest, sha256_hex, write_durably,
@@ -47,10 +49,6 @@ fn options(args: &[String]) -> Option<(BTreeMap<String, String>, Vec<String>)> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if let Some(name) = arg.strip_prefix("--") {
-            if name == "dirty" {
-                named.insert(name.to_owned(), String::new());
-                continue;
-            }
             named.insert(name.to_owned(), iter.next()?.clone());
         } else {
             rest.push(arg.clone());
@@ -107,11 +105,15 @@ fn self_test(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
 fn check_committed_files(files: &[String]) -> Result<ExitCode, String> {
     let mut failed = 0;
     for file in files {
-        let path = PathBuf::from(file);
-        let Ok(bytes) = read_bounded(&path) else {
-            continue;
+        // An unreadable, oversized, or linked file fails: it cannot be
+        // shown not to be a topology.
+        let findings = match read_committed(&PathBuf::from(file)) {
+            Ok(bytes) => check_committed(file, &bytes),
+            Err(e) => vec![riffdb_testkit_server::endurance::Finding::new(
+                riffdb_testkit_server::endurance::FindingCode::Malformed,
+                format!("the file cannot be checked: {e}"),
+            )],
         };
-        let findings = check_committed(file, &bytes);
         for finding in &findings {
             println!("{file}: {:?}: {}", finding.code, finding.detail);
         }
@@ -168,9 +170,8 @@ fn check_evidence_files(files: &[String]) -> Result<ExitCode, String> {
 fn validate(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     let attempt = path(named, "attempt")?;
     let ledger = path(named, "ledger")?;
-    let packages =
-        std::fs::read_to_string(path(named, "work-packages")?).map_err(|e| e.to_string())?;
-    let verdict = validate_directory(&attempt, &ledger, &closed_packages(&packages))
+    // Closed packages come from the repository at the receipt's revision.
+    let verdict = validate_directory(&attempt, &ledger, &path(named, "repository")?)
         .map_err(|e| e.to_string())?;
     print_verdict(&verdict);
     Ok(if verdict.class.is_some() {
@@ -218,17 +219,18 @@ fn plan(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
 
 fn exit_gate(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     let lock = read_bounded(&path(named, "cargo-lock")?).map_err(|e| e.to_string())?;
+    let repository = path(named, "repository")?;
+    // The revision is the clean tree's; the gate refuses a daemon built
+    // from any other.
+    let revision = clean_revision(&repository).map_err(|e| e.to_string())?;
     let config = GateConfig {
-        repository: path(named, "repository")?,
+        repository,
         binaries: path(named, "binaries")?,
         fixtures: path(named, "fixtures")?,
         work: path(named, "work")?,
         source: Source {
-            revision: named
-                .get("revision")
-                .cloned()
-                .ok_or("--revision is required")?,
-            clean: !named.contains_key("dirty"),
+            revision,
+            clean: true,
             cargo_lock_sha256: sha256_hex(&lock),
         },
     };

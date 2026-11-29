@@ -63,11 +63,34 @@ pub struct Entry {
     pub candidate_sha256: String,
     /// When it was registered, Unix milliseconds.
     pub registered_ms: u64,
+    /// The documents frozen at registration; the attempt is sealed and
+    /// validated against these and no others.
+    pub frozen: Frozen,
     /// The maintainer's approval of a repeat past the limit, quoting where
     /// and when it was given.
     pub maintainer_approval: Option<String>,
     /// Its validated outcome, once known.
     pub outcome: Option<LedgerOutcome>,
+}
+
+/// The digests of the documents an attempt froze at registration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frozen {
+    /// The manifest.
+    pub manifest_sha256: String,
+    /// The catalog.
+    pub catalog_sha256: String,
+    /// The schedule.
+    pub schedule_sha256: String,
+}
+
+impl Frozen {
+    fn well_formed(&self) -> bool {
+        is_sha256_hex(&self.manifest_sha256)
+            && is_sha256_hex(&self.catalog_sha256)
+            && is_sha256_hex(&self.schedule_sha256)
+    }
 }
 
 /// The ledger.
@@ -119,11 +142,15 @@ impl Ledger {
         path: &Path,
         kind: AttemptKind,
         candidate_sha256: &str,
+        frozen: Frozen,
         registered_ms: u64,
         maintainer_approval: Option<String>,
     ) -> io::Result<Entry> {
         let mut ledger = Self::load_or_empty(path)?;
-        if ledger.entries.len() >= MAX_ENTRIES || !is_sha256_hex(candidate_sha256) {
+        if ledger.entries.len() >= MAX_ENTRIES
+            || !is_sha256_hex(candidate_sha256)
+            || !frozen.well_formed()
+        {
             return Err(invalid(
                 "the ledger is full or the candidate digest is malformed",
             ));
@@ -135,6 +162,7 @@ impl Ledger {
             kind,
             candidate_sha256: candidate_sha256.into(),
             registered_ms,
+            frozen,
             maintainer_approval,
             outcome: None,
         };
@@ -184,6 +212,7 @@ impl Ledger {
         for (index, entry) in self.entries.iter().enumerate() {
             if usize::try_from(entry.attempt).ok() != Some(index + 1)
                 || !is_sha256_hex(&entry.candidate_sha256)
+                || !entry.frozen.well_formed()
                 || entry
                     .maintainer_approval
                     .as_ref()

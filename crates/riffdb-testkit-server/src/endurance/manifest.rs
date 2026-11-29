@@ -182,7 +182,13 @@ pub struct Manifest {
     pub catalog_sha256: String,
     /// The history checker's identity.
     pub checker: String,
+    /// The final checkpoint's bound, seconds: every node reaches the
+    /// checkpoint token within it.
+    pub checkpoint_bound_seconds: u32,
 }
+
+/// The longest final-checkpoint bound a manifest may declare.
+pub const MAX_CHECKPOINT_BOUND_SECONDS: u32 = 3600;
 
 /// The calibration ceiling: 5 machine-hours plus 1 for the base image
 /// (ADR-0386 decision 5).
@@ -264,6 +270,14 @@ impl Manifest {
             bad(
                 FindingCode::DigestMismatch,
                 "the topology shape digest differs from the manifest's".into(),
+            );
+        }
+        if self.checkpoint_bound_seconds == 0
+            || self.checkpoint_bound_seconds > MAX_CHECKPOINT_BOUND_SECONDS
+        {
+            bad(
+                FindingCode::Malformed,
+                "the final-checkpoint bound is outside its range".into(),
             );
         }
         if self.checker != crate::history::CHECKER {

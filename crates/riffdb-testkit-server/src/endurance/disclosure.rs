@@ -103,6 +103,10 @@ pub fn classify_text(text: &str) -> Option<DisclosureClass> {
             return Some(C::RawLog);
         }
     }
+    if has_iso_timestamp(text) && text.trim().contains(' ') {
+        // A timestamped line with anything after its time is a log line.
+        return Some(C::RawLog);
+    }
     if text.contains("-----BEGIN") || text.contains("PRIVATE KEY") || text.contains("Bearer ") {
         return Some(C::Credential);
     }
@@ -154,8 +158,14 @@ fn classify_token(token: &str) -> Option<DisclosureClass> {
     if token.eq_ignore_ascii_case("localhost") || is_hostname(token) {
         return Some(C::Hostname);
     }
-    if is_generic_instance_name(token) || is_aws_resource(token) {
+    if is_known_token(token) {
+        return Some(C::Credential);
+    }
+    if is_generic_instance_name(token) || is_aws_resource(token) || is_numeric_resource_id(token) {
         return Some(C::ResourceName);
+    }
+    if is_project_id(token) {
+        return Some(C::ProjectOrAccount);
     }
     if is_zone(token) {
         return Some(C::Zone);
@@ -225,6 +235,93 @@ fn is_generic_instance_name(token: &str) -> bool {
                 .strip_prefix(stem)
                 .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
         })
+}
+
+/// Whether `text` holds an ISO 8601 date-time (`2026-11-28T10:00:00`, or
+/// with a space for the `T`).
+fn has_iso_timestamp(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digit = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let at = |i: usize, c: u8| bytes.get(i) == Some(&c);
+    (0..bytes.len().saturating_sub(18)).any(|i| {
+        (0..4).all(|k| digit(i + k))
+            && at(i + 4, b'-')
+            && digit(i + 5)
+            && digit(i + 6)
+            && at(i + 7, b'-')
+            && digit(i + 8)
+            && digit(i + 9)
+            && (at(i + 10, b'T') || at(i + 10, b' '))
+            && digit(i + 11)
+            && digit(i + 12)
+            && at(i + 13, b':')
+            && digit(i + 14)
+            && digit(i + 15)
+            && at(i + 16, b':')
+            && digit(i + 17)
+            && digit(i + 18)
+    })
+}
+
+/// A token in a provider's documented credential format: GitHub
+/// (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), Slack
+/// (`xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`), AWS access keys
+/// (`AKIA`/`ASIA` and 16 more), and Google API keys (`AIza` and 35 more).
+fn is_known_token(token: &str) -> bool {
+    let tail = |prefix: &str, min: usize| {
+        token.strip_prefix(prefix).is_some_and(|rest| {
+            rest.len() >= min
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+    };
+    ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+        .iter()
+        .any(|p| tail(p, 20))
+        || tail("github_pat_", 20)
+        || ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
+            .iter()
+            .any(|p| tail(p, 10))
+        || ["AKIA", "ASIA"].iter().any(|p| {
+            token.strip_prefix(p).is_some_and(|rest| {
+                rest.len() == 16
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        })
+        || token.strip_prefix("AIza").is_some_and(|rest| {
+            rest.len() == 35
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
+/// A provider's numeric instance or disk identifier: 16 to 20 digits.
+fn is_numeric_resource_id(token: &str) -> bool {
+    (16..=20).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A cloud project identifier as providers generate them: three or more
+/// lowercase hyphen-joined words, the last of four or more digits
+/// (`word-word-123456`).
+fn is_project_id(token: &str) -> bool {
+    let parts = token.split('-').collect::<Vec<_>>();
+    let Some((last, words)) = parts.split_last() else {
+        return false;
+    };
+    parts.len() >= 3
+        && (6..=30).contains(&token.len())
+        && last.len() >= 4
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && words.iter().all(|w| {
+            !w.is_empty()
+                && w.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && words[0].starts_with(|c: char| c.is_ascii_lowercase())
 }
 
 fn is_aws_resource(token: &str) -> bool {

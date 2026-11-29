@@ -9,6 +9,7 @@
       "phase": "profile_a",
       "at_second": 10,
       "scenario": "N1",
+      "run": 1,
       "action": {
         "kind": "sever",
         "link": "a2-a1"
@@ -19,6 +20,7 @@
       "phase": "profile_a",
       "at_second": 20,
       "scenario": "N1",
+      "run": 1,
       "action": {
         "kind": "heal",
         "link": "a2-a1"
@@ -29,6 +31,7 @@
       "phase": "profile_a",
       "at_second": 30,
       "scenario": "K1",
+      "run": 1,
       "action": {
         "kind": "kill",
         "slot": "a3"
@@ -39,6 +42,7 @@
       "phase": "profile_a",
       "at_second": 35,
       "scenario": "K1",
+      "run": 1,
       "action": {
         "kind": "restart",
         "slot": "a3"
@@ -49,6 +53,7 @@
       "phase": "profile_b",
       "at_second": 10,
       "scenario": "N2",
+      "run": 1,
       "action": {
         "kind": "sever",
         "link": "b2-b1"
@@ -59,6 +64,7 @@
       "phase": "profile_b",
       "at_second": 20,
       "scenario": "N2",
+      "run": 1,
       "action": {
         "kind": "heal",
         "link": "b2-b1"
@@ -69,6 +75,7 @@
       "phase": "profile_b",
       "at_second": 30,
       "scenario": "K2",
+      "run": 1,
       "action": {
         "kind": "kill",
         "slot": "b1"
@@ -79,6 +86,7 @@
       "phase": "profile_b",
       "at_second": 35,
       "scenario": "K2",
+      "run": 1,
       "action": {
         "kind": "restart",
         "slot": "b1"

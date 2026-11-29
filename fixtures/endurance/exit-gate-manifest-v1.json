@@ -70,5 +70,6 @@
   ],
   "ceiling_machine_minutes": 240,
   "catalog_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-  "checker": "riffdb-history-oracle/v2"
+  "checker": "riffdb-history-oracle/v2",
+  "checkpoint_bound_seconds": 60
 }

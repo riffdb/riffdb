@@ -134,7 +134,10 @@ impl ProviderSummary {
 /// # Errors
 ///
 /// Returns findings if the export is malformed, a topology machine has no
-/// creation record or shape, or a machine type is unknown.
+/// creation record or shape, a machine type is unknown, an insert or delete
+/// did not complete or carries an error, creation and deletion records do
+/// not pair, or the export holds a run-named instance (`test<N>`) the
+/// topology does not name. A recreated machine is one record per lifetime.
 pub fn bind_gce_export(raw: &[u8], topology: &Topology) -> Result<ProviderSummary, Vec<Finding>> {
     let malformed = |detail: &str| vec![Finding::new(FindingCode::Malformed, detail)];
     if raw.len() as u64 > super::MAX_DOCUMENT_BYTES {
@@ -155,37 +158,49 @@ pub fn bind_gce_export(raw: &[u8], topology: &Topology) -> Result<ProviderSummar
         .iter()
         .filter_map(|m| m.cloud.as_ref().map(|c| (c.resource.as_str(), m)))
         .collect();
-    let mut created: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut deleted: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut findings = Vec::new();
+    // Every insert and delete of a run machine, in time order, paired into
+    // lifetimes: a recreated machine is a second lifetime.
+    let mut events: BTreeMap<&str, Vec<(u64, bool)>> = BTreeMap::new();
     for operation in operations {
         let kind = operation.get("operationType").and_then(Value::as_str);
-        let status = operation.get("status").and_then(Value::as_str);
-        let target = operation
+        let Some(target) = operation
             .get("targetLink")
             .and_then(Value::as_str)
-            .and_then(|link| link.rsplit_once("/instances/").map(|(_, name)| name));
-        let (Some(kind), Some("DONE"), Some(target)) = (kind, status, target) else {
+            .and_then(|link| link.rsplit_once("/instances/").map(|(_, name)| name))
+        else {
             continue;
         };
-        let Some(machine) = by_resource.get(target) else {
+        let (Some(kind @ ("insert" | "delete")), Some(machine)) = (kind, by_resource.get(target))
+        else {
+            if matches!(kind, Some("insert" | "delete")) && is_run_resource(target) {
+                findings.push(Finding::new(
+                    FindingCode::Malformed,
+                    "the provider export holds an instance of the run the topology does not name",
+                ));
+            }
             continue;
         };
+        let status = operation.get("status").and_then(Value::as_str);
+        if status != Some("DONE") || operation.get("error").is_some_and(|e| !e.is_null()) {
+            findings.push(Finding::new(
+                FindingCode::Malformed,
+                format!(
+                    "a provider {kind} of machine {:.64} did not complete without error",
+                    machine.machine
+                ),
+            ));
+            continue;
+        }
         let time = operation
             .get("endTime")
             .and_then(Value::as_str)
             .and_then(parse_rfc3339_ms)
             .ok_or_else(|| malformed("a provider operation has no parseable end time"))?;
-        match kind {
-            "insert" => {
-                let at = created.entry(machine.machine.as_str()).or_insert(time);
-                *at = (*at).min(time);
-            }
-            "delete" => {
-                let at = deleted.entry(machine.machine.as_str()).or_insert(time);
-                *at = (*at).max(time);
-            }
-            _ => {}
-        }
+        events
+            .entry(machine.machine.as_str())
+            .or_default()
+            .push((time, kind == "insert"));
     }
     let mut shapes: BTreeMap<&str, (Shape, Provisioning)> = BTreeMap::new();
     for instance in instances {
@@ -193,6 +208,12 @@ pub fn bind_gce_export(raw: &[u8], topology: &Topology) -> Result<ProviderSummar
             continue;
         };
         let Some(machine) = by_resource.get(name) else {
+            if is_run_resource(name) {
+                findings.push(Finding::new(
+                    FindingCode::Malformed,
+                    "the provider export describes an instance of the run the topology does not name",
+                ));
+            }
             continue;
         };
         let shape = instance
@@ -218,26 +239,57 @@ pub fn bind_gce_export(raw: &[u8], topology: &Topology) -> Result<ProviderSummar
         shapes.insert(machine.machine.as_str(), (shape, provisioning));
     }
     let mut machines = Vec::new();
-    let mut missing = Vec::new();
     for machine in &topology.machines {
         let id = machine.machine.as_str();
-        match (created.get(id), shapes.get(id)) {
-            (Some(created_ms), Some((shape, provisioning))) => machines.push(ProviderMachine {
+        let (Some(list), Some((shape, provisioning))) = (events.get_mut(id), shapes.get(id)) else {
+            findings.push(Finding::new(
+                FindingCode::Malformed,
+                format!("machine {id:.64} has no creation record or shape in the provider export"),
+            ));
+            continue;
+        };
+        list.sort_unstable();
+        let mut open: Option<u64> = None;
+        for &(time, insert) in list.iter() {
+            match (insert, open) {
+                (true, None) => open = Some(time),
+                (false, Some(created_ms)) => {
+                    machines.push(ProviderMachine {
+                        machine: id.into(),
+                        role: machine.role,
+                        shape: shape.clone(),
+                        provisioning: *provisioning,
+                        created_ms,
+                        deleted_ms: Some(time),
+                    });
+                    open = None;
+                }
+                (true, Some(_)) | (false, None) => findings.push(Finding::new(
+                    FindingCode::Malformed,
+                    format!("machine {id:.64} has unpaired provider creation and deletion records"),
+                )),
+            }
+        }
+        if let Some(created_ms) = open {
+            machines.push(ProviderMachine {
                 machine: id.into(),
                 role: machine.role,
                 shape: shape.clone(),
                 provisioning: *provisioning,
-                created_ms: *created_ms,
-                deleted_ms: deleted.get(id).copied(),
-            }),
-            _ => missing.push(Finding::new(
+                created_ms,
+                deleted_ms: None,
+            });
+        }
+        if !machines.iter().any(|m| m.machine == id) {
+            findings.push(Finding::new(
                 FindingCode::Malformed,
-                format!("machine {id:.64} has no creation record or shape in the provider export"),
-            )),
+                format!("machine {id:.64} has no creation record in the provider export"),
+            ));
         }
     }
-    if !missing.is_empty() {
-        return Err(missing);
+    if !findings.is_empty() {
+        findings.truncate(64);
+        return Err(findings);
     }
     Ok(ProviderSummary {
         schema: PROVIDER_SCHEMA.into(),
@@ -245,6 +297,14 @@ pub fn bind_gce_export(raw: &[u8], topology: &Topology) -> Result<ProviderSummar
         export_sha256: sha256_hex(raw),
         machines,
     })
+}
+
+/// Whether `name` is shaped like a run resource (`test<N>`, ADR-0386
+/// decision 6's generic names).
+#[must_use]
+pub fn is_run_resource(name: &str) -> bool {
+    name.strip_prefix("test")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A Compute Engine machine type's shape: `<series>-standard-<n>`,

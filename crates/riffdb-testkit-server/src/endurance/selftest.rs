@@ -13,30 +13,31 @@ use super::action::{ActionResult, Outcome, SkipReason, Witness};
 use super::budget::{CAMPAIGN_CEILING_MINUTES, CAMPAIGN_PHASES, MINUTE_MS, Phase};
 use super::catalog::{Catalog, Family, Scenario};
 use super::host::{CpuCounters, HostValidity};
-use super::ledger::{Entry, Ledger, LedgerOutcome};
+use super::ledger::{Entry, Frozen, Ledger, LedgerOutcome};
 use super::manifest::{
     Acknowledgement, AttemptKind, Candidate, CommitProfile, DatabaseBinding, HISTORY_STEPS,
     HistoryPhase, Manifest, ProfilePolicy, TopologyBinding,
 };
 use super::provider::{ProviderKind, ProviderMachine, ProviderSummary, Provisioning};
 use super::receipt::{
-    Bindings, HistoryPhaseRecord, HistorySummary, Measured, PhaseRecord, Receipt, Role, RoleChange,
-    Source, Stop, StopReason,
+    Bindings, HistorySummary, PhaseRecord, Receipt, Role, RoleChange, Source, Stop, StopReason,
 };
 use super::schedule::{Action, Schedule, ScheduledAction};
 use super::topology::{
     Disk, DiskClass, LOAD, Link, LinkPurpose, Machine, MachineRole, ProfileId, Shape, Slot,
     Topology, TopologyKind,
 };
-use super::validate::{Classification, HistoryInput, Inputs, PartialCause, Verdict, validate};
+use super::validate::{
+    Classification, HistoryInput, Inputs, PartialCause, ShakeDownEvidence, Verdict, validate,
+};
 use super::{
     ACTION_RESULT_SCHEMA, CATALOG_SCHEMA, FindingCode, LEDGER_SCHEMA, Loaded, MANIFEST_SCHEMA,
     PROVIDER_SCHEMA, RECEIPT_SCHEMA, SCHEDULE_SCHEMA, TOPOLOGY_SCHEMA, canonical_bytes, parse,
     sha256_hex,
 };
 use crate::history::record::{
-    Checkpoint, CheckpointNode, DatabaseProfile, Language, LogChunk, Profile, Read, ReadPolicy,
-    Record, ResultClass, TailEntry, Write,
+    Checkpoint, CheckpointNode, DatabaseProfile, Fault, FaultClass, Language, LogChunk, Profile,
+    Read, ReadPolicy, Record, Recovered, ResultClass, Step, TailEntry, Write,
 };
 use crate::history::recorder::Recorder;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +50,12 @@ pub const T0: u64 = 1_800_000_000_000;
 /// The history clock's origin, nanoseconds.
 const H0: u64 = 500_000_000_000;
 const MS_NS: u64 = 1_000_000;
+const HOUR_MS: u64 = 3_600_000;
+/// The self-test's final-checkpoint bound, seconds.
+const BOUND_SECONDS: u32 = 60;
+/// The history-phase operations the self-test's manifest demands: its own
+/// scale, small enough to check in every case.
+pub const SELF_TEST_HISTORY_OPERATIONS: u64 = 4;
 
 fn digest(tag: &str) -> String {
     sha256_hex(tag.as_bytes())
@@ -103,6 +110,14 @@ pub struct Bundle {
     /// Whether the receipt claims the case's expected class (otherwise it
     /// keeps its own claim).
     pub claim_expected: bool,
+    /// The digests the ledger froze at registration; `None` freezes the
+    /// bundle's own documents.
+    pub frozen: Option<Frozen>,
+    /// The resolved shake-down receipt.
+    pub shake_down: Option<ShakeDownEvidence>,
+    /// A forgery applied to the receipt after its summaries were derived
+    /// from the evidence, as a publisher lying about them would.
+    pub forge: Option<fn(&mut Receipt)>,
 }
 
 fn machine(id: &str, role: MachineRole, disk: &str) -> Machine {
@@ -237,12 +252,20 @@ fn scenario(id: &str, family: Family, prerequisites: &[&str], witness: &str) -> 
     }
 }
 
-fn scheduled(id: &str, phase: Phase, at: u32, scenario: &str, action: Action) -> ScheduledAction {
+fn scheduled(
+    id: &str,
+    phase: Phase,
+    at: u32,
+    scenario: &str,
+    run: u32,
+    action: Action,
+) -> ScheduledAction {
     ScheduledAction {
         id: id.into(),
         phase,
         at_second: at,
         scenario: Some(scenario.into()),
+        run: Some(run),
         action,
     }
 }
@@ -274,6 +297,38 @@ fn result(action: &ScheduledAction, at_ms: u64, witness: Option<&str>) -> Action
     }
 }
 
+fn placeholder_frozen() -> Frozen {
+    Frozen {
+        manifest_sha256: digest("frozen manifest"),
+        catalog_sha256: digest("frozen catalog"),
+        schedule_sha256: digest("frozen schedule"),
+    }
+}
+
+/// Each slot's manifest role at bring-up, and the role changes of the
+/// schedule's kills and restarts inside their action windows.
+fn campaign_roles(a_start: u64, b_start: u64) -> Vec<RoleChange> {
+    let change = |slot: &str, role: Role, at_ms: u64| RoleChange {
+        slot: slot.into(),
+        role,
+        at_ms,
+    };
+    let at = |second: u64| a_start + second * 1000 + 100;
+    vec![
+        change("a1", Role::Primary, T0 + 60_000),
+        change("a2", Role::Voter, T0 + 60_000),
+        change("a3", Role::Voter, T0 + 60_000),
+        change("a4", Role::Learner, T0 + 60_000),
+        change("a5", Role::Learner, T0 + 60_000),
+        change("b1", Role::Primary, b_start),
+        change("b2", Role::Follower, b_start),
+        change("a3", Role::Down, at(1200)),
+        change("a3", Role::Voter, at(1260)),
+        change("a2", Role::Down, at(9000)),
+        change("a2", Role::Voter, at(9060)),
+    ]
+}
+
 fn counters(ticks: u64, steal: u64) -> CpuCounters {
     CpuCounters {
         boot_sha256: digest("boot"),
@@ -283,100 +338,198 @@ fn counters(ticks: u64, steal: u64) -> CpuCounters {
     }
 }
 
-/// The clean campaign history: three appends, a linearizable and a causal
-/// read, and the final checkpoint on two nodes.
-#[must_use]
-pub fn clean_history() -> Vec<Vec<Record>> {
-    let t = |ms: u64| H0 + ms * MS_NS;
-    let write = |op: &str, element: &str, position: u64, ms: u64| {
-        Record::Write(Write {
-            op: op.into(),
-            attempt: 0,
-            invoke_ns: t(ms),
-            return_ns: t(ms + 10),
-            node: "a1".into(),
-            database: "desk".into(),
-            key: "k1".into(),
-            element: element.into(),
-            idempotency_key: format!("idem-{element}"),
-            input_digest: digest(&format!("input-{element}")),
-            result: ResultClass::Ok,
-            error: None,
-            commit_sequence: Some(9 + position),
-            incarnation: Some(1),
-            contract_version: Some(1),
-            replayed: false,
-            outcome_digest: Some(digest(&format!("outcome-{element}"))),
-            position: Some(position),
-        })
-    };
-    let read = |op: &str, node: &str, policy: ReadPolicy, token: Option<u64>, ms: u64| {
-        Record::Read(Read {
-            op: op.into(),
-            attempt: 0,
-            invoke_ns: t(ms),
-            return_ns: t(ms + 10),
+fn write_record(
+    database: &str,
+    node: &str,
+    op: &str,
+    element: &str,
+    position: u64,
+    ms: u64,
+) -> Record {
+    Record::Write(Write {
+        op: op.into(),
+        attempt: 0,
+        invoke_ns: H0 + ms * MS_NS,
+        return_ns: H0 + (ms + 10) * MS_NS,
+        node: node.into(),
+        database: database.into(),
+        key: "k1".into(),
+        element: element.into(),
+        idempotency_key: format!("idem-{database}-{element}"),
+        input_digest: digest(&format!("input-{element}")),
+        result: ResultClass::Ok,
+        error: None,
+        commit_sequence: Some(9 + position),
+        incarnation: Some(1),
+        contract_version: Some(1),
+        replayed: false,
+        outcome_digest: Some(digest(&format!("outcome-{element}"))),
+        position: Some(position),
+    })
+}
+
+fn read_record(
+    database: &str,
+    op: &str,
+    node: &str,
+    policy: ReadPolicy,
+    token: Option<u64>,
+    ms: u64,
+) -> Record {
+    Record::Read(Read {
+        op: op.into(),
+        attempt: 0,
+        invoke_ns: H0 + ms * MS_NS,
+        return_ns: H0 + (ms + 10) * MS_NS,
+        node: node.into(),
+        database: database.into(),
+        key: "k1".into(),
+        policy,
+        token_sequence: token,
+        result: ResultClass::Ok,
+        error: None,
+        snapshot: Some(12),
+        contract_version: Some(1),
+        length: Some(3),
+        window: 256,
+        tail: ["e1", "e2", "e3"]
+            .iter()
+            .enumerate()
+            .map(|(i, e)| TailEntry {
+                position: i as u64 + 1,
+                element: (*e).into(),
+            })
+            .collect(),
+    })
+}
+
+fn final_checkpoint(database: &str, nodes: [&str; 2], ms: u64, out: &mut Vec<Record>) {
+    let id = format!("final-{database}");
+    out.push(Record::Checkpoint(Checkpoint {
+        id: id.clone(),
+        database: database.into(),
+        started_ns: H0 + ms * MS_NS,
+        reached_ns: H0 + (ms + 10) * MS_NS,
+        bound_ns: u64::from(BOUND_SECONDS) * 1_000 * MS_NS,
+        final_checkpoint: true,
+        nodes: nodes
+            .iter()
+            .map(|node| CheckpointNode {
+                node: (*node).into(),
+                applied_sequence: 12,
+                content_digest: digest("content-12"),
+                projections: Vec::new(),
+            })
+            .collect(),
+    }));
+    for node in nodes {
+        out.push(Record::Log(LogChunk {
+            checkpoint: id.clone(),
             node: node.into(),
-            database: "desk".into(),
-            key: "k1".into(),
-            policy,
-            token_sequence: token,
-            result: ResultClass::Ok,
-            error: None,
-            snapshot: Some(12),
-            contract_version: Some(1),
-            length: Some(3),
-            window: 256,
-            tail: ["e1", "e2", "e3"]
-                .iter()
-                .enumerate()
-                .map(|(i, e)| TailEntry {
-                    position: i as u64 + 1,
-                    element: (*e).into(),
-                })
-                .collect(),
-        })
-    };
-    let mut records = vec![
-        Record::Profile(DatabaseProfile {
-            database: "desk".into(),
-            profile: Profile::A,
-        }),
-        write("w1", "e1", 1, 100),
-        write("w2", "e2", 2, 200),
-        write("w3", "e3", 3, 300),
-        read("r1", "a1", ReadPolicy::Primary, None, 400),
-        read("r2", "a2", ReadPolicy::Causal, Some(12), 450),
-        Record::Checkpoint(Checkpoint {
-            id: "final".into(),
-            database: "desk".into(),
-            started_ns: t(500),
-            reached_ns: t(510),
-            bound_ns: 60_000 * MS_NS,
-            final_checkpoint: true,
-            nodes: ["a1", "a2"]
-                .iter()
-                .map(|node| CheckpointNode {
-                    node: (*node).into(),
-                    applied_sequence: 12,
-                    content_digest: digest("content-12"),
-                    projections: Vec::new(),
-                })
-                .collect(),
-        }),
-    ];
-    for node in ["a1", "a2"] {
-        records.push(Record::Log(LogChunk {
-            checkpoint: "final".into(),
-            node: node.into(),
-            database: "desk".into(),
+            database: database.into(),
             key: "k1".into(),
             offset: 0,
             length: 3,
             elements: strings(&["e1", "e2", "e3"]),
         }));
     }
-    vec![records]
+}
+
+/// When the self-test's history phase ends, history milliseconds.
+const STEPS_END_MS: u64 = 300_000;
+/// When profile A's last operation runs: a full 24 hours after its history
+/// phase.
+const A_LAST_MS: u64 = STEPS_END_MS + 24 * HOUR_MS + 1_000;
+/// When profile B's history starts and its last operation runs.
+const B_FIRST_MS: u64 = A_LAST_MS + 60_000;
+const B_LAST_MS: u64 = B_FIRST_MS + 3 * HOUR_MS + 1_000;
+
+/// The fault windows of the self-test schedule's injecting actions, in
+/// history milliseconds: `(action, injected, recovered)`.
+const FAULTS: [(&str, u64, u64); 4] = [
+    ("x1", 400_000, 460_000),
+    ("x3", 1_000_000, 1_060_000),
+    ("x5", 7_000_000, 7_060_000),
+    ("x7", 9_000_000, 9_060_000),
+];
+
+/// The clean campaign history. Profile A's database `desk` runs the fixed
+/// history phase (three appends and a linearizable read inside its five
+/// steps), the four scheduled faults with their recoveries, a causal read
+/// 24 hours after the phase, and its final checkpoint; profile B's database
+/// `ledger` runs three appends and two reads over 3 hours and its final
+/// checkpoint.
+#[must_use]
+pub fn clean_history() -> Vec<Vec<Record>> {
+    let mut a = vec![
+        Record::Profile(DatabaseProfile {
+            database: "desk".into(),
+            profile: Profile::A,
+        }),
+        write_record("desk", "a1", "w1", "e1", 1, 10_000),
+        write_record("desk", "a1", "w2", "e2", 2, 20_000),
+        write_record("desk", "a1", "w3", "e3", 3, 30_000),
+        read_record("desk", "r1", "a1", ReadPolicy::Primary, None, 40_000),
+    ];
+    for (index, step) in HISTORY_STEPS.iter().enumerate() {
+        let index = index as u64;
+        a.push(Record::Step(Step {
+            database: "desk".into(),
+            step: serde_json::to_value(step)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            started_ns: H0 + index * 60_000 * MS_NS,
+            ended_ns: H0 + (index + 1) * 60_000 * MS_NS,
+        }));
+    }
+    for (id, injected, recovered) in FAULTS {
+        a.push(Record::Fault(Fault {
+            id: id.into(),
+            class: FaultClass::Other,
+            injected_ns: H0 + injected * MS_NS,
+        }));
+        a.push(Record::Recovered(Recovered {
+            id: id.into(),
+            recovered_ns: H0 + recovered * MS_NS,
+        }));
+    }
+    a.push(read_record(
+        "desk",
+        "r2",
+        "a2",
+        ReadPolicy::Causal,
+        Some(12),
+        A_LAST_MS - 10,
+    ));
+    final_checkpoint("desk", ["a1", "a2"], A_LAST_MS + 100, &mut a);
+    let mut b = vec![
+        Record::Profile(DatabaseProfile {
+            database: "ledger".into(),
+            profile: Profile::B,
+        }),
+        write_record("ledger", "b1", "v1", "e1", 1, B_FIRST_MS),
+        write_record("ledger", "b1", "v2", "e2", 2, B_FIRST_MS + 10_000),
+        write_record("ledger", "b1", "v3", "e3", 3, B_FIRST_MS + 20_000),
+        read_record(
+            "ledger",
+            "s1",
+            "b1",
+            ReadPolicy::Primary,
+            None,
+            B_FIRST_MS + 30_000,
+        ),
+        read_record(
+            "ledger",
+            "s2",
+            "b2",
+            ReadPolicy::Causal,
+            Some(12),
+            B_LAST_MS - 10,
+        ),
+    ];
+    final_checkpoint("ledger", ["b1", "b2"], B_LAST_MS + 100, &mut b);
+    vec![a, b]
 }
 
 impl Bundle {
@@ -432,13 +585,14 @@ impl Bundle {
                 },
             ],
             history_phase: Some(HistoryPhase {
-                operation_count: 40_000,
+                operation_count: SELF_TEST_HISTORY_OPERATIONS,
                 steps: HISTORY_STEPS.to_vec(),
             }),
             phases: CAMPAIGN_PHASES.to_vec(),
             ceiling_machine_minutes: CAMPAIGN_CEILING_MINUTES,
             catalog_sha256: String::new(),
             checker: crate::history::CHECKER.into(),
+            checkpoint_bound_seconds: BOUND_SECONDS,
         };
         let schedule = Schedule {
             schema: SCHEDULE_SCHEMA.into(),
@@ -451,6 +605,7 @@ impl Bundle {
                     Phase::ProfileA,
                     600,
                     "N2",
+                    1,
                     Action::Sever {
                         link: "a2-a1".into(),
                     },
@@ -460,6 +615,7 @@ impl Bundle {
                     Phase::ProfileA,
                     660,
                     "N2",
+                    1,
                     Action::Heal {
                         link: "a2-a1".into(),
                     },
@@ -469,6 +625,7 @@ impl Bundle {
                     Phase::ProfileA,
                     1200,
                     "K1",
+                    1,
                     Action::Kill { slot: "a3".into() },
                 ),
                 scheduled(
@@ -476,6 +633,7 @@ impl Bundle {
                     Phase::ProfileA,
                     1260,
                     "K1",
+                    1,
                     Action::Restart { slot: "a3".into() },
                 ),
                 scheduled(
@@ -483,6 +641,7 @@ impl Bundle {
                     Phase::ProfileA,
                     7200,
                     "N2",
+                    2,
                     Action::Sever {
                         link: "a3-a1".into(),
                     },
@@ -492,6 +651,7 @@ impl Bundle {
                     Phase::ProfileA,
                     7260,
                     "N2",
+                    2,
                     Action::Heal {
                         link: "a3-a1".into(),
                     },
@@ -501,6 +661,7 @@ impl Bundle {
                     Phase::ProfileA,
                     9000,
                     "K1",
+                    2,
                     Action::Kill { slot: "a2".into() },
                 ),
                 scheduled(
@@ -508,6 +669,7 @@ impl Bundle {
                     Phase::ProfileA,
                     9060,
                     "K1",
+                    2,
                     Action::Restart { slot: "a2".into() },
                 ),
             ],
@@ -563,6 +725,8 @@ impl Bundle {
                 attempt: 1,
                 kind: AttemptKind::Campaign,
                 candidate_sha256: digest("artifact"),
+                // Bound to the bundle's own documents in `verdict`.
+                frozen: placeholder_frozen(),
                 registered_ms: T0 - 60_000,
                 maintainer_approval: None,
                 outcome: None,
@@ -634,35 +798,10 @@ impl Bundle {
             shake_down_receipt_sha256: Some(digest("shake-down")),
             host_validity,
             phases,
-            roles: ["a1", "a2", "a3", "a4", "a5"]
-                .iter()
-                .zip([
-                    Role::Primary,
-                    Role::Voter,
-                    Role::Voter,
-                    Role::Learner,
-                    Role::Learner,
-                ])
-                .map(|(slot, role)| RoleChange {
-                    slot: (*slot).into(),
-                    role,
-                    at_ms: T0 + 60_000,
-                })
-                .collect(),
-            history_phase: Some(HistoryPhaseRecord {
-                operations: 40_000,
-                steps: HISTORY_STEPS.to_vec(),
-            }),
-            measured: vec![
-                Measured {
-                    profile: ProfileId::A,
-                    seconds: 24 * 3600,
-                },
-                Measured {
-                    profile: ProfileId::B,
-                    seconds: 3 * 3600,
-                },
-            ],
+            roles: campaign_roles(a_start, b_start),
+            // Derived from the history in `verdict`, as `publish` does.
+            history_phase: None,
+            measured: Vec::new(),
             history: HistorySummary {
                 checker: crate::history::CHECKER.into(),
                 operations: 0,
@@ -691,7 +830,36 @@ impl Bundle {
             receipt_extra: None,
             tamper: None,
             claim_expected: true,
+            frozen: None,
+            shake_down: Some(ShakeDownEvidence {
+                receipt_sha256: digest("shake-down"),
+                class: Some(Classification::ShakeDown),
+                artifact_sha256: digest("artifact"),
+            }),
+            forge: None,
         }
+    }
+
+    /// The digests of the bundle's documents as `verdict` binds them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a document does not serialize.
+    pub fn frozen_digests(&self) -> io::Result<Frozen> {
+        let mut manifest = self.manifest.clone();
+        let catalog_sha = sha256_hex(&canonical_bytes(&self.catalog)?);
+        manifest.catalog_sha256 = catalog_sha.clone();
+        manifest.topology.kind = self.topology.kind;
+        manifest.topology.shape_sha256 = self.topology.shape_sha256();
+        let manifest_sha = sha256_hex(&canonical_bytes(&manifest)?);
+        let mut schedule = self.schedule.clone();
+        schedule.manifest_sha256 = manifest_sha.clone();
+        schedule.catalog_sha256 = catalog_sha.clone();
+        Ok(Frozen {
+            manifest_sha256: manifest_sha,
+            catalog_sha256: catalog_sha,
+            schedule_sha256: sha256_hex(&canonical_bytes(&schedule)?),
+        })
     }
 
     /// Writes every document under `dir`, binds the digests into the
@@ -733,6 +901,20 @@ impl Bundle {
         fs::write(&actions_path, &action_bytes)?;
         let (actions, actions_sha) = super::action::read(&actions_path)?;
         let schedule_sha = sha256_hex(&canonical_bytes(&self.schedule)?);
+        let frozen = match self.frozen.clone() {
+            Some(frozen) => frozen,
+            None => Frozen {
+                manifest_sha256: manifest_sha.clone(),
+                catalog_sha256: catalog_sha.clone(),
+                schedule_sha256: schedule_sha.clone(),
+            },
+        };
+        let attempt = self.receipt.attempt;
+        for entry in &mut self.ledger.entries {
+            if entry.attempt == attempt {
+                entry.frozen = frozen.clone();
+            }
+        }
         let b = &mut self.receipt.bindings;
         b.manifest_sha256 = manifest_sha;
         b.catalog_sha256 = catalog_sha;
@@ -753,7 +935,14 @@ impl Bundle {
             &manifest.document.checker_config(),
         )?;
         self.receipt.history = HistorySummary::of(&report);
-        self.receipt.scenarios = super::action::coverage(&catalog.document, &actions);
+        self.receipt.scenarios =
+            super::action::coverage(&catalog.document, &self.schedule, &actions);
+        let facts = super::evidence::HistoryFacts::scan(&history_files)?;
+        self.receipt.measured = facts.measured(&manifest.document);
+        self.receipt.history_phase = facts.history_phase(&manifest.document).unwrap_or(None);
+        if let Some(forge) = self.forge {
+            forge(&mut self.receipt);
+        }
         if self.claim_expected
             && let Some((class, cause)) = claim
         {
@@ -792,10 +981,11 @@ impl Bundle {
             observations: &[],
             observations_sha256: &self.receipt.bindings.observations_sha256.clone(),
             closed_packages: &self.closed,
-            history: Some(HistoryInput {
+            history: HistoryInput {
                 files: history_files_in(dir)?,
                 scratch,
-            }),
+            },
+            shake_down: self.shake_down.clone(),
         };
         validate(&inputs)
     }
@@ -885,6 +1075,7 @@ fn earlier(bundle: &mut Bundle, outcomes: &[Option<LedgerOutcome>]) {
             attempt: u32::try_from(index + 1).unwrap_or(u32::MAX),
             kind: AttemptKind::Campaign,
             candidate_sha256: digest("artifact"),
+            frozen: placeholder_frozen(),
             registered_ms: T0 - 10_000_000 + index as u64,
             maintainer_approval: None,
             outcome: *outcome,
@@ -895,6 +1086,52 @@ fn earlier(bundle: &mut Bundle, outcomes: &[Option<LedgerOutcome>]) {
     bundle.receipt.attempt = current.attempt;
     entries.push(current);
     bundle.ledger.entries = entries;
+}
+
+/// When profile A's phase starts, Unix milliseconds.
+const A_START: u64 = T0 + 180 * MINUTE_MS;
+/// When profile B's phase starts, Unix milliseconds.
+const B_START: u64 = A_START + (1440 + 30) * MINUTE_MS;
+
+/// Moves profile A's last read to `after_ms` past the end of the history
+/// phase, shortening its measured window to that.
+fn shorten_profile_a(bundle: &mut Bundle, after_ms: u64) {
+    edit_read(bundle, "r2", |r| {
+        r.invoke_ns = H0 + (STEPS_END_MS + after_ms - 10) * MS_NS;
+        r.return_ns = H0 + (STEPS_END_MS + after_ms) * MS_NS;
+    });
+    // Keep the file in order time: the read moves before anything later.
+    let file = &mut bundle.history[0];
+    if let Some(from) = file
+        .iter()
+        .position(|r| matches!(r, Record::Read(read) if read.op == "r2"))
+    {
+        let read = file.remove(from);
+        let at = read.order_ns().unwrap_or(0);
+        let to = file
+            .iter()
+            .position(|r| r.order_ns().is_some_and(|t| t > at))
+            .unwrap_or(file.len());
+        file.insert(to, read);
+    }
+}
+
+/// Removes the history faults and recoveries of `ids`.
+fn drop_faults(bundle: &mut Bundle, ids: &[&str]) {
+    for file in &mut bundle.history {
+        file.retain(|r| match r {
+            Record::Fault(f) => !ids.contains(&f.id.as_str()),
+            Record::Recovered(x) => !ids.contains(&x.id.as_str()),
+            _ => true,
+        });
+    }
+}
+
+/// Removes action `id` from the schedule, its result, and its fault.
+fn drop_action(bundle: &mut Bundle, id: &str) {
+    bundle.schedule.actions.retain(|a| a.id != id);
+    bundle.actions.retain(|a| a.action != id);
+    drop_faults(bundle, &[id]);
 }
 
 fn class(class: Classification) -> Expect {
@@ -930,7 +1167,7 @@ pub fn cases() -> Vec<Case> {
             name: "short measured duration",
             requirement: "END-013",
             expect: class(C::Interrupted),
-            plant: |b| b.receipt.measured[0].seconds = 23 * 3600,
+            plant: |b| shorten_profile_a(b, 23 * HOUR_MS),
         },
         Case {
             name: "harness stop",
@@ -940,7 +1177,7 @@ pub fn cases() -> Vec<Case> {
                 b.receipt.stop = Some(Stop {
                     reason: StopReason::Harness,
                     phase: Phase::ProfileB,
-                    at_ms: T0,
+                    at_ms: B_START + MINUTE_MS,
                 });
             },
         },
@@ -1038,7 +1275,7 @@ pub fn cases() -> Vec<Case> {
             name: "oracle violation: duplicate effect",
             requirement: "END-019",
             expect: class(C::Failed),
-            plant: |b| edit_write(b, "w3", |w| w.idempotency_key = "idem-e1".into()),
+            plant: |b| edit_write(b, "w3", |w| w.idempotency_key = "idem-desk-e1".into()),
         },
         Case {
             name: "oracle violation: version regression",
@@ -1064,10 +1301,10 @@ pub fn cases() -> Vec<Case> {
             },
         },
         Case {
-            name: "oracle violation: the manifest binds the database to profile B",
+            name: "oracle violation: the manifest binds profile B's database to profile A",
             requirement: "END-019",
             expect: class(C::Failed),
-            plant: |b| b.manifest.databases[0].profile = ProfileId::B,
+            plant: |b| b.manifest.databases[1].profile = ProfileId::A,
         },
         // Decision 9's partial causes.
         Case {
@@ -1083,13 +1320,18 @@ pub fn cases() -> Vec<Case> {
                         action.witness = None;
                     }
                 }
+                drop_faults(b, &["x1", "x5"]);
             },
         },
         Case {
             name: "missing catalog ID: a scenario absent from the run",
             requirement: "END-019",
             expect: Expect::Class(C::Partial, Some(PartialCause::Other)),
-            plant: |b| b.actions.retain(|a| a.scenario.as_deref() != Some("K1")),
+            plant: |b| {
+                for id in ["x3", "x4", "x7", "x8"] {
+                    drop_action(b, id);
+                }
+            },
         },
         Case {
             name: "unwitnessed scenario",
@@ -1113,6 +1355,7 @@ pub fn cases() -> Vec<Case> {
                         action.witness = None;
                     }
                 }
+                drop_faults(b, &["x3", "x7"]);
             },
         },
         // ADR-0386 decisions 2 to 4 (END-025).
@@ -1259,6 +1502,7 @@ pub fn cases() -> Vec<Case> {
                     phase: Phase::ProfileB,
                     at_second: 60,
                     scenario: None,
+                    run: None,
                     action: Action::ClockStep {
                         slot: "a5".into(),
                         seconds: 600,
@@ -1316,10 +1560,306 @@ pub fn cases() -> Vec<Case> {
             plant: |b| b.manifest.history_phase = None,
         },
         Case {
-            name: "missing history phase in the run",
+            name: "missing history phase in the run: no step recorded",
             requirement: "END-013",
             expect: Expect::Rejected(F::HistoryPhaseMissing),
-            plant: |b| b.receipt.history_phase = None,
+            plant: |b| b.history[0].retain(|r| !matches!(r, Record::Step(_))),
+        },
+        // Every summary is derived from the raw evidence (END-013, END-019).
+        Case {
+            name: "forged measured duration: the receipt claims hours the history lacks",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::ClaimDisagrees),
+            plant: |b| {
+                shorten_profile_a(b, 10 * MINUTE_MS);
+                b.forge = Some(|r| {
+                    for measured in &mut r.measured {
+                        measured.seconds = if measured.profile == ProfileId::A {
+                            24 * 3600
+                        } else {
+                            3 * 3600
+                        };
+                    }
+                });
+            },
+        },
+        Case {
+            name: "forged history-phase operations",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::ClaimDisagrees),
+            plant: |b| {
+                b.forge = Some(|r| {
+                    if let Some(phase) = &mut r.history_phase {
+                        phase.operations = u64::MAX;
+                    }
+                });
+            },
+        },
+        Case {
+            name: "history deleted: no operation recorded",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| {
+                for file in &mut b.history {
+                    file.retain(|r| matches!(r, Record::Profile(_)));
+                }
+            },
+        },
+        Case {
+            name: "profile B's database has no history",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| b.history.truncate(1),
+        },
+        Case {
+            name: "history phase short of the manifest's operations",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::HistoryPhaseMissing),
+            plant: |b| {
+                if let Some(phase) = &mut b.manifest.history_phase {
+                    phase.operation_count = SELF_TEST_HISTORY_OPERATIONS + 1;
+                }
+            },
+        },
+        Case {
+            name: "history phase steps out of order",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::HistoryPhaseMissing),
+            plant: |b| {
+                for record in &mut b.history[0] {
+                    if let Record::Step(step) = record {
+                        step.step = match step.step.as_str() {
+                            "promotion" => "rebootstrap".into(),
+                            "rebootstrap" => "promotion".into(),
+                            other => other.into(),
+                        };
+                    }
+                }
+            },
+        },
+        Case {
+            name: "no role changes recorded",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| b.receipt.roles.clear(),
+        },
+        Case {
+            name: "a kill without its slot going down",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| {
+                b.receipt
+                    .roles
+                    .retain(|r| !(r.slot == "a3" && r.role == Role::Down));
+            },
+        },
+        Case {
+            name: "a phase starting before the first machine",
+            requirement: "END-025",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| phase(b, Phase::PreMeasurement, |p| p.started_ms = T0 - 1),
+        },
+        Case {
+            name: "a stop outside its phase",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| {
+                b.receipt.stop = Some(Stop {
+                    reason: StopReason::Harness,
+                    phase: Phase::ProfileB,
+                    at_ms: T0,
+                });
+            },
+        },
+        // Every scheduled action has a result; runs are counted (ADR-0385
+        // decision 11).
+        Case {
+            name: "a scheduled action without a result",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::ActionMissing),
+            plant: |b| b.actions.retain(|a| a.action != "x4"),
+        },
+        Case {
+            name: "a stop excuses the actions due after it",
+            requirement: "END-019",
+            expect: class(C::Interrupted),
+            plant: |b| {
+                b.receipt.stop = Some(Stop {
+                    reason: StopReason::Harness,
+                    phase: Phase::ProfileA,
+                    at_ms: A_START + 8_000_000,
+                });
+                b.actions.retain(|a| a.action != "x7" && a.action != "x8");
+                drop_faults(b, &["x7"]);
+            },
+        },
+        Case {
+            name: "a scenario scheduled for one run in a campaign",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::Drift),
+            plant: |b| {
+                drop_action(b, "x5");
+                drop_action(b, "x6");
+            },
+        },
+        // Witnesses (ADR-0385 decision 18).
+        Case {
+            name: "a witness observed outside its action's window",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::WitnessInvalid),
+            plant: |b| {
+                let started = b.actions[0].started_ms;
+                if let Some(w) = &mut b.actions[0].witness {
+                    w.observed_ms = started - 1;
+                }
+            },
+        },
+        Case {
+            name: "an action result outside its phase",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::WitnessInvalid),
+            plant: |b| {
+                let action = &mut b.actions[0];
+                action.started_ms = B_START + MINUTE_MS;
+                action.finished_ms = action.started_ms + 500;
+                if let Some(w) = &mut action.witness {
+                    w.observed_ms = action.started_ms + 400;
+                }
+            },
+        },
+        Case {
+            name: "a witness reused across actions",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::WitnessInvalid),
+            plant: |b| {
+                let first = b.actions[0].clone();
+                let other = &mut b.actions[4];
+                other.started_ms = first.started_ms;
+                other.finished_ms = first.finished_ms;
+                other.witness = first.witness;
+            },
+        },
+        Case {
+            name: "an evidence digest reused across actions",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::WitnessInvalid),
+            plant: |b| b.actions[4].evidence_sha256 = b.actions[0].evidence_sha256.clone(),
+        },
+        // Fault windows close only on observed recovery.
+        Case {
+            name: "a history fault that never recovers",
+            requirement: "END-019",
+            expect: class(C::Failed),
+            plant: |b| b.history[0].retain(|r| !matches!(r, Record::Recovered(x) if x.id == "x1")),
+        },
+        Case {
+            name: "an unrecovered fault does not excuse a later violation",
+            requirement: "END-019",
+            expect: class(C::Failed),
+            plant: |b| {
+                b.history[0].retain(|r| !matches!(r, Record::Recovered(x) if x.id == "x1"));
+                edit_read(b, "r2", |r| {
+                    r.length = Some(2);
+                    r.tail.pop();
+                });
+            },
+        },
+        Case {
+            name: "a history fault no action injected",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| {
+                let at = b.history[0]
+                    .iter()
+                    .position(|r| matches!(r, Record::Fault(_)));
+                if let Some(at) = at {
+                    b.history[0].insert(
+                        at,
+                        Record::Fault(Fault {
+                            id: "zz".into(),
+                            class: FaultClass::Other,
+                            injected_ns: H0 + 350_000 * MS_NS,
+                        }),
+                    );
+                    b.history[0].insert(
+                        at + 1,
+                        Record::Recovered(Recovered {
+                            id: "zz".into(),
+                            recovered_ns: H0 + 360_000 * MS_NS,
+                        }),
+                    );
+                }
+            },
+        },
+        Case {
+            name: "an injecting action without its history fault",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::EvidenceDisagrees),
+            plant: |b| drop_faults(b, &["x5"]),
+        },
+        // The documents are the ones frozen at registration; the source is
+        // clean; the shake-down resolves.
+        Case {
+            name: "the schedule rewritten after registration",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::DigestMismatch),
+            plant: |b| {
+                b.frozen = b.frozen_digests().ok();
+                b.schedule.seed += 1;
+            },
+        },
+        Case {
+            name: "the manifest rewritten after registration",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::DigestMismatch),
+            plant: |b| {
+                b.frozen = b.frozen_digests().ok();
+                b.manifest.ceiling_machine_minutes -= 1;
+            },
+        },
+        Case {
+            name: "a dirty source tree",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::Drift),
+            plant: |b| b.receipt.source.clean = false,
+        },
+        Case {
+            name: "a final checkpoint bound other than the manifest's",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::Drift),
+            plant: |b| b.manifest.checkpoint_bound_seconds = BOUND_SECONDS + 1,
+        },
+        Case {
+            name: "a campaign without its shake-down receipt",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::ShakeDownMissing),
+            plant: |b| b.shake_down = None,
+        },
+        Case {
+            name: "a shake-down digest that resolves to nothing",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::ShakeDownMissing),
+            plant: |b| b.receipt.shake_down_receipt_sha256 = Some(digest("another receipt")),
+        },
+        Case {
+            name: "a shake-down the validator rejected",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::ShakeDownMissing),
+            plant: |b| {
+                if let Some(shake) = &mut b.shake_down {
+                    shake.class = None;
+                }
+            },
+        },
+        Case {
+            name: "a shake-down of another candidate",
+            requirement: "END-013",
+            expect: Expect::Rejected(F::ShakeDownMissing),
+            plant: |b| {
+                if let Some(shake) = &mut b.shake_down {
+                    shake.artifact_sha256 = digest("another artifact");
+                }
+            },
         },
         Case {
             name: "budget table differs from ADR-0386",
@@ -1386,6 +1926,54 @@ pub fn cases() -> Vec<Case> {
             requirement: "END-018",
             expect: Expect::Rejected(F::Disclosure),
             plant: |b| extra(b, "note", "/home/operator/runs"),
+        },
+        Case {
+            name: "disclosure: a GitHub token",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+        },
+        Case {
+            name: "disclosure: a GitHub fine-grained token",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "github_pat_11abcdefghijklmnopqrstuv"),
+        },
+        Case {
+            name: "disclosure: a Slack token",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "xoxb-1234567890-abcdefghij"),
+        },
+        Case {
+            name: "disclosure: an AWS access key",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "AKIAABCDEFGHIJKLMNOP"),
+        },
+        Case {
+            name: "disclosure: a Google API key",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "AIzaabcdefghijklmnopqrstuvwxyz012345678"),
+        },
+        Case {
+            name: "disclosure: a numeric instance identifier",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "1234567890123456789"),
+        },
+        Case {
+            name: "disclosure: a generated project identifier",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "sample-bench-293413"),
+        },
+        Case {
+            name: "disclosure: an ISO-timestamped log line",
+            requirement: "END-018",
+            expect: Expect::Rejected(F::Disclosure),
+            plant: |b| extra(b, "note", "2026-11-28T10:00:00Z daemon ready"),
         },
     ]
 }

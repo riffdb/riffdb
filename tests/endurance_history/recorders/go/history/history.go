@@ -50,7 +50,7 @@ var orderFields = map[string]string{
 	"checkpoint": "reached_ns", "effect": "at_ns", "consumer_position": "at_ns",
 	"saga": "at_ns", "replication_refusal": "at_ns", "projection_status": "at_ns",
 	"fence": "observed_ns", "promotion": "observed_ns", "migration": "prepared_ns",
-	"lookup": "return_ns",
+	"lookup": "return_ns", "step": "ended_ns",
 }
 
 // Recorder appends one worker's records to a new history file.

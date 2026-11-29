@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 //! The multi-node endurance harness mechanisms at their public boundary:
-//! the per-link relay, the committed exit-gate documents, the dry-run cloud
-//! plan, provider-record binding, and node observations.
+//! the per-link relay, the committed exit-gate documents, the plan-only
+//! cloud plan, provider-record binding, node observations, the registration
+//! freeze, and closed packages read from git.
 
 use riffdb_testkit::scratch::ScratchDir;
 use riffdb_testkit_server::endurance::action::SkipReason;
-use riffdb_testkit_server::endurance::attempt::Attempt;
+use riffdb_testkit_server::endurance::attempt::{Attempt, closed_packages_at, files};
 use riffdb_testkit_server::endurance::fault::{LocalMechanism, cloud_plan, local_mechanism};
 use riffdb_testkit_server::endurance::gate::documents;
 use riffdb_testkit_server::endurance::manifest::Candidate;
@@ -15,6 +16,7 @@ use riffdb_testkit_server::endurance::observation::{
 use riffdb_testkit_server::endurance::provider::{
     Provisioning, bind_gce_export, gce_shape, parse_rfc3339_ms,
 };
+use riffdb_testkit_server::endurance::receipt::Source;
 use riffdb_testkit_server::endurance::relay::{Relay, Relays};
 use riffdb_testkit_server::endurance::schedule::Action;
 use riffdb_testkit_server::endurance::selftest;
@@ -223,6 +225,7 @@ fn multi_node_endurance_cloud_plan_is_a_dry_run_with_generic_names() {
             phase: riffdb_testkit_server::endurance::budget::Phase::ProfileA,
             at_second: 9000,
             scenario: None,
+            run: None,
             action: Action::StorageStall {
                 slot: "a2".into(),
                 seconds: 20,
@@ -328,6 +331,56 @@ fn multi_node_endurance_binds_provider_records_by_digest_and_slot() {
             memory_gib: 16
         })
     );
+    // A machine deleted and created again under its name is two lifetimes,
+    // both counted.
+    let mut recreated = operations.clone();
+    recreated.push(operation("delete", "test4", "2027-01-15T19:00:00Z"));
+    recreated.push(operation("insert", "test4", "2027-01-15T20:00:00Z"));
+    recreated.push(operation("delete", "test4", "2027-01-16T14:00:00Z"));
+    let raw = serde_json::to_vec(
+        &serde_json::json!({"operations": recreated, "instances": instances.clone()}),
+    )
+    .expect("export");
+    let summary = bind_gce_export(&raw, &topology).expect("binds");
+    let m4 = summary
+        .machines
+        .iter()
+        .filter(|m| m.machine == "m4")
+        .collect::<Vec<_>>();
+    assert_eq!(m4.len(), 2, "{m4:?}");
+    assert!(m4.iter().all(|m| m.deleted_ms.is_some()));
+    // A completed operation that carries an error, or one that did not
+    // complete, is a failure, not a lifetime.
+    let mut failed = operations.clone();
+    failed[0]["error"] = serde_json::json!({"errors": [{"code": "QUOTA_EXCEEDED"}]});
+    let raw = serde_json::to_vec(
+        &serde_json::json!({"operations": failed, "instances": instances.clone()}),
+    )
+    .expect("export");
+    assert!(bind_gce_export(&raw, &topology).is_err());
+    let mut pending = operations.clone();
+    pending[0]["status"] = serde_json::Value::String("RUNNING".into());
+    let raw = serde_json::to_vec(
+        &serde_json::json!({"operations": pending, "instances": instances.clone()}),
+    )
+    .expect("export");
+    assert!(bind_gce_export(&raw, &topology).is_err());
+    // A run-named instance the topology does not declare is a finding.
+    let mut extra_ops = operations.clone();
+    extra_ops.push(operation("insert", "test9", "2027-01-15T19:00:00Z"));
+    extra_ops.push(operation("delete", "test9", "2027-01-15T19:30:00Z"));
+    let raw = serde_json::to_vec(
+        &serde_json::json!({"operations": extra_ops, "instances": instances.clone()}),
+    )
+    .expect("export");
+    assert!(bind_gce_export(&raw, &topology).is_err());
+    let mut extra_instances = instances.clone();
+    extra_instances.push(instance("test9", "n2-standard-4", false));
+    let raw = serde_json::to_vec(
+        &serde_json::json!({"operations": operations.clone(), "instances": extra_instances}),
+    )
+    .expect("export");
+    assert!(bind_gce_export(&raw, &topology).is_err());
     // A topology machine missing from the export is refused.
     let missing = serde_json::to_vec(&serde_json::json!({"operations": [], "instances": []}))
         .expect("export");
@@ -372,4 +425,73 @@ fn multi_node_endurance_observations_are_bounded_and_redaction_safe() {
     // An existing log is never appended to by a second writer.
     assert!(ObservationLog::create(&path).is_err());
     let _ = BTreeMap::<u8, u8>::new();
+}
+
+// req: END-019
+#[test]
+fn multi_node_endurance_refuses_documents_rewritten_after_registration() {
+    let documents = documents(&fixtures(), fake_candidate()).expect("the gate fixtures load");
+    let scratch = ScratchDir::new("multi-node-endurance-frozen").expect("scratch");
+    let dir = scratch.path().join("attempt");
+    let ledger = scratch.path().join("ledger.json");
+    let attempt = Attempt::begin(
+        &dir,
+        &ledger,
+        &documents.manifest,
+        &documents.catalog,
+        &documents.schedule,
+        &documents.topology,
+        None,
+    )
+    .expect("registers");
+    // The frozen manifest is rewritten and the schedule re-pointed at it, so
+    // every receipt binding would agree; the ledger's registration digests
+    // do not.
+    let mut manifest = documents.manifest.clone();
+    manifest.ceiling_machine_minutes -= 1;
+    let manifest_bytes =
+        riffdb_testkit_server::endurance::canonical_bytes(&manifest).expect("json");
+    std::fs::write(dir.join(files::MANIFEST), &manifest_bytes).expect("rewrite");
+    let mut schedule = documents.schedule.clone();
+    schedule.manifest_sha256 = sha256_hex(&manifest_bytes);
+    std::fs::write(
+        dir.join(files::SCHEDULE),
+        riffdb_testkit_server::endurance::canonical_bytes(&schedule).expect("json"),
+    )
+    .expect("re-point");
+    let source = Source {
+        revision: "0".repeat(40),
+        clean: true,
+        cargo_lock_sha256: sha256_hex(b"lock"),
+    };
+    let error = attempt
+        .seal(source, None, scratch.path())
+        .expect_err("the seal refuses");
+    assert!(error.to_string().contains("froze"), "{error}");
+    assert!(!dir.join(files::RECEIPT).exists(), "nothing is published");
+}
+
+// req: END-019
+#[test]
+fn multi_node_endurance_reads_closed_packages_from_git_at_the_revision() {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repository)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git");
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    if head.len() != 40 {
+        // Not a git checkout (a source archive): nothing to read from.
+        return;
+    }
+    let closed = closed_packages_at(&repository, &head).expect("git shows the file");
+    assert!(
+        closed.contains("WP-971"),
+        "this package is closed at any later revision"
+    );
+    // A malformed or unknown revision is refused, never read as empty.
+    assert!(closed_packages_at(&repository, "HEAD").is_err());
+    assert!(closed_packages_at(&repository, &"0".repeat(40)).is_err());
 }

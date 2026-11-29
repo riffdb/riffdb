@@ -6,24 +6,27 @@
 //! An attempt directory holds the frozen `manifest.json`, `catalog.json`,
 //! `schedule.json`, and `topology-shape.json`, the `provider.json` summary,
 //! `actions.jsonl`, `observations.jsonl`, the `history/` files, and finally
-//! `receipt.json` and `verdict.json`. [`validate_directory`] re-derives a
-//! receipt's classification from exactly those files and the ledger.
+//! `receipt.json` and `verdict.json`; a campaign's directory also holds its
+//! shake-down attempt under `shake-down/`. [`validate_directory`] re-derives
+//! a receipt's classification from exactly those files, the ledger, and the
+//! repository's `work_packages.yaml` at the receipt's source revision.
 
 use super::action::{ActionLog, ActionResult};
 use super::budget::{Lifetime, Phase, deadline_ms, teardown_due};
 use super::catalog::Catalog;
+use super::evidence::HistoryFacts;
 use super::host::{CpuCounters, HostValidity};
-use super::ledger::{Ledger, LedgerOutcome};
+use super::ledger::{Frozen, Ledger, LedgerOutcome};
 use super::manifest::Manifest;
 use super::observation::{Observation, ObservationLog};
 use super::provider::{ProviderKind, ProviderMachine, ProviderSummary, Provisioning};
 use super::receipt::{
-    Bindings, HistoryPhaseRecord, HistorySummary, Measured, PhaseRecord, Receipt, Role, RoleChange,
-    Source, Stop, StopReason, history_sha256,
+    Bindings, HistorySummary, PhaseRecord, Receipt, Role, RoleChange, Source, Stop, StopReason,
+    history_sha256,
 };
 use super::schedule::Schedule;
-use super::topology::{ProfileId, Topology};
-use super::validate::{HistoryInput, Inputs, Verdict, validate};
+use super::topology::Topology;
+use super::validate::{HistoryInput, Inputs, ShakeDownEvidence, Verdict, validate};
 use super::{
     Loaded, PROVIDER_SCHEMA, RECEIPT_SCHEMA, canonical_bytes, load, sha256_hex, write_durably,
 };
@@ -63,6 +66,87 @@ pub mod files {
     pub const RECEIPT: &str = "receipt.json";
     /// The validator's verdict at publication.
     pub const VERDICT: &str = "verdict.json";
+    /// A campaign's shake-down attempt directory.
+    pub const SHAKE_DOWN: &str = "shake-down";
+}
+
+/// The largest `work_packages.yaml` read from the repository.
+pub const MAX_WORK_PACKAGES_BYTES: u64 = 16 << 20;
+
+/// Whether `revision` is a full 40-digit lowercase hex commit name.
+#[must_use]
+pub fn is_revision(revision: &str) -> bool {
+    revision.len() == 40
+        && revision
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Runs `git -C repository args`, reading at most `max` bytes of output.
+fn git(repository: &Path, args: &[&str], max: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut bytes = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(max + 1).read_to_end(&mut bytes)?;
+    }
+    if bytes.len() as u64 > max {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(super::invalid("git output exceeds its bound"));
+    }
+    if !child.wait()?.success() {
+        return Err(super::invalid("git refused the request"));
+    }
+    Ok(bytes)
+}
+
+/// The packages closed in the repository's `work_packages.yaml` at
+/// `revision` (ADR-0385 decision 9): read from git, never from a file the
+/// caller names.
+///
+/// # Errors
+///
+/// Fails if the revision is malformed, git cannot show the file, or it
+/// exceeds its bound.
+pub fn closed_packages_at(repository: &Path, revision: &str) -> io::Result<BTreeSet<String>> {
+    if !is_revision(revision) {
+        return Err(super::invalid(
+            "the source revision is not a full commit name",
+        ));
+    }
+    let spec = format!("{revision}:work_packages.yaml");
+    let bytes = git(repository, &["show", &spec], MAX_WORK_PACKAGES_BYTES)?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| super::invalid("work_packages.yaml is not UTF-8"))?;
+    Ok(super::catalog::closed_packages(&text))
+}
+
+/// The repository's checked-out revision, refusing a tree with any change
+/// or untracked file.
+///
+/// # Errors
+///
+/// Fails if git cannot answer, or the tree is not clean.
+pub fn clean_revision(repository: &Path) -> io::Result<String> {
+    let status = git(repository, &["status", "--porcelain"], 1 << 20)?;
+    if !status.is_empty() {
+        return Err(super::invalid("the source tree is not clean"));
+    }
+    let head = git(repository, &["rev-parse", "HEAD"], 128)?;
+    let revision = String::from_utf8_lossy(&head).trim().to_owned();
+    if !is_revision(&revision) {
+        return Err(super::invalid("git named no full commit"));
+    }
+    Ok(revision)
 }
 
 /// A running attempt.
@@ -76,8 +160,6 @@ pub struct Attempt {
     phases: Vec<PhaseRecord>,
     roles: Vec<RoleChange>,
     stop: Option<Stop>,
-    measured: BTreeMap<ProfileId, u64>,
-    history_phase: Option<HistoryPhaseRecord>,
     preflight: Option<CpuCounters>,
     actions: ActionLog,
     observations: ObservationLog,
@@ -141,6 +223,11 @@ impl Attempt {
             ledger,
             manifest.kind,
             &manifest.release_candidate.artifact_sha256,
+            Frozen {
+                manifest_sha256: loaded_manifest.sha256.clone(),
+                catalog_sha256: loaded_catalog.sha256.clone(),
+                schedule_sha256: sha256_hex(&schedule_bytes),
+            },
             now_ms(),
             maintainer_approval,
         )?;
@@ -154,8 +241,6 @@ impl Attempt {
             phases: Vec::new(),
             roles: Vec::new(),
             stop: None,
-            measured: BTreeMap::new(),
-            history_phase: None,
             preflight: None,
             actions: ActionLog::create(&dir.join(files::ACTIONS))?,
             observations: ObservationLog::create(&dir.join(files::OBSERVATIONS))?,
@@ -312,16 +397,6 @@ impl Attempt {
         self.stop
     }
 
-    /// Records a profile's measured seconds.
-    pub fn measured(&mut self, profile: ProfileId, seconds: u64) {
-        self.measured.insert(profile, seconds);
-    }
-
-    /// Records the history phase as it ran.
-    pub fn history_phase(&mut self, record: HistoryPhaseRecord) {
-        self.history_phase = Some(record);
-    }
-
     /// Appends one action result.
     ///
     /// # Errors
@@ -354,9 +429,16 @@ impl Attempt {
         self,
         source: Source,
         postflight: Option<CpuCounters>,
-        closed_packages: &BTreeSet<String>,
-        shake_down_receipt_sha256: Option<String>,
+        repository: &Path,
     ) -> io::Result<Verdict> {
+        // A campaign binds the shake-down receipt it carries; the validator
+        // resolves and validates it.
+        let shake_down = self.dir.join(files::SHAKE_DOWN).join(files::RECEIPT);
+        let shake_down_receipt_sha256 = if fs::symlink_metadata(&shake_down).is_ok() {
+            Some(sha256_hex(&super::read_bounded(&shake_down)?))
+        } else {
+            None
+        };
         let provider = ProviderSummary {
             schema: PROVIDER_SCHEMA.into(),
             provider: ProviderKind::Local,
@@ -415,15 +497,9 @@ impl Attempt {
             host_validity,
             phases: self.phases.clone(),
             roles: self.roles.clone(),
-            history_phase: self.history_phase.clone(),
-            measured: self
-                .measured
-                .iter()
-                .map(|(profile, seconds)| Measured {
-                    profile: *profile,
-                    seconds: *seconds,
-                })
-                .collect(),
+            // Derived from the history in `publish`, never recorded here.
+            history_phase: None,
+            measured: Vec::new(),
             history: HistorySummary {
                 checker: crate::history::CHECKER.into(),
                 operations: 0,
@@ -438,13 +514,7 @@ impl Attempt {
             partial_cause: None,
             findings: Vec::new(),
         };
-        publish(
-            &self.dir,
-            &self.ledger,
-            receipt,
-            closed_packages,
-            self.attempt,
-        )
+        publish(&self.dir, &self.ledger, receipt, repository, self.attempt)
     }
 
     fn machines_export(&self) -> BTreeMap<String, (u64, Option<u64>)> {
@@ -462,12 +532,26 @@ fn publish(
     dir: &Path,
     ledger: &Path,
     mut receipt: Receipt,
-    closed_packages: &BTreeSet<String>,
+    repository: &Path,
     attempt: u32,
 ) -> io::Result<Verdict> {
     let manifest: Loaded<Manifest> = load(&dir.join(files::MANIFEST))?;
     let catalog: Loaded<Catalog> = load(&dir.join(files::CATALOG))?;
     let schedule: Loaded<Schedule> = load(&dir.join(files::SCHEDULE))?;
+    // The documents are the ones frozen at registration, or nothing is
+    // published.
+    let frozen = Ledger::load_or_empty(ledger)?
+        .entry(attempt)
+        .map(|e| e.frozen.clone())
+        .ok_or_else(|| super::invalid("the attempt is not in the ledger"))?;
+    if frozen.manifest_sha256 != manifest.sha256
+        || frozen.catalog_sha256 != catalog.sha256
+        || frozen.schedule_sha256 != schedule.sha256
+    {
+        return Err(super::invalid(
+            "a document differs from the one the attempt froze at registration",
+        ));
+    }
     let topology: Loaded<Topology> = load(&dir.join(files::TOPOLOGY_SHAPE))?;
     let provider: Loaded<ProviderSummary> = load(&dir.join(files::PROVIDER))?;
     let (actions, actions_sha) = super::action::read(&dir.join(files::ACTIONS))?;
@@ -490,10 +574,15 @@ fn publish(
         &scratch,
         &manifest.document.checker_config(),
     )?);
-    receipt.scenarios = super::action::coverage(&catalog.document, &actions);
+    receipt.scenarios = super::action::coverage(&catalog.document, &schedule.document, &actions);
+    let facts = HistoryFacts::scan(&history)?;
+    receipt.measured = facts.measured(&manifest.document);
+    receipt.history_phase = facts
+        .history_phase(&manifest.document)
+        .map_err(|_| super::invalid("the history records a step the manifest cannot name"))?;
     // The receipt claims what the validator derives; a rejected receipt
     // keeps its findings and is never classified.
-    let first = validate_with(dir, ledger, &receipt, closed_packages)?;
+    let first = validate_with(dir, ledger, &receipt, repository, 0)?;
     if let Some((class, cause)) = first.derived {
         receipt.classification = class;
         receipt.partial_cause = cause;
@@ -508,7 +597,7 @@ fn publish(
     }
     let receipt_bytes = canonical_bytes(&receipt)?;
     write_durably(&dir.join(files::RECEIPT), &receipt_bytes)?;
-    let verdict = validate_directory(dir, ledger, closed_packages)?;
+    let verdict = validate_directory(dir, ledger, repository)?;
     write_durably(&dir.join(files::VERDICT), &canonical_bytes(&verdict)?)?;
     let _ = fs::remove_dir_all(&scratch);
     match verdict.class {
@@ -554,8 +643,26 @@ fn validate_with(
     dir: &Path,
     ledger: &Path,
     receipt: &Receipt,
-    closed_packages: &BTreeSet<String>,
+    repository: &Path,
+    depth: u32,
 ) -> io::Result<Verdict> {
+    let closed_packages = &closed_packages_at(repository, &receipt.source.revision)?;
+    // A shake-down directory is resolved one level deep only: a campaign's
+    // shake-down carries none of its own.
+    let shake_down_dir = dir.join(files::SHAKE_DOWN);
+    let shake_down = if depth == 0 && fs::symlink_metadata(&shake_down_dir).is_ok() {
+        let bytes = super::read_bounded(&shake_down_dir.join(files::RECEIPT))?;
+        let inner: Receipt = serde_json::from_slice(&bytes)
+            .map_err(|_| super::invalid("the shake-down receipt does not parse"))?;
+        let verdict = validate_parsed(&shake_down_dir, ledger, &bytes, repository, depth + 1)?;
+        Some(ShakeDownEvidence {
+            receipt_sha256: sha256_hex(&bytes),
+            class: verdict.class,
+            artifact_sha256: inner.candidate.artifact_sha256,
+        })
+    } else {
+        None
+    };
     let manifest: Loaded<Manifest> = load(&dir.join(files::MANIFEST))?;
     let catalog: Loaded<Catalog> = load(&dir.join(files::CATALOG))?;
     let schedule: Loaded<Schedule> = load(&dir.join(files::SCHEDULE))?;
@@ -566,7 +673,13 @@ fn validate_with(
         super::observation::read(&dir.join(files::OBSERVATIONS))?;
     let ledger = Ledger::load_or_empty(ledger)?;
     let receipt_value = serde_json::to_value(receipt).map_err(io::Error::other)?;
-    let scratch = dir.join("scratch-validate");
+    // The complete check spills outside the attempt directory, which may be
+    // committed evidence.
+    let scratch = std::env::temp_dir().join(format!(
+        "riffdb-endurance-validate-{}-{}-{depth}",
+        std::process::id(),
+        now_ms()
+    ));
     fs::create_dir_all(&scratch)?;
     let verdict = validate(&Inputs {
         receipt,
@@ -582,10 +695,11 @@ fn validate_with(
         observations: &observations,
         observations_sha256: &observations_sha,
         closed_packages,
-        history: Some(HistoryInput {
+        history: HistoryInput {
             files: history_files(dir)?,
             scratch: scratch.clone(),
-        }),
+        },
+        shake_down,
     });
     let _ = fs::remove_dir_all(&scratch);
     verdict
@@ -597,18 +711,24 @@ fn validate_with(
 /// # Errors
 ///
 /// Fails if a file cannot be read or parsed.
-pub fn validate_directory(
+pub fn validate_directory(dir: &Path, ledger: &Path, repository: &Path) -> io::Result<Verdict> {
+    let bytes = super::read_bounded(&dir.join(files::RECEIPT))?;
+    validate_parsed(dir, ledger, &bytes, repository, 0)
+}
+
+fn validate_parsed(
     dir: &Path,
     ledger: &Path,
-    closed_packages: &BTreeSet<String>,
+    bytes: &[u8],
+    repository: &Path,
+    depth: u32,
 ) -> io::Result<Verdict> {
-    let bytes = super::read_bounded(&dir.join(files::RECEIPT))?;
     let receipt_value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| super::invalid("the receipt does not parse"))?;
+        serde_json::from_slice(bytes).map_err(|_| super::invalid("the receipt does not parse"))?;
     let receipt: Receipt = serde_json::from_value(receipt_value.clone())
         .map_err(|_| super::invalid("the receipt is not a v1 receipt"))?;
     // Scan the receipt exactly as published, unknown members included.
-    let mut verdict = validate_with(dir, ledger, &receipt, closed_packages)?;
+    let mut verdict = validate_with(dir, ledger, &receipt, repository, depth)?;
     let disclosed = super::disclosure::scan(&receipt_value);
     if !disclosed.is_empty() {
         verdict.class = None;

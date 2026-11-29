@@ -564,6 +564,23 @@ pub struct Migration {
     pub prepared_ns: u64,
 }
 
+/// One completed step of the manifest's history phase (ADR-0399 decision
+/// 11), on the load machine's monotonic clock like every operation: the
+/// validator counts the history-phase operations and places the measured
+/// window from these and the operations' own times.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    /// The database name.
+    pub database: String,
+    /// The step, as the manifest names it (`seed_and_run`, `promotion`, ...).
+    pub step: String,
+    /// When the step began.
+    pub started_ns: u64,
+    /// When the step was observed complete.
+    pub ended_ns: u64,
+}
+
 /// One history line.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -614,6 +631,8 @@ pub enum Record {
     Profile(DatabaseProfile),
     /// A same-key outcome lookup.
     Lookup(Lookup),
+    /// A completed history-phase step.
+    Step(Step),
 }
 
 impl Record {
@@ -636,6 +655,7 @@ impl Record {
             Self::Promotion(r) => Some(r.observed_ns),
             Self::Migration(r) => Some(r.prepared_ns),
             Self::Lookup(r) => Some(r.return_ns),
+            Self::Step(r) => Some(r.ended_ns),
             Self::Header(_)
             | Self::Profile(_)
             | Self::Log(_)
@@ -784,6 +804,11 @@ impl Record {
             Self::Promotion(p) => name(&p.database, "database"),
             Self::Migration(m) => name(&m.database, "database"),
             Self::Profile(p) => name(&p.database, "database"),
+            Self::Step(s) => {
+                name(&s.database, "database")?;
+                name(&s.step, "step")?;
+                interval(s.started_ns, s.ended_ns)
+            }
             Self::Lookup(l) => {
                 name(&l.node, "node")?;
                 name(&l.database, "database")?;

@@ -23,6 +23,7 @@ pub mod budget;
 pub mod catalog;
 pub mod container;
 pub mod disclosure;
+pub mod evidence;
 pub mod fault;
 pub mod gate;
 pub mod host;
@@ -156,6 +157,17 @@ pub enum FindingCode {
     ScenarioSkipped,
     /// A scenario's prerequisite package is not closed at the source revision.
     PrerequisiteOpen,
+    /// A scheduled action that should have run has no result.
+    ActionMissing,
+    /// A witness lies outside its action's window or phase, or a witness or
+    /// evidence digest is reused across actions.
+    WitnessInvalid,
+    /// A receipt record (roles, phases, stop, faults) disagrees with the
+    /// evidence it must follow from.
+    EvidenceDisagrees,
+    /// A campaign's shake-down receipt is absent, unresolvable, or not a
+    /// validated shake-down of the same candidate.
+    ShakeDownMissing,
 }
 
 /// Lowercase hex SHA-256 of `bytes`.

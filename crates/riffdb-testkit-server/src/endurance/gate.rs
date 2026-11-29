@@ -146,6 +146,11 @@ const MAX_PAGES: usize = 4096;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most causal reads one catch-up witness makes.
 const CATCH_UP_ATTEMPTS: u32 = 6;
+/// The writes a stalled follower must stay behind across.
+const STALL_ROUNDS: u32 = 3;
+/// How long a stopped daemon is given to answer health before it counts as
+/// unresponsive.
+const UNRESPONSIVE_WITHIN: Duration = Duration::from_secs(2);
 /// The time the deadline rule allows for deleting one workstation machine.
 const DELETION_MS: u64 = 60_000;
 
@@ -368,8 +373,12 @@ struct Cluster {
     head: u64,
     next_element: u64,
     counts: Counts,
-    open_faults: BTreeMap<String, String>,
+    /// Each open fault (its action's identifier) and the targets it still
+    /// holds.
+    open_faults: BTreeMap<String, BTreeSet<String>>,
     severed: BTreeSet<String>,
+    /// The final checkpoint's bound, from the manifest.
+    checkpoint_bound_ns: u64,
 }
 
 fn tls_config(secrets: &Path, address: SocketAddr) -> io::Result<TlsClientConfig> {
@@ -546,6 +555,14 @@ hold_id = "{hold}"
     }
 
     /// The slot's applied application frontier.
+    /// Whether `slot` fails to answer health within the client's bound.
+    async fn unresponsive(&self, slot: &str) -> bool {
+        !matches!(
+            tokio::time::timeout(UNRESPONSIVE_WITHIN, self.health(slot)).await,
+            Ok(Ok(_))
+        )
+    }
+
     async fn applied(&self, slot: &str) -> io::Result<u64> {
         let health = self.health(slot).await?;
         let replication = health
@@ -782,8 +799,11 @@ hold_id = "{hold}"
         Ok(())
     }
 
-    fn fault(&mut self, id: &str, target: &str, class: FaultClass) -> io::Result<()> {
-        self.open_faults.insert(target.into(), id.into());
+    /// Injects the fault of action `id` on `targets`: one history fault per
+    /// action, open until every target's recovery is observed.
+    fn fault(&mut self, id: &str, targets: &[&str], class: FaultClass) -> io::Result<()> {
+        self.open_faults
+            .insert(id.into(), targets.iter().map(|t| (*t).to_owned()).collect());
         self.recorder.record(&Record::Fault(Fault {
             id: id.into(),
             class,
@@ -791,8 +811,22 @@ hold_id = "{hold}"
         }))
     }
 
-    fn recovered(&mut self, target: &str) -> io::Result<()> {
-        if let Some(id) = self.open_faults.remove(target) {
+    /// Closes `target`'s part of every open fault, but only on an observed
+    /// recovery: an unobserved one leaves the fault open, and a complete
+    /// history with an open fault fails. A fault closes once no target
+    /// remains.
+    fn recovered(&mut self, target: &str, observed: bool) -> io::Result<()> {
+        if !observed {
+            return Ok(());
+        }
+        let mut closed = Vec::new();
+        for (id, targets) in &mut self.open_faults {
+            if targets.remove(target) && targets.is_empty() {
+                closed.push(id.clone());
+            }
+        }
+        for id in closed {
+            self.open_faults.remove(&id);
             self.recorder.finish(|now| {
                 Record::Recovered(Recovered {
                     id,
@@ -811,13 +845,37 @@ hold_id = "{hold}"
             .map(|((from, _), _)| from.clone())
     }
 
+    /// Whether `follower` stays behind across [`STALL_ROUNDS`] writes: after
+    /// each, its applied frontier is below the head and has not passed the
+    /// frontier it held before the first, while the head advances and every
+    /// other reachable follower catches up to it at the end.
     async fn stalled(&mut self, follower: &str) -> io::Result<Option<String>> {
-        for _ in 0..3 {
+        let held = self.applied(follower).await?;
+        for _ in 0..STALL_ROUNDS {
+            let head = self.head;
             self.write().await?;
+            let applied = self.applied(follower).await?;
+            if self.head <= head || applied >= self.head || applied > held {
+                return Ok(None);
+            }
         }
-        let applied = self.applied(follower).await?;
-        Ok((applied < self.head)
-            .then(|| "the follower's applied frontier stalled below the primary head".to_owned()))
+        let peers = self
+            .reachable_followers()
+            .into_iter()
+            .filter(|p| p != follower)
+            .collect::<Vec<_>>();
+        for peer in peers {
+            if self.caught_up(&peer).await?.is_none() {
+                return Ok(None);
+            }
+            if self.applied(follower).await? > held {
+                return Ok(None);
+            }
+        }
+        Ok(Some(
+            "the follower stayed behind across a bounded series of reads while the head and its peers advanced"
+                .to_owned(),
+        ))
     }
 
     async fn caught_up(&mut self, follower: &str) -> io::Result<Option<String>> {
@@ -858,8 +916,8 @@ hold_id = "{hold}"
                 evidence.push_str(&format!("cut {cut}"));
                 for link in &links {
                     self.severed.insert(link.clone());
-                    self.fault(&scheduled.id, link, FaultClass::Other)?;
                 }
+                self.fault(&scheduled.id, &ids, FaultClass::Other)?;
                 let followers = links
                     .iter()
                     .filter_map(|l| self.follower_of_link(l))
@@ -879,8 +937,8 @@ hold_id = "{hold}"
                 if let Some(follower) = self.follower_of_link(&link) {
                     witness = self.caught_up(&follower).await?;
                 }
-                // The fault window closes once recovery is observed.
-                self.recovered(&link)?;
+                // The fault window closes only on observed recovery.
+                self.recovered(&link, witness.is_some())?;
             }
             LocalMechanism::HealAll => {
                 self.relays.heal_all();
@@ -890,13 +948,13 @@ hold_id = "{hold}"
                     all &= self.caught_up(&follower).await?.is_some();
                 }
                 for link in &links {
-                    self.recovered(link)?;
+                    self.recovered(link, all)?;
                 }
                 witness = all.then(|| "every follower served a causal read at the head".to_owned());
             }
             LocalMechanism::Delay(link, millis) => {
                 self.relays.link(&link)?.delay(millis)?;
-                self.fault(&scheduled.id, &link, FaultClass::Other)?;
+                self.fault(&scheduled.id, &[link.as_str()], FaultClass::Other)?;
                 if let Some(follower) = self.follower_of_link(&link) {
                     witness = self
                         .stalled(&follower)
@@ -921,12 +979,12 @@ hold_id = "{hold}"
                         } else {
                             FaultClass::Other
                         };
-                        self.fault(&scheduled.id, &slot, class)?;
+                        self.fault(&scheduled.id, &[slot.as_str()], class)?;
                         let exit = container.kill(runtime)?;
                         attempt.role(&slot, Role::Down);
                         evidence.push_str(&format!("exit {}", exit.status));
-                        witness = (!exit.status.success())
-                            .then(|| "the daemon's exit on SIGKILL was observed".to_owned());
+                        witness = killed(exit.status)
+                            .then(|| "the daemon exited with SIGKILL's status".to_owned());
                     }
                     "STOP" => {
                         runtime.signal(
@@ -936,8 +994,11 @@ hold_id = "{hold}"
                                 .name,
                             "STOP",
                         )?;
-                        self.fault(&scheduled.id, &slot, FaultClass::Other)?;
-                        witness = Some("the runtime stopped the daemon".to_owned());
+                        self.fault(&scheduled.id, &[slot.as_str()], FaultClass::Other)?;
+                        witness = self
+                            .unresponsive(&slot)
+                            .await
+                            .then(|| "the stopped daemon did not answer health".to_owned());
                     }
                     _ => {
                         runtime.signal(
@@ -952,7 +1013,7 @@ hold_id = "{hold}"
                             .await
                             .ok()
                             .map(|_| "the resumed daemon answered health".to_owned());
-                        self.recovered(&slot)?;
+                        self.recovered(&slot, witness.is_some())?;
                     }
                 }
             }
@@ -962,7 +1023,7 @@ hold_id = "{hold}"
                     .spec(&self.image, &self.secrets, &self.run)
                     .name;
                 runtime.signal(&name, "STOP")?;
-                self.fault(&scheduled.id, &slot, FaultClass::Other)?;
+                self.fault(&scheduled.id, &[slot.as_str()], FaultClass::Other)?;
                 // The stall's length is the fault itself.
                 tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
                 runtime.signal(&name, "CONT")?;
@@ -971,7 +1032,7 @@ hold_id = "{hold}"
                     .await
                     .ok()
                     .map(|_| "the stalled daemon answered health after resuming".to_owned());
-                self.recovered(&slot)?;
+                self.recovered(&slot, witness.is_some())?;
             }
             LocalMechanism::Restart(slot) => {
                 let node = self
@@ -989,7 +1050,7 @@ hold_id = "{hold}"
                     (self.counts.writes_ok > before)
                         .then(|| "the restarted primary acknowledged a write".to_owned())
                 };
-                self.recovered(&slot)?;
+                self.recovered(&slot, witness.is_some())?;
             }
             LocalMechanism::Skip(reason) => {
                 outcome = Outcome::Skipped;
@@ -999,6 +1060,7 @@ hold_id = "{hold}"
         if witness.is_none() && outcome == Outcome::Ok {
             evidence.push_str(" unwitnessed");
         }
+        let finished_ms = now_ms().max(started_ms);
         Ok(ActionResult {
             schema: ACTION_RESULT_SCHEMA.into(),
             action: scheduled.id.clone(),
@@ -1012,7 +1074,7 @@ hold_id = "{hold}"
                 .map(str::to_owned)
                 .collect(),
             started_ms,
-            finished_ms: now_ms().max(started_ms),
+            finished_ms,
             outcome,
             skipped: skipped
                 .filter(|_| outcome == Outcome::Skipped)
@@ -1022,7 +1084,7 @@ hold_id = "{hold}"
             after: Some(self.head),
             witness: witness.map(|observation| Witness {
                 observation,
-                observed_ms: now_ms(),
+                observed_ms: finished_ms,
             }),
         })
     }
@@ -1102,7 +1164,7 @@ hold_id = "{hold}"
                 database,
                 started_ns: started,
                 reached_ns: reached,
-                bound_ns: 60_000_000_000,
+                bound_ns: self.checkpoint_bound_ns,
                 final_checkpoint: true,
                 nodes,
             })
@@ -1582,6 +1644,7 @@ async fn bring_up(
         counts: Counts::default(),
         open_faults: BTreeMap::new(),
         severed: BTreeSet::new(),
+        checkpoint_bound_ns: u64::from(documents.manifest.checkpoint_bound_seconds) * 1_000_000_000,
     };
     // Setup on the primary under local acknowledgement.
     let primary = policy.primary.clone();
@@ -1633,6 +1696,15 @@ async fn bring_up(
     cluster.module = deploy(&mut client, &cluster.operator).await?;
     cluster.caller = application_caller(&mut client, &cluster.operator, cluster.module).await?;
     let health = cluster.health(&primary).await?;
+    // The daemon reports the revision it was built from; the receipt's
+    // source must be that revision.
+    if health.build.as_ref().map(|b| b.git_revision.as_str())
+        != Some(config.source.revision.as_str())
+    {
+        return Err(other(
+            "the daemon was not built from the receipt's source revision",
+        ));
+    }
     let lineage = Lineage {
         database_id: health
             .database_lineage
@@ -1755,7 +1827,7 @@ async fn drive(
         Ok(cluster) => cluster,
         Err(error) => return Err((None, error)),
     };
-    match workload(&mut cluster, profile, phase, documents, runtime, attempt).await {
+    match workload(&mut cluster, phase, documents, runtime, attempt).await {
         Ok(()) => Ok(Box::new(cluster)),
         Err(error) => Err((Some(Box::new(cluster)), error)),
     }
@@ -1763,15 +1835,17 @@ async fn drive(
 
 async fn workload(
     cluster: &mut Cluster,
-    profile: ProfileId,
     phase: Phase,
     documents: &Documents,
     runtime: &Runtime,
     attempt: &mut Attempt,
 ) -> io::Result<()> {
+    cluster.observe(runtime, attempt).await?;
+    // The measured window is the history's own span from its first
+    // operation; that operation precedes the clock the minimum runs on.
+    cluster.step().await?;
     let started = Instant::now();
     let measured_minimum = Duration::from_secs(u64::from(cluster.policy.measured_minutes) * 60);
-    cluster.observe(runtime, attempt).await?;
     let actions = documents
         .schedule
         .actions
@@ -1799,7 +1873,6 @@ async fn workload(
         }
         cluster.step().await?;
     }
-    attempt.measured(profile, started.elapsed().as_secs());
     cluster.checkpoint().await?;
     cluster.observe(runtime, attempt).await
 }
@@ -1811,6 +1884,12 @@ async fn workload(
 ///
 /// Fails if the gate cannot be set up, or the validator rejects its receipt.
 pub fn run(config: &GateConfig) -> io::Result<Verdict> {
+    // The receipt's revision is the binaries' own, from a clean tree.
+    if !config.source.clean || !super::attempt::is_revision(&config.source.revision) {
+        return Err(other(
+            "the gate runs only from a clean tree at a full revision",
+        ));
+    }
     let runtime = Runtime::podman()?;
     let documents = documents(&config.fixtures, candidate(&config.binaries)?)?;
     fs::create_dir_all(&config.work)?;
@@ -1904,7 +1983,7 @@ pub fn run(config: &GateConfig) -> io::Result<Verdict> {
     }
     runtime.remove_image(&image);
     let postflight = super::host::observe_local().ok();
-    let verdict = attempt.seal(config.source.clone(), postflight, &BTreeSet::new(), None);
+    let verdict = attempt.seal(config.source.clone(), postflight, &config.repository);
     match (failure, verdict) {
         (Some(error), Ok(verdict)) => Err(other(format!(
             "the gate stopped early ({error}); the receipt is classified {:?}",
@@ -1912,4 +1991,11 @@ pub fn run(config: &GateConfig) -> io::Result<Verdict> {
         ))),
         (_, verdict) => verdict,
     }
+}
+
+/// Whether a container's exit is `SIGKILL`'s: killed by signal 9, or the
+/// runtime's conventional status 128 + 9.
+fn killed(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.signal() == Some(9) || status.code() == Some(137)
 }

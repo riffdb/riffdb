@@ -61,6 +61,21 @@ fn multi_node_endurance_validator_rejects_every_failure_class() {
         "oracle violation inside a host-invalid window",
         "unregistered attempt",
         "clean campaign attempt",
+        // The review's counterexamples: every summary is derived from the
+        // raw evidence, and every scheduled action has a result.
+        "forged measured duration: the receipt claims hours the history lacks",
+        "forged history-phase operations",
+        "history deleted: no operation recorded",
+        "profile B's database has no history",
+        "no role changes recorded",
+        "a scheduled action without a result",
+        "a scenario scheduled for one run in a campaign",
+        "a witness observed outside its action's window",
+        "an evidence digest reused across actions",
+        "a history fault that never recovers",
+        "an unrecovered fault does not excuse a later violation",
+        "the manifest rewritten after registration",
+        "a shake-down digest that resolves to nothing",
     ] {
         assert!(names.contains(required), "no case {required}");
     }
@@ -222,6 +237,19 @@ fn multi_node_endurance_rejects_a_committed_cloud_topology() {
     }
     // A file named like a cloud topology fails whatever it holds.
     assert!(!check_committed("multi-node-topology-cloud.json", &local_bytes).is_empty());
+    // A cloud topology nested anywhere in an unrelated document is found by
+    // its content.
+    let nested = serde_json::json!({"evidence": {"attempt": [serde_json::from_slice::<serde_json::Value>(&cloud_bytes).expect("parses")]}});
+    let findings = check_committed(
+        "release/evidence/anything.json",
+        &serde_json::to_vec(&nested).expect("serializes"),
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == FindingCode::CommittedCloudTopology),
+        "{findings:?}"
+    );
     // An unrelated JSON document is not a topology.
     assert!(check_committed("fixtures/other.json", br#"{"a": 1}"#).is_empty());
 }
@@ -256,6 +284,15 @@ fn multi_node_endurance_evidence_names_slots_only() {
         ("--config", DisclosureClass::ProcessArguments),
         ("line one\nline two", DisclosureClass::RawLog),
         ("/home/operator", DisclosureClass::HomePath),
+        (
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            DisclosureClass::Credential,
+        ),
+        ("xoxp-1234567890-abcdefghij", DisclosureClass::Credential),
+        ("AKIAABCDEFGHIJKLMNOP", DisclosureClass::Credential),
+        ("1234567890123456789", DisclosureClass::ResourceName),
+        ("sample-bench-293413", DisclosureClass::ProjectOrAccount),
+        ("2026-11-28 10:00:00 ready", DisclosureClass::RawLog),
     ] {
         assert_eq!(classify_text(text), Some(class), "{text}");
     }

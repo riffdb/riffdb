@@ -182,58 +182,73 @@ pub fn read(path: &Path) -> io::Result<(Vec<ActionResult>, String)> {
     Ok((results, crate::history::recorder::hex(&digest.finalize())))
 }
 
-/// One scenario's coverage, derived from action results.
+/// One scenario's coverage, derived from the schedule's runs and the action
+/// results (ADR-0385 decision 11 counts runs, not actions).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Coverage {
     /// The scenario.
     pub id: String,
-    /// Actions that ran.
+    /// Runs whose every action ran.
     pub runs: u32,
-    /// Actions that ran with their witness recorded.
+    /// Runs whose every action ran with its witness recorded.
     pub witnessed: u32,
-    /// Actions skipped for an open prerequisite.
+    /// Runs with an action skipped for an open prerequisite.
     pub skipped_prerequisite: u32,
-    /// Actions skipped for any other reason, or failed.
+    /// Runs with an action skipped for any other reason, failed, or absent.
     pub skipped_other: u32,
 }
 
 /// Each catalog scenario's coverage, in catalog order.
 #[must_use]
-pub fn coverage(catalog: &Catalog, results: &[ActionResult]) -> Vec<Coverage> {
-    let mut by_id: BTreeMap<&str, Coverage> = catalog
-        .scenarios
-        .iter()
-        .map(|s| {
-            (
-                s.id.as_str(),
-                Coverage {
-                    id: s.id.clone(),
-                    ..Coverage::default()
-                },
-            )
-        })
-        .collect();
-    for result in results {
-        let Some(entry) = result.scenario.as_deref().and_then(|id| by_id.get_mut(id)) else {
-            continue;
-        };
-        match (result.outcome, result.skipped) {
-            (Outcome::Ok, _) => {
-                entry.runs += 1;
-                if result.witness.is_some() {
-                    entry.witnessed += 1;
-                }
-            }
-            (Outcome::Skipped, Some(SkipReason::PrerequisiteOpen)) => {
-                entry.skipped_prerequisite += 1;
-            }
-            (Outcome::Skipped | Outcome::Failed, _) => entry.skipped_other += 1,
+pub fn coverage(
+    catalog: &Catalog,
+    schedule: &super::schedule::Schedule,
+    results: &[ActionResult],
+) -> Vec<Coverage> {
+    let by_action: BTreeMap<&str, &ActionResult> =
+        results.iter().map(|r| (r.action.as_str(), r)).collect();
+    let mut runs: BTreeMap<(&str, u32), Vec<Option<&ActionResult>>> = BTreeMap::new();
+    for scheduled in &schedule.actions {
+        if let (Some(scenario), Some(run)) = (scheduled.scenario.as_deref(), scheduled.run) {
+            runs.entry((scenario, run))
+                .or_default()
+                .push(by_action.get(scheduled.id.as_str()).copied());
         }
     }
     catalog
         .scenarios
         .iter()
-        .filter_map(|s| by_id.remove(s.id.as_str()))
+        .map(|s| {
+            let mut entry = Coverage {
+                id: s.id.clone(),
+                ..Coverage::default()
+            };
+            for ((_, _), results) in runs.range((s.id.as_str(), 0)..=(s.id.as_str(), u32::MAX)) {
+                let prerequisite = results.iter().any(|r| {
+                    r.is_some_and(|r| {
+                        r.outcome == Outcome::Skipped
+                            && r.skipped == Some(SkipReason::PrerequisiteOpen)
+                    })
+                });
+                let ran = results
+                    .iter()
+                    .all(|r| r.is_some_and(|r| r.outcome == Outcome::Ok));
+                if prerequisite {
+                    entry.skipped_prerequisite += 1;
+                } else if ran {
+                    entry.runs += 1;
+                    if results
+                        .iter()
+                        .all(|r| r.is_some_and(|r| r.witness.is_some()))
+                    {
+                        entry.witnessed += 1;
+                    }
+                } else {
+                    entry.skipped_other += 1;
+                }
+            }
+            entry
+        })
         .collect()
 }

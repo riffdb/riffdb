@@ -658,9 +658,11 @@ harness, and a misclassified error is an injected-defect test.
     overflow bucket. Fault windows are reported, not dropped. The gate is that
     fault-free windows sustain the offered rates with p99 under one second.
 14. **Retries.** At most three outer retries per logical operation, each
-    inside an observed fault window (from the action's injection to its
-    recovered witness) plus 60 seconds. A retry outside one is an unexplained
-    error.
+    inside an observed fault window plus 60 seconds. A fault window runs from
+    the action's injection to its observed recovery and closes only on that
+    observation: a fault whose recovery is never observed fails a complete
+    history, and its window shrinks to the injection, so it excuses nothing
+    after it. A retry outside a window is an unexplained error.
 15. **Resources.** Memory, database, journal, backup, queue, and backlog
     growth stay inside the declared fixed-plus-retained model on every node,
     including the ANN cache term; no backlog rises through the final
@@ -1012,10 +1014,36 @@ on separate machines the device-mapper stall of the data disk and the clock
 step with time synchronisation disabled; provider-record binding from a
 Compute Engine export; and the validator, which derives the class itself and
 checks the history through the checker under the manifest's
-database-to-profile binding (`Manifest::checker_config`). Its self-test plants
-every failure class. `./scripts/check-multi-node-endurance` (in the full
-battery) runs that self-test and refuses a committed cloud topology or an
-evidence document naming anything but slots and specifications;
+database-to-profile binding (`Manifest::checker_config`).
+
+The validator trusts no summary the receipt carries. It derives each
+profile's measured duration and the history phase (its steps, in order, and
+its operation count) from the history's own records and times, and rejects a
+receipt whose summaries differ. Every manifest database needs operations and
+a final checkpoint at the manifest's bound. Every scheduled action needs a
+result, unless a recorded stop precedes its due time. A campaign runs each
+scenario at least twice unless the catalog marks it once-only, counting runs,
+not actions. A witness lies inside its action's window and phase, and no
+witness or evidence digest repeats. The history's faults are exactly the
+injecting actions that ran. Each slot takes its manifest role, and each kill
+or restart changes its slot's role inside the action. The manifest, catalog,
+and schedule are the ones the ledger froze at registration, and seal refuses
+anything else. The source tree is clean. A campaign's `shake-down/`
+directory must hold a shake-down of the same candidate that validates.
+Closed packages are read with `git show <revision>:work_packages.yaml` at the
+receipt's revision, never from a file the caller names.
+
+Host validity is the harness's own raw counters, re-derived but not
+cross-checked: no independent host record exists on a workstation, and the
+cloud executor that would bind one is not built.
+
+The self-test plants one counterexample per case: the decision-17 classes,
+each rejection above, the budget and teardown rules, and each disclosure
+class. `./scripts/check-multi-node-endurance` (in the full battery) runs it.
+It also checks every tracked JSON file for a cloud topology description,
+found by content at any depth; an unreadable, oversized, or linked file
+fails. It scans committed evidence for anything but slots and specifications,
+and re-validates the committed exit-gate attempt.
 `multi-node-topology-cloud*.json` is ignored.
 
 `./scripts/check-multi-node-endurance-local` is the local exit gate: from
@@ -1025,13 +1053,21 @@ profile B pair start from the candidate's release image in workstation
 containers, every peer and client connection through its link's relay. A
 relayed partition and a kill run in each profile under a sequential recorded
 workload, the final checkpoint pages every log from every node, and the
-receipt must classify `shake_down`. It needs podman and release binaries and
-creates no cloud resource.
+receipt must classify `shake_down`. It needs podman and a clean tree. The
+release binaries must be built from that tree with
+`RIFFDB_GIT_REVISION=$(git rev-parse HEAD)`, and the gate refuses a daemon
+that reports another revision. It creates no cloud resource. Its whole
+attempt directory and ledger are committed under
+`release/evidence/multi-node-endurance/exit-gate/`, and
+`multi-node-endurance validate --attempt <that> --ledger <that>/ledger.json
+--repository .` reproduces its verdict.
 
-Cloud execution is plan-only in this release: `multi-node-endurance plan`
-prints the provisioning, fault, and teardown steps for an operator-local cloud
-topology (generic `test<N>` resource names only) and runs nothing. The first
-run of those steps on separate machines is WP-975's calibration.
+Cloud execution is plan-only, with no executor: `multi-node-endurance plan`
+prints the provisioning, fault, and teardown steps for an operator-local
+cloud topology (generic `test<N>` resource names only), and nothing runs
+them. A clock step disables time synchronisation, steps the clock, and turns
+synchronisation back on. Running those steps on separate machines is the
+first job of WP-975's calibration.
 
 The local gate has no control plane: until ADR-0387's control plane lands,
 profile A runs without voters or automatic failover, its followers are

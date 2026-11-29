@@ -5,8 +5,9 @@
 use super::action::{ActionResult, Coverage, coverage};
 use super::budget::{MINUTE_MS, deadline_ms};
 use super::catalog::Catalog;
+use super::evidence::HistoryFacts;
 use super::ledger::Ledger;
-use super::manifest::{AttemptKind, HISTORY_STEPS, Manifest};
+use super::manifest::{AttemptKind, Manifest};
 use super::provider::{ProviderSummary, Provisioning};
 use super::receipt::{HistorySummary, Receipt, StopReason, history_sha256};
 use super::schedule::Schedule;
@@ -85,8 +86,22 @@ pub struct Inputs<'a> {
     pub observations_sha256: &'a str,
     /// Packages closed in `work_packages.yaml` at the receipt's revision.
     pub closed_packages: &'a BTreeSet<String>,
-    /// The history to check again; without it the receipt's summary stands.
-    pub history: Option<HistoryInput>,
+    /// The history, always checked again: no summary the receipt carries
+    /// stands without it.
+    pub history: HistoryInput,
+    /// The shake-down receipt a campaign binds, resolved and validated.
+    pub shake_down: Option<ShakeDownEvidence>,
+}
+
+/// A resolved shake-down receipt.
+#[derive(Clone, Debug)]
+pub struct ShakeDownEvidence {
+    /// SHA-256 of its receipt file.
+    pub receipt_sha256: String,
+    /// The class its own validation derived (`None` if rejected).
+    pub class: Option<Classification>,
+    /// The candidate's artifact digest it ran.
+    pub artifact_sha256: String,
 }
 
 /// The validator's result.
@@ -126,7 +141,7 @@ fn push(out: &mut Vec<Finding>, code: FindingCode, detail: impl Into<String>) {
 /// Findings that reject the receipt outright: structure, bindings,
 /// disclosure, drift, the ledger, the repeat rules, and the campaign's fixed
 /// topology, durations, and history phase.
-fn rejections(inputs: &Inputs<'_>) -> std::io::Result<Vec<Finding>> {
+fn rejections(inputs: &Inputs<'_>, facts: &HistoryFacts) -> std::io::Result<Vec<Finding>> {
     let receipt = inputs.receipt;
     let manifest = &inputs.manifest.document;
     let topology = inputs.topology;
@@ -199,31 +214,320 @@ fn rejections(inputs: &Inputs<'_>) -> std::io::Result<Vec<Finding>> {
             out.extend(inputs.ledger.repeat_findings(receipt.attempt));
         }
     }
-    if manifest.kind == AttemptKind::Campaign {
-        out.extend(topology.campaign_findings());
-        if receipt.shake_down_receipt_sha256.is_none() {
+    if let Some(entry) = inputs.ledger.entry(receipt.attempt) {
+        let frozen = &entry.frozen;
+        if frozen.manifest_sha256 != inputs.manifest.sha256
+            || frozen.catalog_sha256 != inputs.catalog.sha256
+            || frozen.schedule_sha256 != inputs.schedule.sha256
+        {
+            push(
+                &mut out,
+                FindingCode::DigestMismatch,
+                "a document differs from the one the attempt froze at registration",
+            );
+        }
+    }
+    if !receipt.source.clean {
+        push(
+            &mut out,
+            FindingCode::Drift,
+            "the source tree was not clean",
+        );
+    }
+    let derived_phase = match facts.history_phase(manifest) {
+        Ok(phase) => phase,
+        Err(_) => {
             push(
                 &mut out,
                 FindingCode::Malformed,
-                "a campaign receipt binds no shake-down receipt",
+                "the history records a step the manifest cannot name",
+            );
+            None
+        }
+    };
+    if derived_phase != receipt.history_phase {
+        push(
+            &mut out,
+            FindingCode::ClaimDisagrees,
+            "the receipt's history phase is not the history's",
+        );
+    }
+    if facts.measured(manifest) != receipt.measured {
+        push(
+            &mut out,
+            FindingCode::ClaimDisagrees,
+            "the receipt's measured durations are not the history's",
+        );
+    }
+    let bound_ns = u64::from(manifest.checkpoint_bound_seconds) * 1_000_000_000;
+    for binding in &manifest.databases {
+        // An attempt that ran to its end shows operations and a final
+        // checkpoint for every database it declares; a stopped one is
+        // classified by its stop.
+        let complete = facts
+            .databases
+            .get(&binding.database)
+            .is_some_and(|f| f.operations > 0 && f.final_bound_ns.is_some());
+        if !complete && receipt.stop.is_none() {
+            push(
+                &mut out,
+                FindingCode::EvidenceDisagrees,
+                format!(
+                    "database {:.64} has no operations or no final checkpoint in the history",
+                    binding.database
+                ),
             );
         }
-        let ran = receipt.history_phase.as_ref().is_some_and(|ran| {
-            ran.steps == HISTORY_STEPS
-                && manifest
-                    .history_phase
-                    .as_ref()
-                    .is_some_and(|declared| ran.operations >= declared.operation_count)
+        if let Some(bound) = facts
+            .databases
+            .get(&binding.database)
+            .and_then(|f| f.final_bound_ns)
+            && bound != bound_ns
+        {
+            push(
+                &mut out,
+                FindingCode::Drift,
+                format!(
+                    "database {:.64}'s final checkpoint declares another bound than the manifest",
+                    binding.database
+                ),
+            );
+        }
+    }
+    if let Some(declared) = &manifest.history_phase {
+        let ran = derived_phase.as_ref().is_some_and(|ran| {
+            ran.steps == declared.steps && ran.operations >= declared.operation_count
         });
         if !ran {
             push(
                 &mut out,
                 FindingCode::HistoryPhaseMissing,
-                "the run did not complete the manifest's history phase",
+                "the history does not show the manifest's history phase, in order and in full",
             );
         }
     }
+    if manifest.kind == AttemptKind::Campaign {
+        out.extend(topology.campaign_findings());
+        if manifest.history_phase.is_none() {
+            push(
+                &mut out,
+                FindingCode::HistoryPhaseMissing,
+                "a campaign's manifest declares no history phase",
+            );
+        }
+        let resolved = inputs.shake_down.as_ref().is_some_and(|s| {
+            receipt.shake_down_receipt_sha256.as_deref() == Some(s.receipt_sha256.as_str())
+                && s.class == Some(Classification::ShakeDown)
+                && s.artifact_sha256 == receipt.candidate.artifact_sha256
+        });
+        if !resolved {
+            push(
+                &mut out,
+                FindingCode::ShakeDownMissing,
+                "the campaign's shake-down receipt does not resolve to a validated shake-down of this candidate",
+            );
+        }
+    }
+    evidence_findings(inputs, facts, &mut out);
     Ok(out)
+}
+
+/// The window of `phase` as the receipt records it, closed by its end, the
+/// stop, or nothing.
+fn phase_window(receipt: &Receipt, phase: super::budget::Phase) -> Option<(u64, u64)> {
+    let record = receipt.phase(phase)?;
+    let end = record
+        .ended_ms
+        .or(receipt.stop.map(|s| s.at_ms))
+        .unwrap_or(u64::MAX);
+    Some((record.started_ms, end))
+}
+
+/// The receipt's phases, stop, roles, action results, witnesses, and the
+/// history's faults must agree with each other and with the provider
+/// records.
+#[allow(clippy::too_many_lines, reason = "one rule per receipt record kind")]
+fn evidence_findings(inputs: &Inputs<'_>, facts: &HistoryFacts, out: &mut Vec<Finding>) {
+    use super::receipt::Role;
+    use super::schedule::Action;
+    let receipt = inputs.receipt;
+    let manifest = &inputs.manifest.document;
+    let provider = &inputs.provider.document;
+    let first_created = provider.first_created_ms().unwrap_or(u64::MAX);
+    let mut previous_start = 0;
+    for budget in &manifest.phases {
+        if let Some(record) = receipt.phase(budget.phase) {
+            if record.started_ms < first_created
+                || record.started_ms < previous_start
+                || record.ended_ms.is_some_and(|e| e < record.started_ms)
+            {
+                push(
+                    out,
+                    FindingCode::EvidenceDisagrees,
+                    format!(
+                        "phase {:?} does not start inside the provider-recorded attempt, in order",
+                        budget.phase
+                    ),
+                );
+            }
+            previous_start = record.started_ms;
+        }
+    }
+    if let Some(stop) = &receipt.stop {
+        let inside = receipt.phase(stop.phase).is_some_and(|p| {
+            p.started_ms <= stop.at_ms && p.ended_ms.is_none_or(|e| stop.at_ms <= e)
+        });
+        if !inside {
+            push(
+                out,
+                FindingCode::EvidenceDisagrees,
+                format!("the stop does not lie inside phase {:?}", stop.phase),
+            );
+        }
+    }
+    // Every scheduled action that should have run has a result.
+    let by_action = inputs
+        .action_results
+        .iter()
+        .map(|r| (r.action.as_str(), r))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for scheduled in &inputs.schedule.document.actions {
+        if by_action.contains_key(scheduled.id.as_str()) {
+            continue;
+        }
+        let due = receipt.phase(scheduled.phase).map(|p| {
+            p.started_ms
+                .saturating_add(u64::from(scheduled.at_second) * 1000)
+        });
+        let excused = receipt
+            .stop
+            .is_some_and(|stop| due.is_none_or(|due| due >= stop.at_ms));
+        if !excused {
+            push(
+                out,
+                FindingCode::ActionMissing,
+                format!("scheduled action {:.64} has no result", scheduled.id),
+            );
+        }
+    }
+    // Witnesses: inside their action's window and phase, and never reused.
+    let mut digests = BTreeSet::new();
+    let mut witnesses = BTreeSet::new();
+    for result in inputs.action_results {
+        let phase = inputs
+            .schedule
+            .document
+            .actions
+            .iter()
+            .find(|a| a.id == result.action)
+            .map(|a| a.phase);
+        let inside_phase = phase
+            .and_then(|p| phase_window(receipt, p))
+            .is_some_and(|(start, end)| start <= result.started_ms && result.finished_ms <= end);
+        let witness_ok = result.witness.as_ref().is_none_or(|w| {
+            result.started_ms <= w.observed_ms
+                && w.observed_ms <= result.finished_ms
+                && witnesses.insert((w.observation.as_str(), w.observed_ms))
+        });
+        if !inside_phase || !witness_ok || !digests.insert(result.evidence_sha256.as_str()) {
+            push(
+                out,
+                FindingCode::WitnessInvalid,
+                format!(
+                    "action result {:.64} lies outside its window or phase, or reuses a witness or evidence digest",
+                    result.action
+                ),
+            );
+        }
+    }
+    // Faults: every history fault is an injecting action that ran, and every
+    // injecting action that ran has its history fault.
+    let injected = inputs
+        .action_results
+        .iter()
+        .filter(|r| r.outcome == super::action::Outcome::Ok)
+        .filter(|r| {
+            inputs
+                .schedule
+                .document
+                .actions
+                .iter()
+                .any(|a| a.id == r.action && a.action.injects())
+        })
+        .map(|r| r.action.as_str())
+        .collect::<BTreeSet<_>>();
+    let recorded = facts
+        .faults
+        .keys()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    if injected != recorded {
+        push(
+            out,
+            FindingCode::EvidenceDisagrees,
+            "the history's faults are not the injecting actions that ran",
+        );
+    }
+    // Roles: every slot takes its manifest role, and every kill and restart
+    // that ran changes its slot's role inside the action's window.
+    for policy in &manifest.profiles {
+        for slot in policy.slots() {
+            let expected = if slot == policy.primary {
+                Role::Primary
+            } else if policy.voters.iter().any(|v| v == slot) {
+                Role::Voter
+            } else if policy.control_plane {
+                Role::Learner
+            } else {
+                Role::Follower
+            };
+            let first = receipt.roles.iter().find(|r| r.slot == slot);
+            if first.is_none_or(|r| r.role != expected) {
+                push(
+                    out,
+                    FindingCode::EvidenceDisagrees,
+                    format!("slot {slot:.64} never took its manifest role"),
+                );
+            }
+        }
+    }
+    for result in inputs.action_results {
+        if result.outcome != super::action::Outcome::Ok {
+            continue;
+        }
+        let Some(scheduled) = inputs
+            .schedule
+            .document
+            .actions
+            .iter()
+            .find(|a| a.id == result.action)
+        else {
+            continue;
+        };
+        let wanted: Option<(&str, bool)> = match &scheduled.action {
+            Action::Kill { slot } => Some((slot.as_str(), true)),
+            Action::Restart { slot } => Some((slot.as_str(), false)),
+            _ => None,
+        };
+        if let Some((slot, down)) = wanted {
+            let changed = receipt.roles.iter().any(|r| {
+                r.slot == slot
+                    && (r.role == Role::Down) == down
+                    && result.started_ms <= r.at_ms
+                    && r.at_ms <= result.finished_ms
+            });
+            if !changed {
+                push(
+                    out,
+                    FindingCode::EvidenceDisagrees,
+                    format!(
+                        "action {:.64} ran without its slot's role change",
+                        result.action
+                    ),
+                );
+            }
+        }
+    }
 }
 
 /// Every action result is one scheduled action, as scheduled, once.
@@ -326,9 +630,7 @@ fn binding_findings(inputs: &Inputs<'_>, out: &mut Vec<Finding>) -> std::io::Res
             );
         }
     }
-    if let Some(history) = &inputs.history
-        && history_sha256(&history.files)? != b.history_sha256
-    {
+    if history_sha256(&inputs.history.files)? != b.history_sha256 {
         push(
             out,
             FindingCode::DigestMismatch,
@@ -345,9 +647,6 @@ fn binding_findings(inputs: &Inputs<'_>, out: &mut Vec<Finding>) -> std::io::Res
             FindingCode::Drift,
             "the receipt's candidate, kind, or checker is not the manifest's",
         );
-    }
-    if !receipt.source.clean && manifest.kind != AttemptKind::ShakeDown {
-        push(out, FindingCode::Drift, "the source tree was not clean");
     }
     for role in &receipt.roles {
         if inputs.topology.slot(&role.slot).is_none() {
@@ -623,20 +922,23 @@ fn scenario_classes(inputs: &Inputs<'_>, coverage: &[Coverage], classes: &mut Cl
 pub fn validate(inputs: &Inputs<'_>) -> std::io::Result<Verdict> {
     let receipt = inputs.receipt;
     let manifest = &inputs.manifest.document;
-    let mut rejected = rejections(inputs)?;
-    let coverage = coverage(&inputs.catalog.document, inputs.action_results);
+    let facts = HistoryFacts::scan(&inputs.history.files)?;
+    let mut rejected = rejections(inputs, &facts)?;
+    let coverage = coverage(
+        &inputs.catalog.document,
+        &inputs.schedule.document,
+        inputs.action_results,
+    );
     // The database-to-profile binding is the frozen manifest's, never the
     // history's (ADR-0385 decision 19).
-    let history = match &inputs.history {
-        Some(history) if rejected.is_empty() => {
-            Some(HistorySummary::of(&crate::history::check_complete(
-                &history.files,
-                &history.scratch,
-                &manifest.checker_config(),
-            )?))
-        }
-        Some(_) => None,
-        None => Some(receipt.history.clone()),
+    let history = if rejected.is_empty() {
+        Some(HistorySummary::of(&crate::history::check_complete(
+            &inputs.history.files,
+            &inputs.history.scratch,
+            &manifest.checker_config(),
+        )?))
+    } else {
+        None
     };
     if history.as_ref().is_some_and(|s| s != &receipt.history) {
         push(
@@ -663,7 +965,11 @@ pub fn validate(inputs: &Inputs<'_>) -> std::io::Result<Verdict> {
             coverage,
         });
     }
-    let summary = history.unwrap_or_else(|| receipt.history.clone());
+    let Some(summary) = history else {
+        return Err(super::invalid(
+            "an unrejected receipt has no checked history",
+        ));
+    };
     let mut classes = Classes::default();
     if !summary.passed || summary.first_violation.is_some() {
         push(

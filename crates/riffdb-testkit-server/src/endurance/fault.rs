@@ -10,9 +10,9 @@
 //! host clock).
 //!
 //! Remote commands are never run from here. [`cloud_plan`] renders them as
-//! argument vectors for review: the cloud executor defaults to a dry run,
-//! names machines by the operator-local topology's generic resource names
-//! (`test1`), and embeds no address, hostname, or credential.
+//! argument vectors for review. It is plan-only: no executor for the plan
+//! exists. The plan names machines by the operator-local topology's generic
+//! resource names (`test1`) and embeds no address, hostname, or credential.
 
 use super::action::SkipReason;
 use super::schedule::{Action, Schedule};
@@ -80,7 +80,7 @@ fn ssh(resource: &str, command: &[&str]) -> Vec<String> {
     argv
 }
 
-/// The dry-run plan of a cloud attempt: provisioning, every scheduled
+/// The plan, never executed here, of a cloud attempt: provisioning, every scheduled
 /// action's remote steps, and teardown. Link faults need no remote step.
 ///
 /// # Errors
@@ -162,6 +162,9 @@ pub fn cloud_plan(topology: &Topology, schedule: &Schedule) -> io::Result<Vec<Pl
                         &cloud.resource,
                         &["date", "-s", &format!("{seconds:+} seconds")],
                     ),
+                    // Time sync comes back on, so the step is a fault with
+                    // an end rather than a lasting skew.
+                    ssh(&cloud.resource, &["timedatectl", "set-ntp", "true"]),
                 ]
             }
             Action::Kill { slot } => {

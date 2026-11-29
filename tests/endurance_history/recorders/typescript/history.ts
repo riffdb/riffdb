@@ -30,6 +30,7 @@ const ORDER_FIELDS: Record<string, string> = {
   promotion: "observed_ns",
   migration: "prepared_ns",
   lookup: "return_ns",
+  step: "ended_ns",
 };
 
 export type HistoryRecord = { kind: string; [field: string]: unknown };

@@ -532,12 +532,66 @@ pub fn looks_like_topology(value: &Value) -> bool {
             && object.get("slots").is_some_and(Value::is_array))
 }
 
-/// Findings for one committed file named `name` with `bytes`, if it is a
-/// topology description or is named like one: a cloud kind, any placement
-/// key at any depth, or any disclosure fails (END-026).
+/// The largest tracked file the committed check reads; a larger one fails.
+pub const MAX_COMMITTED_BYTES: u64 = 64 << 20;
+
+/// Reads a tracked file for the committed check: regular, unlinked, and at
+/// most [`MAX_COMMITTED_BYTES`].
+///
+/// # Errors
+///
+/// Fails if the file is a symlink, not a regular file, oversized, or
+/// unreadable.
+pub fn read_committed(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(super::invalid("not a regular unlinked file"));
+    }
+    if metadata.len() > MAX_COMMITTED_BYTES {
+        return Err(super::invalid(
+            "the file exceeds the committed check's bound",
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_COMMITTED_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_COMMITTED_BYTES {
+        return Err(super::invalid(
+            "the file exceeds the committed check's bound",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The deepest nesting the content search descends.
+const MAX_SEARCH_DEPTH: usize = 64;
+/// The most topology-shaped values one file may hold before it fails.
+const MAX_FOUND: usize = 16;
+
+/// Every topology-shaped value in `value`, at any depth up to the bound.
+fn topologies<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) -> bool {
+    if depth > MAX_SEARCH_DEPTH || out.len() > MAX_FOUND {
+        return false;
+    }
+    if looks_like_topology(value) {
+        out.push(value);
+    }
+    match value {
+        Value::Object(map) => map.values().all(|v| topologies(v, depth + 1, out)),
+        Value::Array(items) => items.iter().all(|v| topologies(v, depth + 1, out)),
+        _ => true,
+    }
+}
+
+/// Findings for one committed file named `name` with `bytes`: every
+/// topology-shaped value in it, found by content at any depth, and the file
+/// itself if it is named like a topology. A cloud kind, any placement key,
+/// or any disclosure fails (END-026).
 #[must_use]
 pub fn check_committed(name: &str, bytes: &[u8]) -> Vec<Finding> {
-    let named = name.contains("multi-node-topology");
+    let named = name.contains("multi-node-topology") || name.contains("topology-cloud");
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return if named {
             vec![Finding::new(
@@ -548,9 +602,24 @@ pub fn check_committed(name: &str, bytes: &[u8]) -> Vec<Finding> {
             Vec::new()
         };
     };
-    if !named && !looks_like_topology(&value) {
-        return Vec::new();
+    let mut found = Vec::new();
+    let mut out = Vec::new();
+    if !topologies(&value, 0, &mut found) {
+        out.push(Finding::new(
+            FindingCode::Malformed,
+            "the file nests too deeply, or holds too many topology-shaped values, to check",
+        ));
     }
+    if named && !found.iter().any(|f| std::ptr::eq(*f, &value)) {
+        found.insert(0, &value);
+    }
+    for topology in found {
+        out.extend(check_topology_value(name, topology));
+    }
+    out
+}
+
+fn check_topology_value(name: &str, value: &Value) -> Vec<Finding> {
     let mut out = Vec::new();
     if value.get("kind").and_then(Value::as_str) == Some("cloud") || name.contains("topology-cloud")
     {
@@ -560,16 +629,16 @@ pub fn check_committed(name: &str, bytes: &[u8]) -> Vec<Finding> {
         ));
     }
     let mut keys = Vec::new();
-    placement_keys(&value, &mut keys);
+    placement_keys(value, &mut keys);
     for key in keys {
         out.push(Finding::new(
             FindingCode::CommittedCloudTopology,
             format!("a committed topology carries the placement field {key:.64}"),
         ));
     }
-    out.extend(disclosure::scan(&value));
+    out.extend(disclosure::scan(value));
     if out.is_empty() {
-        match serde_json::from_value::<Topology>(value) {
+        match serde_json::from_value::<Topology>(value.clone()) {
             Ok(topology) => out.extend(topology.structural_findings(false)),
             Err(_) => out.push(Finding::new(
                 FindingCode::Malformed,
