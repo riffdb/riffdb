@@ -39535,8 +39535,37 @@ work_packages:
       tsc); check-generated and handbook check stop only at their TypeScript/Node steps;
       clippy failed once on is_multiple_of in the new test, fixed in fe445574b and re-run
       clean over all 29 crates. check-requirement-coverage (877 of 877 claimed) and
-      check-adr-obligations (337 of 337 proven) pass.
+      check-adr-obligations (337 of 337 proven) pass. Review round (a92480fc0, bfd2af5c2):
+      a daemon killed after the Snapshotting worker published pre-migration-<operation-id>
+      and before the receipt named it restarts with the receipt Snapshotting, and
+      start-up reconciliation runs after readiness, so an abort could record
+      OPERATOR_ABORTED with no backup while the backup existed. The abort now validates a
+      published backup under the operation's name (manifest checksums, this database)
+      and names it in the same receipt replacement that marks Aborted
+      (mark_aborted_keeping_published_backup); a corrupt or foreign directory refuses the
+      abort as CorruptData and changes nothing. OAB-001
+      abort_after_a_crash_between_backup_publication_and_the_receipt_write_names_the_backup
+      (tests/storage_recovery/online_migration_cutover_matrix.rs: fixture daemon parked
+      after publication and SIGKILLed, restarted with start-up reconciliation parked, gRPC
+      abort first) was RED with backup_name "" while the backup existed and is GREEN.
+      OAB-001 an_abort_refuses_a_corrupt_or_foreign_backup_under_the_operation_name
+      (crates/riffdb-storage-redb/tests/online_migration_stage_recovery.rs) was RED (the
+      abort succeeded over a corrupt directory) and is GREEN. mark_failed_closed and
+      OnlineMigrationAbortV1::new now refuse OperatorAborted when constructed, and OAB-005
+      asserts it. The golden's regeneration hook is removed, a stale test comment fixed,
+      and the ADR-0388 annex section marked superseded by SPEC section 4.8. The rerun of
+      ./scripts/acceptance --wp WP-986 passed 15 of 18 steps, including fmt, clippy over
+      29 crates, check-requirement-coverage and check-adr-obligations; nextest ran 7274
+      tests with the one known failure zero_downtime_evolution (no tsc), and
+      check-generated and handbook check stop only at their TypeScript/Node steps. The
+      coordinator approved every fixture group under delegated authority.
     decisions_taken:
+      - The abort adopts a published, validated pre-migration-<operation-id> backup rather
+        than the receipt recording the intended backup before publication, which would need
+        a receipt state the format does not have. Adoption is one receipt replacement, so a
+        crash at any point leaves either the earlier receipt or the aborted one naming the
+        backup. Validation matches the snapshot path's resume check (name, manifest
+        checksums, database identity); an unadoptable directory is refused, never deleted.
       - An Aborted online receipt that carries a stored failure class is outside the closed
         shape (mark_aborted never sets one); the derivation refuses it as an integrity
         failure rather than report it.
@@ -39563,6 +39592,11 @@ work_packages:
       - The OAB-003 test needs riffdbd-online-cutover-fixture; when the workspace has not
         built it with test-fixtures, the test builds it into an isolated target, which is
         slow.
+      - An abort that finds a corrupt or foreign directory named for its operation is
+        refused until an operator removes or repairs it; start-up reconciliation refuses the
+        same directory today.
+      - The crash-window test adds two test-fixtures probe points (AfterSnapshotBackupPublished,
+        BeforeStartupReconcile) observed only by riffdbd-online-cutover-fixture.
 - id: WP-987
   name: Detect out-of-band rollback of a control-plane member
   tier: guarantee
