@@ -1,11 +1,11 @@
 ---
 adr: "0408"
 title: Designation Ranks By Epoch And Sequence And Each Configuration Counts Its Own Holders
-status: proposed
+status: accepted
 tier: guarantee
 date: 2026-11-28
-accepted: null
-acceptance: null
+accepted: 2026-11-29
+acceptance: 'maintainer, in session, 2026-11-29: exact text accepted as it stands at f47f2724e'
 requires: [ADR-0387, ADR-0402, ADR-0403, ADR-0405]
 amends:
   - ADR-0387 decision 6(c), by ranking reports by (epoch, sequence) and the prepared-cutover rank with no lineage precedence; decision 6(d) and annex section 5, by the proof in decision 5 here; decision 8 and annex 4.4, by counting the primary as a holder only in a configuration whose voter it is; and annex 4.2, by decisions 1 to 3 here.

@@ -1593,11 +1593,12 @@ amend Stage B so the asynchronous tier precedes and does not require consensus.
   transfers, membership changes, suffix truncations and relative clock-rate
   error within the bound, at most one node MUST admit writes per epoch, no two
   nodes MUST admit writes at overlapping real times, every designee MUST hold
-  every quorum-acknowledged commit, a report off the latest designated lineage
-  MUST never outrank one on it, a prepared-cutover rank MUST order only reports
-  of equal epoch, sequence and history hash, and no truncation MUST remove a
-  quorum-acknowledged commit; the last three properties MUST also hold under any
-  clock-rate error. Designation, the transfer choice and the `cluster promote
+  every quorum-acknowledged commit, including across joint configurations whose
+  voters exclude the primary, the designee MUST rank at or above every report
+  its designation used by (epoch, sequence), a prepared-cutover rank MUST order
+  only reports of equal epoch, sequence and history hash, and no truncation MUST
+  remove a quorum-acknowledged commit; the last three properties MUST also hold
+  under any clock-rate error. Designation, the transfer choice and the `cluster promote
   --target` designee check MUST use this one comparison.
 - `CPC-005`: A primary MUST admit an authoritative write and release a locally
   durable result or a linearizable read only while it is the Raft leader, has
