@@ -408,6 +408,9 @@ struct LaneControl {
     cancellation: Arc<std::sync::atomic::AtomicBool>,
     flush_on_stop: std::sync::atomic::AtomicBool,
     source_retirement: Option<RedbOnlineRetentionLane>,
+    /// The lane's hold point outside the cutover gate (`ADR-0380`
+    /// decision 4): one turn of the loop is one held unit.
+    hold: Arc<crate::writer_hold::WriterHold>,
 }
 impl Default for LaneControl {
     fn default() -> Self {
@@ -418,6 +421,7 @@ impl Default for LaneControl {
             cancellation,
             flush_on_stop: std::sync::atomic::AtomicBool::new(false),
             source_retirement: None,
+            hold: crate::writer_hold::WriterHold::new(),
         }
     }
 }
@@ -427,6 +431,7 @@ impl LaneControl {
             lane.retire_source_admission();
         }
         self.worker.stop();
+        self.hold.close();
     }
     fn stop_for_maintenance(&self) {
         self.flush_on_stop.store(true, Ordering::Release);
@@ -563,6 +568,13 @@ impl RunningRetentionLane {
             source_retirement: Some(lane.clone()),
             ..LaneControl::default()
         });
+        // A hold ends the lane's idle or paced wait so the turn ends now.
+        let wake = Arc::downgrade(&control);
+        control.hold.set_wake(move || {
+            if let Some(control) = wake.upgrade() {
+                control.worker.wake();
+            }
+        });
         let RetentionTarget::RetainSequences(retain) = config.target() else {
             return Ok(Self {
                 status: RetentionLaneStatus::with_observability(
@@ -626,6 +638,13 @@ impl RunningRetentionLane {
     #[cfg(feature = "test-fixtures")]
     pub(crate) fn is_joined(&self) -> bool {
         self.thread.is_none()
+    }
+
+    /// The lane's hold point outside the cutover gate (`ADR-0380` decision
+    /// 4): a held lane finishes its turn and starts no step, prefix refresh
+    /// or prune until resumed.
+    pub(crate) fn writer_hold(&self) -> Arc<crate::writer_hold::WriterHold> {
+        Arc::clone(&self.control.hold)
     }
 
     /// Requests cancellation and joins the lane. A step in progress finishes
@@ -907,6 +926,10 @@ fn run_lane(
             status.set(RetentionLaneState::Cancelled);
             return;
         }
+        let Some(_turn) = control.hold.begin_turn_blocking() else {
+            status.set(RetentionLaneState::Cancelled);
+            return;
+        };
         // Counted before the attempt, so a checkpoint that finishes during it
         // releases the wait below at once.
         let checkpoints_seen = lane.journal_checkpoints_finished();

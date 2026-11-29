@@ -8,7 +8,9 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use riffdb_storage_api::{OnlineMigrationPhaseV1, OnlineMigrationWithdrawalReasonV1};
+use riffdb_storage_api::{
+    ChangelogHistoryPointV3, OnlineMigrationPhaseV1, OnlineMigrationWithdrawalReasonV1,
+};
 use riffdb_storage_redb::{
     RedbContractMigrationStage, RedbOnlineMigrationController, RedbSharedPorts,
 };
@@ -38,6 +40,8 @@ pub(crate) struct ProposedOnlineCutover {
     pub(crate) stage: RedbContractMigrationStage,
     pub(crate) required_projections: Vec<ProjectionId>,
     pub(crate) attempt: NonZeroU64,
+    /// `P`, the predecessor tail `C` is bound to.
+    pub(crate) predecessor: ChangelogHistoryPointV3,
 }
 
 /// Why the driver withdraws a `Proposed` attempt.
@@ -49,6 +53,11 @@ pub(crate) enum CutoverWithdrawalCause {
     /// An operator aborted the migration; the driver aborts it after the
     /// withdrawal, which discards the stage as abort does.
     Abort,
+    /// The predecessor committed past `P` (a primary fence, or any writer the
+    /// proposal did not hold), so `C` no longer extends its tail. Recorded
+    /// as a membership change, the only such writer the proposal admits;
+    /// the driver proposes again after the retry delay.
+    Superseded,
 }
 
 impl CutoverWithdrawalCause {
@@ -56,11 +65,13 @@ impl CutoverWithdrawalCause {
         match self {
             Self::Pause => OnlineMigrationWithdrawalReasonV1::Paused,
             Self::Abort => OnlineMigrationWithdrawalReasonV1::Aborted,
+            Self::Superseded => OnlineMigrationWithdrawalReasonV1::MembershipChange,
         }
     }
 
     const fn rank(self) -> u8 {
         match self {
+            Self::Superseded => 0,
             Self::Pause => 1,
             Self::Abort => 2,
         }
@@ -71,6 +82,7 @@ impl CutoverWithdrawalCause {
     pub(crate) const fn retries(self) -> bool {
         match self {
             Self::Pause | Self::Abort => false,
+            Self::Superseded => true,
         }
     }
 }
@@ -121,6 +133,9 @@ pub(crate) enum ActivationDecision {
     Activated,
     /// An operator asked for a withdrawal before activation.
     Withdraw(CutoverWithdrawalCause),
+    /// The predecessor committed a transaction after `P`, which ended the
+    /// attempt (`ADR-0380` decision 1); the receipt stays `Proposed`.
+    Ended,
 }
 
 /// Activates a held attempt and commits `C` on the stage (`ADR-0380`
@@ -135,9 +150,15 @@ pub(crate) enum ActivationDecision {
 /// before the rename restarts with a stage at neither `P` nor `C`, which
 /// `online_source_stage_standing` refuses and start-up cannot resolve. The
 /// successor's start-up activation records its own lifecycle after `C`.
+///
+/// `predecessor_ports` is the predecessor with every writer stopped. Its
+/// tail must still be `P`: a transaction after `P` (a primary fence, or a
+/// defect in a lane that should have been held) ended the attempt, and the
+/// swap would discard it, so nothing is activated.
 pub(crate) fn activate_held_cutover(
     maintenance_storage: &SharedMaintenanceStorage,
     signal: &CutoverProposalSignal,
+    predecessor_ports: &RedbSharedPorts,
     proposed: ProposedOnlineCutover,
 ) -> Result<ActivationDecision, ()> {
     let ProposedOnlineCutover {
@@ -145,11 +166,19 @@ pub(crate) fn activate_held_cutover(
         stage,
         required_projections,
         attempt,
+        predecessor,
     } = proposed;
     {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         if let Some(cause) = signal.requested() {
             return Ok(ActivationDecision::Withdraw(cause));
+        }
+        if predecessor_ports
+            .changelog_history_tail_v3()
+            .map_err(|_| ())?
+            != predecessor
+        {
+            return Ok(ActivationDecision::Ended);
         }
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
@@ -266,6 +295,10 @@ pub(crate) fn withdraw_proposed_cutover(
         )
         .map_err(|_| ())?;
         let after = match cause {
+            CutoverWithdrawalCause::Superseded => maintenance
+                .read_online_contract_migration_receipt(operation_id)
+                .map_err(|_| ())?
+                .ok_or(())?,
             CutoverWithdrawalCause::Pause => {
                 RedbOnlineMigrationController::pause(maintenance, operation_id).map_err(|_| ())?
             }

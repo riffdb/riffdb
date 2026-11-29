@@ -2753,13 +2753,16 @@ reactive RowActivity version 1 {
             .map(|()| fresh_session_client)
     });
 
-    // None of the three stream openings may complete or fail while `AfterFinalTailCapture` is held!
+    // While `AfterFinalTailCapture` is held the proposal is open (`ADR-0380`
+    // decision 3): the audited stream openings are writes and park, while
+    // opening a session describes the contract, a read the live predecessor
+    // answers at once.
     let event_early = tokio::time::timeout(Duration::from_millis(80), &mut open_event_stream).await;
     let commit_early =
         tokio::time::timeout(Duration::from_millis(20), &mut open_commit_stream).await;
-    let session_early = tokio::time::timeout(Duration::from_millis(20), &mut open_session).await;
-    let parked_during_swap =
-        event_early.is_err() && commit_early.is_err() && session_early.is_err();
+    let parked_during_swap = event_early.is_err() && commit_early.is_err();
+    let session_early = tokio::time::timeout(Duration::from_secs(10), &mut open_session).await;
+    let session_answered_during_proposal = session_early.is_ok();
 
     release_barrier_file(&barrier_dir, "release.AfterFinalTailCapture");
 
@@ -2829,7 +2832,11 @@ reactive RowActivity version 1 {
     assert_eq!(row_9002, Some(vec![19, 38]));
     assert!(
         parked_during_swap,
-        "all 3 stream openings must stay parked on CutoverHoldGate while AfterFinalTailCapture is held"
+        "both audited stream openings must stay parked on CutoverHoldGate while AfterFinalTailCapture is held"
+    );
+    assert!(
+        session_answered_during_proposal,
+        "ApplicationSessionService/Open is a read and must be answered while the proposal is open"
     );
 }
 

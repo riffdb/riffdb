@@ -107,6 +107,7 @@ mod telemetry_metrics_worker;
 mod telemetry_pipeline;
 mod telemetry_worker;
 mod version;
+mod writer_hold;
 
 pub use daemon::riffdbd_main;
 

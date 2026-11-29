@@ -59,6 +59,7 @@ impl Cancellation {
 pub(crate) struct RunningRegistrationMaintenance {
     cancellation: Arc<Cancellation>,
     thread: Option<JoinHandle<()>>,
+    hold: Arc<crate::writer_hold::WriterHold>,
 }
 impl RunningRegistrationMaintenance {
     pub(crate) fn start(
@@ -66,8 +67,10 @@ impl RunningRegistrationMaintenance {
         executor: ControlPlaneExecutor,
     ) -> Self {
         let cancellation = Arc::new(Cancellation::new());
+        let hold = crate::writer_hold::WriterHold::new();
         let thread = publications.and_then(|mut publications| {
             let stop = Arc::clone(&cancellation);
+            let worker_hold = Arc::clone(&hold);
             let runtime = tokio::runtime::Handle::current();
             let result = std::thread::Builder::new()
                 .name("riffdb-registration".into())
@@ -76,6 +79,11 @@ impl RunningRegistrationMaintenance {
                     let result = runtime.block_on(pump(
                         || observe(&mut publications),
                         || async {
+                            // A held worker submits nothing; the turn spans
+                            // the submission and its completion.
+                            let Some(_turn) = worker_hold.begin_turn().await else {
+                                return Ok(Step::Complete);
+                            };
                             let Some(capacity) =
                                 unless_cancelled(executor.reserve_capacity(), &stop).await
                             else {
@@ -126,10 +134,17 @@ impl RunningRegistrationMaintenance {
         Self {
             cancellation,
             thread,
+            hold,
         }
+    }
+    /// The worker's hold point outside the cutover gate (`ADR-0380`
+    /// decision 4).
+    pub(crate) fn writer_hold(&self) -> Arc<crate::writer_hold::WriterHold> {
+        Arc::clone(&self.hold)
     }
     pub(crate) fn shutdown(&mut self) {
         self.cancellation.stop();
+        self.hold.close();
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {

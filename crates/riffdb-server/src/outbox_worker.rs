@@ -524,6 +524,7 @@ impl Drop for InitialPassSignal {
 pub(crate) struct RunningLocalOutbox {
     stop: Arc<OutboxWorkerWake>,
     task: Option<JoinHandle<Option<(PathBuf, DurableLocalArchive)>>>,
+    hold: Arc<crate::writer_hold::WriterHold>,
 }
 
 impl RunningLocalOutbox {
@@ -563,6 +564,8 @@ impl RunningLocalOutbox {
         let stop = Arc::new((Mutex::new((false, false)), Condvar::new()));
         health.attach_worker_wake(Arc::clone(&stop));
         let worker_stop = Arc::clone(&stop);
+        let hold = crate::writer_hold::WriterHold::new();
+        let worker_hold = Arc::clone(&hold);
         // Spawn failure leaves the destination explicitly degraded, with every
         // authoritative intent retained. It cannot acknowledge any delivery.
         let task = match thread::Builder::new()
@@ -581,6 +584,7 @@ impl RunningLocalOutbox {
                     &worker_stop,
                     &worker_initial_pass,
                     control,
+                    &worker_hold,
                 )
             }) {
             Ok(handle) => Some(handle),
@@ -603,7 +607,14 @@ impl RunningLocalOutbox {
                 .wait_timeout_while(guard, wait_bound, |complete| !*complete)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        Self { stop, task }
+        Self { stop, task, hold }
+    }
+
+    /// The worker's hold point outside the cutover gate (`ADR-0380`
+    /// decision 4): a held outbox finishes its dispatch or recovery pass and
+    /// starts no other until resumed.
+    pub(crate) fn writer_hold(&self) -> Arc<crate::writer_hold::WriterHold> {
+        Arc::clone(&self.hold)
     }
 
     pub(crate) fn has_retained_maintenance_archive() -> bool {
@@ -647,6 +658,7 @@ impl RunningLocalOutbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .0 = true;
         wake.notify_all();
+        self.hold.close();
         self.task.take().and_then(|task| task.join().ok().flatten())
     }
 }
@@ -744,6 +756,7 @@ fn run(
     stop: &Stop,
     initial_pass: &InitialPassSignal,
     control: Option<Arc<riffdb_commit::ControlAdmission>>,
+    hold: &Arc<crate::writer_hold::WriterHold>,
 ) -> Option<(PathBuf, DurableLocalArchive)> {
     let (directory, quota) = match config {
         ConfiguredOutbox::DurableLocal { directory, quota } => (directory, quota),
@@ -756,6 +769,7 @@ fn run(
                 stop,
                 initial_pass,
                 control,
+                hold,
             );
             return None;
         }
@@ -848,14 +862,19 @@ fn run(
             }
             continue;
         }
-        let recovered = match RecoveringOutbox::after_authoritative_readiness(storage.clone())
+        let Some(turn) = hold.begin_turn_blocking() else {
+            return Some((directory, connector.into_archive()));
+        };
+        let recovery = RecoveringOutbox::after_authoritative_readiness(storage.clone())
             .recover_with_page_admission(
                 &policy,
                 &mut clock,
                 &mut NoOutboxFailpoints,
                 &mut NoOutboxTelemetry,
                 || !stopping(stop),
-            ) {
+            );
+        drop(turn);
+        let recovered = match recovery {
             OutboxRecoveryResult::Ready { recovered, .. } => recovered,
             OutboxRecoveryResult::Degraded { error, .. } => {
                 health.destination_ready(false);
@@ -898,7 +917,12 @@ fn run(
                 }
                 continue;
             }
-            match dispatcher.dispatch_once() {
+            let Some(turn) = hold.begin_turn_blocking() else {
+                return Some((directory, dispatcher.into_parts().1.into_archive()));
+            };
+            let dispatched = dispatcher.dispatch_once();
+            drop(turn);
+            match dispatched {
                 Ok(report) => {
                     diagnostics.emit_if_due();
                     let error = dispatcher.connector().last_error();
@@ -998,6 +1022,10 @@ fn webhook_delivery_policy(config: &ConfiguredWebhookOutbox) -> DeliveryPolicy {
     .expect("valid webhook delivery policy")
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the webhook lane owns its config, storage, clock, health, stop, first-pass signal, primary lease and cutover hold"
+)]
 fn run_webhook(
     config: ConfiguredWebhookOutbox,
     storage: SharedRedbOperationalPorts,
@@ -1006,6 +1034,7 @@ fn run_webhook(
     stop: &Stop,
     initial_pass: &InitialPassSignal,
     control: Option<Arc<riffdb_commit::ControlAdmission>>,
+    hold: &Arc<crate::writer_hold::WriterHold>,
 ) {
     let mut diagnostics = NativeStageDiagnostics::new(storage.shared_read_ports());
     let policy = webhook_delivery_policy(&config);
@@ -1025,14 +1054,19 @@ fn run_webhook(
             }
             continue;
         }
-        let recovered = match RecoveringOutbox::after_authoritative_readiness(storage.clone())
+        let Some(turn) = hold.begin_turn_blocking() else {
+            return;
+        };
+        let recovery = RecoveringOutbox::after_authoritative_readiness(storage.clone())
             .recover_with_page_admission(
                 &policy,
                 &mut clock,
                 &mut NoOutboxFailpoints,
                 &mut NoOutboxTelemetry,
                 || !stopping(stop),
-            ) {
+            );
+        drop(turn);
+        let recovered = match recovery {
             OutboxRecoveryResult::Ready { recovered, .. } => recovered,
             OutboxRecoveryResult::Degraded { error, .. } => {
                 health.destination_ready(false);
@@ -1075,7 +1109,12 @@ fn run_webhook(
                 }
                 continue;
             }
-            match dispatcher.dispatch_once() {
+            let Some(turn) = hold.begin_turn_blocking() else {
+                return;
+            };
+            let dispatched = dispatcher.dispatch_once();
+            drop(turn);
+            match dispatched {
                 Ok(report) => {
                     diagnostics.emit_if_due();
                     let failed = dispatcher.connector().last_failed();

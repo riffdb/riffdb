@@ -620,6 +620,19 @@ impl RedbSharedPorts {
         access.commit()
     }
 
+    /// Reads the store's durable history tail from a published checkpoint
+    /// root. A primary at `Proposed` compares it with `P` before it writes
+    /// `Activating` (`ADR-0380` decisions 1 and 10): any transaction after
+    /// `P` has ended the attempt.
+    pub fn changelog_history_tail_v3(
+        &self,
+    ) -> Result<riffdb_storage_api::ChangelogHistoryPointV3, StorageError> {
+        let root = self.0.capture_checkpoint_root()?;
+        crate::changelog_v3_roots::read_checkpoint_roots(&root)?
+            .map(riffdb_storage_api::ChangelogHistoryStateV3::tail)
+            .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData, None))
+    }
+
     /// Commits the withdrawal of cutover attempt `attempt` (`ADR-0380`
     /// decision 12): the operation's retained `Prepare` sync row is rewritten
     /// as sync event format 2, the same `Prepare` with `withdrawn_attempt`, in

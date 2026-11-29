@@ -1706,6 +1706,29 @@ impl RunningProductionGraph {
         self.storage.shared_read_ports()
     }
 
+    /// The hold points of this generation's writers outside the cutover gate
+    /// (`ADR-0380` decision 4): the saga worker, the outbox worker, the
+    /// retention lane, columnar control and registration maintenance. Each
+    /// held writer keeps its state and resumes where it stopped.
+    pub(crate) fn writer_holds(&self) -> crate::writer_hold::GenerationWriterHolds {
+        let mut holds = vec![
+            self.saga_worker.writer_hold(),
+            self.retention_lane.writer_hold(),
+            self.registration_worker.writer_hold(),
+        ];
+        holds.extend(
+            self.outbox_worker
+                .as_ref()
+                .map(crate::outbox_worker::RunningLocalOutbox::writer_hold),
+        );
+        holds.extend(
+            self.columnar_worker
+                .as_ref()
+                .map(RunningColumnarWorker::writer_hold),
+        );
+        crate::writer_hold::GenerationWriterHolds::new(holds)
+    }
+
     /// Degrades storage health with an incident when an online storage scrub
     /// observes a structural, retained-history, or catalog-semantic defect.
     pub(crate) fn record_online_scrub_failure(&self) {

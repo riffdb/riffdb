@@ -299,6 +299,7 @@ fn map_storage_error(error: StorageError) -> SagaPortError {
 pub(crate) struct RunningSagaWorker {
     notify: Arc<SagaWorkNotification>,
     thread: Option<JoinHandle<()>>,
+    hold: Arc<crate::writer_hold::WriterHold>,
 }
 
 impl RunningSagaWorker {
@@ -311,6 +312,8 @@ impl RunningSagaWorker {
         control: Option<Arc<riffdb_commit::ControlAdmission>>,
     ) -> std::io::Result<Self> {
         let worker_notify = Arc::clone(&notify);
+        let hold = crate::writer_hold::WriterHold::new();
+        let worker_hold = Arc::clone(&hold);
         let runtime = tokio::runtime::Handle::current();
         #[cfg(feature = "test-fixtures")]
         if std::env::var_os("RIFFDB_TEST_REFUSE_SAGA_WORKER_START")
@@ -330,6 +333,7 @@ impl RunningSagaWorker {
                         worker_id,
                         &worker_notify,
                         control.as_deref(),
+                        &worker_hold,
                     )
                     .await;
                 });
@@ -337,11 +341,20 @@ impl RunningSagaWorker {
         Ok(Self {
             notify,
             thread: Some(thread),
+            hold,
         })
+    }
+
+    /// The worker's hold point outside the cutover gate (`ADR-0380`
+    /// decision 4): a held worker finishes its claim-and-advance pass and
+    /// claims nothing more until resumed.
+    pub(crate) fn writer_hold(&self) -> Arc<crate::writer_hold::WriterHold> {
+        Arc::clone(&self.hold)
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.notify.stop();
+        self.hold.close();
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
@@ -363,6 +376,7 @@ async fn run_saga_worker_loop(
     worker_id: [u8; 16],
     notify: &SagaWorkNotification,
     control: Option<&riffdb_commit::ControlAdmission>,
+    hold: &Arc<crate::writer_hold::WriterHold>,
 ) {
     let mut check_pending = true;
     let mut cursor_partition_hash = 0_u64;
@@ -381,6 +395,11 @@ async fn run_saga_worker_loop(
             return;
         }
         let mut keep_polling = false;
+        // A held worker claims nothing: the turn spans the claim and every
+        // advance of the claimed sagas.
+        let Some(turn) = hold.begin_turn().await else {
+            return;
+        };
         let lease_valid = control.is_none_or(|control| control.admit().is_ok());
         if check_pending && lease_valid {
             if let Ok(now) = clock.now() {
@@ -441,6 +460,7 @@ async fn run_saga_worker_loop(
             #[cfg(test)]
             notify.record_pass();
         }
+        drop(turn);
 
         if notify.is_stopped() {
             return;

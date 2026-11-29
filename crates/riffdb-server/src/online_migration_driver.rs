@@ -767,7 +767,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
 
     // ADR-0380 decision 7: compose C at P, sync the sidecar, then make the
     // receipt Proposed. Nothing is committed on the stage or the database.
-    let attempt = {
+    let (attempt, predecessor) = {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
@@ -783,14 +783,17 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             }
             _ => {}
         }
-        let (proposed, _) = RedbOnlineMigrationController::propose_cutover(
+        let (proposed, composed) = RedbOnlineMigrationController::propose_cutover(
             maintenance,
             &stage,
             operation_id,
             &cutover,
         )
         .map_err(|_| ())?;
-        proposed.proposal_attempt().ok_or(())?
+        (
+            proposed.proposal_attempt().ok_or(())?,
+            composed.predecessor(),
+        )
     };
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
@@ -804,6 +807,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             stage,
             required_projections,
             attempt,
+            predecessor,
         },
     )))
 }

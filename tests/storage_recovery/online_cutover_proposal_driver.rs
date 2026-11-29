@@ -275,3 +275,69 @@ async fn a_live_swap_proposes_activates_and_completes_in_one_attempt() {
     assert!(!parked.stage_exists());
     assert!(!parked.sidecar_exists());
 }
+
+// While a proposal waits the predecessor keeps serving: reads and the
+// migration status answer at once, a write parks without failing, and once
+// the proposal activates the parked write completes on the successor.
+// req: CQA-004, CQA-007, MIG-022
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn while_proposed_reads_and_status_answer_and_a_write_parks_until_the_successor() {
+    const ANSWER: std::time::Duration = std::time::Duration::from_secs(2);
+    let mut parked =
+        ParkedProposal::start("proposal-park", 0x74, ParkAt::Edge("ProposalDurable")).await;
+
+    let parked_write = {
+        let mut client = parked.client.clone();
+        let meta = parked.app_meta.clone();
+        tokio::spawn(async move {
+            exec_save_row(&mut client, &meta, None, ROWS + 1, 7).await;
+        })
+    };
+    for id in 1..=ROWS {
+        let value = (id * 3) as i64;
+        let row = tokio::time::timeout(
+            ANSWER,
+            read_row_i64_fields(&mut parked.client, &parked.app_meta, id, &[2]),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a read of row {id} parked while proposed"));
+        assert_eq!(row, Some(vec![value]), "the predecessor serves row {id}");
+    }
+    let status = tokio::time::timeout(
+        ANSWER,
+        parked.client.get_contract_migration_operation(
+            v1::GetContractMigrationOperationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        ),
+    )
+    .await
+    .expect("the migration status parked while proposed")
+    .expect("the migration status answers while proposed");
+    assert!(status.result.is_some());
+    assert!(
+        !parked_write.is_finished(),
+        "a write was answered while the proposal was open"
+    );
+
+    release_barrier_file(
+        &parked.barrier_dir,
+        &ParkAt::Edge("ProposalDurable").release(),
+    );
+    parked_write.await.expect("the parked write completes");
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, parked.operation_id)
+            .await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    parked.assert_successor_serves().await;
+    assert!(
+        read_row_i64_fields(&mut parked.client, &parked.app_meta, ROWS + 1, &[2])
+            .await
+            .is_some(),
+        "the parked write landed on the generation that survived"
+    );
+    parked.stop();
+}

@@ -168,6 +168,7 @@ pub(crate) struct RunningColumnarWorker {
     shutdown_status: ColumnarWorkerShutdownStatus,
     runtime: Option<Arc<ColumnarRuntime>>,
     activation_wake: Arc<crate::columnar_adapter::ColumnarActivationWake>,
+    hold: Arc<crate::writer_hold::WriterHold>,
 }
 
 impl RunningColumnarWorker {
@@ -188,6 +189,8 @@ impl RunningColumnarWorker {
         let activation_wake = runtime.activation_wake();
         let worker_activation_wake = Arc::clone(&activation_wake);
         let retained_runtime = Arc::clone(&runtime);
+        let hold = crate::writer_hold::WriterHold::new();
+        let worker_hold = Arc::clone(&hold);
         let task = thread::Builder::new()
             .name("riffdb-columnar".to_owned())
             .stack_size(crate::PRODUCTION_THREAD_STACK_BYTES)
@@ -198,13 +201,19 @@ impl RunningColumnarWorker {
                     if stop_requested(&worker_stop) {
                         break;
                     }
-                    match run_columnar_pass(
+                    // A held worker runs no pass; the turn is the pass.
+                    let Some(turn) = worker_hold.begin_turn_blocking() else {
+                        break;
+                    };
+                    let pass = run_columnar_pass(
                         &runtime,
                         metrics.as_ref(),
                         &mut state,
                         || stop_requested(&worker_stop),
                         || stop_requested(&worker_stop),
-                    ) {
+                    );
+                    drop(turn);
+                    match pass {
                         Ok(ColumnarPassOutcome::Completed) => {
                             worker_status.publish(match runtime.aggregate_lifecycle() {
                                 ColumnarSlotLifecycle::Active | ColumnarSlotLifecycle::Cold => {
@@ -241,7 +250,15 @@ impl RunningColumnarWorker {
             shutdown_status,
             runtime: Some(retained_runtime),
             activation_wake,
+            hold,
         })
+    }
+
+    /// The worker's hold point outside the cutover gate (`ADR-0380`
+    /// decision 4): a held worker finishes its pass and starts no other
+    /// until resumed.
+    pub(crate) fn writer_hold(&self) -> Arc<crate::writer_hold::WriterHold> {
+        Arc::clone(&self.hold)
     }
 
     /// Returns a least-authority aggregate-health observation handle.
@@ -282,6 +299,7 @@ impl RunningColumnarWorker {
             shutdown_status,
             runtime: None,
             activation_wake: Arc::new(crate::columnar_adapter::ColumnarActivationWake::default()),
+            hold: crate::writer_hold::WriterHold::new(),
         }
     }
 
@@ -295,6 +313,7 @@ impl RunningColumnarWorker {
             return Err(ColumnarWorkerShutdownError);
         }
         self.activation_wake.signal();
+        self.hold.close();
         let task = self
             .task
             .take()
