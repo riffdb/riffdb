@@ -487,7 +487,9 @@ pub(crate) fn open_store(
     // Off Linux there is no CLOCK_BOOTTIME: the configured control plane
     // refuses to start, and never falls back to CLOCK_MONOTONIC.
     let clock = lease_clock(boottime_source())?;
-    *CELLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(cells_over(Arc::new(clock)));
+    let cells = cells_over(Arc::new(clock));
+    let vote = Arc::clone(&cells.vote);
+    *CELLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(cells);
     if OPENED.set(()).is_err() {
         return Err(StorageError::new(StorageErrorKind::InvariantViolation, None).into());
     }
@@ -504,6 +506,11 @@ pub(crate) fn open_store(
         }
         Err(error) => return Err(error.into()),
     };
+    // The persisted vote fences this member's received frames from now on,
+    // before any follower receiver starts and whether or not the plane ever
+    // starts (decision 6a, CPC-006); the plane publishes later votes.
+    ControlPlane::publish_persisted_vote(&store, &vote)
+        .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
     // The join step: checked against this node's configuration, replacing
     // any stored one, and a no-op once a membership recording the node is
     // applied.

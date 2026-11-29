@@ -49,6 +49,12 @@ impl BindingMembership {
     }
 }
 
+/// The epoch a vote of `term` maps to under the epoch base `base`
+/// (decision 4: base plus term).
+pub(crate) fn vote_epoch(base: u64, term: u64) -> Option<LeadershipEpochV1> {
+    base.checked_add(term).and_then(LeadershipEpochV1::new)
+}
+
 /// Whether `state` applies a membership that records `me`.
 fn records(state: &ControlStateMachineV1, me: ControlNodeIdV1) -> bool {
     state.membership_log_id.is_some() && state.membership.members().contains_key(&me)
@@ -95,7 +101,7 @@ impl Shared {
             return;
         }
         let term = self.vote_term.load(Ordering::SeqCst);
-        if let Some(epoch) = base.checked_add(term).and_then(LeadershipEpochV1::new) {
+        if let Some(epoch) = vote_epoch(base, term) {
             self.vote_cell.publish(epoch);
         }
     }

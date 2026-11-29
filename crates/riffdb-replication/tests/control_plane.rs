@@ -492,3 +492,54 @@ fn node_entropy() -> riffdb_storage_api::control_store::ControlNodeEntropyV1 {
         NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes(),
     )
 }
+
+/// Decision 6a, CPC-006: a member's received frames are fenced by its
+/// persisted vote from the moment its store reopens, before its plane starts
+/// (or if it never starts). A fresh cell over the reopened store maps the
+/// durable vote through the applied epoch base, so a frame of an epoch below
+/// it is refused; a store with no applied `ClusterInit` publishes nothing.
+// req: CPC-006
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reopened_store_fences_frames_below_its_persisted_vote_before_the_plane_starts() {
+    let Node { _dir, owner, store } = node();
+    let unseeded = ControlVoteCell::new();
+    ControlPlane::publish_persisted_vote(store.as_ref(), &unseeded).unwrap();
+    assert_eq!(
+        unseeded.epoch(),
+        None,
+        "no vote and no base publish nothing"
+    );
+
+    ControlPlane::seed_cluster(store.as_ref(), init(), member()).unwrap();
+    let cells = Cells::new();
+    let plane = ControlPlane::start(store.clone(), config(), cells.facade())
+        .await
+        .unwrap();
+    eventually("the node leads", || plane.is_leader()).await;
+    eventually("cluster init is applied", || {
+        plane.applied().cluster_init.is_some()
+    })
+    .await;
+    let voted = cells
+        .vote
+        .epoch()
+        .expect("the running plane published its vote");
+    plane.shutdown().await;
+
+    // The restart: a new process's cell starts empty, and only the vote
+    // the store persisted is published into it, before any plane runs.
+    let cell = ControlVoteCell::new();
+    assert!(
+        cell.admits_frame_epoch(epoch(BASE)),
+        "an empty cell fences nothing"
+    );
+    ControlPlane::publish_persisted_vote(store.as_ref(), &cell).unwrap();
+    assert_eq!(cell.epoch(), Some(voted));
+    assert!(voted > epoch(BASE));
+    assert!(
+        !cell.admits_frame_epoch(epoch(BASE)),
+        "a frame below the persisted vote is refused before the plane starts"
+    );
+    assert!(cell.admits_frame_epoch(voted));
+    drop(owner);
+}

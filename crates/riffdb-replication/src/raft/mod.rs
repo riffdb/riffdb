@@ -108,6 +108,28 @@ fn storage(error: riffdb_storage_api::StorageError) -> ControlPlaneError {
 }
 
 impl Binding {
+    /// Publishes the vote `store` persisted into `cell`, mapped through the
+    /// applied epoch base, before the plane runs (decision 6a, CPC-006): a
+    /// restarted member's received frames are fenced by its persisted vote
+    /// from the moment its store opens, not from when the plane starts. No
+    /// vote, or no applied `ClusterInit`, publishes nothing, as a running
+    /// plane does before it learns the base.
+    pub(crate) fn publish_persisted_vote(
+        store: &dyn ControlStorePort,
+        cell: &ControlVoteCell,
+    ) -> Result<(), ControlPlaneError> {
+        let Some(vote) = store.read_vote().map_err(storage)? else {
+            return Ok(());
+        };
+        let Some(init) = store.read_state_machine().map_err(storage)?.cluster_init else {
+            return Ok(());
+        };
+        if let Some(epoch) = shared::vote_epoch(init.epoch_base, vote.term) {
+            cell.publish(epoch);
+        }
+        Ok(())
+    }
+
     /// Seeds an empty store as a one-voter cluster (decision 4, amendment 1:
     /// `ClusterInit` seeds the store; the library's `initialize` cannot carry
     /// the epoch base). The first leader is elected at term 1, so the first

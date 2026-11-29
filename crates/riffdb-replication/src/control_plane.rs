@@ -299,6 +299,17 @@ impl ControlPlane {
         Binding::seed(store, init, member)
     }
 
+    /// Publishes the vote `store` persisted into `cell` (ADR-0387 decision
+    /// 6a, CPC-006), so a restarted member applies and acknowledges no frame
+    /// of an epoch below its persisted vote even before its plane starts, or
+    /// when the plane never starts.
+    pub fn publish_persisted_vote(
+        store: &dyn ControlStorePort,
+        cell: &ControlVoteCell,
+    ) -> Result<(), ControlPlaneError> {
+        Binding::publish_persisted_vote(store, cell)
+    }
+
     /// The join step (ADR-0393 decision 5): stores the `member add` output
     /// this node is started with as its initial membership, only when its
     /// cluster id is this store's and it records this node exactly as
