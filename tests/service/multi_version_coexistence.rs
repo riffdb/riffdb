@@ -1,4 +1,4 @@
-// req: EVL-007, EVL-009, MIG-015
+// req: EVL-007, EVL-009, MIG-015, GEN-005
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![forbid(unsafe_code)]
 
@@ -1371,9 +1371,53 @@ async fn run_multi_version_coexistence_in(
         Some(&ApplicationValue::String("completed".to_owned()))
     );
 
-    // Verify org_b/acc_2 reflects BOTH v1 sagas, the one in flight across the cutover and the
-    // one started under v2 (200 + 35 + 15 = 250), and preserves existing v2 `tier_code = 210`
-    // (ADR-0372 F-151)!
+    // A v1 Rust saga facade pins its contract version like every other binding
+    // (ADR-0409 decision 1): started through `StableApplicationClient` while v2
+    // is active, it runs the v1 plan, whose `CreditAccount` leaves `tier_code`
+    // alone. Under the v2 plan it would add the 5 below to `tier_code`.
+    let pinned_start = grpc_v1
+        .start_saga(
+            "CrossOrgCredit",
+            Some(1),
+            None,
+            BTreeMap::from([
+                (
+                    "request_id".to_owned(),
+                    ApplicationValue::String("rust-saga-v1-facade".to_owned()),
+                ),
+                (
+                    "saga_id".to_owned(),
+                    ApplicationValue::String(uuid_str(503)),
+                ),
+                ("org_a".to_owned(), app_uuid(org_a)),
+                ("account_a".to_owned(), app_uuid(1)),
+                (
+                    "req_a".to_owned(),
+                    ApplicationValue::String("rust-saga-v1-facade-a".to_owned()),
+                ),
+                ("delta_a".to_owned(), ApplicationValue::I64(0)),
+                ("org_b".to_owned(), app_uuid(org_b)),
+                ("account_b".to_owned(), app_uuid(2)),
+                (
+                    "req_b".to_owned(),
+                    ApplicationValue::String("rust-saga-v1-facade-b".to_owned()),
+                ),
+                ("delta_b".to_owned(), ApplicationValue::I64(5)),
+            ]),
+            Some(Duration::from_secs(5)),
+            AttemptBudget::new(3).expect("nonzero budget"),
+            &meta_v1,
+        )
+        .await?;
+    assert_eq!(
+        pinned_start.instance.status,
+        ClientSagaStatus::Completed,
+        "the v1-pinned Rust saga start must complete: {pinned_start:?}"
+    );
+
+    // Verify org_b/acc_2 reflects every v1 saga, the one in flight across the cutover and the
+    // two started under v2 (200 + 35 + 15 + 5 = 255), and preserves existing v2
+    // `tier_code = 210` (ADR-0372 F-151)!
     let get_b2_v2 = execute_grpc_query(
         &mut grpc_v2,
         &meta_v2,
@@ -1393,11 +1437,12 @@ async fn run_multi_version_coexistence_in(
         .ok_or("missing b2")?;
     assert_eq!(
         b2_rec.fields.get("balance"),
-        Some(&ApplicationValue::I64(250))
+        Some(&ApplicationValue::I64(255))
     );
     assert_eq!(
         b2_rec.fields.get("tier_code"),
-        Some(&ApplicationValue::I64(210))
+        Some(&ApplicationValue::I64(210)),
+        "a v1-pinned saga start ran the v2 plan"
     );
 
     // =========================================================================

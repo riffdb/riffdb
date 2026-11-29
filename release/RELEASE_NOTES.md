@@ -363,6 +363,25 @@ are not part of the `v0.2.5` artifacts.
   build read the same way. Breaking for clients built before this change: they
   receive the unrecognised enum value 10 for an aborted operation. See
   `docs/contracts/MIGRATIONS.md`.
+- **Generated saga facades match the saga client runtime (ADR-0409).**
+  Breaking, with no migration path (ADR-0399):
+  - The service reads each saga hint under one spelling only: the compiled
+    saga name as the command, `__saga_op`, `saga_id` and `__await_millis`.
+    It no longer reads `await_millis` or `__saga_id` as hints, so
+    `await_millis` is ordinary saga input. A named `__saga_<op>__<Name>`
+    command and every `__saga_start__` form are refused as invalid input; the
+    empty-suffix `__saga_<op>__` form stays the operator CLI's by-identity
+    path.
+  - `riffdb_client_rust::ClientSagaDisposition::NotFound` is removed. The
+    `StableApplicationClient` saga methods take the expected contract version,
+    `get`, `await`, `cancel` and `resume` return `None` exactly for an unknown
+    identity, and a wait above 30 seconds is refused before sending.
+  - Generated saga methods change in Rust, Go, TypeScript and Python. `start`
+    takes an optional wait and returns the disposition and instance view;
+    `get`, `await` (with a required wait), `cancel` and `resume` return an
+    optional view; `cancel` takes only the saga identity. The view's status
+    and disposition are closed sets, and the TypeScript `outcome` union is
+    removed. See `docs/contracts/WORKFLOWS.md`.
 
 ## Product Binaries
 

@@ -626,9 +626,18 @@ fn decode_mutating_saga_result(
 
 impl StableApplicationClient {
     /// Starts or idempotently replays a compiled saga instance (`ADR-0334`).
+    ///
+    /// `expected_contract_version` names the contract version whose saga plan
+    /// the start runs, as for any command; a generated facade passes its own
+    /// version (`ADR-0409` decision 1).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one independent part of the saga start request"
+    )]
     pub async fn start_saga(
         &mut self,
         saga_name: &str,
+        expected_contract_version: Option<u64>,
         saga_id: Option<&str>,
         mut input: BTreeMap<String, ApplicationValue>,
         await_window: Option<Duration>,
@@ -649,7 +658,7 @@ impl StableApplicationClient {
             let millis = saga_wait_millis(window)?;
             input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         }
-        let cmd = ApplicationCommand::saga_operation(saga_name, None, input)?;
+        let cmd = ApplicationCommand::saga_operation(saga_name, expected_contract_version, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         let view = decode_mutating_saga_result(&res)?.ok_or(ApplicationClientError::Client(
             ClientError::OutcomeUnknown(OutcomeUnknown),
@@ -664,6 +673,7 @@ impl StableApplicationClient {
     pub async fn get_saga(
         &mut self,
         saga_name: Option<&str>,
+        expected_contract_version: Option<u64>,
         saga_id: &str,
         attempts: AttemptBudget,
         metadata: &CallMetadata,
@@ -678,7 +688,7 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_get__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_saga_command_result(&res)
     }
@@ -687,6 +697,7 @@ impl StableApplicationClient {
     pub async fn await_saga(
         &mut self,
         saga_name: Option<&str>,
+        expected_contract_version: Option<u64>,
         saga_id: &str,
         max_wait: Duration,
         attempts: AttemptBudget,
@@ -704,7 +715,7 @@ impl StableApplicationClient {
         );
         input.insert("__await_millis".to_owned(), ApplicationValue::U64(millis));
         let cmd_name = saga_name.map_or_else(|| "__saga_await__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_saga_command_result(&res)
     }
@@ -713,6 +724,7 @@ impl StableApplicationClient {
     pub async fn cancel_saga(
         &mut self,
         saga_name: Option<&str>,
+        expected_contract_version: Option<u64>,
         saga_id: &str,
         attempts: AttemptBudget,
         metadata: &CallMetadata,
@@ -727,7 +739,7 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_cancel__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_mutating_saga_result(&res)
     }
@@ -736,6 +748,7 @@ impl StableApplicationClient {
     pub async fn resume_saga(
         &mut self,
         saga_name: Option<&str>,
+        expected_contract_version: Option<u64>,
         saga_id: &str,
         attempts: AttemptBudget,
         metadata: &CallMetadata,
@@ -750,7 +763,7 @@ impl StableApplicationClient {
             ApplicationValue::String(saga_id.to_owned()),
         );
         let cmd_name = saga_name.map_or_else(|| "__saga_resume__".to_owned(), str::to_owned);
-        let cmd = ApplicationCommand::saga_operation(cmd_name, None, input)?;
+        let cmd = ApplicationCommand::saga_operation(cmd_name, expected_contract_version, input)?;
         let res = self.execute_command(cmd, attempts, metadata).await?;
         decode_mutating_saga_result(&res)
     }

@@ -66,27 +66,27 @@ impl {{ languages.rust.client.name }} {
         let ApplicationValue::Record(fields) = riffdb_client_rust::raise_value(record).map_err(|_| ApplicationClientError::InvalidInput)? else {
             return Err(ApplicationClientError::InvalidInput);
         };
-        self.client.start_saga("{{ saga.name }}", None, fields, wait, self.command_attempts, &self.metadata).await
+        self.client.start_saga("{{ saga.name }}", Some(CONTRACT_VERSION), None, fields, wait, self.command_attempts, &self.metadata).await
     }
 
     /// Reads one `{{ saga.name }}` saga; `None` means no visible instance has this identity.
     pub async fn get_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.get_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
+        self.client.get_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
     }
 
     /// Awaits one `{{ saga.name }}` saga for at most `wait` (at most 30 s).
     pub async fn await_{{ saga.method }}(&mut self, saga_id: &str, wait: std::time::Duration) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.await_saga(Some("{{ saga.name }}"), saga_id, wait, self.command_attempts, &self.metadata).await
+        self.client.await_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, wait, self.command_attempts, &self.metadata).await
     }
 
     /// Requests cancellation and compensation of one `{{ saga.name }}` saga; repeating it under the same identity is its recovery.
     pub async fn cancel_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.cancel_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
+        self.client.cancel_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
     }
 
     /// Resumes one blocked `{{ saga.name }}` saga under the caller's authority.
     pub async fn resume_{{ saga.method }}(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
-        self.client.resume_saga(Some("{{ saga.name }}"), saga_id, self.command_attempts, &self.metadata).await
+        self.client.resume_saga(Some("{{ saga.name }}"), Some(CONTRACT_VERSION), saga_id, self.command_attempts, &self.metadata).await
     }
 {% endfor %}}
 "#;
@@ -1342,6 +1342,11 @@ mod tests {
         assert!(go.contains("(riffdb.SagaStartResult, error)"));
         assert!(go.contains("(*riffdb.SagaInstanceView, error)"));
         assert!(!go.contains("cancelIdempotencyKey") && !go.contains("\"await_millis\""));
-        assert!(rust.contains("self.client.cancel_saga(Some(\"CheckoutOrder\"), saga_id"));
+        assert!(rust.contains(
+            "self.client.cancel_saga(Some(\"CheckoutOrder\"), Some(CONTRACT_VERSION), saga_id"
+        ));
+        assert!(rust.contains(
+            "self.client.start_saga(\"CheckoutOrder\", Some(CONTRACT_VERSION), None, fields"
+        ));
     }
 }

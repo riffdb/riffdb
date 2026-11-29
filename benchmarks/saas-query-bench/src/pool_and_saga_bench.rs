@@ -702,6 +702,7 @@ impl RiffdbWriteSagaRunner {
             .transport
             .start_saga(
                 "CheckoutOrder",
+                None,
                 Some(&saga_id.to_string()),
                 BTreeMap::from([
                     (
@@ -1543,6 +1544,7 @@ pub fn run_write_and_saga_benchmark(
     let admitted = rt
         .block_on(riffdb_runner.transport.start_saga(
             "CheckoutOrder",
+            None,
             Some(&parity_saga_id.to_string()),
             parity_input.clone(),
             Some(Duration::from_secs(10)),
@@ -1563,6 +1565,7 @@ pub fn run_write_and_saga_benchmark(
     let replayed = rt
         .block_on(riffdb_runner.transport.start_saga(
             "CheckoutOrder",
+            None,
             None,
             parity_input,
             Some(Duration::from_secs(10)),
