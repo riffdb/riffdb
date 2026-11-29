@@ -40,6 +40,21 @@ impl ClusterFixture {
         hold_dir: &Path,
         extra: &[(&str, &std::ffi::OsStr)],
     ) -> ChildProcessController {
+        let (process, ready) = self.spawn_backfill_held_follower_with(hold_dir, extra);
+        assert!(
+            ready.starts_with("riffdbd-ready-v1\t"),
+            "the held follower failed to start: {ready}"
+        );
+        process
+    }
+
+    /// Spawns the held follower and returns its first readiness or failure
+    /// evidence line without judging it.
+    fn spawn_backfill_held_follower_with(
+        &self,
+        hold_dir: &Path,
+        extra: &[(&str, &std::ffi::OsStr)],
+    ) -> (ChildProcessController, String) {
         let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
             .expect("cutover fixture bin")
             .clear_environment()
@@ -78,11 +93,7 @@ impl ClusterFixture {
         let ready = process
             .wait_for_readiness("riffdbd-", STARTUP_TIMEOUT)
             .expect("held follower ready");
-        assert!(
-            ready.starts_with("riffdbd-ready-v1\t"),
-            "the held follower failed to start: {ready}"
-        );
-        process
+        (process, ready)
     }
 
     fn append_config(&self, role: &str, section: &str) {
@@ -856,6 +867,153 @@ async fn a_promoted_primary_killed_while_activating_restarts_on_the_successor() 
     drop(restarted);
     cluster.fixture.stop(&mut cluster.follower);
     cluster.fixture.stop(&mut cluster.primary);
+}
+
+// An unretired promotion is reconciled by opening the store it promoted, and
+// a primary that proposed a cutover retired its promotion before it served
+// (`ADR-0379`). An `Activating` receipt beside an unretired promotion is
+// therefore contradictory: start-up refuses with the typed finding before it
+// opens anything (`ADR-0380` decision 16). The state is assembled from two
+// real states of the same node: its store and ledgers cut just before the
+// retirement committed, and the `Activating` receipt it wrote after that
+// retirement in a later run.
+// req: CQA-008, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_activating_cutover_beside_an_unretired_promotion_refuses_start_up() {
+    let mut cluster =
+        MidBackfillCluster::start_with("activating-unretired-promotion", None, "", false).await;
+    let fence_operation = cluster.fence_primary().await;
+    // Cut the promotion just before its retirement commits.
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.follower = cluster.fixture.start_backfill_held_follower_with(
+        &cluster.hold_dir,
+        &[(
+            "RIFFDB_PROMOTION_RETIREMENT_CRASH_EDGE",
+            std::ffi::OsStr::new("audit"),
+        )],
+    );
+    let cut = cluster.promote_follower(&fence_operation, false).await;
+    assert!(
+        cut.is_err(),
+        "no promotion completes before the cut: {cut:?}"
+    );
+    let exit = cluster
+        .follower
+        .wait_for_exit(RPC_TIMEOUT)
+        .expect("the cut ends the follower");
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&exit.status),
+        Some(6),
+        "the cut aborts the promotion before its retirement commits"
+    );
+    let root = cluster.fixture.root.path().to_path_buf();
+    let node_dirs = ["follower", "follower-backups", "follower-projections"];
+    let unretired = root.join("unretired-node");
+    for dir in node_dirs {
+        copy_tree(&root.join(dir), &unretired.join(dir));
+    }
+
+    // A later run retires the promotion, proposes, and is killed Activating.
+    let barrier_dir = root.join("unretired-cutover-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+    cluster.follower = cluster.fixture.start_backfill_held_follower_with(
+        &cluster.hold_dir,
+        &[
+            ("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR", barrier_dir.as_os_str()),
+            (
+                "RIFFDB_CUTOVER_PARK_AT",
+                std::ffi::OsStr::new("ActivatingDurable"),
+            ),
+        ],
+    );
+    let mut promoted = cluster.fixture.client("follower").await;
+    let accepted = promoted
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("online migration accepted on the promoted primary");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&barrier_dir, "reached.ActivatingDurable").await;
+    drop(promoted);
+    let _ = cluster
+        .follower
+        .kill(RPC_TIMEOUT)
+        .expect("kill the promoted primary while activating");
+    let online = find_dir_named(&root.join("follower-backups"), "online_migrations")
+        .expect("the Activating receipt's directory");
+    let relative = online
+        .strip_prefix(root.join("follower-backups"))
+        .expect("inside the backup root")
+        .to_path_buf();
+    let activating = root.join("activating-receipt");
+    copy_tree(&online, &activating);
+
+    // The node's unretired state, with that Activating receipt beside it.
+    for dir in node_dirs {
+        fs::remove_dir_all(root.join(dir)).expect("remove the node state");
+        copy_tree(&unretired.join(dir), &root.join(dir));
+    }
+    let planted = root.join("follower-backups").join(relative);
+    let _ = fs::remove_dir_all(&planted);
+    copy_tree(&activating, &planted);
+
+    let (mut refused, evidence) = cluster
+        .fixture
+        .spawn_backfill_held_follower_with(&cluster.hold_dir, &[]);
+    assert_eq!(
+        evidence, "riffdbd-test-failure-v1\tkind=activating_cutover_beside_unretired_promotion",
+        "start-up refuses the contradictory state with the typed finding"
+    );
+    let exit = refused
+        .wait_for_exit(RPC_TIMEOUT)
+        .expect("the refused start exits");
+    assert!(!exit.status.success());
+    assert!(
+        fs::read_dir(&planted).expect("the receipt is kept").count() > 0,
+        "the receipt is left for the operator"
+    );
+    cluster.fixture.stop(&mut cluster.primary);
+}
+
+/// Copies a node's directory tree, keeping each directory's permissions.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create the copy");
+    fs::set_permissions(to, fs::metadata(from).expect("tree metadata").permissions())
+        .expect("keep the directory permissions");
+    for entry in fs::read_dir(from).expect("read the tree") {
+        let entry = entry.expect("tree entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("entry type").is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            let _ = fs::copy(entry.path(), &target).expect("copy a file");
+        }
+    }
+}
+
+/// The first directory named `name` under `root`, depth-first and bounded.
+fn find_dir_named(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut pending = vec![(root.to_path_buf(), 0_u8)];
+    while let Some((dir, depth)) = pending.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_dir() {
+                continue;
+            }
+            if entry.file_name() == name {
+                return Some(entry.path());
+            }
+            if depth < 4 {
+                pending.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    None
 }
 
 /// The last application commit `role` reports.
