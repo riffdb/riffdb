@@ -1129,7 +1129,7 @@ impl ProductionGraphBuilder {
                 replication_quorum.commit_acknowledgement,
                 follower_ack_receiver,
             )
-            .with_quorum_voters(configured_voter_ids)
+            .with_quorum_voters(crate::control_plane_host::quorum_configurations())
             .with_control_admission(
                 control_admission
                     .clone()

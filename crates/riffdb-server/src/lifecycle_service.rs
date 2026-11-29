@@ -1088,10 +1088,11 @@ pub(crate) struct ProductionApplicationService {
     environment: Environment,
     commit_acknowledgement: crate::config::CommitAcknowledgementMode,
     follower_ack_receiver: Option<tokio::sync::watch::Receiver<u64>>,
-    /// The voter population acknowledgements count over: the control
-    /// plane's applied voters, read at each check; `None` without a control
-    /// plane, when every registration counts.
-    quorum_voters: Option<crate::control_plane_host::VoterPopulation>,
+    /// The voter configurations acknowledgements count over: the control
+    /// plane's applied configurations, read at each check, each counted on
+    /// its own (ADR-0408 decision 4); `None` without a control plane, when
+    /// every registration counts.
+    quorum_voters: Option<crate::control_plane_host::QuorumConfigurations>,
     /// Admission and release bound to the control plane (ADR-0387
     /// decision 5); `None` without one.
     control: Option<Arc<riffdb_commit::ControlAdmission>>,
@@ -1154,15 +1155,59 @@ impl ProductionApplicationService {
 
     pub(crate) fn with_quorum_voters(
         mut self,
-        quorum_voters: Option<crate::control_plane_host::VoterPopulation>,
+        quorum_voters: Option<crate::control_plane_host::QuorumConfigurations>,
     ) -> Self {
         self.quorum_voters = quorum_voters;
         self
     }
 
-    /// The voter population now, or `None` when every registration counts.
+    /// The voters of every configuration now, in hold order, or `None` when
+    /// every registration counts.
     fn voters(&self) -> Option<Vec<riffdb_storage_api::ReplicationSourceHoldIdV1>> {
-        self.quorum_voters.as_ref().map(|population| population())
+        self.quorum_voters.as_ref().map(|configurations| {
+            configurations()
+                .into_iter()
+                .flat_map(|configuration| configuration.holds)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        })
+    }
+
+    /// Whether `holds` is true of every counted configuration's progress for
+    /// the follower acknowledgements that configuration needs, `k` being
+    /// the designation's count. A release needs K + 1 holders among each
+    /// configuration's voters, the primary counting only where it is one
+    /// (ADR-0408 decision 4); with no configuration known it fails closed.
+    /// Without a control plane one population counts, the primary included.
+    fn quorum_holds(
+        &self,
+        k: std::num::NonZeroU32,
+        mut holds: impl FnMut(
+            &riffdb_storage_api::ReplicationSourceProgressV3,
+            std::num::NonZeroU32,
+        ) -> Result<bool, PublicError>,
+    ) -> Result<bool, PublicError> {
+        let shared = self.storage.shared_read_ports();
+        let Some(configurations) = self.quorum_voters.as_ref() else {
+            let progress = shared
+                .observe_replication_source_progress_for_voters_v3(None)
+                .map_err(|_| PublicError::outcome_unknown())?;
+            return holds(&progress, k);
+        };
+        let configurations = configurations();
+        if configurations.is_empty() {
+            return Ok(false);
+        }
+        for configuration in configurations {
+            let progress = shared
+                .observe_replication_source_progress_for_voters_v3(Some(&configuration.holds))
+                .map_err(|_| PublicError::outcome_unknown())?;
+            if !holds(&progress, configuration.required_acknowledgements(k))? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Binds admission and release to the control plane: its admission and
@@ -1355,19 +1400,16 @@ impl ProductionApplicationService {
             return Err(PublicError::outcome_unknown());
         };
         let mut rx = ack_receiver.clone();
-        let shared = self.storage.shared_read_ports();
         tokio::time::timeout(timeout, async move {
             loop {
                 if !self.control_released(admission) {
                     return Err(PublicError::outcome_unknown());
                 }
                 let _ = rx.borrow_and_update();
-                let progress = shared
-                    .observe_replication_source_progress_for_voters_v3(self.voters().as_deref())
-                    .map_err(|_| PublicError::outcome_unknown())?;
-                if progress
-                    .has_quorum_acknowledged_application_commit(commit_sequence, required_followers)
-                {
+                if self.quorum_holds(required_followers, |progress, required| {
+                    Ok(progress
+                        .has_quorum_acknowledged_application_commit(commit_sequence, required))
+                })? {
                     return Ok(());
                 }
                 rx.changed()
@@ -1404,18 +1446,18 @@ impl ProductionApplicationService {
             return Err(PublicError::outcome_unknown());
         };
         let shared = self.storage.shared_read_ports();
-        let initial_progress = shared
-            .observe_replication_source_progress_for_voters_v3(self.voters().as_deref())
-            .map_err(|_| PublicError::outcome_unknown())?;
-        let target_point = initial_progress.history().tail();
-        if shared
-            .has_quorum_acknowledged_changelog_point_v3(
-                &initial_progress,
-                target_point,
-                required_followers,
-            )
+        let target_point = shared
+            .observe_replication_source_progress_v3()
             .map_err(|_| PublicError::outcome_unknown())?
-        {
+            .history()
+            .tail();
+        let acknowledged = |progress: &riffdb_storage_api::ReplicationSourceProgressV3,
+                            required| {
+            shared
+                .has_quorum_acknowledged_changelog_point_v3(progress, target_point, required)
+                .map_err(|_| PublicError::outcome_unknown())
+        };
+        if self.quorum_holds(required_followers, &acknowledged)? {
             return Ok(());
         }
         let mut rx = ack_receiver.clone();
@@ -1425,17 +1467,7 @@ impl ProductionApplicationService {
                     return Err(PublicError::outcome_unknown());
                 }
                 let _ = rx.borrow_and_update();
-                let progress = shared
-                    .observe_replication_source_progress_for_voters_v3(self.voters().as_deref())
-                    .map_err(|_| PublicError::outcome_unknown())?;
-                if shared
-                    .has_quorum_acknowledged_changelog_point_v3(
-                        &progress,
-                        target_point,
-                        required_followers,
-                    )
-                    .map_err(|_| PublicError::outcome_unknown())?
-                {
+                if self.quorum_holds(required_followers, &acknowledged)? {
                     return Ok(());
                 }
                 rx.changed()
@@ -3670,7 +3702,12 @@ mod tests {
             },
             Some(ack_rx),
         )
-        .with_quorum_voters(Some(Arc::new(move || vec![voter_id])));
+        .with_quorum_voters(Some(Arc::new(move || {
+            vec![crate::control_plane_host::VoterConfiguration {
+                holds: vec![voter_id],
+                primary_is_voter: true,
+            }]
+        })));
 
         let err = service
             .wait_for_commit_quorum(None, commit_1)
@@ -3694,6 +3731,119 @@ mod tests {
             .wait_for_commit_quorum(None, commit_1)
             .await
             .expect("voter ack satisfies quorum");
+    }
+
+    /// ADR-0408 decision 4: each configuration counts K + 1 holders among
+    /// its own voters, the primary only where it is one. With K = 1, the
+    /// joint configuration [{primary, A}, {A, B}] releases only once A and B
+    /// both hold the commit; A alone gives {primary, A} its two holders but
+    /// {A, B} only one, as a configuration without the primary needs K + 1
+    /// acknowledging voters.
+    // req: CPC-004, REP-006
+    #[tokio::test]
+    async fn a_configuration_without_the_primary_needs_k_plus_one_acknowledging_voters() {
+        use std::num::NonZeroU32;
+        use std::time::Duration;
+
+        use riffdb_errors::PublicErrorKind;
+        use riffdb_storage_api::{
+            ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+        };
+        use riffdb_types::CommitSequence;
+
+        use crate::control_plane_host::VoterConfiguration;
+
+        let real = crate::real_storage_support::RealStorage::open("quorum-per-configuration");
+        let shared = real.storage.shared_read_ports();
+        let initial = shared
+            .observe_replication_source_progress_v3()
+            .expect("observe initial source progress")
+            .history();
+        let lineage = initial.lineage();
+        let a = ReplicationSourceHoldIdV1::new([0xA1; 16]).expect("hold A");
+        let b = ReplicationSourceHoldIdV1::new([0xB2; 16]).expect("hold B");
+        let hold = |id, point| {
+            ReplicationSourceHoldV1::new(
+                id,
+                ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                lineage,
+                point,
+            )
+        };
+        for id in [a, b] {
+            assert!(
+                shared
+                    .register_replication_source_hold_v3(hold(id, initial.tail()))
+                    .expect("register hold")
+            );
+        }
+        let commit = CommitSequence::new(1).expect("commit sequence 1");
+        let committed = shared
+            .record_application_commit_sequence_for_test(commit)
+            .expect("advance application commit 1")
+            .tail();
+        let (ack_tx, ack_rx) = tokio::sync::watch::channel(1_u64);
+        let inner: Arc<dyn riffdb_service::ApplicationService> = Arc::new(
+            LifecycleApplicationService::new(Arc::new(RecordingRoute::default())),
+        );
+        let service = ProductionApplicationService::new(
+            inner,
+            real.storage.clone(),
+            Arc::new(DeterministicDigestProvider),
+            real.database_id,
+            Environment::new("production").expect("environment"),
+        )
+        .with_commit_quorum(
+            crate::config::CommitAcknowledgementMode::Quorum {
+                required_followers: NonZeroU32::new(1).expect("K = 1"),
+                timeout: Duration::from_millis(60),
+            },
+            Some(ack_rx),
+        )
+        .with_quorum_voters(Some(Arc::new(move || {
+            vec![
+                VoterConfiguration {
+                    holds: vec![a],
+                    primary_is_voter: true,
+                },
+                VoterConfiguration {
+                    holds: vec![a, b],
+                    primary_is_voter: false,
+                },
+            ]
+        })));
+
+        assert!(
+            shared
+                .advance_replication_source_hold_v3(hold(a, committed))
+                .expect("advance A")
+        );
+        let _ = ack_tx.send(2);
+        let refused = service
+            .wait_for_commit_quorum(None, commit)
+            .await
+            .expect_err("one holder of {A, B} is not K + 1");
+        assert_eq!(refused.kind(), PublicErrorKind::OutcomeUnknown);
+        let refused = service
+            .wait_for_current_changelog_quorum(None)
+            .await
+            .expect_err("the changelog tail waits on {A, B} alike");
+        assert_eq!(refused.kind(), PublicErrorKind::OutcomeUnknown);
+
+        assert!(
+            shared
+                .advance_replication_source_hold_v3(hold(b, committed))
+                .expect("advance B")
+        );
+        let _ = ack_tx.send(3);
+        service
+            .wait_for_commit_quorum(None, commit)
+            .await
+            .expect("A and B hold it in {A, B}; the primary and A in {primary, A}");
+        service
+            .wait_for_current_changelog_quorum(None)
+            .await
+            .expect("the tail is held in each configuration");
     }
 
     // req: MIG-022

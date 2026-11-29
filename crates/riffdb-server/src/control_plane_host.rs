@@ -291,6 +291,48 @@ pub(crate) fn voter_population() -> Option<VoterPopulation> {
     }))
 }
 
+/// One voter configuration a release counts over (ADR-0408 decision 4):
+/// the registration holds its voters' membership records carry, and whether
+/// this node, the primary, is one of its voters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct VoterConfiguration {
+    pub(crate) holds: Vec<riffdb_storage_api::ReplicationSourceHoldIdV1>,
+    pub(crate) primary_is_voter: bool,
+}
+
+impl VoterConfiguration {
+    /// The follower acknowledgements this configuration needs for K + 1
+    /// holders among its voters: the primary counts only as one of them.
+    pub(crate) fn required_acknowledgements(
+        &self,
+        k: std::num::NonZeroU32,
+    ) -> std::num::NonZeroU32 {
+        k.saturating_add(u32::from(!self.primary_is_voter))
+    }
+}
+
+/// Reads every voter configuration of the applied membership, each counted
+/// on its own; empty until the plane runs, so a release fails closed.
+pub(crate) type QuorumConfigurations = Arc<dyn Fn() -> Vec<VoterConfiguration> + Send + Sync>;
+
+/// The configurations a quorum release counts over (ADR-0387 decision 8,
+/// ADR-0408 decision 4): `None` without a configured control plane, when
+/// every registration counts toward one population that includes the
+/// primary.
+pub(crate) fn quorum_configurations() -> Option<QuorumConfigurations> {
+    SETTINGS.get()?;
+    Some(Arc::new(|| {
+        let plane = RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        plane.map_or_else(Vec::new, |plane| {
+            voter_configurations(&plane.applied().membership, plane.node_id())
+        })
+    }))
+}
+
 /// Whether this process hosts a control plane for its database.
 pub(crate) fn configured() -> bool {
     SETTINGS.get().is_some()
@@ -461,6 +503,27 @@ fn voter_holds(
         .iter()
         .filter_map(|voter| membership.members().get(voter)?.registration_hold)
         .filter_map(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+        .collect()
+}
+
+/// Each configuration of `membership`, in order, with its voters' holds in
+/// node-id order and whether `me` is one of its voters; bounded by the
+/// membership's configuration and member limits.
+fn voter_configurations(
+    membership: &riffdb_storage_api::control_store::ControlMembershipV1,
+    me: riffdb_storage_api::control_store::ControlNodeIdV1,
+) -> Vec<VoterConfiguration> {
+    membership
+        .configurations()
+        .iter()
+        .map(|voters| VoterConfiguration {
+            holds: voters
+                .iter()
+                .filter_map(|voter| membership.members().get(voter)?.registration_hold)
+                .filter_map(riffdb_storage_api::ReplicationSourceHoldIdV1::new)
+                .collect(),
+            primary_is_voter: voters.contains(&me),
+        })
         .collect()
 }
 
