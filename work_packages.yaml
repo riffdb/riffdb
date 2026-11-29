@@ -36985,6 +36985,19 @@ work_packages:
       mutant. Lows: the prepared marker refuses an epoch other than its lineage's, and its
       vector is regenerated under the lineage's own epoch. Compose's probe applies the
       receipt decoded from the sealed bytes.
+      Re-review (verdict MERGE, four items).
+      a_follower_stage_is_refused_with_another_followers_store_at_the_same_p passes follower
+      A's stage with follower B's store, both at P on the same lineage, for prepare and for
+      commit with A's marker copied beside B; it kills the path-guard mutant ("prepared A's
+      stage against B's store").
+      a_zero_filled_tail_is_torn_and_a_checksummed_header_out_of_bounds_is_refused covers
+      four things. A zero remainder after the last whole frame is torn with valid_len there.
+      So is an intact final header followed only by zeros. Any non-zero byte among the
+      zeros is refused. So are headers with a correct checksum and length 0, the maximum
+      plus one, or u32::MAX, each with and without bytes after it. The zero-tail cases were
+      RED on the committed decoder (InvalidShape) and GREEN after. The test kills the
+      length-bound mutant, the zero-only mutant and the upper-only mutant. The damage fuzz
+      over every non-final byte still passes.
     decisions_taken:
     - Commit re-validates the ready journal row and P inside its own stage-local write, so a
       stale or foreign C is refused before any mutation.
@@ -37003,10 +37016,13 @@ work_packages:
       over the 1-based ordinal and the length, the intent lowered to the current
       service-audit record with that ordinal as sequence, and a CRC32C over ordinal and
       payload. A frame header's checksum and length bound are checked before the length is
-      trusted. A torn append is either a final frame with an intact header whose payload runs
-      past the end of the file, or a tail shorter than a frame header. The second case can
-      hold no synced frame; it is the same truncation class as a cut inside a payload. A
-      damaged whole final frame and a zero-filled tail are refused. After a torn tail an append
+      trusted. A torn append is a final frame with an intact header whose payload runs past
+      the end of the file or is followed only by zeros, a tail shorter than a frame header,
+      or a remainder after the last whole frame that is entirely zero bytes (a file extended
+      before its data was written). The short tail can hold no synced frame; it is the same
+      truncation class as a cut inside a payload. No synced frame is all zeros, because a
+      zero length is invalid. Any non-zero damage, including a damaged whole final frame, is
+      refused. After a torn tail an append
       first truncates the file to valid_len. The current audit encoder selection moved to
       storage-api (encode_service_audit_record_current) and the redb writer uses it.
     - File placement. The sidecar is online-proposal-v1 beside the receipt in the operation's
@@ -37053,11 +37069,16 @@ work_packages:
       withdrawal; the server treats both as no action today. The follower's withdrawal-frame
       branch is untested. An append to a sidecar recovered with a torn tail must first
       truncate it to valid_len.
+    - WP-958 must call discard_follower_prepared_marker on Abort, on a prepare refusal, on
+      re-bootstrap, and on any transaction after P other than C, since no stage discard or
+      sweep removes the marker. It must also recheck that the follower store is still
+      exactly at P immediately before renaming the stage over it.
     - The apply guard history.tail() != predecessor is an equivalent mutant. Every input
-      that reaches it with a mismatch is refused by the predecessor binding check in
-      PreparedHistoryAdvance::prepare_chained (source) or ChangelogHistoryStateV3::advance
-      (follower), with the same Integrity error. The stale-predecessor case is tested, but
-      removing the guard alone cannot fail a test. It is kept as defence in depth.
+      that reaches it with a mismatch is refused by a predecessor binding check. On the
+      source by PreparedHistoryAdvance::prepare_chained, whose StorageError comes back
+      through stage_error as Integrity; on the follower by ChangelogHistoryStateV3::advance,
+      mapped to Integrity. The stale-predecessor case is tested, but removing the guard
+      alone cannot fail a test. It is kept as defence in depth.
 - id: WP-954
   name: Saga compensation under the capability pinned per step, and operator abandon
   tier: guarantee
