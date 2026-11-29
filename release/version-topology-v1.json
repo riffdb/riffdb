@@ -913,8 +913,8 @@
         "tag-71/revision-1"
       ],
       "writer_policy": "single_current",
-      "compatibility_rule": "Exact lineage, anchor, materialized tail and minimum resume positions bind hashes and dual frontiers. Root decoding never grants publication or reclamation.",
-      "breaking_when": "Tag 71, revision 1, fields, lineage, position, hash, frontier or retention-floor semantics change.",
+      "compatibility_rule": "Exact lineage, anchor, materialized tail and minimum resume positions bind hashes and dual frontiers; minimum_resume_epoch (field 8) is the boundary epoch in force at minimum_resume, refused at 0 or above the lineage epoch, and the retained step chain starts from it (ADR-0403 A1). Root decoding never grants publication or reclamation.",
+      "breaking_when": "Tag 71, revision 1, fields, lineage, position, hash, frontier, minimum resume epoch or retention-floor semantics change.",
       "supported_release_posture": "Codec and installation primitive implemented in WP-772; production startup activation is not enabled.",
       "lifecycle": {
         "active": [
@@ -935,8 +935,8 @@
         "./scripts/check-durable-format-manifest"
       ],
       "last_change": {
-        "classification": "new_domain_identity",
-        "decision": "ADR-0186/WP-772 retained history roots"
+        "classification": "additive_same_identity",
+        "decision": "ADR-0403 A1/WP-983 adds minimum_resume_epoch (field 8) in place before any catalog V3 release: the record bound rises from 281 to 292 bytes and the history-bearing vectors are regenerated once with no version bump. It is a pre-release break, not an additive one: a root without the field decodes 0 and is refused, and earlier main-built stores are refused by the exact-registry check (ADR-0399), so no epoch or release pair changes."
       }
     },
     {
@@ -1683,26 +1683,34 @@
           "kind": "literal",
           "path": "proto/riffdb/storage/v1/primary_fence_v1.proto",
           "literal": "message StoredPrimaryFenceAdministrationV1 {"
+        },
+        {
+          "kind": "literal",
+          "path": "proto/riffdb/storage/v1/primary_fence_v2.proto",
+          "literal": "message StoredPrimaryFenceAdministrationV2 {"
         }
       ],
       "readable_identities": [
-        "tag-77/revision-1"
+        "tag-77/revision-1",
+        "tag-77/revision-2"
       ],
       "writable_identities": [
-        "tag-77/revision-1"
+        "tag-77/revision-2"
       ],
       "current_identities": [
-        "tag-77/revision-1"
+        "tag-77/revision-2"
       ],
       "writer_policy": "single_current",
       "compatibility_rule": "The 1000-byte payload binds one operation, original invocation, principal, approval, exact follower generation, drained predecessor and next administration sequence. Its application head is immutable; decoded bytes never authenticate a source or grant promotion authority.",
-      "breaking_when": "Tag 77, revision 1, field meaning or exact receipt linkage changes.",
+      "breaking_when": "Tag 77, revision 1 or 2, field meaning, catalog binding or exact receipt linkage changes.",
       "supported_release_posture": "The coordinator barrier durably fences the source and retains its exact audit and receipt. Restart preserves fencing. Promotion qualification remains WP-748 work; older registry markers require their matching binary.",
       "lifecycle": {
         "active": [
+          "tag-77/revision-2"
+        ],
+        "read_only": [
           "tag-77/revision-1"
         ],
-        "read_only": [],
         "retirement_candidate": [],
         "retired": []
       },
@@ -1711,7 +1719,9 @@
         "fixtures/replication/primary-fence-v1.hex",
         "crates/riffdb-storage-api/tests/primary_admission.rs",
         "crates/riffdb-storage-api/tests/primary_admission/codec.rs",
-        "crates/riffdb-proto/tests/fencing_catalog.rs"
+        "crates/riffdb-proto/tests/fencing_catalog.rs",
+        "fixtures/proto/durable-catalog-bound-fencing-v2-wire-vectors.txt",
+        "crates/riffdb-storage-api/tests/fencing_catalog_codec.rs"
       ],
       "checks": [
         "./scripts/check-version-topology",
@@ -1719,8 +1729,8 @@
         "./scripts/generate-primary-fence-fixtures"
       ],
       "last_change": {
-        "classification": "new_domain_identity",
-        "decision": "SPEC 13.5 accepted WP-748 primary-fencing amendment (05d2938b)"
+        "classification": "writer_transition",
+        "decision": "ADR-0399/WP-970 catalog V3: production writes only the catalog-bound revision 2 (StoredPrimaryFenceAdministrationV2), whose catalog digest must be V3; revision 1 keeps its frozen V2-catalog meaning, decodable for its vectors, and no catalog V3 store holds it."
       }
     },
     {
@@ -1733,26 +1743,34 @@
           "kind": "literal",
           "path": "proto/riffdb/storage/v1/promotion_administration_v1.proto",
           "literal": "message StoredPromotionAdministrationV1 {"
+        },
+        {
+          "kind": "literal",
+          "path": "proto/riffdb/storage/v1/promotion_administration_v2.proto",
+          "literal": "message StoredPromotionAdministrationV2 {"
         }
       ],
       "readable_identities": [
-        "tag-78/revision-1"
+        "tag-78/revision-1",
+        "tag-78/revision-2"
       ],
       "writable_identities": [
-        "tag-78/revision-1"
+        "tag-78/revision-2"
       ],
       "current_identities": [
-        "tag-78/revision-1"
+        "tag-78/revision-2"
       ],
       "writer_policy": "single_current",
       "compatibility_rule": "The 8192-byte payload retains the complete CutoverPending attempt, exact source fence and history observation, applied authority, checked successor lineage and RPO. Start, control and success administration sequences form one checked range. At most sixteen closed attempt-step bytes are decoded. Existing external receipt bytes are unchanged.",
-      "breaking_when": "Tag 78, revision 1, field meaning, complete attempt linkage or checked allocation changes.",
+      "breaking_when": "Tag 78, revision 1 or 2, field meaning, catalog binding or exact receipt linkage changes.",
       "supported_release_posture": "Experimental promotion joins exact external audit, authenticated source proof, atomic cutover and complete current-source validation. Restricted pre-cutover retries and final qualification remain open.",
       "lifecycle": {
         "active": [
+          "tag-78/revision-2"
+        ],
+        "read_only": [
           "tag-78/revision-1"
         ],
-        "read_only": [],
         "retirement_candidate": [],
         "retired": []
       },
@@ -1760,7 +1778,9 @@
       "evidence": [
         "fixtures/replication/promotion-administration-v1.hex",
         "crates/riffdb-storage-api/tests/replication_promotion/cutover.rs",
-        "crates/riffdb-storage-api/tests/replication_promotion/cutover_codec.rs"
+        "crates/riffdb-storage-api/tests/replication_promotion/cutover_codec.rs",
+        "fixtures/proto/durable-catalog-bound-fencing-v2-wire-vectors.txt",
+        "crates/riffdb-storage-api/tests/fencing_catalog_codec.rs"
       ],
       "checks": [
         "./scripts/check-version-topology",
@@ -1768,8 +1788,8 @@
         "./scripts/generate-proto"
       ],
       "last_change": {
-        "classification": "new_domain_identity",
-        "decision": "SPEC 13.5 accepted WP-748 promotion-fencing amendment (05d2938b)"
+        "classification": "writer_transition",
+        "decision": "ADR-0399/WP-970 catalog V3: production writes only the catalog-bound revision 2 (StoredPromotionAdministrationV2), whose catalog digest must be V3; revision 1 keeps its frozen V2-catalog meaning, decodable for its vectors, and no catalog V3 store holds it."
       }
     },
     {
@@ -2103,26 +2123,34 @@
           "kind": "literal",
           "path": "proto/riffdb/storage/v1/primary_fence_v1.proto",
           "literal": "message ReplicationPrimaryAdmissionV1 {"
+        },
+        {
+          "kind": "literal",
+          "path": "proto/riffdb/storage/v1/primary_fence_v2.proto",
+          "literal": "message ReplicationPrimaryAdmissionV2 {"
         }
       ],
       "readable_identities": [
-        "tag-76/revision-1"
+        "tag-76/revision-1",
+        "tag-76/revision-2"
       ],
       "writable_identities": [
-        "tag-76/revision-1"
+        "tag-76/revision-2"
       ],
       "current_identities": [
-        "tag-76/revision-1"
+        "tag-76/revision-2"
       ],
       "writer_policy": "single_current",
       "compatibility_rule": "The 1024-byte payload carries exactly Active lineage or the complete immutable fence receipt. Missing state, ambiguous states and malformed identities refuse; source validation must cross-check exact lineage, retained receipt and frozen application head. No inferred Active or unfence transition exists.",
-      "breaking_when": "Tag 76, revision 1, field meaning or exact receipt linkage changes.",
-      "supported_release_posture": "Fresh V2 sources require checked primary admission, and durable fencing survives reopen. Existing V1 catalog bytes remain frozen. WP-748 operator integration is experimental while recovery and under-load qualification remain open; earlier registry markers require their matching binary.",
+      "breaking_when": "Tag 76, revision 1 or 2, field meaning, catalog binding or exact receipt linkage changes.",
+      "supported_release_posture": "Fresh catalog V3 sources write catalog-bound revision 2 primary admission, checked at startup, and durable fencing survives reopen. Revision 1 (catalog V1 and V2) has no writer: stores bound to those catalogs are refused before open (ADR-0399). Operator fencing and control-plane designation admit through this state; recovery and under-load qualification remain open.",
       "lifecycle": {
         "active": [
+          "tag-76/revision-2"
+        ],
+        "read_only": [
           "tag-76/revision-1"
         ],
-        "read_only": [],
         "retirement_candidate": [],
         "retired": []
       },
@@ -2131,7 +2159,9 @@
         "fixtures/replication/primary-fence-v1.hex",
         "crates/riffdb-storage-api/tests/primary_admission.rs",
         "crates/riffdb-storage-api/tests/primary_admission/codec.rs",
-        "crates/riffdb-proto/tests/fencing_catalog.rs"
+        "crates/riffdb-proto/tests/fencing_catalog.rs",
+        "fixtures/proto/durable-catalog-bound-fencing-v2-wire-vectors.txt",
+        "crates/riffdb-storage-api/tests/fencing_catalog_codec.rs"
       ],
       "checks": [
         "./scripts/check-version-topology",
@@ -2139,8 +2169,8 @@
         "./scripts/generate-primary-fence-fixtures"
       ],
       "last_change": {
-        "classification": "new_domain_identity",
-        "decision": "SPEC 13.5 accepted WP-748 primary-fencing amendment (05d2938b)"
+        "classification": "writer_transition",
+        "decision": "ADR-0399/WP-970 catalog V3: production writes only the catalog-bound revision 2 (ReplicationPrimaryAdmissionV2), whose catalog digest must be V3; revision 1 keeps its frozen V2-catalog meaning, decodable for its vectors, and no catalog V3 store holds it."
       }
     },
     {
@@ -2170,7 +2200,7 @@
         "1"
       ],
       "writer_policy": "single_current",
-      "compatibility_rule": "Distinct external receipt V1 retains each authenticated invocation, actor and capability revision, approval, exact operation and frozen selection, existing canonical source fence record, source history and applied position, checked RPO and successors, and bounded ordered progress. SHA-256 covers canonical bytes. The existing exclusive maintenance owner validates all published receipts before a monotonic replacement; neither decoding nor audit publication grants cutover or readiness.",
+      "compatibility_rule": "Distinct external receipt V1 retains each authenticated invocation, actor and capability revision, approval, exact operation and frozen selection, existing canonical source fence record, source history with its boundary epoch after its points (ADR-0403 A1) and applied position, checked RPO and successors, and bounded ordered progress. SHA-256 covers canonical bytes. The existing exclusive maintenance owner validates all published receipts before a monotonic replacement; neither decoding nor audit publication grants cutover or readiness.",
       "breaking_when": "Receipt V1 magic, version, fields, closed tags, canonical ordering, checksum, bounds, immutable selection or publication semantics change.",
       "supported_release_posture": "WP-748 integrates external attempt audit, live TLS promotion and committed cutover reconciliation under the current exclusive maintenance owner. Unresolved attempts and selected failures fence ordinary startup until exact success is reconciled. Restricted pre-cutover retries and final qualification remain open. Existing receipt and fence record identities retain their bytes.",
       "lifecycle": {
@@ -2194,8 +2224,8 @@
         "cargo test -p riffdb-storage-redb --all-features --lib promotion_"
       ],
       "last_change": {
-        "classification": "new_domain_identity",
-        "decision": "SPEC 13.5 / WP-748 promotion-fencing amendment accepted in 05d2938b names replication_promotion_receipt/v1; D-003 codec and custody implementation choices."
+        "classification": "additive_same_identity",
+        "decision": "ADR-0403 A1/WP-983: receipt versions 1, 2 and 3 write the source history's epoch after its points, superseding ADR-0405 decision 10's byte-identical versions 1 and 2 for this field only; the vectors are regenerated once with no version bump, and earlier main-built receipts are refused with their store (ADR-0399)."
       }
     },
     {
