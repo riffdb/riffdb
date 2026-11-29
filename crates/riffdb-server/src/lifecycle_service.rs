@@ -1253,6 +1253,20 @@ impl ProductionApplicationService {
         }
         Box::pin(async move {
             let result = read.await?;
+            // Under quorum acknowledgement a linearizable read observes only
+            // committed state, as Raft's ReadIndex serves at the commit
+            // index: the current durable tail, at or above the snapshot's
+            // head, must be quorum-acknowledged within the quorum timeout,
+            // else the read is unavailable (annex 4.9). A write durable here
+            // but not yet acknowledged is never shown.
+            if self.quorum_acknowledged()
+                && self
+                    .wait_for_current_changelog_quorum(admission)
+                    .await
+                    .is_err()
+            {
+                return Err(PublicError::storage_unavailable().into());
+            }
             if !self.locally_released(admission).await {
                 return Err(PublicError::storage_unavailable().into());
             }
@@ -2178,7 +2192,11 @@ impl AdministrationApplication for ProductionApplicationService {
             let result = self.service.create_capability(invocation).await?;
             if await_quorum {
                 self.wait_for_current_changelog_quorum(admission).await?;
-            } else if !self.control_released(admission) {
+            } else if !self.locally_released(admission).await {
+                // A locally acknowledged token is released only after the
+                // read-index round (CPC-020): a deposed primary whose lease
+                // clock froze never hands one out after its successor's
+                // designation.
                 return Err(PublicError::outcome_unknown().into());
             }
             Ok(result)
@@ -2195,7 +2213,7 @@ impl AdministrationApplication for ProductionApplicationService {
         };
         Box::pin(async move {
             let result = self.service.register_follower(context, request).await?;
-            if !self.control_released(admission) {
+            if !self.locally_released(admission).await {
                 return Err(PublicError::outcome_unknown().into());
             }
             Ok(result)
@@ -3879,6 +3897,106 @@ mod tests {
                 .await
                 .map_err(|failure| failure.public_error().expect("public error").kind())
         }
+    }
+
+    /// Annex 4.9 (coordinator ruling H1): under quorum acknowledgement a
+    /// linearizable read observes only committed state. While the store's
+    /// tail is durable here but not quorum-acknowledged, a gated read is
+    /// unavailable after the quorum timeout rather than answering a state a
+    /// successor may never hold; once the quorum acknowledges the tail, the
+    /// same read answers.
+    // req: CPC-020
+    #[tokio::test]
+    async fn a_quorum_linearizable_read_answers_only_quorum_acknowledged_state() {
+        use std::num::NonZeroU32;
+        use std::time::Duration;
+
+        use riffdb_errors::PublicErrorKind;
+        use riffdb_storage_api::{
+            ReplicationSourceHoldIdV1, ReplicationSourceHoldKindV1, ReplicationSourceHoldV1,
+        };
+
+        let real = crate::real_storage_support::RealStorage::open("quorum-linearizable-read");
+        let shared = real.storage.shared_read_ports();
+        let initial = shared
+            .observe_replication_source_progress_v3()
+            .expect("observe")
+            .history();
+        let lineage = initial.lineage();
+        let follower = ReplicationSourceHoldIdV1::new([0xA1; 16]).expect("hold id");
+        assert!(
+            shared
+                .register_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                    follower,
+                    ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                    lineage,
+                    initial.tail(),
+                ))
+                .expect("register")
+        );
+        // A write is durable here; its follower has not acknowledged it.
+        let written = shared
+            .record_application_commit_sequence_for_test(
+                riffdb_types::CommitSequence::new(1).expect("sequence"),
+            )
+            .expect("commit");
+        let authority = Arc::new(riffdb_commit::AdmissionAuthorityCell::closed());
+        let writer = authority.try_claim_writer().expect("the only writer");
+        let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+        vote.publish(control_epoch(1));
+        writer.open(control_epoch(1), riffdb_commit::AuthorityInstant::UNBOUNDED);
+        let control = Arc::new(riffdb_commit::ControlAdmission::new(
+            authority,
+            vote,
+            Arc::new(riffdb_commit::MonotonicLeaseClock::new()),
+            Some(control_epoch(1)),
+        ));
+        let (ack_tx, ack_rx) = tokio::sync::watch::channel(0_u64);
+        let service = ProductionApplicationService::new(
+            Arc::new(LifecycleApplicationService::new(Arc::new(
+                RecordingRoute::default(),
+            ))),
+            real.storage.clone(),
+            Arc::new(DeterministicDigestProvider),
+            real.database_id,
+            Environment::new("production").expect("environment"),
+        )
+        .with_control_admission(Some((
+            Arc::clone(&control),
+            riffdb_commit::ControlReleaseGate::new(Arc::new(ConfirmingRound)),
+        )))
+        .with_commit_quorum(
+            crate::config::CommitAcknowledgementMode::Quorum {
+                required_followers: NonZeroU32::new(1).expect("one follower"),
+                timeout: Duration::from_millis(50),
+            },
+            Some(ack_rx),
+        );
+        let read = || {
+            let admission = control.admit().expect("admitted");
+            service.linearizable_read(Some(admission), Box::pin(async { Ok(()) }))
+        };
+        let dirty = read()
+            .await
+            .map_err(|failure| failure.public_error().expect("public error").kind());
+        assert_eq!(
+            dirty,
+            Err(PublicErrorKind::StorageUnavailable),
+            "a read never answers over an unacknowledged durable write"
+        );
+        assert!(
+            shared
+                .advance_replication_source_hold_v3(ReplicationSourceHoldV1::new(
+                    follower,
+                    ReplicationSourceHoldKindV1::FollowerAcknowledgement,
+                    lineage,
+                    written.tail(),
+                ))
+                .expect("acknowledge")
+        );
+        let _ = ack_tx.send(1);
+        assert!(read().await.is_ok(), "an acknowledged state is answered");
+        drop(writer);
     }
 
     /// CPC-005: a primary that stepped down to a higher vote, with its

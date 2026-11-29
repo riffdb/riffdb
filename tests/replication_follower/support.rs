@@ -744,12 +744,22 @@ pub(super) async fn create_replication_capability(
     client: &mut RiffDbClient,
     metadata: &CallMetadata,
 ) -> String {
+    create_replication_capability_numbered(client, metadata, 2).await
+}
+
+/// [`create_replication_capability`] under request and capability ids
+/// derived from `byte`, for a test that creates more than one.
+pub(super) async fn create_replication_capability_numbered(
+    client: &mut RiffDbClient,
+    metadata: &CallMetadata,
+    byte: u8,
+) -> String {
     let response = client
         .create_capability(
             v1::CreateCapabilityRequest {
-                request_id: request_id(2),
+                request_id: request_id(byte),
                 mode: v1::CapabilityCreateMode::Normal as i32,
-                capability_id: capability_id(2).as_bytes().to_vec(),
+                capability_id: capability_id(byte).as_bytes().to_vec(),
                 principal_id: "replication-test-follower".into(),
                 actor_kind: v1::ActorKind::Service as i32,
                 requested_lifetime_seconds: 3600,

@@ -134,7 +134,8 @@ async fn ready(
 
 /// While the seed's gate is held, `get_entity` waits, and projected reads
 /// under `Available`, `Bounded` and `Causal` answer at once; released, the
-/// entity read answers.
+/// entity read answers. A locally acknowledged capability creation waits on
+/// the gate the same way.
 // req: CPC-020
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn causal_bounded_and_available_reads_never_wait_on_the_read_index_gate() {
@@ -189,7 +190,7 @@ async fn causal_bounded_and_available_reads_never_wait_on_the_read_index_gate() 
         }
     }
     // A write, released through the open gate.
-    {
+    let written = {
         use riffdb_ticketdesk::*;
         let mut ticketdesk = TicketDeskClient::new(
             fixture.application_client().await,
@@ -203,14 +204,31 @@ async fn causal_bounded_and_available_reads_never_wait_on_the_read_index_gate() 
                 idempotency_key: "read-index-organization".into(),
             })
             .await
-            .unwrap();
-    }
+            .unwrap()
+            .commit_sequence
+            .expect("a committed write")
+    };
     let mut application_client = fixture.application_client().await;
-    // The projection catches up: its token bounds the causal read below.
+    // The projection catches up to the write: a causal read on the write's
+    // own position waits on the projection's frontier notification. Only a
+    // projection still building its first publication answers at once, and
+    // that is retried on a bounded backoff.
+    let written = CommitToken::new_scoped(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        riffdb_types::CommitSequence::new(written).unwrap(),
+    );
+    let mut backoff = Duration::from_millis(10);
     let token = loop {
         assert!(Instant::now() < deadline, "the projection never caught up");
         match application_client
-            .execute_projected_query(projected(FreshnessPolicy::Available), &reader)
+            .execute_projected_query(
+                projected(FreshnessPolicy::Causal {
+                    token: written.clone(),
+                    max_wait: Duration::from_secs(5),
+                }),
+                &reader,
+            )
             .await
             .unwrap()
         {
@@ -218,10 +236,14 @@ async fn causal_bounded_and_available_reads_never_wait_on_the_read_index_gate() 
                 commit_token: Some(token),
                 rows,
                 ..
-            } if !rows.is_empty() => break token,
-            ProjectedQueryOutcome::Ready { .. }
-            | ProjectedQueryOutcome::Building { .. }
-            | ProjectedQueryOutcome::Lagging { .. } => tokio::task::yield_now().await,
+            } => {
+                assert!(!rows.is_empty(), "the causal read holds the write");
+                break token;
+            }
+            ProjectedQueryOutcome::Building { .. } | ProjectedQueryOutcome::Lagging { .. } => {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_millis(500));
+            }
             other => panic!("{other:?}"),
         }
     };
@@ -290,6 +312,22 @@ async fn causal_bounded_and_available_reads_never_wait_on_the_read_index_gate() 
         ),
         "{found:?}"
     );
+    // A locally acknowledged administrative release waits on the gate too
+    // (CPC-020): a capability token created under `local` acknowledgement
+    // is handed out only after a round called after its write is durable.
+    std::fs::write(&hold, b"held").unwrap();
+    let mut admin_client = fixture.client("primary").await;
+    let admin_caller = admin.clone();
+    let created = tokio::spawn(async move {
+        create_replication_capability_numbered(&mut admin_client, &admin_caller, 0x43).await
+    });
+    expect_line(&seed, &format!("{OBSERVED}\tgate-held"), deadline);
+    assert!(
+        !created.is_finished(),
+        "a capability token was released while its confirmation round was held"
+    );
+    std::fs::remove_file(&hold).unwrap();
+    assert!(!created.await.unwrap().is_empty());
     let mut seed = seed;
     stop(&mut seed);
 }
