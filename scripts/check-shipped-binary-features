@@ -68,6 +68,8 @@ NOT_SHIPPED = {
     "scripts/agent-application-python-acceptance": "acceptance harness build",
     "scripts/agent-application-python-multidatabase-acceptance": "acceptance harness build",
     "scripts/agent-application-typescript-acceptance": "acceptance harness build",
+    "scripts/check-multi-node-endurance": "endurance validator self-test build",
+    "scripts/check-multi-node-endurance-local": "endurance orchestrator build; the release binaries it runs are built separately",
     "scripts/agent-domain-evidence": "evidence harness build",
     "scripts/budget-safety-demo": "local demo",
     "scripts/check-archive-cli": "check harness build",

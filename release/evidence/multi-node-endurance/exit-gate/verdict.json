@@ -1,0 +1,47 @@
+{
+  "class": "shake_down",
+  "partial_cause": null,
+  "derived": [
+    "shake_down",
+    null
+  ],
+  "findings": [],
+  "history": {
+    "checker": "riffdb-history-oracle/v2",
+    "operations": 5613,
+    "passed": true,
+    "counts": {},
+    "first_violation": null,
+    "excerpt": []
+  },
+  "coverage": [
+    {
+      "id": "N1",
+      "runs": 2,
+      "witnessed": 2,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "K1",
+      "runs": 2,
+      "witnessed": 2,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "N2",
+      "runs": 2,
+      "witnessed": 2,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    },
+    {
+      "id": "K2",
+      "runs": 2,
+      "witnessed": 2,
+      "skipped_prerequisite": 0,
+      "skipped_other": 0
+    }
+  ]
+}

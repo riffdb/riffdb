@@ -9,8 +9,13 @@ use std::process::Command;
 /// Root test targets this package owns that link no daemon: they inspect the
 /// workspace itself rather than a running server, so they are not part of the
 /// daemon-linked inventory the assertion below pins.
-const NON_DAEMON_TEST_TARGETS: [&str; 3] =
-    ["architecture", "endurance_history", "unsafe_code_boundary"];
+const NON_DAEMON_TEST_TARGETS: [&str; 5] = [
+    "architecture",
+    "endurance_history",
+    "multi_node_endurance",
+    "multi_node_endurance_harness",
+    "unsafe_code_boundary",
+];
 
 #[test]
 fn testkit_core_excludes_daemon_edges_and_server_kit_owns_root_targets() {

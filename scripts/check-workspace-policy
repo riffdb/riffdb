@@ -97,6 +97,7 @@ EXPECTED_BINS = {
   "benchmark" => "riffdb-ticketdesk",
   "endurance" => "riffdb-ticketdesk",
   "lifecycle" => "riffdb-ticketdesk",
+  "multi-node-endurance" => "riffdb-testkit-server",
   "riffdb" => "riffdb-cli",
   "riffdb-driverd" => "riffdb-driver-host",
   "riffdb-operator-driverd" => "riffdb-driver-host",
