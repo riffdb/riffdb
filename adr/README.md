@@ -442,6 +442,7 @@ record with no front matter.
 | [0407](0407-library-crates-report-through-typed-outlets-not-direct-prints.md) | Library Crates Report Through Typed Outlets Not Direct Prints | Accepted | guarantee |
 | [0408](0408-designation-ranks-by-epoch-and-sequence-and-each-configuration-counts-its-own-holders.md) | Designation Ranks By Epoch And Sequence And Each Configuration Counts Its Own Holders | Accepted | guarantee |
 | [0409](0409-generated-saga-facades-match-the-saga-client-runtime.md) | Generated Saga Facades Match the Saga Client Runtime | Accepted | surface |
+| [0410](0410-a-new-primary-registers-every-member-and-rebuilds-one-it-cannot-stream.md) | A New Primary Registers Every Member And Rebuilds One It Cannot Stream | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
