@@ -169,6 +169,24 @@ async fn settle_on_live_predecessor(
     Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)))
 }
 
+/// Freezes the hold rows for a proposal and waits for the follower
+/// acknowledgements admitted before the freeze, so none commits after `P`
+/// (`ADR-0380` decisions 5 and 8). Each acknowledgement is bounded by its own
+/// deadline, and the caller bounds the wait by the drain budget.
+async fn freeze_hold_rows(
+    quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+) -> Option<crate::cutover_quorum::CutoverFreeze> {
+    let quorum = quorum?;
+    let freeze = quorum.begin_freeze();
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::FreezeDrainingAcknowledgements,
+        None,
+    );
+    quorum.drain_acknowledgements().await;
+    Some(freeze)
+}
+
 /// The attempt the followers' reports must name: `C` at `P` under the
 /// primary's current epoch.
 fn proposal_binding(
@@ -522,6 +540,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     let holds = graph.writer_holds();
     let audits = graph.proposal_audit();
     let mut audit_freeze = None;
+    let mut hold_row_freeze = None;
     let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
@@ -531,15 +550,19 @@ pub(crate) async fn execute_single_db_online_cutover(
     // Decision 6: once the admitted writes (a consumer pull's terminal audit
     // among them) have drained, stream audits are written ahead, and those
     // already routed to the coordinator are answered before P is read.
+    // Decisions 5 and 8: hold rows freeze, and acknowledgements admitted
+    // before the freeze finish before P is read.
     if tokio::time::timeout(drain_budget, async {
         cutover_route.gate().wait_for_in_flight_drain().await;
         holds.hold().await;
         audit_freeze = Some(audits.freeze());
         audits.drain_in_flight().await;
+        hold_row_freeze = freeze_hold_rows(graph.cutover_quorum()).await;
     })
     .await
     .is_err()
     {
+        drop(hold_row_freeze);
         drop(audit_freeze);
         holds.resume();
         let _ = graph.end_cutover_idle_drain();
@@ -567,7 +590,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     // 2. Replay the final <= 32 delta commits, compose C at P and propose it
     // while the predecessor keeps serving reads.
     let signal = maintenance.begin_cutover_proposal(operation_id);
-    let _freeze = graph.cutover_quorum().map(|quorum| quorum.begin_freeze());
+    let _freeze = hold_row_freeze;
     let opening_audits = audits.clone();
     let stage_outcome = match tokio::task::spawn_blocking(move || {
         let outcome = propose_online_stage_under_cutover_hold(
@@ -985,6 +1008,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
     let _ = live_graph.begin_cutover_idle_drain();
     let audits = live_graph.proposal_audit();
     let mut audit_freeze = None;
+    let mut hold_row_freeze = None;
     let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
@@ -996,6 +1020,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         holds.hold().await;
         audit_freeze = Some(audits.freeze());
         audits.drain_in_flight().await;
+        hold_row_freeze = freeze_hold_rows(live_graph.cutover_quorum()).await;
     })
     .await
     .is_ok();
@@ -1006,9 +1031,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         let convergence_deadline =
             enforce_convergence_budget.then(|| hold_started + CUTOVER_CONVERGENCE_BUDGET);
         let signal = maintenance.begin_cutover_proposal(operation_id);
-        let _freeze = live_graph
-            .cutover_quorum()
-            .map(|quorum| quorum.begin_freeze());
+        let _freeze = hold_row_freeze;
         let opening_audits = audits.clone();
         let stage_outcome = match tokio::task::spawn_blocking(move || {
             let outcome = propose_online_stage_under_cutover_hold(
@@ -1065,6 +1088,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
             }
         }
     } else {
+        drop(hold_row_freeze);
         Err(None)
     };
     let activating = match settled {

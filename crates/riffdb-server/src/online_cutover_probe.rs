@@ -52,6 +52,14 @@ pub enum OnlineCutoverTestPoint {
     /// Before start-up reconciles a persisted online receipt, outside the
     /// online receipt lock. No gate.
     BeforeStartupReconcile,
+    /// A registered follower's stream open was admitted to advance its hold
+    /// row (no proposal freeze was open), before the acknowledgement commits.
+    /// No gate.
+    AcknowledgementAdmitted,
+    /// A quorum proposal froze the hold rows and is waiting for the
+    /// acknowledgements admitted before the freeze, before `P` is read. No
+    /// gate.
+    FreezeDrainingAcknowledgements,
 }
 
 type Probe = dyn Fn(OnlineCutoverTestPoint, Option<&Arc<CutoverHoldGate>>) + Send + Sync;

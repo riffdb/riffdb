@@ -76,10 +76,55 @@ async fn bounded_read<T: Send + 'static>(
     .await
 }
 
+/// Applies a follower's acknowledgement, from its open or its open stream
+/// (`ADR-0413` decision 2). During a cutover proposal hold rows do not
+/// advance: the point is validated read-only against the stored hold
+/// (`ADR-0380` decisions 5 and 8). An acknowledgement admitted before the
+/// freeze holds its admission until it finished, and the freeze waits for it
+/// before `P` is read, so no hold row commits after `P`.
+async fn acknowledge_or_validate(
+    cutover_quorum: Option<&Arc<crate::cutover_quorum::CutoverQuorum>>,
+    jobs: &Arc<BootstrapSourceJobs>,
+    id: riffdb_storage_api::ReplicationSourceHoldIdV1,
+    lineage: ChangelogLineageV3,
+    point: ChangelogHistoryPointV3,
+    publications: &ReplicationPublishedSnapshots,
+) -> Result<(), ReplicationFailure> {
+    let admission = match cutover_quorum {
+        Some(quorum) => quorum.admit_acknowledgement().map(Some),
+        None => Some(None),
+    };
+    let Some(admission) = admission else {
+        return jobs
+            .validate_follower_open(id, lineage, point)
+            .await
+            .map_err(bootstrap::storage_failure);
+    };
+    #[cfg(feature = "test-fixtures")]
+    crate::online_cutover_probe::observe(
+        crate::online_cutover_probe::OnlineCutoverTestPoint::AcknowledgementAdmitted,
+        None,
+    );
+    // The acknowledgement runs to its end in its own task even if its caller
+    // is cancelled, and keeps its admission until then.
+    let jobs = Arc::clone(jobs);
+    let source = publications.clone();
+    tokio::spawn(async move {
+        let acknowledged = jobs.acknowledge_follower(id, lineage, point, source).await;
+        drop(admission);
+        acknowledged
+    })
+    .await
+    .map_err(|_| ReplicationFailure::Unavailable)?
+    .map_err(bootstrap::storage_failure)
+}
+
 pub(crate) struct PublishedReplicationSource {
     publications: ReplicationPublishedSnapshots,
     capacity: Arc<Semaphore>,
-    bootstrap: BootstrapSourceJobs,
+    /// Shared with the acknowledgement tasks an open spawns, so an
+    /// acknowledgement outlives a cancelled open together with its admission.
+    bootstrap: Arc<BootstrapSourceJobs>,
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
 }
 
@@ -98,7 +143,7 @@ impl PublishedReplicationSource {
         mut self,
         coordinator: riffdb_commit::ControlPlaneExecutor,
     ) -> Self {
-        self.bootstrap = self.bootstrap.with_coordinator(coordinator);
+        self.bootstrap = Self::configure(self.bootstrap, |jobs| jobs.with_coordinator(coordinator));
         self
     }
 
@@ -108,9 +153,22 @@ impl PublishedReplicationSource {
     ) -> Self {
         Self {
             publications,
-            bootstrap,
+            bootstrap: Arc::new(bootstrap),
             capacity: Arc::new(Semaphore::new(MAX_STREAMS)),
             cutover_quorum: None,
+        }
+    }
+
+    /// Applies a builder step to the bootstrap jobs. The builders run while
+    /// the source is composed, before any open shares the jobs; jobs already
+    /// shared keep their configuration.
+    fn configure(
+        jobs: Arc<BootstrapSourceJobs>,
+        step: impl FnOnce(BootstrapSourceJobs) -> BootstrapSourceJobs,
+    ) -> Arc<BootstrapSourceJobs> {
+        match Arc::try_unwrap(jobs) {
+            Ok(jobs) => Arc::new(step(jobs)),
+            Err(shared) => shared,
         }
     }
 
@@ -249,24 +307,15 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             if let riffdb_service::ReplicationPhase::Follower { hold_id } = request.phase {
                 let id = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold_id)
                     .ok_or_else(invalid)?;
-                // During a cutover proposal hold rows do not advance: the
-                // open is validated read-only against the stored hold
-                // (`ADR-0380` decisions 5 and 8).
-                if self
-                    .cutover_quorum
-                    .as_ref()
-                    .is_some_and(|quorum| quorum.frozen())
-                {
-                    self.bootstrap
-                        .validate_follower_open(id, lineage, after)
-                        .await
-                        .map_err(bootstrap::storage_failure)?;
-                } else {
-                    self.bootstrap
-                        .acknowledge_follower(id, lineage, after, publications.clone())
-                        .await
-                        .map_err(bootstrap::storage_failure)?;
-                }
+                acknowledge_or_validate(
+                    self.cutover_quorum.as_ref(),
+                    &self.bootstrap,
+                    id,
+                    lineage,
+                    after,
+                    &publications,
+                )
+                .await?;
                 // Only a registered follower's acknowledged open reports,
                 // under the stream's epoch (`ADR-0380` decisions 1 and 2).
                 if let Some(quorum) = &self.cutover_quorum {
@@ -398,7 +447,7 @@ impl PublishedFrames {
 /// hold (`ADR-0380` decisions 5 and 8). It shares the stream's capacity permit
 /// and can name no other hold or lineage.
 struct PublishedAcknowledgements {
-    jobs: BootstrapSourceJobs,
+    jobs: Arc<BootstrapSourceJobs>,
     hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
     lineage: ChangelogLineageV3,
     request: ReplicationRequest,
@@ -422,21 +471,15 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
             .map_err(ReplicationFailure::Source)?;
-            if self
-                .cutover_quorum
-                .as_ref()
-                .is_some_and(|quorum| quorum.frozen())
-            {
-                self.jobs
-                    .validate_follower_open(self.hold, self.lineage, point)
-                    .await
-                    .map_err(bootstrap::storage_failure)?;
-            } else {
-                self.jobs
-                    .acknowledge_follower(self.hold, self.lineage, point, self.publications.clone())
-                    .await
-                    .map_err(bootstrap::storage_failure)?;
-            }
+            acknowledge_or_validate(
+                self.cutover_quorum.as_ref(),
+                &self.jobs,
+                self.hold,
+                self.lineage,
+                point,
+                &self.publications,
+            )
+            .await?;
             // The acknowledged position and liveness of the hold's latest
             // open report; its cutover reports are the open's (`ADR-0380`
             // decision 2).

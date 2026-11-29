@@ -127,7 +127,9 @@ fn main() -> std::process::ExitCode {
                 | Point::RenamedBeforeSuccessorOpen
                 | Point::WithdrawalRequested
                 | Point::WithdrawalBeforeIntents
-                | Point::WithdrawalCommitted => {
+                | Point::WithdrawalCommitted
+                | Point::AcknowledgementAdmitted
+                | Point::FreezeDrainingAcknowledgements => {
                     let name = format!("{point:?}");
                     let occurrence = {
                         let mut seen = occurrences.lock().expect("edge occurrences lock");
@@ -145,6 +147,7 @@ fn main() -> std::process::ExitCode {
                         None
                     };
                     if let Some(entry) = entry {
+                        write_marker(&dir, &format!("parked.{entry}"));
                         wait_for_marker(
                             &dir,
                             &format!("release.{entry}"),

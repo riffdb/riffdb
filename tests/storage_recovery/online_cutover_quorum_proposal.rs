@@ -111,9 +111,29 @@ impl ScriptedFollower {
     /// acknowledged on the open stream (`ADR-0413` decision 2), which renews
     /// the report's position.
     fn open(&self, reports: Reports) -> OpenStream {
+        self.spawn(reports, Arc::clone(&self.history), false)
+    }
+
+    /// Opens one stream with `reports` and does not reopen it when it ends.
+    fn open_once(&self, reports: Reports) -> OpenStream {
+        self.spawn(reports, Arc::clone(&self.history), true)
+    }
+
+    /// Opens one stream after `state` with `reports`, as a second connection
+    /// of the follower that has not seen its newer frames yet. The stream
+    /// follows its own copy of the history and is not reopened.
+    fn open_once_at(&self, state: ChangelogHistoryStateV3, reports: Reports) -> OpenStream {
+        self.spawn(reports, Arc::new(std::sync::Mutex::new(state)), true)
+    }
+
+    fn spawn(
+        &self,
+        reports: Reports,
+        history: Arc<std::sync::Mutex<ChangelogHistoryStateV3>>,
+        once: bool,
+    ) -> OpenStream {
         let token = self.token.clone();
         let channel = self.channel.clone();
-        let history = Arc::clone(&self.history);
         let held = Arc::clone(&self.held);
         let reader = tokio::spawn(async move {
             loop {
@@ -200,10 +220,18 @@ impl ScriptedFollower {
                         }
                     }
                 }
+                if once {
+                    return;
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         });
         OpenStream { reader }
+    }
+
+    /// The follower's applied history.
+    fn state(&self) -> ChangelogHistoryStateV3 {
+        *self.history.lock().expect("history")
     }
 }
 
@@ -449,14 +477,53 @@ impl QuorumProposal {
         release_barrier_file(&self.barrier_dir, &format!("release.{entry}"));
     }
 
-    /// Waits until the follower has applied every frame through `point`.
+    /// Waits until the follower has applied every frame through `point`. A
+    /// follower past `P` means a transaction committed after `P` while the
+    /// attempt was proposed, which ends the attempt (`ADR-0380` decision 1).
     async fn wait_follower_at(&self, point: ChangelogHistoryPointV3) {
         let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-        while self.follower.tail() != point {
+        loop {
+            let tail = self.follower.tail();
+            if tail == point {
+                return;
+            }
+            assert!(
+                tail.sequence() <= point.sequence(),
+                "the follower passed P: a transaction committed after P while proposed \
+                 (tail sequence {}, P sequence {})",
+                tail.sequence().get(),
+                point.sequence().get()
+            );
             assert!(
                 std::time::Instant::now() < deadline,
-                "the follower never reached P: tail {:?}, P {point:?}",
-                self.follower.tail()
+                "the follower never reached P: tail sequence {}, P sequence {}",
+                tail.sequence().get(),
+                point.sequence().get()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits for the barrier marker `name` (`reached.<edge>` or
+    /// `parked.<entry>`) without consuming it.
+    async fn wait_marker(&self, name: &str) {
+        self.wait_any_marker(&[name]).await;
+    }
+
+    /// Waits until one of `names` exists and returns it.
+    async fn wait_any_marker<'a>(&self, names: &[&'a str]) -> &'a str {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            if let Some(name) = names
+                .iter()
+                .find(|name| self.barrier_dir.join(name).exists())
+            {
+                return name;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "none of {names:?} was reached: phase {:?}",
+                self.receipt().current_phase()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -945,4 +1012,124 @@ async fn a_primary_killed_while_activating_commits_its_written_ahead_audits_afte
         "the successor drained the sidecar"
     );
     cluster.stop_and_assert_committed(&intents_at_kill);
+}
+
+// A registered follower's open admitted to advance its hold row before a
+// proposal freezes the hold rows must commit that row before `P` is read, or
+// be refused: a hold row committed after `P` ends the attempt, and the
+// follower can never stand at `P` to prepare it (`ADR-0380` decisions 1, 5
+// and 8). The second open's acknowledgement is parked between its admission
+// and its commit until the primary has begun the proposal.
+// req: CQA-005, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledgement_admitted_before_the_freeze_commits_before_p() {
+    let mut cluster = QuorumProposal::start(
+        "quorum-ack-freeze",
+        0xd1,
+        &["AcknowledgementAdmitted@2", "ProposalDurable@1"],
+    )
+    .await;
+    let ready = Reports {
+        stage_ready: Some(cluster.operation_id),
+        ..Reports::default()
+    };
+    // The first open, not ready, acknowledges the follower's tail. An
+    // application write then reaches the follower, so its next open has a
+    // position beyond hold receipts to acknowledge, which commits a hold row.
+    let acknowledged = cluster.follower.state();
+    let attached = cluster.follower.open_once(Reports::default());
+    let before = cluster.follower.tail();
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while cluster.follower.tail() == before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first open's hold row never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let before = cluster.follower.tail();
+    // Under quorum acknowledgement the write commits locally and, with no
+    // follower acknowledging it in time, answers the documented
+    // OutcomeUnknown.
+    if let Err(error) = cluster
+        .client
+        .execute(
+            v1::ExecuteCommandRequest {
+                request_id: next_request_id(),
+                command_name: "SaveRow".into(),
+                expected_contract_version: Some(1),
+                input: Some(record_val(vec![
+                    ("idempotency_key", str_val("ack-freeze-row")),
+                    ("id", u64_val(ROWS + 2)),
+                    ("value", i64_val(((ROWS + 2) * 3) as i64)),
+                ])),
+            },
+            &cluster.app_meta,
+        )
+        .await
+    {
+        assert_eq!(
+            error.public_error().map(|public| public.kind()),
+            Some(PublicErrorKind::OutcomeUnknown),
+            "{error:?}"
+        );
+    }
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while cluster.follower.tail().sequence().get() < before.sequence().get() + 1
+        || cluster.follower.tail().frontier().application() == before.frontier().application()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the application write never reached the follower"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let second = cluster.follower.open(Reports::default());
+    cluster
+        .wait_marker("parked.AcknowledgementAdmitted@2")
+        .await;
+    // A third connection, still at the acknowledged position, reports the
+    // stage ready without a new hold row. The stage converges and the
+    // primary begins the proposal while the second open's acknowledgement
+    // has not committed.
+    let readiness = cluster.follower.open_once_at(acknowledged, ready.clone());
+    cluster
+        .wait_any_marker(&[
+            "parked.ProposalDurable@1",
+            "reached.FreezeDrainingAcknowledgements",
+        ])
+        .await;
+    cluster.release("AcknowledgementAdmitted@2");
+    cluster.wait_marker("parked.ProposalDurable@1").await;
+    let (attempt, predecessor) = cluster.proposal();
+    // Nothing committed after P: the follower stands exactly at P.
+    cluster.wait_follower_at(predecessor).await;
+    drop(readiness);
+    drop(second);
+    drop(attached);
+    let prepared = cluster.follower.open(Reports {
+        prepared: Some(attempt),
+        ..ready
+    });
+    cluster.release("ProposalDurable@1");
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while cluster.receipt().current_phase() != OnlineMigrationPhaseV1::Complete {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the held attempt never completed: {:?}, last withdrawal {:?}",
+            cluster.receipt().current_phase(),
+            cluster.receipt().last_withdrawal()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let receipt = cluster.receipt();
+    assert_eq!(receipt.proposal_attempts(), 1, "the first attempt was held");
+    assert_eq!(receipt.last_withdrawal(), None);
+    assert_eq!(
+        active_contract_version(&mut cluster.client, &cluster.app_meta).await,
+        2
+    );
+    drop(prepared);
+    cluster.fixture.stop(&mut cluster.primary);
 }

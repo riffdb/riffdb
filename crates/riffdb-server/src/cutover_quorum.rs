@@ -188,7 +188,13 @@ pub(crate) struct CutoverQuorum {
     members: Mutex<BTreeMap<[u8; 16], MemberReport>>,
     proposal: Mutex<Option<ProposalBinding>>,
     /// Open freezes: while above zero, follower opens advance no hold row.
-    freezes: std::sync::atomic::AtomicUsize,
+    /// Admission of an acknowledgement and the start of a freeze take this
+    /// lock, so no acknowledgement is admitted once a freeze has begun.
+    freezes: Mutex<usize>,
+    /// Acknowledgements admitted before a freeze that have not finished; a
+    /// freeze waits for them before `P` is read (`ADR-0380` decisions 5 and
+    /// 8).
+    acknowledgements: Arc<tokio::sync::watch::Sender<usize>>,
     changed: tokio::sync::watch::Sender<u64>,
     held: tokio::sync::watch::Sender<Option<CutoverAttemptV1>>,
     /// Streams watching for the held notice that have not ended yet; a
@@ -220,7 +226,8 @@ impl CutoverQuorum {
             counting,
             members: Mutex::new(BTreeMap::new()),
             proposal: Mutex::new(None),
-            freezes: std::sync::atomic::AtomicUsize::new(0),
+            freezes: Mutex::new(0),
+            acknowledgements: Arc::new(tokio::sync::watch::channel(0).0),
             changed: tokio::sync::watch::channel(0).0,
             held: tokio::sync::watch::channel(None).0,
             held_streams: Arc::new(tokio::sync::watch::channel(0).0),
@@ -445,15 +452,41 @@ impl CutoverQuorum {
 
     /// Freezes hold rows from before `P` is read until the attempt ends
     /// (`ADR-0380` decisions 5 and 8); the guard ends the freeze.
+    /// No acknowledgement is admitted once it returns; those admitted
+    /// before it are waited for by [`Self::drain_acknowledgements`].
     pub(crate) fn begin_freeze(self: &Arc<Self>) -> CutoverFreeze {
-        self.freezes
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let mut freezes = self.freezes.lock().unwrap_or_else(PoisonError::into_inner);
+        *freezes = freezes.saturating_add(1);
         CutoverFreeze(Arc::clone(self))
     }
 
     /// Whether a proposal freeze is open.
+    #[cfg(test)]
     pub(crate) fn frozen(&self) -> bool {
-        self.freezes.load(std::sync::atomic::Ordering::Acquire) > 0
+        *self.freezes.lock().unwrap_or_else(PoisonError::into_inner) > 0
+    }
+
+    /// Admits a registered follower's open to advance its hold row, or
+    /// answers `None` while a freeze is open, when the open is validated
+    /// read-only instead. The admission lasts until the guard drops, after
+    /// the acknowledgement committed or failed.
+    pub(crate) fn admit_acknowledgement(&self) -> Option<AcknowledgementAdmission> {
+        let freezes = self.freezes.lock().unwrap_or_else(PoisonError::into_inner);
+        if *freezes > 0 {
+            return None;
+        }
+        self.acknowledgements
+            .send_modify(|admitted| *admitted = admitted.saturating_add(1));
+        drop(freezes);
+        Some(AcknowledgementAdmission(Arc::clone(&self.acknowledgements)))
+    }
+
+    /// Waits until every acknowledgement admitted before the freeze has
+    /// finished, so none commits after `P`. Each is bounded by its own
+    /// deadline; the caller bounds the wait.
+    pub(crate) async fn drain_acknowledgements(&self) {
+        let mut admitted = self.acknowledgements.subscribe();
+        let _ = admitted.wait_for(|admitted| *admitted == 0).await;
     }
 
     /// Publishes the attempt the primary is proposing, for the status counts.
@@ -557,9 +590,24 @@ pub(crate) struct CutoverFreeze(Arc<CutoverQuorum>);
 impl Drop for CutoverFreeze {
     fn drop(&mut self) {
         self.0.set_proposal(None);
-        self.0
+        let mut freezes = self
+            .0
             .freezes
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *freezes = freezes.saturating_sub(1);
+    }
+}
+
+/// An acknowledgement admitted before any freeze; dropping it lets a
+/// waiting freeze read `P`.
+#[must_use = "the admission ends when the guard drops"]
+pub(crate) struct AcknowledgementAdmission(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Drop for AcknowledgementAdmission {
+    fn drop(&mut self) {
+        self.0
+            .send_modify(|admitted| *admitted = admitted.saturating_sub(1));
     }
 }
 
