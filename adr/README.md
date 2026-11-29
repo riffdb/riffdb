@@ -440,6 +440,7 @@ record with no front matter.
 | [0405](0405-a-fork-designee-promotes-on-its-committed-designation.md) | A Fork Designee Promotes On Its Committed Designation | Accepted | guarantee |
 | [0406](0406-archive-collection-reports-its-own-health-component.md) | Archive Collection Reports Its Own Health Component | Accepted | surface |
 | [0407](0407-library-crates-report-through-typed-outlets-not-direct-prints.md) | Library Crates Report Through Typed Outlets Not Direct Prints | Accepted | guarantee |
+| [0408](0408-designation-ranks-by-epoch-and-sequence-and-each-configuration-counts-its-own-holders.md) | Designation Ranks By Epoch And Sequence And Each Configuration Counts Its Own Holders | Proposed | guarantee |
 <!-- adr-index:end -->
 
 The human architecture review on 2026-07-12 approved the direction represented
