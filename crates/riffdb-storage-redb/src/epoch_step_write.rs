@@ -453,6 +453,102 @@ mod tests {
         );
     }
 
+    /// ADR-0403 A1: a root rewritten to claim a higher epoch, raising its
+    /// minimum-resume epoch with its lineage so the retained walk starts at
+    /// the forged epoch, is refused by cold origin validation at startup:
+    /// while the minimum resume is the fresh anchor its epoch is the
+    /// initial one.
+    // req: CPC-027
+    #[test]
+    fn a_root_rewritten_to_claim_a_higher_epoch_is_refused_at_open() {
+        let scope = crate::test_path::ScopedDirectory::new("epoch-raised-root");
+        let path = scope.join("db.redb");
+        let mut store = crate::RedbStore::open(&path).unwrap();
+        let base = store
+            .initialize_fresh_v3_fixture(
+                riffdb_types::DatabaseId::from_unix_milliseconds_and_random(
+                    1_700_000_000_000,
+                    [0x77; 10],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(base.minimum_resume(), base.anchor());
+        let cold = |store: &crate::RedbStore| {
+            let lease = store.acquire_mutation_lease().unwrap();
+            let observation =
+                crate::native_source_fresh::StartupOriginReadV1::from_engine(&store.shared, &lease)
+                    .unwrap();
+            crate::native_source_fresh::validate_bounded_cold_origin(&observation, &lease)
+                .map(drop)
+        };
+        // The genuine fresh store validates.
+        cold(&store).unwrap();
+        let raised_epoch =
+            riffdb_storage_api::LeadershipEpochV1::new(base.lineage().leadership_epoch().get() + 3)
+                .unwrap();
+        let raised = riffdb_storage_api::ChangelogLineageV3::new_with_catalog(
+            base.lineage().database_id(),
+            base.lineage().history_incarnation(),
+            raised_epoch,
+            base.lineage().catalog_digest(),
+        )
+        .unwrap();
+        let forged = riffdb_storage_api::ChangelogHistoryStateV3::new(
+            raised,
+            base.anchor(),
+            base.tail(),
+            base.minimum_resume(),
+            raised_epoch,
+        )
+        .unwrap();
+        {
+            let write = store.shared.database.begin_write().unwrap();
+            {
+                let mut meta = write.open_table(META).unwrap();
+                for (namespace, value) in [
+                    (
+                        N::ChangelogHistoryState,
+                        riffdb_storage_api::proto_codec::encode_changelog_history_state_v3(forged)
+                            .unwrap(),
+                    ),
+                    (
+                        N::LeadershipEpoch,
+                        riffdb_storage_api::proto_codec::encode_leadership_epoch_v1(raised_epoch)
+                            .unwrap(),
+                    ),
+                ] {
+                    meta.insert(meta_key(namespace).unwrap(), value.as_bytes())
+                        .unwrap();
+                }
+                meta.insert(
+                    AuthoritativeNamespaceV2::ReplicationPrimaryAdmission
+                        .metadata_key()
+                        .unwrap(),
+                    encode_replication_primary_admission(
+                        &ReplicationPrimaryAdmissionV1::active_catalog_bound(raised).unwrap(),
+                    )
+                    .unwrap()
+                    .as_bytes(),
+                )
+                .unwrap();
+            }
+            write.commit().unwrap();
+        }
+        // The retained walk alone accepts it: the chain starts and ends at
+        // the forged epoch.
+        {
+            let read = store.shared.database.begin_read().unwrap();
+            assert!(crate::changelog_v3_roots::validate_retained_history(&read).is_ok());
+        }
+        drop(store);
+        let store = crate::RedbStore::open(&path).unwrap();
+        assert!(
+            cold(&store).is_err(),
+            "a forged minimum-resume epoch at the fresh anchor is refused"
+        );
+    }
+
     // req: CPC-027
     #[test]
     fn retained_validation_refuses_a_step_chain_that_does_not_reach_the_lineage_epoch() {

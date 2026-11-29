@@ -89,6 +89,23 @@ impl Drop for StartupOriginReadV1<'_, '_> {
     fn drop(&mut self) {}
 }
 
+/// ADR-0403 A1: the minimum-resume epoch is bounded by the epoch the
+/// anchor's origin created. It is never below it, and while the minimum
+/// resume is still the anchor it is exactly it: only a reclamation, whose
+/// journaled proof recomputes it over the receipts it removes, moves it.
+/// The retained walk then chains from it to the lineage epoch, so a root
+/// rewritten to claim a higher epoch with no retained step is refused.
+fn resume_epoch_in_bounds(
+    history: riffdb_storage_api::ChangelogHistoryStateV3,
+    origin: riffdb_types::LeadershipEpochV1,
+) -> Result<(), StorageError> {
+    let resume = history.minimum_resume_epoch();
+    if resume < origin || (history.minimum_resume() == history.anchor() && resume != origin) {
+        return Err(value_error(()));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_bounded_cold_origin<'engine, 'lease>(
     observation: &StartupOriginReadV1<'engine, '_>,
     lease: &'lease ExclusiveLease,
@@ -183,6 +200,7 @@ pub(crate) fn validate_bounded_cold_origin<'engine, 'lease>(
     {
         return Err(value_error(()));
     }
+    resume_epoch_in_bounds(history, riffdb_types::LeadershipEpochV1::initial())?;
     // The same closed producer recipe retains its complete graph reservation
     // until after all metadata, mutations and the reconstructed receipt drop.
     // The original registry digest belongs to the fact, not this binary.
@@ -406,6 +424,7 @@ fn promotion_cold_origin<'engine>(
     {
         return Err(value_error(()));
     }
+    resume_epoch_in_bounds(history, selection.published_lineage().leadership_epoch())?;
     if anchor_point_of(&audit, history.anchor(), budget)? != history.anchor() {
         return Err(value_error(()));
     }
@@ -600,6 +619,7 @@ fn inheritance_cold_origin<'engine>(
     {
         return Err(value_error(()));
     }
+    resume_epoch_in_bounds(history, successor.leadership_epoch())?;
     // The original catalog origin, by its exact canonical digest.
     let origin_bytes = read(original.administration_sequence(), super::ORIGIN_CAP)?;
     let origin_decoded = decode_native_catalog_transition_admitted_v1(&origin_bytes, budget)
