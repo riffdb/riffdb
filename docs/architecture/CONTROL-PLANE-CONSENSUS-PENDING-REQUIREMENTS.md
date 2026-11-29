@@ -73,9 +73,11 @@ A later commit marks this page superseded by `SPEC.md`.
   leadership transfers, membership changes, suffix truncations and relative
   clock-rate error within the bound, at most one node MUST admit writes per
   epoch, no two nodes MUST admit writes at overlapping real times, every
-  designee MUST hold every quorum-acknowledged commit, a report off the latest
-  designated lineage MUST never outrank one on it, a prepared-cutover rank
-  MUST order only reports of equal epoch, sequence and history hash, and no
+  designee MUST hold every quorum-acknowledged commit, including across joint
+  configurations whose voters exclude the primary, the designee MUST rank at
+  or above every report its designation used by (epoch, sequence) (ADR-0408),
+  a prepared-cutover rank MUST order only reports of equal epoch, sequence and
+  history hash, and no
   truncation MUST remove a quorum-acknowledged commit; the last three
   properties MUST also hold under any clock-rate error. Designation, the
   transfer choice and the `cluster promote --target` designee check MUST use
@@ -363,14 +365,15 @@ sends for a later term, whatever the clocks do.
 ### 4.2 Ranking and lineage (decision 6c)
 
 A report carries the epoch, sequence, incarnation and history hash of its last
-durable received frame. Reports rank lexicographically by (epoch, sequence). A
-report is on the latest designated lineage when its history extends or is a
-prefix of the anchor history of the latest applied designation; one that is
-not is never ahead of one that is. Equal (epoch, sequence) with different
-hashes is corruption and fails closed. Chain lemma: a designee is chosen on the
-latest designated lineage, so every designation's anchor history extends or is
-a prefix of the anchor history of the designation before it, and designated
-lineages form one chain. A transfer target is chosen only when strictly ahead;
+durable received frame. Reports rank lexicographically by (epoch, sequence),
+and no lineage test reorders them (ADR-0408): one writer per epoch and
+hash-chained frames make (epoch, sequence) name one history, as Raft's
+election restriction does. Equal (epoch, sequence) with different hashes is
+corruption and fails closed. A designee whose report is beyond its own latest
+designation's anchor at that anchor's epoch is the latest designee at its
+drained head and is designated again there. Lineage is still used for the
+fork point and truncation (4.6), re-attachment and ADR-0405's evidence checks.
+A transfer target is chosen only when strictly ahead;
 voter frontiers are frozen once they vote, so a chain of transfers moves
 strictly forward and ends. The leader sends a transfer only after the target's
 control log matches its own (a lagging target ignores it); a failed transfer
@@ -397,7 +400,7 @@ comparison, and the designation's reports digest covers the rank.
 Why H1 and section 5 still hold: reports with equal epoch, sequence and hash
 have the same history up to that frame, so they hold the same commits and the
 same lineage membership; breaking a tie among them can neither pick a node
-lacking a quorum-acknowledged commit nor put an off-lineage report ahead.
+lacking a quorum-acknowledged commit.
 Section 5 needs only that the designee ranks at or above a holder h, which
 the extended order still gives, since it refines (epoch, sequence) without
 reordering unequal pairs. Ranks are frozen with the frontier once a member
@@ -457,11 +460,14 @@ Barrier, before the first entry that excludes a current voter from either half:
 the primary fixes the target T, the highest sequence quorum-acknowledged
 before the barrier starts. From the start of the barrier, a release requires
 the acknowledgement condition in both the current and the new configuration.
+In every configuration counted, the condition is K + 1 holders among that
+configuration's voters: the primary counts only when it is one of them, so a
+configuration without it needs K + 1 acknowledging voters (ADR-0408).
 Here and in every release K is the K of the current epoch's designation; N
 stays within `MAX_REPLICATION_VOTERS_V1`. The
-primary waits, for at most the quorum acknowledgement timeout, until K
-voters of the new configuration alone, acknowledging under its epoch, have
-reached T; it then appends the joint entry. Writes during the barrier wait on
+primary waits, for at most the quorum acknowledgement timeout, until the
+new configuration alone, acknowledging under its epoch, meets that condition
+at T; it then appends the joint entry. Writes during the barrier wait on
 both configurations and may end as `OutcomeUnknown`. On timeout the change is
 refused; nothing was appended, so membership is unchanged whatever OpenRaft's
 apply-on-append does, and release returns to the current configuration alone.
@@ -643,21 +649,21 @@ only changes it needs here, and they are part of this record.
 
 ## 5. Proof of decision 6(d)
 
-Let c be a commit of epoch e, released under quorum acknowledgement: it was
-durable on the primary and acknowledged by K voters, each while its vote
-mapped to e (4.1), so it is in the durable received frontier of K + 1 nodes.
-A designation D at term t > e uses reports from a majority M of every voter
-configuration, each read after its vote reached t. If c's holders and M are in
-one configuration, K + 1 plus a majority exceeds N (decision 8), so some
-holder h is in M. If h is the primary of epoch e, its report was read under the
-report lock after its vote left e, and c's release read the vote cell at e
-after c was durable, so the report includes c (4.1). A voter dropped since c
-was released left only after the barrier: if c was released before the
-barrier started it is at or below T, which the new configuration alone covers;
-if after, it was acknowledged by K voters of the new configuration (4.4). h's
-report is at or above c on
-c's lineage (4.1). Reports on the latest lineage outrank others (4.2), and the
-designee ranks at or above h, so the designee's history contains c.
+As restated by ADR-0408 decision 5. Let c, of epoch e, be released under
+quorum acknowledgement, and D a designation at term t > e using reports from a
+majority M of every voter configuration, each read after its vote reached t.
+Each configuration that counted the release holds c on K + 1 of its voters
+(4.4), and the barrier carries this to every later configuration, so some
+holder h is in M (decision 8). If h is the primary of epoch e, its report was
+read under the report lock after its vote left e, and c's release read the
+vote cell at e after c was durable, so the report includes c (4.1); otherwise
+h acknowledged c before its vote left e. So h's report is at or above
+(e, c.seq). The designee d ranks at or above h (4.2). If d's epoch is e, d is
+on e's single-writer chain at or above c.seq and holds c. If it is E > e, d's
+history is the anchor of E's designation followed by frames of epoch E; by
+induction on designations that designee held every commit released below E,
+c included, so d holds c. Frames of epoch e beyond a later anchor were never
+quorum-acknowledged, since a voter refuses frames below its vote (4.1).
 
 ## 6. Open premises
 
