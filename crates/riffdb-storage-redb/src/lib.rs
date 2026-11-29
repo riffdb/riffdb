@@ -502,11 +502,12 @@ pub use migration_stage::{
     RedbContractMigrationPreflight, RedbContractMigrationStage, RedbMigrationProjectionPorts,
     RedbProposalAuditLog, complete_interrupted_follower_online_migration_cutover_if_needed,
     decode_delta_transaction, discard_follower_online_migration_stage,
-    discard_follower_prepared_marker, extract_online_migration_sync_events,
-    follower_online_migration_delta_spill_path, follower_online_migration_stage_path,
-    follower_prepared_marker_path, online_source_stage_standing,
-    publish_follower_online_migration_stage, read_follower_prepared_marker,
-    snapshot_follower_for_online_migration, sweep_orphaned_follower_online_migration_stages,
+    discard_follower_prepared_marker, discard_stale_follower_prepared_marker,
+    extract_online_migration_sync_events, follower_online_migration_delta_spill_path,
+    follower_online_migration_stage_path, follower_prepared_marker_path,
+    online_source_stage_standing, publish_follower_online_migration_stage,
+    read_follower_prepared_marker, snapshot_follower_for_online_migration,
+    sweep_orphaned_follower_online_migration_stages, sweep_stale_follower_prepared_markers,
     try_resume_follower_online_migration_stage,
 };
 #[cfg(feature = "test-fixtures")]

@@ -64,7 +64,9 @@ use history::{capture_v3_history, hash_v3_prefix};
 pub(crate) mod cutover_stage;
 pub use cutover_stage::{
     OnlineSourceStageStanding, RedbProposalAuditLog, discard_follower_prepared_marker,
-    follower_prepared_marker_path, online_source_stage_standing, read_follower_prepared_marker,
+    discard_stale_follower_prepared_marker, follower_prepared_marker_path,
+    online_source_stage_standing, read_follower_prepared_marker,
+    sweep_stale_follower_prepared_markers,
 };
 
 #[path = "migration_delta_stage.rs"]

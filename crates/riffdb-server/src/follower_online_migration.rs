@@ -22,7 +22,8 @@ use riffdb_storage_api::{
 };
 use riffdb_storage_redb::{
     RedbContractMigrationStage, RedbFollowerApplier, RedbFollowerStore, decode_delta_transaction,
-    discard_follower_online_migration_stage, extract_online_migration_sync_events,
+    discard_follower_online_migration_stage, discard_follower_prepared_marker,
+    discard_stale_follower_prepared_marker, extract_online_migration_sync_events,
     follower_online_migration_delta_spill_path, publish_follower_online_migration_stage,
     snapshot_follower_for_online_migration, try_resume_follower_online_migration_stage,
 };
@@ -303,9 +304,16 @@ impl FollowerOnlineMigrationTracker {
         for (idx, receipt) in frame.receipts().iter().enumerate() {
             for event in extract_online_migration_sync_events(receipt)? {
                 match event {
-                    OnlineMigrationReplicationEventV1::Prepare(prep) => {
+                    // A withdrawn Prepare (sync event format 2) records that
+                    // attempt n was withdrawn (`ADR-0380` decision 12). It is
+                    // not a new migration: the stage is kept and replays the
+                    // withdrawal transaction like any other receipt after P.
+                    OnlineMigrationReplicationEventV1::Prepare(prep)
+                        if prep.withdrawn_attempt().is_none() =>
+                    {
                         prepare_in_frame = Some((idx, prep));
                     }
+                    OnlineMigrationReplicationEventV1::Prepare(_) => {}
                     OnlineMigrationReplicationEventV1::Abort(abort) => {
                         abort_in_frame = Some((idx, abort.operation_id()));
                     }
@@ -320,6 +328,21 @@ impl FollowerOnlineMigrationTracker {
             let pre_frame_point = applier.durable_position()?;
             let applied = applier.apply_frame(bytes)?;
             check_cancel(cancellation)?;
+            // Any transaction after P other than C ends the attempt a prepared
+            // marker records, whatever its kind (`ADR-0380` decision 12).
+            discard_stale_markers_after_frame(
+                &applier,
+                self.active
+                    .as_ref()
+                    .map(|active| active.prepare.operation_id())
+                    .into_iter()
+                    .chain(
+                        prepare_in_frame
+                            .as_ref()
+                            .map(|(_, prep)| prep.operation_id()),
+                    )
+                    .chain(abort_in_frame.map(|(_, operation)| operation)),
+            )?;
 
             if let Some((prep_idx, prepare)) = prepare_in_frame {
                 let aborted_after_prepare = abort_in_frame.is_some_and(|(abort_idx, op_id)| {
@@ -687,6 +710,10 @@ impl FollowerOnlineMigrationTracker {
             point
         };
 
+        // A marker from an earlier attempt no longer describes the store
+        // (its P is behind the store's tail); the rename's recheck would
+        // otherwise refuse a C that arrived as a frame (`ADR-0380` decision 12).
+        discard_stale_markers_after_frame(&applier, std::iter::once(cutover.operation_id()))?;
         // Close v1 applier, atomically swap stage -> follower_db, and reopen validated v2 follower applier.
         applier.close()?;
         publish_follower_online_migration_stage(&follower_db_path, cutover.operation_id())?;
@@ -702,6 +729,8 @@ impl FollowerOnlineMigrationTracker {
         if covered != cutover_point {
             return Err(corrupt());
         }
+        // The successor has reopened, so the marker has done its work.
+        discard_follower_prepared_marker(&follower_db_path, cutover.operation_id())?;
 
         if cutover_idx + 1 < frame.receipts().len() {
             let tail_binding = ChangelogFrameBindingV3::new(
@@ -727,6 +756,20 @@ impl FollowerOnlineMigrationTracker {
             swapped_generation: true,
         })
     }
+}
+
+/// Removes the prepared marker of each named operation that no longer
+/// describes the follower store after a frame without the cutover.
+fn discard_stale_markers_after_frame(
+    applier: &RedbFollowerApplier,
+    operations: impl Iterator<Item = riffdb_types::ContractMigrationOperationId>,
+) -> Result<(), StorageError> {
+    let history = applier.durable_history()?;
+    for operation in operations {
+        let _ =
+            discard_stale_follower_prepared_marker(applier.database_path(), operation, &history)?;
+    }
+    Ok(())
 }
 
 fn open_or_create_follower_stage(

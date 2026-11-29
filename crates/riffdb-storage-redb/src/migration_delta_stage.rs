@@ -1274,6 +1274,14 @@ pub(crate) fn publish_follower_online_migration_stage_observed(
         }
         return Err(storage_error(StorageErrorKind::Unavailable));
     }
+    // A stage committed from a prepared marker replaces a store that must
+    // still be exactly at the marker's P: a store past P would lose its later
+    // transactions under the rename (`ADR-0380` decision 8).
+    super::cutover_stage::check_follower_store_at_marker_before_rename(
+        follower_db_path,
+        &stage_path,
+        operation_id,
+    )?;
     // Record which sidecars the stage carries before the commit point, so a
     // resumed cutover never has to infer it from what is left on disk.
     write_follower_cutover_intent(

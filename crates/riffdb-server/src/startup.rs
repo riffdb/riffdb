@@ -843,6 +843,12 @@ pub(crate) fn open_redb_follower_startup_cancellable(
             .collect();
         let _ =
             riffdb_storage_redb::sweep_orphaned_follower_online_migration_stages(path, &active_ops);
+        // A marker whose store has moved past its P, or whose operation is no
+        // longer active, is removed (`ADR-0380` decisions 12 and 16).
+        if let Ok(history) = applier.durable_history() {
+            riffdb_storage_redb::sweep_stale_follower_prepared_markers(path, &history, &active_ops)
+                .map_err(RedbStartupError::Storage)?;
+        }
     }
     Ok(CheckedRedbFollowerStartup {
         database_id,

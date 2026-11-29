@@ -2873,5 +2873,7 @@ fn copy_directory(from: &Path, to: &Path) {
 #[path = "../../../tests/storage_recovery/online_cutover_compose_commit.rs"]
 mod online_cutover_compose_commit;
 
+#[path = "../../../tests/storage_recovery/online_cutover_marker_rules.rs"]
+mod online_cutover_marker_rules;
 #[path = "../../../tests/storage_recovery/online_cutover_restart.rs"]
 mod online_cutover_restart;

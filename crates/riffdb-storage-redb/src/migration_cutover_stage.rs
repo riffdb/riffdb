@@ -477,6 +477,156 @@ pub fn discard_follower_prepared_marker(
     ))
 }
 
+/// Removes the follower's prepared marker for `operation_id` when it no
+/// longer describes the store (`ADR-0380` decisions 12 and 14): the store's
+/// history `store` follows another lineage, or its tail is neither the
+/// marker's `P` nor its `C`. A store still at `P` keeps the marker (it is
+/// re-reported), and so does a store at `C` (it does not know `C` is held
+/// and must not serve until it learns so). Returns whether it was removed.
+pub fn discard_stale_follower_prepared_marker(
+    follower_db_path: &Path,
+    operation_id: ContractMigrationOperationId,
+    store: &riffdb_storage_api::ChangelogHistoryStateV3,
+) -> Result<bool, StorageError> {
+    let Some(marker) = read_follower_prepared_marker(follower_db_path, operation_id)? else {
+        return Ok(false);
+    };
+    let current = store.lineage() == marker.lineage()
+        && (store.tail() == marker.cutover().predecessor()
+            || store.tail() == marker.cutover().position());
+    if current {
+        return Ok(false);
+    }
+    discard_follower_prepared_marker(follower_db_path, operation_id)?;
+    Ok(true)
+}
+
+/// Longest directory listing a marker sweep reads (`ADR-0380`: no unbounded
+/// scan); a follower's directory holds its store, sidecars and stages.
+const MAX_MARKER_SWEEP_ENTRIES: usize = 4_096;
+
+/// Removes every prepared marker beside the follower store at
+/// `follower_db_path` that is stale for `store` or names an operation not in
+/// `active_operations`, as start-up and re-bootstrap do (`ADR-0380` decision
+/// 12). Returns how many were removed. More directory entries than the sweep
+/// bound are refused rather than skipped.
+pub fn sweep_stale_follower_prepared_markers(
+    follower_db_path: &Path,
+    store: &riffdb_storage_api::ChangelogHistoryStateV3,
+    active_operations: &[ContractMigrationOperationId],
+) -> Result<usize, StorageError> {
+    let Some(parent) = follower_db_path.parent() else {
+        return Ok(0);
+    };
+    let file_name = follower_db_path.file_name().map_or_else(
+        || "db.redb".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let prefix = format!(".{file_name}.online-prepared-");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    };
+    let active: std::collections::BTreeMap<std::ffi::OsString, ContractMigrationOperationId> =
+        active_operations
+            .iter()
+            .map(|operation| {
+                (
+                    follower_prepared_marker_path(follower_db_path, *operation)
+                        .file_name()
+                        .map(std::ffi::OsStr::to_os_string)
+                        .unwrap_or_default(),
+                    *operation,
+                )
+            })
+            .collect();
+    let mut orphaned = Vec::new();
+    for (seen, entry) in entries.enumerate() {
+        if seen >= MAX_MARKER_SWEEP_ENTRIES {
+            return Err(storage_error(StorageErrorKind::LimitExceeded));
+        }
+        let entry = entry.map_err(|_| storage_error(StorageErrorKind::Unavailable))?;
+        let name = entry.file_name();
+        let is_marker = name
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with("-v1"));
+        if is_marker && !active.contains_key(&name) {
+            orphaned.push(entry.path());
+        }
+    }
+    let mut removed = 0;
+    for path in orphaned {
+        remove_file_durably(&path)?;
+        removed += 1;
+    }
+    for operation in active.values() {
+        if discard_stale_follower_prepared_marker(follower_db_path, *operation, store)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Refuses to rename a follower stage over its store unless the store is
+/// still exactly at the prepared marker's `P` and the stage holds its `C`
+/// (`ADR-0380` decisions 8 and 10). Without a marker there is nothing to
+/// check here: the stage was cut over by a `C` frame.
+pub(crate) fn check_follower_store_at_marker_before_rename(
+    follower_db_path: &Path,
+    stage_path: &Path,
+    operation_id: ContractMigrationOperationId,
+) -> Result<(), StorageError> {
+    let Some(marker) = read_follower_prepared_marker(follower_db_path, operation_id)? else {
+        return Ok(());
+    };
+    let store = closed_store_history(follower_db_path)?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    let stage = closed_store_history(stage_path)?
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+    if store.lineage() != marker.lineage()
+        || store.tail() != marker.cutover().predecessor()
+        || stage.tail() != marker.cutover().position()
+    {
+        return Err(storage_error(StorageErrorKind::InvariantViolation));
+    }
+    Ok(())
+}
+
+/// Reads the durable history roots of the closed store at `path` without
+/// opening it as a store; `None` when there is no file.
+fn closed_store_history(
+    path: &Path,
+) -> Result<Option<riffdb_storage_api::ChangelogHistoryStateV3>, StorageError> {
+    use redb::ReadableDatabase as _;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Err(storage_error(StorageErrorKind::CorruptData)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
+    }
+    let database = open_closed_read_only(path)?;
+    let read = database
+        .begin_read()
+        .map_err(crate::error::transaction_error)?;
+    crate::changelog_v3_roots::read_checkpoint_roots(&read)?
+        .map(Some)
+        .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))
+}
+
+/// Opens a closed store read-only, letting the engine finish an interrupted
+/// commit's repair first when it asks for one.
+fn open_closed_read_only(path: &Path) -> Result<redb::ReadOnlyDatabase, StorageError> {
+    match redb::ReadOnlyDatabase::open(path) {
+        Ok(database) => Ok(database),
+        Err(redb::DatabaseError::RepairAborted) => {
+            drop(redb::Database::open(path).map_err(crate::error::database_error)?);
+            redb::ReadOnlyDatabase::open(path).map_err(crate::error::database_error)
+        }
+        Err(error) => Err(crate::error::database_error(error)),
+    }
+}
+
 fn read_prepared_marker(
     path: &Path,
 ) -> Result<Option<OnlineMigrationPreparedMarkerV1>, StorageError> {
@@ -633,14 +783,7 @@ pub fn online_source_stage_standing(
         }
         Err(_) => return Err(storage_error(StorageErrorKind::Unavailable)),
     }
-    let database = match redb::ReadOnlyDatabase::open(stage_path) {
-        Ok(database) => database,
-        Err(redb::DatabaseError::RepairAborted) => {
-            drop(redb::Database::open(stage_path).map_err(crate::error::database_error)?);
-            redb::ReadOnlyDatabase::open(stage_path).map_err(crate::error::database_error)?
-        }
-        Err(error) => return Err(crate::error::database_error(error)),
-    };
+    let database = open_closed_read_only(stage_path)?;
     let read = database
         .begin_read()
         .map_err(crate::error::transaction_error)?;
