@@ -38608,30 +38608,40 @@ work_packages:
       disagreeing clock anchors, an anchor outside the attempt, one boot identity on every
       machine, and an unrecovered fault classifying as anything but partial. A replace ref
       over the package read was RED with --no-replace-objects and GIT_NO_REPLACE_OBJECTS
-      removed. All are GREEN (103 self-test cases), with the gap-inside-a-fault-window, an
-      excused retry, and unwitnessed heal and restart as controls; the disclosure allow-list,
-      the new token shapes, and the content-found topologies (JSON lines, upper-case
-      extension, embedded, JSON in a string, YAML) are boundary tests, and the committed check
-      now covers all 6,101 tracked files. The local exit gate, ./scripts/check-multi-node-endurance-local, ran from a
-      clean tree at 2eb60353eb63b8468f706310b35d3a011d8f55bd with release binaries built with RIFFDB_GIT_REVISION=2eb60353e; the gate
-      refuses a daemon whose reported build revision differs. Profile A (a1 primary, a2 to a5
-      followers) and profile B (b1 hardened primary, b2 follower) ran in podman containers
-      with every link relayed; a2-a1 and b2-b1 were severed (each witnessed by the follower
-      staying at or below the head at the cut across three writes while its peers caught up)
-      and healed, a3 and b1 were killed (witnessed by SIGKILL's exit status) and restarted. The
-      gate records an eight-element read tail and paces its workload at one step per 100 ms
-      so the committed history stays well inside the 4 MiB evidence bound. Its whole attempt
-      directory and ledger (771 KB) are committed in release/evidence/multi-node-endurance/exit-gate/:
-      shake_down with no findings, 1,090 recorded operations passing the checker under the
-      15-second gap bound and 600-per-hour floor, each of N1,
-      K1, N2, K2 run once and witnessed, and multi-node-endurance validate on that directory
-      with --repository reproduces the class, as ./scripts/check-multi-node-endurance now
+      removed. All are GREEN, with the gap-inside-a-fault-window, an excused retry, and
+      unwitnessed heal and restart as controls. The final review's counterexamples (fixed in
+      a0c362e1a) were run RED against the unpatched code, each rule disabled in place. With
+      the old attribution, a recovery attributed to a later heal of the same slot and a
+      partition healed on one of its two links each qualified, and an injection on a slot
+      another fault held open was misreported. With one density counting any operation,
+      writes that hang while reads keep polling, writes that fail, and a sparse measured
+      hour each qualified. Without the host-record rule, a campaign with no independent
+      host record, one naming another boot, and one missing a machine each qualified. The
+      old committed check passed a gzip-compressed topology. The old allow-list accepted an
+      element e1, an error follower_mode, a key key-1, and a detail naming an operator, and
+      refused the legitimate approval form. All are GREEN: 112 self-test cases, with a kill
+      and restart of a slot an earlier fault used as a control. The disclosure allow-list,
+      the typed shapes, the vocabulary's freshness, and the content-found topologies (JSON
+      lines, upper-case extension, embedded, JSON in a string, YAML, TOML, gzip, base64
+      whole and in a string, gzip in base64, UTF-16 with and without a byte-order mark,
+      JSON fragments, nesting past the bound, broken gzip) are boundary tests, and the
+      committed check covers all 6,104 tracked files. The local exit gate,
+      ./scripts/check-multi-node-endurance-local, ran from a clean tree at
+      a0c362e1a82ecec32dee08077d625ff919956657 with release binaries built with
+      RIFFDB_GIT_REVISION=a0c362e1a; the gate refuses a daemon whose reported build revision
+      differs. Profile A (a1 primary, a2 to a5 followers) and profile B (b1 hardened
+      primary, b2 follower) ran in podman containers with every link relayed; a2-a1 and
+      b2-b1 were severed (each witnessed by the follower staying at or below the head at the
+      cut across three writes while its peers caught up) and healed, a3 and b1 were killed
+      (witnessed by SIGKILL's exit status) and restarted. The gate records an eight-element
+      read tail and paces its workload at one step per 100 ms so the committed history
+      stays well inside the 4 MiB evidence bound. Its whole attempt directory and ledger
+      (752 KB) are committed in release/evidence/multi-node-endurance/exit-gate/:
+      shake_down with no findings, 1,062 recorded operations passing the checker under the
+      15-second gap bound and the 600-commands and 600-reads-per-hour floors, each of N1,
+      K1, N2, K2 run once and witnessed, and multi-node-endurance validate on that
+      directory with --repository reproduces the class, as ./scripts/check-multi-node-endurance
       checks. ./scripts/check-multi-node-endurance is in ./scripts/ci-all.
-      ./scripts/acceptance --wp WP-971 at b0d46b13e passes 23 of 26 steps (nextest 1,189 of 1,190);
-      the three failures are the known missing-tsc ones outside this package
-      (zero_downtime_evolution, the handbook's TypeScript recipes, check-generated's TypeScript
-      syntax step). check-requirement-coverage, check-adr-obligations, and
-      check-acceptance-commits pass.
     decisions_taken:
       - The local gate has no control plane (ADR-0387 is unmerged), so profile A runs a
         quorum-acknowledged primary (K = 1) with four registered followers, no voters and no

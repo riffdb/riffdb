@@ -345,6 +345,10 @@ fn utf16(text: &str, little: bool, bom: bool) -> Vec<u8> {
     out
 }
 
+fn planted(text: &str) -> Vec<u8> {
+    text.replace('~', "").into_bytes()
+}
+
 fn refuses_topology(name: &str, bytes: &[u8]) {
     let findings = check_committed(name, bytes);
     assert!(
@@ -395,14 +399,18 @@ fn multi_node_endurance_finds_an_encoded_or_fragmentary_cloud_topology() {
     );
     // A cloud placement value, line-keyed or as a JSON fragment, whatever
     // the rest of the file holds.
-    refuses_topology("docs/notes.md", b"- data_device: data\n");
+    // The plants spell each key with a `~` the test removes, so this source
+    // file does not itself commit a placement.
+    refuses_topology("docs/notes.md", &planted("- data_~device: data\n"));
     refuses_topology(
         "docs/notes.toml",
-        b"[machines.m1]\ndisk_resource = \"test1-data\"\n",
+        &planted("[machines.m1]\ndisk_~resource = \"test1-data\"\n"),
     );
     refuses_topology(
         "release/evidence/one-machine.json",
-        br#"{"machine":"m1","cloud":{"resource":"test1","disk_resource":"test1-data","zone":"z","address":"a","data_device":"data"}}"#,
+        &planted(
+            r#"{"machine":"m1","~cloud":{"~resource":"test1","disk_~resource":"test1-data","~zone":"z","~address":"a","data_~device":"data"}}"#,
+        ),
     );
     // Code naming the fields is not a placement.
     assert!(

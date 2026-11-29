@@ -3,11 +3,11 @@
   "kind": "shake_down",
   "release_candidate": {
     "version": "0.2.5",
-    "artifact_sha256": "278069f1f077971334c77d822979b464e1fb9463f438cf7aa6878703ad71fd1c",
+    "artifact_sha256": "2eb69d63a5a785115068ccdbfc7e61015bac9c97793445270f0168a5feb25049",
     "binaries": {
       "riffdb": "aabf6d00f3b958360535e2f6995a22af9a0a4d2a15ef1dc9cd193c6696ac764b",
       "riffdb-driverd": "3b7312f60a959c957a7d6dcf4f7e715f9989ddcfe330efc375b3ee4634cafd23",
-      "riffdbd": "91be752d654bcb411707ee2a5e3af9357be60fc91ace5b0c418787c7623fd5ef"
+      "riffdbd": "16c19615608f106b721093ab5fd330c1defbd7bdd493255d773e09a95446480f"
     }
   },
   "topology": {
@@ -32,7 +32,8 @@
       "control_plane": false,
       "measured_minutes": 1,
       "max_operation_gap_seconds": 15,
-      "min_operations_per_hour": 600
+      "min_commands_per_hour": 600,
+      "min_reads_per_hour": 600
     },
     {
       "profile": "b",
@@ -48,7 +49,8 @@
       "control_plane": false,
       "measured_minutes": 1,
       "max_operation_gap_seconds": 15,
-      "min_operations_per_hour": 600
+      "min_commands_per_hour": 600,
+      "min_reads_per_hour": 600
     }
   ],
   "databases": [

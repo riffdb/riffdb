@@ -1,6 +1,6 @@
 {
   "schema": "riffdb.multi-node-endurance-schedule/v1",
-  "manifest_sha256": "22a607db999b6a248de7252d37900992a7895a121e808dc1bfc349c1c52e4ce9",
+  "manifest_sha256": "2e57e93ff9b4b1158fb85918a543a70105a419c16323106e79f36e2fa1fa46b1",
   "catalog_sha256": "7a2e2bfa52261953d1b0873c1a6a637559c5ddbd983acfbd61b0daf449f84f45",
   "seed": 971,
   "actions": [
