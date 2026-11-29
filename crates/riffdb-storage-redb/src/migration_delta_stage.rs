@@ -1478,9 +1478,9 @@ fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
     // base file: alone it is inert, and a discard cut here is finished by the
     // next discard or sweep of this stage.
     remove_file_if_present(&follower_cutover_intent_path(stage_path))?;
-    // A discarded stage is no longer at `P`, so its prepared marker goes too
-    // (`ADR-0380` decision 12).
-    remove_file_if_present(&super::cutover_stage::prepared_marker_path(stage_path))?;
+    // The prepared marker lives beside the store, not the stage, and is
+    // never removed here: it outlives the stage once `C` has committed
+    // (`ADR-0380` decisions 10 and 12).
     for owned in crate::store::owned_store_files(stage_path) {
         match std::fs::remove_file(&owned) {
             Ok(()) => {}

@@ -12,23 +12,27 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use riffdb_storage_api::{
-    AuditPrincipalV1, AuthoritativeTransactionV3, BackupIntegrityChecksumV1,
-    ChangelogAttributionV3, ChangelogFrameV3, ChangelogHistoryPointV3, ChangelogLineageV3,
-    ComposedCutoverV1, ContractMigrationAdmissionV1, ContractMigrationArtifactFileV1,
-    ContractMigrationArtifactsV1, ContractMigrationCutoverV1,
-    ContractMigrationOperationArtifactsV1, CutoverHeldNoticeV1, HeldCutoverV1,
+    AuditPrincipalV1, AuthoritativeStateCatalogV3, AuthoritativeTransactionV3,
+    BackupIntegrityChecksumV1, ChangelogAttributionV3, ChangelogFrameV3, ChangelogHistoryPointV3,
+    ChangelogHistoryStateV3, ChangelogLineageV3, ChangelogTransactionSequence, ComposedCutoverV1,
+    ContractMigrationAdmissionV1, ContractMigrationArtifactFileV1, ContractMigrationArtifactsV1,
+    ContractMigrationCutoverV1, ContractMigrationOperationArtifactsV1,
+    ContractMigrationReceiptFailureV1, CutoverHeldNoticeV1, HeldCutoverV1,
     MAX_PROPOSAL_AUDIT_INTENTS, OfflineBackupManifestIdentityV1, OnlineContractMigrationReceiptV1,
-    OnlineMigrationPhaseV1, OnlineMigrationPrepareV1, OnlineMigrationPreparedMarkerV1,
-    OnlineMigrationProposalSidecarV1, OnlineMigrationReplicationEventV1,
-    OnlineMigrationStageFormatV1, OnlineMigrationStageKindV1, OnlineMigrationWithdrawalReasonV1,
-    ProposalAuditIntentV1, ServiceAuditAppendIntentV1, decode_held_cutover_envelope_v1,
-    encode_held_cutover_envelope_v1,
+    OnlineMigrationAbortV1, OnlineMigrationPhaseV1, OnlineMigrationPrepareV1,
+    OnlineMigrationPreparedMarkerV1, OnlineMigrationProposalSidecarV1,
+    OnlineMigrationReplicationEventV1, OnlineMigrationStageFormatV1, OnlineMigrationStageKindV1,
+    OnlineMigrationWithdrawalReasonV1, PrimaryFenceSourceEvidenceV1, PrimaryFenceSourceEvidenceV2,
+    ProposalAuditIntentV1, ServiceAuditAppendIntentV1, StoredPrimaryFenceAdministrationV1,
+    decode_held_cutover_envelope_v1, encode_held_cutover_envelope_v1,
 };
 use riffdb_types::{
     ActorId, ActorKind, AdministrationSequence, ApprovalId, BackupNameV1, CapabilityId,
-    ContractBundleHash, ContractMigrationInputHash, ContractMigrationOperationId, DatabaseId,
-    LeadershipEpochV1, MigrationBundleHash, RequestId, ServiceAuditLinkV1, ServiceAuditPhaseV1,
-    ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1, Timestamp,
+    CommitSequence, ContractBundleHash, ContractMigrationInputHash, ContractMigrationOperationId,
+    DatabaseId, DualFrontier, LeadershipEpochV1, MigrationBundleHash, ReplicationFenceOperationId,
+    ReplicationFollowerAuditTargetV1, ReplicationSourceHoldIdV1, RequestId, ServiceAuditLinkV1,
+    ServiceAuditPhaseV1, ServiceAuditTargetsV1, ServiceIngressKindV1, ServiceOperationV1,
+    Timestamp,
 };
 
 fn vector_path(name: &str) -> PathBuf {
@@ -298,11 +302,22 @@ fn cutover_proposal_encodings_match_their_frozen_vectors() {
             .is_err()
     );
 
-    // The prepared marker.
+    // The prepared marker, under its lineage's own epoch only.
+    let other_epoch = LeadershipEpochV1::new(lineage.leadership_epoch().get() + 1).unwrap();
+    assert!(
+        OnlineMigrationPreparedMarkerV1::new(
+            operation(),
+            lineage,
+            other_epoch,
+            attempt,
+            cutover.clone()
+        )
+        .is_err()
+    );
     let marker = OnlineMigrationPreparedMarkerV1::new(
         operation(),
         lineage,
-        LeadershipEpochV1::new(5).unwrap(),
+        lineage.leadership_epoch(),
         attempt,
         cutover.clone(),
     )
@@ -486,13 +501,6 @@ fn a_torn_final_sidecar_append_is_dropped_and_any_other_damage_is_refused() {
         assert_eq!(decoded.sidecar.intents().len(), kept, "cut at {cut}");
         assert!(OnlineMigrationProposalSidecarV1::decode_canonical(&whole[..cut]).is_err());
     }
-    // A zero-filled tail is a torn append too.
-    let mut zero_tail = whole.clone();
-    zero_tail.extend_from_slice(&[0; 32]);
-    let decoded = OnlineMigrationProposalSidecarV1::decode_recovering(&zero_tail).unwrap();
-    assert!(decoded.torn_tail);
-    assert_eq!(decoded.valid_len, whole.len());
-    assert_eq!(decoded.sidecar.intents().len(), 2);
     // A damaged frame followed by another is not torn: refused.
     let mut damaged = whole.clone();
     damaged[header + 6] ^= 1;
@@ -545,4 +553,253 @@ fn a_torn_final_sidecar_append_is_dropped_and_any_other_damage_is_refused() {
         full.push_intent(intent(9, ServiceAuditPhaseV1::Succeeded))
             .is_err()
     );
+}
+
+// req: CQA-002
+#[test]
+fn prepare_cutover_and_abort_sync_rows_keep_their_format_1_bytes() {
+    let (lineage, cutover) = composed();
+    let database_id = lineage.database_id();
+    let artifacts = ContractMigrationArtifactsV1::new(
+        ContractBundleHash::from_bytes([0x33; 32]),
+        ContractBundleHash::from_bytes([0x34; 32]),
+        MigrationBundleHash::from_bytes([0x35; 32]),
+    );
+    let rows = [
+        (
+            "online-migration-sync-event-v1-prepare.hex",
+            OnlineMigrationReplicationEventV1::Prepare(prepare(database_id, cutover.predecessor())),
+        ),
+        (
+            "online-migration-sync-event-v1-cutover.hex",
+            OnlineMigrationReplicationEventV1::Cutover(ContractMigrationCutoverV1::new(
+                database_id,
+                operation(),
+                artifacts,
+                AdministrationSequence::new(9).unwrap(),
+                CommitSequence::new(41),
+            )),
+        ),
+        (
+            "online-migration-sync-event-v1-abort.hex",
+            OnlineMigrationReplicationEventV1::Abort(
+                OnlineMigrationAbortV1::new(
+                    database_id,
+                    operation(),
+                    Some(ContractMigrationReceiptFailureV1::StageCorrupt),
+                )
+                .unwrap(),
+            ),
+        ),
+    ];
+    for (name, row) in rows {
+        let golden = frozen(name, &row.encode_canonical().unwrap());
+        assert_eq!(&golden[8..10], &1_u16.to_be_bytes(), "{name}");
+        let decoded = OnlineMigrationReplicationEventV1::decode_canonical(&golden).unwrap();
+        assert_eq!(decoded, row, "{name}");
+        assert_eq!(decoded.encode_canonical().unwrap(), golden, "{name}");
+    }
+}
+
+fn three_intent_sidecar() -> (Vec<u8>, usize, usize) {
+    let (lineage, cutover) = composed();
+    let mut sidecar = sidecar(lineage.database_id(), &cutover);
+    let two = sidecar.encode_canonical().unwrap().len();
+    sidecar
+        .push_intent(intent(10, ServiceAuditPhaseV1::Started))
+        .unwrap();
+    let header = sidecar.encode_header().unwrap().len();
+    (sidecar.encode_canonical().unwrap(), header, two)
+}
+
+// req: CQA-002
+#[test]
+fn damage_before_the_final_frame_is_refused_and_never_drops_a_synced_intent() {
+    let (whole, header, final_start) = three_intent_sidecar();
+    let complete = OnlineMigrationProposalSidecarV1::decode_recovering(&whole).unwrap();
+    assert_eq!(complete.sidecar.intents().len(), 3);
+    assert!(!complete.torn_tail);
+    assert_eq!(complete.valid_len, whole.len());
+
+    // An inflated length on the first frame once ran past the end of the
+    // file and was taken for a torn append, dropping all three intents.
+    let mut inflated = whole.clone();
+    inflated[header] = 0x7f;
+    assert!(
+        OnlineMigrationProposalSidecarV1::decode_recovering(&inflated).is_err(),
+        "an inflated first length dropped synced intents"
+    );
+
+    // Every byte of every non-final frame, damaged any way, is refused.
+    for offset in header..final_start {
+        for mask in [0x01_u8, 0x10, 0x7f, 0x80, 0xff] {
+            let mut damaged = whole.clone();
+            damaged[offset] ^= mask;
+            if let Ok(decoded) = OnlineMigrationProposalSidecarV1::decode_recovering(&damaged) {
+                panic!(
+                    "damage at {offset} (mask {mask:#04x}) recovered {} intent(s), torn {}",
+                    decoded.sidecar.intents().len(),
+                    decoded.torn_tail
+                );
+            }
+        }
+    }
+
+    // The final frame's header is checksummed: any change to it is refused,
+    // including a length inflated past the end of the file.
+    for offset in final_start..final_start + 8 {
+        for mask in [0x01_u8, 0x7f, 0x80] {
+            let mut damaged = whole.clone();
+            damaged[offset] ^= mask;
+            assert!(
+                OnlineMigrationProposalSidecarV1::decode_recovering(&damaged).is_err(),
+                "final header damage at {offset} (mask {mask:#04x})"
+            );
+        }
+    }
+    // A whole final frame whose payload or checksum is damaged was synced
+    // at its full length, so it is refused rather than dropped.
+    for offset in [final_start + 8, final_start + 20, whole.len() - 1] {
+        let mut damaged = whole.clone();
+        damaged[offset] ^= 0x01;
+        assert!(
+            OnlineMigrationProposalSidecarV1::decode_recovering(&damaged).is_err(),
+            "final payload damage at {offset}"
+        );
+    }
+
+    // Only a final frame with an intact header and a short payload is torn,
+    // and the decode names the length an append truncates to first.
+    for cut in [final_start + 8, final_start + 9, whole.len() - 1] {
+        let decoded = OnlineMigrationProposalSidecarV1::decode_recovering(&whole[..cut]).unwrap();
+        assert!(decoded.torn_tail, "cut at {cut}");
+        assert_eq!(decoded.sidecar.intents().len(), 2, "cut at {cut}");
+        assert_eq!(decoded.valid_len, final_start, "cut at {cut}");
+    }
+    // A zero-filled tail is not a frame with an intact header: refused.
+    let mut zero_tail = whole;
+    zero_tail.extend_from_slice(&[0; 32]);
+    assert!(OnlineMigrationProposalSidecarV1::decode_recovering(&zero_tail).is_err());
+}
+
+fn fence_point(sequence: u64, app: u64, admin: u64) -> ChangelogHistoryPointV3 {
+    ChangelogHistoryPointV3::new(
+        ChangelogTransactionSequence::new(sequence).unwrap(),
+        [sequence.to_be_bytes()[7]; 32],
+        DualFrontier::new(CommitSequence::new(app), AdministrationSequence::new(admin)),
+    )
+}
+
+/// Revision 1 source evidence for a primary fenced at tail 10.
+fn fenced_primary_evidence() -> PrimaryFenceSourceEvidenceV1 {
+    let lineage = ChangelogLineageV3::new_with_catalog(
+        DatabaseId::from_unix_milliseconds_and_random(1234, [1; 10]).unwrap(),
+        7,
+        LeadershipEpochV1::new(3).unwrap(),
+        AuthoritativeStateCatalogV3.digest(),
+    )
+    .unwrap();
+    let target = ReplicationFollowerAuditTargetV1::new(
+        lineage.database_id(),
+        lineage.history_incarnation(),
+        lineage.leadership_epoch(),
+        ReplicationSourceHoldIdV1::new([2; 16]).unwrap(),
+    )
+    .unwrap();
+    let fence = StoredPrimaryFenceAdministrationV1::new_catalog_bound(
+        lineage,
+        AdministrationSequence::new(6).unwrap(),
+        Timestamp::new(1234, 0).unwrap(),
+        ReplicationFenceOperationId::from_unix_milliseconds_and_random(1234, [3; 10]).unwrap(),
+        RequestId::from_unix_milliseconds_and_random(1234, [5; 10]).unwrap(),
+        AuditPrincipalV1::new(
+            ActorId::new("fence-operator").unwrap(),
+            ActorKind::Human,
+            CapabilityId::from_unix_milliseconds_and_random(1234, [4; 10]).unwrap(),
+            NonZeroU64::MIN,
+        ),
+        None,
+        target,
+        ChangelogTransactionSequence::new(4).unwrap(),
+        fence_point(9, 11, 5),
+    )
+    .unwrap();
+    let anchor = fence_point(1, 0, 0);
+    PrimaryFenceSourceEvidenceV1::new(
+        fence,
+        fence_point(8, 3, 4),
+        ChangelogHistoryStateV3::new(lineage, anchor, fence_point(10, 11, 6), anchor).unwrap(),
+    )
+    .unwrap()
+}
+
+// req: REP-005, CQA-002
+#[test]
+fn fence_evidence_v2_carries_only_a_held_cutover_of_the_fenced_history() {
+    let evidence = fenced_primary_evidence();
+    let history = evidence.source_history();
+    let database_id = history.lineage().database_id();
+    let attempt = NonZeroU64::new(2).unwrap();
+
+    // No held cutover, and a held cutover at or before the fenced tail.
+    let none = PrimaryFenceSourceEvidenceV2::new(evidence.clone(), None).unwrap();
+    assert_eq!(none.latest_held_cutover(), None);
+    for cutover in [
+        fence_point(10, 11, 6),
+        fence_point(9, 11, 5),
+        fence_point(5, 2, 3),
+    ] {
+        let held = HeldCutoverV1::new(database_id, operation(), attempt, cutover);
+        let v2 = PrimaryFenceSourceEvidenceV2::new(evidence.clone(), Some(held)).unwrap();
+        assert_eq!(v2.latest_held_cutover(), Some(held));
+        assert!(v2.evidence() == &evidence);
+        // The envelope travels beside unchanged revision 1 bytes.
+        let envelope = v2.encode_held_cutover_envelope().unwrap();
+        assert_eq!(
+            envelope,
+            encode_held_cutover_envelope_v1(Some(&held)).unwrap()
+        );
+        let decoded =
+            PrimaryFenceSourceEvidenceV2::from_held_cutover_envelope(evidence.clone(), &envelope)
+                .unwrap();
+        assert!(decoded == v2);
+        assert_eq!(
+            decoded.evidence().encode_fence_record().unwrap(),
+            evidence.encode_fence_record().unwrap()
+        );
+    }
+
+    // Another database's held cutover is refused.
+    let foreign = DatabaseId::from_unix_milliseconds_and_random(1234, [9; 10]).unwrap();
+    let held = HeldCutoverV1::new(foreign, operation(), attempt, fence_point(9, 11, 5));
+    assert!(PrimaryFenceSourceEvidenceV2::new(evidence.clone(), Some(held)).is_err());
+    assert!(
+        PrimaryFenceSourceEvidenceV2::from_held_cutover_envelope(
+            evidence.clone(),
+            &encode_held_cutover_envelope_v1(Some(&held)).unwrap()
+        )
+        .is_err()
+    );
+    // A held cutover beyond the fenced tail, off its history at the tail's
+    // sequence, or ahead of its frontier is refused.
+    for cutover in [
+        fence_point(11, 12, 7),
+        ChangelogHistoryPointV3::new(
+            ChangelogTransactionSequence::new(10).unwrap(),
+            [0xee; 32],
+            DualFrontier::new(CommitSequence::new(11), AdministrationSequence::new(6)),
+        ),
+        fence_point(9, 12, 5),
+    ] {
+        let held = HeldCutoverV1::new(database_id, operation(), attempt, cutover);
+        assert!(
+            PrimaryFenceSourceEvidenceV2::new(evidence.clone(), Some(held)).is_err(),
+            "held cutover at {:?} lies outside the fenced history",
+            cutover.sequence()
+        );
+    }
+    // A damaged envelope is refused.
+    let mut damaged = none.encode_held_cutover_envelope().unwrap();
+    damaged[9] ^= 1;
+    assert!(PrimaryFenceSourceEvidenceV2::from_held_cutover_envelope(evidence, &damaged).is_err());
 }

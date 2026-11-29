@@ -11,16 +11,21 @@
 use super::*;
 
 use riffdb_storage_api::{
-    ChangelogFrameBindingV3, ChangelogFrameV3, ChangelogHistoryPointV3, ComposedCutoverV1,
-    CutoverHeldNoticeV1, OnlineMigrationPreparedMarkerV1, OnlineMigrationProposalSidecarV1,
+    AuthoritativeTransactionV3, ChangelogAttributionV3, ChangelogFrameBindingV3, ChangelogFrameV3,
+    ChangelogHistoryPointV3, ChangelogLineageV3, ComposedCutoverV1, CutoverHeldNoticeV1,
+    OnlineMigrationPreparedMarkerV1, OnlineMigrationProposalSidecarV1,
     OnlineMigrationReplicationEventV1, OnlineMigrationWithdrawalReasonV1,
     ReplicationSourceHoldIdV1, StructuralEvidencePage,
 };
 use riffdb_storage_redb::{
     RedbBootstrapMaterializer, RedbBootstrapStage, RedbFollowerApplier, RedbFollowerStore,
-    follower_online_migration_stage_path, read_follower_prepared_marker,
-    read_online_migration_sync_event_fixture, snapshot_follower_for_online_migration,
+    complete_interrupted_follower_online_migration_cutover_if_needed,
+    discard_follower_online_migration_stage, discard_follower_prepared_marker,
+    follower_online_migration_stage_path, publish_follower_online_migration_stage,
+    read_follower_prepared_marker, read_online_migration_sync_event_fixture,
+    snapshot_follower_for_online_migration, sweep_orphaned_follower_online_migration_stages,
 };
+use riffdb_types::LeadershipEpochV1;
 
 const KILL_ROOT_ENV: &str = "RIFFDB_ONLINE_CUTOVER_KILL_ROOT";
 const KILL_ACTION_ENV: &str = "RIFFDB_ONLINE_CUTOVER_KILL_ACTION";
@@ -202,15 +207,16 @@ impl Layout {
         .expect("open source stage")
     }
 
-    fn follower_stage(&self, anchor: ChangelogHistoryPointV3) -> RedbContractMigrationStage {
-        let prepare =
-            match read_online_migration_sync_event_fixture(&self.follower, harness_operation())
-                .expect("read the follower's sync row")
-                .expect("the follower received the Prepare")
-            {
-                OnlineMigrationReplicationEventV1::Prepare(prepare) => prepare,
-                other => panic!("follower sync row is {other:?}"),
-            };
+    /// Opens the follower's stage for the `Prepare` its live `store` holds.
+    fn follower_stage(
+        &self,
+        anchor: ChangelogHistoryPointV3,
+        store: &RedbFollowerApplier,
+    ) -> RedbContractMigrationStage {
+        let prepare = store
+            .read_online_migration_prepare_sync(harness_operation())
+            .expect("read the follower's sync row")
+            .expect("the follower received the Prepare");
         let stage = follower_online_migration_stage_path(&self.follower, harness_operation());
         RedbContractMigrationStage::open_follower_online(
             RedbFollowerStore::open(&stage).expect("open follower stage store"),
@@ -227,6 +233,7 @@ fn harness_operation() -> ContractMigrationOperationId {
 
 /// What a built harness knows: `P`, and the validation digest of its stages.
 struct Built {
+    baseline: ChangelogHistoryPointV3,
     predecessor: ChangelogHistoryPointV3,
     digest: ContractMigrationValidationDigest,
 }
@@ -272,7 +279,8 @@ fn build_harness(layout: &Layout, keep_ports: bool) -> (Built, Option<RedbOperat
     let _ = snapshot_follower_for_online_migration(&layout.follower, harness_operation())
         .expect("snapshot follower stage");
     {
-        let mut stage = layout.follower_stage(predecessor);
+        let store = open_follower_applier(&layout.follower);
+        let mut stage = layout.follower_stage(predecessor, &store);
         assert_eq!(backfill_to_ready(&mut stage), digest);
         assert_eq!(
             stage.stage_v3_history().unwrap().unwrap().tail(),
@@ -287,6 +295,7 @@ fn build_harness(layout: &Layout, keep_ports: bool) -> (Built, Option<RedbOperat
     };
     (
         Built {
+            baseline,
             predecessor,
             digest,
         },
@@ -491,11 +500,12 @@ fn a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_th
     // The follower: trial-apply and the marker leave its stage at P; a held
     // notice naming another attempt or another C is refused; the notice for
     // the held attempt commits C and reaches the same position.
-    let follower = layout.follower_stage(built.predecessor);
+    let store = open_follower_applier(&layout.follower);
+    let follower = layout.follower_stage(built.predecessor, &store);
     let follower_before = stage_state(&follower);
     let prepared = marker(&first, 2, &follower);
     follower
-        .prepare_follower_cutover(&[], &prepared)
+        .prepare_follower_cutover(&store, &[], &prepared)
         .expect("prepare follower");
     assert_eq!(
         stage_state(&follower),
@@ -516,13 +526,14 @@ fn a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_th
     ] {
         assert!(
             follower
-                .commit_prepared_follower_cutover(&[], &wrong)
+                .commit_prepared_follower_cutover(&store, &[], &wrong)
                 .is_err()
         );
         assert_eq!(stage_state(&follower), follower_before);
     }
     let follower_reached = follower
         .commit_prepared_follower_cutover(
+            &store,
             &[],
             &CutoverHeldNoticeV1::new(
                 harness_operation(),
@@ -540,6 +551,7 @@ fn a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_th
     assert_eq!(follower_history.tail(), first.position());
     assert!(follower_journal.is_none());
     drop(follower);
+    drop(store);
 
     // The withdrawal row on the primary is sync event format 2.
     let _ = ports.complete_graceful_close();
@@ -639,12 +651,14 @@ fn online_cutover_kill_child() {
                 .source_stage(&maintenance)
                 .compose_cutover(&cutover)
                 .unwrap();
-            let follower = layout.follower_stage(composed.predecessor());
+            let store = open_follower_applier(&layout.follower);
+            let follower = layout.follower_stage(composed.predecessor(), &store);
             follower
-                .prepare_follower_cutover(&[], &marker(&composed, 1, &follower))
+                .prepare_follower_cutover(&store, &[], &marker(&composed, 1, &follower))
                 .unwrap();
             let _ = follower
                 .commit_prepared_follower_cutover(
+                    &store,
                     &[],
                     &CutoverHeldNoticeV1::new(
                         harness_operation(),
@@ -817,13 +831,15 @@ fn a_process_killed_at_each_cutover_edge_reopens_whole_and_finishes() {
                 let stage_path =
                     follower_online_migration_stage_path(&layout.follower, harness_operation());
                 if edge == "marker-durable" {
-                    let follower = layout.follower_stage(built.predecessor);
+                    let store = open_follower_applier(&layout.follower);
+                    let follower = layout.follower_stage(built.predecessor, &store);
                     assert_eq!(
                         follower.stage_v3_history().unwrap().unwrap().tail(),
                         built.predecessor
                     );
                     let reached = follower
                         .commit_prepared_follower_cutover(
+                            &store,
                             &[],
                             &CutoverHeldNoticeV1::new(
                                 harness_operation(),
@@ -844,4 +860,346 @@ fn a_process_killed_at_each_cutover_edge_reopens_whole_and_finishes() {
             other => panic!("unlisted edge {other}"),
         }
     }
+}
+
+// --- review fixes: the follower at P, the marker's place, commit guards ----
+
+/// Ships every primary receipt after `from` to the follower as one frame and
+/// returns the follower's applied point.
+fn ship_all_after(
+    ports: &RedbOperationalPorts,
+    follower: &Path,
+    from: ChangelogHistoryPointV3,
+) -> ChangelogHistoryPointV3 {
+    let pin = ports.published_changelog_snapshot_v3().unwrap();
+    let lineage = open_follower_applier(follower)
+        .durable_history()
+        .unwrap()
+        .lineage();
+    let mut cursor = pin.changelog_receipts_v3(lineage, from).unwrap();
+    let mut last = None;
+    for _ in 0..64 {
+        let Some(receipt) = cursor.next_receipt().unwrap() else {
+            break;
+        };
+        last = Some(ChangelogHistoryPointV3::new(
+            receipt.binding().sequence,
+            receipt.history_hash().unwrap(),
+            receipt.binding().covered_frontier,
+        ));
+    }
+    drop(cursor);
+    drop(pin);
+    ship_frames_through(ports, follower, from, last.expect("a transaction after P"))
+}
+
+// req: CQA-001, MIG-023
+#[test]
+fn a_follower_store_past_p_or_on_another_lineage_is_refused_by_prepare_and_commit() {
+    let root = TestRoot::new("cutover-follower-at-p");
+    let layout = Layout::under(&root.0);
+    let (built, ports) = build_harness(&layout, true);
+    let ports = ports.expect("ports kept");
+    let maintenance = layout.maintenance();
+    let composed = layout
+        .source_stage(&maintenance)
+        .compose_cutover(&migration_cutover(built.digest))
+        .expect("compose");
+    let notice =
+        CutoverHeldNoticeV1::new(harness_operation(), NonZeroU64::MIN, composed.position());
+
+    {
+        let store = open_follower_applier(&layout.follower);
+        let follower = layout.follower_stage(built.predecessor, &store);
+        // A marker under another primary epoch's lineage is refused.
+        let lineage = follower.stage_v3_history().unwrap().unwrap().lineage();
+        let other = ChangelogLineageV3::new_with_catalog(
+            lineage.database_id(),
+            lineage.history_incarnation(),
+            LeadershipEpochV1::new(lineage.leadership_epoch().get() + 1).unwrap(),
+            lineage.catalog_digest(),
+        )
+        .unwrap();
+        let foreign = OnlineMigrationPreparedMarkerV1::new(
+            harness_operation(),
+            other,
+            other.leadership_epoch(),
+            NonZeroU64::MIN,
+            composed.clone(),
+        )
+        .unwrap();
+        assert!(
+            follower
+                .prepare_follower_cutover(&store, &[], &foreign)
+                .is_err()
+        );
+        assert!(
+            read_follower_prepared_marker(&layout.follower, harness_operation())
+                .unwrap()
+                .is_none()
+        );
+        // With the store at P, prepare succeeds.
+        follower
+            .prepare_follower_cutover(&store, &[], &marker(&composed, 1, &follower))
+            .expect("prepare at P");
+    }
+
+    // The store applies one more primary transaction after P; the stage
+    // is still at P, and renaming it over the store would lose it.
+    commit_v1_rows(&ports, 6..=6);
+    let past = ship_all_after(&ports, &layout.follower, built.predecessor);
+    assert!(past.sequence() > built.predecessor.sequence());
+    let store = open_follower_applier(&layout.follower);
+    let follower = layout.follower_stage(built.predecessor, &store);
+    assert_eq!(store.durable_history().unwrap().tail(), past);
+    let before = stage_state(&follower);
+    assert!(
+        follower
+            .prepare_follower_cutover(&store, &[], &marker(&composed, 1, &follower))
+            .is_err(),
+        "prepare accepted a store past P"
+    );
+    assert!(
+        follower
+            .commit_prepared_follower_cutover(&store, &[], &notice)
+            .is_err(),
+        "commit accepted a store past P"
+    );
+    assert_eq!(stage_state(&follower), before);
+    drop(follower);
+    drop(store);
+    let _ = ports.complete_graceful_close();
+}
+
+// req: CQA-001, MIG-023
+#[test]
+fn a_committed_follower_marker_survives_publication_and_the_startup_sweeps() {
+    let root = TestRoot::new("cutover-marker-survives");
+    let layout = Layout::under(&root.0);
+    let (built, _) = build_harness(&layout, false);
+    let maintenance = layout.maintenance();
+    let composed = layout
+        .source_stage(&maintenance)
+        .compose_cutover(&migration_cutover(built.digest))
+        .expect("compose");
+    let store = open_follower_applier(&layout.follower);
+    let follower = layout.follower_stage(built.predecessor, &store);
+    let prepared = marker(&composed, 1, &follower);
+    follower
+        .prepare_follower_cutover(&store, &[], &prepared)
+        .expect("prepare");
+    let reached = follower
+        .commit_prepared_follower_cutover(
+            &store,
+            &[],
+            &CutoverHeldNoticeV1::new(harness_operation(), NonZeroU64::MIN, composed.position()),
+        )
+        .expect("commit");
+    let _ = follower
+        .persist_locator_snapshot()
+        .expect("locator snapshot");
+    drop(follower.into_ports());
+    store.close().expect("close the follower store");
+    publish_follower_online_migration_stage(&layout.follower, harness_operation())
+        .expect("publish the stage over the store");
+
+    // Start-up: interrupted-cutover completion, the stale-stage sweep with
+    // no active Prepare (as start-up after C and promotion run it), an
+    // explicit discard of the operation's stage, and the reopen.
+    let _ = complete_interrupted_follower_online_migration_cutover_if_needed(&layout.follower)
+        .expect("complete an interrupted cutover");
+    sweep_orphaned_follower_online_migration_stages(&layout.follower, &[])
+        .expect("sweep stale stages");
+    discard_follower_online_migration_stage(&layout.follower, harness_operation())
+        .expect("discard the stage");
+    let reopened = open_follower_applier(&layout.follower);
+    assert_eq!(reopened.durable_history().unwrap().tail(), reached);
+    drop(reopened);
+    assert_eq!(
+        read_follower_prepared_marker(&layout.follower, harness_operation()).unwrap(),
+        Some(prepared),
+        "a sweep removed the committed follower's marker"
+    );
+    // Only the explicit discard removes it.
+    discard_follower_prepared_marker(&layout.follower, harness_operation()).unwrap();
+    assert!(
+        read_follower_prepared_marker(&layout.follower, harness_operation())
+            .unwrap()
+            .is_none()
+    );
+}
+
+// req: CQA-001, MIG-022
+#[test]
+fn commit_refuses_another_attempts_sidecar_a_stale_predecessor_and_a_foreign_stage() {
+    let root = TestRoot::new("cutover-commit-guards");
+    let layout = Layout::under(&root.0);
+    let (built, ports) = build_harness(&layout, true);
+    let ports = ports.expect("ports kept");
+    let shared = ports.shared_ports();
+    let maintenance = layout.maintenance();
+    let cutover = migration_cutover(built.digest);
+    let operation = harness_operation();
+    let sidecar_path = maintenance.online_contract_migration_proposal_sidecar_path(operation);
+
+    // A copy of the stage at another path is not the operation's stage.
+    let stage_path = maintenance
+        .online_contract_migration_stage_path(operation)
+        .unwrap();
+    let twin_dir = root.join("twin");
+    std::fs::create_dir_all(&twin_dir).unwrap();
+    let twin_path = twin_dir.join("stage.redb");
+    copy_store_files(&stage_path, &twin_path);
+    let twin = RedbContractMigrationStage::open_online(
+        RedbStore::open_with_commit_profile(&twin_path, RedbCommitProfile::Standard).unwrap(),
+        &receipt(&maintenance),
+    )
+    .expect("open the copy");
+    assert!(
+        RedbOnlineMigrationController::propose_cutover(&maintenance, &twin, operation, &cutover)
+            .is_err()
+    );
+    assert_eq!(
+        receipt(&maintenance).current_phase(),
+        OnlineMigrationPhaseV1::CatchingUp
+    );
+    assert!(!sidecar_path.exists());
+
+    let stage = layout.source_stage(&maintenance);
+    let before = stage_state(&stage);
+    let _ =
+        RedbOnlineMigrationController::propose_cutover(&maintenance, &stage, operation, &cutover)
+            .expect("propose attempt 1");
+    let first_attempt = std::fs::read(&sidecar_path).unwrap();
+    // Start-up reconciliation refuses a proposed receipt and changes nothing.
+    assert!(
+        RedbOnlineMigrationController::reconcile_after_reopen(
+            &maintenance,
+            &shared,
+            &build_metadata()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        receipt(&maintenance).current_phase(),
+        OnlineMigrationPhaseV1::Proposed
+    );
+    let _ = RedbOnlineMigrationController::withdraw_cutover(
+        &maintenance,
+        &shared,
+        operation,
+        OnlineMigrationWithdrawalReasonV1::Deadline,
+    )
+    .expect("withdraw attempt 1");
+    let (_, composed) =
+        RedbOnlineMigrationController::propose_cutover(&maintenance, &stage, operation, &cutover)
+            .expect("propose attempt 2");
+    let second_attempt = std::fs::read(&sidecar_path).unwrap();
+    let _ = RedbOnlineMigrationController::activate_cutover(&maintenance, operation)
+        .expect("activate attempt 2");
+    // ... and an activating one.
+    assert!(
+        RedbOnlineMigrationController::reconcile_after_reopen(
+            &maintenance,
+            &shared,
+            &build_metadata()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        receipt(&maintenance).current_phase(),
+        OnlineMigrationPhaseV1::Activating
+    );
+
+    // Attempt 1's sidecar holds the same C, but not the held attempt.
+    std::fs::write(&sidecar_path, &first_attempt).unwrap();
+    assert!(
+        RedbOnlineMigrationController::commit_activated_cutover(
+            &maintenance,
+            &stage,
+            operation,
+            &[]
+        )
+        .is_err(),
+        "committed attempt 1's sidecar under the activating attempt 2"
+    );
+    assert_eq!(stage_state(&stage), before);
+
+    // A C bound to a predecessor other than the stage's tail is refused.
+    let stale = {
+        let pin = ports.published_changelog_snapshot_v3().unwrap();
+        let mut cursor = pin
+            .changelog_receipts_v3(before.0.lineage(), built.baseline)
+            .unwrap();
+        let mut at_p = None;
+        for _ in 0..64 {
+            let Some(receipt) = cursor.next_receipt().unwrap() else {
+                break;
+            };
+            if receipt.binding().sequence == built.predecessor.sequence() {
+                at_p = Some(receipt);
+                break;
+            }
+        }
+        let source = at_p.expect("the transaction that reached P");
+        let binding = source.binding();
+        let earlier = ChangelogHistoryPointV3::new(
+            binding.predecessor.unwrap(),
+            binding.prior_history_hash,
+            binding.predecessor_frontier,
+        );
+        let receipt = AuthoritativeTransactionV3::new(
+            binding,
+            ChangelogAttributionV3::ContractMigrationCutover,
+            source.mutations().to_vec(),
+        )
+        .unwrap();
+        OnlineMigrationProposalSidecarV1::new(
+            primary_database_id(),
+            operation,
+            NonZeroU64::new(2).unwrap(),
+            ComposedCutoverV1::from_receipt(earlier, receipt).unwrap(),
+        )
+        .unwrap()
+        .encode_canonical()
+        .unwrap()
+    };
+    std::fs::write(&sidecar_path, &stale).unwrap();
+    assert!(
+        RedbOnlineMigrationController::commit_activated_cutover(
+            &maintenance,
+            &stage,
+            operation,
+            &[]
+        )
+        .is_err(),
+        "committed a C bound to an earlier predecessor"
+    );
+    assert_eq!(stage_state(&stage), before);
+
+    // The held attempt's own sidecar, on a stage the operation did not
+    // stage, is refused; on its stage it commits.
+    std::fs::write(&sidecar_path, &second_attempt).unwrap();
+    assert!(
+        RedbOnlineMigrationController::commit_activated_cutover(
+            &maintenance,
+            &twin,
+            operation,
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(stage_state(&twin), before);
+    let reached = RedbOnlineMigrationController::commit_activated_cutover(
+        &maintenance,
+        &stage,
+        operation,
+        &[],
+    )
+    .expect("commit attempt 2");
+    assert_eq!(reached, composed.position());
+    drop(twin);
+    drop(stage);
+    drop(shared);
+    let _ = ports.complete_graceful_close();
 }

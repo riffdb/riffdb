@@ -353,6 +353,7 @@ impl RedbOnlineMigrationController {
         let current = maintenance
             .read_online_contract_migration_receipt(operation_id)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        Self::require_receipt_stage(maintenance, stage, operation_id, &current)?;
         let proposed = current
             .clone()
             .propose()
@@ -431,6 +432,7 @@ impl RedbOnlineMigrationController {
         if current.current_phase() != OnlineMigrationPhaseV1::Activating {
             return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
+        Self::require_receipt_stage(maintenance, stage, operation_id, &current)?;
         let sidecar = read_proposal_sidecar(
             &maintenance.online_contract_migration_proposal_sidecar_path(operation_id),
         )?
@@ -444,6 +446,23 @@ impl RedbOnlineMigrationController {
         stage
             .commit_composed_source_cutover(required_projections, sidecar.cutover())
             .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))
+    }
+
+    /// Refuses a stage other than the source stage `operation_id`'s receipt
+    /// staged at the operation's own stage path.
+    fn require_receipt_stage(
+        maintenance: &RedbMaintenanceStorage,
+        stage: &RedbContractMigrationStage,
+        operation_id: ContractMigrationOperationId,
+        receipt: &OnlineContractMigrationReceiptV1,
+    ) -> Result<(), StorageError> {
+        let stage_path = maintenance.online_contract_migration_stage_path(operation_id)?;
+        if receipt.operation_id() != operation_id
+            || !stage.belongs_to_online_receipt(&stage_path, receipt)
+        {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        Ok(())
     }
 
     /// Withdraws a `Proposed` attempt (`ADR-0380` decision 12): the

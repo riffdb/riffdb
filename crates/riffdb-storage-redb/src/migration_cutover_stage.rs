@@ -22,6 +22,7 @@ use riffdb_storage_api::{
 };
 use riffdb_types::{ContractMigrationOperationId, ProjectionId};
 
+use crate::RedbFollowerApplier;
 use crate::changelog_v3_write::{
     PreparedHistoryAdvance, apply_mutation, check_predecessor, table_inventory,
 };
@@ -149,9 +150,13 @@ impl RedbContractMigrationStage {
         // in `finalize_migration` after its clearing commit.
         let _ = write_cutover_records(&self.context, transaction, cutover, Some(journal_v2))?;
         let (receipt, successor) = access.compose_and_abort().map_err(stage_error)?;
-        let composed = ComposedCutoverV1::from_receipt(predecessor, receipt)
+        let sealed = ComposedCutoverV1::from_receipt(predecessor, receipt)
             .map_err(|_| MigrationStageError::Integrity)?;
-        if successor.tail() != composed.position() {
+        // The probe applies the receipt decoded from the sealed bytes, the
+        // only form of `C` that is ever stored, sent or committed.
+        let composed = ComposedCutoverV1::decode(predecessor, sealed.encoded())
+            .map_err(|_| MigrationStageError::Integrity)?;
+        if composed != sealed || successor.tail() != composed.position() {
             return Err(MigrationStageError::Integrity);
         }
         let reached = self.apply_cutover_on_stage(
@@ -166,21 +171,54 @@ impl RedbContractMigrationStage {
         Ok(composed)
     }
 
+    /// Refuses unless this follower stage is the one `store` stages for the
+    /// marker's operation, and both the live store and the stage follow the
+    /// marker's lineage with the store exactly at `P` (`ADR-0380` decision
+    /// 8). A store past `P` would lose its later transactions when the stage
+    /// is renamed over it.
+    fn check_follower_at_marker(
+        &self,
+        store: &RedbFollowerApplier,
+        marker: &OnlineMigrationPreparedMarkerV1,
+    ) -> Result<(), MigrationStageError> {
+        if self.ports.is_source_mode()
+            || marker.operation_id() != self.context.operation_id
+            || self.ports.database_path()
+                != super::delta_stage::follower_online_migration_stage_path(
+                    store.database_path(),
+                    self.context.operation_id,
+                )
+                .as_path()
+            || self.immutable_v3_history.map(|history| history.lineage()) != Some(marker.lineage())
+        {
+            return Err(MigrationStageError::Integrity);
+        }
+        let store_history = store.durable_history().map_err(stage_error)?;
+        if store_history.lineage() != marker.lineage()
+            || store_history.tail() != marker.cutover().predecessor()
+        {
+            return Err(MigrationStageError::Integrity);
+        }
+        Ok(())
+    }
+
     /// Trial-applies a composed `C` on an attached follower's ready stage at
     /// exactly `P` in an aborted stage transaction, then durably writes the
-    /// prepared marker beside the stage (`ADR-0380` decision 8). The stage is
-    /// unchanged; a marker is not an acknowledgement of `C`.
+    /// prepared marker beside the follower's store (`ADR-0380` decision 8).
+    /// `store` is the live follower store this stage was staged from; it
+    /// must be exactly at `P` and the stage and store must follow the
+    /// marker's lineage. The stage is unchanged; a marker is not an
+    /// acknowledgement of `C`.
     ///
     /// The vote check of `ADR-0387` decision 6(a) and the report lock belong
     /// to the caller that owns them.
     pub fn prepare_follower_cutover(
         &self,
+        store: &RedbFollowerApplier,
         required_projections: &[ProjectionId],
         marker: &OnlineMigrationPreparedMarkerV1,
     ) -> Result<(), MigrationStageError> {
-        if self.ports.is_source_mode() || marker.operation_id() != self.context.operation_id {
-            return Err(MigrationStageError::Integrity);
-        }
+        self.check_follower_at_marker(store, marker)?;
         let composed = marker.cutover();
         let reached = self.apply_cutover_on_stage(
             required_projections,
@@ -194,30 +232,39 @@ impl RedbContractMigrationStage {
         let encoded = marker
             .encode_canonical()
             .map_err(|_| MigrationStageError::Integrity)?;
-        write_file_durably(&prepared_marker_path(self.ports.database_path()), &encoded)
-            .map_err(stage_error)?;
+        write_file_durably(
+            &follower_prepared_marker_path(store.database_path(), self.context.operation_id),
+            &encoded,
+        )
+        .map_err(stage_error)?;
         cutover_edge(CutoverEdge::MarkerDurable);
         Ok(())
     }
 
-    /// Commits `C` from this follower stage's durable prepared marker when
-    /// the primary's held notice names exactly its attempt and `C`
-    /// (`ADR-0380` decision 10). The marker stays until the caller has
-    /// renamed the stage and reopened the successor.
+    /// Commits `C` from the follower's durable prepared marker when the
+    /// primary's held notice names exactly its attempt and `C` (`ADR-0380`
+    /// decision 10). `store` must still be exactly at `P`, as for prepare.
+    /// The marker stays until the caller has renamed the stage, reopened the
+    /// successor and discards it with [`discard_follower_prepared_marker`].
     pub fn commit_prepared_follower_cutover(
         &self,
+        store: &RedbFollowerApplier,
         required_projections: &[ProjectionId],
         notice: &CutoverHeldNoticeV1,
     ) -> Result<ChangelogHistoryPointV3, MigrationStageError> {
         if self.ports.is_source_mode() {
             return Err(MigrationStageError::Integrity);
         }
-        let marker = read_prepared_marker(&prepared_marker_path(self.ports.database_path()))
-            .map_err(stage_error)?
-            .ok_or(MigrationStageError::Integrity)?;
-        if marker.operation_id() != self.context.operation_id || !marker.is_named_by(notice) {
+        let marker = read_prepared_marker(&follower_prepared_marker_path(
+            store.database_path(),
+            self.context.operation_id,
+        ))
+        .map_err(stage_error)?
+        .ok_or(MigrationStageError::Integrity)?;
+        if !marker.is_named_by(notice) {
             return Err(MigrationStageError::Integrity);
         }
+        self.check_follower_at_marker(store, &marker)?;
         let composed = marker.cutover();
         let reached = self.apply_cutover_on_stage(
             required_projections,
@@ -230,6 +277,28 @@ impl RedbContractMigrationStage {
         }
         cutover_edge(CutoverEdge::FollowerCommitted);
         Ok(reached)
+    }
+
+    /// Returns whether this is the source stage at `stage_path` that the
+    /// online receipt staged: its operation, input, artifacts, backup
+    /// manifest (which with the operation derives the receipt's stage
+    /// identity) and source hold and anchor.
+    pub(crate) fn belongs_to_online_receipt(
+        &self,
+        stage_path: &Path,
+        receipt: &riffdb_storage_api::OnlineContractMigrationReceiptV1,
+    ) -> bool {
+        self.ports.is_source_mode()
+            && self.ports.database_path() == stage_path
+            && receipt.stage_identity().is_some()
+            && self.context.operation_id == receipt.operation_id()
+            && self.context.input_hash == receipt.input_hash()
+            && self.context.artifacts == receipt.artifacts()
+            && receipt.backup_manifest() == Some(&self.context.backup_manifest)
+            && self.context.backup_manifest.database_id() == receipt.database_id()
+            && receipt.anchor_v3_point().is_some_and(|anchor| {
+                self.online_anchor == Some((receipt.source_hold_id(), anchor))
+            })
     }
 
     /// Commits a composed `C` on this source stage. Only
@@ -358,22 +427,23 @@ impl RedbContractMigrationStage {
     }
 }
 
-/// The follower's prepared marker `online-prepared-v1` beside its stage.
+/// The follower's prepared marker for `operation_id`, beside its store as
+/// `.{store file}.online-prepared-{operation}-v1`.
+///
+/// It is not a stage file: no stage discard, stale-stage sweep or
+/// publication removes it, because after `C` commits on the stage it is the
+/// follower's record of that commit until the successor has reopened. Only
+/// [`discard_follower_prepared_marker`] removes it.
 #[must_use]
 pub fn follower_prepared_marker_path(
     follower_db_path: &Path,
     operation_id: ContractMigrationOperationId,
 ) -> PathBuf {
-    prepared_marker_path(&super::delta_stage::follower_online_migration_stage_path(
-        follower_db_path,
-        operation_id,
-    ))
-}
-
-pub(super) fn prepared_marker_path(stage_path: &Path) -> PathBuf {
-    let mut name = stage_path.as_os_str().to_os_string();
-    name.push(".online-prepared-v1");
-    PathBuf::from(name)
+    let file_name = follower_db_path.file_name().map_or_else(
+        || "db.redb".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    follower_db_path.with_file_name(format!(".{file_name}.online-prepared-{operation_id}-v1"))
 }
 
 /// Reads and validates the follower's prepared marker for `operation_id`.

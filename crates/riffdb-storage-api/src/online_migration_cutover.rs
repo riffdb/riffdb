@@ -56,8 +56,11 @@ const STAGE_FORMAT_MAGIC: [u8; 8] = *b"RDBOMFV1";
 const STAGE_FORMAT_VERSION: u16 = 1;
 const HELD_CUTOVER_MAGIC: [u8; 8] = *b"RDBOMHV1";
 const HELD_CUTOVER_FORMAT_VERSION: u16 = 1;
-/// Length prefix and trailing checksum of one sidecar intent frame.
-const PROPOSAL_INTENT_FRAME_OVERHEAD: usize = 8;
+/// The frame header of one sidecar intent: its length and a `CRC32C` over
+/// its ordinal and length.
+const PROPOSAL_INTENT_FRAME_HEADER: usize = 8;
+/// Header and trailing payload checksum of one sidecar intent frame.
+const PROPOSAL_INTENT_FRAME_OVERHEAD: usize = PROPOSAL_INTENT_FRAME_HEADER + 4;
 const MAX_STAGE_FORMAT_BYTES: usize = 128;
 const MAX_HELD_CUTOVER_BYTES: usize = 256;
 
@@ -214,7 +217,8 @@ pub struct OnlineMigrationPreparedMarkerV1 {
 }
 
 impl OnlineMigrationPreparedMarkerV1 {
-    /// Builds a marker for `cutover`, which must belong to `lineage`.
+    /// Builds a marker for `cutover`, which must belong to `lineage`, under
+    /// `epoch`, which must be the lineage's own primary epoch.
     pub fn new(
         operation_id: ContractMigrationOperationId,
         lineage: ChangelogLineageV3,
@@ -225,6 +229,7 @@ impl OnlineMigrationPreparedMarkerV1 {
         let binding = cutover.receipt().binding();
         if binding.database_id != lineage.database_id()
             || binding.history_incarnation != lineage.history_incarnation()
+            || epoch != lineage.leadership_epoch()
         {
             return Err(StorageValueError::IdentityMismatch);
         }
@@ -336,9 +341,10 @@ impl ProposalAuditIntentV1 {
         (self.0.request_id(), self.0.phase())
     }
 
-    /// Encodes one sidecar frame: a length, the intent lowered to the current
-    /// service-audit record with its 1-based position as the record's
-    /// sequence, and a `CRC32C` over the position and record.
+    /// Encodes one sidecar frame: a length, a `CRC32C` over the 1-based
+    /// position and the length, the intent lowered to the current
+    /// service-audit record with that position as the record's sequence, and
+    /// a `CRC32C` over the position and record.
     pub fn encode_frame(&self, ordinal: NonZeroU64) -> Result<Vec<u8>, StorageValueError> {
         let sequence =
             AdministrationSequence::new(ordinal.get()).ok_or(StorageValueError::InvalidShape)?;
@@ -352,6 +358,7 @@ impl ProposalAuditIntentV1 {
         let length = u32::try_from(payload.len()).map_err(|_| StorageValueError::LimitExceeded)?;
         let mut frame = Vec::with_capacity(payload.len() + PROPOSAL_INTENT_FRAME_OVERHEAD);
         frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(&frame_header_checksum(ordinal, length).to_be_bytes());
         frame.extend_from_slice(payload);
         frame.extend_from_slice(&frame_checksum(ordinal, payload).to_be_bytes());
         Ok(frame)
@@ -393,7 +400,9 @@ pub struct OnlineMigrationProposalSidecarV1 {
 pub struct DecodedProposalSidecarV1 {
     /// The sidecar through its last whole intent.
     pub sidecar: OnlineMigrationProposalSidecarV1,
-    /// Bytes of the file that hold the header and whole intents.
+    /// Bytes of the file that hold the header and whole intents. After a
+    /// torn tail, the next append MUST first truncate the file to this
+    /// length and sync it, so the new frame never follows torn bytes.
     pub valid_len: usize,
     /// Whether bytes after `valid_len` were a torn, never-synced append.
     pub torn_tail: bool,
@@ -449,7 +458,9 @@ impl OnlineMigrationProposalSidecarV1 {
 
     /// Adds one intent and returns its frame, the exact bytes to append and
     /// sync. A full log or a repeated identity is refused and leaves the
-    /// sidecar unchanged.
+    /// sidecar unchanged. On a sidecar recovered with a torn tail, the file
+    /// is truncated to [`DecodedProposalSidecarV1::valid_len`] before the
+    /// frame is appended.
     pub fn push_intent(
         &mut self,
         intent: ProposalAuditIntentV1,
@@ -517,10 +528,14 @@ impl OnlineMigrationProposalSidecarV1 {
         Ok(decoded.sidecar)
     }
 
-    /// Decodes a sidecar as written by appends. A final frame that is
-    /// incomplete, zero-filled or fails its checksum with nothing after it
-    /// was an append that never synced, so its request was never answered:
-    /// it is reported as torn and dropped. Any other damage is refused.
+    /// Decodes a sidecar as written by appends. Only a final frame cut short
+    /// is a torn append that never synced, so its request was never
+    /// answered: it is reported as torn and dropped, and `valid_len` names
+    /// where it began. A final frame is cut short when its checksummed
+    /// header is intact and its payload runs past the end of the file, or
+    /// when fewer bytes than a frame header remain. A frame header is
+    /// checked, including its length bound, before the length is trusted,
+    /// so damage to a synced frame is refused and never drops an intent.
     pub fn decode_recovering(bytes: &[u8]) -> Result<DecodedProposalSidecarV1, StorageValueError> {
         if bytes.len() > MAX_PROPOSAL_SIDECAR_BYTES {
             return Err(StorageValueError::LimitExceeded);
@@ -550,18 +565,14 @@ impl OnlineMigrationProposalSidecarV1 {
         let mut torn_tail = false;
         while offset < frames.len() {
             let remaining = &frames[offset..];
-            match next_frame(remaining)? {
+            let ordinal = u64::try_from(sidecar.intents.len())
+                .ok()
+                .and_then(|count| count.checked_add(1))
+                .and_then(NonZeroU64::new)
+                .ok_or(StorageValueError::SizeOverflow)?;
+            match next_frame(remaining, ordinal)? {
                 FrameRead::Whole(payload, frame_len) => {
-                    let ordinal = u64::try_from(sidecar.intents.len())
-                        .ok()
-                        .and_then(|count| count.checked_add(1))
-                        .and_then(NonZeroU64::new)
-                        .ok_or(StorageValueError::SizeOverflow)?;
                     if !frame_matches(remaining, ordinal, payload) {
-                        if frame_len == remaining.len() {
-                            torn_tail = true;
-                            break;
-                        }
                         return Err(StorageValueError::IdentityMismatch);
                     }
                     let intent = ProposalAuditIntentV1::decode_payload(ordinal, payload)?;
@@ -590,41 +601,46 @@ enum FrameRead<'a> {
     Torn,
 }
 
-fn next_frame(remaining: &[u8]) -> Result<FrameRead<'_>, StorageValueError> {
-    if remaining.len() < 4 {
+fn next_frame(remaining: &[u8], ordinal: NonZeroU64) -> Result<FrameRead<'_>, StorageValueError> {
+    let Some(header) = remaining
+        .get(..PROPOSAL_INTENT_FRAME_HEADER)
+        .and_then(|header| <[u8; PROPOSAL_INTENT_FRAME_HEADER]>::try_from(header).ok())
+    else {
+        // Too few bytes for any frame header, and so for any synced frame.
         return Ok(FrameRead::Torn);
+    };
+    let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let checksum = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    if checksum != frame_header_checksum(ordinal, length) {
+        return Err(StorageValueError::InvalidShape);
     }
-    let length = usize::try_from(u32::from_be_bytes([
-        remaining[0],
-        remaining[1],
-        remaining[2],
-        remaining[3],
-    ]))
-    .map_err(|_| StorageValueError::LimitExceeded)?;
-    if length == 0 {
-        // Only a zero-filled tail is a torn append; a zero length followed
-        // by anything else is damage.
-        return if remaining.iter().all(|byte| *byte == 0) {
-            Ok(FrameRead::Torn)
-        } else {
-            Err(StorageValueError::InvalidShape)
-        };
+    let length = usize::try_from(length).map_err(|_| StorageValueError::LimitExceeded)?;
+    if length == 0 || length > MAX_PROPOSAL_AUDIT_INTENT_BYTES {
+        return Err(StorageValueError::LimitExceeded);
     }
     let frame_len = length
         .checked_add(PROPOSAL_INTENT_FRAME_OVERHEAD)
         .ok_or(StorageValueError::SizeOverflow)?;
     if frame_len > remaining.len() {
-        // A length that runs past the end of the file is a torn append.
+        // An intact, bounded header whose payload runs past the end of the
+        // file is the final append, cut short before it synced.
         return Ok(FrameRead::Torn);
     }
-    if length > MAX_PROPOSAL_AUDIT_INTENT_BYTES {
-        return Err(StorageValueError::LimitExceeded);
-    }
-    Ok(FrameRead::Whole(&remaining[4..4 + length], frame_len))
+    Ok(FrameRead::Whole(
+        &remaining[PROPOSAL_INTENT_FRAME_HEADER..PROPOSAL_INTENT_FRAME_HEADER + length],
+        frame_len,
+    ))
+}
+
+fn frame_header_checksum(ordinal: NonZeroU64, length: u32) -> u32 {
+    let mut material = [0_u8; 12];
+    material[..8].copy_from_slice(&ordinal.get().to_be_bytes());
+    material[8..].copy_from_slice(&length.to_be_bytes());
+    crc32c(&material)
 }
 
 fn frame_matches(frame: &[u8], ordinal: NonZeroU64, payload: &[u8]) -> bool {
-    let end = 4 + payload.len();
+    let end = PROPOSAL_INTENT_FRAME_HEADER + payload.len();
     frame
         .get(end..end + 4)
         .and_then(|tail| <[u8; 4]>::try_from(tail).ok())
