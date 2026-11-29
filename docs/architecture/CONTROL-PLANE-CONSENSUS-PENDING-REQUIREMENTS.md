@@ -485,15 +485,17 @@ remove the join marker, empty the data directory and join under a new id); no
 marker and no store
 means not a member. While the marker exists, `riffdb restore`, a bootstrap
 into the existing directory and any operation that lowers the applied position
-are refused, except decision 10's truncation. Reconciliation: an own
+are refused, except decision 10's truncation and ADR-0410's rebuild from the
+designee. Reconciliation: an own
 designation not yet cut over resumes promotion through the existing receipts;
 a data lineage below another node's designation starts as a follower and
-re-attaches or truncates by decision 10.
+re-attaches, is rebuilt or truncates by decision 10 and ADR-0410.
 
 ### 4.6 Suffix truncation (decision 10)
 
 *Fork point.* The node's fork point is the end of the longest common prefix of
-its history and the designee's lineage; the primary's hash check (step 2)
+its history and the designee's lineage, computed from points and retained
+inheritance facts (ADR-0410 decision 1); the primary's hash check (step 2)
 bounds it to that prefix or earlier. Automatic truncation applies only when
 every epoch of the suffix was designated under quorum (4.8).
 
@@ -529,11 +531,12 @@ the receipt is idempotent. During (1) to (5) the node serves no reads, sends
 no acknowledgements, and reports its pre-truncation store, which ranks below
 the latest lineage.
 
-*Holds, registrations, backups.* The primary's registration for the node holds
-history from the fork point, so the rebuild can stream. Registrations and holds
-the node held as a former primary go with the suffix; the new primary's
-replicated rows govern. The receipt is history on the primary and so in its
-backups and archives. Backups of the node taken before truncation keep the
+*Holds, registrations, backups.* The primary registers the node at its own
+lineage, with the hold at its anchor, before admitting writes (ADR-0410
+decision 4), and the rebuild bootstraps under that registration. Registrations
+and holds the node held as a former primary are source-only and go with its
+store; only the new primary's own registrations govern. The receipt is
+history on the primary and so in its backups and archives. Backups of the node taken before truncation keep the
 stale lineage and are refused for a member (4.5) and by incarnation checks
 elsewhere.
 
@@ -700,11 +703,11 @@ quorum-acknowledged, since a voter refuses frames below its vote (4.1).
 | U2 | Only promotion and the certificate assume epoch + 1 | WP-980 |
 | U3 | The coordinator can open a new admission generation in process | WP-983 |
 | U4 | A paused virtual machine's clocks advance on the campaign hosts; now availability only (4.9) | WP-985, ADR-0385 N8 |
-| U5 | Replicated registrations survive promotion as usable holds | WP-984 |
-| U6 | A prefix follower resumes across a `Fork` through the inheritance fact | WP-984 |
+| U5 | Replicated registrations survive promotion as usable holds; false, replaced by ADR-0410 decision 4 | WP-984 |
+| U6 | A prefix follower resumes across a `Fork` through the inheritance fact; false except at the anchor's predecessor tail, which ADR-0410 decision 2 crosses with new code; any other prefix is rebuilt (ADR-0410 decision 3) | WP-984 |
 | U7 | The exclusive maintenance owner covers the control store | WP-981 |
 | U8 | Steady-state heartbeats write nothing to the control store | WP-980 |
-| U9 | V3 receipts carry enough to invert a suffix in place | WP-984 |
+| U9 | V3 receipts carry enough to invert a suffix in place; false, the sibling store is selected | WP-984 |
 | U10 | The primary read paths promising current state are enumerable and gateable | WP-983 |
 | U11 | A new leader can drain, including a prepared cutover, before appending its designation, and members apply control entries in log order | WP-980, WP-983 |
 | A1 | No out-of-band rollback of a member's data directory (4.3); detection is follow-up WP-987 | assumption |
