@@ -42142,7 +42142,7 @@ work_packages:
         registry, so it is likely a parallelism flake.
 - id: WP-1001
   name: An empty vector lineage reports VectorStaleness healthy
-  status: planned
+  status: done
   tier: guarantee
   depends_on: []
   objective: After exact acceptance of ADR-0136 Amendment 1, read an absent lineage vector
@@ -42180,6 +42180,35 @@ work_packages:
     interface_safety: Health stays a read-only status; no surface gains a way to seed, skip or override the vector observation, and every invalid observation stays fail-closed.
     scale: One exact keyed read plus at most one first-key probe per health request, independent of entity and partition counts.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-11-29'
+    requirements_satisfied: [VEC-003, VEC-004]
+    evidence: ADR-0136 Amendment 1; implementation commit 2ce8e40b3;
+      crates/riffdb-cli/tests/provisioning_lifecycle.rs
+      fresh_vector_contract_reports_healthy_staleness_and_provisions_role (RED before
+      the fix with database_readiness_unavailable, GREEN after);
+      tests/server_composition/server_composition.rs
+      vector_staleness_reads_an_empty_lineage_healthy_and_every_unproven_observation_unavailable
+      (RED before the fix with an empty lineage reporting VectorStaleness Unavailable,
+      GREEN after; real-store partition-row-without-health, malformed, other-lineage,
+      drifted-threshold and undeclared-field cases each Unavailable, with a restored-row
+      Healthy control).
+    decisions_taken:
+    - The first-key probe is VectorObservationRepository::vector_partition_observation_exists,
+      a provided trait method whose default fails closed (InvariantViolation, so health
+      reports Unavailable). RedbSharedPorts and the server's SharedRedbOperationalPorts
+      override it; RedbOperationalPorts, RedbOwnedSnapshot and the query-executor test
+      double are not health readers and stay outside allowed_paths.
+    - The probe is the existing overlay-aware read_range_to with max_rows 1 over the
+      length-prefixed lineage range of the vector observation table, which excludes the
+      zero-prefixed health row; no count, scan or durable write.
+    - The CLI boundary test adds an unwritten vector entity to a copy of agent-alpha
+      rather than a vector field on Item, because CreateItem must initialize every
+      field it creates.
+    - Acceptance failures limited to the known environment steps (tsc and Node for the
+      zero_downtime_evolution test, check-generated and handbook recipes;
+      check-container-startup).
 - id: WP-1002
   name: Generated saga facades compile and match the saga client runtime in four languages
   status: planned
