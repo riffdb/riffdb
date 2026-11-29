@@ -372,6 +372,36 @@ pub(crate) fn designation_policy() -> Option<DesignationPolicy> {
     }))
 }
 
+/// Refuses, before any control store is opened, created or seeded, a
+/// configuration the control plane cannot govern (ADR-0387 decision 11):
+/// with a control plane, anything but exactly the one database it names;
+/// without one, a database with a control store beside it, whose member
+/// would otherwise admit writes with no lease and no vote fence. A store
+/// whose presence cannot be read is refused as present.
+pub(crate) fn check_startup(
+    databases: &[crate::config::DatabaseConfig],
+) -> Result<(), crate::config::ServerConfigError> {
+    use crate::config::ServerConfigError;
+    if let Some(settings) = SETTINGS.get() {
+        return match databases {
+            [database] if database.alias().as_str() == settings.database => Ok(()),
+            _ => Err(ServerConfigError::ControlPlaneDatabase),
+        };
+    }
+    for database in databases {
+        let path = riffdb_storage_redb::control_store_path(database.database_path());
+        if !matches!(
+            std::fs::symlink_metadata(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Err(ServerConfigError::ControlStoreWithoutControlPlane {
+                alias: database.alias().clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Whether this process hosts a control plane for its database.
 pub(crate) fn configured() -> bool {
     SETTINGS.get().is_some()
@@ -523,6 +553,10 @@ pub(crate) fn freeze_for_designation(
     database_id: riffdb_types::DatabaseId,
 ) -> Result<FrozenReports, DesignationRefusal> {
     verify_designation(evidence, database_id)?;
+    #[cfg(feature = "test-fixtures")]
+    if fixture::second_check_fails() {
+        return Err(DesignationRefusal::NotDesignated);
+    }
     let vote = vote_cell().ok_or(DesignationRefusal::NotDesignated)?;
     freeze_reports(&vote, &GRAPH, evidence.epoch())
 }
@@ -1289,7 +1323,9 @@ pub(crate) mod fixture {
             credential_file: PathBuf::from(var("RIFFDB_TEST_CONTROL_CREDENTIAL")?),
             certificate_chain: PathBuf::from(var("RIFFDB_TEST_CONTROL_CERTIFICATE")?),
             private_key: PathBuf::from(var("RIFFDB_TEST_CONTROL_KEY")?),
-            database: "default".to_owned(),
+            // The alias the plane governs; a test names another to see a
+            // configuration that does not hold it refused.
+            database: var("RIFFDB_TEST_CONTROL_DATABASE").unwrap_or_else(|| "default".to_owned()),
             config: ControlPlaneConfig {
                 lease_duration: Duration::from_millis(1_500),
                 election_timeout_min: Duration::from_millis(750),
@@ -1385,6 +1421,17 @@ pub(crate) mod fixture {
 
     static CUT_REPORTED: AtomicBool = AtomicBool::new(false);
     static PUBLICATION_REPORTED: AtomicBool = AtomicBool::new(false);
+    static SECOND_CHECK_REPORTED: AtomicBool = AtomicBool::new(false);
+
+    /// The test's failure of a designee's second check (ADR-0405 decision
+    /// 3): while the file named by `RIFFDB_TEST_SECOND_CHECK_FAIL` exists,
+    /// the check after the drain refuses as if the vote had moved on.
+    /// Reports `second-check-failed` once per episode.
+    pub(crate) fn second_check_fails() -> bool {
+        let fails = held("RIFFDB_TEST_SECOND_CHECK_FAIL");
+        report_once(&SECOND_CHECK_REPORTED, fails, "second-check-failed");
+        fails
+    }
 
     /// The test's cut of this node's control traffic: while the file named by
     /// `RIFFDB_TEST_CONTROL_CUT` exists, every control RPC this node sends

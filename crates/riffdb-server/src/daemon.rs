@@ -675,7 +675,9 @@ pub fn riffdbd_main() -> ExitCode {
 /// A configured control plane that refuses to start: a configuration that
 /// disagrees with it is a typed configuration error; anything else stops
 /// the maintenance driver.
-fn control_plane_start_error(error: crate::control_plane_host::ControlPlaneStartError) -> DaemonError {
+fn control_plane_start_error(
+    error: crate::control_plane_host::ControlPlaneStartError,
+) -> DaemonError {
     match error {
         crate::control_plane_host::ControlPlaneStartError::Config(config) => {
             DaemonError::Config(config)
@@ -817,6 +819,7 @@ async fn run_server(
     // now exist, while no database or application population has been opened.
     emit_diagnostic(Diagnostic::ProcessBaseline);
     demotion::reconcile_pending_attachment_intents(&mut config).await?;
+    crate::control_plane_host::check_startup(config.databases()).map_err(DaemonError::Config)?;
     if config.mode() == crate::config::ServerMode::Follower
         || config.databases().len() > 1
         || config.uses_named_databases()

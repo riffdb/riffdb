@@ -158,6 +158,8 @@ the replicated policy refuses to start with `RDB-CONFIG-0001`; set them to
 the policy or remove them. `quorum_ack_timeout_ms` stays a node setting
 (default 5000) and bounds each quorum release.
 
+A control plane governs exactly the one database it names: a configuration with any other database, or more than one, refuses start with `RDB-CONFIG-0001` before any control store is created. A database with a control store beside it refuses to start without its control plane; remove the node from the cluster with `riffdb cluster member remove` before deleting the control store.
+
 `retire_follower` commits on the primary and then waits for the configured
 quorum acknowledgement like any other administrative write. If the quorum is
 unreachable, the retirement still commits locally on the primary, the call

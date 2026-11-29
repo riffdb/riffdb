@@ -34,7 +34,11 @@ pub(crate) fn permits(epoch: LeadershipEpochV1) -> bool {
 /// The fence at the physical receipt owner every primary-side receipt
 /// passes. Only the drain of journaled commands is exempt: the coordinator
 /// admitted each against the vote before it became durable in the journal,
-/// so the drain moves no durable frontier. A follower's received frames, an
+/// and its outcome is released only after a release check at the admitted
+/// epoch. The drain does move the history head that frontier reports read,
+/// as ADR-0387 decision 6(a) lets already durable frames drain after a vote
+/// moves: the journal is this node's durable record of them, so a report
+/// that excluded them would understate what it holds. A follower's received frames, an
 /// epoch step, a promotion and a restore anchor are written by their own
 /// owners and never reach this check; the step and the anchors move the
 /// lineage to the designated epoch in their own transaction.

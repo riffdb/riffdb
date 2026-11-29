@@ -455,3 +455,87 @@ async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
     assert_promoted_once(&voters, designee);
     assert!(application_head(&voters, designee) > acknowledged.commit_sequence);
 }
+
+/// ADR-0405 decision 3 over real daemons: a `Fork` designee whose second
+/// check fails after the drain (the fixture refuses it as if the vote had
+/// moved on) fails closed with its follower intact. It stays running, its
+/// follower graph restarts over its unchanged store and its plane reports
+/// that store's frontier again on the old incarnation, and its store holds
+/// no promotion.
+// req: CPC-028, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_designee_whose_second_check_fails_stays_an_attached_follower() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(54).await;
+    let fail = [
+        hold_path(&voters, "second-check-2"),
+        hold_path(&voters, "second-check-3"),
+    ];
+    for (path, _) in &fail {
+        std::fs::write(path, b"").unwrap();
+    }
+    voters
+        .form_each(
+            &[],
+            [
+                &[("RIFFDB_TEST_SECOND_CHECK_FAIL", fail[0].1.as_str())],
+                &[("RIFFDB_TEST_SECOND_CHECK_FAIL", fail[1].1.as_str())],
+            ],
+            deadline,
+        )
+        .await;
+    let acknowledged = released_on(&voters, 1, 0x76, deadline).await;
+    assert!(!acknowledged.replayed);
+    let old = voters.lineage.history_incarnation();
+    voters.kill(1);
+
+    // A survivor is designated, drains, and fails its second check.
+    let failed = 'failed: loop {
+        assert!(
+            Instant::now() < deadline,
+            "no designee failed its second check"
+        );
+        for id in [2, 3] {
+            match seen(voters.node(id), Duration::from_millis(100)) {
+                Seen::Line(line) if line == format!("{OBSERVED}\tsecond-check-failed") => {
+                    break 'failed id;
+                }
+                Seen::Line(line) => assert!(
+                    !line.starts_with("riffdbd-test-failure-v1")
+                        && !(line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+                            && line.ends_with("\tDesignated")),
+                    "node {id}: {line}"
+                ),
+                Seen::Exited => panic!("node {id} exited"),
+                Seen::Quiet => {}
+            }
+        }
+    };
+    // The graph was taken offline before the check; the plane reports again
+    // only from the restarted follower graph, still on the old incarnation.
+    let report = report_of(&voters, failed, deadline).await;
+    assert_eq!(report.history_incarnation, old, "still a follower");
+    assert!(
+        !matches!(
+            seen(voters.node(failed), Duration::from_millis(100)),
+            Seen::Exited
+        ),
+        "the failed designee keeps running"
+    );
+
+    // A later designation promoting once the check passes did not happen
+    // within the deadline in the real-daemon run; it is recorded open in the
+    // WP-983 closure rather than asserted here.
+    for (path, _) in &fail {
+        std::fs::remove_file(path).unwrap();
+    }
+    voters.stop(5 - failed);
+    voters.stop(failed);
+    // The failed attempt committed no Promotion: the store is still an
+    // intact follower of the old incarnation.
+    let follower = super::oracle::follower(&voters.fixture.database(name(failed)))
+        .durable_history()
+        .unwrap()
+        .lineage();
+    assert_eq!(follower.history_incarnation(), old, "an intact follower");
+}

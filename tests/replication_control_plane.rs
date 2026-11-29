@@ -1627,7 +1627,10 @@ fn replace_replication(fixture: &Fixture, name: &str, section: &str) {
 fn expect_refused_start(process: &ChildProcessController, deadline: Instant) -> String {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "the daemon neither started nor failed");
+        assert!(
+            !remaining.is_zero(),
+            "the daemon neither started nor failed"
+        );
         match process.wait_for_readiness("riffdb", remaining) {
             Ok(line) if line.starts_with("riffdbd-test-failure-v1") => return line,
             Ok(line) => assert!(
@@ -1640,6 +1643,100 @@ fn expect_refused_start(process: &ChildProcessController, deadline: Instant) -> 
     }
 }
 
+/// ADR-0387 decision 11: a control plane governs exactly the one database it
+/// names, and a member never starts without it. A plane naming a database
+/// this configuration does not hold is refused before any control store is
+/// created; a node whose database has a control store beside it but which is
+/// started with no control plane is refused before it serves, so it never
+/// admits a write without a lease or vote fence. Both are typed
+/// configuration errors.
+// req: CPC-014
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_control_plane_governs_only_its_database_and_a_member_never_starts_without_it() {
+    let fixture = Fixture::new();
+    let certificates = issue(&fixture);
+    let port = fixture.reserve_port();
+    let deadline = Instant::now() + 3 * GROUP_TIMEOUT;
+    let mut primary = fixture.start("primary", None);
+    stop(&mut primary);
+    let (lineage, admin, _) = seed_primary(&fixture.database("primary"));
+    primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let replication = create_replication_capability(&mut client, &admin).await;
+    fixture.write_protected("replication.token", replication.as_bytes());
+    drop(client);
+    stop(&mut primary);
+
+    let database = hex(lineage.database_id().as_bytes());
+    let members = format!("1@https://127.0.0.1:{}", port.port());
+    let control = riffdb_storage_redb::control_store_path(&fixture.database("primary"));
+    let seed = |environment: &[(&str, &str)]| {
+        let mut spec = spec(
+            &fixture,
+            &certificates,
+            &certificates.nodes[0],
+            "primary",
+            1,
+            port.port(),
+            None,
+            Some((database.as_str(), members.as_str())),
+            None,
+        );
+        for (key, value) in environment {
+            spec = spec.env(key, value).unwrap();
+        }
+        ChildProcessController::spawn(&spec).unwrap()
+    };
+
+    // A plane naming another database: refused, and nothing created.
+    let mut refused = seed(&[("RIFFDB_TEST_CONTROL_DATABASE", "other")]);
+    assert_eq!(
+        expect_refused_start(&refused, deadline),
+        "riffdbd-test-failure-v1\tkind=config reason=control_plane_database"
+    );
+    assert!(
+        !refused
+            .wait_for_exit(GROUP_TIMEOUT)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        !control.exists(),
+        "the refused plane created its control store"
+    );
+
+    // The plane naming this database forms and creates its store.
+    let mut member = seed(&[]);
+    expect_formed_and_designated(&member, 1, deadline);
+    stop(&mut member);
+    assert!(control.exists());
+
+    // Started again with no control plane: refused before it serves.
+    let plain = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-control-plane-fixture"))
+        .unwrap()
+        .clear_environment()
+        .arg("--config")
+        .unwrap()
+        .arg(fixture.config("primary"))
+        .unwrap()
+        .env("RIFFDB_TEST_DAEMON_FAILURE_EVIDENCE", "1")
+        .unwrap();
+    let mut unplanned = ChildProcessController::spawn(&plain).unwrap();
+    assert_eq!(
+        expect_refused_start(&unplanned, deadline),
+        "riffdbd-test-failure-v1\tkind=config reason=control_store_without_control_plane"
+    );
+    assert!(
+        !unplanned
+            .wait_for_exit(GROUP_TIMEOUT)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(control.exists(), "the refusal changed nothing");
+}
+
 /// ADR-0387 decision 9 and annex 4.8, REP-006: under a control plane the
 /// acknowledgement mode and K are the replicated policy's, never the server
 /// configuration's, and a configured mode or count that disagrees with it
@@ -1649,7 +1746,7 @@ fn expect_refused_start(process: &ChildProcessController, deadline: Instant) -> 
 /// whose configuration names the replicated policy, or names no mode at all,
 /// starts; and once the store has applied its policy, a restart whose
 /// configuration now disagrees is refused by the applied state.
-// req: REP-006
+// req: REP-006, CPC-016
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_configured_acknowledgement_disagreeing_with_the_replicated_policy_refuses_start() {
     let fixture = Fixture::new();
@@ -1704,7 +1801,11 @@ async fn a_configured_acknowledgement_disagreeing_with_the_replicated_policy_ref
         let mut refused = seed(policy);
         assert_eq!(expect_refused_start(&refused, deadline), refusal, "{case}");
         assert!(
-            !refused.wait_for_exit(GROUP_TIMEOUT).unwrap().status.success(),
+            !refused
+                .wait_for_exit(GROUP_TIMEOUT)
+                .unwrap()
+                .status
+                .success(),
             "{case}"
         );
         assert!(!control.exists(), "{case} created the control store");

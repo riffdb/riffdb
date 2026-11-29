@@ -427,7 +427,10 @@ pub(super) async fn unreleased_on(voters: &Voters, id: u64, probe: u8, deadline:
             ),
             "unexpected probe failure on node {id}: {error:?}"
         );
-        assert!(Instant::now() < deadline, "node {id} never admitted probe {probe:02x}");
+        assert!(
+            Instant::now() < deadline,
+            "node {id} never admitted probe {probe:02x}"
+        );
     }
 }
 
@@ -758,7 +761,7 @@ async fn three_live_voters_keep_a_writing_primary_leased() {
         voters.application.clone(),
         riffdb_client_rust::AttemptBudget::new(1).unwrap(),
     );
-    // Four of the default three-second lease durations.
+    // Eight of the fixture's 1.5-second lease durations.
     let span = Duration::from_secs(12);
     let started = Instant::now();
     let mut released = 0_u32;

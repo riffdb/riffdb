@@ -7,7 +7,7 @@
 //! the applied control state before drain and again, under the report lock,
 //! before `Selected`, and then runs the operator path's cutover.
 use super::*;
-use crate::promotion_admission::DesignatedPromotion;
+use crate::promotion_admission::{DesignatedPromotion, PromotionController};
 use riffdb_storage_api::{
     AuditPrincipalV1, DesignationFenceEvidenceV1, ReplicationPromotionRequestV1 as Request,
 };
@@ -86,8 +86,34 @@ pub(super) async fn run(
             if let (Ok(true) | Err(_), Some(frozen)) = (&uncertain, frozen) {
                 frozen.keep();
             }
+            let uncertain = match uncertain {
+                Ok(uncertain) => uncertain,
+                Err(error) => {
+                    let _ = completion.send(false);
+                    return Err(error);
+                }
+            };
+            // ADR-0405 decision 3: a check that fails before CutoverPending
+            // fails closed with the follower intact. The attempt is closed
+            // FailedClosed above; a follower already taken offline restarts
+            // over its unchanged store, attached and reporting again, before
+            // the term is given up, so a later designation can choose it.
+            if !uncertain
+                && generation.follower.is_none()
+                && let Err(error) = restore_follower(
+                    config,
+                    database,
+                    generation,
+                    routes,
+                    hosted_mcp,
+                    hosted_http,
+                )
+                .await
+            {
+                let _ = completion.send(false);
+                return Err(error);
+            }
             let _ = completion.send(false);
-            uncertain?;
             if generation.follower.is_some() {
                 Ok(false)
             } else {
@@ -95,6 +121,71 @@ pub(super) async fn run(
             }
         }
     }
+}
+
+/// Restarts this database's follower graph over its store after an attempt
+/// failed closed once it was taken offline, as a demotion starts one, and
+/// rebinds every ingress to it. Any failure is the caller's to fail closed.
+async fn restore_follower(
+    config: &ServerConfig,
+    database: &DatabaseConfig,
+    generation: &mut MultiDatabaseGraph,
+    routes: &GrpcDatabaseRoutes,
+    hosted_mcp: &Option<HostedMcp>,
+    hosted_http: &Option<HostedHttp>,
+) -> Result<(), DaemonError> {
+    let prepared = GenerationInputs::load(config).map_err(|_| DaemonError::MaintenanceDriver)?;
+    let maintenance = generation
+        .maintenance
+        .as_ref()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .clone();
+    let (promotion, promotion_receiver) = PromotionController::channel();
+    let (initializing, activator, issuer) = RiffDbService::begin_initialization();
+    let routing = RuntimeRoutingState::new();
+    let lifecycle = Arc::new(ProductionLifecycleRoute::new_with_maintenance(
+        initializing,
+        issuer,
+        routing.clone(),
+        generation.maintenance_lifecycle.clone(),
+    ));
+    let started = follower::start_online(
+        config,
+        database,
+        prepared.startup_inputs,
+        prepared.digest_keys,
+        &prepared.clocks,
+        activator,
+        lifecycle.clone(),
+        promotion.clone(),
+        maintenance.storage(),
+    )
+    .await
+    .map_err(|_| DaemonError::MaintenanceDriver)?;
+    generation.follower = Some(started);
+    generation._promotion = Some(promotion);
+    generation.promotion_receiver = Some(promotion_receiver);
+    generation.lifecycle = lifecycle;
+    generation.routing = routing;
+    let alias = generation.alias.clone();
+    if let Some(hosted) = hosted_mcp
+        && let Some(dependencies) = generation.hosted_mcp_dependencies()
+    {
+        hosted
+            .replace(&alias, dependencies)
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+    }
+    if let Some(hosted) = hosted_http
+        && let Some(dependencies) = generation.hosted_http_dependencies()
+    {
+        hosted
+            .replace(&alias, dependencies)
+            .map_err(|_| DaemonError::MaintenanceDriver)?;
+    }
+    routes
+        .replace(&alias, generation.grpc_route())
+        .map_err(|_| DaemonError::MaintenanceDriver)?;
+    Ok(())
 }
 
 struct Admitted {

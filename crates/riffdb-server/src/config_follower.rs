@@ -160,9 +160,12 @@ impl ReplicationQuorumConfig {
         }
         !match (self.commit_acknowledgement, policy.mode) {
             (CommitAcknowledgementMode::Local, Mode::Local) => true,
-            (CommitAcknowledgementMode::Quorum { required_followers, .. }, Mode::Quorum) => {
-                required_followers.get() == policy.acknowledgement_count
-            }
+            (
+                CommitAcknowledgementMode::Quorum {
+                    required_followers, ..
+                },
+                Mode::Quorum,
+            ) => required_followers.get() == policy.acknowledgement_count,
             _ => false,
         }
     }

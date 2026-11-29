@@ -479,8 +479,7 @@ mod tests {
             let observation =
                 crate::native_source_fresh::StartupOriginReadV1::from_engine(&store.shared, &lease)
                     .unwrap();
-            crate::native_source_fresh::validate_bounded_cold_origin(&observation, &lease)
-                .map(drop)
+            crate::native_source_fresh::validate_bounded_cold_origin(&observation, &lease).map(drop)
         };
         // The genuine fresh store validates.
         cold(&store).unwrap();

@@ -1182,7 +1182,10 @@ impl ProductionApplicationService {
     /// without a control plane the configured ones; with one, the policy of
     /// this node's applied designation at the admitted epoch. `None` when
     /// that policy cannot be read, so the release fails closed.
-    fn release_mode(&self, admission: Admission) -> Option<crate::config::CommitAcknowledgementMode> {
+    fn release_mode(
+        &self,
+        admission: Admission,
+    ) -> Option<crate::config::CommitAcknowledgementMode> {
         use riffdb_storage_api::control_store::ControlAcknowledgementModeV1 as Mode;
         let Some(policy) = &self.designation_policy else {
             return Some(self.commit_acknowledgement);
@@ -2166,8 +2169,16 @@ impl ContextualSubscriptionApplication for ProductionApplicationService {
         context: RequestContext,
         selection: EventConsumerSelection,
     ) -> ServiceFuture<'_, Option<EventConsumerPublicStatus>> {
-        self.service
-            .get_contextual_subscription_status(context, selection)
+        // A consumer's durable cursor and its absence are committed state,
+        // released as `get_event_stream_consumer_status` releases them.
+        let Some(admission) = self.control_admit() else {
+            return unavailable();
+        };
+        self.released_read(
+            admission,
+            self.service
+                .get_contextual_subscription_status(context, selection),
+        )
     }
 
     fn execute_contextual_reaction(
@@ -2236,7 +2247,11 @@ impl AdministrationApplication for ProductionApplicationService {
         context: RequestContext,
         request: riffdb_service::FenceReplicationPrimaryRequest,
     ) -> ServiceFuture<'_, riffdb_service::FenceReplicationPrimaryResult> {
-        // Direct authenticated primary fencing stays available regardless of lease state (ADR-0358).
+        // Fencing is not gated on control admission or a lease: it only
+        // closes this source's admission, never widens it (ADR-0358). It is
+        // not exempt from the vote: its receipt passes the store's vote fence,
+        // which refuses it once this node's vote maps above its epoch, and
+        // the result is not quorum-released.
         self.service.fence_replication_primary(context, request)
     }
 
@@ -2284,7 +2299,8 @@ impl AdministrationApplication for ProductionApplicationService {
                 None => return unavailable(),
                 Some(crate::config::CommitAcknowledgementMode::Local) => (false, true),
                 Some(crate::config::CommitAcknowledgementMode::Quorum {
-                    required_followers, ..
+                    required_followers,
+                    ..
                 }) => {
                     let Ok(progress) = self
                         .storage
@@ -3908,7 +3924,7 @@ mod tests {
     /// released before a voter acknowledges. A request whose epoch has no
     /// designation of this node, or whose policy cannot be read, is never
     /// released.
-    // req: REP-006
+    // req: REP-006, CPC-016
     #[tokio::test]
     async fn a_release_counts_by_the_designations_policy_not_the_configuration() {
         use std::num::NonZeroU32;
@@ -4008,10 +4024,13 @@ mod tests {
         };
 
         // Configured local, replicated quorum of one: no voter holds it yet.
-        let refused = service(crate::config::CommitAcknowledgementMode::Local, Some(quorum(1)))
-            .wait_for_commit_quorum(admitted, commit)
-            .await
-            .expect_err("the replicated quorum of one governs, not the configured local");
+        let refused = service(
+            crate::config::CommitAcknowledgementMode::Local,
+            Some(quorum(1)),
+        )
+        .wait_for_commit_quorum(admitted, commit)
+        .await
+        .expect_err("the replicated quorum of one governs, not the configured local");
         assert_eq!(refused.kind(), PublicErrorKind::OutcomeUnknown);
 
         // Configured K = 1, replicated K = 2: one holder is not enough.
@@ -4048,10 +4067,13 @@ mod tests {
             .wait_for_commit_quorum(admitted, commit)
             .await
             .expect("two voters and the primary hold it");
-        service(crate::config::CommitAcknowledgementMode::Local, Some(quorum(1)))
-            .wait_for_commit_quorum(admitted, commit)
-            .await
-            .expect("the replicated quorum of one is met");
+        service(
+            crate::config::CommitAcknowledgementMode::Local,
+            Some(quorum(1)),
+        )
+        .wait_for_commit_quorum(admitted, commit)
+        .await
+        .expect("the replicated quorum of one is met");
         drop(writer);
     }
 

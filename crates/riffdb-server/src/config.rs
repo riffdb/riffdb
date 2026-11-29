@@ -2182,6 +2182,15 @@ pub(crate) enum ServerConfigError {
     /// control plane's replicated policy, which governs release (ADR-0387
     /// annex 4.8).
     ControlPlanePolicyDisagrees,
+    /// A control plane governs exactly one database, the one it names; this
+    /// configuration has another, or more than one (ADR-0387 decision 11).
+    ControlPlaneDatabase,
+    /// A control store is beside this database but no control plane is
+    /// configured: a member started without its plane would admit writes
+    /// with no lease and no vote fence (ADR-0387 decision 11, annex 4.5).
+    ControlStoreWithoutControlPlane {
+        alias: DatabaseAlias,
+    },
 }
 
 impl ServerConfigError {
@@ -2194,6 +2203,10 @@ impl ServerConfigError {
             Self::RoleStateOfAnotherStore { .. } => Some("role_state_of_another_store"),
             Self::RoleStateWithoutStore { .. } => Some("role_state_without_store"),
             Self::ControlPlanePolicyDisagrees => Some("control_plane_policy_disagrees"),
+            Self::ControlPlaneDatabase => Some("control_plane_database"),
+            Self::ControlStoreWithoutControlPlane { .. } => {
+                Some("control_store_without_control_plane")
+            }
             _ => None,
         }
     }
@@ -2272,6 +2285,15 @@ impl fmt::Display for ServerConfigError {
             }
             Self::ControlPlanePolicyDisagrees => {
                 "`commit_acknowledgement` and `quorum_ack_followers` in [server.replication] disagree with the control plane's replicated policy; set them to it, remove them, or change the policy with `riffdb cluster policy`"
+            }
+            Self::ControlPlaneDatabase => {
+                "a control plane governs exactly one database, the one it names; configure that database alone"
+            }
+            Self::ControlStoreWithoutControlPlane { alias } => {
+                return write!(
+                    formatter,
+                    "a control store is beside database '{alias}' but no control plane is configured; configure the node's control plane, or remove it from the cluster with `riffdb cluster member remove` before deleting the control store"
+                );
             }
         })
     }
