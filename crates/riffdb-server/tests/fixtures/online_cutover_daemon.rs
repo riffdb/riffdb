@@ -71,7 +71,8 @@ fn main() -> std::process::ExitCode {
                     if hold_slow_permit_once
                         && !slow_permit_taken.swap(true, Ordering::AcqRel)
                         && let Some(gate) = gate
-                        && let CutoverPermitAttempt::Immediate(guard) = gate.try_acquire()
+                        && let CutoverPermitAttempt::Immediate(guard) =
+                            gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write)
                     {
                         *held_guard.lock().expect("held guard lock") = Some(guard);
                         write_marker(&dir, "reached.SlowPermitAcquired");

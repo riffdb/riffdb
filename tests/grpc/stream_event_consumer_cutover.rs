@@ -233,7 +233,11 @@ impl GrpcLifecycleRoute for SwappableEventRoute {
 
     fn finish_deployment(&self, _completion: GrpcDeploymentCompletion) {}
 
-    fn try_acquire_cutover_permit(&self) -> Option<CutoverPermitAttempt> {
+    fn try_acquire_cutover_permit(
+        &self,
+        class: riffdb_types::CutoverHoldClassV1,
+    ) -> Option<CutoverPermitAttempt> {
+        let _ = class;
         Some(self.gate.try_acquire())
     }
 }

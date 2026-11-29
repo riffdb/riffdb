@@ -486,7 +486,9 @@ async fn cutover_hold_gate_enforces_fifo_order_waiter_cap_and_timeout_ceiling() 
     ));
 
     // 1. Open fast-path permit + non-sleeping `wait_for_in_flight_drain()` wakeup.
-    let CutoverPermitAttempt::Immediate(in_flight_guard) = gate.try_acquire() else {
+    let CutoverPermitAttempt::Immediate(in_flight_guard) =
+        gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write)
+    else {
         panic!("open gate must grant Immediate permit");
     };
     assert_eq!(gate.in_flight_count(), 1);
@@ -515,7 +517,9 @@ async fn cutover_hold_gate_enforces_fifo_order_waiter_cap_and_timeout_ceiling() 
     let wake_order = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut handles = Vec::new();
     for idx in 1_u32..=3 {
-        let CutoverPermitAttempt::Parked(fut) = gate.try_acquire() else {
+        let CutoverPermitAttempt::Parked(fut) =
+            gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write)
+        else {
             panic!("holding gate must park waiter {idx}");
         };
         let order = Arc::clone(&wake_order);
@@ -527,7 +531,7 @@ async fn cutover_hold_gate_enforces_fifo_order_waiter_cap_and_timeout_ceiling() 
     }
     assert_eq!(gate.parked_waiter_count(), 3);
 
-    match gate.try_acquire() {
+    match gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write) {
         CutoverPermitAttempt::Rejected(err) => {
             assert_eq!(err.kind(), PublicErrorKind::StorageUnavailable);
             assert_eq!(
@@ -551,7 +555,9 @@ async fn cutover_hold_gate_enforces_fifo_order_waiter_cap_and_timeout_ceiling() 
 
     // 3. Verify `max_hold_duration` (`3,000ms`) ceiling fails parked callers with retryable StorageUnavailable.
     gate.begin_hold();
-    let CutoverPermitAttempt::Parked(timeout_fut) = gate.try_acquire() else {
+    let CutoverPermitAttempt::Parked(timeout_fut) =
+        gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write)
+    else {
         panic!("holding gate must park waiter");
     };
     let waiter_task = tokio::spawn(timeout_fut);

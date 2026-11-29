@@ -25,7 +25,8 @@ use riffdb_service::{
 };
 use riffdb_storage_api::{CUTOVER_HOLD_MAX_DURATION_MS, CUTOVER_HOLD_MAX_WAITERS};
 use riffdb_types::{
-    OfflineMaintenanceInputHash, OfflineMaintenanceOperationId, ServiceOperationV1,
+    CutoverHoldClassV1, OfflineMaintenanceInputHash, OfflineMaintenanceOperationId,
+    ServiceOperationV1,
 };
 use tokio::sync::{Notify, oneshot};
 
@@ -47,14 +48,69 @@ impl CredentialAuthenticator for InitializingRejectAuthenticator {
     }
 }
 
+/// What an open cutover hold admits (`ADR-0380` decisions 3, 10 and 17).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GateMode {
+    /// No hold: every class proceeds.
+    Open,
+    /// A proposal is open on a live predecessor: writes park, reads and
+    /// controls pass.
+    Proposal,
+    /// The local swap: reads close too, and every class parks.
+    Swap,
+}
+
+type WaiterSender = oneshot::Sender<Result<CutoverInFlightGuard, PublicError>>;
+
 struct GateState {
-    holding: bool,
-    in_flight: usize,
+    mode: GateMode,
+    /// Parked callers are being let through at the release pace.
+    releasing: bool,
+    in_flight_writes: usize,
+    in_flight_reads: usize,
     next_waiter_id: u64,
-    waiters: VecDeque<(
-        u64,
-        oneshot::Sender<Result<CutoverInFlightGuard, PublicError>>,
-    )>,
+    waiters: VecDeque<(u64, WaiterSender)>,
+}
+
+impl GateState {
+    const fn in_flight(&self) -> usize {
+        self.in_flight_writes.saturating_add(self.in_flight_reads)
+    }
+
+    /// Whether the callers the current mode drains have all finished.
+    const fn drained(&self) -> bool {
+        match self.mode {
+            GateMode::Open | GateMode::Proposal => self.in_flight_writes == 0,
+            GateMode::Swap => self.in_flight() == 0,
+        }
+    }
+
+    /// Whether a caller of `class` must queue behind the parked callers.
+    const fn parks(&self, class: CutoverHoldClassV1) -> bool {
+        match (self.mode, class) {
+            (GateMode::Swap, _) | (GateMode::Proposal, CutoverHoldClassV1::Write) => true,
+            // FIFO: while parked callers are released at the pace, a new
+            // writer queues behind them.
+            (GateMode::Open, CutoverHoldClassV1::Write) => self.releasing,
+            (GateMode::Open | GateMode::Proposal, _) => false,
+        }
+    }
+}
+
+/// Which counter an admitted permit holds.
+#[derive(Clone, Copy)]
+enum PermitKind {
+    Write,
+    Read,
+}
+
+impl PermitKind {
+    const fn of(class: CutoverHoldClassV1) -> Self {
+        match class {
+            CutoverHoldClassV1::Write => Self::Write,
+            CutoverHoldClassV1::Read | CutoverHoldClassV1::Control => Self::Read,
+        }
+    }
 }
 
 struct ParkedWaiterCleanupGuard {
@@ -83,14 +139,27 @@ impl Drop for ParkedWaiterCleanupGuard {
     }
 }
 
-/// Bounded FIFO hold gate that parks incoming requests during `CuttingOver`
-/// (`<= 4,096` waiters, `<= 3s` hold ceiling before retryable `StorageUnavailable`)
-/// and drains pre-hold in-flight requests without sleeps or mutexes across `.await`.
+/// At most this many released callers are in flight at once while parked
+/// callers drain after a hold: half the coordinator's 512-entry workload
+/// queue, so the release never meets the queue bound or the admission shed
+/// as one burst (`ADR-0380` decision 3).
+pub const CUTOVER_RELEASE_WINDOW: usize = 256;
+
+/// Bounded FIFO hold gate for online contract cutover (`ADR-0352` decision
+/// 1.4, `ADR-0380` decisions 3 and 10).
+///
+/// While a proposal is open, write-class callers park (`<= 4,096` waiters,
+/// the hold ceiling before retryable `StorageUnavailable`) and reads and
+/// controls pass; during the swap every class parks. Release is paced: at
+/// most [`CUTOVER_RELEASE_WINDOW`] callers are in flight while parked callers
+/// remain, and each one that finishes lets the next through. No sleep is used
+/// and no mutex is held across `.await`.
 pub struct CutoverHoldGate {
     state: Mutex<GateState>,
     drain_notify: Notify,
     max_waiters: usize,
     max_hold_duration: Duration,
+    release_window: usize,
 }
 
 impl Default for CutoverHoldGate {
@@ -104,8 +173,10 @@ impl fmt::Debug for CutoverHoldGate {
         let state = self.lock_state();
         formatter
             .debug_struct("CutoverHoldGate")
-            .field("holding", &state.holding)
-            .field("in_flight", &state.in_flight)
+            .field("mode", &state.mode)
+            .field("releasing", &state.releasing)
+            .field("in_flight_writes", &state.in_flight_writes)
+            .field("in_flight_reads", &state.in_flight_reads)
             .field("waiters", &state.waiters.len())
             .finish_non_exhaustive()
     }
@@ -124,24 +195,49 @@ impl CutoverHoldGate {
     /// Constructs a `CutoverHoldGate` with explicit waiter and timeout ceilings.
     #[must_use]
     pub fn with_bounds(max_waiters: usize, max_hold_duration: Duration) -> Self {
+        Self::with_release_window(max_waiters, max_hold_duration, CUTOVER_RELEASE_WINDOW)
+    }
+
+    /// Constructs a `CutoverHoldGate` with an explicit release window.
+    #[must_use]
+    pub fn with_release_window(
+        max_waiters: usize,
+        max_hold_duration: Duration,
+        release_window: usize,
+    ) -> Self {
         Self {
             state: Mutex::new(GateState {
-                holding: false,
-                in_flight: 0,
+                mode: GateMode::Open,
+                releasing: false,
+                in_flight_writes: 0,
+                in_flight_reads: 0,
                 next_waiter_id: 1,
                 waiters: VecDeque::new(),
             }),
             drain_notify: Notify::new(),
             max_waiters: max_waiters.max(1),
             max_hold_duration,
+            release_window: release_window.max(1),
         }
     }
 
-    /// Enters `Holding` mode so subsequent arrivals park in FIFO order.
+    /// Closes the gate for the swap: every class parks, and
+    /// [`Self::wait_for_in_flight_drain`] waits for reads too.
     pub fn begin_hold(&self) {
+        self.enter(GateMode::Swap);
+    }
+
+    /// Opens a proposal (`ADR-0380` decision 3): writes park, reads and
+    /// controls pass, and [`Self::wait_for_in_flight_drain`] waits for the
+    /// writes admitted before it.
+    pub fn begin_proposal(&self) {
+        self.enter(GateMode::Proposal);
+    }
+
+    fn enter(&self, mode: GateMode) {
         let mut state = self.lock_state();
-        state.holding = true;
-        if state.in_flight == 0 {
+        state.mode = mode;
+        if state.drained() {
             self.drain_notify.notify_waiters();
         }
     }
@@ -149,7 +245,13 @@ impl CutoverHoldGate {
     /// Returns whether the gate is currently holding incoming callers.
     #[must_use]
     pub fn is_holding(&self) -> bool {
-        self.lock_state().holding
+        self.lock_state().mode != GateMode::Open
+    }
+
+    /// Returns whether a proposal is open and reads still pass.
+    #[must_use]
+    pub fn is_proposing(&self) -> bool {
+        self.lock_state().mode == GateMode::Proposal
     }
 
     /// Returns the number of currently parked callers.
@@ -161,16 +263,17 @@ impl CutoverHoldGate {
     /// Returns the number of currently admitted in-flight requests.
     #[must_use]
     pub fn in_flight_count(&self) -> usize {
-        self.lock_state().in_flight
+        self.lock_state().in_flight()
     }
 
-    /// Waits until all pre-hold in-flight requests have completed (`in_flight == 0`).
+    /// Waits until the callers the current mode drains have completed: the
+    /// writes under a proposal, every caller under the swap.
     pub async fn wait_for_in_flight_drain(&self) {
         loop {
             let notified = self.drain_notify.notified();
             {
                 let state = self.lock_state();
-                if state.in_flight == 0 {
+                if state.drained() {
                     return;
                 }
             }
@@ -178,34 +281,63 @@ impl CutoverHoldGate {
         }
     }
 
-    /// Releases `Holding` mode and wakes all parked callers in exact FIFO order.
+    /// Ends the hold and lets the parked callers through in FIFO order at
+    /// the release pace; each proceeds on whatever route is installed then
+    /// (the predecessor after a withdrawal, the successor after activation).
     pub fn release_hold(self: &Arc<Self>) {
-        let pending = {
+        let released = {
             let mut state = self.lock_state();
-            state.holding = false;
-            std::mem::take(&mut state.waiters)
+            state.mode = GateMode::Open;
+            state.releasing = true;
+            self.take_within_window(&mut state)
         };
-        for (_, tx) in pending {
+        Self::hand_over(released);
+    }
+
+    /// Admits parked callers while the window has room, under the lock, and
+    /// ends the release once none is left. The permits are handed over
+    /// outside the lock, because a caller that gave up returns its permit,
+    /// whose drop takes the lock again.
+    fn take_within_window(
+        self: &Arc<Self>,
+        state: &mut GateState,
+    ) -> Vec<(WaiterSender, CutoverInFlightGuard)> {
+        let mut released = Vec::new();
+        if !state.releasing || state.mode != GateMode::Open {
+            return released;
+        }
+        while state.in_flight() < self.release_window {
+            let Some((_, tx)) = state.waiters.pop_front() else {
+                break;
+            };
             if tx.is_closed() {
                 continue;
             }
-            let guard = {
-                let mut state = self.lock_state();
-                state.in_flight = state.in_flight.saturating_add(1);
-                let drop_gate = Arc::clone(self);
-                CutoverInFlightGuard::new(move || {
-                    drop_gate.decrement_in_flight();
-                })
-            };
+            // A released caller holds a write permit: the window paces what
+            // reaches the coordinator.
+            let guard = self.admit_locked(state, PermitKind::Write);
+            released.push((tx, guard));
+        }
+        if state.waiters.is_empty() {
+            state.releasing = false;
+        }
+        released
+    }
+
+    fn hand_over(released: Vec<(WaiterSender, CutoverInFlightGuard)>) {
+        for (tx, guard) in released {
+            // A caller that left after the check drops the permit here,
+            // which lets the next parked caller through.
             let _ = tx.send(Ok(guard));
         }
     }
 
-    /// Releases `Holding` mode and fails all parked callers with `error`.
+    /// Releases the hold and fails all parked callers with `error`.
     pub fn fail_hold(&self, error: PublicError) {
         let pending = {
             let mut state = self.lock_state();
-            state.holding = false;
+            state.mode = GateMode::Open;
+            state.releasing = false;
             std::mem::take(&mut state.waiters)
         };
         for (_, tx) in pending {
@@ -213,17 +345,15 @@ impl CutoverHoldGate {
         }
     }
 
-    /// Attempts to acquire an in-flight cutover permit without holding any
-    /// synchronous mutex across `.await`.
-    pub fn try_acquire(self: &Arc<Self>) -> CutoverPermitAttempt {
+    /// Attempts to acquire an in-flight cutover permit for a caller of
+    /// `class` without holding any synchronous mutex across `.await`.
+    pub fn try_acquire(self: &Arc<Self>, class: CutoverHoldClassV1) -> CutoverPermitAttempt {
         let (waiter_id, rx) = {
             let mut state = self.lock_state();
-            if !state.holding {
-                state.in_flight = state.in_flight.saturating_add(1);
-                let gate = Arc::clone(self);
-                return CutoverPermitAttempt::Immediate(CutoverInFlightGuard::new(move || {
-                    gate.decrement_in_flight();
-                }));
+            if !state.parks(class) {
+                return CutoverPermitAttempt::Immediate(
+                    self.admit_locked(&mut state, PermitKind::of(class)),
+                );
             }
             if state.waiters.len() >= self.max_waiters {
                 return CutoverPermitAttempt::Rejected(PublicError::storage_unavailable());
@@ -252,18 +382,47 @@ impl CutoverHoldGate {
         }))
     }
 
-    fn decrement_in_flight(&self) {
-        let mut state = self.lock_state();
-        state.in_flight = state.in_flight.saturating_sub(1);
-        if state.holding && state.in_flight == 0 {
-            self.drain_notify.notify_waiters();
+    fn admit_locked(
+        self: &Arc<Self>,
+        state: &mut GateState,
+        kind: PermitKind,
+    ) -> CutoverInFlightGuard {
+        match kind {
+            PermitKind::Write => {
+                state.in_flight_writes = state.in_flight_writes.saturating_add(1);
+            }
+            PermitKind::Read => state.in_flight_reads = state.in_flight_reads.saturating_add(1),
         }
+        let gate = Arc::clone(self);
+        CutoverInFlightGuard::new(move || gate.finish(kind))
     }
 
-    fn remove_waiter(&self, waiter_id: u64) {
+    fn finish(self: &Arc<Self>, kind: PermitKind) {
+        let released = {
+            let mut state = self.lock_state();
+            match kind {
+                PermitKind::Write => {
+                    state.in_flight_writes = state.in_flight_writes.saturating_sub(1);
+                }
+                PermitKind::Read => {
+                    state.in_flight_reads = state.in_flight_reads.saturating_sub(1);
+                }
+            }
+            if state.mode != GateMode::Open && state.drained() {
+                self.drain_notify.notify_waiters();
+            }
+            self.take_within_window(&mut state)
+        };
+        Self::hand_over(released);
+    }
+
+    fn remove_waiter(self: &Arc<Self>, waiter_id: u64) {
         let mut state = self.lock_state();
         if let Some(pos) = state.waiters.iter().position(|(id, _)| *id == waiter_id) {
             state.waiters.remove(pos);
+        }
+        if state.waiters.is_empty() {
+            state.releasing = false;
         }
     }
 
@@ -436,8 +595,11 @@ impl CredentialAuthenticator for CutoverHoldRoute {
 }
 
 impl GrpcLifecycleRoute for CutoverHoldRoute {
-    fn try_acquire_cutover_permit(&self) -> Option<CutoverPermitAttempt> {
-        Some(self.gate.try_acquire())
+    fn try_acquire_cutover_permit(
+        &self,
+        class: CutoverHoldClassV1,
+    ) -> Option<CutoverPermitAttempt> {
+        Some(self.gate.try_acquire(class))
     }
 
     fn admit_follower_promotion(&self) -> Option<Arc<dyn FollowerPromotionApplication>> {

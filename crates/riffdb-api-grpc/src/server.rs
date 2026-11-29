@@ -37,8 +37,9 @@ use riffdb_service::{
     ServiceTelemetry, ServiceTelemetryEvent, WriteServiceStage,
 };
 use riffdb_types::{
-    Audience, ContractLineage, ContractVersion, DatabaseAlias, MAX_DATABASES_PER_PROCESS,
-    OfflineMaintenanceInputHash, OfflineMaintenanceOperationId, RequestId, ServiceOperationV1,
+    Audience, ContractLineage, ContractVersion, CutoverHoldClassV1, DatabaseAlias,
+    MAX_DATABASES_PER_PROCESS, OfflineMaintenanceInputHash, OfflineMaintenanceOperationId,
+    RequestId, ServiceOperationV1,
 };
 use tonic::codegen::tokio_stream::Stream;
 use tonic::metadata::MetadataMap;
@@ -233,10 +234,15 @@ pub trait GrpcLifecycleRoute: Send + Sync {
         None
     }
 
-    /// Acquires a bounded cutover-hold permit (`ADR-0352` Decision 1.4, `MIG-022`),
-    /// returning `Immediate` in steady state or `Parked` (`<= 4,096` FIFO waiters,
-    /// `<= 3s` ceiling) while the target database is inside `CuttingOver`.
-    fn try_acquire_cutover_permit(&self) -> Option<CutoverPermitAttempt> {
+    /// Acquires a bounded cutover-hold permit for a caller of `class`
+    /// (`ADR-0352` Decision 1.4, `ADR-0380` decision 3), returning `Immediate`
+    /// in steady state, for a read or control while a proposal is open, or
+    /// `Parked` (`<= 4,096` FIFO waiters, `<= 3s` ceiling) otherwise.
+    fn try_acquire_cutover_permit(
+        &self,
+        class: CutoverHoldClassV1,
+    ) -> Option<CutoverPermitAttempt> {
+        let _ = class;
         None
     }
 }
@@ -460,6 +466,46 @@ pub enum GrpcContractMigrationOperation {
     Resume,
     /// Abort an active or paused online migration (`MIG-024`).
     Abort,
+}
+
+impl GrpcContractMigrationOperation {
+    /// How the control meets an open cutover proposal (`ADR-0380` decision
+    /// 17): status, pause, resume and abort answer without parking; a check
+    /// or an apply parks with the writes.
+    #[must_use]
+    pub const fn cutover_hold_class(self) -> CutoverHoldClassV1 {
+        match self {
+            Self::GetOperation | Self::Pause | Self::Resume | Self::Abort => {
+                CutoverHoldClassV1::Control
+            }
+            Self::Check | Self::Apply => CutoverHoldClassV1::Write,
+        }
+    }
+}
+
+/// The cutover hold class of one gRPC method at HTTP ingress (`ADR-0380`
+/// decision 3). A method the transport does not classify parks.
+#[must_use]
+pub fn cutover_hold_class_for_path(path: &str) -> CutoverHoldClassV1 {
+    if let Some((operation, _, _)) = normal_v1_method(path) {
+        return operation.cutover_hold_class();
+    }
+    match path {
+        "/riffdb.v1.AdminService/Health" => ServiceOperationV1::GetHealth.cutover_hold_class(),
+        "/riffdb.v1.AdminService/GetContractMigrationOperation" => {
+            GrpcContractMigrationOperation::GetOperation.cutover_hold_class()
+        }
+        "/riffdb.v1.AdminService/PauseContractMigration" => {
+            GrpcContractMigrationOperation::Pause.cutover_hold_class()
+        }
+        "/riffdb.v1.AdminService/ResumeContractMigration" => {
+            GrpcContractMigrationOperation::Resume.cutover_hold_class()
+        }
+        "/riffdb.v1.AdminService/AbortContractMigration" => {
+            GrpcContractMigrationOperation::Abort.cutover_hold_class()
+        }
+        _ => CutoverHoldClassV1::Write,
+    }
 }
 
 /// Closed transport-local application-export admission registry.
@@ -1606,7 +1652,10 @@ where
                 .application
                 .select_lifecycle(&metadata)
                 .ok()
-                .and_then(|lifecycle| lifecycle.try_acquire_cutover_permit());
+                .and_then(|lifecycle| {
+                    lifecycle
+                        .try_acquire_cutover_permit(cutover_hold_class_for_path(req.uri().path()))
+                });
             match attempt {
                 None => None,
                 Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
@@ -2502,10 +2551,15 @@ fn application_session_operation(
             return application_session_overloaded(correlation_id, kind);
         };
         let op_metadata = metadata.copy_for_operation();
+        let hold_class = match kind {
+            SessionOperationKind::Command => ServiceOperationV1::ExecuteCommand,
+            SessionOperationKind::Query => ServiceOperationV1::ExecuteQuery,
+        }
+        .cutover_hold_class();
         let cutover_guard = match application
             .select_lifecycle(&op_metadata)
             .ok()
-            .and_then(|lifecycle| lifecycle.try_acquire_cutover_permit())
+            .and_then(|lifecycle| lifecycle.try_acquire_cutover_permit(hold_class))
         {
             None => Ok(None),
             Some(CutoverPermitAttempt::Immediate(guard)) => Ok(Some(guard)),
@@ -4376,7 +4430,9 @@ impl EventService for GrpcApplication {
             ))
         } else {
             let lifecycle = self.select_lifecycle(&metadata)?;
-            let direct_guard = match lifecycle.try_acquire_cutover_permit() {
+            let direct_guard = match lifecycle.try_acquire_cutover_permit(
+                ServiceOperationV1::ConsumeEventStream.cutover_hold_class(),
+            ) {
                 None => None,
                 Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
                 Some(CutoverPermitAttempt::Rejected(err)) => {
@@ -4424,7 +4480,9 @@ impl EventService for GrpcApplication {
                 };
                 state.pull_ordinal = next_ordinal;
                 let cutover_guard = match state.application.select_lifecycle(&state.metadata) {
-                    Ok(lifecycle) => match lifecycle.try_acquire_cutover_permit() {
+                    Ok(lifecycle) => match lifecycle.try_acquire_cutover_permit(
+                        ServiceOperationV1::ConsumeEventStream.cutover_hold_class(),
+                    ) {
                         None => None,
                         Some(CutoverPermitAttempt::Immediate(guard)) => Some(guard),
                         Some(CutoverPermitAttempt::Rejected(err)) => {

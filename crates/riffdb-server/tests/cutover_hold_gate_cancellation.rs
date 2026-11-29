@@ -19,7 +19,7 @@ async fn cancelling_notified_parked_waiter_before_resume_releases_in_flight_perm
     gate.begin_hold();
     assert!(gate.is_holding());
 
-    let mut parked = match gate.try_acquire() {
+    let mut parked = match gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write) {
         CutoverPermitAttempt::Parked(fut) => fut,
         other => panic!("expected Parked while holding, got {}", describe(&other)),
     };
@@ -60,16 +60,19 @@ async fn cancelling_queued_parked_waiters_reclaims_waiter_slots_immediately() {
     let gate = Arc::new(CutoverHoldGate::with_bounds(2, Duration::from_secs(3)));
     gate.begin_hold();
 
-    let mut waiter_1 = match gate.try_acquire() {
+    let mut waiter_1 = match gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write) {
         CutoverPermitAttempt::Parked(fut) => fut,
         other => panic!("expected Parked #1, got {}", describe(&other)),
     };
-    let mut waiter_2 = match gate.try_acquire() {
+    let mut waiter_2 = match gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write) {
         CutoverPermitAttempt::Parked(fut) => fut,
         other => panic!("expected Parked #2, got {}", describe(&other)),
     };
     assert!(
-        matches!(gate.try_acquire(), CutoverPermitAttempt::Rejected(_)),
+        matches!(
+            gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write),
+            CutoverPermitAttempt::Rejected(_)
+        ),
         "third waiter must reject while max_waiters=2 slots are occupied"
     );
 
@@ -90,7 +93,7 @@ async fn cancelling_queued_parked_waiters_reclaims_waiter_slots_immediately() {
     assert_eq!(gate.in_flight_count(), 0);
 
     // New arrivals can now park cleanly and resume in FIFO order on release.
-    let waiter_3 = match gate.try_acquire() {
+    let waiter_3 = match gate.try_acquire(riffdb_types::CutoverHoldClassV1::Write) {
         CutoverPermitAttempt::Parked(fut) => fut,
         other => panic!(
             "expected Parked #3 after slot reclaim, got {}",

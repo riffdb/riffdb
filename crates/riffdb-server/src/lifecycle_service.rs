@@ -133,7 +133,7 @@ macro_rules! delegate_operation {
                     &self,
                     $( $arg: $arg_type, )*
                 ) -> ServiceFuture<'_, $result_type> {
-                    match self.route.try_acquire_cutover_permit() {
+                    match self.route.try_acquire_cutover_permit(ServiceOperationV1::$operation.cutover_hold_class()) {
                         None => {
                             let Some(service) = self.admit(ServiceOperationV1::$operation) else {
                                 return unavailable();
@@ -181,7 +181,10 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: ValidateContractRequest,
     ) -> ServiceFuture<'_, ContractValidationResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::ValidateContract.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::ValidateContract) else {
                     return unavailable();
@@ -219,7 +222,10 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: ExplainCommandRequest,
     ) -> ServiceFuture<'_, ExplainCommandResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::ExplainCommand.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::ExplainCommand) else {
                     return unavailable();
@@ -257,7 +263,10 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: DeployContractRequest,
     ) -> ServiceFuture<'_, DeployContractResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::DeployContract.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::DeployContract) else {
                     return unavailable();
@@ -308,7 +317,10 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: GetActiveContractRequest,
     ) -> ServiceFuture<'_, GetActiveContractResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::GetActiveContract.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::GetActiveContract) else {
                     return unavailable();
@@ -346,7 +358,10 @@ impl ContractApplication for LifecycleApplicationService {
         context: RequestContext,
         request: GetContractVersionRequest,
     ) -> ServiceFuture<'_, GetContractVersionResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::GetContractVersion.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::GetContractVersion) else {
                     return unavailable();
@@ -535,7 +550,10 @@ impl AdministrationApplication for LifecycleApplicationService {
         request: riffdb_service::AcknowledgePromotionReceiptLossRequest,
     ) -> ServiceFuture<'_, riffdb_service::AcknowledgePromotionReceiptLossResult> {
         const OPERATION: ServiceOperationV1 = ServiceOperationV1::AcknowledgePromotionReceiptLoss;
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(OPERATION.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(OPERATION) else {
                     return unavailable();
@@ -579,7 +597,10 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: riffdb_service::AbandonSagaRequest,
     ) -> ServiceFuture<'_, riffdb_service::GetSagaResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::AbandonSaga.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::AbandonSaga) else {
                     return unavailable();
@@ -627,7 +648,10 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: StatisticsRequest,
     ) -> ServiceFuture<'_, StatisticsResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::GetStatistics.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::GetStatistics) else {
                     return unavailable();
@@ -667,7 +691,10 @@ impl AdministrationApplication for LifecycleApplicationService {
         if matches!(&invocation, CreateCapabilityInvocation::Bootstrap { .. }) {
             return unavailable();
         }
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::CreateCapability.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::CreateCapability) else {
                     return unavailable();
@@ -705,7 +732,9 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: riffdb_service::FenceReplicationPrimaryRequest,
     ) -> ServiceFuture<'_, riffdb_service::FenceReplicationPrimaryResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self.route.try_acquire_cutover_permit(
+            ServiceOperationV1::FenceReplicationPrimary.cutover_hold_class(),
+        ) {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::FenceReplicationPrimary) else {
                     return unavailable();
@@ -743,7 +772,10 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: riffdb_service::RegisterFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RegisterFollowerResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::RegisterFollower.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::RegisterFollower) else {
                     return unavailable();
@@ -781,7 +813,10 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: riffdb_service::RetireFollowerRequest,
     ) -> ServiceFuture<'_, riffdb_service::RetireFollowerResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::RetireFollower.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::RetireFollower) else {
                     return unavailable();
@@ -819,7 +854,10 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: RevokeCapabilityRequest,
     ) -> ServiceFuture<'_, RevokeCapabilityResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self
+            .route
+            .try_acquire_cutover_permit(ServiceOperationV1::RevokeCapability.cutover_hold_class())
+        {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::RevokeCapability) else {
                     return unavailable();
@@ -857,7 +895,9 @@ impl AdministrationApplication for LifecycleApplicationService {
         context: RequestContext,
         request: ListPendingOutboxDeliveriesRequest,
     ) -> ServiceFuture<'_, ListPendingOutboxDeliveriesResult> {
-        match self.route.try_acquire_cutover_permit() {
+        match self.route.try_acquire_cutover_permit(
+            ServiceOperationV1::ListPendingOutboxDeliveries.cutover_hold_class(),
+        ) {
             None => {
                 let Some(service) = self.admit(ServiceOperationV1::ListPendingOutboxDeliveries)
                 else {
@@ -3252,10 +3292,11 @@ mod tests {
     }
 
     impl GrpcLifecycleRoute for RecordingRoute {
-        fn try_acquire_cutover_permit(&self) -> Option<CutoverPermitAttempt> {
-            self.gate
-                .as_ref()
-                .map(crate::cutover_hold_gate::CutoverHoldGate::try_acquire)
+        fn try_acquire_cutover_permit(
+            &self,
+            class: riffdb_types::CutoverHoldClassV1,
+        ) -> Option<CutoverPermitAttempt> {
+            self.gate.as_ref().map(|gate| gate.try_acquire(class))
         }
 
         fn admit_authenticated(

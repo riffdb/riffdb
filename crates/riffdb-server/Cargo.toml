@@ -21,6 +21,8 @@ test-fixtures = [
     "riffdb-storage-redb/test-fixtures",
     "riffdb-service/test-fixtures",
 ]
+# Explored schedules of the cutover hold gate (tests/cutover_hold_gate_schedules.rs).
+shuttle = []
 
 [[bin]]
 name = "riffdbd-promotion-recovery-fixture"
@@ -127,6 +129,8 @@ redb = { version = "=4.4.0", default-features = false }
 sha2 = { version = "=0.11.1", default-features = false }
 tempfile = { workspace = true }
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
+# Test-only: explores cutover hold gate schedules, as riffdb-conflict does.
+shuttle = { version = "0.9.1", default-features = false }
 
 [[test]]
 name = "p1_riffdbd_restart"
