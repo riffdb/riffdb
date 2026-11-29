@@ -48,10 +48,9 @@ impl DerivedSourcePins {
         point: ChangelogHistoryPointV3,
     ) -> Result<Arc<Position>, StorageError> {
         let mut pins = self.0.lock().map_err(|_| integrity())?;
-        if pins
-            .reserved_floor
-            .is_some_and(|(owner, floor)| owner == lineage && point.sequence() < floor.sequence())
-        {
+        if pins.reserved_floor.is_some_and(|(owner, floor)| {
+            same_chain(owner, lineage) && point.sequence() < floor.sequence()
+        }) {
             return Err(storage_error(StorageErrorKind::HistoryPruned));
         }
         pins.live.retain(|pin| pin.strong_count() != 0);
@@ -71,10 +70,9 @@ impl DerivedSourcePins {
         application_frontier: Option<CommitSequence>,
     ) -> Result<(), StorageError> {
         let mut pins = self.0.lock().map_err(|_| integrity())?;
-        if pins
-            .reserved_floor
-            .is_some_and(|(owner, floor)| owner == lineage && point.sequence() < floor.sequence())
-        {
+        if pins.reserved_floor.is_some_and(|(owner, floor)| {
+            same_chain(owner, lineage) && point.sequence() < floor.sequence()
+        }) {
             return Err(storage_error(StorageErrorKind::HistoryPruned));
         }
         if !pins.migration_holds.contains_key(&hold_id)
@@ -139,14 +137,14 @@ impl Reclamation<'_> {
             .live
             .iter()
             .filter_map(Weak::upgrade)
-            .filter(|pin| pin.lineage == lineage)
+            .filter(|pin| pin.lineage.continues_into(lineage))
             .map(|pin| pin.point.sequence().get())
             .min();
         let migration_oldest = self
             .0
             .migration_holds
             .values()
-            .filter(|entry| entry.lineage == lineage)
+            .filter(|entry| entry.lineage.continues_into(lineage))
             .map(|entry| entry.point.sequence().get())
             .min();
         match (live_oldest, migration_oldest) {
@@ -278,7 +276,13 @@ impl RedbDerivedSourcePin {
         &self,
         previous: &Self,
     ) -> Result<Box<dyn ChangelogReceiptCursorV3>, ChangelogCursorErrorV3> {
-        if self.history.lineage() != previous.history.lineage()
+        // An epoch step between the two views continues the previous
+        // lineage (ADR-0403 decisions 1 and 6); the cursor then reads the
+        // step itself. Any other lineage change is foreign.
+        if !previous
+            .history
+            .lineage()
+            .continues_into(self.history.lineage())
             || !Arc::ptr_eq(&self.pins, &previous.pins)
         {
             return Err(ChangelogCursorErrorV3::ForeignLineage);
@@ -292,7 +296,13 @@ impl RedbDerivedSourcePin {
         previous: &Self,
         budget: &riffdb_types::exact_provider_budget_v1::ProviderBudget,
     ) -> Result<Box<dyn ChangelogReceiptCursorV3>, ChangelogCursorErrorV3> {
-        if self.history.lineage() != previous.history.lineage()
+        // An epoch step between the two views continues the previous
+        // lineage (ADR-0403 decisions 1 and 6); the cursor then reads the
+        // step itself. Any other lineage change is foreign.
+        if !previous
+            .history
+            .lineage()
+            .continues_into(self.history.lineage())
             || !Arc::ptr_eq(&self.pins, &previous.pins)
         {
             return Err(ChangelogCursorErrorV3::ForeignLineage);
@@ -354,6 +364,12 @@ impl RedbDerivedSourcePin {
     }
 }
 
+/// Whether two lineages are one chain of epoch steps (ADR-0403 decision 1):
+/// a pin or hold taken before a step still guards the history after it.
+fn same_chain(a: ChangelogLineageV3, b: ChangelogLineageV3) -> bool {
+    a.continues_into(b) || b.continues_into(a)
+}
+
 fn integrity() -> StorageError {
     storage_error(StorageErrorKind::InvariantViolation)
 }
@@ -379,6 +395,54 @@ mod tests {
         assert!(pins.register(source.lineage(), source.tail()).is_err());
         drop(retained);
         assert!(pins.register(source.lineage(), source.tail()).is_ok());
+    }
+
+    /// ADR-0403 decision 1: a pin or online-migration hold taken before an
+    /// epoch step still floors reclamation after it, and a reclamation
+    /// reservation made after a step still refuses a pin below it taken at
+    /// the pre-step lineage. Another incarnation's pin never floors it.
+    // req: CPC-027, PRJ-002
+    #[test]
+    fn a_pin_taken_before_an_epoch_step_still_floors_reclamation() {
+        let (_scope, _ports, states) = crate::changelog_v3_control_tests::fixture();
+        let lineage = states[0].lineage();
+        let stepped = ChangelogLineageV3::new_with_catalog(
+            lineage.database_id(),
+            lineage.history_incarnation(),
+            lineage.leadership_epoch().checked_next().unwrap(),
+            lineage.catalog_digest(),
+        )
+        .unwrap();
+        let foreign = ChangelogLineageV3::new_with_catalog(
+            lineage.database_id(),
+            lineage.history_incarnation() + 1,
+            stepped.leadership_epoch(),
+            lineage.catalog_digest(),
+        )
+        .unwrap();
+        let old = states[1].tail();
+        let later = states[3].tail();
+        let pins = DerivedSourcePins::default();
+        let pinned = pins.register(lineage, old).unwrap();
+        assert_eq!(
+            pins.reclamation().unwrap().oldest(stepped),
+            Some(old.sequence().get())
+        );
+        assert_eq!(pins.reclamation().unwrap().oldest(foreign), None);
+        drop(pinned);
+        let hold = ReplicationSourceHoldIdV1::new([0x4d; 16]).unwrap();
+        pins.register_migration_hold(hold, lineage, old, None)
+            .unwrap();
+        assert_eq!(
+            pins.reclamation().unwrap().oldest(stepped),
+            Some(old.sequence().get())
+        );
+        assert!(pins.release_migration_hold(&hold).unwrap());
+        pins.reclamation().unwrap().reserve(stepped, later);
+        assert!(
+            matches!(pins.register(lineage, old), Err(error) if error.kind() == StorageErrorKind::HistoryPruned)
+        );
+        assert!(pins.register(lineage, later).is_ok());
     }
 
     // req: PRJ-002, PRJ-004

@@ -269,3 +269,45 @@ fn a_fenced_store_refuses_an_epoch_step_and_keeps_its_fence() {
             .is_some()
     );
 }
+
+/// ADR-0403 decisions 1 and 6: a derived catch-up pin taken before a step
+/// reads on across it. The step continues the pin's lineage (same database,
+/// incarnation and catalog at a later epoch), so the next pin's receipts
+/// after it are the step itself, never a foreign-lineage refusal that would
+/// fail every derived provider after a leadership change.
+#[test]
+fn a_derived_source_pinned_before_a_step_reads_the_step_after_it() {
+    use riffdb_storage_api::{ChangelogAttributionV3, OwnedSnapshotReader};
+    let scope = tempfile::TempDir::new().expect("scratch directory");
+    let path = scope.path().join("store.redb");
+    let mut store = RedbStore::open(&path).expect("open new store");
+    store
+        .initialize_database(
+            DatabaseId::from_unix_milliseconds_and_random(1_700_000_000_000, [0x53; 10]).unwrap(),
+        )
+        .expect("initialize");
+    let ports = open_operational(store);
+    let before = history(&ports);
+    let prior = ports
+        .open_owned_snapshot()
+        .unwrap()
+        .pin_derived_source_v3()
+        .expect("pin before the step");
+    let to = before.lineage().leadership_epoch().get() + 2;
+    assert!(matches!(
+        ports.step_epoch(request(before, to, 9)).unwrap(),
+        Outcome::Stepped(_)
+    ));
+    let next = ports
+        .open_owned_snapshot()
+        .unwrap()
+        .pin_derived_source_v3()
+        .expect("pin after the step");
+    assert_eq!(next.history().lineage().leadership_epoch().get(), to);
+    let mut receipts = next
+        .receipts_after(&prior)
+        .expect("the stepped lineage continues the pinned one");
+    let step = receipts.next_receipt().unwrap().expect("the step receipt");
+    assert_eq!(step.attribution(), ChangelogAttributionV3::EpochStep);
+    assert!(receipts.next_receipt().unwrap().is_none());
+}
