@@ -1081,7 +1081,9 @@ hold_id = "{hold}"
             let mut applied = self.head;
             for log in 0..KEYS {
                 let (head, elements) =
-                    full_log(&mut client, &self.caller, self.module, log, self.head).await?;
+                    full_log(&mut client, &self.caller, self.module, log, self.head)
+                        .await
+                        .map_err(|e| other(format!("{slot}: {e}")))?;
                 applied = head;
                 digest.push_str(&format!("{log}:{}\n", elements.join(",")));
                 logs.push((slot.clone(), log, elements));
@@ -1201,6 +1203,45 @@ fn read_shape(result: &NamedQueryResult) -> io::Result<(u64, Vec<TailEntry>)> {
     Ok((length, tail))
 }
 
+/// One checkpoint page at `token`. A node still applying up to the token
+/// refuses with a freshness error after the server's own bounded wait; the
+/// page is asked again, a bounded number of times. Any other error ends the
+/// checkpoint with its typed code.
+async fn checkpoint_page(
+    client: &mut StableApplicationClient,
+    caller: &CallMetadata,
+    module: [u8; 32],
+    log: u8,
+    token: u64,
+    cursor: Option<String>,
+) -> io::Result<NamedQueryResult> {
+    let mut code = ApplicationErrorCode::OutcomeUnknown;
+    for _ in 0..CATCH_UP_ATTEMPTS {
+        let mut options = QueryOptions::new().read_after_commit(token);
+        if let Some(cursor) = cursor.clone() {
+            options = options.after(cursor);
+        }
+        match client
+            .execute_named_query(log_query(log, options, module, "ReadPage")?, caller)
+            .await
+        {
+            Ok(page) => return Ok(page),
+            Err(error) => {
+                code = error
+                    .semantic_error()
+                    .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code());
+                if code != ApplicationErrorCode::FreshnessUnsatisfied {
+                    break;
+                }
+            }
+        }
+    }
+    Err(other(format!(
+        "a checkpoint page read failed: {}",
+        code.as_str()
+    )))
+}
+
 async fn full_log(
     client: &mut StableApplicationClient,
     caller: &CallMetadata,
@@ -1212,14 +1253,7 @@ async fn full_log(
     let mut cursor: Option<String> = None;
     let mut head;
     for _ in 0..MAX_PAGES {
-        let mut options = QueryOptions::new().read_after_commit(token);
-        if let Some(cursor) = cursor.take() {
-            options = options.after(cursor);
-        }
-        let page = client
-            .execute_named_query(log_query(log, options, module, "ReadPage")?, caller)
-            .await
-            .map_err(|_| other("a checkpoint page read failed"))?;
+        let page = checkpoint_page(client, caller, module, log, token, cursor.take()).await?;
         head = page.application_head;
         for record in page
             .fields
