@@ -12,31 +12,6 @@ pub(super) enum LifecycleSource {
     Dirty,
 }
 
-/// Reads the epoch this node's persisted vote maps to, if any.
-pub(crate) type VoteEpochSource =
-    std::sync::Arc<dyn Fn() -> Option<riffdb_types::LeadershipEpochV1> + Send + Sync>;
-
-/// The persisted-vote source of the control plane governing this process's
-/// database, once one is configured (ADR-0387 annex 4.1).
-static VOTE_EPOCH: std::sync::OnceLock<VoteEpochSource> = std::sync::OnceLock::new();
-
-/// Installs the vote source; only the first call takes effect.
-pub(crate) fn install_vote_epoch(source: VoteEpochSource) -> bool {
-    VOTE_EPOCH.set(source).is_ok()
-}
-
-/// Whether a lifecycle receipt may be written on a history at `epoch`: not
-/// once this node's vote maps above it. A node writes no history receipt at
-/// an epoch below its vote's, so its frozen frontier stays frozen and a
-/// restarted `Continue` designee's first receipt is its epoch step
-/// (ADR-0408 decision 7). The lifecycle state itself still advances.
-fn lifecycle_receipt_permitted(epoch: riffdb_types::LeadershipEpochV1) -> bool {
-    VOTE_EPOCH
-        .get()
-        .and_then(|source| source())
-        .is_none_or(|vote| vote <= epoch)
-}
-
 #[cfg(test)]
 pub(super) fn crash_edge(edge: &str) {
     if std::env::var("RIFFDB_V3_LIFECYCLE_EDGE").ok().as_deref() == Some(edge) {
@@ -62,7 +37,10 @@ pub(super) fn prepare(
     {
         return Err(storage_error(StorageErrorKind::CorruptData));
     }
-    if !lifecycle_receipt_permitted(history.lineage().leadership_epoch()) {
+    // The lifecycle receipt is deferred, not refused, once the vote maps
+    // above the lineage epoch, so activation and close still advance the
+    // lifecycle state (ADR-0408 decision 7).
+    if !crate::vote_fence::permits(history.lineage().leadership_epoch()) {
         return Ok(None);
     }
     let sequence = history

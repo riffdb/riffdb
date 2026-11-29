@@ -153,6 +153,7 @@ mod projection_replay;
 mod promotion_cutover;
 #[cfg(feature = "test-fixtures")]
 mod switchover_forgery_fixture;
+mod vote_fence;
 #[doc(hidden)]
 pub use promotion_cutover::encode_committed_promotion_anchor_receipt;
 pub use promotion_cutover::{StagePromotionInspection, inspect_stage_promotion_evidence};
@@ -281,13 +282,15 @@ pub fn writer_overlay_census_v1() -> u64 {
 
 /// Installs, once per process, the source of the epoch this node's persisted
 /// control-plane vote maps to. While it maps above the store's lineage
-/// epoch, the store writes no `CleanClose` or `DirtyActivation` receipt
-/// (ADR-0408 decision 7); without it every lifecycle receipt is written.
-/// Returns whether this call installed it.
-pub fn install_lifecycle_vote_epoch_source(
+/// epoch, the store writes no history receipt of its own: every receipt at
+/// the physical receipt owner except the drain of journaled commands is
+/// refused as unavailable, and the `CleanClose` and `DirtyActivation`
+/// lifecycle receipts are deferred (ADR-0408 decision 7). Without it nothing
+/// is fenced. Returns whether this call installed it.
+pub fn install_vote_epoch_source(
     source: std::sync::Arc<dyn Fn() -> Option<riffdb_types::LeadershipEpochV1> + Send + Sync>,
 ) -> bool {
-    store::changelog_lifecycle::install_vote_epoch(source)
+    vote_fence::install(source)
 }
 
 /// The epoch step a canonical `EpochStep` receipt records, for archive

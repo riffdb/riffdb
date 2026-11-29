@@ -574,13 +574,11 @@ pub(crate) fn open_store(
     // starts (decision 6a, CPC-006); the plane publishes later votes.
     ControlPlane::publish_persisted_vote(&store, &vote)
         .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
-    // From here the store writes no lifecycle receipt below the vote's
-    // epoch, so a restart after the vote moved writes nothing at the old
-    // epoch before its step (ADR-0408 decision 7).
-    let lifecycle_vote = Arc::clone(&vote);
-    riffdb_storage_redb::install_lifecycle_vote_epoch_source(Arc::new(move || {
-        lifecycle_vote.epoch()
-    }));
+    // From here the store writes no receipt of its own below the vote's
+    // epoch, whatever its kind, so a restart after the vote moved writes
+    // nothing at the old epoch before its step (ADR-0408 decision 7).
+    let fence_vote = Arc::clone(&vote);
+    riffdb_storage_redb::install_vote_epoch_source(Arc::new(move || fence_vote.epoch()));
     // The join step: checked against this node's configuration, replacing
     // any stored one, and a no-op once a membership recording the node is
     // applied.

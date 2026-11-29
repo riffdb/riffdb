@@ -137,6 +137,9 @@ fn validate_write_receipt_fields(
     all_audit_fenced_namespaces: bool,
 ) -> Result<(), StorageError> {
     use riffdb_storage_api::ChangelogAttributionV3 as A;
+    // Every receipt this node writes itself, whatever its kind, is fenced
+    // here by its persisted vote (ADR-0408 decision 7).
+    crate::vote_fence::require_permitted(attribution, history.lineage().leadership_epoch())?;
     if !crate::catalog_dispatch::requires_primary_admission(history.lineage().catalog_digest())? {
         return Ok(());
     }
