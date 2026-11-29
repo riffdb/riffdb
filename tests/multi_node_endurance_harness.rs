@@ -495,3 +495,82 @@ fn multi_node_endurance_reads_closed_packages_from_git_at_the_revision() {
     assert!(closed_packages_at(&repository, "HEAD").is_err());
     assert!(closed_packages_at(&repository, &"0".repeat(40)).is_err());
 }
+
+/// Runs git in `repository` with a fixed identity, panicking on failure.
+fn git_in(repository: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args([
+            "-c",
+            "user.name=endurance",
+            "-c",
+            "user.email=endurance@example.com",
+        ])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn commit_packages(repository: &Path, status: &str, message: &str) -> String {
+    std::fs::write(
+        repository.join("work_packages.yaml"),
+        format!("- id: WP-900\n  closure:\n    status: {status}\n"),
+    )
+    .expect("write");
+    git_in(repository, &["add", "work_packages.yaml"]);
+    git_in(repository, &["commit", "-q", "-m", message]);
+    git_in(repository, &["rev-parse", "HEAD"])
+}
+
+// req: END-019
+#[test]
+fn multi_node_endurance_reads_packages_from_the_objects_and_an_ancestor_only() {
+    let scratch = ScratchDir::new("multi-node-endurance-git").expect("scratch");
+    let repository = scratch.path().join("repository");
+    std::fs::create_dir_all(&repository).expect("dir");
+    git_in(&repository, &["init", "-q"]);
+    let open = commit_packages(&repository, "open", "open");
+    let closed = commit_packages(&repository, "complete", "close on main");
+    assert!(
+        closed_packages_at(&repository, &closed)
+            .expect("reads")
+            .contains("WP-900")
+    );
+    // A commit that is not an ancestor of HEAD is refused.
+    git_in(&repository, &["checkout", "-q", "-b", "side", &open]);
+    let side = commit_packages(&repository, "complete", "close on a side branch");
+    git_in(&repository, &["checkout", "-q", "main"]);
+    let error = closed_packages_at(&repository, &side).expect_err("not an ancestor");
+    assert!(error.to_string().contains("ancestor"), "{error}");
+    // A replace ref that swaps the open revision for the closed one is
+    // ignored: the package table is read from the revision's own objects.
+    git_in(&repository, &["replace", &open, &closed]);
+    assert!(
+        git_in(
+            &repository,
+            &["show", &format!("{open}:work_packages.yaml")]
+        )
+        .contains("complete"),
+        "the replace ref is in effect for a plain read"
+    );
+    let at_open = closed_packages_at(&repository, &open).expect("reads");
+    assert!(
+        !at_open.contains("WP-900"),
+        "a replace ref redirected the read"
+    );
+}

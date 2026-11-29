@@ -1,7 +1,8 @@
 //! The versioned history record format, `riffdb.multi-node-endurance-history/v1`.
 //!
 //! A history file is UTF-8 JSON Lines. Its first line is a [`Header`] naming
-//! the worker, its language, and the clock; every later line is one record.
+//! the worker, its language, the clock, and a [`ClockAnchor`] pairing that
+//! clock with the wall clock; every later line is one record.
 //! Every time is nanoseconds of the load machine's `CLOCK_MONOTONIC`, the one
 //! clock the Rust, Go, TypeScript, and Python recorders share. A recorder
 //! writes a record when its operation returns, taking the return time under
@@ -59,6 +60,37 @@ pub struct Header {
     pub language: Language,
     /// Always [`HISTORY_CLOCK`].
     pub clock: String,
+    /// The recorder's clock anchor, read when the file was created.
+    pub anchor: ClockAnchor,
+}
+
+/// One paired reading of the shared monotonic clock and the wall clock, taken
+/// at the same instant: it places the history's monotonic times on the Unix
+/// timeline that action results, phases, and provider records use.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockAnchor {
+    /// Nanoseconds of [`HISTORY_CLOCK`].
+    pub monotonic_ns: u64,
+    /// Unix nanoseconds of the wall clock at the same instant.
+    pub unix_ns: u64,
+}
+
+impl ClockAnchor {
+    /// `monotonic_ns` on the wall clock, in Unix milliseconds; `None` if it
+    /// falls before the epoch or past the representable range.
+    #[must_use]
+    pub fn unix_ms(&self, monotonic_ns: u64) -> Option<u64> {
+        let unix =
+            i128::from(self.unix_ns) + i128::from(monotonic_ns) - i128::from(self.monotonic_ns);
+        u64::try_from(unix / 1_000_000).ok()
+    }
+
+    /// The wall clock's offset from the monotonic clock, nanoseconds.
+    #[must_use]
+    pub fn offset_ns(&self) -> i128 {
+        i128::from(self.unix_ns) - i128::from(self.monotonic_ns)
+    }
 }
 
 /// The result class of one attempt.
@@ -681,6 +713,9 @@ impl Record {
                 }
                 if h.clock != HISTORY_CLOCK {
                     return Err("header names another clock".into());
+                }
+                if h.anchor.monotonic_ns == 0 || h.anchor.unix_ns == 0 {
+                    return Err("header carries no clock anchor".into());
                 }
                 Ok(())
             }

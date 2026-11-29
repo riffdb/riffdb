@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 	_ "unsafe" // for go:linkname to the runtime's monotonic clock
 )
 
@@ -34,6 +35,16 @@ func nanotime() int64
 // MonotonicNs returns nanoseconds of CLOCK_MONOTONIC; on Linux the runtime's
 // nanotime reads exactly that clock through the vDSO.
 func MonotonicNs() uint64 { return uint64(nanotime()) }
+
+// ClockAnchor reads the shared monotonic clock and the wall clock together:
+// the wall reading paired with the midpoint of two monotonic readings around
+// it.
+func ClockAnchor() map[string]uint64 {
+	before := MonotonicNs()
+	unix := uint64(time.Now().UnixNano())
+	after := MonotonicNs()
+	return map[string]uint64{"monotonic_ns": before + (after-before)/2, "unix_ns": unix}
+}
 
 // Digest returns the lowercase hex SHA-256 of data.
 func Digest(data []byte) string {
@@ -68,7 +79,7 @@ func Create(path, worker, language string) (*Recorder, error) {
 		return nil, err
 	}
 	r := &Recorder{file: file, out: bufio.NewWriter(file)}
-	header := Record{"kind": "header", "schema": Schema, "worker": worker, "language": language, "clock": Clock}
+	header := Record{"kind": "header", "schema": Schema, "worker": worker, "language": language, "clock": Clock, "anchor": ClockAnchor()}
 	if err := r.line(header); err != nil {
 		file.Close()
 		return nil, err

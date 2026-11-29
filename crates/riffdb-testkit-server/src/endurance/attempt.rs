@@ -83,10 +83,26 @@ pub fn is_revision(revision: &str) -> bool {
 }
 
 /// Runs `git -C repository args`, reading at most `max` bytes of output.
-fn git(repository: &Path, args: &[&str], max: u64) -> io::Result<Vec<u8>> {
+///
+/// The repository is read as its objects are: replace refs are ignored
+/// (`--no-replace-objects`), grafts are disabled, and every inherited `GIT_*`
+/// variable (`GIT_DIR`, `GIT_OBJECT_DIRECTORY`,
+/// `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_REPLACE_REF_BASE`, ...) is
+/// cleared, so the caller's environment cannot redirect what is read.
+pub(crate) fn git(repository: &Path, args: &[&str], max: u64) -> io::Result<Vec<u8>> {
     use std::io::Read as _;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(&name);
+        }
+    }
+    let mut child = command
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .arg("--no-replace-objects")
         .arg("-C")
         .arg(repository)
         .args(args)
@@ -111,23 +127,55 @@ fn git(repository: &Path, args: &[&str], max: u64) -> io::Result<Vec<u8>> {
 
 /// The packages closed in the repository's `work_packages.yaml` at
 /// `revision` (ADR-0385 decision 9): read from git, never from a file the
-/// caller names.
+/// caller names, and only for a revision that is an ancestor of the
+/// repository's `HEAD`.
 ///
 /// # Errors
 ///
-/// Fails if the revision is malformed, git cannot show the file, or it
-/// exceeds its bound.
+/// Fails if the revision is malformed or not an ancestor of `HEAD`, git
+/// cannot show the file, or it exceeds its bound.
 pub fn closed_packages_at(repository: &Path, revision: &str) -> io::Result<BTreeSet<String>> {
     if !is_revision(revision) {
         return Err(super::invalid(
             "the source revision is not a full commit name",
         ));
     }
+    // The revision is reachable from the repository's history: an
+    // unreachable or dangling commit could carry any package table.
+    git(
+        repository,
+        &["merge-base", "--is-ancestor", revision, "HEAD"],
+        1 << 10,
+    )
+    .map_err(|_| {
+        super::invalid("the receipt's source revision is not an ancestor of the repository's HEAD")
+    })?;
     let spec = format!("{revision}:work_packages.yaml");
     let bytes = git(repository, &["show", &spec], MAX_WORK_PACKAGES_BYTES)?;
     let text =
         String::from_utf8(bytes).map_err(|_| super::invalid("work_packages.yaml is not UTF-8"))?;
     Ok(super::catalog::closed_packages(&text))
+}
+
+/// The largest tracked-file listing read from the repository.
+pub const MAX_LISTING_BYTES: u64 = 16 << 20;
+
+/// Every file the repository tracks, under `repository`.
+///
+/// # Errors
+///
+/// Fails if git cannot list them, or the listing exceeds its bound.
+pub fn tracked_files(repository: &Path) -> io::Result<Vec<PathBuf>> {
+    let listing = git(repository, &["ls-files", "-z"], MAX_LISTING_BYTES)?;
+    listing
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            std::str::from_utf8(name)
+                .map(|name| repository.join(name))
+                .map_err(|_| super::invalid("a tracked file name is not UTF-8"))
+        })
+        .collect()
 }
 
 /// The repository's checked-out revision, refusing a tree with any change
@@ -575,7 +623,7 @@ fn publish(
         &manifest.document.checker_config(),
     )?);
     receipt.scenarios = super::action::coverage(&catalog.document, &schedule.document, &actions);
-    let facts = HistoryFacts::scan(&history)?;
+    let facts = HistoryFacts::scan(&history, &manifest.document)?;
     receipt.measured = facts.measured(&manifest.document);
     receipt.history_phase = facts
         .history_phase(&manifest.document)

@@ -38640,13 +38640,31 @@ work_packages:
         partial(prerequisite_open) even if the scenario ran, a preemptible machine is
         invalid_host outside a shake-down, an attempt registered at or after its first
         provider creation is unregistered, and a dirty source tree is refused for every
-        kind, a shake-down included (the review asked that the receipt's revision be the
-        binaries' own).
+        kind, a shake-down included, so the receipt's source revision is a clean tree's. The
+        daemons' build revision is not proven to be that tree's; it is the
+        RIFFDB_GIT_REVISION value whoever builds sets, and the gate only refuses a daemon
+        reporting another.
+      - An unobserved recovery is not a malformed history (ADR-0385 decision 9); the
+        checker ends the fault window at its injection, so it excuses nothing after it, and
+        the validator reports the scenario unwitnessed (partial). A violation outside the
+        shrunken window still fails.
+      - Liveness floors per profile, frozen in the manifest, are max_operation_gap_seconds (no
+        gap between consecutive operations of a database outside a fault window and its
+        60-second grace may exceed it) and min_operations_per_hour (every measured hour, and
+        the measured window as a whole). Either broken is interrupted. The exit gate freezes
+        15 seconds and 600 per hour.
+      - History files carry a clock anchor (one monotonic and one wall reading); the anchors
+        must agree within one second and lie inside the attempt, and each fault's injection
+        lies inside its injecting action's window and each recovery inside a later healing
+        action's window, within FAULT_TIME_TOLERANCE_MS (1,000 ms).
+      - The exit gate's workload is paced at one step per 100 ms (a tokio interval, a rate
+        and not synchronisation) to keep the committed history inside the 4 MiB bound with
+        headroom, chosen over shortening the profiles or the read tail further.
       - The history phase is evidenced by a step history record per step (database, step,
         started and ended on the load machine's clock). History-phase operations are profile
         A's operations invoked by the last step's end, and the measured window runs from that
         end (or the first operation) to the last operation. The self-test's manifest demands
-        4 history-phase operations, its own scale, since no campaign minimum is frozen.
+        13 history-phase operations, its own scale, since no campaign minimum is frozen.
       - Host validity stays the harness's raw counters, re-derived but not cross-checked; a
         workstation has no independent host record, and the executor that would bind one is
         not built.
@@ -38675,6 +38693,17 @@ work_packages:
         verdict and the check fails rather than guessing.
       - The exit-gate schedule runs each scenario once, as a shake-down needs; a campaign
         schedule must run each twice, which the schedule check enforces.
+      - The gap and hourly floors are liveness checks only. ADR-0385 decision 16's workload
+        rates (and a campaign's frozen floors) belong to WP-974; until then a campaign
+        manifest's floors are whatever the registrant freezes.
+      - No cloud attempt can qualify until WP-975 supplies an independent host record; the
+        distinct-boot check catches only a single host reported as several.
+      - The build revision is builder-attested (RIFFDB_GIT_REVISION); WP-975 must build the
+        candidate from a clean CI checkout so the revision is not self-reported.
+      - The freeze is local; frozen digests live in the attempt's own ledger, so editing the
+        documents and the ledger together still classifies. Anchoring needs the ledger
+        committed at registration and read from git (WP-975). Step records are unverified
+        labels written by the harness until the control plane exists.
 - id: WP-972
   name: Client history recorder and consistency oracle
   tier: guarantee

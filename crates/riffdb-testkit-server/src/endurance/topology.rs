@@ -570,51 +570,164 @@ const MAX_SEARCH_DEPTH: usize = 64;
 /// The most topology-shaped values one file may hold before it fails.
 const MAX_FOUND: usize = 16;
 
-/// Every topology-shaped value in `value`, at any depth up to the bound.
-fn topologies<'a>(value: &'a Value, depth: usize, out: &mut Vec<&'a Value>) -> bool {
+/// How many times a JSON document held in a string is decoded inside
+/// another.
+const MAX_DECODE_DEPTH: usize = 4;
+/// The most JSON value starts the embedded search tries in one text file.
+const MAX_EMBEDDED_STARTS: usize = 1 << 16;
+
+/// Every topology-shaped value in `value`, at any depth up to the bound,
+/// decoding a string that holds a JSON object or array as a document of its
+/// own (to [`MAX_DECODE_DEPTH`]).
+fn topologies(value: &Value, depth: usize, decoded: usize, out: &mut Vec<Value>) -> bool {
     if depth > MAX_SEARCH_DEPTH || out.len() > MAX_FOUND {
         return false;
     }
     if looks_like_topology(value) {
-        out.push(value);
+        out.push(value.clone());
     }
     match value {
-        Value::Object(map) => map.values().all(|v| topologies(v, depth + 1, out)),
-        Value::Array(items) => items.iter().all(|v| topologies(v, depth + 1, out)),
+        Value::Object(map) => map.values().all(|v| topologies(v, depth + 1, decoded, out)),
+        Value::Array(items) => items.iter().all(|v| topologies(v, depth + 1, decoded, out)),
+        Value::String(text) => {
+            let trimmed = text.trim_start();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return true;
+            }
+            match serde_json::from_str::<Value>(text) {
+                Ok(inner) if decoded < MAX_DECODE_DEPTH => {
+                    topologies(&inner, depth + 1, decoded + 1, out)
+                }
+                Ok(_) => false,
+                Err(_) => true,
+            }
+        }
         _ => true,
     }
 }
 
-/// Findings for one committed file named `name` with `bytes`: every
-/// topology-shaped value in it, found by content at any depth, and the file
-/// itself if it is named like a topology. A cloud kind, any placement key,
-/// or any disclosure fails (END-026).
+/// The JSON values a text file holds: the whole file, else each line that
+/// parses (JSON Lines), and, when the text mentions both `machines` and
+/// `slots`, every JSON object embedded anywhere in it. `None` when the
+/// embedded search exceeds its bound.
+fn json_values(text: &str) -> Option<Vec<Value>> {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return Some(vec![value]);
+    }
+    let mut values = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('['))
+            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        {
+            values.push(value);
+        }
+    }
+    if text.contains("machines") && text.contains("slots") {
+        let mut starts = 0;
+        let mut at = 0;
+        while let Some(offset) = text[at..].find('{') {
+            let start = at + offset;
+            starts += 1;
+            if starts > MAX_EMBEDDED_STARTS {
+                return None;
+            }
+            let mut stream =
+                serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
+            match stream.next() {
+                Some(Ok(value)) => {
+                    at = start + stream.byte_offset().max(1);
+                    values.push(value);
+                }
+                _ => at = start + 1,
+            }
+        }
+    }
+    Some(values)
+}
+
+/// A YAML-shaped cloud topology: `machines:` and `slots:` keys with a cloud
+/// kind, which no JSON parse finds.
+fn yaml_cloud_topology(text: &str) -> bool {
+    let mut machines = false;
+    let mut slots = false;
+    let mut cloud = false;
+    for line in text.lines() {
+        let line = line.trim().to_ascii_lowercase();
+        machines |= line.starts_with("machines:");
+        slots |= line.starts_with("slots:");
+        let kind = line
+            .strip_prefix("kind:")
+            .map(|v| v.trim().trim_matches(['"', '\'']));
+        cloud |= kind == Some("cloud");
+    }
+    machines && slots && cloud
+}
+
+/// Findings for one committed file named `name` with `bytes`, whatever its
+/// extension: every topology-shaped value its text holds, found by content
+/// at any depth (a JSON document, JSON lines, a JSON object embedded in
+/// other text, or a JSON document held in a string), a YAML-shaped cloud
+/// topology, and the file itself if it is named like a topology. A cloud
+/// kind, any placement key, or any disclosure fails (END-026). A file that
+/// is not UTF-8 text is binary and is not searched.
 #[must_use]
 pub fn check_committed(name: &str, bytes: &[u8]) -> Vec<Finding> {
-    let named = name.contains("multi-node-topology") || name.contains("topology-cloud");
-    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return if named {
-            vec![Finding::new(
-                FindingCode::Malformed,
-                "a committed topology description does not parse",
-            )]
-        } else {
-            Vec::new()
-        };
+    let lower = name.to_ascii_lowercase();
+    let named = lower.contains("multi-node-topology") || lower.contains("topology-cloud");
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => text,
+        _ => {
+            return if named {
+                vec![Finding::new(
+                    FindingCode::Malformed,
+                    "a committed topology description is not text",
+                )]
+            } else {
+                Vec::new()
+            };
+        }
     };
-    let mut found = Vec::new();
     let mut out = Vec::new();
-    if !topologies(&value, 0, &mut found) {
+    if yaml_cloud_topology(text) {
         out.push(Finding::new(
-            FindingCode::Malformed,
-            "the file nests too deeply, or holds too many topology-shaped values, to check",
+            FindingCode::CommittedCloudTopology,
+            "a YAML-shaped topology description of the cloud kind is committed",
         ));
     }
-    if named && !found.iter().any(|f| std::ptr::eq(*f, &value)) {
-        found.insert(0, &value);
+    let Some(values) = json_values(text) else {
+        out.push(Finding::new(
+            FindingCode::Malformed,
+            "the file holds too many embedded JSON values to check",
+        ));
+        return out;
+    };
+    let whole = serde_json::from_str::<Value>(text).ok();
+    if named && whole.is_none() {
+        out.push(Finding::new(
+            FindingCode::Malformed,
+            "a committed topology description does not parse",
+        ));
+        return out;
     }
-    for topology in found {
-        out.extend(check_topology_value(name, topology));
+    let mut found = Vec::new();
+    for value in &values {
+        if !topologies(value, 0, 0, &mut found) {
+            out.push(Finding::new(
+                FindingCode::Malformed,
+                "the file nests too deeply, or holds too many topology-shaped values, to check",
+            ));
+            break;
+        }
+    }
+    if let Some(whole) = whole
+        && named
+        && !found.contains(&whole)
+    {
+        found.insert(0, whole);
+    }
+    for topology in &found {
+        out.extend(check_topology_value(&lower, topology));
     }
     out
 }

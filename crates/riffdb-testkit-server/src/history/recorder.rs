@@ -4,7 +4,7 @@
 //! `tests/endurance_history/recorders/` write the same format with the same
 //! clock; `endurance_history`'s recorder conformance test checks all four.
 
-use super::record::{HISTORY_CLOCK, HISTORY_SCHEMA, Header, Language, Record};
+use super::record::{ClockAnchor, HISTORY_CLOCK, HISTORY_SCHEMA, Header, Language, Record};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write as _};
 use std::path::Path;
@@ -17,6 +17,26 @@ pub fn monotonic_ns() -> u64 {
     let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
     // CLOCK_MONOTONIC is non-negative and far below 2^64 ns.
     u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
+}
+
+/// Unix nanoseconds of the wall clock.
+fn unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// The shared monotonic clock and the wall clock read together: the wall
+/// reading paired with the midpoint of two monotonic readings around it.
+#[must_use]
+pub fn anchor_now() -> ClockAnchor {
+    let before = monotonic_ns();
+    let unix_ns = unix_ns();
+    let after = monotonic_ns();
+    ClockAnchor {
+        monotonic_ns: before + (after.saturating_sub(before)) / 2,
+        unix_ns,
+    }
 }
 
 struct State {
@@ -37,11 +57,28 @@ impl Recorder {
     /// Fails if the file exists or cannot be written, or the worker name is
     /// malformed.
     pub fn create(path: &Path, worker: &str, language: Language) -> io::Result<Self> {
+        Self::create_anchored(path, worker, language, anchor_now())
+    }
+
+    /// Creates a new history file whose header carries `anchor`: the
+    /// validator self-test's fixed clock.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file exists or cannot be written, or the header is
+    /// malformed.
+    pub fn create_anchored(
+        path: &Path,
+        worker: &str,
+        language: Language,
+        anchor: ClockAnchor,
+    ) -> io::Result<Self> {
         let header = Record::Header(Header {
             schema: HISTORY_SCHEMA.into(),
             worker: worker.into(),
             language,
             clock: HISTORY_CLOCK.into(),
+            anchor,
         });
         header.validate().map_err(invalid)?;
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;

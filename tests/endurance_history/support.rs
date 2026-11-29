@@ -625,6 +625,10 @@ impl History {
                     worker: worker.name.into(),
                     language: worker.language,
                     clock: HISTORY_CLOCK.into(),
+                    anchor: ClockAnchor {
+                        monotonic_ns: 1,
+                        unix_ns: 1_800_000_000_000_000_000,
+                    },
                 });
                 let mut effective = 0;
                 let mut ordered: Vec<(u64, usize, &Record)> = worker

@@ -168,6 +168,14 @@ pub enum FindingCode {
     /// A campaign's shake-down receipt is absent, unresolvable, or not a
     /// validated shake-down of the same candidate.
     ShakeDownMissing,
+    /// A database went longer than its profile's gap bound without an
+    /// operation outside a fault window and its grace, or a measured hour
+    /// holds fewer operations than its profile's floor.
+    WorkloadSparse,
+    /// A history fault's injection or recovery, placed on the wall clock by
+    /// the history's clock anchor, lies outside its injecting or healing
+    /// action's window, or the history's anchors disagree.
+    FaultTimeDisagrees,
 }
 
 /// Lowercase hex SHA-256 of `bytes`.

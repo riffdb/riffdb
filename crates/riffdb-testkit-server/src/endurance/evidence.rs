@@ -1,12 +1,13 @@
 //! Facts derived from the recorded history alone: per-database operation
-//! counts and time spans, the history-phase steps, final checkpoints, and
-//! fault windows. The validator classifies from these, never from a
-//! receipt's own summary of them.
+//! counts, time spans, gaps, and hourly density, the history-phase steps,
+//! final checkpoints, fault times, and each file's clock anchor. The
+//! validator classifies from these, never from a receipt's own summary of
+//! them.
 
 use super::manifest::{HistoryStep, Manifest};
 use super::receipt::{HistoryPhaseRecord, Measured};
 use super::topology::ProfileId;
-use crate::history::record::Record;
+use crate::history::record::{ClockAnchor, Record};
 use crate::history::report::Violations;
 use crate::history::stream::Merged;
 use std::collections::BTreeMap;
@@ -14,7 +15,9 @@ use std::io;
 use std::path::PathBuf;
 
 const NS_PER_SECOND: u64 = 1_000_000_000;
-/// The most distinct databases, steps, or faults one history may carry.
+const NS_PER_HOUR: u64 = 3_600 * NS_PER_SECOND;
+/// The most distinct databases, steps, faults, long gaps, or measured hours
+/// one history may carry.
 pub const MAX_FACTS: usize = 65_536;
 
 /// What one database's history shows.
@@ -32,6 +35,13 @@ pub struct DatabaseFacts {
     pub history_phase_operations: u64,
     /// The final checkpoint's declared bound, if one was recorded.
     pub final_bound_ns: Option<u64>,
+    /// Every interval between consecutive operation returns longer than the
+    /// manifest's gap bound for the database's profile: `(from, to)`.
+    pub long_gaps: Vec<(u64, u64)>,
+    /// Operations invoked inside the measured window.
+    pub measured_operations: u64,
+    /// Operations invoked in each full hour of the measured window.
+    pub hourly: Vec<u64>,
 }
 
 impl DatabaseFacts {
@@ -49,8 +59,12 @@ impl DatabaseFacts {
     /// Seconds from the measured window's opening to the last operation.
     #[must_use]
     pub fn measured_seconds(&self) -> u64 {
+        self.measured_ns() / NS_PER_SECOND
+    }
+
+    fn measured_ns(&self) -> u64 {
         match (self.measured_start_ns(), self.last_return_ns) {
-            (Some(start), Some(end)) => end.saturating_sub(start) / NS_PER_SECOND,
+            (Some(start), Some(end)) => end.saturating_sub(start),
             _ => 0,
         }
     }
@@ -63,6 +77,22 @@ pub struct FaultFacts {
     pub injected: u32,
     /// Recoveries recorded under the identifier.
     pub recovered: u32,
+    /// The first injection's time.
+    pub injected_ns: Option<u64>,
+    /// The first recovery's time.
+    pub recovered_ns: Option<u64>,
+}
+
+impl FaultFacts {
+    /// The window this fault excuses, extended by `grace_ns`: from its
+    /// injection to its recovery, or only its injection when it never
+    /// recovered.
+    #[must_use]
+    pub fn window(&self, grace_ns: u64) -> Option<(u64, u64)> {
+        let injected = self.injected_ns?;
+        let end = self.recovered_ns.unwrap_or(injected).max(injected);
+        Some((injected, end.saturating_add(grace_ns)))
+    }
 }
 
 /// Everything derived from one history.
@@ -72,6 +102,10 @@ pub struct HistoryFacts {
     pub databases: BTreeMap<String, DatabaseFacts>,
     /// Per fault identifier.
     pub faults: BTreeMap<String, FaultFacts>,
+    /// Each history file's clock anchor, in file order.
+    pub anchors: Vec<ClockAnchor>,
+    /// Whether more long gaps were found than the facts hold.
+    pub gaps_overflowed: bool,
 }
 
 fn operation(record: &Record) -> Option<(&str, u64, u64)> {
@@ -85,24 +119,49 @@ fn operation(record: &Record) -> Option<(&str, u64, u64)> {
 }
 
 impl HistoryFacts {
-    /// Derives the facts of `files` in two linear passes.
+    /// Derives the facts of `files` in two linear passes, measuring gaps
+    /// against each database's profile bound in `manifest`.
     ///
     /// # Errors
     ///
     /// Fails if a file cannot be read, or the history exceeds the facts'
     /// bound.
-    pub fn scan(files: &[PathBuf]) -> io::Result<Self> {
+    pub fn scan(files: &[PathBuf], manifest: &Manifest) -> io::Result<Self> {
+        let gap_bound = manifest
+            .databases
+            .iter()
+            .filter_map(|d| {
+                manifest.profile(d.profile).map(|p| {
+                    (
+                        d.database.as_str(),
+                        u64::from(p.max_operation_gap_seconds) * NS_PER_SECOND,
+                    )
+                })
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut facts = Self::default();
         let mut ignored = Violations::default();
         let mut merged = Merged::open(files, &mut ignored)?;
+        facts.anchors = merged.anchors().into_iter().map(|(_, a)| a).collect();
         while let Some(located) = merged.next(&mut ignored)? {
             let record = &located.record;
             if let Some((database, invoke, ret)) = operation(record) {
+                let bound = gap_bound.get(database).copied();
                 let entry = facts.database(database)?;
                 entry.operations += 1;
                 entry.first_invoke_ns =
                     Some(entry.first_invoke_ns.map_or(invoke, |f| f.min(invoke)));
-                entry.last_return_ns = Some(entry.last_return_ns.map_or(ret, |l| l.max(ret)));
+                let previous = entry.last_return_ns;
+                entry.last_return_ns = Some(previous.map_or(ret, |l| l.max(ret)));
+                if let (Some(previous), Some(bound)) = (previous, bound)
+                    && ret.saturating_sub(previous) > bound
+                {
+                    if entry.long_gaps.len() < MAX_FACTS {
+                        entry.long_gaps.push((previous, ret));
+                    } else {
+                        facts.gaps_overflowed = true;
+                    }
+                }
                 continue;
             }
             match record {
@@ -118,30 +177,56 @@ impl HistoryFacts {
                 Record::Checkpoint(c) if c.final_checkpoint => {
                     facts.database(&c.database)?.final_bound_ns = Some(c.bound_ns);
                 }
-                Record::Fault(f) => facts.fault(&f.id)?.injected += 1,
-                Record::Recovered(r) => facts.fault(&r.id)?.recovered += 1,
+                Record::Fault(f) => {
+                    let fault = facts.fault(&f.id)?;
+                    fault.injected += 1;
+                    fault.injected_ns.get_or_insert(f.injected_ns);
+                }
+                Record::Recovered(r) => {
+                    let fault = facts.fault(&r.id)?;
+                    fault.recovered += 1;
+                    fault.recovered_ns.get_or_insert(r.recovered_ns);
+                }
                 _ => {}
             }
         }
-        let ends = facts
+        // The second pass places each operation against its database's
+        // history phase and measured window.
+        let windows = facts
             .databases
             .iter()
-            .filter_map(|(d, f)| {
-                f.steps
-                    .iter()
-                    .map(|s| s.2)
-                    .max()
-                    .map(|end| (d.clone(), end))
+            .map(|(d, f)| {
+                let steps_end = f.steps.iter().map(|s| s.2).max();
+                let start = f.measured_start_ns().unwrap_or(0);
+                let hours = usize::try_from(f.measured_ns() / NS_PER_HOUR)
+                    .unwrap_or(usize::MAX)
+                    .min(MAX_FACTS);
+                (d.clone(), (steps_end, start, hours))
             })
             .collect::<BTreeMap<_, _>>();
-        if !ends.is_empty() {
-            let mut merged = Merged::open(files, &mut ignored)?;
-            while let Some(located) = merged.next(&mut ignored)? {
-                if let Some((database, invoke, _)) = operation(&located.record)
-                    && ends.get(database).is_some_and(|end| invoke <= *end)
-                    && let Some(entry) = facts.databases.get_mut(database)
-                {
-                    entry.history_phase_operations += 1;
+        for (database, (_, _, hours)) in &windows {
+            if let Some(entry) = facts.databases.get_mut(database) {
+                entry.hourly = vec![0; *hours];
+            }
+        }
+        let mut merged = Merged::open(files, &mut ignored)?;
+        while let Some(located) = merged.next(&mut ignored)? {
+            let Some((database, invoke, _)) = operation(&located.record) else {
+                continue;
+            };
+            let (Some(&(steps_end, start, _)), Some(entry)) =
+                (windows.get(database), facts.databases.get_mut(database))
+            else {
+                continue;
+            };
+            if steps_end.is_some_and(|end| invoke <= end) {
+                entry.history_phase_operations += 1;
+            }
+            if invoke >= start {
+                entry.measured_operations += 1;
+                let hour = usize::try_from((invoke - start) / NS_PER_HOUR).unwrap_or(usize::MAX);
+                if let Some(count) = entry.hourly.get_mut(hour) {
+                    *count += 1;
                 }
             }
         }
@@ -160,6 +245,43 @@ impl HistoryFacts {
             return Err(super::invalid("the history names too many faults"));
         }
         Ok(self.faults.entry(id.to_owned()).or_default())
+    }
+
+    /// The longest stretch of `database`'s history with no operation
+    /// returning and no fault window (extended by `grace_ns`) open, in
+    /// nanoseconds.
+    #[must_use]
+    pub fn longest_unexcused_gap_ns(&self, database: &str, grace_ns: u64) -> u64 {
+        let Some(facts) = self.databases.get(database) else {
+            return 0;
+        };
+        let mut windows = self
+            .faults
+            .values()
+            .filter_map(|f| f.window(grace_ns))
+            .collect::<Vec<_>>();
+        windows.sort_unstable();
+        let mut longest = 0;
+        for &(from, to) in &facts.long_gaps {
+            // Walk the gap, skipping every window that overlaps it.
+            let mut cursor = from;
+            for &(open, close) in &windows {
+                if close < cursor || open > to {
+                    continue;
+                }
+                if open > cursor {
+                    longest = longest.max(open - cursor);
+                }
+                cursor = cursor.max(close);
+                if cursor >= to {
+                    break;
+                }
+            }
+            if cursor < to {
+                longest = longest.max(to - cursor);
+            }
+        }
+        longest
     }
 
     /// Each manifest profile's measured seconds: the shortest measured

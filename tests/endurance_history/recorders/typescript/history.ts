@@ -40,6 +40,17 @@ export function monotonicNs(): bigint {
   return process.hrtime.bigint();
 }
 
+/**
+ * The shared monotonic clock and the wall clock read together: the wall
+ * reading paired with the midpoint of two monotonic readings around it.
+ */
+export function clockAnchor(): { monotonic_ns: bigint; unix_ns: bigint } {
+  const before = monotonicNs();
+  const unix = BigInt(Date.now()) * 1_000_000n;
+  const after = monotonicNs();
+  return { monotonic_ns: before + (after - before) / 2n, unix_ns: unix };
+}
+
 /** Lowercase hex SHA-256. */
 export function digest(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
@@ -84,7 +95,14 @@ export class Recorder {
   /** Creates a new history file (it must not exist) and writes its header. */
   constructor(path: string, worker: string, language = "typescript") {
     this.fd = openSync(path, "wx");
-    this.line({ kind: "header", schema: SCHEMA, worker, language, clock: CLOCK });
+    this.line({
+      kind: "header",
+      schema: SCHEMA,
+      worker,
+      language,
+      clock: CLOCK,
+      anchor: clockAnchor(),
+    });
   }
 
   /** Records an operation that has just returned. */

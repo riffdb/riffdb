@@ -113,16 +113,45 @@ impl Action {
     /// record named by the action's identifier.
     #[must_use]
     pub const fn injects(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            // A zero delay removes one; it heals.
+            Self::Delay { millis, .. } => *millis > 0,
             Self::Sever { .. }
-                | Self::Delay { .. }
-                | Self::Partition { .. }
-                | Self::StorageStall { .. }
-                | Self::ClockStep { .. }
-                | Self::Kill { .. }
-                | Self::Stop { .. }
-        )
+            | Self::Partition { .. }
+            | Self::StorageStall { .. }
+            | Self::ClockStep { .. }
+            | Self::Kill { .. }
+            | Self::Stop { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether running this action may close the fault `injector` opened:
+    /// a heal of one of its links, a zero delay on its delayed link, a
+    /// restart of its killed slot, a resume of its stopped slot, or, for a
+    /// fault that ends by itself (a storage stall or a clock step), the
+    /// injecting action itself.
+    #[must_use]
+    pub fn heals(&self, injector: &Self) -> bool {
+        match (injector, self) {
+            (
+                Self::Sever { .. } | Self::Delay { .. } | Self::Partition { .. },
+                Self::HealAll {},
+            ) => true,
+            (Self::Sever { link }, Self::Heal { link: healed }) => link == healed,
+            (Self::Partition { links }, Self::Heal { link }) => links.contains(link),
+            (
+                Self::Delay { link, .. },
+                Self::Delay {
+                    link: other,
+                    millis: 0,
+                },
+            ) => link == other,
+            (Self::Kill { slot }, Self::Restart { slot: other })
+            | (Self::Stop { slot }, Self::Resume { slot: other }) => slot == other,
+            (Self::StorageStall { .. } | Self::ClockStep { .. }, _) => self == injector,
+            _ => false,
+        }
     }
 
     /// The slot the action targets, if one.

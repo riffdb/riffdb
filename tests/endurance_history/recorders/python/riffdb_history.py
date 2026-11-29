@@ -39,6 +39,15 @@ _ORDER_FIELDS = {
 }
 
 
+def clock_anchor():
+    """The shared monotonic clock and the wall clock read together: the wall
+    reading paired with the midpoint of two monotonic readings around it."""
+    before = monotonic_ns()
+    unix = time.time_ns()
+    after = monotonic_ns()
+    return {"monotonic_ns": before + (after - before) // 2, "unix_ns": unix}
+
+
 def monotonic_ns():
     """Nanoseconds of CLOCK_MONOTONIC, the clock every recorder shares."""
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
@@ -60,7 +69,8 @@ class Recorder:
         self._lock = threading.Lock()
         self._last_order = 0
         self._line({"kind": "header", "schema": SCHEMA, "worker": worker,
-                    "language": language, "clock": CLOCK})
+                    "language": language, "clock": CLOCK,
+                    "anchor": clock_anchor()})
 
     def finish(self, build):
         """Records an operation that has just returned; `build(return_ns)`

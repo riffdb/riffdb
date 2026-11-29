@@ -149,6 +149,9 @@ fn classify_token(token: &str) -> Option<DisclosureClass> {
     if token.starts_with("--") && token[2..].starts_with(|c: char| c.is_ascii_alphabetic()) {
         return Some(C::ProcessArguments);
     }
+    if is_known_token(token) {
+        return Some(C::Credential);
+    }
     if token.contains('@') && token.split('@').all(|part| !part.is_empty()) {
         return Some(C::ProjectOrAccount);
     }
@@ -157,9 +160,6 @@ fn classify_token(token: &str) -> Option<DisclosureClass> {
     }
     if token.eq_ignore_ascii_case("localhost") || is_hostname(token) {
         return Some(C::Hostname);
-    }
-    if is_known_token(token) {
-        return Some(C::Credential);
     }
     if is_generic_instance_name(token) || is_aws_resource(token) || is_numeric_resource_id(token) {
         return Some(C::ResourceName);
@@ -225,15 +225,20 @@ fn is_hostname(token: &str) -> bool {
         && !EXTENSIONS.contains(&last.to_ascii_lowercase().as_str())
 }
 
-/// The discreet generic instance names of ADR-0386 decision 6 (`test1`).
+/// A bare instance name: the discreet generic names of ADR-0386 decision 6
+/// (`test1`), the same with a separator (`test-1`, `vm_2`), and a console's
+/// generated default (`instance-20261128-101500`, `instance-1`).
 fn is_generic_instance_name(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
-    ["test", "node", "vm", "instance", "host"]
+    ["test", "node", "vm", "instance", "host", "server", "worker"]
         .iter()
         .any(|stem| {
-            lower
-                .strip_prefix(stem)
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            lower.strip_prefix(stem).is_some_and(|rest| {
+                let rest = rest.strip_prefix(['-', '_']).unwrap_or(rest);
+                !rest.is_empty()
+                    && rest.starts_with(|c: char| c.is_ascii_digit())
+                    && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            })
         })
 }
 
@@ -264,7 +269,8 @@ fn has_iso_timestamp(text: &str) -> bool {
 }
 
 /// A token in a provider's documented credential format: GitHub
-/// (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), Slack
+/// (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), Anthropic API
+/// keys (`sk-ant-`), HashiCorp Vault tokens (`hvs.`, `hvb.`, `hvr.`), Slack
 /// (`xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`), AWS access keys
 /// (`AKIA`/`ASIA` and 16 more), and Google API keys (`AIza` and 35 more).
 fn is_known_token(token: &str) -> bool {
@@ -279,6 +285,8 @@ fn is_known_token(token: &str) -> bool {
     ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
         .iter()
         .any(|p| tail(p, 20))
+        || tail("sk-ant-", 20)
+        || ["hvs.", "hvb.", "hvr."].iter().any(|p| tail(p, 20))
         || tail("github_pat_", 20)
         || ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
             .iter()
@@ -457,6 +465,301 @@ fn walk(value: &Value, path: &mut String, depth: usize, out: &mut Vec<Finding>) 
                 report(out, class, path);
             }
         }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// The shape a string of committed evidence must have, chosen by the key
+/// that holds it. The evidence schemas are closed, so every string field has
+/// one; a string under any other key is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StringShape {
+    /// A closed enumeration value: lowercase snake case.
+    Enum,
+    /// A lowercase hex digest of 64 digits.
+    Digest,
+    /// A full 40-digit lowercase hex commit name.
+    Revision,
+    /// A slot, link, machine, disk, action, scenario, database, operation,
+    /// key, checkpoint, worker, or package name, an element, an error code,
+    /// or a `gate-*` idempotency key: a bounded name.
+    Name,
+    /// An evidence schema name.
+    Schema,
+    /// The history checker's identity.
+    Checker,
+    /// The history clock's name.
+    Clock,
+    /// A release version.
+    Version,
+    /// A witness observation from the closed vocabulary.
+    Witness,
+    /// Bounded prose from a closed character set: a finding or violation
+    /// detail, or a catalog scenario's timing or witness description.
+    Prose,
+    /// A quoted history record, checked as a record.
+    Excerpt,
+}
+
+fn shape_of(key: &str) -> Option<StringShape> {
+    use StringShape as S;
+    if key.ends_with("_sha256") || key.ends_with("_digest") {
+        return Some(S::Digest);
+    }
+    Some(match key {
+        "kind"
+        | "class"
+        | "classification"
+        | "derived"
+        | "partial_cause"
+        | "commit_acknowledgement"
+        | "commit_profile"
+        | "family"
+        | "outcome"
+        | "phase"
+        | "policy"
+        | "profile"
+        | "provider"
+        | "provisioning"
+        | "purpose"
+        | "result"
+        | "role"
+        | "language"
+        | "skipped"
+        | "reason"
+        | "code"
+        | "step"
+        | "steps" => S::Enum,
+        "revision" => S::Revision,
+        "action"
+        | "id"
+        | "slot"
+        | "machine"
+        | "disk"
+        | "link"
+        | "links"
+        | "from"
+        | "to"
+        | "node"
+        | "primary"
+        | "followers"
+        | "voters"
+        | "database"
+        | "op"
+        | "key"
+        | "checkpoint"
+        | "worker"
+        | "scenario"
+        | "prerequisites"
+        | "idempotency_key"
+        | "element"
+        | "elements"
+        | "error"
+        | "maintainer_approval"
+        | "names" => S::Name,
+        "schema" => S::Schema,
+        "checker" => S::Checker,
+        "clock" => S::Clock,
+        "version" => S::Version,
+        "observation" => S::Witness,
+        "detail" | "timing" | "witness" => S::Prose,
+        "excerpt" => S::Excerpt,
+        _ => return None,
+    })
+}
+
+fn is_enum(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 64
+        && text.as_bytes()[0].is_ascii_lowercase()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_name(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= super::MAX_ID
+        && text.as_bytes()[0].is_ascii_alphanumeric()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Prose from a closed character set: letters, digits, spaces, and plain
+/// punctuation; no `.` or `:` joining two alphanumerics (a hostname, an
+/// address, a port), no `/` or `@`, no token mixing letters and digits
+/// longer than 16 characters, and no run of 16 or more digits.
+fn is_prose(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if text.is_empty() || text.len() > 512 {
+        return false;
+    }
+    let allowed = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b' ' | b'\''
+                    | b','
+                    | b'.'
+                    | b';'
+                    | b':'
+                    | b'('
+                    | b')'
+                    | b'-'
+                    | b'_'
+                    | b'?'
+                    | b'!'
+                    | b'"'
+                    | b'{'
+                    | b'}'
+                    | b'['
+                    | b']'
+                    | b'='
+                    | b'<'
+                    | b'>'
+                    | b'+'
+                    | b'*'
+                    | b'%'
+            )
+    };
+    if !bytes.iter().all(|b| allowed(*b)) {
+        return false;
+    }
+    for (i, b) in bytes.iter().enumerate() {
+        if matches!(b, b'.' | b':')
+            && i > 0
+            && bytes[i - 1].is_ascii_alphanumeric()
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return false;
+        }
+    }
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .all(|token| {
+            let letters = token.bytes().any(|b| b.is_ascii_alphabetic());
+            let digits = token.bytes().filter(u8::is_ascii_digit).count();
+            if letters && digits > 0 {
+                token.len() <= 16
+            } else {
+                digits < 16 && token.len() <= 40
+            }
+        })
+}
+
+fn shape_holds(shape: StringShape, text: &str, depth: usize, out: &mut Vec<Finding>) -> bool {
+    use StringShape as S;
+    match shape {
+        S::Enum => is_enum(text),
+        S::Digest => super::is_sha256_hex(text),
+        S::Revision => super::attempt::is_revision(text),
+        S::Name => is_name(text),
+        S::Schema => text
+            .strip_prefix("riffdb.multi-node-endurance-")
+            .and_then(|rest| rest.strip_suffix("/v1"))
+            .is_some_and(|middle| {
+                !middle.is_empty() && middle.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            }),
+        S::Checker => text == crate::history::CHECKER,
+        S::Clock => text == crate::history::record::HISTORY_CLOCK,
+        S::Version => {
+            !text.is_empty()
+                && text.len() <= 32
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                && text.split('.').count() == 3
+        }
+        S::Witness => super::action::witness::VOCABULARY.contains(&text),
+        S::Prose => is_prose(text),
+        S::Excerpt => match serde_json::from_str::<Value>(text) {
+            Ok(record) if record.is_object() => {
+                let before = out.len();
+                shapes(&record, None, depth + 1, &mut String::from("/excerpt"), out);
+                out.len() == before
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Every string of committed evidence that is not of its field's allowed
+/// shape, every string under a key no evidence schema has, and every object
+/// key that is not a bounded name, at most [`MAX_FINDINGS`]. Refusing
+/// anything outside the closed schema is the first layer of the redaction
+/// check; [`scan`]'s patterns are the second.
+#[must_use]
+pub fn shape_findings(value: &Value) -> Vec<Finding> {
+    let mut out = Vec::new();
+    shapes(value, None, 0, &mut String::new(), &mut out);
+    out
+}
+
+fn refuse(out: &mut Vec<Finding>, what: &str, path: &str) {
+    if out.len() < MAX_FINDINGS {
+        out.push(Finding::new(
+            FindingCode::Disclosure,
+            format!("{what} at {}", if path.is_empty() { "/" } else { path }),
+        ));
+    }
+}
+
+fn shapes(
+    value: &Value,
+    key: Option<&str>,
+    depth: usize,
+    path: &mut String,
+    out: &mut Vec<Finding>,
+) {
+    if depth > MAX_DEPTH {
+        refuse(out, "nesting past the bound", path);
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (name, inner) in map {
+                let saved = path.len();
+                path.push('/');
+                path.extend(
+                    name.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .take(32),
+                );
+                if !is_name(name) {
+                    refuse(out, "a key that is not a bounded name", path);
+                } else if key == Some("binaries") {
+                    // A map from binary names to their digests.
+                    shapes(inner, Some("binary_sha256"), depth + 1, path, out);
+                } else if key == Some("counts") {
+                    // A map from violation classes to counts.
+                    shapes(inner, Some("count"), depth + 1, path, out);
+                } else {
+                    shapes(inner, Some(name), depth + 1, path, out);
+                }
+                path.truncate(saved);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let saved = path.len();
+                path.push('/');
+                path.push_str(&index.to_string());
+                shapes(item, key, depth + 1, path, out);
+                path.truncate(saved);
+            }
+        }
+        Value::String(text) => match key.and_then(shape_of) {
+            None => refuse(out, "a string under a key no evidence schema has", path),
+            Some(shape) => {
+                if !shape_holds(shape, text, depth, out) {
+                    refuse(
+                        out,
+                        &format!("a string not of its field's {shape:?} shape"),
+                        path,
+                    );
+                }
+            }
+        },
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }

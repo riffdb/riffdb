@@ -329,7 +329,100 @@ fn rejections(inputs: &Inputs<'_>, facts: &HistoryFacts) -> std::io::Result<Vec<
         }
     }
     evidence_findings(inputs, facts, &mut out);
+    fault_time_findings(inputs, facts, &mut out);
+    if facts.gaps_overflowed {
+        push(
+            &mut out,
+            FindingCode::Malformed,
+            "the history holds more long operation gaps than the validator bounds",
+        );
+    }
     Ok(out)
+}
+
+/// How far a history time placed on the wall clock may lie outside the
+/// action window it must fall in: the anchor's pairing error and the action
+/// result's millisecond rounding, with room to spare.
+pub const FAULT_TIME_TOLERANCE_MS: u64 = 1_000;
+/// How far two history files' clock anchors may disagree.
+pub const ANCHOR_AGREEMENT_NS: i128 = 1_000_000_000;
+
+/// The history's clock anchors agree and lie inside the attempt, and each
+/// history fault's injection lies inside its injecting action's window and
+/// its recovery inside a healing action's window, on the wall clock.
+fn fault_time_findings(inputs: &Inputs<'_>, facts: &HistoryFacts, out: &mut Vec<Finding>) {
+    let mut bad = |detail: String| out.push(Finding::new(FindingCode::FaultTimeDisagrees, detail));
+    let Some(anchor) = facts.anchors.first().copied() else {
+        bad("the history carries no clock anchor".into());
+        return;
+    };
+    if facts.anchors.len() != inputs.history.files.len()
+        || facts
+            .anchors
+            .iter()
+            .any(|a| (a.offset_ns() - anchor.offset_ns()).abs() > ANCHOR_AGREEMENT_NS)
+    {
+        bad("the history files' clock anchors disagree".into());
+    }
+    let registered = inputs
+        .ledger
+        .entry(inputs.receipt.attempt)
+        .map_or(0, |e| e.registered_ms);
+    let provider = &inputs.provider.document;
+    let last = provider
+        .machines
+        .iter()
+        .flat_map(|m| [Some(m.created_ms), m.deleted_ms])
+        .flatten()
+        .max()
+        .unwrap_or(u64::MAX);
+    let at = anchor.unix_ns / 1_000_000;
+    if at.saturating_add(FAULT_TIME_TOLERANCE_MS) < registered
+        || at > last.saturating_add(FAULT_TIME_TOLERANCE_MS)
+    {
+        bad("the history's clock anchor lies outside the attempt".into());
+    }
+    let inside = |ns: u64, result: &ActionResult| {
+        anchor.unix_ms(ns).is_some_and(|ms| {
+            result.started_ms.saturating_sub(FAULT_TIME_TOLERANCE_MS) <= ms
+                && ms <= result.finished_ms.saturating_add(FAULT_TIME_TOLERANCE_MS)
+        })
+    };
+    let schedule = &inputs.schedule.document;
+    let scheduled = |id: &str| schedule.actions.iter().find(|a| a.id == id);
+    for (id, fault) in &facts.faults {
+        let Some(injector) = inputs.action_results.iter().find(|r| r.action == *id) else {
+            // A fault no action injected is reported by the evidence check.
+            continue;
+        };
+        let Some(injecting) = scheduled(id) else {
+            continue;
+        };
+        if fault.injected != 1 || fault.recovered > 1 {
+            bad(format!(
+                "fault {id:.64} is recorded other than once, or recovers twice"
+            ));
+            continue;
+        }
+        if !fault.injected_ns.is_some_and(|ns| inside(ns, injector)) {
+            bad(format!(
+                "fault {id:.64}'s injection lies outside its action's window"
+            ));
+        }
+        if let Some(recovered) = fault.recovered_ns {
+            let healed = inputs.action_results.iter().any(|healer| {
+                healer.outcome == super::action::Outcome::Ok
+                    && healer.started_ms >= injector.started_ms
+                    && scheduled(&healer.action).is_some_and(|h| h.action.heals(&injecting.action))
+                    && inside(recovered, healer)
+            });
+            if !healed {
+                bad(format!(
+                    "fault {id:.64}'s recovery lies outside every healing action's window"
+                ));
+            }
+        }
+    }
 }
 
 /// The window of `phase` as the receipt records it, closed by its end, the
@@ -751,7 +844,7 @@ impl Classes {
     }
 }
 
-fn budget_classes(inputs: &Inputs<'_>, classes: &mut Classes) {
+fn budget_classes(inputs: &Inputs<'_>, facts: &HistoryFacts, classes: &mut Classes) {
     let receipt = inputs.receipt;
     let manifest = &inputs.manifest.document;
     let provider = &inputs.provider.document;
@@ -819,6 +912,44 @@ fn budget_classes(inputs: &Inputs<'_>, classes: &mut Classes) {
             );
         }
     }
+    // The workload ran throughout: no database of a profile went longer
+    // than its gap bound without an operation, outside a fault window and
+    // its grace, and the measured window holds the profile's operation
+    // floor in every full hour and as a whole.
+    let grace_ns = manifest.checker_config().retry_grace_ns;
+    for binding in &manifest.databases {
+        let Some(policy) = manifest.profile(binding.profile) else {
+            continue;
+        };
+        let gap_ns = facts.longest_unexcused_gap_ns(&binding.database, grace_ns);
+        if gap_ns > u64::from(policy.max_operation_gap_seconds) * 1_000_000_000 {
+            push(
+                &mut classes.interrupted,
+                FindingCode::WorkloadSparse,
+                format!(
+                    "database {:.64} went {} seconds without an operation outside a fault window",
+                    binding.database,
+                    gap_ns / 1_000_000_000
+                ),
+            );
+        }
+        if let Some(database) = facts.databases.get(&binding.database) {
+            let floor = u64::from(policy.min_operations_per_hour);
+            let sparse_hour = database.hourly.iter().any(|count| *count < floor);
+            let whole = u128::from(database.measured_operations) * 3_600
+                < u128::from(floor) * u128::from(database.measured_seconds());
+            if sparse_hour || whole {
+                push(
+                    &mut classes.interrupted,
+                    FindingCode::WorkloadSparse,
+                    format!(
+                        "database {:.64}'s measured window holds fewer than {floor} operations an hour",
+                        binding.database
+                    ),
+                );
+            }
+        }
+    }
     for policy in &manifest.profiles {
         let measured = receipt
             .measured
@@ -854,6 +985,23 @@ fn host_classes(inputs: &Inputs<'_>, classes: &mut Classes) {
             Some(record) => classes.invalid_host.extend(record.finding()),
         }
     }
+    // A cloud topology's machines are distinct hosts: no two share a boot
+    // identity. (The local topology's machines share the workstation's.)
+    if inputs.topology.kind == super::topology::TopologyKind::Cloud {
+        let mut boots = BTreeSet::new();
+        for record in &receipt.host_validity {
+            if !boots.insert(record.preflight.boot_sha256.as_str()) {
+                push(
+                    &mut classes.invalid_host,
+                    FindingCode::HostInvalid,
+                    format!(
+                        "machine {:.64} shares another machine's boot identity",
+                        record.machine
+                    ),
+                );
+            }
+        }
+    }
     if inputs.manifest.document.kind != AttemptKind::ShakeDown {
         for machine in &inputs.provider.document.machines {
             if machine.provisioning != Provisioning::Standard {
@@ -867,7 +1015,28 @@ fn host_classes(inputs: &Inputs<'_>, classes: &mut Classes) {
     }
 }
 
-fn scenario_classes(inputs: &Inputs<'_>, coverage: &[Coverage], classes: &mut Classes) {
+fn scenario_classes(
+    inputs: &Inputs<'_>,
+    facts: &HistoryFacts,
+    coverage: &[Coverage],
+    classes: &mut Classes,
+) {
+    // A fault whose recovery was never observed leaves its scenario
+    // unwitnessed (ADR-0385 decision 9), whatever its action results claim.
+    let unrecovered = inputs
+        .schedule
+        .document
+        .actions
+        .iter()
+        .filter(|a| a.action.injects())
+        .filter(|a| {
+            facts
+                .faults
+                .get(&a.id)
+                .is_some_and(|f| f.injected > 0 && f.recovered == 0)
+        })
+        .filter_map(|a| a.scenario.as_deref())
+        .collect::<BTreeSet<_>>();
     for scenario in &inputs.catalog.document.scenarios {
         let open = scenario
             .prerequisites
@@ -896,7 +1065,7 @@ fn scenario_classes(inputs: &Inputs<'_>, coverage: &[Coverage], classes: &mut Cl
                 FindingCode::ScenarioSkipped,
                 format!("scenario {:.16} was skipped or failed", scenario.id),
             );
-        } else if cover.witnessed < cover.runs {
+        } else if cover.witnessed < cover.runs || unrecovered.contains(scenario.id.as_str()) {
             push(
                 &mut classes.partial_other,
                 FindingCode::ScenarioUnwitnessed,
@@ -922,7 +1091,7 @@ fn scenario_classes(inputs: &Inputs<'_>, coverage: &[Coverage], classes: &mut Cl
 pub fn validate(inputs: &Inputs<'_>) -> std::io::Result<Verdict> {
     let receipt = inputs.receipt;
     let manifest = &inputs.manifest.document;
-    let facts = HistoryFacts::scan(&inputs.history.files)?;
+    let facts = HistoryFacts::scan(&inputs.history.files, manifest)?;
     let mut rejected = rejections(inputs, &facts)?;
     let coverage = coverage(
         &inputs.catalog.document,
@@ -1000,9 +1169,9 @@ pub fn validate(inputs: &Inputs<'_>) -> std::io::Result<Verdict> {
             ),
         }
     }
-    budget_classes(inputs, &mut classes);
+    budget_classes(inputs, &facts, &mut classes);
     host_classes(inputs, &mut classes);
-    scenario_classes(inputs, &coverage, &mut classes);
+    scenario_classes(inputs, &facts, &coverage, &mut classes);
     let (class, partial_cause) = classes.derive(manifest.kind);
     let findings = classes.into_findings();
     if receipt.classification != class || receipt.partial_cause != partial_cause {

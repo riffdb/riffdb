@@ -5,7 +5,7 @@
 //! files. A malformed or out-of-order line is a `malformed_history` violation
 //! and is skipped, so a damaged history never passes.
 
-use super::record::{MAX_LINE_BYTES, Record};
+use super::record::{ClockAnchor, MAX_LINE_BYTES, Record};
 use super::report::{OpRef, Violation, ViolationClass, Violations};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -32,6 +32,7 @@ struct Source {
     reader: BufReader<File>,
     offset: u64,
     worker: Arc<str>,
+    anchor: Option<ClockAnchor>,
     last_order: u64,
 }
 
@@ -42,6 +43,7 @@ impl Source {
             reader: BufReader::new(File::open(path)?),
             offset: 0,
             worker: Arc::from(""),
+            anchor: None,
             last_order: 0,
         };
         let at = OpRef {
@@ -51,6 +53,7 @@ impl Source {
         match source.line(violations)? {
             Some(Some(Record::Header(header))) => {
                 source.worker = Arc::from(header.worker.as_str());
+                source.anchor = Some(header.anchor);
                 Ok(Some(source))
             }
             _ => {
@@ -183,6 +186,15 @@ impl Merged {
             self.pending[slot] = Some(next);
         }
         Ok(())
+    }
+
+    /// Each opened file's index and clock anchor, in file order.
+    #[must_use]
+    pub fn anchors(&self) -> Vec<(u32, ClockAnchor)> {
+        self.sources
+            .iter()
+            .filter_map(|source| source.anchor.map(|anchor| (source.index, anchor)))
+            .collect()
     }
 
     /// The next record in order time, ties broken by file and offset.

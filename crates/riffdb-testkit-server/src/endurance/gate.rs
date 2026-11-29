@@ -21,7 +21,7 @@
 //! causal read at the head, a killed daemon's exit is observed. The final
 //! checkpoint pages every log from every node at one token.
 
-use super::action::{ActionResult, Outcome, SkipReason, Witness};
+use super::action::{ActionResult, Outcome, SkipReason, Witness, witness};
 use super::attempt::{Attempt, now_ms};
 use super::budget::Phase;
 use super::catalog::Catalog;
@@ -150,6 +150,10 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CATCH_UP_ATTEMPTS: u32 = 6;
 /// The writes a stalled follower must stay behind across.
 const STALL_ROUNDS: u32 = 3;
+/// The shortest interval between two workload steps: at most ten steps, or
+/// twenty operations, a second, which keeps a minute's history well inside
+/// the 4 MiB evidence bound.
+const STEP_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a stopped daemon is given to answer health before it counts as
 /// unresponsive.
 const UNRESPONSIVE_WITHIN: Duration = Duration::from_secs(2);
@@ -379,6 +383,8 @@ struct Cluster {
     /// holds.
     open_faults: BTreeMap<String, BTreeSet<String>>,
     severed: BTreeSet<String>,
+    /// Links carrying an injected delay.
+    delayed: BTreeSet<String>,
     /// The final checkpoint's bound, from the manifest.
     checkpoint_bound_ns: u64,
 }
@@ -814,8 +820,9 @@ hold_id = "{hold}"
     }
 
     /// Closes `target`'s part of every open fault, but only on an observed
-    /// recovery: an unobserved one leaves the fault open, and a complete
-    /// history with an open fault fails. A fault closes once no target
+    /// recovery: an unobserved one leaves the fault open, its excusal window
+    /// ends at its injection, and the validator classes its scenario
+    /// unwitnessed (ADR-0385 decision 9). A fault closes once no target
     /// remains.
     fn recovered(&mut self, target: &str, observed: bool) -> io::Result<()> {
         if !observed {
@@ -853,13 +860,13 @@ hold_id = "{hold}"
     /// written after the cut reaches it), and at the end every other
     /// reachable follower catches up to the advanced head while the severed
     /// one still has not passed the cut.
-    async fn stalled(&mut self, follower: &str) -> io::Result<Option<String>> {
+    async fn stalled(&mut self, follower: &str) -> io::Result<bool> {
         let cut = self.head;
         for _ in 0..STALL_ROUNDS {
             self.write().await?;
             let applied = self.applied(follower).await?;
             if self.head <= cut || applied > cut {
-                return Ok(None);
+                return Ok(false);
             }
         }
         let peers = self
@@ -869,16 +876,10 @@ hold_id = "{hold}"
             .collect::<Vec<_>>();
         for peer in peers {
             if self.caught_up(&peer).await?.is_none() {
-                return Ok(None);
+                return Ok(false);
             }
         }
-        if self.applied(follower).await? > cut {
-            return Ok(None);
-        }
-        Ok(Some(
-            "the severed follower stayed at or below the head at the cut across a bounded series of writes while the head and its peers advanced"
-                .to_owned(),
-        ))
+        Ok(self.applied(follower).await? <= cut)
     }
 
     /// Whether the delayed `follower` trails the head after a write.
@@ -896,9 +897,7 @@ hold_id = "{hold}"
         // attempts is bounded.
         for _ in 0..CATCH_UP_ATTEMPTS {
             if self.read(follower, ReadPolicy::Causal, 0).await? {
-                return Ok(Some(
-                    "a causal read at the follower reached the primary head".to_owned(),
-                ));
+                return Ok(Some(witness::FOLLOWER_CAUGHT_UP.to_owned()));
             }
         }
         Ok(None)
@@ -933,12 +932,9 @@ hold_id = "{hold}"
                     .collect::<Vec<_>>();
                 let mut all = !followers.is_empty();
                 for follower in followers {
-                    all &= self.stalled(&follower).await?.is_some();
+                    all &= self.stalled(&follower).await?;
                 }
-                witness = all.then(|| {
-                    "each severed follower's applied frontier stalled below the primary head"
-                        .to_owned()
-                });
+                witness = all.then(|| witness::SEVER_STALLED.to_owned());
             }
             LocalMechanism::Heal(link) => {
                 self.relays.link(&link)?.heal();
@@ -951,7 +947,8 @@ hold_id = "{hold}"
             }
             LocalMechanism::HealAll => {
                 self.relays.heal_all();
-                let links = std::mem::take(&mut self.severed);
+                let mut links = std::mem::take(&mut self.severed);
+                links.append(&mut self.delayed);
                 let mut all = true;
                 for follower in self.reachable_followers() {
                     all &= self.caught_up(&follower).await?.is_some();
@@ -959,16 +956,26 @@ hold_id = "{hold}"
                 for link in &links {
                     self.recovered(link, all)?;
                 }
-                witness = all.then(|| "every follower served a causal read at the head".to_owned());
+                witness = all.then(|| witness::ALL_CAUGHT_UP.to_owned());
+            }
+            LocalMechanism::Delay(link, 0) => {
+                // A zero delay removes the link's delay: it heals.
+                self.relays.link(&link)?.delay(0)?;
+                self.delayed.remove(&link);
+                if let Some(follower) = self.follower_of_link(&link) {
+                    witness = self.caught_up(&follower).await?;
+                }
+                self.recovered(&link, witness.is_some())?;
             }
             LocalMechanism::Delay(link, millis) => {
                 self.relays.link(&link)?.delay(millis)?;
+                self.delayed.insert(link.clone());
                 self.fault(&scheduled.id, &[link.as_str()], FaultClass::Other)?;
                 if let Some(follower) = self.follower_of_link(&link) {
                     witness = self
                         .trailed(&follower)
                         .await?
-                        .then(|| "the delayed follower trailed the primary head".to_owned());
+                        .then(|| witness::DELAY_TRAILED.to_owned());
                 }
             }
             LocalMechanism::Signal(slot, signal) => {
@@ -992,8 +999,7 @@ hold_id = "{hold}"
                         let exit = container.kill(runtime)?;
                         attempt.role(&slot, Role::Down);
                         evidence.push_str(&format!("exit {}", exit.status));
-                        witness = killed(exit.status)
-                            .then(|| "the daemon exited with SIGKILL's status".to_owned());
+                        witness = killed(exit.status).then(|| witness::KILLED.to_owned());
                     }
                     "STOP" => {
                         runtime.signal(
@@ -1007,7 +1013,7 @@ hold_id = "{hold}"
                         witness = self
                             .unresponsive(&slot)
                             .await
-                            .then(|| "the stopped daemon did not answer health".to_owned());
+                            .then(|| witness::STOPPED.to_owned());
                     }
                     _ => {
                         runtime.signal(
@@ -1021,7 +1027,7 @@ hold_id = "{hold}"
                             .health(&slot)
                             .await
                             .ok()
-                            .map(|_| "the resumed daemon answered health".to_owned());
+                            .map(|_| witness::RESUMED.to_owned());
                         self.recovered(&slot, witness.is_some())?;
                     }
                 }
@@ -1040,7 +1046,7 @@ hold_id = "{hold}"
                     .health(&slot)
                     .await
                     .ok()
-                    .map(|_| "the stalled daemon answered health after resuming".to_owned());
+                    .map(|_| witness::STALL_RESUMED.to_owned());
                 self.recovered(&slot, witness.is_some())?;
             }
             LocalMechanism::Restart(slot) => {
@@ -1056,8 +1062,7 @@ hold_id = "{hold}"
                 } else {
                     let before = self.counts.writes_ok;
                     self.write().await?;
-                    (self.counts.writes_ok > before)
-                        .then(|| "the restarted primary acknowledged a write".to_owned())
+                    (self.counts.writes_ok > before).then(|| witness::PRIMARY_WRITES.to_owned())
                 };
                 self.recovered(&slot, witness.is_some())?;
             }
@@ -1653,6 +1658,7 @@ async fn bring_up(
         counts: Counts::default(),
         open_faults: BTreeMap::new(),
         severed: BTreeSet::new(),
+        delayed: BTreeSet::new(),
         checkpoint_bound_ns: u64::from(documents.manifest.checkpoint_bound_seconds) * 1_000_000_000,
     };
     // Setup on the primary under local acknowledgement.
@@ -1862,6 +1868,11 @@ async fn workload(
         .filter(|a| a.phase == phase)
         .cloned()
         .collect::<Vec<_>>();
+    // The workload is paced: at most one step per tick, so each profile's
+    // history stays inside its evidence bound. Pacing is a rate, not a
+    // synchronisation; every fault waits on its own observed witness.
+    let mut pace = tokio::time::interval(STEP_INTERVAL);
+    pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     for action in &actions {
         let due = Duration::from_secs(u64::from(action.at_second));
         while started.elapsed() < due {
@@ -1869,6 +1880,7 @@ async fn workload(
                 attempt.stop(StopReason::Deadline, phase);
                 return Ok(());
             }
+            pace.tick().await;
             cluster.step().await?;
         }
         let result = cluster.execute(action, runtime, attempt).await?;
@@ -1880,6 +1892,7 @@ async fn workload(
             attempt.stop(StopReason::Deadline, phase);
             return Ok(());
         }
+        pace.tick().await;
         cluster.step().await?;
     }
     cluster.checkpoint().await?;
@@ -1893,7 +1906,10 @@ async fn workload(
 ///
 /// Fails if the gate cannot be set up, or the validator rejects its receipt.
 pub fn run(config: &GateConfig) -> io::Result<Verdict> {
-    // The receipt's revision is the binaries' own, from a clean tree.
+    // The receipt's revision is the clean tree's. The daemon reports the
+    // revision its builder set in `RIFFDB_GIT_REVISION`, and the gate refuses
+    // one that differs; that binding is the builder's attestation, not a
+    // proof (WP-975 builds from a clean CI checkout).
     if !config.source.clean || !super::attempt::is_revision(&config.source.revision) {
         return Err(other(
             "the gate runs only from a clean tree at a full revision",

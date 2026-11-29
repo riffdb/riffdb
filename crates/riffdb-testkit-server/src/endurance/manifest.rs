@@ -94,7 +94,20 @@ pub struct ProfilePolicy {
     pub control_plane: bool,
     /// The measured duration, in minutes.
     pub measured_minutes: u32,
+    /// The longest a database of the profile may go without an operation
+    /// returning, outside a recorded fault window and its grace, seconds.
+    pub max_operation_gap_seconds: u32,
+    /// The fewest operations each full measured hour of a database of the
+    /// profile must hold; the measured window as a whole must hold the same
+    /// rate. ADR-0385 decision 16's workload rates are WP-974's; this is the
+    /// validator's floor under them.
+    pub min_operations_per_hour: u32,
 }
+
+/// The longest operation gap a manifest may allow.
+pub const MAX_OPERATION_GAP_SECONDS: u32 = 600;
+/// The largest per-hour operation floor a manifest may declare.
+pub const MAX_OPERATIONS_PER_HOUR: u32 = 100_000_000;
 
 impl ProfilePolicy {
     /// Every slot of the profile, primary first.
@@ -310,7 +323,13 @@ impl Manifest {
                 );
             }
             let members = policy.voters.len() + policy.followers.len();
-            if members > 16 || policy.measured_minutes == 0 {
+            if members > 16
+                || policy.measured_minutes == 0
+                || policy.max_operation_gap_seconds == 0
+                || policy.max_operation_gap_seconds > MAX_OPERATION_GAP_SECONDS
+                || policy.min_operations_per_hour == 0
+                || policy.min_operations_per_hour > MAX_OPERATIONS_PER_HOUR
+            {
                 bad(
                     FindingCode::Malformed,
                     format!("profile {:?} is out of bounds", policy.profile),
@@ -422,6 +441,8 @@ impl Manifest {
             auto_failover: true,
             control_plane: true,
             measured_minutes: 24 * 60,
+            max_operation_gap_seconds: 0,
+            min_operations_per_hour: 0,
         };
         let b = ProfilePolicy {
             profile: ProfileId::B,
@@ -434,6 +455,8 @@ impl Manifest {
             auto_failover: false,
             control_plane: false,
             measured_minutes: 3 * 60,
+            max_operation_gap_seconds: 0,
+            min_operations_per_hour: 0,
         };
         for expected in [a, b] {
             match self.profile(expected.profile) {
@@ -453,8 +476,12 @@ impl Manifest {
                             ),
                         ));
                     }
+                    // The density floor is the manifest's own, inside its
+                    // bounds; the rest of the policy is fixed.
                     let mut normalized = actual.clone();
                     normalized.measured_minutes = expected.measured_minutes;
+                    normalized.max_operation_gap_seconds = 0;
+                    normalized.min_operations_per_hour = 0;
                     if normalized != expected {
                         out.push(Finding::new(
                             FindingCode::ProfileDiffers,

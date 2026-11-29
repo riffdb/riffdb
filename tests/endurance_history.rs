@@ -771,6 +771,13 @@ fn every_language_recorder_writes_the_shared_format_on_the_shared_clock() {
             panic!("{language:?}: no header")
         };
         assert_eq!(header.language, language);
+        // The anchor pairs the shared clock with the wall clock: its offset
+        // is this process's own, within a second.
+        let own = riffdb_testkit_server::history::recorder::anchor_now().offset_ns();
+        assert!(
+            (header.anchor.offset_ns() - own).abs() < 1_000_000_000,
+            "{language:?} anchors the shared clock to the wall clock"
+        );
         let mut count = 0;
         for line in lines {
             let record: Record = serde_json::from_str(line).unwrap_or_else(|e| {

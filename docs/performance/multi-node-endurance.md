@@ -677,8 +677,11 @@ a violation stops the run within minutes.
 
 The recorder and checker live in `riffdb_testkit_server::history`. Each
 worker writes one JSON-lines file: a header naming the schema
-`riffdb.multi-node-endurance-history/v1`, the worker, its language, and the
-clock `linux-clock-monotonic-ns`, then one record per line in order time
+`riffdb.multi-node-endurance-history/v1`, the worker, its language, the
+clock `linux-clock-monotonic-ns`, and a clock anchor (one `CLOCK_MONOTONIC`
+reading paired with one Unix wall-clock reading, taken as the file opens, so
+history times can be compared with action windows), then one record per line
+in order time
 (return time for an operation). Record kinds are `write` and `read` (per-key
 appends and reads), `lookup` (a same-key outcome lookup), `probe`, `fault`
 and `recovered`, `checkpoint` with its `log` chunks, `profile` (each
@@ -695,7 +698,14 @@ The Rust recorder is `history::recorder::Recorder`; the Go, TypeScript, and
 Python recorders are in `tests/endurance_history/recorders/`. All four read
 `CLOCK_MONOTONIC`, take the return time under the lock that orders the file,
 and refuse a record out of order. The `endurance_history` test runs each
-language's self-test and checks its times lie between two Rust clock reads.
+language's self-test and checks its times lie between two Rust clock reads
+and its anchor agrees with a Rust anchor to within one second.
+
+A fault that never records its recovery is not a malformed history (ADR-0385
+decision 9): its window ends at its injection, so nothing after the injection
+is excused by it, and the campaign validator reports its scenario as
+unwitnessed (a `partial` attempt). A violation outside the shrunken window
+still fails the attempt.
 
 The append model makes the check linear. Elements are unique, a write's
 acknowledged outcome names its position, and a read returns its key's length
@@ -1020,30 +1030,55 @@ The validator trusts no summary the receipt carries. It derives each
 profile's measured duration and the history phase (its steps, in order, and
 its operation count) from the history's own records and times, and rejects a
 receipt whose summaries differ. Every manifest database needs operations and
-a final checkpoint at the manifest's bound. Every scheduled action needs a
-result, unless a recorded stop precedes its due time. A campaign runs each
+a final checkpoint at the manifest's bound. The workload must run
+throughout: outside a fault window and its 60-second grace, no two
+consecutive operations of a database may be further apart than the profile's
+`max_operation_gap_seconds`, and every measured hour must hold at least the
+profile's `min_operations_per_hour`; either broken is `interrupted`. These
+are liveness floors; the workload rates themselves are WP-974's. Every
+scheduled action needs a result, unless a recorded stop precedes its due
+time. A campaign runs each
 scenario at least twice unless the catalog marks it once-only, counting runs,
 not actions. A witness lies inside its action's window and phase, and no
 witness or evidence digest repeats. The history's faults are exactly the
-injecting actions that ran. Each slot takes its manifest role, and each kill
+injecting actions that ran. Through the history files' clock anchors, which
+must agree with each other and lie inside the attempt, each fault's
+injection lies inside its injecting action's window and each recovery inside
+a later action's window that heals it, both within
+`FAULT_TIME_TOLERANCE_MS` (one second). Each slot takes its manifest role, and each kill
 or restart changes its slot's role inside the action. The manifest, catalog,
 and schedule are the ones the ledger froze at registration, and seal refuses
 anything else. The source tree is clean. A campaign's `shake-down/`
 directory must hold a shake-down of the same candidate that validates.
 Closed packages are read with `git show <revision>:work_packages.yaml` at the
-receipt's revision, never from a file the caller names.
+receipt's revision, never from a file the caller names. The revision must be
+an ancestor of the repository's HEAD. Git runs with every inherited `GIT_*`
+variable removed, with `--no-replace-objects`, no graft file, and no system
+configuration, so neither a replace ref nor the caller's environment can
+redirect the read.
 
 Host validity is the harness's own raw counters, re-derived but not
 cross-checked: no independent host record exists on a workstation, and the
-cloud executor that would bind one is not built.
+cloud executor that would bind one is not built. On a cloud topology each
+machine's boot identity must differ from every other's, or the attempt is
+`invalid_host`. The receipt's build revision is attested by whoever builds:
+the daemons report `RIFFDB_GIT_REVISION` as set at build time.
 
 The self-test plants one counterexample per case: the decision-17 classes,
 each rejection above, the budget and teardown rules, and each disclosure
 class. `./scripts/check-multi-node-endurance` (in the full battery) runs it.
-It also checks every tracked JSON file for a cloud topology description,
-found by content at any depth; an unreadable, oversized, or linked file
-fails. It scans committed evidence for anything but slots and specifications,
-and re-validates the committed exit-gate attempt.
+It also checks every tracked text file within the size bound, whatever its
+extension or its case, for a cloud topology description found by content: a
+JSON document, JSON lines, an object embedded in other text, a JSON document
+held in a string (to a depth of four), or YAML. An unreadable, oversized, or
+linked file fails. Committed evidence passes two layers: every string must
+have its field's allowed shape (an enumerated value, a hex digest, a slot or
+link name, a `gate-*` key, a witness from the closed vocabulary, or bounded
+prose without an address, path, or token), and a string under any other key
+is refused; then the pattern scanner refuses addresses, hostnames, resource
+names, zones, projects, credentials (including `sk-ant-` and `hvs.` tokens),
+process arguments, raw logs, and home paths. It re-validates the committed
+exit-gate attempt with a hostile `GIT_*` environment set.
 `multi-node-topology-cloud*.json` is ignored.
 
 `./scripts/check-multi-node-endurance-local` is the local exit gate: from
@@ -1052,7 +1087,9 @@ cluster (quorum acknowledgement, one follower) and a two-node hardened
 profile B pair start from the candidate's release image in workstation
 containers, every peer and client connection through its link's relay. A
 relayed partition and a kill run in each profile under a sequential recorded
-workload, the final checkpoint pages every log from every node, and the
+workload paced at one step per 100 ms (a rate, not synchronisation; it keeps
+the committed history well inside its 4 MiB bound), the final checkpoint
+pages every log from every node, and the
 receipt must classify `shake_down`. It needs podman and a clean tree. The
 release binaries must be built from that tree with
 `RIFFDB_GIT_REVISION=$(git rev-parse HEAD)`, and the gate refuses a daemon

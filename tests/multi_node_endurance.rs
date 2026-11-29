@@ -15,7 +15,9 @@ use riffdb_testkit_server::endurance::budget::{
     CAMPAIGN_CEILING_MINUTES, CAMPAIGN_PHASES, Lifetime, MINUTE_MS, Phase, deadline_ms,
     planned_machine_minutes, teardown_due, used_machine_ms,
 };
-use riffdb_testkit_server::endurance::disclosure::{DisclosureClass, classify_text, scan};
+use riffdb_testkit_server::endurance::disclosure::{
+    DisclosureClass, classify_text, scan, shape_findings,
+};
 use riffdb_testkit_server::endurance::selftest::{self, Bundle, Expect, T0};
 use riffdb_testkit_server::endurance::topology::check_committed;
 use riffdb_testkit_server::endurance::validate::Classification;
@@ -74,6 +76,15 @@ fn multi_node_endurance_validator_rejects_every_failure_class() {
         "an evidence digest reused across actions",
         "a history fault that never recovers",
         "an unrecovered fault does not excuse a later violation",
+        // The round-two review's counterexamples.
+        "a hung harness: two operations 23 hours apart",
+        "a sparse measured hour",
+        "a recovery long after its healing action",
+        "an injection outside its action's window",
+        "history files whose clock anchors disagree",
+        "identical host identity: every machine one boot",
+        "an unwitnessed heal: no recovery and no witness",
+        "an unwitnessed restart: no recovery and no witness",
         "the manifest rewritten after registration",
         "a shake-down digest that resolves to nothing",
     ] {
@@ -252,6 +263,40 @@ fn multi_node_endurance_rejects_a_committed_cloud_topology() {
     );
     // An unrelated JSON document is not a topology.
     assert!(check_committed("fixtures/other.json", br#"{"a": 1}"#).is_empty());
+    // Whatever the extension or its case, a topology is found by content: in
+    // JSON lines, an upper-case extension, an object embedded in prose or a
+    // code block, a JSON document held in a string, and YAML.
+    let cloud = String::from_utf8(cloud_bytes.clone()).expect("UTF-8");
+    let embedded = serde_json::json!({"note": cloud}).to_string();
+    let double =
+        serde_json::json!({"outer": serde_json::json!({"inner": cloud}).to_string()}).to_string();
+    let yaml = "kind: cloud\nmachines:\n  - machine: m1\nslots:\n  - slot: a1\n";
+    for (name, text) in [
+        (
+            "release/evidence/run.jsonl",
+            format!("{{\"a\":1}}\n{cloud}\n"),
+        ),
+        ("fixtures/endurance/TOPOLOGY.JSON", cloud.clone()),
+        (
+            "docs/notes.md",
+            format!("The plan:\n\n```json\n{cloud}\n```\n"),
+        ),
+        ("docs/inline.txt", format!("before {cloud} after")),
+        ("release/evidence/wrapped.json", embedded),
+        ("release/evidence/double.json", double),
+        ("fixtures/endurance/topology.yaml", yaml.to_owned()),
+    ] {
+        let findings = check_committed(name, text.as_bytes());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == FindingCode::CommittedCloudTopology),
+            "{name}: {findings:?}"
+        );
+    }
+    // A binary file is not searched; a text file without a topology passes.
+    assert!(check_committed("assets/logo.png", &[0x89, b'P', b'N', b'G', 0, 1, 2]).is_empty());
+    assert!(check_committed("docs/plain.md", b"machines and slots, in prose").is_empty());
 }
 
 // req: END-018
@@ -293,8 +338,68 @@ fn multi_node_endurance_evidence_names_slots_only() {
         ("1234567890123456789", DisclosureClass::ResourceName),
         ("sample-bench-293413", DisclosureClass::ProjectOrAccount),
         ("2026-11-28 10:00:00 ready", DisclosureClass::RawLog),
+        (
+            "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+            DisclosureClass::Credential,
+        ),
+        (
+            "hvs.CAESIabcdefghijklmnopqrstuv",
+            DisclosureClass::Credential,
+        ),
+        ("instance-1", DisclosureClass::ResourceName),
+        ("instance-20261128-101500", DisclosureClass::ResourceName),
+        ("test-2", DisclosureClass::ResourceName),
     ] {
         assert_eq!(classify_text(text), Some(class), "{text}");
+    }
+    // The first layer: every string of committed evidence has its field's
+    // allowed shape, and a string under any other key is refused.
+    let action = serde_json::json!({
+        "schema": "riffdb.multi-node-endurance-action-result/v1",
+        "action": "a1-sever",
+        "kind": "sever",
+        "links": ["a2-a1"],
+        "evidence_sha256": "0".repeat(64),
+        "witness": {
+            "observation": riffdb_testkit_server::endurance::action::witness::SEVER_STALLED,
+            "observed_ms": 1
+        }
+    });
+    assert!(
+        shape_findings(&action).is_empty(),
+        "{:?}",
+        shape_findings(&action)
+    );
+    for (pointer, planted) in [
+        ("/action", "a1 sever"),
+        ("/kind", "Sever"),
+        ("/links/0", "zone-a/link"),
+        ("/evidence_sha256", "ABC"),
+        ("/witness/observation", "the follower at 192.0.2.10 stalled"),
+        ("/schema", "riffdb.other/v1"),
+    ] {
+        let mut value = action.clone();
+        *value.pointer_mut(pointer).expect("field") = serde_json::Value::String(planted.into());
+        assert!(!shape_findings(&value).is_empty(), "{pointer}: {planted}");
+    }
+    let mut extra = action.clone();
+    extra["note"] = serde_json::Value::String("anything".into());
+    assert!(
+        !shape_findings(&extra).is_empty(),
+        "an unknown string field"
+    );
+    // Prose admits plain sentences, never an address, a path, or a token.
+    for (detail, ok) in [
+        ("phase ProfileA ended past its deadline", true),
+        ("machine m1: the machine rebooted", true),
+        ("relay at 192.0.2.10", false),
+        ("primary on bench.example.com", false),
+        ("see /home/operator", false),
+        ("key ghp_abcdefghijklmnopqrstuvwxyz0123456789", false),
+        ("instance 12345678901234567", false),
+    ] {
+        let value = serde_json::json!({"findings": [{"code": "malformed", "detail": detail}]});
+        assert_eq!(shape_findings(&value).is_empty(), ok, "{detail}");
     }
     // A read's numeric token sequence is not a credential; a token string is.
     assert!(scan(&serde_json::json!({"token_sequence": 12, "token": null})).is_empty());

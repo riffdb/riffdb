@@ -5,18 +5,23 @@
 #
 #   1. the validator self-test derives, for each planted case, the class or
 #      rejection the case states;
-#   2. no tracked JSON file holds a cloud topology description, found by
-#      content at any depth, or a topology carrying a zone, address,
-#      project, or resource name; an unreadable, oversized, or linked file
-#      fails;
-#   3. every committed evidence document passes the disclosure scan
-#      (slots and specifications only);
+#   2. no tracked file, whatever its extension, holds a cloud topology
+#      description, found by content at any depth (a JSON document, JSON
+#      lines, a JSON object embedded in text, a JSON document held in a
+#      string, or YAML), or a topology carrying a zone, address, project, or
+#      resource name; an unreadable, oversized, or linked file fails;
+#   3. every committed evidence document passes both redaction layers: each
+#      string has its field's allowed shape, and none matches a disclosure
+#      pattern (slots and specifications only);
 #   4. the committed exit-gate attempt directory reproduces its verdict
-#      under `validate`, with closed packages read from git;
+#      under `validate`, with closed packages read from git at a revision
+#      that is an ancestor of HEAD, whatever `GIT_*` variables the caller
+#      sets;
 #   5. the operator-local cloud topology pattern stays ignored.
 #
 # `--self-test` proves step 2 refuses a planted cloud topology, a nested
-# one, and a linked file.
+# one, one in JSON lines, one held in a string, one in YAML, and a linked or
+# absent file, and step 3 refuses a planted resource name.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,44 +32,43 @@ binary() {
   printf '%s\n' "${CARGO_TARGET_DIR:-$root/target}/debug/multi-node-endurance"
 }
 
-committed_files() {
-  # Every tracked JSON document: a topology is identified by its content.
-  git ls-files -z -- '*.json' | tr '\0' '\n' | sort -u
-}
-
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 bin="$(binary)"
 
+refuses() {
+  # refuses <what> <command...>: the command must fail.
+  local what="$1"
+  shift
+  if "$@" >/dev/null; then
+    echo "check-multi-node-endurance: $what passed" >&2
+    exit 1
+  fi
+}
+
 if [[ "${1:-}" == "--self-test" ]]; then
-  cat >"$work/multi-node-topology-cloud-planted.json" <<'JSON'
-{"schema":"riffdb.multi-node-endurance-topology/v1","kind":"cloud","machines":[],"slots":[],"links":[]}
-JSON
-  if "$bin" check-committed "$work/multi-node-topology-cloud-planted.json" >/dev/null; then
-    echo "check-multi-node-endurance: a planted cloud topology passed" >&2
-    exit 1
-  fi
-  cat >"$work/nested.json" <<'JSON'
-{"evidence":[{"schema":"riffdb.multi-node-endurance-topology/v1","kind":"cloud","machines":[],"slots":[],"links":[]}]}
-JSON
-  if "$bin" check-committed "$work/nested.json" >/dev/null; then
-    echo "check-multi-node-endurance: a nested cloud topology passed" >&2
-    exit 1
-  fi
+  # The planted kind is assembled at run time, so this script never holds a
+  # cloud topology itself.
+  kind="cl""oud"
+  topology="{\"schema\":\"riffdb.multi-node-endurance-topology/v1\",\"kind\":\"$kind\",\"machines\":[],\"slots\":[],\"links\":[]}"
+  printf '%s\n' "$topology" >"$work/planted.json"
+  refuses "a planted cloud topology" "$bin" check-committed "$work/planted.json"
+  printf '{"evidence":[%s]}\n' "$topology" >"$work/nested.json"
+  refuses "a nested cloud topology" "$bin" check-committed "$work/nested.json"
+  printf '{"a":1}\n%s\n' "$topology" >"$work/lines.LOG"
+  refuses "a cloud topology in JSON lines" "$bin" check-committed "$work/lines.LOG"
+  escaped="${topology//\"/\\\"}"
+  printf '{"note":"%s"}\n' "$escaped" >"$work/string.json"
+  refuses "a cloud topology held in a string" "$bin" check-committed "$work/string.json"
+  printf 'kind: %s\nmachines: []\nslots: []\n' "$kind" >"$work/topology.yml"
+  refuses "a YAML cloud topology" "$bin" check-committed "$work/topology.yml"
   ln -s "$work/nested.json" "$work/linked.json"
-  if "$bin" check-committed "$work/linked.json" >/dev/null; then
-    echo "check-multi-node-endurance: a linked file was skipped" >&2
-    exit 1
-  fi
-  if "$bin" check-committed "$work/absent.json" >/dev/null; then
-    echo "check-multi-node-endurance: an unreadable file was skipped" >&2
-    exit 1
-  fi
+  refuses "a linked file" "$bin" check-committed "$work/linked.json"
+  refuses "an unreadable file" "$bin" check-committed "$work/absent.json"
   printf '%s\n' '{"kind":"local","note":"zones/zone-a/instances/test1"}' >"$work/evidence.json"
-  if "$bin" check-evidence "$work/evidence.json" >/dev/null; then
-    echo "check-multi-node-endurance: a planted resource name passed" >&2
-    exit 1
-  fi
+  refuses "a planted resource name" "$bin" check-evidence "$work/evidence.json"
+  printf '%s\n' '{"kind":"local","machine":"m1","note":"anything"}' >"$work/unknown.json"
+  refuses "a string under an unknown key" "$bin" check-evidence "$work/unknown.json"
   if ! git check-ignore -q --no-index "fixtures/endurance/multi-node-topology-cloud-v1.json"; then
     echo "check-multi-node-endurance: the cloud topology pattern is not ignored" >&2
     exit 1
@@ -79,17 +83,20 @@ fi
 }
 tail -n 1 "$work/self-test.log"
 
-mapfile -t files < <(committed_files)
-if ((${#files[@]} > 0)); then
-  "$bin" check-committed "${files[@]}"
-fi
+"$bin" check-committed --repository "$root" >"$work/committed.txt" || {
+  cat "$work/committed.txt" >&2
+  exit 1
+}
 mapfile -t evidence < <(git ls-files -- 'release/evidence/multi-node-endurance/**')
 if ((${#evidence[@]} > 0)); then
   "$bin" check-evidence "${evidence[@]}"
 fi
 gate="release/evidence/multi-node-endurance/exit-gate"
 if [[ -f "$gate/receipt.json" ]]; then
-  "$bin" validate --attempt "$gate" --ledger "$gate/ledger.json" --repository "$root" \
+  # The caller's git environment cannot redirect the package read.
+  GIT_DIR="$work/elsewhere" GIT_OBJECT_DIRECTORY="$work/elsewhere" \
+    GIT_REPLACE_REF_BASE="refs/elsewhere/" \
+    "$bin" validate --attempt "$gate" --ledger "$gate/ledger.json" --repository "$root" \
     >"$work/gate.txt" || { cat "$work/gate.txt" >&2; exit 1; }
   grep -q '^classification: "shake_down"$' "$work/gate.txt" || {
     echo "check-multi-node-endurance: the committed exit-gate attempt does not reproduce shake_down" >&2
@@ -101,4 +108,4 @@ if ! git check-ignore -q --no-index "fixtures/endurance/multi-node-topology-clou
   echo "check-multi-node-endurance: the cloud topology pattern is not ignored" >&2
   exit 1
 fi
-echo "check-multi-node-endurance: ${#files[@]} committed documents clean"
+echo "check-multi-node-endurance: $(head -n 1 "$work/committed.txt") committed, clean"

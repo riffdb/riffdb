@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! multi-node-endurance self-test --work <dir>
-//! multi-node-endurance check-committed <file>...
+//! multi-node-endurance check-committed [--repository <dir>] <file>...
 //! multi-node-endurance check-evidence <file>...
 //! multi-node-endurance validate --attempt <dir> --ledger <file> --repository <dir>
 //! multi-node-endurance bind-provider --topology <cloud.json> --export <raw.json> --out <summary.json>
@@ -20,7 +20,9 @@
 //! refuses a daemon built from another; `validate` reads the closed packages
 //! from the repository at the receipt's revision.
 
-use riffdb_testkit_server::endurance::attempt::{clean_revision, validate_directory};
+use riffdb_testkit_server::endurance::attempt::{
+    clean_revision, tracked_files, validate_directory,
+};
 use riffdb_testkit_server::endurance::fault::cloud_plan;
 use riffdb_testkit_server::endurance::gate::{GateConfig, run};
 use riffdb_testkit_server::endurance::provider::bind_gce_export;
@@ -102,9 +104,20 @@ fn self_test(named: &BTreeMap<String, String>) -> Result<ExitCode, String> {
     })
 }
 
-fn check_committed_files(files: &[String]) -> Result<ExitCode, String> {
+fn check_committed_files(
+    named: &BTreeMap<String, String>,
+    files: &[String],
+) -> Result<ExitCode, String> {
     let mut failed = 0;
-    for file in files {
+    let mut files = files.to_vec();
+    // With `--repository`, every tracked file, whatever its extension.
+    if let Some(repository) = named.get("repository") {
+        for file in tracked_files(&PathBuf::from(repository)).map_err(|e| e.to_string())? {
+            files.push(file.to_string_lossy().into_owned());
+        }
+    }
+    println!("{} files", files.len());
+    for file in &files {
         // An unreadable, oversized, or linked file fails: it cannot be
         // shown not to be a topology.
         let findings = match read_committed(&PathBuf::from(file)) {
@@ -152,7 +165,10 @@ fn check_evidence_files(files: &[String]) -> Result<ExitCode, String> {
                 values
             }
         };
+        // Two layers: every string is of its field's allowed shape, and no
+        // string matches a disclosure pattern.
         for value in &values {
+            findings.extend(disclosure::shape_findings(value));
             findings.extend(disclosure::scan(value));
         }
         for finding in &findings {
@@ -253,7 +269,7 @@ fn main() -> ExitCode {
     };
     let result = match command.as_str() {
         "self-test" => self_test(&named),
-        "check-committed" => check_committed_files(&positional),
+        "check-committed" => check_committed_files(&named, &positional),
         "check-evidence" => check_evidence_files(&positional),
         "validate" => validate(&named),
         "bind-provider" => bind_provider(&named),

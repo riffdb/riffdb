@@ -37,6 +37,10 @@ fn header(out: &mut BufWriter<File>, worker: &str) {
             worker: worker.into(),
             language: Language::Rust,
             clock: HISTORY_CLOCK.into(),
+            anchor: ClockAnchor {
+                monotonic_ns: 1,
+                unix_ns: 1_800_000_000_000_000_000,
+            },
         }),
     );
 }

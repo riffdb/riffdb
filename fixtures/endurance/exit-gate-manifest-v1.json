@@ -28,7 +28,9 @@
       "quorum_ack_followers": 1,
       "auto_failover": false,
       "control_plane": false,
-      "measured_minutes": 1
+      "measured_minutes": 1,
+      "max_operation_gap_seconds": 15,
+      "min_operations_per_hour": 600
     },
     {
       "profile": "b",
@@ -42,7 +44,9 @@
       "quorum_ack_followers": 0,
       "auto_failover": false,
       "control_plane": false,
-      "measured_minutes": 1
+      "measured_minutes": 1,
+      "max_operation_gap_seconds": 15,
+      "min_operations_per_hour": 600
     }
   ],
   "databases": [

@@ -40,6 +40,43 @@ pub enum SkipReason {
     Other,
 }
 
+/// The closed vocabulary of witness observations: every witness an action
+/// result carries is one of these, so a witness can carry nothing else.
+pub mod witness {
+    /// A sever: every severed follower stayed at or below the head at the
+    /// cut while the head and its peers advanced.
+    pub const SEVER_STALLED: &str =
+        "each severed follower's applied frontier stalled below the primary head";
+    /// A heal or restart of a follower: a causal read at it reached the head.
+    pub const FOLLOWER_CAUGHT_UP: &str = "a causal read at the follower reached the primary head";
+    /// A heal of every link: every follower served a causal read at the head.
+    pub const ALL_CAUGHT_UP: &str = "every follower served a causal read at the head";
+    /// A delay: the delayed follower trailed the head.
+    pub const DELAY_TRAILED: &str = "the delayed follower trailed the primary head";
+    /// A kill: the daemon exited with `SIGKILL`'s status.
+    pub const KILLED: &str = "the daemon exited with SIGKILL's status";
+    /// A stop: the daemon did not answer health.
+    pub const STOPPED: &str = "the stopped daemon did not answer health";
+    /// A resume: the daemon answered health.
+    pub const RESUMED: &str = "the resumed daemon answered health";
+    /// A stall: the daemon answered health after resuming.
+    pub const STALL_RESUMED: &str = "the stalled daemon answered health after resuming";
+    /// A restart of the primary: it acknowledged a write.
+    pub const PRIMARY_WRITES: &str = "the restarted primary acknowledged a write";
+    /// Every observation.
+    pub const VOCABULARY: &[&str] = &[
+        SEVER_STALLED,
+        FOLLOWER_CAUGHT_UP,
+        ALL_CAUGHT_UP,
+        DELAY_TRAILED,
+        KILLED,
+        STOPPED,
+        RESUMED,
+        STALL_RESUMED,
+        PRIMARY_WRITES,
+    ];
+}
+
 /// The observation proving the fault reached its path.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -97,10 +134,10 @@ impl ActionResult {
             && self.finished_ms >= self.started_ms
             && is_sha256_hex(&self.evidence_sha256)
             && (self.outcome == Outcome::Skipped) == self.skipped.is_some()
-            && self
-                .witness
-                .as_ref()
-                .is_none_or(|w| !w.observation.is_empty() && w.observation.len() <= MAX_TEXT);
+            && self.witness.as_ref().is_none_or(|w| {
+                w.observation.len() <= MAX_TEXT
+                    && witness::VOCABULARY.contains(&w.observation.as_str())
+            });
         if ok {
             Vec::new()
         } else {

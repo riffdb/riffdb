@@ -9,7 +9,7 @@
 //! validator must derive. `scripts/multi-node-endurance --self-test` and the
 //! public-boundary tests run every case.
 
-use super::action::{ActionResult, Outcome, SkipReason, Witness};
+use super::action::{ActionResult, Outcome, SkipReason, Witness, witness};
 use super::budget::{CAMPAIGN_CEILING_MINUTES, CAMPAIGN_PHASES, MINUTE_MS, Phase};
 use super::catalog::{Catalog, Family, Scenario};
 use super::host::{CpuCounters, HostValidity};
@@ -36,8 +36,8 @@ use super::{
     sha256_hex,
 };
 use crate::history::record::{
-    Checkpoint, CheckpointNode, DatabaseProfile, Fault, FaultClass, Language, LogChunk, Profile,
-    Read, ReadPolicy, Record, Recovered, ResultClass, Step, TailEntry, Write,
+    Checkpoint, CheckpointNode, ClockAnchor, DatabaseProfile, Fault, FaultClass, Language,
+    LogChunk, Profile, Read, ReadPolicy, Record, Recovered, ResultClass, Step, TailEntry, Write,
 };
 use crate::history::recorder::Recorder;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,8 +54,29 @@ const HOUR_MS: u64 = 3_600_000;
 /// The self-test's final-checkpoint bound, seconds.
 const BOUND_SECONDS: u32 = 60;
 /// The history-phase operations the self-test's manifest demands: its own
-/// scale, small enough to check in every case.
-pub const SELF_TEST_HISTORY_OPERATIONS: u64 = 4;
+/// scale, small enough to check in every case, and exactly what the clean
+/// history runs inside its five steps (three appends, a linearizable read,
+/// and nine steady reads).
+pub const SELF_TEST_HISTORY_OPERATIONS: u64 = 13;
+/// The self-test manifest's gap bound and hourly floor: the clean history
+/// runs an operation every [`DENSE_MS`], twice the floor.
+const MAX_GAP_SECONDS: u32 = 120;
+const MIN_PER_HOUR: u32 = 60;
+/// The clean history's steady workload: one read this often.
+const DENSE_MS: u64 = 30_000;
+/// How far the history clock's origin lies before profile A's phase, on the
+/// wall clock: the anchor places history millisecond `h` at Unix
+/// millisecond `A_START - ANCHOR_LEAD_MS + h`.
+const ANCHOR_LEAD_MS: u64 = 200_000;
+
+/// The self-test's clock anchor.
+#[must_use]
+pub fn self_test_anchor() -> ClockAnchor {
+    ClockAnchor {
+        monotonic_ns: H0,
+        unix_ns: (A_START - ANCHOR_LEAD_MS) * MS_NS,
+    }
+}
 
 fn digest(tag: &str) -> String {
     sha256_hex(tag.as_bytes())
@@ -118,6 +139,8 @@ pub struct Bundle {
     /// A forgery applied to the receipt after its summaries were derived
     /// from the evidence, as a publisher lying about them would.
     pub forge: Option<fn(&mut Receipt)>,
+    /// Each history file's clock anchor, by file; the last one repeats.
+    pub anchors: Vec<ClockAnchor>,
 }
 
 fn machine(id: &str, role: MachineRole, disk: &str) -> Machine {
@@ -224,6 +247,8 @@ pub fn campaign_profiles() -> Vec<ProfilePolicy> {
             auto_failover: true,
             control_plane: true,
             measured_minutes: 24 * 60,
+            max_operation_gap_seconds: MAX_GAP_SECONDS,
+            min_operations_per_hour: MIN_PER_HOUR,
         },
         ProfilePolicy {
             profile: ProfileId::B,
@@ -236,6 +261,8 @@ pub fn campaign_profiles() -> Vec<ProfilePolicy> {
             auto_failover: false,
             control_plane: false,
             measured_minutes: 3 * 60,
+            max_operation_gap_seconds: MAX_GAP_SECONDS,
+            min_operations_per_hour: MIN_PER_HOUR,
         },
     ]
 }
@@ -329,9 +356,9 @@ fn campaign_roles(a_start: u64, b_start: u64) -> Vec<RoleChange> {
     ]
 }
 
-fn counters(ticks: u64, steal: u64) -> CpuCounters {
+fn counters(machine: &str, ticks: u64, steal: u64) -> CpuCounters {
     CpuCounters {
-        boot_sha256: digest("boot"),
+        boot_sha256: digest(&format!("boot of {machine}")),
         logical_cpus: 4,
         total_ticks: ticks,
         steal_ticks: steal,
@@ -445,20 +472,66 @@ const B_FIRST_MS: u64 = A_LAST_MS + 60_000;
 const B_LAST_MS: u64 = B_FIRST_MS + 3 * HOUR_MS + 1_000;
 
 /// The fault windows of the self-test schedule's injecting actions, in
-/// history milliseconds: `(action, injected, recovered)`.
+/// history milliseconds: `(action, injected, recovered)`. Each injection
+/// lies 100 ms into its action's window and each recovery 200 ms into its
+/// healing action's, on the wall clock the anchor gives.
 const FAULTS: [(&str, u64, u64); 4] = [
-    ("x1", 400_000, 460_000),
-    ("x3", 1_000_000, 1_060_000),
-    ("x5", 7_000_000, 7_060_000),
-    ("x7", 9_000_000, 9_060_000),
+    (
+        "x1",
+        600_000 + ANCHOR_LEAD_MS + 100,
+        660_000 + ANCHOR_LEAD_MS + 200,
+    ),
+    (
+        "x3",
+        1_200_000 + ANCHOR_LEAD_MS + 100,
+        1_260_000 + ANCHOR_LEAD_MS + 200,
+    ),
+    (
+        "x5",
+        7_200_000 + ANCHOR_LEAD_MS + 100,
+        7_260_000 + ANCHOR_LEAD_MS + 200,
+    ),
+    (
+        "x7",
+        9_000_000 + ANCHOR_LEAD_MS + 100,
+        9_060_000 + ANCHOR_LEAD_MS + 200,
+    ),
 ];
+
+/// Puts a worker's records in order time, keeping each untimed record after
+/// the record it follows.
+fn in_order_time(records: Vec<Record>) -> Vec<Record> {
+    let mut effective = 0;
+    let mut keyed = records
+        .into_iter()
+        .enumerate()
+        .map(|(index, record)| {
+            effective = record.order_ns().unwrap_or(effective);
+            (effective, index, record)
+        })
+        .collect::<Vec<_>>();
+    keyed.sort_by_key(|(time, index, _)| (*time, *index));
+    keyed.into_iter().map(|(_, _, record)| record).collect()
+}
+
+/// One steady-workload read of `database` at `node`, at history `ms`.
+fn dense_read(database: &str, node: &str, index: u64, ms: u64) -> Record {
+    read_record(
+        database,
+        &format!("d{index}"),
+        node,
+        ReadPolicy::Primary,
+        None,
+        ms,
+    )
+}
 
 /// The clean campaign history. Profile A's database `desk` runs the fixed
 /// history phase (three appends and a linearizable read inside its five
-/// steps), the four scheduled faults with their recoveries, a causal read
-/// 24 hours after the phase, and its final checkpoint; profile B's database
-/// `ledger` runs three appends and two reads over 3 hours and its final
-/// checkpoint.
+/// steps), the four scheduled faults with their recoveries, a linearizable
+/// read every 30 seconds, a causal read 24 hours after the phase, and its
+/// final checkpoint; profile B's database `ledger` runs three appends, a
+/// read every 30 seconds over 3 hours, and its final checkpoint.
 #[must_use]
 pub fn clean_history() -> Vec<Vec<Record>> {
     let mut a = vec![
@@ -494,6 +567,13 @@ pub fn clean_history() -> Vec<Vec<Record>> {
             recovered_ns: H0 + recovered * MS_NS,
         }));
     }
+    let mut index = 0;
+    let mut at = 50_000;
+    while at + DENSE_MS < A_LAST_MS {
+        a.push(dense_read("desk", "a1", index, at));
+        index += 1;
+        at += DENSE_MS;
+    }
     a.push(read_record(
         "desk",
         "r2",
@@ -502,6 +582,7 @@ pub fn clean_history() -> Vec<Vec<Record>> {
         Some(12),
         A_LAST_MS - 10,
     ));
+    let mut a = in_order_time(a);
     final_checkpoint("desk", ["a1", "a2"], A_LAST_MS + 100, &mut a);
     let mut b = vec![
         Record::Profile(DatabaseProfile {
@@ -519,15 +600,23 @@ pub fn clean_history() -> Vec<Vec<Record>> {
             None,
             B_FIRST_MS + 30_000,
         ),
-        read_record(
-            "ledger",
-            "s2",
-            "b2",
-            ReadPolicy::Causal,
-            Some(12),
-            B_LAST_MS - 10,
-        ),
     ];
+    let mut index = 0;
+    let mut at = B_FIRST_MS + 40_000;
+    while at + DENSE_MS < B_LAST_MS {
+        b.push(dense_read("ledger", "b1", index, at));
+        index += 1;
+        at += DENSE_MS;
+    }
+    b.push(read_record(
+        "ledger",
+        "s2",
+        "b2",
+        ReadPolicy::Causal,
+        Some(12),
+        B_LAST_MS - 10,
+    ));
+    let mut b = in_order_time(b);
     final_checkpoint("ledger", ["b1", "b2"], B_LAST_MS + 100, &mut b);
     vec![a, b]
 }
@@ -684,17 +773,12 @@ impl Bundle {
             .iter()
             .map(|a| {
                 let at = a_start + u64::from(a.at_second) * 1000;
-                let witness = match a.action {
-                    Action::Heal { .. } => {
-                        Some("the voter's applied frontier resumed past the head")
-                    }
-                    Action::Restart { .. } => {
-                        Some("the killed node reported readiness and caught up")
-                    }
-                    Action::Sever { .. } => Some("the voter's applied frontier stalled"),
-                    _ => Some("the node's process exited"),
+                let observed = match a.action {
+                    Action::Heal { .. } | Action::Restart { .. } => witness::FOLLOWER_CAUGHT_UP,
+                    Action::Sever { .. } => witness::SEVER_STALLED,
+                    _ => witness::KILLED,
                 };
-                result(a, at, witness)
+                result(a, at, Some(observed))
             })
             .collect();
         let replica_release_end = a_end + 15 * MINUTE_MS;
@@ -737,8 +821,8 @@ impl Bundle {
             .iter()
             .map(|m| HostValidity {
                 machine: m.machine.clone(),
-                preflight: counters(1_000, 1),
-                postflight: Some(counters(10_000_000, 2_000)),
+                preflight: counters(&m.machine, 1_000, 1),
+                postflight: Some(counters(&m.machine, 10_000_000, 2_000)),
                 interfering_processes: 0,
             })
             .collect();
@@ -837,6 +921,7 @@ impl Bundle {
                 artifact_sha256: digest("artifact"),
             }),
             forge: None,
+            anchors: vec![self_test_anchor()],
         }
     }
 
@@ -890,7 +975,7 @@ impl Bundle {
         self.schedule.manifest_sha256 = manifest_sha.clone();
         self.schedule.catalog_sha256 = catalog_sha.clone();
         let provider_bytes = canonical_bytes(&self.provider)?;
-        let history_files = write_history(dir, &self.history)?;
+        let history_files = write_history(dir, &self.history, &self.anchors)?;
         let history_sha = super::receipt::history_sha256(&history_files)?;
         let mut action_bytes = Vec::new();
         for action in &self.actions {
@@ -937,7 +1022,7 @@ impl Bundle {
         self.receipt.history = HistorySummary::of(&report);
         self.receipt.scenarios =
             super::action::coverage(&catalog.document, &self.schedule, &actions);
-        let facts = super::evidence::HistoryFacts::scan(&history_files)?;
+        let facts = super::evidence::HistoryFacts::scan(&history_files, &manifest.document)?;
         self.receipt.measured = facts.measured(&manifest.document);
         self.receipt.history_phase = facts.history_phase(&manifest.document).unwrap_or(None);
         if let Some(forge) = self.forge {
@@ -956,7 +1041,7 @@ impl Bundle {
                     write.element = "e9".into();
                 }
                 fs::remove_dir_all(dir.join("history"))?;
-                write_history(dir, &self.history)?;
+                write_history(dir, &self.history, &self.anchors)?;
             }
             None => {}
         }
@@ -991,18 +1076,29 @@ impl Bundle {
     }
 }
 
-/// Writes each worker's records as a history file under `dir/history`.
+/// Writes each worker's records as a history file under `dir/history`, the
+/// file at `index` anchored by `anchors[index]` (the last one repeating).
 ///
 /// # Errors
 ///
 /// Fails if a file cannot be written or a record is malformed.
-pub fn write_history(dir: &Path, history: &[Vec<Record>]) -> io::Result<Vec<PathBuf>> {
+pub fn write_history(
+    dir: &Path,
+    history: &[Vec<Record>],
+    anchors: &[ClockAnchor],
+) -> io::Result<Vec<PathBuf>> {
     let root = dir.join("history");
     fs::create_dir_all(&root)?;
     let mut files = Vec::new();
     for (index, records) in history.iter().enumerate() {
         let path = root.join(format!("worker-{index:02}.jsonl"));
-        let recorder = Recorder::create(&path, &format!("w{index}"), Language::Rust)?;
+        let anchor = anchors
+            .get(index)
+            .or(anchors.last())
+            .copied()
+            .unwrap_or_else(self_test_anchor);
+        let recorder =
+            Recorder::create_anchored(&path, &format!("w{index}"), Language::Rust, anchor)?;
         for record in records {
             recorder.record(record)?;
         }
@@ -1096,9 +1192,14 @@ const B_START: u64 = A_START + (1440 + 30) * MINUTE_MS;
 /// Moves profile A's last read to `after_ms` past the end of the history
 /// phase, shortening its measured window to that.
 fn shorten_profile_a(bundle: &mut Bundle, after_ms: u64) {
+    let end_ns = H0 + (STEPS_END_MS + after_ms) * MS_NS;
     edit_read(bundle, "r2", |r| {
-        r.invoke_ns = H0 + (STEPS_END_MS + after_ms - 10) * MS_NS;
-        r.return_ns = H0 + (STEPS_END_MS + after_ms) * MS_NS;
+        r.invoke_ns = end_ns - 10 * MS_NS;
+        r.return_ns = end_ns;
+    });
+    bundle.history[0].retain(|r| match r {
+        Record::Read(read) if read.op.starts_with('d') => read.return_ns < end_ns,
+        _ => true,
     });
     // Keep the file in order time: the read moves before anything later.
     let file = &mut bundle.history[0];
@@ -1113,6 +1214,36 @@ fn shorten_profile_a(bundle: &mut Bundle, after_ms: u64) {
             .position(|r| r.order_ns().is_some_and(|t| t > at))
             .unwrap_or(file.len());
         file.insert(to, read);
+    }
+}
+
+/// Makes the steady read invoked in the `DENSE_MS` before `after_ms` past
+/// x1's injection a retry: inside x1's window and grace when x1 recovers,
+/// outside it when x1's window shrinks to its injection.
+fn retry_after_x1(bundle: &mut Bundle, after_ms: u64) {
+    let (_, injected, _) = FAULTS[0];
+    let to = H0 + (injected + after_ms) * MS_NS;
+    let from = to - DENSE_MS * MS_NS;
+    for record in &mut bundle.history[0] {
+        if let Record::Read(read) = record
+            && read.op.starts_with('d')
+            && from <= read.invoke_ns
+            && read.invoke_ns < to
+        {
+            read.attempt = 1;
+        }
+    }
+}
+
+/// Edits the profile A records `edit` reports changing, and puts the file
+/// back in order time.
+fn move_record(bundle: &mut Bundle, edit: impl Fn(&mut Record) -> bool) {
+    let mut changed = false;
+    for record in &mut bundle.history[0] {
+        changed |= edit(record);
+    }
+    if changed {
+        bundle.history[0] = in_order_time(std::mem::take(&mut bundle.history[0]));
     }
 }
 
@@ -1199,7 +1330,7 @@ pub fn cases() -> Vec<Case> {
             expect: class(C::InvalidHost),
             plant: |b| {
                 host(b, "m2", |h| {
-                    h.postflight = Some(counters(10_000_000, 200_000));
+                    h.postflight = Some(counters("m2", 10_000_000, 200_000));
                 });
             },
         },
@@ -1252,7 +1383,7 @@ pub fn cases() -> Vec<Case> {
             expect: class(C::Failed),
             plant: |b| {
                 host(b, "m1", |h| {
-                    h.postflight = Some(counters(10_000_000, 500_000))
+                    h.postflight = Some(counters("m1", 10_000_000, 500_000))
                 });
                 edit_read(b, "r1", |r| {
                     r.length = Some(2);
@@ -1745,12 +1876,45 @@ pub fn cases() -> Vec<Case> {
             expect: Expect::Rejected(F::WitnessInvalid),
             plant: |b| b.actions[4].evidence_sha256 = b.actions[0].evidence_sha256.clone(),
         },
-        // Fault windows close only on observed recovery.
+        // Fault windows close only on observed recovery; an unobserved one
+        // leaves its scenario unwitnessed (ADR-0385 decision 9).
         Case {
             name: "a history fault that never recovers",
             requirement: "END-019",
-            expect: class(C::Failed),
+            expect: Expect::Class(C::Partial, Some(PartialCause::Other)),
             plant: |b| b.history[0].retain(|r| !matches!(r, Record::Recovered(x) if x.id == "x1")),
+        },
+        Case {
+            name: "an unwitnessed heal: no recovery and no witness",
+            requirement: "END-019",
+            expect: Expect::Class(C::Partial, Some(PartialCause::Other)),
+            plant: |b| {
+                b.history[0].retain(|r| !matches!(r, Record::Recovered(x) if x.id == "x1"));
+                for action in &mut b.actions {
+                    if action.action == "x2" {
+                        action.witness = None;
+                    }
+                }
+            },
+        },
+        Case {
+            name: "an unwitnessed restart: no recovery and no witness",
+            requirement: "END-019",
+            expect: Expect::Class(C::Partial, Some(PartialCause::Other)),
+            plant: |b| {
+                b.history[0].retain(|r| !matches!(r, Record::Recovered(x) if x.id == "x3"));
+                for action in &mut b.actions {
+                    if action.action == "x4" {
+                        action.witness = None;
+                    }
+                }
+            },
+        },
+        Case {
+            name: "a retry inside a recovered fault window and its grace is excused",
+            requirement: "END-019",
+            expect: class(C::Qualifying),
+            plant: |b| retry_after_x1(b, 100_000),
         },
         Case {
             name: "an unrecovered fault does not excuse a later violation",
@@ -1758,10 +1922,118 @@ pub fn cases() -> Vec<Case> {
             expect: class(C::Failed),
             plant: |b| {
                 b.history[0].retain(|r| !matches!(r, Record::Recovered(x) if x.id == "x1"));
-                edit_read(b, "r2", |r| {
-                    r.length = Some(2);
-                    r.tail.pop();
+                retry_after_x1(b, 100_000);
+            },
+        },
+        // The workload ran throughout (ADR-0385 decision 9's measured
+        // window; WP-974 owns the workload rates).
+        Case {
+            name: "a hung harness: two operations 23 hours apart",
+            requirement: "END-013",
+            expect: class(C::Interrupted),
+            plant: |b| {
+                b.history[0].retain(|r| match r {
+                    Record::Read(read) if read.op.starts_with('d') => {
+                        read.return_ns < H0 + (STEPS_END_MS + HOUR_MS) * MS_NS
+                    }
+                    _ => true,
                 });
+            },
+        },
+        Case {
+            name: "a sparse measured hour",
+            requirement: "END-013",
+            expect: class(C::Interrupted),
+            plant: |b| {
+                // Hour five keeps a read every 90 seconds: inside the gap
+                // bound, under the hourly floor.
+                let from = H0 + (STEPS_END_MS + 5 * HOUR_MS) * MS_NS;
+                let to = from + HOUR_MS * MS_NS;
+                b.history[0].retain(|r| match r {
+                    Record::Read(read) if read.op.starts_with('d') => {
+                        let index = read.op[1..].parse::<u64>().unwrap_or(0);
+                        !(from <= read.invoke_ns && read.invoke_ns < to) || index % 3 == 0
+                    }
+                    _ => true,
+                });
+            },
+        },
+        Case {
+            name: "a gap inside a fault window and its grace is excused",
+            requirement: "END-013",
+            expect: class(C::Qualifying),
+            plant: |b| {
+                let (_, injected, recovered) = FAULTS[2];
+                let from = H0 + injected * MS_NS;
+                let to = H0 + (recovered + 59_000) * MS_NS;
+                b.history[0].retain(|r| match r {
+                    Record::Read(read) if read.op.starts_with('d') => {
+                        !(from <= read.invoke_ns && read.return_ns <= to)
+                    }
+                    _ => true,
+                });
+            },
+        },
+        // History fault times follow their actions (ADR-0385 decision 18).
+        Case {
+            name: "a recovery long after its healing action",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::FaultTimeDisagrees),
+            plant: |b| {
+                move_record(b, |r| match r {
+                    Record::Recovered(x) if x.id == "x1" => {
+                        x.recovered_ns += 640_000 * MS_NS;
+                        true
+                    }
+                    _ => false,
+                });
+            },
+        },
+        Case {
+            name: "an injection outside its action's window",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::FaultTimeDisagrees),
+            plant: |b| {
+                move_record(b, |r| match r {
+                    Record::Fault(f) if f.id == "x3" => {
+                        f.injected_ns -= 120_000 * MS_NS;
+                        true
+                    }
+                    _ => false,
+                });
+            },
+        },
+        Case {
+            name: "history files whose clock anchors disagree",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::FaultTimeDisagrees),
+            plant: |b| {
+                let mut other = self_test_anchor();
+                other.unix_ns += 5_000 * MS_NS;
+                b.anchors = vec![self_test_anchor(), other];
+            },
+        },
+        Case {
+            name: "a clock anchor outside the attempt",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::FaultTimeDisagrees),
+            plant: |b| {
+                b.anchors = vec![ClockAnchor {
+                    monotonic_ns: H0,
+                    unix_ns: (T0 - 30 * 24 * HOUR_MS) * MS_NS,
+                }]
+            },
+        },
+        // Distinct machines are distinct hosts.
+        Case {
+            name: "identical host identity: every machine one boot",
+            requirement: "END-019",
+            expect: class(C::InvalidHost),
+            plant: |b| {
+                for record in &mut b.receipt.host_validity {
+                    record.preflight = counters("m1", 1_000, 1);
+                    record.postflight = Some(counters("m1", 10_000_000, 2_000));
+                }
             },
         },
         Case {
@@ -1769,26 +2041,17 @@ pub fn cases() -> Vec<Case> {
             requirement: "END-019",
             expect: Expect::Rejected(F::EvidenceDisagrees),
             plant: |b| {
-                let at = b.history[0]
-                    .iter()
-                    .position(|r| matches!(r, Record::Fault(_)));
-                if let Some(at) = at {
-                    b.history[0].insert(
-                        at,
-                        Record::Fault(Fault {
-                            id: "zz".into(),
-                            class: FaultClass::Other,
-                            injected_ns: H0 + 350_000 * MS_NS,
-                        }),
-                    );
-                    b.history[0].insert(
-                        at + 1,
-                        Record::Recovered(Recovered {
-                            id: "zz".into(),
-                            recovered_ns: H0 + 360_000 * MS_NS,
-                        }),
-                    );
-                }
+                let file = &mut b.history[0];
+                file.push(Record::Fault(Fault {
+                    id: "zz".into(),
+                    class: FaultClass::Other,
+                    injected_ns: H0 + 350_000 * MS_NS,
+                }));
+                file.push(Record::Recovered(Recovered {
+                    id: "zz".into(),
+                    recovered_ns: H0 + 360_000 * MS_NS,
+                }));
+                *file = in_order_time(std::mem::take(file));
             },
         },
         Case {
