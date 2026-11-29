@@ -1262,6 +1262,43 @@ pub(crate) mod fixture {
         }
     }
 
+    /// The test's leadership transfer: once the file named by
+    /// `RIFFDB_TEST_TRANSFER` holds a node id, this node, while it leads,
+    /// transfers leadership to that voter through the plane's own transfer
+    /// path (which closes admission first) and reports `transferred` with
+    /// the id, or `transfer-failed`. It acts once per file; the test removes
+    /// the file.
+    async fn watch_transfer(plane: Arc<ControlPlane>, observe: fn(&str)) {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_TRANSFER").map(PathBuf::from) else {
+            return;
+        };
+        let mut done = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            tick.tick().await;
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                done = false;
+                continue;
+            };
+            if done {
+                continue;
+            }
+            let Some(to) = text
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .and_then(riffdb_storage_api::control_store::ControlNodeIdV1::new)
+            else {
+                continue;
+            };
+            done = true;
+            match plane.transfer_leadership(to).await {
+                Ok(()) => observe(&format!("{PREFIX}\ttransferred\t{}", to.get())),
+                Err(_) => observe(&format!("{PREFIX}\ttransfer-failed")),
+            }
+        }
+    }
+
     async fn propose(plane: &ControlPlane, proposed: ControlMembershipV1) -> bool {
         // Bounded: the leader's first entry and each earlier change commit
         // within a few heartbeats; each retry waits one tick.
@@ -1345,6 +1382,8 @@ pub(crate) mod fixture {
         observe(&format!("{PREFIX}\tstarted\t{id}"));
         let lease_hold = tokio::spawn(watch_lease_hold(Arc::clone(&plane), observe));
         let _lease_hold = AbortOnDrop(lease_hold);
+        let transfer = tokio::spawn(watch_transfer(Arc::clone(&plane), observe));
+        let _transfer = AbortOnDrop(transfer);
         // Each designation attempt's outcome, as the driver records it, also
         // while formation waits for its learners.
         let mut attempts = plane.designation_attempts();

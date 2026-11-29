@@ -997,3 +997,173 @@ async fn a_release_after_lease_expiry_is_outcome_unknown() {
     voters.stop(2);
     voters.stop(1);
 }
+
+/// Every line `process` has already printed, read without waiting longer
+/// than one short slice per line.
+fn printed(process: &ChildProcessController) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(line) = process.wait_for_readiness("riffdb", Duration::from_millis(50)) {
+        lines.push(line);
+    }
+    lines
+}
+
+/// No designation attempt `lines` record reached `Operator` or `Failed`.
+fn assert_no_operator_or_failed(id: u64, lines: &[String]) {
+    for line in lines {
+        assert!(
+            !(line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+                && (line.ends_with("\tOperator") || line.ends_with("\tFailed"))),
+            "node {id} after the blip: {line}"
+        );
+    }
+}
+
+/// ADR-0402 and ADR-0403 over real daemons, under local acknowledgement:
+/// both followers are stopped cleanly and restarted, then the primary hands
+/// leadership to a follower while every head is equal. The new leader
+/// prefers the tied latest designee and transfers back, and the primary
+/// continues by `Continue`, stepping its epoch with its incarnation kept; no
+/// node reaches an `Operator` or `Failed` outcome. The primary then releases
+/// a new write, and both followers hold it on their own stores, which were
+/// never bootstrapped again (the same store instances).
+///
+/// Before the fix, each restarted follower's source refused its open stream
+/// as stale-epoch when leadership moved; the follower dropped its store's
+/// writer, its runtime stopped and its database went offline, so its control
+/// endpoint answered unavailable, the continued primary's lease expired and
+/// the followers' own designations failed.
+// req: CPC-027, CPC-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continued_primary_writes_after_a_leadership_blip_without_reattaching_followers() {
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(48, false).await;
+    let transfer = voters.fixture.root().join("transfer");
+    let transfer_path = transfer.to_str().unwrap().to_owned();
+    voters
+        .form_with(
+            &[("RIFFDB_TEST_TRANSFER", transfer_path.as_str())],
+            &[],
+            deadline,
+        )
+        .await;
+    let before = released_on(&voters, 1, 0x78, deadline).await;
+    assert!(!before.replayed);
+    // Each follower's store instance, read while it is stopped; a restart
+    // keeps the store, where a new bootstrap would make a new one.
+    let mut instances = [None, None];
+    for (slot, id) in instances.iter_mut().zip([2, 3]) {
+        voters.stop(id);
+        *slot = riffdb_storage_redb::probe_store_identity(voters.fixture.database(name(id)))
+            .unwrap()
+            .unwrap()
+            .store_instance;
+        voters.start(id, &[]);
+        expect_line(
+            voters.node(id),
+            &format!("{OBSERVED}\tstarted\t{id}"),
+            deadline,
+        );
+    }
+    std::fs::write(&transfer, b"2").unwrap();
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\ttransferred\t2"),
+        deadline,
+    );
+    // The primary designates itself again in a later term.
+    let designated = loop {
+        let line = expect_line(
+            voters.node(1),
+            &format!("{OBSERVED}\tdesignation\t"),
+            deadline,
+        );
+        assert_no_operator_or_failed(1, std::slice::from_ref(&line));
+        if line.ends_with("\tDesignated") {
+            break line;
+        }
+    };
+    std::fs::remove_file(&transfer).unwrap();
+    let after = released_on(&voters, 1, 0x79, deadline).await;
+    assert!(!after.replayed, "a new write after the blip: {designated}");
+    assert!(after.commit_sequence > before.commit_sequence);
+    // Each follower applies the new write: its own Stats report it.
+    let written = after.commit_sequence.expect("a committed write");
+    for id in [2, 3] {
+        let mut client = voters.fixture.client(name(id)).await;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "follower {id} never applied the write"
+            );
+            // A follower whose database left service answers unavailable;
+            // that is the defect, never a reason to keep waiting.
+            let stats = client
+                .stats(
+                    v1::StatsRequest {
+                        request_id: fresh_request_id(),
+                    },
+                    &voters.admin,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("follower {id} stats: {error:?}"));
+            let applied = Some(stats)
+                .and_then(|stats| stats.replication)
+                .and_then(|replication| replication.applied_frontier)
+                .and_then(|frontier| frontier.application)
+                .and_then(|position| position.position);
+            if matches!(
+                applied,
+                Some(v1::frontier_position::Position::AppliedThrough(through)) if through >= written
+            ) {
+                break;
+            }
+        }
+    }
+    // No node reached an `Operator` or `Failed` outcome after the blip.
+    for id in [1, 2, 3] {
+        assert_no_operator_or_failed(id, &printed(voters.node(id)));
+    }
+    voters.stop(2);
+    voters.stop(3);
+    voters.stop(1);
+    let primary = open_primary(&voters.fixture.database(name(1)))
+        .read_replication_primary_admission()
+        .unwrap()
+        .lineage();
+    assert_eq!(
+        primary.history_incarnation(),
+        voters.lineage.history_incarnation(),
+        "Continue keeps the incarnation"
+    );
+    assert!(
+        primary.leadership_epoch() > voters.lineage.leadership_epoch(),
+        "the epoch stepped"
+    );
+    for (id, instance) in [2, 3].into_iter().zip(instances) {
+        assert_eq!(
+            riffdb_storage_redb::probe_store_identity(voters.fixture.database(name(id)))
+                .unwrap()
+                .unwrap()
+                .store_instance,
+            instance,
+            "follower {id} was never bootstrapped again"
+        );
+        let history = super::oracle::follower(&voters.fixture.database(name(id)))
+            .durable_history()
+            .unwrap();
+        assert_eq!(
+            history.lineage().history_incarnation(),
+            primary.history_incarnation()
+        );
+        assert_eq!(
+            history.lineage().leadership_epoch(),
+            primary.leadership_epoch(),
+            "follower {id} applied the step"
+        );
+        assert!(
+            history.tail().frontier().application().map(|s| s.get()) >= Some(written),
+            "follower {id} holds the write released after the blip"
+        );
+    }
+}
