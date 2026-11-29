@@ -118,13 +118,19 @@ impl StoredReplicationAdministrationV1 {
         use ReplicationSourceHoldStateV1 as State;
         let hold = after.hold();
         let lineage = hold.lineage();
-        // The target names the source's epoch when the transition is written;
+        // An operator retirement names the source's epoch when it is written;
         // a hold registered before an epoch step keeps its lineage, which the
-        // source's continues (ADR-0403 decision 1), so the target's epoch is
-        // the hold's or above it. The writer checks it against the source.
+        // source's continues (ADR-0403 decision 1), so a retirement target's
+        // epoch is the hold's or above it, and the writer checks it against
+        // the source. Registration and expiry name the hold's own epoch.
+        let epoch_admitted = if action == Action::RetireFollower {
+            target.leadership_epoch() >= lineage.leadership_epoch()
+        } else {
+            target.leadership_epoch() == lineage.leadership_epoch()
+        };
         if target.database_id() != lineage.database_id()
             || target.history_incarnation() != lineage.history_incarnation()
-            || target.leadership_epoch() < lineage.leadership_epoch()
+            || !epoch_admitted
             || target.hold_id() != hold.id()
             || next_administration(observed)? != administration_sequence
             || observed.sequence().checked_next().is_none()

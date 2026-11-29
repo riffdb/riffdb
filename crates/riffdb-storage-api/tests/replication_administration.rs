@@ -470,6 +470,18 @@ fn checksum_correct_malformed_lifecycle_records_are_refused() {
             "malformed case {case}"
         );
     }
+    // Only an operator retirement may name an epoch stepped past the hold's
+    // own (ADR-0403 decision 1); expiry names the hold's epoch exactly, and
+    // no target names an epoch below it.
+    let mut expiry = wire_record(&cases()[3]);
+    expiry.target.as_mut().unwrap().leadership_epoch += 1;
+    assert!(decode(&raw(expiry.encode_to_vec())).is_err());
+    let mut retirement = wire_record(&cases()[2]);
+    retirement.target.as_mut().unwrap().leadership_epoch += 1;
+    assert!(decode(&raw(retirement.encode_to_vec())).is_ok());
+    let mut retirement = wire_record(&cases()[2]);
+    retirement.target.as_mut().unwrap().leadership_epoch -= 1;
+    assert!(decode(&raw(retirement.encode_to_vec())).is_err());
     let mut payload = wire_record(&cases()[0]).encode_to_vec();
     payload.extend([0x68, 1]); // unknown field13 with a correct outer checksum
     assert!(decode(&raw(payload)).is_err());
