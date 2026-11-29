@@ -99,6 +99,9 @@ impl riffdb_service::PrimaryDemotionCoordinatorPort for FollowerDemotionReplayCo
 }
 
 pub(crate) struct RunningFollowerService {
+    /// This graph's binding to the control plane, released as the graph
+    /// stops so the plane keeps no handle on its store.
+    control_binding: Option<crate::control_plane_host::ControlGraphBinding>,
     lifecycle: Arc<ProductionLifecycleRoute>,
     spawner: SupervisedServiceJobSpawner,
     blocking: BlockingPortDriver,
@@ -285,9 +288,9 @@ impl RunningFollowerService {
                 .map_err(ProductionGraphBuildError::TrustedAudience)?,
             observability.clone(),
         ));
-        {
-            // The control plane reports the durable received frontier, which
-            // a publication may trail (ADR-0387 annex 4.1).
+        // The control plane reports the durable received frontier, which a
+        // publication may trail (ADR-0387 annex 4.1).
+        let control_binding = {
             let reads = reads.clone();
             crate::control_plane_host::attach(
                 &lifecycle,
@@ -295,8 +298,8 @@ impl RunningFollowerService {
                 Arc::new(move || reads.durable_history()),
                 None,
                 promotion.clone(),
-            );
-        }
+            )
+        };
         if let Some(controller) = promotion {
             lifecycle
                 .install_promotion(Arc::new(riffdb_service::FollowerPromotionService::new(
@@ -480,6 +483,7 @@ impl RunningFollowerService {
             return Err(ProductionGraphBuildError::Activation { source, cleanup });
         }
         Ok(Self {
+            control_binding,
             lifecycle,
             spawner,
             blocking,
@@ -503,7 +507,8 @@ impl RunningFollowerService {
         self.hosted_http.clone()
     }
     /// Transport admission must be closed before draining admitted requests.
-    pub(crate) async fn shutdown(self) -> Result<(), riffdb_storage_api::StorageError> {
+    pub(crate) async fn shutdown(mut self) -> Result<(), riffdb_storage_api::StorageError> {
+        drop(self.control_binding.take());
         self.lifecycle.stop();
         self.columnar_worker.stop_admission();
         self.lifecycle

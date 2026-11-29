@@ -1249,7 +1249,7 @@ impl ProductionGraphBuilder {
         // designation's anchor must be the tail its epoch step succeeds,
         // which a publication can trail (ADR-0403 decision 3).
         let control_reads = storage.shared_read_ports();
-        crate::control_plane_host::attach(
+        let control_binding = crate::control_plane_host::attach(
             &lifecycle,
             control_policy,
             Arc::new(move || {
@@ -1429,6 +1429,7 @@ impl ProductionGraphBuilder {
             telemetry_push,
         );
         Ok(RunningProductionGraph {
+            control_binding,
             raw_service,
             registration_worker,
             saga_worker,
@@ -1516,6 +1517,9 @@ impl fmt::Debug for ProductionGraphBuilder {
 /// Owning guard for every thread, service job, and process-local authority in P1.
 #[must_use = "the production graph must be explicitly shut down and joined"]
 pub(crate) struct RunningProductionGraph {
+    /// This graph's binding to the control plane, released first as the
+    /// graph stops so the plane keeps no handle on its store.
+    control_binding: Option<crate::control_plane_host::ControlGraphBinding>,
     raw_service: Option<Arc<riffdb_service::RiffDbService>>,
     registration_worker: crate::replication_registration_worker::RunningRegistrationMaintenance,
     saga_worker: crate::saga_worker::RunningSagaWorker,
@@ -1564,6 +1568,7 @@ impl Drop for RunningProductionGraph {
         {
             return;
         }
+        drop(self.control_binding.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
         if let Some(worker) = &mut self.outbox_worker {
@@ -1800,6 +1805,7 @@ impl RunningProductionGraph {
     ) -> Result<ProductionGraphShutdownStageEvidence, ProductionGraphShutdownError> {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
+        drop(self.control_binding.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
         if let Some(worker) = &mut self.outbox_worker {
@@ -2044,6 +2050,7 @@ impl RunningProductionGraph {
     ) -> Result<ProductionGraphShutdownStageEvidence, ProductionGraphShutdownError> {
         let graph_started = Instant::now();
         let mut elapsed_us = [0_u64; PRODUCTION_SHUTDOWN_STAGE_COUNT];
+        drop(self.control_binding.take());
         self.lifecycle.stop();
         self.notify_replication_unavailable();
         if let Some(worker) = &mut self.outbox_worker {

@@ -692,3 +692,190 @@ async fn three_live_voters_keep_a_writing_primary_leased() {
         voters.stop(id);
     }
 }
+
+/// The terminal receipt of offline maintenance `operation`, read through the
+/// public API until it ends or `deadline` passes.
+async fn maintenance_ended(
+    client: &mut riffdb_client_rust::RiffDbClient,
+    admin: &riffdb_client_rust::CallMetadata,
+    operation: &[u8],
+    deadline: Instant,
+) -> v1::OfflineMaintenanceOperation {
+    let mut last = None;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "maintenance never ended; last observed {last:?}"
+        );
+        let observed = client
+            .get_offline_maintenance_operation(
+                v1::GetOfflineMaintenanceOperationRequest {
+                    request_id: fresh_request_id(),
+                    operation_id: operation.to_vec(),
+                },
+                admin,
+            )
+            .await;
+        let seen = match &observed {
+            Ok(v1::GetOfflineMaintenanceOperationResponse {
+                result: Some(v1::get_offline_maintenance_operation_response::Result::Found(receipt)),
+            }) => format!("kind {} phase {}", receipt.kind, receipt.phase),
+            other => format!("{other:?}"),
+        };
+        last = Some(seen);
+        if let Ok(v1::GetOfflineMaintenanceOperationResponse {
+            result: Some(v1::get_offline_maintenance_operation_response::Result::Found(receipt)),
+        }) = observed
+        {
+            assert_ne!(
+                receipt.phase,
+                v1::OfflineMaintenancePhase::FailedClosed as i32,
+                "maintenance failed closed with class {}",
+                receipt.failure
+            );
+            if receipt.phase == v1::OfflineMaintenancePhase::Succeeded as i32 {
+                return receipt;
+            }
+        }
+        // Each observation is one bounded round trip; a refused or pending
+        // answer is read again until the receipt completes.
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Every file under `root` with its bytes.
+fn files_under(root: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                pending.push(path);
+            } else {
+                files.insert(path.clone(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// The live designation cutover records the designee's `Primary` role
+/// state for its store, exactly as an operator's live promotion does. An
+/// in-place restore on a node hosting the control plane completes (the
+/// plane keeps no handle on the stopped graph's store), and makes a new
+/// store, so the existing role-state rule applies unchanged: the next start
+/// refuses the role state written for the store the backup replaced, before
+/// it serves, and changes nothing.
+// req: REP-011, CPC-028
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_designation_promoted_store_follows_the_role_state_rules() {
+    let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(46).await;
+    voters.form(&[], deadline).await;
+    let acknowledged = released_on(&voters, 1, 0x74, deadline).await;
+    assert!(!acknowledged.replayed);
+    voters.kill(1);
+    let (designee, _) = await_designee(&voters, None, deadline);
+    let other = 5 - designee;
+    let fresh = released_on(&voters, designee, 0x75, deadline).await;
+    assert!(!fresh.replayed);
+    let role_state = voters
+        .fixture
+        .data_directory(name(designee))
+        .join("replication-role-state-v1.json");
+    let written = std::fs::read(&role_state).expect("the live cutover records the role");
+
+    let mut client = voters.fixture.client(name(designee)).await;
+    let backup = fresh_request_id();
+    let started = client
+        .create_offline_backup(
+            v1::CreateOfflineBackupRequest {
+                request_id: fresh_request_id(),
+                operation_id: backup.clone(),
+                backup_name: "designated-backup".into(),
+            },
+            &voters.admin,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    let created = maintenance_ended(
+        &mut client,
+        &voters.admin,
+        &backup,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(
+        created.failure,
+        v1::OfflineMaintenanceFailureClass::Unspecified as i32
+    );
+    let restore = fresh_request_id();
+    let started = client
+        .restore_offline_backup(
+            v1::RestoreOfflineBackupRequest {
+                request_id: fresh_request_id(),
+                operation_id: restore.clone(),
+                backup_name: "designated-backup".into(),
+                replacement_confirmation:
+                    v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget
+                        as i32,
+            },
+            &voters.admin,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        started.disposition,
+        v1::OfflineMaintenanceStartDisposition::Accepted as i32
+    );
+    let restored = maintenance_ended(
+        &mut client,
+        &voters.admin,
+        &restore,
+        Instant::now() + Duration::from_secs(60),
+    )
+    .await;
+    assert_eq!(
+        restored.failure,
+        v1::OfflineMaintenanceFailureClass::Unspecified as i32,
+        "the restore completes"
+    );
+    drop(client);
+    voters.stop(other);
+    voters.stop(designee);
+    assert_eq!(
+        std::fs::read(&role_state).unwrap(),
+        written,
+        "the restore leaves the role state of the replaced store"
+    );
+
+    let before = files_under(voters.fixture.root());
+    voters.start(designee, &[]);
+    let refused = voters
+        .node(designee)
+        .wait_for_readiness("riffdbd-", STARTUP_TIMEOUT)
+        .unwrap();
+    assert_eq!(
+        refused, "riffdbd-test-failure-v1\tkind=config reason=role_state_of_another_store",
+        "the role state of the replaced store is refused before the node serves"
+    );
+    assert!(
+        !voters.nodes[usize::try_from(designee - 1).unwrap()]
+            .take()
+            .unwrap()
+            .wait_for_exit(STARTUP_TIMEOUT)
+            .unwrap()
+            .status
+            .success()
+    );
+    assert_eq!(
+        before,
+        files_under(voters.fixture.root()),
+        "a refused start changes nothing"
+    );
+}

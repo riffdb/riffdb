@@ -576,30 +576,32 @@ impl EndpointInstaller {
 /// graph change calls it, so a role change rebinds reports, stepping and
 /// the endpoint to the new graph. Without a configured plane this does
 /// nothing, and the endpoint keeps refusing as not ready.
+#[must_use = "dropping the binding releases the graph from the control plane"]
 pub(crate) fn attach(
     lifecycle: &Arc<ProductionLifecycleRoute>,
     policy: Arc<dyn CurrentPolicyPort>,
     history: HistoryReader,
     stepper: Option<EpochStepper>,
     promoter: Option<Arc<crate::promotion_admission::PromotionController>>,
-) {
-    let Some(settings) = SETTINGS.get() else {
-        return;
+) -> Option<ControlGraphBinding> {
+    let settings = SETTINGS.get()?;
+    let binding = ControlGraphBinding {
+        binding: GRAPH.bind(history, stepper, promoter),
+        lifecycle: Arc::downgrade(lifecycle),
     };
-    GRAPH.bind(history, stepper, promoter);
     {
         let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
         installer.lifecycle = Some((Arc::clone(lifecycle), policy));
         if installer.running.is_some() {
             let _ = installer.install();
-            return;
+            return Some(binding);
         }
     }
     let Some(store) = STORE.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-        return;
+        return Some(binding);
     };
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
+        return Some(binding);
     };
     runtime.spawn(async move {
         let started = start(settings, store).await;
@@ -608,6 +610,40 @@ pub(crate) fn attach(
         #[cfg(not(feature = "test-fixtures"))]
         drop(started);
     });
+    Some(binding)
+}
+
+/// One graph's binding to the control plane, held by that graph. Dropping
+/// it, as the graph stops, releases every handle the plane kept on the
+/// graph (its history reader, stepper, promotion owner, lifecycle and
+/// policy), so a stopped graph's store is closed and offline maintenance,
+/// a restore among them, can replace its files. A later graph's binding is
+/// left in place.
+pub(crate) struct ControlGraphBinding {
+    binding: u64,
+    lifecycle: std::sync::Weak<ProductionLifecycleRoute>,
+}
+
+impl Drop for ControlGraphBinding {
+    fn drop(&mut self) {
+        GRAPH.unbind(self.binding);
+        let mut installer = INSTALLER.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = installer.lifecycle.as_ref().is_some_and(|(lifecycle, _)| {
+            std::ptr::eq(Arc::as_ptr(lifecycle), self.lifecycle.as_ptr())
+        });
+        if own {
+            installer.lifecycle = None;
+        }
+    }
+}
+
+impl std::fmt::Debug for ControlGraphBinding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ControlGraphBinding")
+            .field("binding", &self.binding)
+            .finish_non_exhaustive()
+    }
 }
 
 async fn start(

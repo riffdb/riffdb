@@ -7,7 +7,7 @@
 //! graph's history and a `Continue` steps through the current graph's
 //! stepper, never a dropped one's.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::promotion_admission::PromotionController;
@@ -19,6 +19,8 @@ use super::{EpochStepper, HistoryReader};
 /// One graph's bindings: its history reader, a primary's stepper and a
 /// follower's promotion owner.
 struct Bound {
+    /// The binding's number, so only its own graph's release unbinds it.
+    binding: u64,
     history: HistoryReader,
     stepper: Option<EpochStepper>,
     promoter: Option<Arc<PromotionController>>,
@@ -27,6 +29,8 @@ struct Bound {
 #[derive(Default)]
 pub(crate) struct GraphCell {
     bound: Mutex<Option<Bound>>,
+    /// The number the next binding takes.
+    bindings: AtomicU64,
     /// Set, under the report lock, by a designation promotion's second
     /// check and cleared only when its cutover commits or fails closed
     /// before `CutoverPending` (ADR-0405 decision 4): while set the plane
@@ -35,18 +39,35 @@ pub(crate) struct GraphCell {
 }
 
 impl GraphCell {
-    /// Rebinds the cell to the graph now serving this database.
+    /// Rebinds the cell to the graph now serving this database and returns
+    /// the binding's number, which that graph's release passes to
+    /// [`Self::unbind`].
     pub(crate) fn bind(
         &self,
         history: HistoryReader,
         stepper: Option<EpochStepper>,
         promoter: Option<Arc<PromotionController>>,
-    ) {
+    ) -> u64 {
+        let binding = self.bindings.fetch_add(1, Ordering::Relaxed);
         *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(Bound {
+            binding,
             history,
             stepper,
             promoter,
         });
+        binding
+    }
+
+    /// Releases binding `binding` when its graph stops, so the cell keeps no
+    /// handle on a stopped graph's store: offline maintenance can then take
+    /// the store's files. A later graph's binding is left in place. While
+    /// unbound, the plane reports no frontier, steps nothing and promotes
+    /// nothing.
+    pub(crate) fn unbind(&self, binding: u64) {
+        let mut bound = self.bound.lock().unwrap_or_else(PoisonError::into_inner);
+        if bound.as_ref().is_some_and(|bound| bound.binding == binding) {
+            *bound = None;
+        }
     }
 
     /// The bound graph's durable history. The reader runs outside the lock.
@@ -125,6 +146,31 @@ mod tests {
 
     fn reader(state: ChangelogHistoryStateV3) -> HistoryReader {
         Arc::new(move || Some(state))
+    }
+
+    /// A stopped graph's release drops every handle the cell kept on it, so
+    /// its store can close; a later graph's binding survives an earlier
+    /// graph's release, and while unbound the plane reports nothing.
+    #[test]
+    fn a_stopped_graphs_release_drops_its_handles_and_keeps_a_later_binding() {
+        let graph = GraphCell::default();
+        let held = reader(history(4, 3));
+        let first = graph.bind(Arc::clone(&held), None, None);
+        assert_eq!(Arc::strong_count(&held), 2);
+        graph.unbind(first);
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "the stopped graph's reader is dropped"
+        );
+        assert!(graph.history().is_none(), "an unbound cell reports nothing");
+
+        let earlier = graph.bind(reader(history(5, 3)), None, None);
+        let later = graph.bind(reader(history(6, 3)), None, None);
+        graph.unbind(earlier);
+        assert_eq!(graph.history().unwrap().tail().sequence().get(), 6);
+        graph.unbind(later);
+        assert!(graph.history().is_none());
     }
 
     /// A role change rebinds the running plane: after the follower graph is
