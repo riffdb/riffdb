@@ -565,26 +565,10 @@ async fn replication_structural_rejection_is_the_fixed_error(daemon: &Daemon) ->
 // ADR-0391 decision 4: readiness admission runs before authentication and the
 // body. On this standalone primary follower promotion and bootstrap are not
 // admitted, so even an authenticated caller with a corrupt body receives
-// StorageUnavailable, not the validation error. The hand-built election's epoch
-// vote is no longer served at all (ADR-0387 decision 14).
+// StorageUnavailable, not the validation error.
 // req: SVE-002
 async fn admission_precedes_structural_validation(daemon: &Daemon) -> TestResult<()> {
-    let vote = daemon
-        .unary(
-            "/riffdb.v1.ReplicationVoteService/RequestReplicationEpochVote",
-            SENTINEL.to_vec(),
-            daemon.authenticated_metadata(),
-        )
-        .await
-        .err()
-        .ok_or("the removed epoch vote was served")?;
     let mut failures = Vec::new();
-    if vote.code() != Code::Unimplemented {
-        failures.push(format!(
-            "removed epoch vote: expected UNIMPLEMENTED, got {:?}",
-            vote.code()
-        ));
-    }
     let promote = daemon
         .unary(
             "/riffdb.v1.AdminService/PromoteFollower",

@@ -170,8 +170,8 @@ async fn retirement_without_automatic_failover_commits_then_waits_for_the_quorum
     drop(client);
     stop(&mut primary);
 
-    // No lease tracker: the primary has no acknowledgement recency signal, so
-    // it can never conclude that the absent follower is dead.
+    // Without a control plane the primary has no acknowledgement recency
+    // signal, so it can never conclude that the absent follower is dead.
     append_replication(
         &fixture,
         &format!(
