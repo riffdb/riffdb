@@ -42388,11 +42388,15 @@ work_packages:
   - fixtures/driver/conformance-app/**
   - tests/driver_conformance_remote_client.rs
   - tests/drivers/**
+  - crates/riffdb-query-module/tests/tokenized_text_module.rs
   - scripts/check-sdk-runtimes
+  - scripts/driver-conformance
+  - scripts/generate-unary-delete-preimage-capability
   - scripts/driver_conformance_surfaces.py
   - docs/sdks/**
   - docs/contracts/WORKFLOWS.md
   - docs/python-driver.md
+  - release/RELEASE_NOTES.md
   deliverables:
   - Saga templates whose Rust facade calls the StableApplicationClient saga methods and whose Go, TypeScript and Python facades send the identical request, with cancel taking only the saga identity.
   - Generated instance views with ADR-0334's closed status set and the admitted, replayed and observed dispositions; get, await, cancel and resume return an optional view, and the TypeScript outcome union is removed.
