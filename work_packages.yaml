@@ -37548,6 +37548,7 @@ work_packages:
   - docs/**
   - fixtures/**
   - release/**
+  - governance/tiers.yaml
   deliverables:
   - CutoverHoldGate proposal mode with per-operation class, rebind, and paced release.
   - Hold and resume for the saga worker, outbox worker, retention lane, and columnar control.
