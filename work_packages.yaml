@@ -38390,9 +38390,28 @@ work_packages:
       (tests/replication_follower/history_oracle.rs) drives a real riffdbd primary and
       follower over TLS through public APIs: two writers, linearizable primary reads,
       follower causal and available reads, a follower restart fault, an idempotent replay, a
-      refused key reuse, a probe round, and a final checkpoint paged from both nodes at one
-      token. The clean history passes both modes; a planted lost write, stale read, dirty
-      read and duplicate each fail with that class. RED against the null oracle, then GREEN.
+      refused key reuse, same-key outcome lookups, a probe round, and a final checkpoint that
+      pages every log from both nodes at one token, then stops both and takes each node's
+      applied frontier and content digest from its own store. The clean history passes both
+      modes; a planted lost write, stale read, dirty read, duplicate, diverged replica, and
+      disagreeing lookup each fail with that class. RED against the null oracle, then GREEN.
+      An adversarial review then found counterexamples the oracle missed and correct histories
+      it refused; each is now a planted case in tests/endurance_history/review.rs.
+      history_oracle_detects_the_review_counterexamples (18 cases: an element in the wrong key,
+      a fence with no promotion, a profile A fence and promotion, two disagreeing lookups, an
+      unknown write seen below the frontier then lost, two databases' probe rounds past the
+      old cap, a 130 s unknown and slow failed writes in fault-free windows, an unexpected
+      storage error, a stale profile B read, a profile A read after a promotion, a causal read
+      missing its token's write, an unknown write read then vanished, a snapshot missing a
+      write below it, two replay-flag lies, a lost write overwritten in its position) and
+      history_oracle_accepts_correct_profile_b_and_retry_histories (reads across an old and
+      new primary, a lost key re-executed, an invalid first input then a stored execution)
+      were RED against the previous checker (complete and continuous misses, profile B
+      StaleRead and FutureRead, continuous DuplicateEffect, InputNotRefused, PhantomWrite) and
+      the TypeScript self-test failed on the "#123#" element; all GREEN now.
+      complete_check_memory_does_not_grow_with_history_length was RED at 23,636 KiB peak RSS
+      for 50,000 appends to one key against 65,924 KiB for 200,000, and is GREEN at 12,968
+      KiB against 13,992 KiB (debug); release, 250,000 against 1,000,000 appends: 12,148 KiB against 13,428 KiB.
       every_language_recorder_writes_the_shared_format_on_the_shared_clock runs the go, node
       and python3 self-tests and fails closed if a toolchain is absent. ./scripts/acceptance
       --wp WP-972: all steps pass except the known handbook failure (tsc missing) and the
@@ -38400,27 +38419,44 @@ work_packages:
       fixed in d0b0f60f3 and passes. check-adr-obligations passes.
     decisions_taken:
       - The oracle checks the per-key append model in position space. Each write's
-        acknowledged outcome names its position, and each read returns the length and a
-        window of at most 256 positions. The final checkpoint's logs, which every live node
-        must export identically, are the one order per key, so the check needs no lineage
-        branches and no kernel or server hook.
+        acknowledged outcome names its position, and each read returns the length, a window
+        of at most 256 positions, and its snapshot sequence. The final checkpoint's logs,
+        which every live node must export identically, are the one order per key, and every
+        element must sit in the key its write named.
       - The result-class table is computed from riffdb-errors APPLICATION_ERROR_CODES. A
         code whose recovery action is ResolveWithSameIdempotencyKey is unknown, any other
-        registered code is failed, and a code outside the registry is UntypedError.
+        registered code is failed, and a code outside the registry is UntypedError. The
+        recorders add client.not_submitted (failed) for a client failure that provably
+        precedes any request byte (Rust ClientError::Tls and IdentifierGeneration).
+        ClientError::ConnectionFailure stays unknown, because the client also reports an
+        unclassified transport status after submission that way (session.rs).
+      - Decision 16's "expected in which scenarios" is read as a fixed set of refusals the
+        workload provokes on purpose (classify::expected_without_fault); any other error
+        outside an observed fault window plus 60 s is UnexpectedError.
       - '"Shared by the four languages" is read as one checker-side histogram over every
         language''s recorded intervals: log-linear, 128 sub-buckets per octave, 1 us to 120 s,
-        exact maximum, and an out-of-range sample is a violation.'
+        exact maximum, and an out-of-range sample is a violation. Every attempt is sampled,
+        whatever its result.'
+      - Each history declares every database's profile (a profile record). A loss is
+        accepted only when a profile B fence is matched by its promotion receipt, keyed by
+        database and fenced incarnation; a fence without a promotion, a fence or promotion
+        outside profile B, and a profile A receipt with non-zero RPO are violations. An
+        unknown write read and then absent is excused only if every read that saw it ran
+        above the follower frontier, before the fence.
+      - Each accepted promotion starts a lineage. Real-time and snapshot order are checked
+        within a lineage, and surviving writes carry into the next. The continuous mode
+        forgets only each key's positions after its last acknowledged write at or below the
+        frontier.
+      - An idempotency key's canonical input is the one whose attempt committed, else the
+        first submitted. A replay flag must agree with the attempts before it (OUT-001).
       - In the real run, the final logs come from paged named queries read after the
         checkpoint token, because a supported application export of an arbitrary entity is
-        not yet available to the test. The format's log chunks accept export output
-        unchanged.
-      - Profile B's derived range (follower frontier, fenced head] is the only excuse for a
-        missing acknowledged write. An unknown write invoked before such a fence is also
-        excused. A refused idempotency-key reuse counts as a failed write of its own element.
-      - The continuous mode forgets a database's windowed positions at a promotion and does
-        not compare an idempotent replay with the real-time floor, because a replay took
-        effect at an earlier attempt. Everything it cannot decide is left to the complete
-        check.
+        not yet available to the test and export is primary-only. The checkpoint digests and
+        applied frontiers are therefore read from each stopped node's store through the V3
+        authoritative state cursor, independently of the paged logs.
+      - Complete-mode sorts are bounded by estimated bytes (Config::sort_bytes, 32 MiB), merge
+        in a tree of fan-in 64, and remove their run files on drop; joins fold each group into
+        a fixed summary.
     hazards:
       - The generated typed facades do not carry the history incarnation (TypedCommandResult
         lacks it), so the real run records writes through the raw RiffDbClient. WP-973's
@@ -38428,10 +38464,12 @@ work_packages:
         response.
       - The Go recorder reads the clock through //go:linkname to runtime.nanotime, which the
         Go toolchain allows today but could restrict.
-      - Complete-mode memory is bounded by the sort run limit (default 200,000 facts per run),
-        one key's 256-entry ring, and one join group; metadata (faults, checkpoints, fences)
-        is capped at 100,000 each. A key with very many live final-log nodes still needs one
-        group in memory.
+      - Sort budgets use an estimate of each fact's heap size, not an allocator measure; the
+        memory test guards the bound empirically. Metadata (faults, checkpoints, fences,
+        promotions) is capped at 100,000 each and held in memory.
+      - The expected-error set and the not-submitted mapping are the oracle's reading of
+        decision 16 and SPEC 7.6; WP-973's Go, TypeScript, and Python workers must map their
+        own pre-submission failures the same way.
       - No CLI wraps the checker; WP-974's campaign validator calls the library.
 - id: WP-973
   name: Campaign workload, saga example application, and TicketDesk additions
