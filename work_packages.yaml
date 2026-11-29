@@ -38373,6 +38373,66 @@ work_packages:
   human_review_triggers:
   - An invariant is weakened or a result class is added that lets a lost write pass.
   - The checker depends on server-reported health in place of client observation.
+  closure:
+    status: complete
+    completed_at: '2026-11-28'
+    requirements_satisfied: [END-007, END-008, REP-004, REP-005, END-015, END-016, END-017, END-020, END-021]
+    evidence: >-
+      riffdb_testkit_server::history (5f5e87a52, d0b0f60f3) adds the bounded format
+      riffdb.multi-node-endurance-history/v1 on CLOCK_MONOTONIC, the Rust recorder, and Go,
+      TypeScript and Python recorders under tests/endurance_history/recorders/. It also adds
+      the complete check (one order-time pass, then external-sort joins) and the continuous
+      check over a sliding window. history_oracle_detects_every_injected_defect_class plants
+      35 defects into a clean synthetic history, covering every class the package names plus
+      negative controls (lost write, stale read, dirty read, duplicate application). It was
+      RED against a null oracle (all 35 reported missed) and is GREEN.
+      history_oracle_accepts_a_clean_two_node_history
+      (tests/replication_follower/history_oracle.rs) drives a real riffdbd primary and
+      follower over TLS through public APIs: two writers, linearizable primary reads,
+      follower causal and available reads, a follower restart fault, an idempotent replay, a
+      refused key reuse, a probe round, and a final checkpoint paged from both nodes at one
+      token. The clean history passes both modes; a planted lost write, stale read, dirty
+      read and duplicate each fail with that class. RED against the null oracle, then GREEN.
+      every_language_recorder_writes_the_shared_format_on_the_shared_clock runs the go, node
+      and python3 self-tests and fails closed if a toolchain is absent. ./scripts/acceptance
+      --wp WP-972: all steps pass except the known handbook failure (tsc missing) and the
+      known zero_downtime_evolution tsc failure. architecture's daemon-target count was
+      fixed in d0b0f60f3 and passes. check-adr-obligations passes.
+    decisions_taken:
+      - The oracle checks the per-key append model in position space. Each write's
+        acknowledged outcome names its position, and each read returns the length and a
+        window of at most 256 positions. The final checkpoint's logs, which every live node
+        must export identically, are the one order per key, so the check needs no lineage
+        branches and no kernel or server hook.
+      - The result-class table is computed from riffdb-errors APPLICATION_ERROR_CODES. A
+        code whose recovery action is ResolveWithSameIdempotencyKey is unknown, any other
+        registered code is failed, and a code outside the registry is UntypedError.
+      - '"Shared by the four languages" is read as one checker-side histogram over every
+        language''s recorded intervals: log-linear, 128 sub-buckets per octave, 1 us to 120 s,
+        exact maximum, and an out-of-range sample is a violation.'
+      - In the real run, the final logs come from paged named queries read after the
+        checkpoint token, because a supported application export of an arbitrary entity is
+        not yet available to the test. The format's log chunks accept export output
+        unchanged.
+      - Profile B's derived range (follower frontier, fenced head] is the only excuse for a
+        missing acknowledged write. An unknown write invoked before such a fence is also
+        excused. A refused idempotency-key reuse counts as a failed write of its own element.
+      - The continuous mode forgets a database's windowed positions at a promotion and does
+        not compare an idempotent replay with the real-time floor, because a replay took
+        effect at an earlier attempt. Everything it cannot decide is left to the complete
+        check.
+    hazards:
+      - The generated typed facades do not carry the history incarnation (TypedCommandResult
+        lacks it), so the real run records writes through the raw RiffDbClient. WP-973's
+        generated-binding workers need the incarnation exposed or must record from the raw
+        response.
+      - The Go recorder reads the clock through //go:linkname to runtime.nanotime, which the
+        Go toolchain allows today but could restrict.
+      - Complete-mode memory is bounded by the sort run limit (default 200,000 facts per run),
+        one key's 256-entry ring, and one join group; metadata (faults, checkpoints, fences)
+        is capped at 100,000 each. A key with very many live final-log nodes still needs one
+        group in memory.
+      - No CLI wraps the checker; WP-974's campaign validator calls the library.
 - id: WP-973
   name: Campaign workload, saga example application, and TicketDesk additions
   tier: guarantee
