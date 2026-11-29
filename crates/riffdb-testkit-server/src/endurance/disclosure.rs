@@ -481,9 +481,17 @@ enum StringShape {
     /// A full 40-digit lowercase hex commit name.
     Revision,
     /// A slot, link, machine, disk, action, scenario, database, operation,
-    /// key, checkpoint, worker, or package name, an element, an error code,
-    /// or a `gate-*` idempotency key: a bounded name.
+    /// key, checkpoint, worker, or package name: a bounded name.
     Name,
+    /// A typed error code of the closed result-class table.
+    ErrorCode,
+    /// A workload element: the exit gate's 16 bytes in lowercase hex.
+    Element,
+    /// A workload idempotency key: `gate-<database>-<index>`.
+    IdempotencyKey,
+    /// A maintainer approval: `maintainer, in session, YYYY-MM-DD`, then
+    /// optionally `: ` and a reason in the prose grammar.
+    Approval,
     /// An evidence schema name.
     Schema,
     /// The history checker's identity.
@@ -494,16 +502,44 @@ enum StringShape {
     Version,
     /// A witness observation from the closed vocabulary.
     Witness,
-    /// Bounded prose from a closed character set: a finding or violation
+    /// Prose in the closed grammar of [`is_prose`]: a finding or violation
     /// detail, or a catalog scenario's timing or witness description.
     Prose,
     /// A quoted history record, checked as a record.
     Excerpt,
 }
 
+/// Every digest field committed evidence has: a `*_sha256` or `*_digest`
+/// key outside this list is refused, not trusted by its suffix.
+pub const DIGEST_KEYS: &[&str] = &[
+    "action_results_sha256",
+    "artifact_sha256",
+    "binary_sha256",
+    "boot_sha256",
+    "candidate_sha256",
+    "cargo_lock_sha256",
+    "catalog_sha256",
+    "content_digest",
+    "evidence_sha256",
+    "export_sha256",
+    "history_sha256",
+    "input_digest",
+    "manifest_sha256",
+    "observations_sha256",
+    "outcome_digest",
+    "provider_summary_sha256",
+    "receipt_sha256",
+    "recomputed_digest",
+    "record_sha256",
+    "schedule_sha256",
+    "shake_down_receipt_sha256",
+    "shape_sha256",
+    "topology_shape_sha256",
+];
+
 fn shape_of(key: &str) -> Option<StringShape> {
     use StringShape as S;
-    if key.ends_with("_sha256") || key.ends_with("_digest") {
+    if DIGEST_KEYS.contains(&key) {
         return Some(S::Digest);
     }
     Some(match key {
@@ -531,32 +567,13 @@ fn shape_of(key: &str) -> Option<StringShape> {
         | "step"
         | "steps" => S::Enum,
         "revision" => S::Revision,
-        "action"
-        | "id"
-        | "slot"
-        | "machine"
-        | "disk"
-        | "link"
-        | "links"
-        | "from"
-        | "to"
-        | "node"
-        | "primary"
-        | "followers"
-        | "voters"
-        | "database"
-        | "op"
-        | "key"
-        | "checkpoint"
-        | "worker"
-        | "scenario"
-        | "prerequisites"
-        | "idempotency_key"
-        | "element"
-        | "elements"
-        | "error"
-        | "maintainer_approval"
-        | "names" => S::Name,
+        "action" | "id" | "slot" | "machine" | "disk" | "link" | "links" | "from" | "to"
+        | "node" | "primary" | "followers" | "voters" | "database" | "op" | "key"
+        | "checkpoint" | "worker" | "scenario" | "prerequisites" | "names" => S::Name,
+        "idempotency_key" => S::IdempotencyKey,
+        "element" | "elements" => S::Element,
+        "error" => S::ErrorCode,
+        "maintainer_approval" => S::Approval,
         "schema" => S::Schema,
         "checker" => S::Checker,
         "clock" => S::Clock,
@@ -586,11 +603,93 @@ fn is_name(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// Prose from a closed character set: letters, digits, spaces, and plain
-/// punctuation; no `.` or `:` joining two alphanumerics (a hostname, an
-/// address, a port), no `/` or `@`, no token mixing letters and digits
-/// longer than 16 characters, and no run of 16 or more digits.
-fn is_prose(text: &str) -> bool {
+/// Whether `text` is a workload element: the exit gate's, 16 bytes in
+/// lowercase hex, profile A's `a0` or profile B's `b0`, seven `e0` bytes,
+/// then the 8-byte index.
+#[must_use]
+pub fn is_element(text: &str) -> bool {
+    text.len() == 32
+        && (text.starts_with("a0") || text.starts_with("b0"))
+        && text[2..16] == *"e0e0e0e0e0e0e0"
+        && text[16..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `text` is a workload idempotency key: `gate-`, a database name
+/// of lowercase letters, digits, and underscores, `-`, and a decimal index.
+#[must_use]
+pub fn is_idempotency_key(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("gate-") else {
+        return false;
+    };
+    let Some((database, index)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    !database.is_empty()
+        && database.len() <= 32
+        && database
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !index.is_empty()
+        && index.len() <= 20
+        && index.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether `text` is a maintainer approval: `maintainer, in session,
+/// YYYY-MM-DD`, optionally followed by `: ` and a reason of at most 200
+/// bytes in the prose grammar (the form ADR acceptance records use).
+#[must_use]
+pub fn is_maintainer_approval(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("maintainer, in session, ") else {
+        return false;
+    };
+    let (date, reason) = match rest.split_once(": ") {
+        Some((date, reason)) => (date, Some(reason)),
+        None => (rest, None),
+    };
+    let bytes = date.as_bytes();
+    let date_ok = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        && (1..=12).contains(&date[5..7].parse::<u8>().unwrap_or(0))
+        && (1..=31).contains(&date[8..10].parse::<u8>().unwrap_or(0));
+    date_ok && reason.is_none_or(|r| r.len() <= 200 && is_prose(r))
+}
+
+/// The words of `text` as the prose grammar reads them: runs of ASCII
+/// letters, broken where a lowercase letter meets an uppercase one,
+/// lowercased. `./scripts/endurance-vocabulary` splits source literals the
+/// same way.
+pub fn prose_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut run = String::new();
+    for c in text.chars().chain([' ']) {
+        if c.is_ascii_alphabetic() {
+            if run.chars().last().is_some_and(|l| l.is_ascii_lowercase()) && c.is_ascii_uppercase()
+            {
+                out.push(std::mem::take(&mut run).to_ascii_lowercase());
+            }
+            run.push(c);
+        } else if !run.is_empty() {
+            out.push(std::mem::take(&mut run).to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Prose in a closed grammar, at most 512 bytes: letters, digits, spaces,
+/// and plain punctuation; no `.` or `:` joining two alphanumerics (a
+/// hostname, an address, a port), no `/` or `@`, no run of 16 or more
+/// digits; and every token is a workload element or idempotency key, a
+/// lowercase hex digest, or else made only of digits and words of the
+/// closed vocabulary ([`super::vocabulary::WORDS`], single letters always
+/// allowed). Free text, a name, or a token outside the vocabulary fails.
+pub fn is_prose(text: &str) -> bool {
     let bytes = text.as_bytes();
     if text.is_empty() || text.len() > 512 {
         return false;
@@ -636,14 +735,23 @@ fn is_prose(text: &str) -> bool {
         }
     }
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter(|token| !token.is_empty())
         .all(|token| {
-            let letters = token.bytes().any(|b| b.is_ascii_alphabetic());
-            let digits = token.bytes().filter(u8::is_ascii_digit).count();
-            if letters && digits > 0 {
-                token.len() <= 16
-            } else {
-                digits < 16 && token.len() <= 40
+            if is_element(token) || is_idempotency_key(token) || super::is_sha256_hex(token) {
+                return true;
             }
+            let digit_run = token
+                .split(|c: char| !c.is_ascii_digit())
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            digit_run < 16
+                && prose_words(token).iter().all(|word| {
+                    word.len() == 1
+                        || super::vocabulary::WORDS
+                            .binary_search(&word.as_str())
+                            .is_ok()
+                })
         })
 }
 
@@ -654,6 +762,12 @@ fn shape_holds(shape: StringShape, text: &str, depth: usize, out: &mut Vec<Findi
         S::Digest => super::is_sha256_hex(text),
         S::Revision => super::attempt::is_revision(text),
         S::Name => is_name(text),
+        S::ErrorCode => crate::history::classify::table()
+            .iter()
+            .any(|(code, _)| *code == text),
+        S::Element => is_element(text),
+        S::IdempotencyKey => is_idempotency_key(text),
+        S::Approval => is_maintainer_approval(text),
         S::Schema => text
             .strip_prefix("riffdb.multi-node-endurance-")
             .and_then(|rest| rest.strip_suffix("/v1"))

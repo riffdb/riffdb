@@ -213,10 +213,9 @@ impl Ledger {
             if usize::try_from(entry.attempt).ok() != Some(index + 1)
                 || !is_sha256_hex(&entry.candidate_sha256)
                 || !entry.frozen.well_formed()
-                || entry
-                    .maintainer_approval
-                    .as_ref()
-                    .is_some_and(|a| a.is_empty() || a.len() > MAX_TEXT)
+                || entry.maintainer_approval.as_ref().is_some_and(|a| {
+                    a.len() > MAX_TEXT || !super::disclosure::is_maintainer_approval(a)
+                })
             {
                 out.push(Finding::new(
                     FindingCode::Malformed,

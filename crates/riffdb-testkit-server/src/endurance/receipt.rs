@@ -203,6 +203,30 @@ impl HistorySummary {
     }
 }
 
+/// A host record taken by a party other than the harness (the provider's
+/// own record of each machine), bound by digest: what makes host validity
+/// independent of the harness's self-report. WP-975 defines its source and
+/// fills it; the validator requires it for a campaign and checks that it
+/// names every machine with the boot identity the harness reported.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostRecordBinding {
+    /// Lowercase hex SHA-256 of the independent record.
+    pub record_sha256: String,
+    /// Each machine's boot identity as the record states it.
+    pub machines: Vec<HostRecordMachine>,
+}
+
+/// One machine of an independent host record.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostRecordMachine {
+    /// The topology's machine identifier.
+    pub machine: String,
+    /// Lowercase hex SHA-256 of the machine's boot identity.
+    pub boot_sha256: String,
+}
+
 /// The receipt.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -223,8 +247,11 @@ pub struct Receipt {
     pub checker: String,
     /// The shake-down receipt that covers quorum under `hardened`.
     pub shake_down_receipt_sha256: Option<String>,
-    /// Each machine's host validity.
+    /// Each machine's host validity, from the harness's own counters.
     pub host_validity: Vec<HostValidity>,
+    /// The independent host record a campaign must bind (WP-975 supplies
+    /// it); `None` for a shake-down, and for every attempt until WP-975.
+    pub host_record: Option<HostRecordBinding>,
     /// Each phase as it ran.
     pub phases: Vec<PhaseRecord>,
     /// Each role change.

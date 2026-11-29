@@ -27,6 +27,7 @@ pub mod evidence;
 pub mod fault;
 pub mod gate;
 pub mod host;
+pub mod inflate;
 pub mod ledger;
 pub mod manifest;
 pub mod observation;
@@ -37,6 +38,7 @@ pub mod schedule;
 pub mod selftest;
 pub mod topology;
 pub mod validate;
+pub mod vocabulary;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};

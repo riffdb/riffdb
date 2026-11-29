@@ -35,13 +35,50 @@ pub struct DatabaseFacts {
     pub history_phase_operations: u64,
     /// The final checkpoint's declared bound, if one was recorded.
     pub final_bound_ns: Option<u64>,
-    /// Every interval between consecutive operation returns longer than the
-    /// manifest's gap bound for the database's profile: `(from, to)`.
+    /// The `ok` commands' (writes') liveness.
+    pub commands: Density,
+    /// The `ok` reads' liveness.
+    pub reads: Density,
+}
+
+/// Which operations a [`Density`] counts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperationClass {
+    /// Writes that returned `ok`.
+    Command,
+    /// Reads that returned `ok`.
+    Read,
+}
+
+/// How steadily one class of `ok` operations ran: a failed, unknown, or
+/// retried attempt is not progress, and a workload whose writes hang while
+/// its reads keep polling shows its writes' gap.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Density {
+    /// The latest `ok` return of the class so far.
+    pub last_return_ns: Option<u64>,
+    /// Every interval longer than the profile's gap bound with no `ok`
+    /// operation of the class returning, `(from, to)`: between consecutive
+    /// returns, from the database's first invocation to the first return,
+    /// and from the last return to the database's last return (the whole
+    /// span when the class never returned `ok`).
     pub long_gaps: Vec<(u64, u64)>,
-    /// Operations invoked inside the measured window.
-    pub measured_operations: u64,
-    /// Operations invoked in each full hour of the measured window.
+    /// `ok` operations of the class invoked inside the measured window.
+    pub measured: u64,
+    /// `ok` operations of the class invoked in each full measured hour.
     pub hourly: Vec<u64>,
+}
+
+impl Density {
+    fn gap(&mut self, from: u64, to: u64, bound: u64, overflowed: &mut bool) {
+        if to.saturating_sub(from) > bound {
+            if self.long_gaps.len() < MAX_FACTS {
+                self.long_gaps.push((from, to));
+            } else {
+                *overflowed = true;
+            }
+        }
+    }
 }
 
 impl DatabaseFacts {
@@ -118,6 +155,34 @@ fn operation(record: &Record) -> Option<(&str, u64, u64)> {
     }
 }
 
+/// The density class of an `ok` write or read; `None` for anything else.
+fn ok_class(record: &Record) -> Option<OperationClass> {
+    use crate::history::record::ResultClass;
+    match record {
+        Record::Write(w) if w.result == ResultClass::Ok => Some(OperationClass::Command),
+        Record::Read(r) if r.result == ResultClass::Ok => Some(OperationClass::Read),
+        _ => None,
+    }
+}
+
+impl DatabaseFacts {
+    /// The density of `class`.
+    #[must_use]
+    pub const fn density(&self, class: OperationClass) -> &Density {
+        match class {
+            OperationClass::Command => &self.commands,
+            OperationClass::Read => &self.reads,
+        }
+    }
+
+    const fn density_mut(&mut self, class: OperationClass) -> &mut Density {
+        match class {
+            OperationClass::Command => &mut self.commands,
+            OperationClass::Read => &mut self.reads,
+        }
+    }
+}
+
 impl HistoryFacts {
     /// Derives the facts of `files` in two linear passes, measuring gaps
     /// against each database's profile bound in `manifest`.
@@ -147,21 +212,21 @@ impl HistoryFacts {
             let record = &located.record;
             if let Some((database, invoke, ret)) = operation(record) {
                 let bound = gap_bound.get(database).copied();
+                let class = ok_class(record);
+                let mut overflowed = false;
                 let entry = facts.database(database)?;
                 entry.operations += 1;
-                entry.first_invoke_ns =
-                    Some(entry.first_invoke_ns.map_or(invoke, |f| f.min(invoke)));
-                let previous = entry.last_return_ns;
-                entry.last_return_ns = Some(previous.map_or(ret, |l| l.max(ret)));
-                if let (Some(previous), Some(bound)) = (previous, bound)
-                    && ret.saturating_sub(previous) > bound
-                {
-                    if entry.long_gaps.len() < MAX_FACTS {
-                        entry.long_gaps.push((previous, ret));
-                    } else {
-                        facts.gaps_overflowed = true;
-                    }
+                let first = *entry.first_invoke_ns.get_or_insert(invoke);
+                entry.first_invoke_ns = Some(first.min(invoke));
+                entry.last_return_ns = Some(entry.last_return_ns.map_or(ret, |l| l.max(ret)));
+                if let (Some(class), Some(bound)) = (class, bound) {
+                    let density = entry.density_mut(class);
+                    let from = density.last_return_ns.unwrap_or(first);
+                    density.gap(from, ret, bound, &mut overflowed);
+                    density.last_return_ns =
+                        Some(density.last_return_ns.map_or(ret, |l| l.max(ret)));
                 }
+                facts.gaps_overflowed |= overflowed;
                 continue;
             }
             match record {
@@ -190,6 +255,22 @@ impl HistoryFacts {
                 _ => {}
             }
         }
+        // Each class's trailing gap runs to the database's last return.
+        for (database, entry) in &mut facts.databases {
+            let (Some(bound), Some(last)) =
+                (gap_bound.get(database.as_str()), entry.last_return_ns)
+            else {
+                continue;
+            };
+            let first = entry.first_invoke_ns.unwrap_or(last);
+            for class in [OperationClass::Command, OperationClass::Read] {
+                let density = entry.density_mut(class);
+                let from = density.last_return_ns.unwrap_or(first);
+                let mut overflowed = false;
+                density.gap(from, last, *bound, &mut overflowed);
+                facts.gaps_overflowed |= overflowed;
+            }
+        }
         // The second pass places each operation against its database's
         // history phase and measured window.
         let windows = facts
@@ -206,7 +287,8 @@ impl HistoryFacts {
             .collect::<BTreeMap<_, _>>();
         for (database, (_, _, hours)) in &windows {
             if let Some(entry) = facts.databases.get_mut(database) {
-                entry.hourly = vec![0; *hours];
+                entry.commands.hourly = vec![0; *hours];
+                entry.reads.hourly = vec![0; *hours];
             }
         }
         let mut merged = Merged::open(files, &mut ignored)?;
@@ -214,6 +296,7 @@ impl HistoryFacts {
             let Some((database, invoke, _)) = operation(&located.record) else {
                 continue;
             };
+            let class = ok_class(&located.record);
             let (Some(&(steps_end, start, _)), Some(entry)) =
                 (windows.get(database), facts.databases.get_mut(database))
             else {
@@ -222,10 +305,13 @@ impl HistoryFacts {
             if steps_end.is_some_and(|end| invoke <= end) {
                 entry.history_phase_operations += 1;
             }
-            if invoke >= start {
-                entry.measured_operations += 1;
+            if invoke >= start
+                && let Some(class) = class
+            {
+                let density = entry.density_mut(class);
+                density.measured += 1;
                 let hour = usize::try_from((invoke - start) / NS_PER_HOUR).unwrap_or(usize::MAX);
-                if let Some(count) = entry.hourly.get_mut(hour) {
+                if let Some(count) = density.hourly.get_mut(hour) {
                     *count += 1;
                 }
             }
@@ -247,12 +333,17 @@ impl HistoryFacts {
         Ok(self.faults.entry(id.to_owned()).or_default())
     }
 
-    /// The longest stretch of `database`'s history with no operation
-    /// returning and no fault window (extended by `grace_ns`) open, in
-    /// nanoseconds.
+    /// The longest stretch of `database`'s history with no `ok` operation
+    /// of `class` returning and no fault window (extended by `grace_ns`)
+    /// open, in nanoseconds.
     #[must_use]
-    pub fn longest_unexcused_gap_ns(&self, database: &str, grace_ns: u64) -> u64 {
-        let Some(facts) = self.databases.get(database) else {
+    pub fn longest_unexcused_gap_ns(
+        &self,
+        database: &str,
+        class: OperationClass,
+        grace_ns: u64,
+    ) -> u64 {
+        let Some(facts) = self.databases.get(database).map(|d| d.density(class)) else {
             return 0;
         };
         let mut windows = self

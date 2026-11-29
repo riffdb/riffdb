@@ -20,7 +20,8 @@ use super::manifest::{
 };
 use super::provider::{ProviderKind, ProviderMachine, ProviderSummary, Provisioning};
 use super::receipt::{
-    Bindings, HistorySummary, PhaseRecord, Receipt, Role, RoleChange, Source, Stop, StopReason,
+    Bindings, HistorySummary, HostRecordBinding, HostRecordMachine, PhaseRecord, Receipt, Role,
+    RoleChange, Source, Stop, StopReason,
 };
 use super::schedule::{Action, Schedule, ScheduledAction};
 use super::topology::{
@@ -56,14 +57,18 @@ const BOUND_SECONDS: u32 = 60;
 /// The history-phase operations the self-test's manifest demands: its own
 /// scale, small enough to check in every case, and exactly what the clean
 /// history runs inside its five steps (three appends, a linearizable read,
-/// and nine steady reads).
-pub const SELF_TEST_HISTORY_OPERATIONS: u64 = 13;
-/// The self-test manifest's gap bound and hourly floor: the clean history
-/// runs an operation every [`DENSE_MS`], twice the floor.
+/// nine steady reads, and five steady appends).
+pub const SELF_TEST_HISTORY_OPERATIONS: u64 = 18;
+/// The self-test manifest's gap bound and hourly floors: the clean history
+/// runs a read every [`DENSE_MS`] and an append every [`WRITE_MS`], twice
+/// each floor.
 const MAX_GAP_SECONDS: u32 = 120;
-const MIN_PER_HOUR: u32 = 60;
+const MIN_COMMANDS_PER_HOUR: u32 = 30;
+const MIN_READS_PER_HOUR: u32 = 60;
 /// The clean history's steady workload: one read this often.
 const DENSE_MS: u64 = 30_000;
+/// The clean history's steady workload: one append this often, to `k2`.
+const WRITE_MS: u64 = 60_000;
 /// How far the history clock's origin lies before profile A's phase, on the
 /// wall clock: the anchor places history millisecond `h` at Unix
 /// millisecond `A_START - ANCHOR_LEAD_MS + h`.
@@ -248,7 +253,8 @@ pub fn campaign_profiles() -> Vec<ProfilePolicy> {
             control_plane: true,
             measured_minutes: 24 * 60,
             max_operation_gap_seconds: MAX_GAP_SECONDS,
-            min_operations_per_hour: MIN_PER_HOUR,
+            min_commands_per_hour: MIN_COMMANDS_PER_HOUR,
+            min_reads_per_hour: MIN_READS_PER_HOUR,
         },
         ProfilePolicy {
             profile: ProfileId::B,
@@ -262,7 +268,8 @@ pub fn campaign_profiles() -> Vec<ProfilePolicy> {
             control_plane: false,
             measured_minutes: 3 * 60,
             max_operation_gap_seconds: MAX_GAP_SECONDS,
-            min_operations_per_hour: MIN_PER_HOUR,
+            min_commands_per_hour: MIN_COMMANDS_PER_HOUR,
+            min_reads_per_hour: MIN_READS_PER_HOUR,
         },
     ]
 }
@@ -514,7 +521,8 @@ fn in_order_time(records: Vec<Record>) -> Vec<Record> {
     keyed.into_iter().map(|(_, _, record)| record).collect()
 }
 
-/// One steady-workload read of `database` at `node`, at history `ms`.
+/// One steady-workload read of `database` at `node`, at history `ms`; its
+/// snapshot is set by [`settle`].
 fn dense_read(database: &str, node: &str, index: u64, ms: u64) -> Record {
     read_record(
         database,
@@ -524,6 +532,113 @@ fn dense_read(database: &str, node: &str, index: u64, ms: u64) -> Record {
         None,
         ms,
     )
+}
+
+/// One steady-workload append of `database` at `node` to `k2`, at history
+/// `ms`; its position and commit sequence are set by [`settle`].
+fn dense_write(database: &str, node: &str, index: u64, ms: u64) -> Record {
+    let mut record = write_record(
+        database,
+        node,
+        &format!("c{index}"),
+        &format!("f{index}"),
+        0,
+        ms,
+    );
+    if let Record::Write(write) = &mut record {
+        write.key = "k2".into();
+    }
+    record
+}
+
+/// Whether `record` belongs to the steady workload.
+fn is_dense(record: &Record) -> bool {
+    match record {
+        Record::Read(read) => read.op.starts_with('d'),
+        Record::Write(write) => write.op.starts_with('c'),
+        _ => false,
+    }
+}
+
+/// Puts a database's file in order time and derives what follows from its
+/// steady appends: each `ok` `k2` append's position and commit sequence in
+/// return order (after `k1`'s 10 to 12), each steady read's snapshot (the
+/// last sequence returned before it), and the final checkpoint's applied
+/// sequence and `k1` and `k2` logs, rebuilt at its recorded time.
+fn settle(file: &mut Vec<Record>, database: &str) {
+    let id = format!("final-{database}");
+    let at_ms = file.iter().find_map(|r| match r {
+        Record::Checkpoint(c) if c.id == id => Some((c.started_ns - H0) / MS_NS),
+        _ => None,
+    });
+    file.retain(|r| match r {
+        Record::Checkpoint(c) => c.id != id,
+        Record::Log(l) => l.checkpoint != id,
+        _ => true,
+    });
+    *file = in_order_time(std::mem::take(file));
+    let mut sequence = 12;
+    let mut k2 = Vec::new();
+    for record in file.iter_mut() {
+        match record {
+            Record::Write(write) if write.key == "k2" && write.result == ResultClass::Ok => {
+                sequence += 1;
+                k2.push(write.element.clone());
+                write.commit_sequence = Some(sequence);
+                write.position = Some(k2.len() as u64);
+            }
+            Record::Read(read) if read.op.starts_with('d') => read.snapshot = Some(sequence),
+            _ => {}
+        }
+    }
+    let Some(at_ms) = at_ms else {
+        return;
+    };
+    let nodes = if database == "desk" {
+        ["a1", "a2"]
+    } else {
+        ["b1", "b2"]
+    };
+    final_checkpoint(database, nodes, at_ms, file);
+    for record in file.iter_mut() {
+        if let Record::Checkpoint(c) = record
+            && c.id == id
+        {
+            for node in &mut c.nodes {
+                node.applied_sequence = sequence;
+            }
+        }
+    }
+    if !k2.is_empty() {
+        for node in nodes {
+            file.push(Record::Log(LogChunk {
+                checkpoint: id.clone(),
+                node: node.into(),
+                database: database.into(),
+                key: "k2".into(),
+                offset: 0,
+                length: k2.len() as u64,
+                elements: k2.clone(),
+            }));
+        }
+    }
+}
+
+/// An operation record's invocation and return; zero for anything else.
+fn span(record: &Record) -> (u64, u64) {
+    match record {
+        Record::Write(w) => (w.invoke_ns, w.return_ns),
+        Record::Read(r) => (r.invoke_ns, r.return_ns),
+        _ => (0, 0),
+    }
+}
+
+/// Drops the steady workload of `bundle`'s file `file` that `drop` names
+/// (by record), and settles the file again.
+fn drop_dense(bundle: &mut Bundle, file: usize, drop: impl Fn(&Record) -> bool) {
+    let database = if file == 0 { "desk" } else { "ledger" };
+    bundle.history[file].retain(|r| !(is_dense(r) && drop(r)));
+    settle(&mut bundle.history[file], database);
 }
 
 /// The clean campaign history. Profile A's database `desk` runs the fixed
@@ -574,6 +689,13 @@ pub fn clean_history() -> Vec<Vec<Record>> {
         index += 1;
         at += DENSE_MS;
     }
+    let mut index = 0;
+    let mut at = 55_000;
+    while at + WRITE_MS < A_LAST_MS {
+        a.push(dense_write("desk", "a1", index, at));
+        index += 1;
+        at += WRITE_MS;
+    }
     a.push(read_record(
         "desk",
         "r2",
@@ -584,6 +706,7 @@ pub fn clean_history() -> Vec<Vec<Record>> {
     ));
     let mut a = in_order_time(a);
     final_checkpoint("desk", ["a1", "a2"], A_LAST_MS + 100, &mut a);
+    settle(&mut a, "desk");
     let mut b = vec![
         Record::Profile(DatabaseProfile {
             database: "ledger".into(),
@@ -608,6 +731,13 @@ pub fn clean_history() -> Vec<Vec<Record>> {
         index += 1;
         at += DENSE_MS;
     }
+    let mut index = 0;
+    let mut at = B_FIRST_MS + 45_000;
+    while at + WRITE_MS < B_LAST_MS {
+        b.push(dense_write("ledger", "b1", index, at));
+        index += 1;
+        at += WRITE_MS;
+    }
     b.push(read_record(
         "ledger",
         "s2",
@@ -618,6 +748,7 @@ pub fn clean_history() -> Vec<Vec<Record>> {
     ));
     let mut b = in_order_time(b);
     final_checkpoint("ledger", ["b1", "b2"], B_LAST_MS + 100, &mut b);
+    settle(&mut b, "ledger");
     vec![a, b]
 }
 
@@ -880,6 +1011,18 @@ impl Bundle {
             },
             checker: crate::history::CHECKER.into(),
             shake_down_receipt_sha256: Some(digest("shake-down")),
+            // What WP-975 will bind: the provider's own boot record.
+            host_record: Some(HostRecordBinding {
+                record_sha256: digest("independent host record"),
+                machines: topology
+                    .machines
+                    .iter()
+                    .map(|m| HostRecordMachine {
+                        machine: m.machine.clone(),
+                        boot_sha256: digest(&format!("boot of {}", m.machine)),
+                    })
+                    .collect(),
+            }),
             host_validity,
             phases,
             roles: campaign_roles(a_start, b_start),
@@ -1197,10 +1340,7 @@ fn shorten_profile_a(bundle: &mut Bundle, after_ms: u64) {
         r.invoke_ns = end_ns - 10 * MS_NS;
         r.return_ns = end_ns;
     });
-    bundle.history[0].retain(|r| match r {
-        Record::Read(read) if read.op.starts_with('d') => read.return_ns < end_ns,
-        _ => true,
-    });
+    drop_dense(bundle, 0, |r| r.order_ns().is_some_and(|t| t >= end_ns));
     // Keep the file in order time: the read moves before anything later.
     let file = &mut bundle.history[0];
     if let Some(from) = file
@@ -1214,6 +1354,29 @@ fn shorten_profile_a(bundle: &mut Bundle, after_ms: u64) {
             .position(|r| r.order_ns().is_some_and(|t| t > at))
             .unwrap_or(file.len());
         file.insert(to, read);
+    }
+}
+
+/// Points the second kill and restart (x7 and x8) at a3, the slot x3 and
+/// x4 killed and restarted, with the roles following.
+fn retarget_second_kill(bundle: &mut Bundle) {
+    for action in &mut bundle.schedule.actions {
+        match action.id.as_str() {
+            "x7" => action.action = Action::Kill { slot: "a3".into() },
+            "x8" => action.action = Action::Restart { slot: "a3".into() },
+            _ => {}
+        }
+    }
+    for result in &mut bundle.actions {
+        if result.action == "x7" || result.action == "x8" {
+            result.slot = Some("a3".into());
+        }
+    }
+    let late = A_START + 9_000 * 1000;
+    for change in &mut bundle.receipt.roles {
+        if change.slot == "a2" && change.at_ms > late {
+            change.slot = "a3".into();
+        }
     }
 }
 
@@ -1932,12 +2095,8 @@ pub fn cases() -> Vec<Case> {
             requirement: "END-013",
             expect: class(C::Interrupted),
             plant: |b| {
-                b.history[0].retain(|r| match r {
-                    Record::Read(read) if read.op.starts_with('d') => {
-                        read.return_ns < H0 + (STEPS_END_MS + HOUR_MS) * MS_NS
-                    }
-                    _ => true,
-                });
+                let cut = H0 + (STEPS_END_MS + HOUR_MS) * MS_NS;
+                drop_dense(b, 0, |r| span(r).1 >= cut);
             },
         },
         Case {
@@ -1949,13 +2108,49 @@ pub fn cases() -> Vec<Case> {
                 // bound, under the hourly floor.
                 let from = H0 + (STEPS_END_MS + 5 * HOUR_MS) * MS_NS;
                 let to = from + HOUR_MS * MS_NS;
-                b.history[0].retain(|r| match r {
-                    Record::Read(read) if read.op.starts_with('d') => {
+                drop_dense(b, 0, |r| match r {
+                    Record::Read(read) => {
                         let index = read.op[1..].parse::<u64>().unwrap_or(0);
-                        !(from <= read.invoke_ns && read.invoke_ns < to) || index % 3 == 0
+                        from <= read.invoke_ns && read.invoke_ns < to && index % 3 != 0
                     }
-                    _ => true,
+                    _ => false,
                 });
+            },
+        },
+        Case {
+            name: "writes hang while reads keep polling",
+            requirement: "END-013",
+            expect: class(C::Interrupted),
+            plant: |b| {
+                let cut = H0 + (STEPS_END_MS + 2 * HOUR_MS) * MS_NS;
+                drop_dense(b, 0, |r| matches!(r, Record::Write(_)) && span(r).0 >= cut);
+            },
+        },
+        Case {
+            name: "writes that fail are not progress",
+            requirement: "END-013",
+            expect: class(C::Interrupted),
+            plant: |b| {
+                // From hour two every steady append fails with a code
+                // expected on any write; the attempts continue, the floor
+                // counts only ok ones.
+                let cut = H0 + (STEPS_END_MS + 2 * HOUR_MS) * MS_NS;
+                let invalid = riffdb_errors::ApplicationErrorCode::InputInvalid.as_str();
+                for record in &mut b.history[0] {
+                    if let Record::Write(write) = record
+                        && write.op.starts_with('c')
+                        && write.invoke_ns >= cut
+                    {
+                        write.result = ResultClass::Failed;
+                        write.error = Some(invalid.into());
+                        write.commit_sequence = None;
+                        write.incarnation = None;
+                        write.contract_version = None;
+                        write.outcome_digest = None;
+                        write.position = None;
+                    }
+                }
+                settle(&mut b.history[0], "desk");
             },
         },
         Case {
@@ -1966,15 +2161,87 @@ pub fn cases() -> Vec<Case> {
                 let (_, injected, recovered) = FAULTS[2];
                 let from = H0 + injected * MS_NS;
                 let to = H0 + (recovered + 59_000) * MS_NS;
-                b.history[0].retain(|r| match r {
-                    Record::Read(read) if read.op.starts_with('d') => {
-                        !(from <= read.invoke_ns && read.return_ns <= to)
-                    }
-                    _ => true,
+                drop_dense(b, 0, |r| {
+                    let (invoke, ret) = span(r);
+                    from <= invoke && ret <= to
                 });
             },
         },
         // History fault times follow their actions (ADR-0385 decision 18).
+        Case {
+            name: "a kill and restart of a slot an earlier fault used",
+            requirement: "END-019",
+            expect: class(C::Qualifying),
+            plant: retarget_second_kill,
+        },
+        Case {
+            name: "a recovery attributed to a later heal of the same slot",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::FaultTimeDisagrees),
+            plant: |b| {
+                // x7 and x8 kill and restart a3, as x3 and x4 did; x3's
+                // recovery moves into x8's window, 2.2 hours on, and a retry
+                // in between would be excused by the stretched window.
+                retarget_second_kill(b);
+                let (_, _, later) = FAULTS[3];
+                move_record(b, |r| match r {
+                    Record::Recovered(x) if x.id == "x3" => {
+                        x.recovered_ns = H0 + (later + 100) * MS_NS;
+                        true
+                    }
+                    _ => false,
+                });
+                let (_, injected, _) = FAULTS[1];
+                let at = H0 + (injected + 2 * HOUR_MS) * MS_NS;
+                for record in &mut b.history[0] {
+                    if let Record::Read(read) = record
+                        && read.op.starts_with('d')
+                        && at <= read.invoke_ns
+                        && read.invoke_ns < at + DENSE_MS * MS_NS
+                    {
+                        read.attempt = 1;
+                    }
+                }
+            },
+        },
+        Case {
+            name: "an injection on a slot another fault holds open",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::FaultTimeDisagrees),
+            plant: |b| {
+                // x4's restart fails, so x3 still holds a3 when x7 kills it.
+                retarget_second_kill(b);
+                b.history[0].retain(|r| !matches!(r, Record::Recovered(x) if x.id == "x3"));
+                for action in &mut b.actions {
+                    if action.action == "x4" {
+                        action.outcome = Outcome::Failed;
+                        action.witness = None;
+                    }
+                }
+            },
+        },
+        Case {
+            name: "a partition healed on one of its two links",
+            requirement: "END-019",
+            expect: Expect::Rejected(F::FaultTimeDisagrees),
+            plant: |b| {
+                // x1 partitions two links; x2 heals one, so x1 never closes
+                // and its recorded recovery has no healing action.
+                for action in &mut b.schedule.actions {
+                    if action.id == "x1" {
+                        action.action = Action::Partition {
+                            links: vec!["a2-a1".into(), "a4-a1".into()],
+                        };
+                    }
+                }
+                for action in &mut b.actions {
+                    if action.action == "x1" {
+                        action.kind = "partition".into();
+                        action.links = vec!["a2-a1".into(), "a4-a1".into()];
+                    }
+                }
+            },
+        },
         Case {
             name: "a recovery long after its healing action",
             requirement: "END-019",
@@ -2033,6 +2300,39 @@ pub fn cases() -> Vec<Case> {
                 for record in &mut b.receipt.host_validity {
                     record.preflight = counters("m1", 1_000, 1);
                     record.postflight = Some(counters("m1", 10_000_000, 2_000));
+                }
+                // The record agrees, so only the shared boot is at fault.
+                if let Some(record) = &mut b.receipt.host_record {
+                    for machine in &mut record.machines {
+                        machine.boot_sha256 = digest("boot of m1");
+                    }
+                }
+            },
+        },
+        // A campaign's host validity rests on an independent record.
+        Case {
+            name: "a cloud campaign without an independent host record",
+            requirement: "END-019",
+            expect: class(C::InvalidHost),
+            plant: |b| b.receipt.host_record = None,
+        },
+        Case {
+            name: "an independent host record naming another boot",
+            requirement: "END-019",
+            expect: class(C::InvalidHost),
+            plant: |b| {
+                if let Some(record) = &mut b.receipt.host_record {
+                    record.machines[1].boot_sha256 = digest("another boot");
+                }
+            },
+        },
+        Case {
+            name: "an independent host record missing a machine",
+            requirement: "END-019",
+            expect: class(C::InvalidHost),
+            plant: |b| {
+                if let Some(record) = &mut b.receipt.host_record {
+                    record.machines.pop();
                 }
             },
         },

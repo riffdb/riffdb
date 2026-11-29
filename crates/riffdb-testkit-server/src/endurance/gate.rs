@@ -379,9 +379,9 @@ struct Cluster {
     head: u64,
     next_element: u64,
     counts: Counts,
-    /// Each open fault (its action's identifier) and the targets it still
-    /// holds.
-    open_faults: BTreeMap<String, BTreeSet<String>>,
+    /// Each open fault (its action's identifier), the targets it still
+    /// holds, and whether every part healed so far was observed recovering.
+    open_faults: BTreeMap<String, (BTreeSet<String>, bool)>,
     severed: BTreeSet<String>,
     /// Links carrying an injected delay.
     delayed: BTreeSet<String>,
@@ -808,10 +808,12 @@ hold_id = "{hold}"
     }
 
     /// Injects the fault of action `id` on `targets`: one history fault per
-    /// action, open until every target's recovery is observed.
+    /// action, open until every target is healed.
     fn fault(&mut self, id: &str, targets: &[&str], class: FaultClass) -> io::Result<()> {
-        self.open_faults
-            .insert(id.into(), targets.iter().map(|t| (*t).to_owned()).collect());
+        self.open_faults.insert(
+            id.into(),
+            (targets.iter().map(|t| (*t).to_owned()).collect(), true),
+        );
         self.recorder.record(&Record::Fault(Fault {
             id: id.into(),
             class,
@@ -819,29 +821,33 @@ hold_id = "{hold}"
         }))
     }
 
-    /// Closes `target`'s part of every open fault, but only on an observed
-    /// recovery: an unobserved one leaves the fault open, its excusal window
-    /// ends at its injection, and the validator classes its scenario
-    /// unwitnessed (ADR-0385 decision 9). A fault closes once no target
-    /// remains.
+    /// Closes `target`'s part of the open fault holding it, as the healing
+    /// action that ran: the fault closes once no target remains, and its
+    /// recovery is recorded, inside this action, only if every part's
+    /// recovery was observed. An unobserved one records nothing, so the
+    /// fault's excusal window ends at its injection and the validator
+    /// classes its scenario unwitnessed (ADR-0385 decision 9); a later heal
+    /// of the same target never closes it.
     fn recovered(&mut self, target: &str, observed: bool) -> io::Result<()> {
-        if !observed {
-            return Ok(());
-        }
         let mut closed = Vec::new();
-        for (id, targets) in &mut self.open_faults {
-            if targets.remove(target) && targets.is_empty() {
-                closed.push(id.clone());
+        for (id, (targets, all_observed)) in &mut self.open_faults {
+            if targets.remove(target) {
+                *all_observed &= observed;
+                if targets.is_empty() {
+                    closed.push((id.clone(), *all_observed));
+                }
             }
         }
-        for id in closed {
+        for (id, observed) in closed {
             self.open_faults.remove(&id);
-            self.recorder.finish(|now| {
-                Record::Recovered(Recovered {
-                    id,
-                    recovered_ns: now,
-                })
-            })?;
+            if observed {
+                self.recorder.finish(|now| {
+                    Record::Recovered(Recovered {
+                        id,
+                        recovered_ns: now,
+                    })
+                })?;
+            }
         }
         Ok(())
     }
@@ -942,7 +948,7 @@ hold_id = "{hold}"
                 if let Some(follower) = self.follower_of_link(&link) {
                     witness = self.caught_up(&follower).await?;
                 }
-                // The fault window closes only on observed recovery.
+                // The heal closes the fault; its recovery is recorded only if observed.
                 self.recovered(&link, witness.is_some())?;
             }
             LocalMechanism::HealAll => {

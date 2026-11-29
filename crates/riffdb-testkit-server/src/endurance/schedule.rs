@@ -126,32 +126,70 @@ impl Action {
         }
     }
 
-    /// Whether running this action may close the fault `injector` opened:
-    /// a heal of one of its links, a zero delay on its delayed link, a
-    /// restart of its killed slot, a resume of its stopped slot, or, for a
-    /// fault that ends by itself (a storage stall or a clock step), the
-    /// injecting action itself.
+    /// What an injecting action's fault holds until it is healed: its links
+    /// (a sever, a delay, a partition) or its slot (a kill, a stop, a storage
+    /// stall, a clock step), each once. Empty for an action that injects
+    /// nothing.
     #[must_use]
-    pub fn heals(&self, injector: &Self) -> bool {
+    pub fn fault_targets(&self) -> Vec<&str> {
+        if !self.injects() {
+            return Vec::new();
+        }
+        let mut targets = match self {
+            Self::Sever { link } | Self::Delay { link, .. } => vec![link.as_str()],
+            Self::Partition { links } => links.iter().map(String::as_str).collect(),
+            Self::StorageStall { slot, .. }
+            | Self::ClockStep { slot, .. }
+            | Self::Kill { slot }
+            | Self::Stop { slot } => vec![slot.as_str()],
+            _ => Vec::new(),
+        };
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
+    /// Which of the targets of the fault `injector` opened this action
+    /// heals: a heal of a severed or partitioned link, a zero delay on a
+    /// delayed link, every link of a sever, delay, or partition for a heal
+    /// of all, a restart of a killed slot, a resume of a stopped slot, or,
+    /// for a fault that ends by itself (a storage stall or a clock step),
+    /// the injecting action itself. This is what the local gate does: each
+    /// healing action closes its targets' part of the open fault.
+    #[must_use]
+    pub fn healed_targets<'a>(&self, injector: &'a Self) -> Vec<&'a str> {
+        let targets = injector.fault_targets();
+        let keep = |wanted: &str| -> Vec<&'a str> {
+            targets.iter().copied().filter(|t| *t == wanted).collect()
+        };
         match (injector, self) {
             (
                 Self::Sever { .. } | Self::Delay { .. } | Self::Partition { .. },
                 Self::HealAll {},
-            ) => true,
-            (Self::Sever { link }, Self::Heal { link: healed }) => link == healed,
-            (Self::Partition { links }, Self::Heal { link }) => links.contains(link),
+            ) => targets,
+            (Self::Sever { .. } | Self::Partition { .. }, Self::Heal { link }) => keep(link),
             (
-                Self::Delay { link, .. },
+                Self::Delay { .. },
                 Self::Delay {
                     link: other,
                     millis: 0,
                 },
-            ) => link == other,
-            (Self::Kill { slot }, Self::Restart { slot: other })
-            | (Self::Stop { slot }, Self::Resume { slot: other }) => slot == other,
-            (Self::StorageStall { .. } | Self::ClockStep { .. }, _) => self == injector,
-            _ => false,
+            ) => keep(other),
+            (Self::Kill { .. }, Self::Restart { slot })
+            | (Self::Stop { .. }, Self::Resume { slot }) => keep(slot),
+            (Self::StorageStall { .. } | Self::ClockStep { .. }, _) if self == injector => targets,
+            _ => Vec::new(),
         }
+    }
+
+    /// Whether running this action alone closes the whole fault `injector`
+    /// opened: it heals every one of the fault's targets. A partition is
+    /// healed by one link heal only if it severs that one link; otherwise
+    /// it closes when its last link is healed.
+    #[must_use]
+    pub fn heals(&self, injector: &Self) -> bool {
+        let targets = injector.fault_targets();
+        !targets.is_empty() && self.healed_targets(injector).len() == targets.len()
     }
 
     /// The slot the action targets, if one.

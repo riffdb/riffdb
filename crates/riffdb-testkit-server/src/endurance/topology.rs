@@ -517,8 +517,8 @@ const PLACEMENT_KEYS: &[&str] = &[
     "cloud",
 ];
 
-/// Whether `value` looks like a topology description: it names the topology
-/// schema, or has `machines` and `slots` arrays.
+/// Whether `value` looks like a whole topology description: it names the
+/// topology schema, or has `machines` and `slots` arrays.
 #[must_use]
 pub fn looks_like_topology(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
@@ -530,6 +530,28 @@ pub fn looks_like_topology(value: &Value) -> bool {
         .is_some_and(|schema| schema.starts_with("riffdb.multi-node-endurance-topology"))
         || (object.get("machines").is_some_and(Value::is_array)
             && object.get("slots").is_some_and(Value::is_array))
+}
+
+/// Fields only a topology's machines, disks, or cloud placement carry: a
+/// value holding one is a fragment of a topology wherever it sits, so a
+/// description split into pieces is still found piece by piece.
+const DISTINCTIVE_KEYS: &[&str] = &[
+    "data_disk",
+    "device_mapper",
+    "disk_resource",
+    "data_device",
+    "memory_gib",
+];
+
+/// Whether `value` is a fragment of a topology: an object carrying one of
+/// [`DISTINCTIVE_KEYS`], or a `cloud` placement object.
+fn looks_like_fragment(value: &Value) -> bool {
+    value.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .any(|k| DISTINCTIVE_KEYS.contains(&k.to_ascii_lowercase().as_str()))
+            || object.get("cloud").is_some_and(Value::is_object)
+    })
 }
 
 /// The largest tracked file the committed check reads; a larger one fails.
@@ -570,46 +592,144 @@ const MAX_SEARCH_DEPTH: usize = 64;
 /// The most topology-shaped values one file may hold before it fails.
 const MAX_FOUND: usize = 16;
 
-/// How many times a JSON document held in a string is decoded inside
-/// another.
+/// How many encodings (a JSON document held in a string, base64, gzip or
+/// zlib, UTF-16) the content search decodes inside one another.
 const MAX_DECODE_DEPTH: usize = 4;
-/// The most JSON value starts the embedded search tries in one text file.
+/// The most JSON value starts the embedded search tries in one text.
 const MAX_EMBEDDED_STARTS: usize = 1 << 16;
+/// The most bytes all decoding of one committed file may produce.
+const DECODE_BUDGET: usize = 64 << 20;
+/// The shortest string the search tries as base64.
+const MIN_BASE64: usize = 16;
 
-/// Every topology-shaped value in `value`, at any depth up to the bound,
-/// decoding a string that holds a JSON object or array as a document of its
-/// own (to [`MAX_DECODE_DEPTH`]).
-fn topologies(value: &Value, depth: usize, decoded: usize, out: &mut Vec<Value>) -> bool {
+/// Every topology-shaped value in `value`, whole or a fragment, at any depth
+/// up to the bound, decoding a string that holds a JSON object or array as
+/// a document of its own and collecting a string that decodes from base64
+/// into `payloads` (each to [`MAX_DECODE_DEPTH`]).
+fn topologies(
+    value: &Value,
+    depth: usize,
+    decoded: usize,
+    out: &mut Vec<Value>,
+    payloads: &mut Vec<Vec<u8>>,
+) -> bool {
     if depth > MAX_SEARCH_DEPTH || out.len() > MAX_FOUND {
         return false;
     }
-    if looks_like_topology(value) {
+    if looks_like_topology(value) || looks_like_fragment(value) {
         out.push(value.clone());
     }
     match value {
-        Value::Object(map) => map.values().all(|v| topologies(v, depth + 1, decoded, out)),
-        Value::Array(items) => items.iter().all(|v| topologies(v, depth + 1, decoded, out)),
+        Value::Object(map) => map
+            .values()
+            .all(|v| topologies(v, depth + 1, decoded, out, payloads)),
+        Value::Array(items) => items
+            .iter()
+            .all(|v| topologies(v, depth + 1, decoded, out, payloads)),
         Value::String(text) => {
             let trimmed = text.trim_start();
-            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-                return true;
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                return match serde_json::from_str::<Value>(text) {
+                    Ok(inner) if decoded < MAX_DECODE_DEPTH => {
+                        topologies(&inner, depth + 1, decoded + 1, out, payloads)
+                    }
+                    Ok(_) => false,
+                    Err(_) => true,
+                };
             }
-            match serde_json::from_str::<Value>(text) {
-                Ok(inner) if decoded < MAX_DECODE_DEPTH => {
-                    topologies(&inner, depth + 1, decoded + 1, out)
-                }
-                Ok(_) => false,
-                Err(_) => true,
+            if let Some(bytes) = base64_payload(text) {
+                payloads.push(bytes);
             }
+            true
         }
         _ => true,
     }
 }
 
-/// The JSON values a text file holds: the whole file, else each line that
-/// parses (JSON Lines), and, when the text mentions both `machines` and
-/// `slots`, every JSON object embedded anywhere in it. `None` when the
-/// embedded search exceeds its bound.
+/// The bytes `text` decodes to as base64 (standard or URL-safe, padded or
+/// not, whitespace ignored), when it is long enough and every character is
+/// of the alphabet, and the bytes are worth searching: compressed, UTF-16,
+/// or UTF-8 text. A hex digest decodes to noise and is dropped.
+fn base64_payload(text: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let compact = text
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect::<Vec<_>>();
+    if compact.len() < MIN_BASE64
+        || !compact
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+    {
+        return None;
+    }
+    let unpadded = compact
+        .iter()
+        .rposition(|b| *b != b'=')
+        .map_or(&compact[..0], |end| &compact[..=end]);
+    if unpadded.contains(&b'=') {
+        return None;
+    }
+    let url = unpadded.iter().any(|b| matches!(b, b'-' | b'_'));
+    let engine = if url {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+    } else {
+        base64::engine::general_purpose::STANDARD_NO_PAD
+    };
+    let bytes = engine.decode(unpadded).ok()?;
+    let worth = super::inflate::is_gzip(&bytes)
+        || super::inflate::is_zlib(&bytes)
+        || utf16_text(&bytes).is_some()
+        || std::str::from_utf8(&bytes).is_ok_and(|t| !t.contains('\0'));
+    worth.then_some(bytes)
+}
+
+/// `bytes` as text when they are UTF-16: a byte-order mark, or the null
+/// pattern of ASCII text in UTF-16 (one byte of each pair zero).
+fn utf16_text(bytes: &[u8]) -> Option<String> {
+    let (little, body) = match bytes {
+        [0xff, 0xfe, rest @ ..] => (true, rest),
+        [0xfe, 0xff, rest @ ..] => (false, rest),
+        _ => {
+            let sample = &bytes[..bytes.len().min(512) & !1];
+            if sample.len() < 8 {
+                return None;
+            }
+            let pairs = sample.len() / 2;
+            let zero_odd = sample
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .filter(|b| **b == 0)
+                .count();
+            let zero_even = sample.iter().step_by(2).filter(|b| **b == 0).count();
+            if zero_odd * 10 >= pairs * 9 && zero_even * 10 <= pairs {
+                (true, bytes)
+            } else if zero_even * 10 >= pairs * 9 && zero_odd * 10 <= pairs {
+                (false, bytes)
+            } else {
+                return None;
+            }
+        }
+    };
+    let units = body.chunks_exact(2).map(|pair| {
+        if little {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        }
+    });
+    Some(
+        char::decode_utf16(units)
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
+}
+
+/// The JSON values a text holds: the whole text, else each line that
+/// parses (JSON Lines), and, when the text mentions a topology's fields,
+/// every JSON object embedded anywhere in it. `None` when the embedded
+/// search exceeds its bound.
 fn json_values(text: &str) -> Option<Vec<Value>> {
     if let Ok(value) = serde_json::from_str::<Value>(text) {
         return Some(vec![value]);
@@ -623,7 +743,10 @@ fn json_values(text: &str) -> Option<Vec<Value>> {
             values.push(value);
         }
     }
-    if text.contains("machines") && text.contains("slots") {
+    let lower = text.to_ascii_lowercase();
+    let mentions = (lower.contains("machines") && lower.contains("slots"))
+        || DISTINCTIVE_KEYS.iter().any(|k| lower.contains(k));
+    if mentions {
         let mut starts = 0;
         let mut at = 0;
         while let Some(offset) = text[at..].find('{') {
@@ -646,61 +769,191 @@ fn json_values(text: &str) -> Option<Vec<Value>> {
     Some(values)
 }
 
-/// A YAML-shaped cloud topology: `machines:` and `slots:` keys with a cloud
-/// kind, which no JSON parse finds.
-fn yaml_cloud_topology(text: &str) -> bool {
-    let mut machines = false;
-    let mut slots = false;
-    let mut cloud = false;
-    for line in text.lines() {
-        let line = line.trim().to_ascii_lowercase();
-        machines |= line.starts_with("machines:");
-        slots |= line.starts_with("slots:");
-        let kind = line
-            .strip_prefix("kind:")
-            .map(|v| v.trim().trim_matches(['"', '\'']));
-        cloud |= kind == Some("cloud");
+/// A line's key and literal value, for `key: value` (YAML) or `key = value`
+/// (TOML), with list dashes, quotes, and table brackets removed. A value
+/// counts only if it is a literal: a quoted string, or a bare token, then
+/// at most a comma, to the end of the line; code such as
+/// `field: format!(..)` or `field: "x".into()` is not one.
+fn key_value(line: &str) -> Option<(String, Option<String>)> {
+    let line = line.trim().trim_start_matches('-').trim();
+    if let Some(header) = line.strip_prefix('[') {
+        let header = header.trim_start_matches('[').trim_end_matches(']').trim();
+        let key = header
+            .split('.')
+            .next()
+            .unwrap_or(header)
+            .trim_matches(['"', '\'']);
+        return Some((key.to_ascii_lowercase(), None));
     }
-    machines && slots && cloud
+    let split = line.find([':', '='])?;
+    let key = line[..split].trim().trim_matches(['"', '\'']);
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let rest = line[split + 1..].trim().trim_end_matches(',').trim();
+    let literal = if let Some(quoted) = rest.strip_prefix('"') {
+        quoted
+            .strip_suffix('"')
+            .filter(|inner| !inner.contains('"'))
+    } else if let Some(quoted) = rest.strip_prefix('\'') {
+        quoted
+            .strip_suffix('\'')
+            .filter(|inner| !inner.contains('\''))
+    } else if !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'))
+    {
+        Some(rest)
+    } else {
+        None
+    };
+    Some((key.to_ascii_lowercase(), literal.map(str::to_owned)))
+}
+
+/// Findings for a text-shaped topology that no JSON parse finds (YAML,
+/// TOML, or anything keyed line by line): a literal value under a cloud
+/// placement key, or a cloud kind beside any topology field.
+fn line_topology(text: &str, out: &mut Vec<Finding>) {
+    let mut cloud = false;
+    let mut topology_field = false;
+    let mut placement = false;
+    for line in text.lines() {
+        let Some((key, value)) = key_value(line) else {
+            continue;
+        };
+        let value = value.as_deref();
+        match key.as_str() {
+            "kind" => cloud |= value.is_some_and(|v| v.eq_ignore_ascii_case("cloud")),
+            "disk_resource" | "data_device" => placement |= value.is_some(),
+            "machines" | "slots" | "links" | "data_disk" | "device_mapper" | "memory_gib"
+            | "shape" => topology_field = true,
+            _ => {}
+        }
+    }
+    if placement {
+        out.push(Finding::new(
+            FindingCode::CommittedCloudTopology,
+            "a committed file carries a cloud placement field with a value",
+        ));
+    }
+    if cloud && topology_field {
+        out.push(Finding::new(
+            FindingCode::CommittedCloudTopology,
+            "a line-keyed topology description of the cloud kind is committed",
+        ));
+    }
 }
 
 /// Findings for one committed file named `name` with `bytes`, whatever its
-/// extension: every topology-shaped value its text holds, found by content
-/// at any depth (a JSON document, JSON lines, a JSON object embedded in
-/// other text, or a JSON document held in a string), a YAML-shaped cloud
-/// topology, and the file itself if it is named like a topology. A cloud
-/// kind, any placement key, or any disclosure fails (END-026). A file that
-/// is not UTF-8 text is binary and is not searched.
+/// extension or encoding. Gzip and zlib are decompressed, UTF-16 is
+/// decoded, base64 is decoded as a whole file and as any JSON string value,
+/// and a JSON document held in a string is parsed, each to
+/// [`MAX_DECODE_DEPTH`] and [`DECODE_BUDGET`] in all. Every topology-shaped
+/// value the text holds is found by content at any depth (a JSON document,
+/// JSON lines, a JSON object embedded in other text), as is a whole object
+/// or a fragment (a machine, a disk, a placement); a YAML- or TOML-keyed
+/// one is found by its fields. A cloud kind, any placement key, or any
+/// disclosure fails (END-026). A file that decodes to no text is binary and
+/// is not searched. A topology split across files, each piece carrying no
+/// distinctive field, is not found: a residual hazard.
 #[must_use]
 pub fn check_committed(name: &str, bytes: &[u8]) -> Vec<Finding> {
     let lower = name.to_ascii_lowercase();
     let named = lower.contains("multi-node-topology") || lower.contains("topology-cloud");
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) if !text.contains('\0') => text,
-        _ => {
-            return if named {
-                vec![Finding::new(
-                    FindingCode::Malformed,
-                    "a committed topology description is not text",
-                )]
-            } else {
-                Vec::new()
-            };
-        }
-    };
+    let mut budget = DECODE_BUDGET;
     let mut out = Vec::new();
-    if yaml_cloud_topology(text) {
+    check_bytes(&lower, named, bytes, 0, &mut budget, &mut out);
+    out
+}
+
+fn check_bytes(
+    lower: &str,
+    named: bool,
+    bytes: &[u8],
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<Finding>,
+) {
+    use super::inflate::{InflateError, gunzip, is_gzip, is_zlib, unzlib};
+    if depth > MAX_DECODE_DEPTH {
         out.push(Finding::new(
-            FindingCode::CommittedCloudTopology,
-            "a YAML-shaped topology description of the cloud kind is committed",
+            FindingCode::Malformed,
+            "the file nests encodings past the check's bound",
         ));
+        return;
+    }
+    let gzip = is_gzip(bytes);
+    if gzip || is_zlib(bytes) {
+        let limit = (*budget).min(usize::try_from(MAX_COMMITTED_BYTES).unwrap_or(usize::MAX));
+        let decoded = if gzip {
+            gunzip(bytes, limit)
+        } else {
+            unzlib(bytes, limit)
+        };
+        match decoded {
+            Ok(decoded) => {
+                *budget = budget.saturating_sub(decoded.len());
+                check_bytes(lower, false, &decoded, depth + 1, budget, out);
+                return;
+            }
+            Err(InflateError::TooLarge) => {
+                out.push(Finding::new(
+                    FindingCode::Malformed,
+                    "a compressed file decodes past the check's bound",
+                ));
+                return;
+            }
+            Err(InflateError::Malformed) if gzip => {
+                out.push(Finding::new(
+                    FindingCode::Malformed,
+                    "a gzip file does not decode",
+                ));
+                return;
+            }
+            // Text that merely begins like a zlib header.
+            Err(InflateError::Malformed) => {}
+        }
+    }
+    let text = match utf16_text(bytes) {
+        Some(text) => std::borrow::Cow::Owned(text),
+        None => match std::str::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => std::borrow::Cow::Borrowed(text),
+            _ => {
+                if named {
+                    out.push(Finding::new(
+                        FindingCode::Malformed,
+                        "a committed topology description is not text",
+                    ));
+                }
+                return;
+            }
+        },
+    };
+    check_text(lower, named, &text, depth, budget, out);
+}
+
+fn check_text(
+    lower: &str,
+    named: bool,
+    text: &str,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<Finding>,
+) {
+    line_topology(text, out);
+    if let Some(bytes) = base64_payload(text)
+        && bytes.len() <= *budget
+    {
+        *budget -= bytes.len();
+        check_bytes(lower, false, &bytes, depth + 1, budget, out);
     }
     let Some(values) = json_values(text) else {
         out.push(Finding::new(
             FindingCode::Malformed,
             "the file holds too many embedded JSON values to check",
         ));
-        return out;
+        return;
     };
     let whole = serde_json::from_str::<Value>(text).ok();
     if named && whole.is_none() {
@@ -708,11 +961,12 @@ pub fn check_committed(name: &str, bytes: &[u8]) -> Vec<Finding> {
             FindingCode::Malformed,
             "a committed topology description does not parse",
         ));
-        return out;
+        return;
     }
     let mut found = Vec::new();
+    let mut payloads = Vec::new();
     for value in &values {
-        if !topologies(value, 0, 0, &mut found) {
+        if !topologies(value, 0, 0, &mut found, &mut payloads) {
             out.push(Finding::new(
                 FindingCode::Malformed,
                 "the file nests too deeply, or holds too many topology-shaped values, to check",
@@ -727,9 +981,19 @@ pub fn check_committed(name: &str, bytes: &[u8]) -> Vec<Finding> {
         found.insert(0, whole);
     }
     for topology in &found {
-        out.extend(check_topology_value(&lower, topology));
+        out.extend(check_topology_value(lower, topology));
     }
-    out
+    for payload in payloads {
+        if payload.len() > *budget {
+            out.push(Finding::new(
+                FindingCode::Malformed,
+                "the file decodes past the check's bound",
+            ));
+            return;
+        }
+        *budget -= payload.len();
+        check_bytes(lower, false, &payload, depth + 1, budget, out);
+    }
 }
 
 fn check_topology_value(name: &str, value: &Value) -> Vec<Finding> {
@@ -750,7 +1014,9 @@ fn check_topology_value(name: &str, value: &Value) -> Vec<Finding> {
         ));
     }
     out.extend(disclosure::scan(value));
-    if out.is_empty() {
+    // A fragment is judged by its fields alone; a whole description must
+    // also be a valid local topology.
+    if out.is_empty() && looks_like_topology(value) {
         match serde_json::from_value::<Topology>(value.clone()) {
             Ok(topology) => out.extend(topology.structural_findings(false)),
             Err(_) => out.push(Finding::new(

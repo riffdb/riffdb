@@ -30,7 +30,8 @@
       "control_plane": false,
       "measured_minutes": 1,
       "max_operation_gap_seconds": 15,
-      "min_operations_per_hour": 600
+      "min_commands_per_hour": 600,
+      "min_reads_per_hour": 600
     },
     {
       "profile": "b",
@@ -46,7 +47,8 @@
       "control_plane": false,
       "measured_minutes": 1,
       "max_operation_gap_seconds": 15,
-      "min_operations_per_hour": 600
+      "min_commands_per_hour": 600,
+      "min_reads_per_hour": 600
     }
   ],
   "databases": [

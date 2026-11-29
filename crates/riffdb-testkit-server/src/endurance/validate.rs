@@ -5,7 +5,7 @@
 use super::action::{ActionResult, Coverage, coverage};
 use super::budget::{MINUTE_MS, deadline_ms};
 use super::catalog::Catalog;
-use super::evidence::HistoryFacts;
+use super::evidence::{HistoryFacts, OperationClass};
 use super::ledger::Ledger;
 use super::manifest::{AttemptKind, Manifest};
 use super::provider::{ProviderSummary, Provisioning};
@@ -15,7 +15,7 @@ use super::topology::Topology;
 use super::{Finding, FindingCode, Loaded};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// The closed classes of ADR-0385 decision 17.
@@ -390,37 +390,93 @@ fn fault_time_findings(inputs: &Inputs<'_>, facts: &HistoryFacts, out: &mut Vec<
     };
     let schedule = &inputs.schedule.document;
     let scheduled = |id: &str| schedule.actions.iter().find(|a| a.id == id);
-    for (id, fault) in &facts.faults {
-        let Some(injector) = inputs.action_results.iter().find(|r| r.action == *id) else {
-            // A fault no action injected is reported by the evidence check.
+    // Replay the action results in time order. An injection opens its fault
+    // on its targets; each later healing action of a target closes that
+    // target's part of the one fault holding it (each target is held by at
+    // most one open fault, so a heal is attributed to exactly one), and the
+    // fault closes at the first action that heals its last target. A
+    // recorded recovery must lie inside that action's window: never a later
+    // heal of the same target, nor before the injection.
+    let mut ordered = inputs.action_results.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|r| (r.started_ms, r.finished_ms));
+    struct Open<'a> {
+        id: &'a str,
+        action: &'a super::schedule::Action,
+        remaining: BTreeSet<&'a str>,
+        recovered_ns: Option<u64>,
+    }
+    let mut open: Vec<Open<'_>> = Vec::new();
+    let mut held = BTreeMap::<&str, &str>::new();
+    for result in ordered {
+        let Some(action) = scheduled(&result.action) else {
             continue;
         };
-        let Some(injecting) = scheduled(id) else {
-            continue;
-        };
-        if fault.injected != 1 || fault.recovered > 1 {
-            bad(format!(
-                "fault {id:.64} is recorded other than once, or recovers twice"
-            ));
-            continue;
-        }
-        if !fault.injected_ns.is_some_and(|ns| inside(ns, injector)) {
-            bad(format!(
-                "fault {id:.64}'s injection lies outside its action's window"
-            ));
-        }
-        if let Some(recovered) = fault.recovered_ns {
-            let healed = inputs.action_results.iter().any(|healer| {
-                healer.outcome == super::action::Outcome::Ok
-                    && healer.started_ms >= injector.started_ms
-                    && scheduled(&healer.action).is_some_and(|h| h.action.heals(&injecting.action))
-                    && inside(recovered, healer)
-            });
-            if !healed {
+        if action.action.injects()
+            && let Some((id, fault)) = facts.faults.get_key_value(result.action.as_str())
+        {
+            if fault.injected != 1 || fault.recovered > 1 {
                 bad(format!(
-                    "fault {id:.64}'s recovery lies outside every healing action's window"
+                    "fault {id:.64} is recorded other than once, or recovers twice"
+                ));
+                continue;
+            }
+            if !fault.injected_ns.is_some_and(|ns| inside(ns, result)) {
+                bad(format!(
+                    "fault {id:.64}'s injection lies outside its action's window"
                 ));
             }
+            let targets = action.action.fault_targets();
+            for target in &targets {
+                if let Some(other) = held.insert(target, id) {
+                    bad(format!(
+                        "fault {id:.64} is injected on {target:.64} while fault {other:.64} holds it open"
+                    ));
+                }
+            }
+            open.push(Open {
+                id,
+                action: &action.action,
+                remaining: targets.into_iter().collect(),
+                recovered_ns: fault.recovered_ns,
+            });
+        }
+        if result.outcome != super::action::Outcome::Ok {
+            continue;
+        }
+        let mut closed = Vec::new();
+        for (index, fault) in open.iter_mut().enumerate() {
+            let healed = action.action.healed_targets(fault.action);
+            let mut touched = false;
+            for target in healed {
+                if fault.remaining.remove(target) {
+                    touched = true;
+                    if held.get(target) == Some(&fault.id) {
+                        held.remove(target);
+                    }
+                }
+            }
+            if touched && fault.remaining.is_empty() {
+                closed.push(index);
+                if let Some(ns) = fault.recovered_ns
+                    && !inside(ns, result)
+                {
+                    bad(format!(
+                        "fault {:.64}'s recovery lies outside the window of {:.64}, the first action to heal it",
+                        fault.id, result.action
+                    ));
+                }
+            }
+        }
+        for index in closed.into_iter().rev() {
+            open.remove(index);
+        }
+    }
+    for fault in open {
+        if fault.recovered_ns.is_some() {
+            bad(format!(
+                "fault {:.64} records a recovery that no healing action explains",
+                fault.id
+            ));
         }
     }
 }
@@ -912,41 +968,53 @@ fn budget_classes(inputs: &Inputs<'_>, facts: &HistoryFacts, classes: &mut Class
             );
         }
     }
-    // The workload ran throughout: no database of a profile went longer
-    // than its gap bound without an operation, outside a fault window and
-    // its grace, and the measured window holds the profile's operation
-    // floor in every full hour and as a whole.
+    // The workload ran throughout: for each class of `ok` operation
+    // (commands and reads, separately), no database of a profile went longer
+    // than its gap bound without one returning, outside a fault window and
+    // its grace, and the measured window holds the profile's floor for the
+    // class in every full hour and as a whole. Failed, unknown, and other
+    // operations are not progress.
     let grace_ns = manifest.checker_config().retry_grace_ns;
     for binding in &manifest.databases {
         let Some(policy) = manifest.profile(binding.profile) else {
             continue;
         };
-        let gap_ns = facts.longest_unexcused_gap_ns(&binding.database, grace_ns);
-        if gap_ns > u64::from(policy.max_operation_gap_seconds) * 1_000_000_000 {
-            push(
-                &mut classes.interrupted,
-                FindingCode::WorkloadSparse,
-                format!(
-                    "database {:.64} went {} seconds without an operation outside a fault window",
-                    binding.database,
-                    gap_ns / 1_000_000_000
-                ),
-            );
-        }
-        if let Some(database) = facts.databases.get(&binding.database) {
-            let floor = u64::from(policy.min_operations_per_hour);
-            let sparse_hour = database.hourly.iter().any(|count| *count < floor);
-            let whole = u128::from(database.measured_operations) * 3_600
-                < u128::from(floor) * u128::from(database.measured_seconds());
-            if sparse_hour || whole {
+        for (class, name, floor) in [
+            (
+                OperationClass::Command,
+                "command",
+                policy.min_commands_per_hour,
+            ),
+            (OperationClass::Read, "read", policy.min_reads_per_hour),
+        ] {
+            let gap_ns = facts.longest_unexcused_gap_ns(&binding.database, class, grace_ns);
+            if gap_ns > u64::from(policy.max_operation_gap_seconds) * 1_000_000_000 {
                 push(
                     &mut classes.interrupted,
                     FindingCode::WorkloadSparse,
                     format!(
-                        "database {:.64}'s measured window holds fewer than {floor} operations an hour",
-                        binding.database
+                        "database {:.64} went {} seconds without an ok {name} outside a fault window",
+                        binding.database,
+                        gap_ns / 1_000_000_000
                     ),
                 );
+            }
+            if let Some(database) = facts.databases.get(&binding.database) {
+                let density = database.density(class);
+                let floor = u64::from(floor);
+                let sparse_hour = density.hourly.iter().any(|count| *count < floor);
+                let whole = u128::from(density.measured) * 3_600
+                    < u128::from(floor) * u128::from(database.measured_seconds());
+                if sparse_hour || whole {
+                    push(
+                        &mut classes.interrupted,
+                        FindingCode::WorkloadSparse,
+                        format!(
+                            "database {:.64}'s measured window holds fewer than {floor} ok {name}s an hour",
+                            binding.database
+                        ),
+                    );
+                }
             }
         }
     }
@@ -983,6 +1051,46 @@ fn host_classes(inputs: &Inputs<'_>, classes: &mut Classes) {
                 format!("machine {:.64} has no host validity", machine.machine),
             ),
             Some(record) => classes.invalid_host.extend(record.finding()),
+        }
+    }
+    // A campaign's host validity must rest on an independent record, not
+    // only the harness's own counters: without one bound, it is invalid
+    // host. The record must name every machine, once, with the boot
+    // identity the harness reported before and after.
+    if inputs.manifest.document.kind == AttemptKind::Campaign {
+        match &receipt.host_record {
+            None => push(
+                &mut classes.invalid_host,
+                FindingCode::HostInvalid,
+                "no independent host record is bound (WP-975 supplies it)".to_owned(),
+            ),
+            Some(record) => {
+                let named = record
+                    .machines
+                    .iter()
+                    .map(|m| m.machine.as_str())
+                    .collect::<BTreeSet<_>>();
+                let agrees = super::is_sha256_hex(&record.record_sha256)
+                    && named.len() == record.machines.len()
+                    && named.len() == inputs.topology.machines.len()
+                    && record.machines.iter().all(|m| {
+                        receipt.host_validity.iter().any(|h| {
+                            h.machine == m.machine
+                                && h.preflight.boot_sha256 == m.boot_sha256
+                                && h.postflight
+                                    .as_ref()
+                                    .is_none_or(|p| p.boot_sha256 == m.boot_sha256)
+                        })
+                    });
+                if !agrees {
+                    push(
+                        &mut classes.invalid_host,
+                        FindingCode::HostInvalid,
+                        "the independent host record disagrees with the machines' host validity"
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
     // A cloud topology's machines are distinct hosts: no two share a boot

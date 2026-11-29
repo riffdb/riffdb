@@ -5,11 +5,13 @@
 #
 #   1. the validator self-test derives, for each planted case, the class or
 #      rejection the case states;
-#   2. no tracked file, whatever its extension, holds a cloud topology
-#      description, found by content at any depth (a JSON document, JSON
-#      lines, a JSON object embedded in text, a JSON document held in a
-#      string, or YAML), or a topology carrying a zone, address, project, or
-#      resource name; an unreadable, oversized, or linked file fails;
+#   2. no tracked file, whatever its extension or encoding (gzip, zlib,
+#      base64 whole or in a string, UTF-16), holds a cloud topology
+#      description or a fragment of one, found by content at any depth (a
+#      JSON document, JSON lines, a JSON object embedded in text, a JSON
+#      document held in a string, YAML, or TOML), or a topology carrying a
+#      zone, address, project, or resource name; an unreadable, oversized,
+#      or linked file, or a decode past its bound, fails;
 #   3. every committed evidence document passes both redaction layers: each
 #      string has its field's allowed shape, and none matches a disclosure
 #      pattern (slots and specifications only);
@@ -20,8 +22,9 @@
 #   5. the operator-local cloud topology pattern stays ignored.
 #
 # `--self-test` proves step 2 refuses a planted cloud topology, a nested
-# one, one in JSON lines, one held in a string, one in YAML, and a linked or
-# absent file, and step 3 refuses a planted resource name.
+# one, one in JSON lines, one held in a string, one in YAML or TOML, one
+# gzip-compressed, base64-encoded, both inside a string, or in UTF-16, and
+# a linked or absent file, and step 3 refuses a planted resource name.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -62,6 +65,16 @@ if [[ "${1:-}" == "--self-test" ]]; then
   refuses "a cloud topology held in a string" "$bin" check-committed "$work/string.json"
   printf 'kind: %s\nmachines: []\nslots: []\n' "$kind" >"$work/topology.yml"
   refuses "a YAML cloud topology" "$bin" check-committed "$work/topology.yml"
+  printf 'kind = "%s"\n\n[[machines]]\nmachine = "m1"\n' "$kind" >"$work/topology.toml"
+  refuses "a TOML cloud topology" "$bin" check-committed "$work/topology.toml"
+  gzip -c "$work/planted.json" >"$work/planted.json.gz"
+  refuses "a gzip-compressed cloud topology" "$bin" check-committed "$work/planted.json.gz"
+  base64 -w 0 "$work/planted.json" >"$work/planted.b64"
+  refuses "a base64-encoded cloud topology" "$bin" check-committed "$work/planted.b64"
+  printf '{"payload":"%s"}\n' "$(gzip -c "$work/planted.json" | base64 -w 0)" >"$work/payload.json"
+  refuses "a compressed, encoded cloud topology in a string" "$bin" check-committed "$work/payload.json"
+  iconv -f UTF-8 -t UTF-16LE "$work/planted.json" >"$work/wide.txt"
+  refuses "a UTF-16 cloud topology" "$bin" check-committed "$work/wide.txt"
   ln -s "$work/nested.json" "$work/linked.json"
   refuses "a linked file" "$bin" check-committed "$work/linked.json"
   refuses "an unreadable file" "$bin" check-committed "$work/absent.json"

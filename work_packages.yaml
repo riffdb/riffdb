@@ -38644,10 +38644,19 @@ work_packages:
         its followers start, because a quorum primary holds its own setup writes for
         followers that do not exist yet.
       - Every peer and client connection goes through its link's relay; a sever cuts live
-        connections and refuses new ones. A fault window closes only when recovery is
-        observed (a causal read at the head on the healed or restarted follower, an
-        acknowledged write on the restarted primary), and the catch-up witness makes at most
-        six recorded causal reads.
+        connections and refuses new ones. A fault closes at the first action that heals its
+        last target, and its recovery is recorded inside that action only when observed (a
+        causal read at the head on the healed or restarted follower, an acknowledged write on
+        the restarted primary); the catch-up witness makes at most six recorded causal reads.
+      - The validator attributes each recovery to exactly one heal. It replays the action
+        results in time order; an injection holds its targets (links or a slot), each later
+        healing action closes its targets' part of the one fault holding them, and the
+        fault's recovery must lie in the window of the first action that heals its last
+        target. A partition closes only when every link is healed (Action::heals). A recovery
+        in a later heal's window, a recovery no heal explains, and an injection on a target
+        another fault still holds are each FaultTimeDisagrees. A heal of all links closes
+        each open link fault it heals, one per target, since a target is held by at most one
+        fault.
       - Every action carries a witness taken from a product observation (applied frontier
         from authenticated health, a causal read, an observed exit); an action without one
         leaves its scenario unwitnessed, which is partial.
@@ -38663,11 +38672,13 @@ work_packages:
         checker ends the fault window at its injection, so it excuses nothing after it, and
         the validator reports the scenario unwitnessed (partial). A violation outside the
         shrunken window still fails.
-      - Liveness floors per profile, frozen in the manifest, are max_operation_gap_seconds (no
-        gap between consecutive operations of a database outside a fault window and its
-        60-second grace may exceed it) and min_operations_per_hour (every measured hour, and
-        the measured window as a whole). Either broken is interrupted. The exit gate freezes
-        15 seconds and 600 per hour.
+      - Liveness floors per profile, frozen in the manifest, count only ok operations, and
+        commands (writes) and reads separately, so writes that hang or fail while reads keep
+        polling are caught. They are max_operation_gap_seconds (outside a fault window and
+        its 60-second grace, no database goes longer without an ok command, nor without an ok
+        read) and min_commands_per_hour and min_reads_per_hour (every measured hour, and the
+        measured window as a whole). Any broken is interrupted. The exit gate freezes 15
+        seconds, 600 commands, and 600 reads an hour.
       - History files carry a clock anchor (one monotonic and one wall reading); the anchors
         must agree within one second and lie inside the attempt, and each fault's injection
         lies inside its injecting action's window and each recovery inside a later healing
@@ -38679,10 +38690,30 @@ work_packages:
         started and ended on the load machine's clock). History-phase operations are profile
         A's operations invoked by the last step's end, and the measured window runs from that
         end (or the first operation) to the last operation. The self-test's manifest demands
-        13 history-phase operations, its own scale, since no campaign minimum is frozen.
+        18 history-phase operations, its own scale, since no campaign minimum is frozen.
       - Host validity stays the harness's raw counters, re-derived but not cross-checked; a
         workstation has no independent host record, and the executor that would bind one is
-        not built.
+        not built. The receipt's host_record (the independent record's digest and each
+        machine's boot identity) is defined now and required for a campaign; without it a
+        campaign is invalid_host, and a bound record must name every machine once with the
+        harness's boot identity. The gate writes none, so WP-975 only fills the field. The
+        self-test's campaign binds a synthetic record to stay qualifying, and dropping or
+        altering it classifies invalid_host.
+      - The committed check decodes gzip and zlib (a bounded in-crate inflate, since adding a
+        dependency would change Cargo.lock outside this package), base64 as a whole file and
+        as JSON string values, UTF-16 by byte-order mark or null pattern, and JSON in strings,
+        at most four encodings deep and 64 MiB decoded per file, failing past either. It finds
+        YAML and TOML by their keys, and JSON fragments by distinctive fields (data_disk,
+        device_mapper, disk_resource, data_device, memory_gib, a cloud placement object).
+      - The evidence allow-list closes error (the result-class table's codes), element (the
+        gate's 16-byte hex grammar), idempotency_key (gate-<database>-<index>), the digest keys
+        (an explicit list; any other *_sha256 or *_digest key is refused), and
+        maintainer_approval ("maintainer, in session, YYYY-MM-DD", optionally a colon and a
+        reason in the prose grammar, which the ledger also enforces). Prose (detail, timing,
+        a catalog witness) is a closed grammar; every word must be in the vocabulary
+        ./scripts/endurance-vocabulary generates from the string literals of the sources that
+        write prose and from the committed catalog, less a denied list of credential,
+        resource, and placement words. A test fails when the generated file is stale.
       - Cloud execution is plan-only. cloud_plan refuses a topology that is not a complete
         cloud description or names a resource other than test<N>, and prints the steps.
     hazards:
@@ -38711,14 +38742,24 @@ work_packages:
       - The gap and hourly floors are liveness checks only. ADR-0385 decision 16's workload
         rates (and a campaign's frozen floors) belong to WP-974; until then a campaign
         manifest's floors are whatever the registrant freezes.
-      - No cloud attempt can qualify until WP-975 supplies an independent host record; the
-        distinct-boot check catches only a single host reported as several.
+      - No campaign can qualify until WP-975 supplies an independent host record, and the
+        validator now enforces it (invalid_host without host_record). The record's source and
+        its binding to a provider export are WP-975's; today the validator checks only that a
+        bound record names every machine with the harness's boot identity. The distinct-boot
+        check catches only a single host reported as several.
       - The build revision is builder-attested (RIFFDB_GIT_REVISION); WP-975 must build the
         candidate from a clean CI checkout so the revision is not self-reported.
       - The freeze is local; frozen digests live in the attempt's own ledger, so editing the
         documents and the ledger together still classifies. Anchoring needs the ledger
         committed at registration and read from git (WP-975). Step records are unverified
         labels written by the harness until the control plane exists.
+      - A topology split across committed files, each piece without a distinctive field
+        (for example a slots list alone in one file and a cloud kind alone in another), is not
+        found by the committed check.
+      - The prose vocabulary is drawn from source literals, so a word a source uses for
+        another purpose is admitted to prose; the denied list and the pattern scanner are the
+        guard. WP-973's and WP-974's workload names (databases, elements, keys) must extend the
+        element and key grammars and the vocabulary when their evidence is committed.
 - id: WP-972
   name: Client history recorder and consistency oracle
   tier: guarantee

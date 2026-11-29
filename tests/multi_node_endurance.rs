@@ -85,6 +85,16 @@ fn multi_node_endurance_validator_rejects_every_failure_class() {
         "identical host identity: every machine one boot",
         "an unwitnessed heal: no recovery and no witness",
         "an unwitnessed restart: no recovery and no witness",
+        // The final review's counterexamples.
+        "a recovery attributed to a later heal of the same slot",
+        "an injection on a slot another fault holds open",
+        "a partition healed on one of its two links",
+        "a kill and restart of a slot an earlier fault used",
+        "writes hang while reads keep polling",
+        "writes that fail are not progress",
+        "a cloud campaign without an independent host record",
+        "an independent host record naming another boot",
+        "an independent host record missing a machine",
         "the manifest rewritten after registration",
         "a shake-down digest that resolves to nothing",
     ] {
@@ -299,6 +309,144 @@ fn multi_node_endurance_rejects_a_committed_cloud_topology() {
     assert!(check_committed("docs/plain.md", b"machines and slots, in prose").is_empty());
 }
 
+/// `bytes` as a gzip file of stored deflate blocks (no compression; the
+/// check ignores the checksum).
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let chunks = bytes.chunks(65_535).collect::<Vec<_>>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        out.push(u8::from(index + 1 == chunks.len()));
+        let length = u16::try_from(chunk.len()).expect("bounded");
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&(!length).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out.extend_from_slice(&[0; 8]);
+    out
+}
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn utf16(text: &str, little: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bom {
+        out.extend_from_slice(if little { &[0xff, 0xfe] } else { &[0xfe, 0xff] });
+    }
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&if little {
+            unit.to_le_bytes()
+        } else {
+            unit.to_be_bytes()
+        });
+    }
+    out
+}
+
+fn refuses_topology(name: &str, bytes: &[u8]) {
+    let findings = check_committed(name, bytes);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == FindingCode::CommittedCloudTopology),
+        "{name}: {findings:?}"
+    );
+}
+
+// req: END-026
+#[test]
+fn multi_node_endurance_finds_an_encoded_or_fragmentary_cloud_topology() {
+    let cloud =
+        String::from_utf8(canonical_bytes(&selftest::campaign_topology()).expect("serializes"))
+            .expect("UTF-8");
+    // Compressed, base64 as a whole file and as a JSON string value, both
+    // nested, and UTF-16 with and without a byte-order mark.
+    refuses_topology("release/evidence/run.log.gz", &gzip(cloud.as_bytes()));
+    refuses_topology("docs/blob.txt", base64(cloud.as_bytes()).as_bytes());
+    refuses_topology(
+        "release/evidence/wrapped.json",
+        serde_json::json!({"payload": base64(cloud.as_bytes())})
+            .to_string()
+            .as_bytes(),
+    );
+    refuses_topology(
+        "release/evidence/wrapped.json",
+        serde_json::json!({"payload": base64(&gzip(cloud.as_bytes()))})
+            .to_string()
+            .as_bytes(),
+    );
+    refuses_topology(
+        "docs/blob.b64.gz",
+        &gzip(base64(cloud.as_bytes()).as_bytes()),
+    );
+    for (little, bom) in [(true, true), (false, true), (true, false), (false, false)] {
+        refuses_topology("docs/wide.txt", &utf16(&cloud, little, bom));
+    }
+    // TOML, and YAML without a slots key: found by their fields.
+    refuses_topology(
+        "fixtures/endurance/plan.toml",
+        b"kind = \"cloud\"\n\n[[machines]]\nmachine = \"m1\"\n",
+    );
+    refuses_topology(
+        "fixtures/endurance/plan.yaml",
+        b"kind: cloud\nmachines:\n  - machine: m1\n    data_disk:\n      disk: d1\n",
+    );
+    // A cloud placement value, line-keyed or as a JSON fragment, whatever
+    // the rest of the file holds.
+    refuses_topology("docs/notes.md", b"- data_device: data\n");
+    refuses_topology(
+        "docs/notes.toml",
+        b"[machines.m1]\ndisk_resource = \"test1-data\"\n",
+    );
+    refuses_topology(
+        "release/evidence/one-machine.json",
+        br#"{"machine":"m1","cloud":{"resource":"test1","disk_resource":"test1-data","zone":"z","address":"a","data_device":"data"}}"#,
+    );
+    // Code naming the fields is not a placement.
+    assert!(
+        check_committed(
+            "tests/code.rs",
+            b"            data_device: \"data\".into(),\n disk_resource: format!(\"{x}-data\"),\n"
+        )
+        .is_empty()
+    );
+    // The local topology's machine fragments pass.
+    let local = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/endurance/multi-node-topology-local-v1.json"),
+    )
+    .expect("the local fixture");
+    assert!(
+        check_committed(
+            "fixtures/endurance/multi-node-topology-local-v1.json",
+            &local
+        )
+        .is_empty()
+    );
+    // Every decode step is bounded: encodings nested past the bound and a
+    // gzip file that does not decode each fail closed (a stream decoding
+    // past its byte bound is refused in the decoder's own tests).
+    let mut nested = cloud.clone();
+    for _ in 0..6 {
+        nested = base64(nested.as_bytes());
+    }
+    assert!(
+        check_committed("docs/deep.txt", nested.as_bytes())
+            .iter()
+            .any(|f| f.code == FindingCode::Malformed),
+        "nested past the bound"
+    );
+    let mut broken = gzip(cloud.as_bytes());
+    broken.truncate(30);
+    assert!(
+        check_committed("docs/broken.gz", &broken)
+            .iter()
+            .any(|f| f.code == FindingCode::Malformed)
+    );
+}
+
 // req: END-018
 #[test]
 fn multi_node_endurance_evidence_names_slots_only() {
@@ -397,16 +545,92 @@ fn multi_node_endurance_evidence_names_slots_only() {
         ("see /home/operator", false),
         ("key ghp_abcdefghijklmnopqrstuvwxyz0123456789", false),
         ("instance 12345678901234567", false),
+        // The closed vocabulary: workload names and values pass, free text
+        // does not.
+        (
+            "gate_a: a0e0e0e0e0e0e0e00000000000000012 at 3 and at 4",
+            true,
+        ),
+        ("idempotency key gate-gate_b-17: a lookup disagrees", true),
+        ("profile A, 10 s to 20 s", true),
+        ("the operator kevin approved this", false),
+        ("machine m1 ran on the zone", false),
+        ("the follower Bearer abc", false),
     ] {
         let value = serde_json::json!({"findings": [{"code": "malformed", "detail": detail}]});
         assert_eq!(shape_findings(&value).is_empty(), ok, "{detail}");
     }
+    // Typed fields take only their real shapes.
+    for (key, text, ok) in [
+        ("error", "follower_mode", false),
+        ("error", "made.up", false),
+        ("element", "a0e0e0e0e0e0e0e0000000000000002a", true),
+        ("element", "e1", false),
+        ("element", "c0e0e0e0e0e0e0e0000000000000002a", false),
+        ("idempotency_key", "gate-gate_a-12", true),
+        ("idempotency_key", "gate-gate_a-x", false),
+        ("idempotency_key", "idem-desk-e1", false),
+        ("input_digest", &"0".repeat(64), true),
+        ("token_sha256", &"0".repeat(64), false),
+        ("password_digest", &"0".repeat(64), false),
+        (
+            "maintainer_approval",
+            "maintainer, in session, 2027-01-15",
+            true,
+        ),
+        (
+            "maintainer_approval",
+            "maintainer, in session, 2027-01-15: a third repeat after a host fault",
+            true,
+        ),
+        (
+            "maintainer_approval",
+            "maintainer, in session, 2027-13-15",
+            false,
+        ),
+        ("maintainer_approval", "approved by kevin", false),
+        (
+            "maintainer_approval",
+            "maintainer, in session, 2027-01-15: see https://example.com",
+            false,
+        ),
+    ] {
+        let value = serde_json::json!({ key: text });
+        assert_eq!(shape_findings(&value).is_empty(), ok, "{key}: {text}");
+    }
+    let registered = riffdb_testkit_server::history::classify::table();
+    let code = registered.first().expect("a registered code").0;
+    assert!(shape_findings(&serde_json::json!({ "error": code })).is_empty());
     // A read's numeric token sequence is not a credential; a token string is.
     assert!(scan(&serde_json::json!({"token_sequence": 12, "token": null})).is_empty());
     assert!(!scan(&serde_json::json!({"api_token": "anything"})).is_empty());
     let scratch = ScratchDir::new("multi-node-endurance-disclosure").expect("scratch");
     let ran = run_cases(scratch.path(), Some("END-018"));
     assert!(ran >= 9, "the END-018 cases ran: {ran}");
+}
+
+// req: END-018
+#[test]
+fn multi_node_endurance_vocabulary_covers_every_source_word() {
+    // The prose vocabulary is generated from the sources that write
+    // committed prose; a source gaining a word must regenerate it.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::process::Command::new(root.join("scripts/endurance-vocabulary"))
+        .output()
+        .expect("the generator runs");
+    assert!(output.status.success(), "the generator failed");
+    let committed =
+        std::fs::read(root.join("crates/riffdb-testkit-server/src/endurance/vocabulary.rs"))
+            .expect("the vocabulary");
+    assert!(
+        output.stdout == committed,
+        "vocabulary.rs is stale: run ./scripts/endurance-vocabulary > crates/riffdb-testkit-server/src/endurance/vocabulary.rs"
+    );
+    let words = riffdb_testkit_server::endurance::vocabulary::WORDS;
+    assert!(words.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
+    for denied in riffdb_testkit_server::endurance::vocabulary::DENIED {
+        assert!(words.binary_search(denied).is_err(), "{denied}");
+    }
 }
 
 #[test]

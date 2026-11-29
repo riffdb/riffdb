@@ -543,6 +543,8 @@ impl Attempt {
             checker: crate::history::CHECKER.into(),
             shake_down_receipt_sha256,
             host_validity,
+            // No independent host record exists yet (WP-975).
+            host_record: None,
             phases: self.phases.clone(),
             roles: self.roles.clone(),
             // Derived from the history in `publish`, never recorded here.

@@ -1031,11 +1031,15 @@ profile's measured duration and the history phase (its steps, in order, and
 its operation count) from the history's own records and times, and rejects a
 receipt whose summaries differ. Every manifest database needs operations and
 a final checkpoint at the manifest's bound. The workload must run
-throughout: outside a fault window and its 60-second grace, no two
-consecutive operations of a database may be further apart than the profile's
-`max_operation_gap_seconds`, and every measured hour must hold at least the
-profile's `min_operations_per_hour`; either broken is `interrupted`. These
-are liveness floors; the workload rates themselves are WP-974's. Every
+throughout, counting only `ok` operations, and commands (writes) and reads
+separately, so a workload whose writes hang or fail while its reads keep
+polling is caught: outside a fault window and its 60-second grace, no
+database may go longer than the profile's `max_operation_gap_seconds`
+without an `ok` command returning, nor without an `ok` read returning, and
+every measured hour must hold at least the profile's `min_commands_per_hour`
+`ok` commands and `min_reads_per_hour` `ok` reads; any of these broken is
+`interrupted`. These are liveness floors; the workload rates themselves are
+WP-974's. Every
 scheduled action needs a result, unless a recorded stop precedes its due
 time. A campaign runs each
 scenario at least twice unless the catalog marks it once-only, counting runs,
@@ -1043,9 +1047,16 @@ not actions. A witness lies inside its action's window and phase, and no
 witness or evidence digest repeats. The history's faults are exactly the
 injecting actions that ran. Through the history files' clock anchors, which
 must agree with each other and lie inside the attempt, each fault's
-injection lies inside its injecting action's window and each recovery inside
-a later action's window that heals it, both within
-`FAULT_TIME_TOLERANCE_MS` (one second). Each slot takes its manifest role, and each kill
+injection lies inside its injecting action's window, and its recovery inside
+the window of the first action after it that heals the fault's last target,
+both within `FAULT_TIME_TOLERANCE_MS` (one second). The validator replays
+the action results in order: an injection holds its targets (its links, or
+its slot), each healing action closes its targets' part of the one fault
+holding them, and a partition closes only when every one of its links is
+healed. A recovery in a later heal's window, a recovery with no healing
+action, and an injection on a target another fault still holds are each
+refused. The local gate closes a fault at its healing action whether or not
+recovery was observed, and records the recovery only when it was. Each slot takes its manifest role, and each kill
 or restart changes its slot's role inside the action. The manifest, catalog,
 and schedule are the ones the ledger froze at registration, and seal refuses
 anything else. The source tree is clean. A campaign's `shake-down/`
@@ -1059,7 +1070,12 @@ redirect the read.
 
 Host validity is the harness's own raw counters, re-derived but not
 cross-checked: no independent host record exists on a workstation, and the
-cloud executor that would bind one is not built. On a cloud topology each
+cloud executor that would bind one is not built. A campaign must therefore
+bind an independent host record in the receipt's `host_record` (its digest
+and each machine's boot identity, as a party other than the harness records
+it); without one it is `invalid_host`, so no campaign can qualify until
+WP-975 supplies the record. A bound record must name every machine once,
+with the boot identity the harness reported. On a cloud topology each
 machine's boot identity must differ from every other's, or the attempt is
 `invalid_host`. The receipt's build revision is attested by whoever builds:
 the daemons report `RIFFDB_GIT_REVISION` as set at build time.
@@ -1067,15 +1083,28 @@ the daemons report `RIFFDB_GIT_REVISION` as set at build time.
 The self-test plants one counterexample per case: the decision-17 classes,
 each rejection above, the budget and teardown rules, and each disclosure
 class. `./scripts/check-multi-node-endurance` (in the full battery) runs it.
-It also checks every tracked text file within the size bound, whatever its
-extension or its case, for a cloud topology description found by content: a
-JSON document, JSON lines, an object embedded in other text, a JSON document
-held in a string (to a depth of four), or YAML. An unreadable, oversized, or
-linked file fails. Committed evidence passes two layers: every string must
-have its field's allowed shape (an enumerated value, a hex digest, a slot or
-link name, a `gate-*` key, a witness from the closed vocabulary, or bounded
-prose without an address, path, or token), and a string under any other key
-is refused; then the pattern scanner refuses addresses, hostnames, resource
+It also checks every tracked file within the size bound, whatever its
+extension or its case, for a cloud topology description found by content.
+It decodes gzip and zlib, base64 (as a whole file and as any JSON string
+value), UTF-16 (by its byte-order mark or its null bytes), and a JSON
+document held in a string, each step bounded: at most four encodings deep
+and 64 MiB decoded per file, failing past either. It finds a JSON document,
+JSON lines, an object embedded in other text, YAML, or TOML, and a fragment
+by its distinctive fields (a machine's data disk, a cloud placement), not
+only by a `slots` key. A topology split across files whose pieces carry no
+distinctive field is not found: a residual hazard. An unreadable,
+oversized, or linked file fails. Committed evidence passes two layers: every
+string must have its field's allowed shape, and a string under any other key
+is refused. The shapes are closed: an enumerated value; a digest under one
+of the listed evidence digest keys (any other `*_sha256` or `*_digest` key
+is refused); a slot or link name; an error code of the result-class table;
+an element of the workload's grammar; a `gate-<database>-<index>`
+idempotency key; a witness from the closed vocabulary; a maintainer
+approval of the form `maintainer, in session, YYYY-MM-DD`, optionally with
+`: ` and a reason; and prose (`detail`, `timing`, a catalog `witness`) in a
+closed grammar whose every word is in the vocabulary
+`./scripts/endurance-vocabulary` generates from the sources that write it.
+Then the pattern scanner refuses addresses, hostnames, resource
 names, zones, projects, credentials (including `sk-ant-` and `hvs.` tokens),
 process arguments, raw logs, and home paths. It re-validates the committed
 exit-gate attempt with a hostile `GIT_*` environment set.
