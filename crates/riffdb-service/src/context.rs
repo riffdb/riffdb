@@ -3,7 +3,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
@@ -106,6 +106,49 @@ pub struct RequestControl {
     cancellation: Arc<RequestCancellationState>,
     observation: Option<(RequestId, ServiceIngressKindV1)>,
     span_parent: Option<riffdb_observability::RequestSpanParent>,
+    snapshot_head: Option<Arc<SnapshotHeadProbe>>,
+}
+
+/// The application head of the authoritative snapshot a request read from.
+///
+/// A server attaches one to a linearizable read so that, under quorum
+/// acknowledgement, it waits for exactly the head its snapshot observed to be
+/// quorum-acknowledged, never for writes committed after that snapshot
+/// (ADR-0387 annex 4.9). A read adapter records the head from the same
+/// storage snapshot as the rows it returns. Several snapshots in one request
+/// keep the highest head, which bounds every one of them.
+#[derive(Debug, Default)]
+pub struct SnapshotHeadProbe {
+    /// Zero: nothing observed; one: an empty application history; `n + 1`:
+    /// application head `n`.
+    observed: AtomicU64,
+}
+
+impl SnapshotHeadProbe {
+    /// Creates an empty probe.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            observed: AtomicU64::new(0),
+        }
+    }
+
+    /// Records one snapshot's application head.
+    pub fn record(&self, head: Option<riffdb_types::CommitSequence>) {
+        let encoded = head.map_or(1, |head| head.get().saturating_add(1));
+        self.observed.fetch_max(encoded, Ordering::AcqRel);
+    }
+
+    /// The highest recorded head: `None` when no snapshot was recorded,
+    /// `Some(None)` when every recorded snapshot had no application commit.
+    #[must_use]
+    pub fn observed(&self) -> Option<Option<riffdb_types::CommitSequence>> {
+        match self.observed.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(None),
+            encoded => Some(riffdb_types::CommitSequence::new(encoded - 1)),
+        }
+    }
 }
 
 impl RequestControl {
@@ -123,6 +166,7 @@ impl RequestControl {
                 cancellation: Arc::clone(&cancellation),
                 observation: None,
                 span_parent: None,
+                snapshot_head: None,
             },
             RequestCancellationHandle(cancellation),
         )
@@ -147,6 +191,13 @@ impl RequestControl {
                 .as_ref()
                 .map_or_else(create, |parent| parent.in_scope(create))
         })
+    }
+
+    /// The probe in which this request's authoritative reads record their
+    /// snapshot's application head, when the server asked for one.
+    #[must_use]
+    pub fn snapshot_head_probe(&self) -> Option<Arc<SnapshotHeadProbe>> {
+        self.snapshot_head.clone()
     }
 
     /// Returns the exact absolute process-local request deadline.
@@ -202,6 +253,7 @@ impl RequestControl {
             cancellation: Arc::clone(&self.cancellation),
             observation: self.observation,
             span_parent: self.span_parent.clone(),
+            snapshot_head: self.snapshot_head.clone(),
         }
     }
 }
@@ -358,6 +410,15 @@ impl RequestContext {
     #[must_use]
     pub fn with_span_parent(mut self, parent: riffdb_observability::RequestSpanParent) -> Self {
         self.control.span_parent = Some(parent);
+        self
+    }
+
+    /// Asks every authoritative read of this request to record its
+    /// snapshot's application head in `probe` (ADR-0387 annex 4.9). This
+    /// changes no claims, principal, cancellation, deadline or authority.
+    #[must_use]
+    pub fn with_snapshot_head_probe(mut self, probe: Arc<SnapshotHeadProbe>) -> Self {
+        self.control.snapshot_head = Some(probe);
         self
     }
 

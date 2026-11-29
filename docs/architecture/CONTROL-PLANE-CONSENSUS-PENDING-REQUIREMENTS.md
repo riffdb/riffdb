@@ -611,12 +611,15 @@ Under `commit_acknowledgement = "quorum"` a linearizable read observes only
 committed state, as Raft's ReadIndex serves at the commit index: a write
 durable on the primary but not yet quorum-acknowledged is not committed, and
 a successor may never hold it. So a gated read, once its snapshot is taken,
-waits until the store's durable tail read after the snapshot (at or above
-the snapshot's head) is acknowledged by the quorum, bounded by the configured
+waits until the application head of that snapshot, which the authoritative
+read records from the same storage snapshot as its rows (or the `AdmissionHead`
+query reports), is acknowledged by the quorum, bounded by the configured
 quorum timeout, and only then takes the round above; a timeout answers it
-unavailable. A read may so wait for a write that landed after its snapshot;
-it never answers one that is not committed. A read-only command's outcome
-already waits the same way, and local acknowledgement is unchanged.
+unavailable. A write that landed after the snapshot never delays the read; a
+read whose head was not recorded waits for the durable tail read after its
+snapshot, which bounds it. It never answers a write that is not committed. A
+read-only command's outcome already waits the same way, and local
+acknowledgement is unchanged.
 
 *Proof.* Let x be the batch's call point, after every member's snapshot or
 durability. Each acknowledging voter acknowledged at term t after x, so it had

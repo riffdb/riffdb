@@ -34,9 +34,10 @@ use riffdb_service::{
     CapabilityRevokeTargetSnapshot, CatalogExecutablePlanRequest, CatalogReadPort,
     CommandDurability, CommitNotificationSource, ContractVersionReadPermit, DeclaredOutcomeView,
     DurableEventView, ExactNamedQueryRequest, OutcomeLocatorDigestEvidence, PortAdmissionError,
-    PortDriverStopped, PortFuture, PresentCapabilityRevokeTargetSnapshot, ProvenanceClaimsView,
-    QueryModuleReadError, QueryModuleReadPort, ReactiveModuleReadError, ReactiveModuleReadPort,
-    RequestControl, ResolvedNamedQuery,
+    PortCapacityPermit, PortDriverStopped, PortFuture, PortReceipt,
+    PresentCapabilityRevokeTargetSnapshot, ProvenanceClaimsView, QueryModuleReadError,
+    QueryModuleReadPort, ReactiveModuleReadError, ReactiveModuleReadPort, RequestControl,
+    ResolvedNamedQuery, SnapshotHeadProbe,
 };
 use riffdb_storage_api::{
     ActiveCatalogPointerV1, AdmissionLookupResultV1, AdmissionRepository, AuthoritativePointReader,
@@ -48,7 +49,7 @@ use riffdb_storage_api::{
     IndexPartitionFilterScope, IndexRangePrefixBuilder, IndexRangeTarget,
     PartitionEventRouteReader, QueryModuleRepository, ReactiveModuleRepository, ReadableDigestKey,
     ReadableIdempotencyDigestInventory, StorageError, StorageErrorKind, StorageScanLimit,
-    StoredAdmissionStateV1, StoredCommitRecordV1, StoredPendingAdmissionV1,
+    StoredAdmissionStateV1, StoredCommitRecordV1, StoredEntityRecordV1, StoredPendingAdmissionV1,
     StoredProvenanceRecordV1, VectorEvidenceIndexRepository, VectorEvidenceIndexScanRequestV1,
     VectorObservationRepository, VectorObservationTargetV1,
 };
@@ -1154,12 +1155,12 @@ pub(crate) struct ServerAuthoritativeReadPort {
         AuthoritativeReadError,
     >,
     entity: BlockingPortExecutor<
-        AuthoritativeEntityRequest,
+        (AuthoritativeEntityRequest, Option<Arc<SnapshotHeadProbe>>),
         Option<AuthoritativeEntitySnapshot>,
         AuthoritativeReadError,
     >,
     index: BlockingPortExecutor<
-        AuthoritativeIndexRequest,
+        (AuthoritativeIndexRequest, Option<Arc<SnapshotHeadProbe>>),
         AuthoritativeIndexPage,
         AuthoritativeReadError,
     >,
@@ -1215,7 +1216,17 @@ impl ServerAuthoritativeReadPort {
         });
 
         let entity_storage = storage.clone();
-        let entity = driver.executor(move |request| read_entity(&entity_storage, request));
+        let entity = driver.executor(
+            move |(request, probe): (
+                AuthoritativeEntityRequest,
+                Option<Arc<SnapshotHeadProbe>>,
+            )| {
+                match probe {
+                    None => read_entity(&entity_storage, request),
+                    Some(probe) => read_entity_recording_head(&entity_storage, request, &probe),
+                }
+            },
+        );
 
         let event_storage = storage.clone();
         let event_replay = driver.executor(move |request: AuthoritativeEventReplayRequest| {
@@ -1347,7 +1358,20 @@ impl ServerAuthoritativeReadPort {
             });
 
         let index_storage = storage.clone();
-        let index = driver.executor(move |request| scan_index(&index_storage, request));
+        let index = driver.executor(
+            move |(request, probe): (AuthoritativeIndexRequest, Option<Arc<SnapshotHeadProbe>>)| {
+                match probe {
+                    None => scan_index(&index_storage, request),
+                    Some(probe) => scan_index(
+                        &HeadRecordingScanReader {
+                            storage: &index_storage,
+                            probe: &probe,
+                        },
+                        request,
+                    ),
+                }
+            },
+        );
 
         let outcome_storage = storage.clone();
         let outcome_database_id = database_id;
@@ -1520,7 +1544,12 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
         >,
         PortAdmissionError,
     > {
-        ready_port_reservation(self.entity.reserve_async(control))
+        let probe = control.snapshot_head_probe();
+        let reservation = self.entity.reserve_async(control);
+        ready_port_reservation(async move {
+            let inner = reservation.await?;
+            Ok(Box::new(ProbedPermit { inner, probe }) as BoxPortCapacityPermit<_, _, _>)
+        })
     }
 
     fn reserve_scan_index<'a>(
@@ -1535,7 +1564,12 @@ impl AuthoritativeReadPort for ServerAuthoritativeReadPort {
         >,
         PortAdmissionError,
     > {
-        ready_port_reservation(self.index.reserve_async(control))
+        let probe = control.snapshot_head_probe();
+        let reservation = self.index.reserve_async(control);
+        ready_port_reservation(async move {
+            let inner = reservation.await?;
+            Ok(Box::new(ProbedPermit { inner, probe }) as BoxPortCapacityPermit<_, _, _>)
+        })
     }
 
     fn reserve_read_outcome<'a>(
@@ -1942,16 +1976,86 @@ fn read_contract_version(
     Ok(Some(bundle))
 }
 
+/// A request with the snapshot-head probe its caller attached, if any.
+pub(crate) type ProbedRequest<Request> = (Request, Option<Arc<SnapshotHeadProbe>>);
+
+/// A permit whose request carries the caller's snapshot-head probe to the
+/// blocking read, which records the head of the snapshot it read from
+/// (ADR-0387 annex 4.9).
+struct ProbedPermit<Request, Response> {
+    inner: BoxPortCapacityPermit<
+        (Request, Option<Arc<SnapshotHeadProbe>>),
+        Response,
+        AuthoritativeReadError,
+    >,
+    probe: Option<Arc<SnapshotHeadProbe>>,
+}
+
+impl<Request: Send, Response> PortCapacityPermit<Request, Response, AuthoritativeReadError>
+    for ProbedPermit<Request, Response>
+{
+    fn submit(
+        self: Box<Self>,
+        request: Request,
+    ) -> Result<PortReceipt<Response, AuthoritativeReadError>, PortAdmissionError> {
+        let Self { inner, probe } = *self;
+        inner.submit((request, probe))
+    }
+}
+
+/// Reads one entity from one snapshot and records that snapshot's
+/// application head.
+fn read_entity_recording_head(
+    storage: &SharedRedbOperationalPorts,
+    request: AuthoritativeEntityRequest,
+    probe: &SnapshotHeadProbe,
+) -> Result<Option<AuthoritativeEntitySnapshot>, AuthoritativeReadError> {
+    let target = EntityTarget::new(request.key().entity_type_id(), request.key().clone())
+        .map_err(|_| AuthoritativeReadError::Integrity)?;
+    let (record, head) = storage
+        .read_entity_at_snapshot_head(&target)
+        .map_err(map_storage_error)?;
+    probe.record(head);
+    entity_snapshot(record, &target, &request)
+}
+
+/// A filtered index reader that records the application head of the
+/// snapshot each page was read from.
+struct HeadRecordingScanReader<'a> {
+    storage: &'a SharedRedbOperationalPorts,
+    probe: &'a SnapshotHeadProbe,
+}
+
+impl FilteredAuthoritativeScanReader for HeadRecordingScanReader<'_> {
+    fn scan_index_filtered(
+        &self,
+        request: FilteredAuthoritativeIndexScanRequest,
+    ) -> Result<FilteredAuthoritativeIndexScanPage, StorageError> {
+        let (page, head) = self.storage.scan_index_filtered_at_snapshot_head(request)?;
+        self.probe.record(head);
+        Ok(page)
+    }
+}
+
 fn read_entity(
     storage: &impl AuthoritativePointReader,
     request: AuthoritativeEntityRequest,
 ) -> Result<Option<AuthoritativeEntitySnapshot>, AuthoritativeReadError> {
     let target = EntityTarget::new(request.key().entity_type_id(), request.key().clone())
         .map_err(|_| AuthoritativeReadError::Integrity)?;
-    let Some(record) = storage.read_entity(&target).map_err(map_storage_error)? else {
+    let record = storage.read_entity(&target).map_err(map_storage_error)?;
+    entity_snapshot(record, &target, &request)
+}
+
+fn entity_snapshot(
+    record: Option<StoredEntityRecordV1>,
+    target: &EntityTarget,
+    request: &AuthoritativeEntityRequest,
+) -> Result<Option<AuthoritativeEntitySnapshot>, AuthoritativeReadError> {
+    let Some(record) = record else {
         return Ok(None);
     };
-    if record.target() != &target || record.schema_binding().lineage() != request.lineage() {
+    if record.target() != target || record.schema_binding().lineage() != request.lineage() {
         return Err(AuthoritativeReadError::Integrity);
     }
     Ok(Some(AuthoritativeEntitySnapshot::new(

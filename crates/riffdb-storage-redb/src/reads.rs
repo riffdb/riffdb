@@ -740,103 +740,133 @@ impl FilteredAuthoritativeScanReader for RedbOperationalPorts {
         request: FilteredAuthoritativeIndexScanRequest,
     ) -> Result<FilteredAuthoritativeIndexScanPage, StorageError> {
         let transaction = self.begin_composite_read()?;
-        if request.partition_filter().is_none() {
-            return FilteredAuthoritativeIndexScanPage::exact_end(
-                &request,
-                IndexEpochPosition::BeforeFirst,
-                Vec::new(),
-            )
-            .map_err(corrupt_value);
+        scan_index_filtered_in(&transaction, request)
+    }
+}
+
+impl RedbOperationalPorts {
+    /// Reads one entity and the application head of the one snapshot it was
+    /// read from, so a linearizable read can wait for exactly the head it
+    /// observed (ADR-0387 annex 4.9).
+    pub fn read_entity_at_snapshot_head(
+        &self,
+        target: &EntityTarget,
+    ) -> Result<(Option<StoredEntityRecordV1>, Option<CommitSequence>), StorageError> {
+        let transaction = self.begin_composite_read()?;
+        let record = read_entity_record_access(&transaction, target)?;
+        Ok((record, transaction.application_frontier()?))
+    }
+
+    /// Scans one filtered index page and returns the application head of the
+    /// one snapshot it was read from (ADR-0387 annex 4.9).
+    pub fn scan_index_filtered_at_snapshot_head(
+        &self,
+        request: FilteredAuthoritativeIndexScanRequest,
+    ) -> Result<(FilteredAuthoritativeIndexScanPage, Option<CommitSequence>), StorageError> {
+        let transaction = self.begin_composite_read()?;
+        let page = scan_index_filtered_in(&transaction, request)?;
+        Ok((page, transaction.application_frontier()?))
+    }
+}
+
+fn scan_index_filtered_in(
+    transaction: &crate::store::RedbReadAccess,
+    request: FilteredAuthoritativeIndexScanRequest,
+) -> Result<FilteredAuthoritativeIndexScanPage, StorageError> {
+    if request.partition_filter().is_none() {
+        return FilteredAuthoritativeIndexScanPage::exact_end(
+            &request,
+            IndexEpochPosition::BeforeFirst,
+            Vec::new(),
+        )
+        .map_err(corrupt_value);
+    }
+    let partition = match request.partition_filter().scope() {
+        IndexPartitionFilterScope::Explicit(keys) if keys.len() == 1 => &keys[0],
+        IndexPartitionFilterScope::All
+        | IndexPartitionFilterScope::None
+        | IndexPartitionFilterScope::Explicit(_) => {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
         }
-        let partition = match request.partition_filter().scope() {
-            IndexPartitionFilterScope::Explicit(keys) if keys.len() == 1 => &keys[0],
-            IndexPartitionFilterScope::All
-            | IndexPartitionFilterScope::None
-            | IndexPartitionFilterScope::Explicit(_) => {
-                return Err(storage_error(StorageErrorKind::InvariantViolation));
-            }
-        };
-        let epoch = read_epoch_position_access(
-            &transaction,
-            &PartitionIndexTarget::new(partition.clone(), request.target().prefix().index_id()),
-        )?;
+    };
+    let epoch = read_epoch_position_access(
+        transaction,
+        &PartitionIndexTarget::new(partition.clone(), request.target().prefix().index_id()),
+    )?;
 
-        let prefix = request.target().prefix().as_bytes();
-        let upper = exclusive_prefix_end(prefix).ok_or_else(corrupt)?;
-        let start = request.after().map_or(prefix, |after| after.as_bytes());
-        let scan = transaction.read_range(
-            JournalTable::SecondaryIndexes,
-            start,
-            &upper,
-            MAX_INDEX_SCAN_INSPECTED_ENTRIES.saturating_add(1),
-        )?;
-        let returned_limit = usize::from(request.limit().get());
-        let mut returned = Vec::with_capacity(returned_limit);
-        let mut returned_bytes = 0usize;
-        let mut inspected_bytes = 0usize;
-        let mut scanned_through = None;
-        let mut exact_end = true;
+    let prefix = request.target().prefix().as_bytes();
+    let upper = exclusive_prefix_end(prefix).ok_or_else(corrupt)?;
+    let start = request.after().map_or(prefix, |after| after.as_bytes());
+    let scan = transaction.read_range(
+        JournalTable::SecondaryIndexes,
+        start,
+        &upper,
+        MAX_INDEX_SCAN_INSPECTED_ENTRIES.saturating_add(1),
+    )?;
+    let returned_limit = usize::from(request.limit().get());
+    let mut returned = Vec::with_capacity(returned_limit);
+    let mut returned_bytes = 0usize;
+    let mut inspected_bytes = 0usize;
+    let mut scanned_through = None;
+    let mut exact_end = true;
 
-        for (candidate_index, (physical_key, encoded)) in scan.into_iter().enumerate() {
-            if request
-                .after()
-                .is_some_and(|after| physical_key.as_ref() == after.as_bytes())
-            {
-                continue;
-            }
-            if returned.len() == returned_limit
-                || candidate_index == MAX_INDEX_SCAN_INSPECTED_ENTRIES
-            {
-                exact_end = false;
-                break;
-            }
-
-            let key = decode_index_entry_key(&physical_key).map_err(|_| corrupt())?;
-            let decoded = decode_and_verify_index_entry(&key, &encoded)?;
-            let charge = decoded.encoded_content_charge();
-            let next_inspected_bytes = inspected_bytes
-                .checked_add(charge.get())
-                .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
-            if next_inspected_bytes > MAX_INDEX_SCAN_INSPECTED_BYTES {
-                if scanned_through.is_none() {
-                    return Err(corrupt());
-                }
-                exact_end = false;
-                break;
-            }
-
-            let is_eligible = request.partition_filter().allows(
-                decoded.value().schema_binding(),
-                decoded.value().partition_key(),
-            );
-            let next_returned_bytes = returned_bytes
-                .checked_add(charge.get())
-                .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
-            if is_eligible && next_returned_bytes > MAX_SCAN_PAGE_BYTES {
-                if scanned_through.is_none() {
-                    return Err(corrupt());
-                }
-                exact_end = false;
-                break;
-            }
-
-            inspected_bytes = next_inspected_bytes;
-            scanned_through = Some(key);
-            if is_eligible {
-                returned_bytes = next_returned_bytes;
-                returned.push(decoded);
-            }
+    for (candidate_index, (physical_key, encoded)) in scan.into_iter().enumerate() {
+        if request
+            .after()
+            .is_some_and(|after| physical_key.as_ref() == after.as_bytes())
+        {
+            continue;
+        }
+        if returned.len() == returned_limit || candidate_index == MAX_INDEX_SCAN_INSPECTED_ENTRIES {
+            exact_end = false;
+            break;
         }
 
-        if exact_end {
-            FilteredAuthoritativeIndexScanPage::exact_end(&request, epoch, returned)
-                .map_err(corrupt_value)
-        } else {
-            let scanned_through = scanned_through
-                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-            FilteredAuthoritativeIndexScanPage::page(&request, epoch, returned, scanned_through)
-                .map_err(corrupt_value)
+        let key = decode_index_entry_key(&physical_key).map_err(|_| corrupt())?;
+        let decoded = decode_and_verify_index_entry(&key, &encoded)?;
+        let charge = decoded.encoded_content_charge();
+        let next_inspected_bytes = inspected_bytes
+            .checked_add(charge.get())
+            .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
+        if next_inspected_bytes > MAX_INDEX_SCAN_INSPECTED_BYTES {
+            if scanned_through.is_none() {
+                return Err(corrupt());
+            }
+            exact_end = false;
+            break;
         }
+
+        let is_eligible = request.partition_filter().allows(
+            decoded.value().schema_binding(),
+            decoded.value().partition_key(),
+        );
+        let next_returned_bytes = returned_bytes
+            .checked_add(charge.get())
+            .ok_or_else(|| storage_error(StorageErrorKind::LimitExceeded))?;
+        if is_eligible && next_returned_bytes > MAX_SCAN_PAGE_BYTES {
+            if scanned_through.is_none() {
+                return Err(corrupt());
+            }
+            exact_end = false;
+            break;
+        }
+
+        inspected_bytes = next_inspected_bytes;
+        scanned_through = Some(key);
+        if is_eligible {
+            returned_bytes = next_returned_bytes;
+            returned.push(decoded);
+        }
+    }
+
+    if exact_end {
+        FilteredAuthoritativeIndexScanPage::exact_end(&request, epoch, returned)
+            .map_err(corrupt_value)
+    } else {
+        let scanned_through =
+            scanned_through.ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        FilteredAuthoritativeIndexScanPage::page(&request, epoch, returned, scanned_through)
+            .map_err(corrupt_value)
     }
 }
 

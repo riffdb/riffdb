@@ -1242,10 +1242,13 @@ impl ProductionApplicationService {
     /// A linearizable read admitted under `admission` (U10): answered only
     /// once its snapshot is taken, the release check holds, and one shared
     /// read-index round called after the snapshot confirms it; otherwise it
-    /// is unavailable (CPC-020).
+    /// is unavailable (CPC-020). `snapshot_head` names the application head
+    /// of the snapshot the answer was read from: `None` when it is unknown,
+    /// `Some(None)` when that snapshot holds no application commit.
     fn linearizable_read<'a, T: Send + 'a>(
         &'a self,
         admission: Admission,
+        snapshot_head: impl FnOnce(&T) -> Option<Option<riffdb_types::CommitSequence>> + Send + 'a,
         read: ServiceFuture<'a, T>,
     ) -> ServiceFuture<'a, T> {
         if self.control.is_none() {
@@ -1255,17 +1258,21 @@ impl ProductionApplicationService {
             let result = read.await?;
             // Under quorum acknowledgement a linearizable read observes only
             // committed state, as Raft's ReadIndex serves at the commit
-            // index: the current durable tail, at or above the snapshot's
-            // head, must be quorum-acknowledged within the quorum timeout,
-            // else the read is unavailable (annex 4.9). A write durable here
-            // but not yet acknowledged is never shown.
-            if self.quorum_acknowledged()
-                && self
-                    .wait_for_current_changelog_quorum(admission)
-                    .await
-                    .is_err()
-            {
-                return Err(PublicError::storage_unavailable().into());
+            // index: the head of the snapshot it answers from must be
+            // quorum-acknowledged within the quorum timeout, else the read
+            // is unavailable (annex 4.9). A write durable here but not yet
+            // acknowledged is never shown, and a write committed after the
+            // snapshot never delays it. A read whose head is unknown waits
+            // for the current durable tail, which bounds it.
+            if self.quorum_acknowledged() {
+                let waited = match snapshot_head(&result) {
+                    Some(None) => Ok(()),
+                    Some(Some(head)) => self.wait_for_commit_quorum(admission, head).await,
+                    None => self.wait_for_current_changelog_quorum(admission).await,
+                };
+                if waited.is_err() {
+                    return Err(PublicError::storage_unavailable().into());
+                }
             }
             if !self.locally_released(admission).await {
                 return Err(PublicError::storage_unavailable().into());
@@ -1586,12 +1593,20 @@ fn extract_historical_replay_idempotency_key(
     IdempotencyKey::new(raw).ok()
 }
 
+/// The application head an `AdmissionHead` symbolic query answered at.
+fn symbolic_snapshot_head(
+    result: &ExecuteSymbolicQueryResult,
+) -> Option<Option<riffdb_types::CommitSequence>> {
+    Some(riffdb_types::CommitSequence::new(result.application_head()))
+}
+
 /// The U10 inventory (ADR-0387 annex 4.9: "a result the primary answers as
 /// its current committed state with no frontier or token bounding it ...
 /// including a read-only command's outcome"). Under a control plane these
 /// wait on the batched read-index gate after their snapshot:
 ///
-/// - the delegated direct reads listed here, `get_entity` and `scan_index`;
+/// - the delegated direct reads marked `@linearizable`, `get_entity` and
+///   `scan_index`;
 /// - a `ReadOnlyExecuted` command outcome, under either acknowledgement mode
 ///   (`execute_command`);
 /// - an outcome lookup that finds no outcome (`resolve_command_outcome`,
@@ -1607,13 +1622,11 @@ fn extract_historical_replay_idempotency_key(
 /// installation, module, catalog, projection-status and vector-state reads
 /// are administrative metadata that ADR-0337 and ADR-0358 never call
 /// linearizable. None of those wait on the gate.
-const LINEARIZABLE_PRIMARY_READS: &[&str] = &["get_entity", "scan_index"];
-
 macro_rules! delegate_direct_operation {
     (
         $trait_name:ident {
             $(
-                $method:ident(
+                $(@$kind:ident)? $method:ident(
                     $($arg_name:ident: $arg_type:ty),* $(,)?
                 ) -> $result_type:ty;
             )*
@@ -1621,21 +1634,47 @@ macro_rules! delegate_direct_operation {
     ) => {
         impl $trait_name for ProductionApplicationService {
             $(
-                fn $method(
-                    &self,
-                    $($arg_name: $arg_type),*
-                ) -> ServiceFuture<'_, $result_type> {
-                    let Some(admission) = self.control_admit() else {
-                        return unavailable();
-                    };
-                    let future = self.service.$method($($arg_name),*);
-                    if LINEARIZABLE_PRIMARY_READS.contains(&stringify!($method)) {
-                        self.linearizable_read(admission, future)
-                    } else {
-                        self.released_read(admission, future)
-                    }
-                }
+                delegate_direct_operation!(
+                    @method $($kind)? $method($($arg_name: $arg_type),*) -> $result_type
+                );
             )*
+        }
+    };
+    (
+        @method linearizable $method:ident(
+            $context:ident: $context_type:ty, $request:ident: $request_type:ty
+        ) -> $result_type:ty
+    ) => {
+        fn $method(
+            &self,
+            $context: $context_type,
+            $request: $request_type,
+        ) -> ServiceFuture<'_, $result_type> {
+            let Some(admission) = self.control_admit() else {
+                return unavailable();
+            };
+            // The read records the application head of the snapshot it
+            // answers from, so a quorum wait covers exactly that head.
+            let probe = Arc::new(riffdb_service::SnapshotHeadProbe::new());
+            let future = self
+                .service
+                .$method($context.with_snapshot_head_probe(Arc::clone(&probe)), $request);
+            self.linearizable_read(admission, move |_| probe.observed(), future)
+        }
+    };
+    (
+        @method $method:ident(
+            $($arg_name:ident: $arg_type:ty),*
+        ) -> $result_type:ty
+    ) => {
+        fn $method(
+            &self,
+            $($arg_name: $arg_type),*
+        ) -> ServiceFuture<'_, $result_type> {
+            let Some(admission) = self.control_admit() else {
+                return unavailable();
+            };
+            self.released_read(admission, self.service.$method($($arg_name),*))
         }
     };
 }
@@ -1817,11 +1856,11 @@ impl CommandApplication for ProductionApplicationService {
 
 delegate_direct_operation! {
     QueryApplication {
-        get_entity(
+        @linearizable get_entity(
             context: RequestContext,
             request: GetEntityRequest
         ) -> GetEntityResult;
-        scan_index(
+        @linearizable scan_index(
             context: RequestContext,
             request: ScanIndexRequest
         ) -> ScanIndexResult;
@@ -2373,7 +2412,7 @@ impl SymbolicQueryApplication for ProductionApplicationService {
             request.consistency() == Some(riffdb_service::QueryConsistencyV1::AdmissionHead);
         let read = self.service.execute_symbolic_query(context, request);
         if current {
-            self.linearizable_read(admission, read)
+            self.linearizable_read(admission, symbolic_snapshot_head, read)
         } else {
             self.released_read(admission, read)
         }
@@ -2452,7 +2491,7 @@ impl SymbolicQueryApplication for ProductionApplicationService {
             request.consistency() == Some(riffdb_service::QueryConsistencyV1::AdmissionHead);
         let read = self.service.execute_named_symbolic_query(context, request);
         if current {
-            self.linearizable_read(admission, read)
+            self.linearizable_read(admission, symbolic_snapshot_head, read)
         } else {
             self.released_read(admission, read)
         }
@@ -3907,7 +3946,40 @@ mod tests {
     /// same read answers.
     // req: CPC-020
     #[tokio::test]
-    async fn a_quorum_linearizable_read_answers_only_quorum_acknowledged_state() {
+    async fn a_quorum_linearizable_read_waits_for_exactly_its_snapshot_head() {
+        // The authoritative entity read reports the application head of its
+        // own snapshot: empty before any commit, then the committed head.
+        let probe_storage = crate::real_storage_support::RealStorage::open("snapshot-head-probe");
+        let entity = riffdb_types::EntityTypeId::new(1).expect("entity type");
+        let mut key = riffdb_types::EntityKeyBuilder::new(entity);
+        key.push_u64(7).expect("key");
+        let target = riffdb_storage_api::EntityTarget::new(entity, key.finish().expect("key"))
+            .expect("target");
+        let (absent, empty) = probe_storage
+            .storage
+            .read_entity_at_snapshot_head(&target)
+            .expect("read");
+        assert_eq!((absent, empty), (None, None), "no commit, no head");
+        let probe = riffdb_service::SnapshotHeadProbe::new();
+        assert_eq!(probe.observed(), None, "nothing recorded yet");
+        probe.record(empty);
+        assert_eq!(
+            probe.observed(),
+            Some(None),
+            "an empty snapshot is recorded"
+        );
+        probe.record(Some(sequence(4)));
+        probe.record(Some(sequence(2)));
+        assert_eq!(
+            probe.observed(),
+            Some(Some(sequence(4))),
+            "several snapshots keep the highest head"
+        );
+
+        fn sequence(value: u64) -> riffdb_types::CommitSequence {
+            riffdb_types::CommitSequence::new(value).expect("sequence")
+        }
+
         use std::num::NonZeroU32;
         use std::time::Duration;
 
@@ -3974,7 +4046,12 @@ mod tests {
         );
         let read = || {
             let admission = control.admit().expect("admitted");
-            service.linearizable_read(Some(admission), Box::pin(async { Ok(()) }))
+            // The read's snapshot saw the write at sequence 1.
+            service.linearizable_read(
+                Some(admission),
+                |_| Some(Some(sequence(1))),
+                Box::pin(async { Ok(()) }),
+            )
         };
         let dirty = read()
             .await
@@ -3996,6 +4073,29 @@ mod tests {
         );
         let _ = ack_tx.send(1);
         assert!(read().await.is_ok(), "an acknowledged state is answered");
+
+        // Hazard (a): a write committed after a read's snapshot, and not yet
+        // acknowledged, never delays that read. The read future commits
+        // sequence 2 after its snapshot at sequence 1 was taken.
+        let admission = control.admit().expect("admitted");
+        let later = real.storage.clone();
+        let answered = service
+            .linearizable_read(
+                Some(admission),
+                |_| Some(Some(sequence(1))),
+                Box::pin(async move {
+                    later
+                        .shared_read_ports()
+                        .record_application_commit_sequence_for_test(sequence(2))
+                        .expect("a later commit");
+                    Ok(())
+                }),
+            )
+            .await;
+        assert!(
+            answered.is_ok(),
+            "a later unacknowledged write does not hold an earlier snapshot's read"
+        );
         drop(writer);
     }
 

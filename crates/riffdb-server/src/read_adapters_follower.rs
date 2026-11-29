@@ -98,14 +98,14 @@ impl ServerAuthoritativeReadPort {
                 .map_err(map_storage_error)
         });
         let source = reads.clone();
-        let entity = driver.executor(move |request| {
+        let entity = driver.executor(move |(request, _probe): ProbedRequest<_>| {
             read_entity(
                 source.latest().map_err(map_storage_error)?.snapshot(),
                 request,
             )
         });
         let source = reads;
-        let index = driver.executor(move |request| {
+        let index = driver.executor(move |(request, _probe): ProbedRequest<_>| {
             scan_index(
                 source.latest().map_err(map_storage_error)?.snapshot(),
                 request,

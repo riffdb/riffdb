@@ -1484,6 +1484,23 @@ impl FilteredAuthoritativeScanReader for RedbSharedPorts {
 }
 
 impl RedbSharedPorts {
+    /// Reads one entity with its snapshot's application head (annex 4.9).
+    pub fn read_entity_at_snapshot_head(
+        &self,
+        target: &EntityTarget,
+    ) -> Result<(Option<StoredEntityRecordV1>, Option<CommitSequence>), StorageError> {
+        self.operational().read_entity_at_snapshot_head(target)
+    }
+
+    /// Scans one filtered index page with its snapshot's application head.
+    pub fn scan_index_filtered_at_snapshot_head(
+        &self,
+        request: FilteredAuthoritativeIndexScanRequest,
+    ) -> Result<(FilteredAuthoritativeIndexScanPage, Option<CommitSequence>), StorageError> {
+        self.operational()
+            .scan_index_filtered_at_snapshot_head(request)
+    }
+
     /// Resolves a bounded derived batch after an uncertain write without writing.
     pub fn resolve_projection_batch(
         &self,

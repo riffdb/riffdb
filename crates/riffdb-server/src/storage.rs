@@ -2563,6 +2563,24 @@ impl VectorEvidenceIndexRepository for SharedRedbOperationalPorts {
     }
 }
 
+impl SharedRedbOperationalPorts {
+    /// Reads one entity with its snapshot's application head (annex 4.9).
+    pub(crate) fn read_entity_at_snapshot_head(
+        &self,
+        target: &riffdb_storage_api::EntityTarget,
+    ) -> Result<(Option<StoredEntityRecordV1>, Option<CommitSequence>), StorageError> {
+        self.shared.read_entity_at_snapshot_head(target)
+    }
+
+    /// Scans one filtered index page with its snapshot's application head.
+    pub(crate) fn scan_index_filtered_at_snapshot_head(
+        &self,
+        request: FilteredAuthoritativeIndexScanRequest,
+    ) -> Result<(FilteredAuthoritativeIndexScanPage, Option<CommitSequence>), StorageError> {
+        self.shared.scan_index_filtered_at_snapshot_head(request)
+    }
+}
+
 impl AuthoritativePointReader for SharedRedbOperationalPorts {
     fn read_entity(
         &self,
