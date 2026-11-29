@@ -42440,7 +42440,7 @@ work_packages:
       await_millis_is_saga_input_and_never_a_wait pass with the 14 other saga worker tests.
       The shared saga corpus (fixtures/driver/conformance-app/saga-corpus-v1.json) gives
       identical classes in the Rust client, Go runtime, Python runtime and generated TypeScript
-      facade. ./scripts/check-generated passes (33 generators). ./scripts/acceptance (WP-1002 range) ran fmt, clippy, nextest over the touched and dependent crates (6187 tests, all passed), check-generated, check-sdk-runtimes and its self-test, handbook check, check-shipped-binary-features, downstream-adapter-check, file-size, panic-allowance and production-print guards, 22 of 23 steps passing; check-named-artifacts fails on adr/0384 naming scripts/build-previous-binaries, which this package does not touch. A first --wp run failed two generator tests that asserted the old saga shape (fixed in 6f3ee7cca); check-allowed-paths --wp reads allowed_paths at the merge-base and flags crates/riffdb-query-module/tests/tokenized_text_module.rs until the widening commit e6f03a400 lands first. check-adr-obligations passes (337 of 337 proven).
+      facade. ./scripts/check-generated passes (33 generators). ./scripts/acceptance (WP-1002 range) ran fmt, clippy, nextest over the touched and dependent crates (6187 tests, all passed), check-generated, check-sdk-runtimes and its self-test, handbook check, check-shipped-binary-features, downstream-adapter-check, file-size, panic-allowance and production-print guards, 22 of 23 steps passing; check-named-artifacts fails on adr/0384 naming scripts/build-previous-binaries, which this package does not touch. A first --wp run failed two generator tests that asserted the old saga shape (fixed in the template-test commit). check-adr-obligations passes (337 of 337 proven). Review fix: the Rust saga facade pins its contract version. RED: tests/service/multi_version_coexistence.rs starts CrossOrgCredit through a v1 StableApplicationClient while v2 is active, and the unpinned start ran the v2 CreditAccount (tier_code 215, expected 210); GREEN once the saga methods take the expected contract version and the generated facade passes Some(CONTRACT_VERSION). The widening commit now precedes the package commits; check-allowed-paths --wp WP-1002 --range <widening>..HEAD passes, while the default merge-base range still reports the package editing its own allowed_paths until the widening is on main. After the fix, ./scripts/acceptance --wp WP-1002 --range <widening>..HEAD passed 23 of 25 steps: nextest ran 6187 tests with one failure, zero_downtime_evolution's child readiness spawn, which passed alone on rerun; check-named-artifacts still fails only on adr/0384. ./scripts/driver-conformance --all-languages --remote and ./scripts/check-generated pass.
     decisions_taken:
     - The cancel-to-compensated and blocked_authority cells run in the revoked pass. A saga
       parked blocked_retryable keeps its pending forward step, and cancel drops a pending step
@@ -42459,3 +42459,15 @@ work_packages:
       as never offered to command-outcome recovery; RiffDbClient::start_saga sends the named
       form with __saga_op instead of __saga_start__<Name>.
     - The MCP saga tool schema is unchanged (ADR-0409 decision 8).
+    - All five StableApplicationClient saga methods take the expected contract version, so the
+      Rust facade pins get, await, cancel and resume as the other bindings do today; the
+      by-identity operations are revisited by the proposed ADR-0409 Amendment 1.
+    follow_ups:
+    - Pending ADR-0409 Amendment 1 (proposed, not implemented). The service answers get, await,
+      cancel and resume with the active bundle's contract version and the instance's start plan
+      hash. Python refuses either mismatch as ProtocolError and the TypeScript CLI transport
+      refuses a plan-hash mismatch, so once v2 is active a v1 client cannot read, cancel or
+      resume its own saga (a refused cancel or resume has already committed), and a v2 client
+      cannot read a v1-pinned instance. The amendment makes them by-identity operations answered
+      with the instance's pinned identity; its package needs the v1-to-v2 boundary test in every
+      binding.
