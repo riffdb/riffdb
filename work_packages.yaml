@@ -38642,6 +38642,11 @@ work_packages:
       K1, N2, K2 run once and witnessed, and multi-node-endurance validate on that
       directory with --repository reproduces the class, as ./scripts/check-multi-node-endurance
       checks. ./scripts/check-multi-node-endurance is in ./scripts/ci-all.
+      ./scripts/acceptance --wp WP-971 at 56274ee44 passes 21 of 24 steps (nextest 1,193 of
+      1,194); the three failures are the known missing-tsc ones outside this package
+      (zero_downtime_evolution, the handbook's TypeScript recipes, check-generated's TypeScript
+      syntax step). check-requirement-coverage, check-adr-obligations, and
+      check-acceptance-commits pass.
     decisions_taken:
       - The local gate has no control plane (ADR-0387 is unmerged), so profile A runs a
         quorum-acknowledged primary (K = 1) with four registered followers, no voters and no
@@ -38770,6 +38775,10 @@ work_packages:
         another purpose is admitted to prose; the denied list and the pattern scanner are the
         guard. WP-973's and WP-974's workload names (databases, elements, keys) must extend the
         element and key grammars and the vocabulary when their evidence is committed.
+      - riffdb-testkit-server's normal tokio dependency (added in a7809563d for the exit gate)
+        fails riffdb-commit's reviewed_tokio_owner_and_lock_graph_are_frozen, which freezes
+        the crates owning tokio. Its review and the frozen list are in crates/riffdb-commit,
+        outside this package's allowed paths, and are left to the coordinator.
 - id: WP-972
   name: Client history recorder and consistency oracle
   tier: guarantee
