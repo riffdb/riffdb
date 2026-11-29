@@ -52,6 +52,10 @@ fn main() -> std::process::ExitCode {
     let pause_after_tail = std::env::var_os("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL").is_some();
     let hold_slow_permit_once = std::env::var_os("RIFFDB_CUTOVER_HOLD_SLOW_PERMIT").is_some();
     let pause_in_snapshot = std::env::var_os("RIFFDB_CUTOVER_PAUSE_IN_SNAPSHOT").is_some();
+    let park_after_backup_publication =
+        std::env::var_os("RIFFDB_CUTOVER_PARK_AFTER_BACKUP_PUBLICATION").is_some();
+    let park_startup_reconcile =
+        std::env::var_os("RIFFDB_CUTOVER_PARK_STARTUP_RECONCILE").is_some();
 
     if let Some(dir) = barrier_dir {
         let slow_permit_taken = Arc::new(AtomicBool::new(false));
@@ -97,6 +101,28 @@ fn main() -> std::process::ExitCode {
                 }
                 Point::DeferredBackToCatchingUp => {
                     write_marker(&dir, "reached.DeferredBackToCatchingUp");
+                }
+                // Parks until the test kills the process: the backup is
+                // published and the receipt does not name it yet.
+                Point::AfterSnapshotBackupPublished => {
+                    if park_after_backup_publication {
+                        write_marker(&dir, "reached.AfterSnapshotBackupPublished");
+                        wait_for_marker(
+                            &dir,
+                            "release.AfterSnapshotBackupPublished",
+                            Duration::from_secs(120),
+                        );
+                    }
+                }
+                Point::BeforeStartupReconcile => {
+                    if park_startup_reconcile {
+                        write_marker(&dir, "reached.BeforeStartupReconcile");
+                        wait_for_marker(
+                            &dir,
+                            "release.BeforeStartupReconcile",
+                            Duration::from_secs(120),
+                        );
+                    }
                 }
                 Point::SnapshotStageCopy => {
                     if pause_in_snapshot && !snapshot_paused_once.swap(true, Ordering::AcqRel) {

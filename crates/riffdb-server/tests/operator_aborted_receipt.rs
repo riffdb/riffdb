@@ -3,6 +3,9 @@
 //! ADR-0388 decision 5: an aborted online receipt stored before
 //! `OperatorAborted` existed holds phase `Aborted` and no failure. It is never
 //! rewritten, and it reads as `OPERATOR_ABORTED` with its retained backup.
+//!
+//! The golden is frozen: it was encoded once by the encoder before this
+//! change, and this test only reads it.
 
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -26,7 +29,6 @@ use riffdb_types::{
 };
 
 const GOLDEN: &str = "online-migration-receipt-v1-operator-aborted.hex";
-const REGENERATE: &str = "RIFFDB_REGENERATE_ABORTED_ONLINE_RECEIPT_GOLDEN";
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -105,10 +107,6 @@ fn aborted_receipt() -> OnlineContractMigrationReceiptV1 {
         .expect("aborted receipt")
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
 fn unhex(text: &str) -> Vec<u8> {
     let text = text.trim();
     assert!(text.len().is_multiple_of(2), "odd hex length");
@@ -121,10 +119,6 @@ fn unhex(text: &str) -> Vec<u8> {
 // req: OAB-004
 #[test]
 fn an_aborted_online_receipt_written_before_operator_aborted_reads_as_operator_aborted() {
-    if std::env::var_os(REGENERATE).is_some() {
-        let encoded = aborted_receipt().encode_canonical().expect("encode");
-        std::fs::write(fixture_path(), format!("{}\n", hex(&encoded))).expect("write golden");
-    }
     let golden = unhex(&std::fs::read_to_string(fixture_path()).expect("golden fixture"));
 
     // The stored bytes decode, and re-encode byte for byte: the format is

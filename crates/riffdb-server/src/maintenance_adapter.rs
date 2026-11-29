@@ -647,6 +647,11 @@ impl MaintenanceController {
         shared_ports: &riffdb_storage_redb::RedbSharedPorts,
         build: &riffdb_storage_api::BackupBuildMetadataV1,
     ) -> Result<Option<riffdb_storage_api::OnlineContractMigrationReceiptV1>, StorageError> {
+        #[cfg(feature = "test-fixtures")]
+        crate::online_cutover_probe::observe(
+            crate::online_cutover_probe::OnlineCutoverTestPoint::BeforeStartupReconcile,
+            None,
+        );
         let unavailable = || StorageError::new(StorageErrorKind::Unavailable, None);
         let _receipt_guard = self
             .storage

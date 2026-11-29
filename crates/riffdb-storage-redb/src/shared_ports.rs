@@ -605,7 +605,8 @@ impl RedbSharedPorts {
             return Ok(());
         }
         let encoded = riffdb_storage_api::OnlineMigrationReplicationEventV1::Abort(
-            riffdb_storage_api::OnlineMigrationAbortV1::new(database_id, operation_id, failure),
+            riffdb_storage_api::OnlineMigrationAbortV1::new(database_id, operation_id, failure)
+                .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?,
         )
         .encode_canonical()
         .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;

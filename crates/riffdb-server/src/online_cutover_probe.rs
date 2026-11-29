@@ -19,6 +19,12 @@ pub enum OnlineCutoverTestPoint {
     /// After each bounded slice of the `Snapshotting` stage copy, on the
     /// background worker, before it checks for a stop request. No gate.
     SnapshotStageCopy,
+    /// After the `Snapshotting` worker publishes the `pre-migration-<id>`
+    /// backup and before its receipt names it. No gate.
+    AfterSnapshotBackupPublished,
+    /// Before start-up reconciles a persisted online receipt, outside the
+    /// online receipt lock. No gate.
+    BeforeStartupReconcile,
 }
 
 type Probe = dyn Fn(OnlineCutoverTestPoint, Option<&Arc<CutoverHoldGate>>) + Send + Sync;

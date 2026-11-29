@@ -189,17 +189,22 @@ pub struct OnlineMigrationAbortV1 {
 
 impl OnlineMigrationAbortV1 {
     /// Constructs an `OnlineMigrationAbortV1` payload.
-    #[must_use]
-    pub const fn new(
+    ///
+    /// An operator abort carries no class, so `OperatorAborted` is refused
+    /// (ADR-0388).
+    pub fn new(
         database_id: DatabaseId,
         operation_id: ContractMigrationOperationId,
         failure: Option<ContractMigrationReceiptFailureV1>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, StorageValueError> {
+        if failure == Some(ContractMigrationReceiptFailureV1::OperatorAborted) {
+            return Err(StorageValueError::InvalidShape);
+        }
+        Ok(Self {
             database_id,
             operation_id,
             failure,
-        }
+        })
     }
 
     /// Returns the database identity.
@@ -387,7 +392,7 @@ impl OnlineMigrationReplicationEventV1 {
                     database_id,
                     operation_id,
                     failure,
-                ))
+                )?)
             }
             _ => return Err(StorageValueError::InvalidShape),
         };

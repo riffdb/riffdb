@@ -392,8 +392,10 @@ fn migration_artifacts_and_receipt_are_immutable_restart_evidence() {
 }
 
 // `OperatorAborted` exists only in the receipt derived on read (ADR-0388
-// decision 2). Every durable encoder that can carry a failure class refuses
-// it as an invalid shape, and the bytes already stored stay as they were.
+// decision 2). The stored migration receipt encoder refuses it as an invalid
+// shape and the bytes already stored stay as they were; the online receipt and
+// the replicated abort payload refuse it when constructed, so their encoders
+// never see one.
 // req: OAB-005
 #[test]
 fn operator_aborted_is_refused_by_every_durable_failure_encoder() {
@@ -448,14 +450,12 @@ fn operator_aborted_is_refused_by_every_durable_failure_encoder() {
         accepted.operation_artifacts(),
         accepted.admission().clone(),
     );
-    let online_aborted_class = online
-        .clone()
-        .mark_failed_closed(ContractMigrationReceiptFailureV1::OperatorAborted, None)
-        .expect("the in-memory transition is shape-checked by the encoder");
     assert_eq!(
-        online_aborted_class.encode_canonical(),
+        online
+            .clone()
+            .mark_failed_closed(ContractMigrationReceiptFailureV1::OperatorAborted, None),
         Err(StorageValueError::InvalidShape),
-        "the online receipt encoder refuses OperatorAborted"
+        "an online receipt cannot hold OperatorAborted, so no encoding of one exists"
     );
     let operator_abort = online.clone().mark_aborted().expect("operator abort");
     let encoded = operator_abort
@@ -469,18 +469,17 @@ fn operator_aborted_is_refused_by_every_durable_failure_encoder() {
     );
 
     // The replicated abort payload (`OnlineMigrationAbortV1`).
-    let refused_payload = OnlineMigrationReplicationEventV1::Abort(OnlineMigrationAbortV1::new(
-        database_id(),
-        operation,
-        Some(ContractMigrationReceiptFailureV1::OperatorAborted),
-    ));
     assert_eq!(
-        refused_payload.encode_canonical(),
+        OnlineMigrationAbortV1::new(
+            database_id(),
+            operation,
+            Some(ContractMigrationReceiptFailureV1::OperatorAborted),
+        ),
         Err(StorageValueError::InvalidShape),
-        "the replicated abort payload refuses OperatorAborted"
+        "the replicated abort payload cannot carry OperatorAborted"
     );
     let operator_abort_payload = OnlineMigrationReplicationEventV1::Abort(
-        OnlineMigrationAbortV1::new(database_id(), operation, None),
+        OnlineMigrationAbortV1::new(database_id(), operation, None).expect("operator abort"),
     );
     let encoded = operator_abort_payload
         .encode_canonical()

@@ -415,6 +415,12 @@ impl RedbOnlineMigrationController {
 
     /// Aborts an online migration at operator request, releasing the V3 hold
     /// and deleting the sibling stage while leaving `v1` untouched (`MIG-024`).
+    ///
+    /// The abort keeps the `pre-migration-<operation-id>` backup. When the
+    /// operation published it but stopped before its receipt named it, the
+    /// abort validates it and names it, so the aborted receipt never omits a
+    /// backup the abort kept (ADR-0388 decision 4). A backup that fails
+    /// validation refuses the abort before anything changes.
     pub fn abort(
         maintenance: &RedbMaintenanceStorage,
         shared_ports: &RedbSharedPorts,
@@ -423,14 +429,22 @@ impl RedbOnlineMigrationController {
         let current = maintenance
             .read_online_contract_migration_receipt(operation_id)?
             .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let published = if current.backup_name().is_none() {
+            maintenance.published_online_migration_backup(operation_id)?
+        } else {
+            None
+        };
+        let aborted = match published {
+            Some((backup_name, identity)) => current
+                .clone()
+                .mark_aborted_keeping_published_backup(backup_name, identity),
+            None => current.clone().mark_aborted(),
+        }
+        .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         let _ =
             shared_ports.emit_online_migration_abort_v3(current.database_id(), operation_id, None);
         let _ = shared_ports.release_online_migration_source_hold_v3(&current.source_hold_id());
         maintenance.discard_online_contract_migration_stage(operation_id)?;
-        let aborted = current
-            .clone()
-            .mark_aborted()
-            .map_err(|_| storage_error(StorageErrorKind::InvariantViolation))?;
         maintenance.replace_online_contract_migration_receipt(&aborted, &current)?;
         Ok(aborted)
     }

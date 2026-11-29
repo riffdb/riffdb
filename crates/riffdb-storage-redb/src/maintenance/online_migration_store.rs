@@ -397,6 +397,39 @@ impl RedbMaintenanceStorage {
         Ok((name, manifest, identity, history))
     }
 
+    /// Returns the `pre-migration-<operation-id>` backup the operation
+    /// published, validated, when one exists (ADR-0388 decision 4).
+    ///
+    /// Publication is an atomic rename, so the directory is either absent or
+    /// complete. A present one must pass immutable-backup validation, which
+    /// checks every artifact against its manifest checksum, and must be this
+    /// database's; anything else is refused as corrupt rather than adopted or
+    /// deleted. Unfinished staging beside it is left for the snapshot path.
+    pub fn published_online_migration_backup(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> Result<Option<(BackupNameV1, OfflineBackupManifestIdentityV1)>, StorageError> {
+        self.verify_path_ownership()?;
+        let receipt = self
+            .read_online_contract_migration_receipt(operation_id)?
+            .ok_or_else(corrupt)?;
+        let name =
+            BackupNameV1::new(format!("pre-migration-{operation_id}")).map_err(|_| invariant())?;
+        let directory = self.named_backup_directory(&name);
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_unavailable(error)),
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => return Err(corrupt()),
+        }
+        let (_, identity) = validate_immutable_backup(&directory)?;
+        if identity.database_id() != receipt.database_id() {
+            return Err(corrupt());
+        }
+        self.verify_path_ownership()?;
+        Ok(Some((name, identity)))
+    }
+
     /// Materializes or crash-resumes the protected same-filesystem sibling
     /// `.stage` from `pre-migration-<operation-id>` using bounded `chunk_bytes`
     /// I/O pacing and invoking `on_chunk(bytes_copied, total_bytes)` after each

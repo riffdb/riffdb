@@ -855,7 +855,10 @@ impl OnlineContractMigrationReceiptV1 {
         failure: ContractMigrationReceiptFailureV1,
         finding_code: Option<&str>,
     ) -> Result<Self, StorageValueError> {
-        if self.phase.is_terminal() {
+        // An operator abort is the `Aborted` phase, never a stored class
+        // (ADR-0388).
+        if self.phase.is_terminal() || failure == ContractMigrationReceiptFailureV1::OperatorAborted
+        {
             return Err(StorageValueError::InvalidShape);
         }
         let code = match finding_code {
@@ -883,6 +886,32 @@ impl OnlineContractMigrationReceiptV1 {
         if self.phase.is_terminal() {
             return Err(StorageValueError::InvalidShape);
         }
+        self.phase = OnlineMigrationPhaseV1::Aborted;
+        Ok(self)
+    }
+
+    /// Marks the migration terminal `Aborted` by operator request and names
+    /// the `pre-migration-<operation-id>` backup the operation published
+    /// before its receipt recorded it, such as when the process stopped
+    /// between publication and the receipt write (ADR-0388 decision 4).
+    ///
+    /// The receipt must not already name a backup, and the backup must be
+    /// this operation's and this database's.
+    pub fn mark_aborted_keeping_published_backup(
+        mut self,
+        backup_name: BackupNameV1,
+        backup_manifest: OfflineBackupManifestIdentityV1,
+    ) -> Result<Self, StorageValueError> {
+        if self.phase.is_terminal()
+            || self.backup_name.is_some()
+            || self.backup_manifest.is_some()
+            || backup_manifest.database_id() != self.database_id
+            || backup_name.as_str() != format!("pre-migration-{}", self.operation_id)
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.backup_name = Some(backup_name);
+        self.backup_manifest = Some(backup_manifest);
         self.phase = OnlineMigrationPhaseV1::Aborted;
         Ok(self)
     }

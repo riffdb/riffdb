@@ -188,6 +188,11 @@ pub(crate) fn drive_online_migration_to_convergence(
                     .snapshot_online_contract_migration_backup(shared_ports, operation_id, build)?;
                 (backup_name, identity, history, cur)
             };
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::AfterSnapshotBackupPublished,
+                None,
+            );
             let after_backup = if current.backup_manifest().is_none() {
                 let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| {
                     riffdb_storage_api::StorageError::new(

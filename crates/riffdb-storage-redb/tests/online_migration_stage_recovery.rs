@@ -2770,3 +2770,102 @@ fn receipt_reader_skips_unpublished_files_and_refuses_damaged_ones() {
             .is_some()
     );
 }
+
+// An abort names a `pre-migration-<operation-id>` backup that was published
+// before the receipt recorded it (ADR-0388 decision 4), but only one it can
+// validate as this database's. A directory under that name that fails
+// validation, or that holds another database's backup, refuses the abort
+// before it changes anything: the receipt stays as it was and the directory
+// is neither adopted nor deleted.
+// req: OAB-001
+#[test]
+fn an_abort_refuses_a_corrupt_or_foreign_backup_under_the_operation_name() {
+    let root = TestRoot::new("abort-unadoptable-backup");
+    let operation = operation_id(0x41);
+    let f = fixtures();
+    let name = format!("pre-migration-{operation}");
+
+    // Another database runs the same operation and publishes its backup.
+    let sibling = root.join("sibling.redb");
+    let sibling_backups = root.join("sibling-backups");
+    initialize_and_activate_v1(&sibling, sibling_database_id());
+    {
+        let ports = open_operational_standard(&sibling, sibling_database_id());
+        commit_v1_rows(&ports, 1..=5);
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(&sibling, &sibling_backups).expect("open maintenance");
+        RedbOnlineMigrationController::accept_and_snapshot(
+            &maintenance,
+            &ports.shared_ports(),
+            &build_online_receipt(sibling_database_id(), operation),
+            &f.candidate_bytes,
+            &f.migration_bytes,
+            &build_metadata(),
+        )
+        .expect("the sibling publishes its backup");
+    }
+    assert!(sibling_backups.join(&name).is_dir());
+
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    initialize_and_activate_v1(&database, primary_database_id());
+    let ports = open_operational_standard(&database, primary_database_id());
+    let shared = ports.shared_ports();
+    let (maintenance, _) =
+        RedbMaintenanceStorage::open(&database, &backup_root).expect("open maintenance");
+    maintenance
+        .accept_online_contract_migration(
+            &build_online_receipt(primary_database_id(), operation),
+            &f.candidate_bytes,
+            &f.migration_bytes,
+        )
+        .expect("accept online migration");
+    let before = maintenance
+        .read_online_contract_migration_receipt(operation)
+        .expect("read receipt")
+        .expect("receipt");
+    assert_eq!(before.current_phase(), OnlineMigrationPhaseV1::Snapshotting);
+    assert!(before.backup_name().is_none());
+
+    let directory = backup_root.join(&name);
+    for case in ["corrupt", "foreign"] {
+        let _ = std::fs::remove_dir_all(&directory);
+        if case == "corrupt" {
+            std::fs::create_dir_all(&directory).expect("create directory");
+            std::fs::write(directory.join("database.redb"), b"not a backup").expect("write");
+        } else {
+            copy_directory(&sibling_backups.join(&name), &directory);
+        }
+        let refused = RedbOnlineMigrationController::abort(&maintenance, &shared, operation)
+            .expect_err("an unadoptable backup refuses the abort");
+        assert_eq!(refused.kind(), StorageErrorKind::CorruptData, "{case}");
+        assert_eq!(
+            maintenance
+                .read_online_contract_migration_receipt(operation)
+                .expect("read receipt"),
+            Some(before.clone()),
+            "a refused abort leaves the receipt unchanged ({case})"
+        );
+        assert!(directory.is_dir(), "the directory is kept ({case})");
+    }
+
+    // Without the directory the abort proceeds and names no backup.
+    std::fs::remove_dir_all(&directory).expect("remove directory");
+    let aborted =
+        RedbOnlineMigrationController::abort(&maintenance, &shared, operation).expect("abort");
+    assert_eq!(aborted.current_phase(), OnlineMigrationPhaseV1::Aborted);
+    assert!(aborted.backup_name().is_none() && aborted.backup_manifest().is_none());
+}
+
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("create directory copy");
+    for entry in std::fs::read_dir(from).expect("read directory") {
+        let entry = entry.expect("directory entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy file");
+        }
+    }
+}
