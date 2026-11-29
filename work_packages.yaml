@@ -39987,15 +39987,22 @@ work_packages:
   - A designation can be committed without sealed reports from a majority of every voter configuration.
   - The lease is credited from anything but a quorum-acknowledged heartbeat send time.
   closure:
-    status: complete
+    status: partial
     completed_at: '2026-11-29'
     requirements_satisfied: [CPC-004, CPC-005, CPC-006, CPC-008, CPC-020, CPC-027, CPC-028, REP-003]
     requirements_partial:
     - id: REP-006
       proven: >-
         Quorum release counts voter members acknowledging under the primary's epoch in each
-        applied configuration with K + 1 holders among its voters (1e0da2b85), the policy is
-        the replicated one, and a timeout is OutcomeUnknown.
+        applied configuration with K + 1 holders among its voters (1e0da2b85), and a timeout
+        is OutcomeUnknown. The mode and K are those of the applied DesignatePrimary policy at
+        the admitted epoch, never [server.replication], and an unknown policy is
+        OutcomeUnknown; a configured acknowledgement mode or count that disagrees with the
+        applied policy refuses start (annex 4.8) (d3f5ccdff:
+        a_release_counts_by_the_designations_policy_not_the_configuration and
+        a_configured_acknowledgement_disagreeing_with_the_replicated_policy_refuses_start).
+        Before d3f5ccdff the closure claimed the replicated policy governed release; it was
+        the configured one.
       open: The voter-removal barrier counting both configurations (WP-984).
       owner: WP-984
     - id: REP-005
@@ -40037,17 +40044,20 @@ work_packages:
       acknowledged by no one, a Fork promotion rebinding the plane's frontier source and
       stepper, reports and acknowledgements on the durable frontier while publication
       trails, and a designee completed by restart recovery restarting as the primary); the
-      model crates/riffdb-sim/tests/control_plane_schedule.rs (2,000 seeds per profile,
-      failover, reconfiguration, beyond, lease race and growth, 0 failures under Correct,
-      every negative control caught by exactly its assertion), control_plane_model.rs
+      model crates/riffdb-sim/tests/control_plane_schedule.rs (SEEDS = 300 seeds per
+      profile plus the pinned seeds, failover, reconfiguration, beyond, lease race and
+      growth, 0 failures under Correct; every negative control caught by exactly its
+      assertion within a 2,000-seed budget; after the review fixes a heavy run with
+      RIFFDB_CONTROL_PLANE_MODEL_SEEDS=100, 30,000 seeds per profile, 0 failures), control_plane_model.rs
       (Shuttle) and control_plane_report_lock.rs; storage vote_fence.rs, epoch_step.rs,
       replication_epoch_step.rs.       Acceptance (./scripts/acceptance --wp WP-983 --base a69c81232 at 972af50fd): 15 of 18
       steps pass; nextest 7427 of 7429 pass, the two failures zero_downtime_evolution
       (needs tsc) and riffdb-commit architecture reviewed_tokio_owner_and_lock_graph_are_frozen
       (riffdb-testkit-server became a Tokio owner in main's WP-971 commits, which this range
       does not touch); check-generated and handbook check fail only at their TypeScript and
-      Node steps (no node_modules). None is this package's.
+      Node steps (no node_modules). None is this package's. Review-fix acceptance (./scripts/acceptance --wp WP-983 --base 923b5ef4e, the rebased a69c81232, over the review commits 0a959bff0..HEAD): 16 of 20 steps pass; nextest 7440 of 7442, the two failures zero_downtime_evolution (needs tsc) and riffdb-auth architecture reviewed_dependency_owners_and_lock_entries_are_frozen (base64 gained riffdb-testkit-server as an owner in main's WP-971 commits; no Cargo manifest is touched here); check-generated and handbook check fail only at their Node and TypeScript steps; check-container-startup is the known failure. The replication_control_plane suite: 24 tests; 23 passed in one full run and the cut-back second-check test passes alone.
     red_green:
+    - "Review fixes (2026-11-29), each RED on the unpatched tree and GREEN after: a_release_counts_by_the_designations_policy_not_the_configuration and a_configured_acknowledgement_disagreeing_with_the_replicated_policy_refuses_start (configured local under quorum:1:auto and configured K = 1 under K = 2 both released or started; d3f5ccdff); a_release_is_refused_once_the_admission_epoch_moved_on (kills mutation M4; 0a959bff0); the model seeds reconfiguration 0x254c938dcf947096, growth 0xe836ccd08d336239 and reconfiguration 0xe47f8cb6f0d21655 (3fea4b33e); a_follower_refuses_a_promotion_or_restore_anchor_inside_a_frame and archive_refuses_a_promotion_or_restore_anchor_inside_a_frame (both applied or accepted the anchor); a_root_rewritten_to_claim_a_higher_epoch_is_refused_at_open (the forged root opened); a_control_plane_governs_only_its_database_and_a_member_never_starts_without_it and a_designee_whose_second_check_fails_stays_an_attached_follower (see their commits)."
     - "a_member_refuses_a_frame_delivered_after_its_vote_and_acknowledges_none: RED with the receiver's frame-epoch check disabled (node 2 applied a frame of epoch 2 received after its vote at 4); GREEN at 972af50fd (frame-refused at the held epoch, nothing applied, the primary's second follower acknowledgement below the write)."
     - "a_fork_designees_promotion_rebinds_the_plane_to_its_primary_graph: RED with a role change not rebinding the graph cell (the designee never reported the new graph's frontier); GREEN at 972af50fd."
     - "a_followers_report_and_acknowledgement_use_its_durable_frontier_while_publication_trails: RED with the follower graph reporting its published history (report at 57 below the kept-back durable frame 61); GREEN at 972af50fd."
@@ -40058,6 +40068,12 @@ work_packages:
     - "no_lineage_test_reorders_reports, a_report_beyond_the_anchor_at_its_epoch_outranks_a_lagging_prefix, the_lineage_precedence_schedule_designates_the_holder_of_the_released_commit: RED on the lineage-precedence ranking; GREEN (8e732c361)."
     - "The earlier RED/GREEN pairs are recorded in each commit message of the range (the blip, stall, quorum read, U10, exact-lineage and designee kill fixes)."
     decisions_taken:
+    - "Review decisions (2026-11-29). Release mode and K come from the applied designation's policy at the admitted epoch; an unset commit_acknowledgement claims nothing; auto_failover is not compared at start because its setting is refused until WP-984 (d3f5ccdff). A Fork designee's writes under the fixtures' quorum:1 policy are admitted and OutcomeUnknown, because no survivor re-attaches before WP-984; the failover tests assert that and read the durable result from the stopped store and the receipt's RPO 0."
+    - "Model (3fea4b33e): a policy change is refused while a membership change is in flight, and start_membership checks the newest policy in the log; WP-984's `cluster policy` MUST enforce the same rule in production. The barrier target covers every release on the leader's history, an activated cutover included; WP-984's production barrier MUST wait for the highest released position, not only data acknowledgements."
+    - "Vote fence (finding 9): the drain of journaled commands stays exempt, as ADR-0387 decision 6(a) lets already durable frames drain after a vote moves: each was admitted against the vote before it reached the journal and is released only after a release check at its admitted epoch. The doc comment no longer claims the drain moves no durable frontier; it moves the history head reports read."
+    - "Startup refusals (ADR-0387 decision 11): a control plane governing anything but exactly the one database it names refuses start as RDB-CONFIG-0001 control_plane_database before any control store is created; a database with a control store beside it started with no control plane refuses start as control_store_without_control_plane. get_contextual_subscription_status is control-admitted and released like get_event_stream_consumer_status. fence_replication_primary's comment says it is exempt from admission and the lease but not from the vote fence."
+    - "Stale role file: the role state names its exact store and incarnation and is refused for any other (RoleStateOfAnotherStore, RoleStateWithoutStore; a_restored_designation_promoted_store_follows_the_role_state_rules); a promotion needs the applied designation of this node and a receipt inventory with no non-terminal attempt, so a stale file cannot make a second promotion."
+    - "Deposed-primary fencing is shown on real daemons for a killed and restarted primary (two_of_three_voters_designate_a_new_primary_after_the_primary_dies: refused at admission, nothing committed); a live deposed primary is fenced by lease expiry and the vote cell (a_release_after_lease_expiry_is_outcome_unknown and the release gate tests), not by a live partition test, which is WP-985's."
     - "Coordinator ruling (2026-11-29): the joint-configuration release is proven at the server boundary and in the model, because riffdbd has no member add or remove before WP-984 and the fixture forms its three voters through the formation phases only: lifecycle_service.rs a_configuration_without_the_primary_needs_k_plus_one_acknowledging_voters (RED with K in every configuration, GREEN with K + 1 where the primary is not a voter) and the schedule model (growth 0xb087ac66c9ccaf5f, failover 0xda88bb5a1ce6d937). WP-984's barrier tests repeat it on daemons."
     - "Test-fixture hooks for the real-daemon fences (control_plane_host.rs fixture, replication_follower_receiver.rs, all cfg(feature = \"test-fixtures\")): RIFFDB_TEST_STREAM_HOLD holds a received frame before its vote check and durable append (stream-held, stream-released); RIFFDB_TEST_CONTROL_CUT fails every control RPC a node sends and refuses every one it receives (control-cut), so a primary cut off this way cannot remain a Raft follower that ties the designee; RIFFDB_TEST_PUBLICATION_HOLD keeps back a follower's read publication without blocking its receiver, so frames keep arriving and being acknowledged (publication-held); the drive loop reports each epoch the vote cell publishes (voted) and the receiver each refused late frame (frame-refused). The publication hold is on the follower, whose durable received frontier reports and acknowledgements must use; a primary's release already waits for durability and its report reads its durable head (process_graph.rs)."
     - "Pacing state and the source validation walk are source-wide, not per follower (store_changelog_source_control.rs acknowledgement_is_foreground, online_validation): while initial validation is incomplete every follower's acknowledgement is paced; a resting paced turn frees the acknowledgement slot and keeps the walk, so another follower waits at most one page or writer turn (ADR-0296 Amendment 1)."
@@ -40081,6 +40097,9 @@ work_packages:
     - "Coordinator-approved fixtures under delegated authority, all for human fixture review: 4c9e86b8f (formerly ba257ec38, designation fence oneof, revision-2 vector, version-3 receipt), e7fde60e2 (formerly f380160a8, the operator remedy detail), 81188fc89 (formerly b4562d69a, the minimum-resume epoch in history-bearing vectors), 569d8bef6 (formerly 9671379a2, the native_source_fresh.rs recipe digest) and b1c66914d (faa0c314b before the rebase onto 68958d9bf, formerly 341d0eaf3, descriptor sets, schema hashes and the durable-format manifest after the rebase, pending review)."
     - "Coordinator-approved plan scope edits under delegated authority: the 2026-11-27 objective edit (CPC-007, re-attachment and the first released write to WP-984; profile A and PERF-008 with CPC-014 to WP-975), a69c81232 (the four test-support files), de9cb5999 (a_stale_lineage_voter_is_never_designated_over_quorum_acknowledged_commits to WP-984, because a voter stale behind a Fork needs re-attachment first) and 036ce72c4 (2026-11-29) moving the real-daemon demotion at a designated epoch more than one above to WP-984 (a deposed primary returns through re-attachment or truncation, decision 10)."
     hazards:
+    - "OPEN (review finding 6, why the closure is partial): the startup retry of an operator promotion (daemon_promotion_retry.rs preparation) drains before ADR-0405 decision 9's control-plane refusal. The retry is reachable only for an attempt audited before the control plane was configured. The fix is a two-line move of operator_promotion_admitted ahead of phase(Draining), with ControlPlaneOwnsPromotion as the completion. It lacks its RED real-daemon test, which needs the promotion_retry scenario under the control-plane fixture. The package closes when it lands."
+    - "OPEN (review finding 3, second half): after a designee's second check fails and its follower graph is restored (proven), no later designation promoted within 12 minutes in the real-daemon run once the check was allowed to pass (failover.rs await_designee: no survivor was designated). The test asserts only what holds: the failed designee keeps running, reports its frontier again from the restarted follower graph on the old incarnation, and its store holds no promotion. Why the plane does not re-designate after the given-up term is not yet diagnosed; the package closes when a later designation is proven."
+    - "a_designee_whose_second_check_fails_stays_an_attached_follower injects the second-check failure through a test-fixtures hook (RIFFDB_TEST_SECOND_CHECK_FAIL) in place of a vote that really moves during the drain; a schedule that moves the vote mid-drain on real daemons is WP-985's partition work."
     - "WP-984: an operator lossless switchover is refused after an epoch step; WP-984's switchover by transfer must accept a stepped source."
     - "Offline maintenance run by another process (the riffdb CLI against a stopped member) has no vote source installed, so the decision 7 fence does not cover it; the join-marker rules of annex 4.5 (WP-984) should refuse it on a member."
     - "A registry-completion checkpoint at startup (validated_prefix write_completed_registry_checkpoint) is fatal if refused by the fence; it runs only when a record-registry migration completes, which before 1.0 is never on a member."
