@@ -135,6 +135,8 @@ enum Variant {
     NoBarrier,
     /// A membership change checks only the latest policy's K.
     MembershipIgnoresEpochK,
+    /// A policy change is accepted while a membership change is in flight.
+    PolicyDuringMembership,
     /// The primary releases by the latest policy, not its designation's.
     ReleasesByLatestPolicy,
     /// A rejoining node truncates to its own latest boundary.
@@ -450,6 +452,17 @@ fn apply(log: &[LogEntry], commit: usize) -> Applied {
         chain,
         policy: policy.expect("ClusterInit is applied"),
     }
+}
+
+/// The newest policy in `log`, committed or not.
+fn latest_policy(log: &[LogEntry]) -> Policy {
+    log.iter()
+        .rev()
+        .find_map(|entry| match &entry.entry {
+            Entry::Init(_, policy) | Entry::Policy(policy) => Some(*policy),
+            _ => None,
+        })
+        .expect("the log starts with ClusterInit")
 }
 
 fn link_of(chain: &[Designation], epoch: u64) -> Option<&Designation> {
@@ -3063,6 +3076,18 @@ impl World {
         if membership.configs.len() > 1 {
             return;
         }
+        // Decision 8 bounds the latest policy's K for every configuration a
+        // membership change creates, so a policy change is refused while one
+        // is in flight, as ADR-0380 decision 13 refuses configuration appends
+        // during a proposal (WP-984's `cluster policy` enforces the same).
+        if self.variant != Variant::PolicyDuringMembership
+            && self.nodes[id]
+                .leader
+                .as_ref()
+                .is_some_and(|leader| leader.op.is_some())
+        {
+            return;
+        }
         let voters = membership.configs[0].len();
         let quorum = !self.profile.local_policies || self.rng.chance(2, 3);
         let low = voters.div_ceil(2).saturating_sub(1).max(1);
@@ -3143,9 +3168,11 @@ impl World {
             OpKind::Finish => None,
         };
         // Decision 8: every configuration created keeps the current epoch's
-        // K and the latest policy's K in range.
+        // K and the latest policy's K in range. The latest policy is the
+        // newest in the log, appended or applied: one appended and not yet
+        // committed governs the next designation all the same.
         let epoch_k = node.latest().policy.k;
-        let latest_k = node.applied.policy.k;
+        let latest_k = latest_policy(&node.log).k;
         if !k_in_range(epoch_k, new.len()) && k_in_range(latest_k, new.len()) {
             self.reached.epoch_k_decides = true;
         }
@@ -3177,7 +3204,8 @@ impl World {
     /// Annex 4.4: before a configuration excluding a current voter, fix the
     /// target T and wait until K voters of the new configuration alone
     /// reach it. T covers the anchor of the current designation too, since
-    /// a predecessor may have quorum-acknowledged anything up to it.
+    /// a predecessor may have quorum-acknowledged anything up to it, and
+    /// every release on this history, an activated cutover included.
     fn barrier_or_joint(&self, id: Id, old: &BTreeSet<Id>, new: &BTreeSet<Id>) -> OpStep {
         if self.variant == Variant::NoBarrier || old.is_subset(new) {
             return OpStep::Joint(None);
@@ -3190,7 +3218,19 @@ impl World {
             .rev()
             .find(|seq| self.quorum_acknowledged(id, *seq, &configs, k))
             .unwrap_or(0);
-        let target = acknowledged.max(node.latest().anchor.seq);
+        // Every release counts, a cutover activated by the prepared
+        // marker's holders among them: its frame is acknowledged as data
+        // only after it activates, so the data acknowledgements alone can
+        // leave it held by a voter the change drops.
+        let history = self.history(node.tail().hash);
+        let released = self
+            .released
+            .keys()
+            .filter(|(_, hash)| history.contains(hash))
+            .map(|(seq, _)| *seq)
+            .max()
+            .unwrap_or(0);
+        let target = acknowledged.max(node.latest().anchor.seq).max(released);
         OpStep::Barrier {
             target,
             waited: false,
@@ -3476,10 +3516,14 @@ fn assert_caught_after(variant: Variant, profile: Profile, pinned: &[u64], expec
 const SEEDS: u64 = 300;
 
 /// The schedules ADR-0408 restated the rules for, pinned in the exploration
-/// bases: the lineage-precedence loss (failover), a second failover loss, and
-/// a growth schedule.
+/// bases: the lineage-precedence loss (failover), a second failover loss, a
+/// growth schedule, the two WP-983 review schedules in which a policy change
+/// during a membership change released below decision 8's K, and the
+/// reconfiguration schedule whose barrier left an activated cutover held
+/// only by the dropped voter.
 const FAILOVER_PINNED: [u64; 2] = [0x3db8_44f0_3cfd_1b76, 0xda88_bb5a_1ce6_d937];
-const GROWTH_PINNED: [u64; 1] = [0xb087_ac66_c9cc_af5f];
+const RECONFIGURATION_PINNED: [u64; 2] = [0x254c_938d_cf94_7096, 0xe47f_8cb6_f0d2_1655];
+const GROWTH_PINNED: [u64; 2] = [0xb087_ac66_c9cc_af5f, 0xe836_ccd0_8d33_6239];
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload
@@ -3545,7 +3589,7 @@ fn failover_schedules_keep_one_writer_and_every_released_commit() {
 
 #[test]
 fn reconfiguration_schedules_keep_every_released_commit() {
-    let (total, runs) = explore(RECONFIGURATION, 0x0387_0002, &[], SEEDS);
+    let (total, runs) = explore(RECONFIGURATION, 0x0387_0002, &RECONFIGURATION_PINNED, SEEDS);
     let report = [
         ("membership changed", count(&runs, |r| r.membership_changed)),
         ("barrier waited", count(&runs, |r| r.barrier_waited)),
@@ -3802,6 +3846,16 @@ fn a_membership_change_ignoring_the_epochs_k_is_caught() {
 }
 
 #[test]
+fn a_policy_change_during_a_membership_change_is_caught() {
+    assert_caught_after(
+        Variant::PolicyDuringMembership,
+        RECONFIGURATION,
+        &RECONFIGURATION_PINNED,
+        "acknowledgements that a majority of",
+    );
+}
+
+#[test]
 fn a_release_by_the_latest_policy_is_caught() {
     assert_caught_by(
         Variant::ReleasesByLatestPolicy,
@@ -3862,6 +3916,7 @@ fn replay_one_seed_with_its_trace() {
         Variant::IgnoresPreparedRank,
         Variant::NoBarrier,
         Variant::MembershipIgnoresEpochK,
+        Variant::PolicyDuringMembership,
         Variant::ReleasesByLatestPolicy,
         Variant::TruncatesToBoundary,
         Variant::RaisedFromHeader,
