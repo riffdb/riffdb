@@ -1250,6 +1250,9 @@ async fn a_primary_killed_between_designation_and_step_steps_once_on_restart() {
     std::fs::remove_file(&transfer).unwrap();
     voters.start(1, &seed);
     expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
+    // The restarted seed leads again: its driver reads the membership it
+    // formed instead of forming again from a single voter.
+    expect_line(voters.node(1), &format!("{OBSERVED}\tformed\t3"), deadline);
     let after = released_on(&voters, 1, 0x7b, deadline).await;
     assert!(!after.replayed, "a new write after the restart");
     assert!(after.commit_sequence > before.commit_sequence);

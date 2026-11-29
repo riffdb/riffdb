@@ -1396,6 +1396,21 @@ pub(crate) mod fixture {
             .collect::<BTreeSet<_>>();
         let members = driver.members.iter().cloned().collect::<BTreeMap<_, _>>();
         let me = BTreeSet::from([plane.node_id()]);
+        // A restarted seed leading again resumes from the membership it
+        // already holds: a joint configuration needs only its final entry,
+        // and a formed one nothing; it never shrinks back to itself.
+        let Ok(view) = plane.membership() else {
+            return false;
+        };
+        let start = if view.is_joint() {
+            2
+        } else if view.voters() == ids {
+            return true;
+        } else if view.voters() == me {
+            0
+        } else {
+            return false;
+        };
         for (phase, configurations) in [
             vec![me.clone()],
             vec![me.clone(), ids.clone()],
@@ -1403,6 +1418,7 @@ pub(crate) mod fixture {
         ]
         .into_iter()
         .enumerate()
+        .skip(start)
         {
             // Learners are promoted only once they hold the leader's log, as
             // etcd's promote requires: a joint configuration naming voters
