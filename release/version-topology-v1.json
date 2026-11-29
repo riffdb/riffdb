@@ -936,7 +936,7 @@
       ],
       "last_change": {
         "classification": "additive_same_identity",
-        "decision": "ADR-0403 A1/WP-983 adds minimum_resume_epoch (field 8) in place before any catalog V3 release: the record bound rises from 281 to 292 bytes and the history-bearing vectors are regenerated once with no version bump. It is a pre-release break, not an additive one: a root without the field decodes 0 and is refused, and earlier main-built stores are refused by the exact-registry check (ADR-0399), so no epoch or release pair changes."
+        "decision": "ADR-0403 A1/WP-983 adds minimum_resume_epoch (field 8) in place before any catalog V3 release: the record bound rises from 281 to 292 bytes and the history-bearing vectors are regenerated once with no version bump. It is an in-place field added before any catalog V3 release under ADR-0403 A1; a root without it decodes 0 and is refused, and stores written without it are refused by the exact-registry check (ADR-0399), so the identity is unchanged and no epoch or release pair changes."
       }
     },
     {
