@@ -799,7 +799,13 @@ fn fenced_primary_evidence() -> PrimaryFenceSourceEvidenceV1 {
     PrimaryFenceSourceEvidenceV1::new(
         fence,
         fence_point(8, 3, 4),
-        ChangelogHistoryStateV3::new(lineage, anchor, fence_point(10, 11, 6), anchor).unwrap(),
+        ChangelogHistoryStateV3::new_unstepped_for_test(
+            lineage,
+            anchor,
+            fence_point(10, 11, 6),
+            anchor,
+        )
+        .unwrap(),
     )
     .unwrap()
 }
