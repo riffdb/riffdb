@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# req: END-005, END-007
+# The WP-971 local exit gate: from the committed local topology, a
+# five-node quorum cluster (profile A) and a two-node pair (profile B) start
+# from the candidate's release image in workstation containers, survive a
+# relayed partition and a kill under a trivial recorded workload, and
+# produce a receipt the validator classifies `shake_down`. No cloud
+# resource is created.
+#
+# Needs podman and release binaries (`cargo build --release --locked -p
+# riffdb-server -p riffdb-cli -p riffdb-driverd`); `--binaries <dir>`
+# overrides `target/release`. `--evidence <dir>` copies the receipt and
+# verdict there. The attempt's work directory is removed on exit unless
+# `--keep <dir>` names it.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+binaries="${CARGO_TARGET_DIR:-$root/target}/release"
+evidence=""
+keep=""
+while (($# > 0)); do
+  case "$1" in
+    --binaries) binaries="$2"; shift 2 ;;
+    --evidence) evidence="$2"; shift 2 ;;
+    --keep) keep="$2"; shift 2 ;;
+    *) echo "usage: $0 [--binaries <dir>] [--evidence <dir>] [--keep <dir>]" >&2; exit 2 ;;
+  esac
+done
+
+command -v podman >/dev/null || { echo "check-multi-node-endurance-local: podman is required" >&2; exit 1; }
+for name in riffdb riffdbd riffdb-driverd; do
+  [[ -x "$binaries/$name" ]] || { echo "check-multi-node-endurance-local: $binaries/$name is missing" >&2; exit 1; }
+done
+
+if [[ -n "$keep" ]]; then
+  [[ ! -e "$keep" ]] || { echo "check-multi-node-endurance-local: $keep exists" >&2; exit 1; }
+  work="$keep"
+else
+  work="$(mktemp -d)/gate"
+  trap 'rm -rf "$(dirname "$work")"' EXIT
+fi
+
+dirty=()
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  dirty=(--dirty)
+fi
+
+cargo build --quiet --locked -p riffdb-testkit-server --bin multi-node-endurance
+"${CARGO_TARGET_DIR:-$root/target}/debug/multi-node-endurance" exit-gate \
+  --repository "$root" \
+  --binaries "$binaries" \
+  --fixtures "$root/fixtures/endurance" \
+  --work "$work" \
+  --revision "$(git rev-parse HEAD)" \
+  --cargo-lock "$root/Cargo.lock" \
+  "${dirty[@]}" | tee "$work.verdict.txt"
+
+grep -q '^classification: "shake_down"$' "$work.verdict.txt" || {
+  echo "check-multi-node-endurance-local: the receipt is not classified shake_down" >&2
+  exit 1
+}
+if [[ -n "$evidence" ]]; then
+  mkdir -p "$evidence"
+  cp "$work/attempt/receipt.json" "$work/attempt/verdict.json" "$evidence/"
+fi
+rm -f "$work.verdict.txt"

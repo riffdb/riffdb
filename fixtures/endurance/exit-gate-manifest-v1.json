@@ -1,0 +1,74 @@
+{
+  "schema": "riffdb.multi-node-endurance-manifest/v1",
+  "kind": "shake_down",
+  "release_candidate": {
+    "version": "0.0.0",
+    "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "binaries": {
+      "riffdb": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "topology": {
+    "kind": "local",
+    "shape_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "profiles": [
+    {
+      "profile": "a",
+      "primary": "a1",
+      "voters": [],
+      "followers": [
+        "a2",
+        "a3",
+        "a4",
+        "a5"
+      ],
+      "commit_profile": "standard",
+      "commit_acknowledgement": "quorum",
+      "quorum_ack_followers": 1,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 1
+    },
+    {
+      "profile": "b",
+      "primary": "b1",
+      "voters": [],
+      "followers": [
+        "b2"
+      ],
+      "commit_profile": "hardened",
+      "commit_acknowledgement": "local",
+      "quorum_ack_followers": 0,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 1
+    }
+  ],
+  "databases": [
+    {
+      "database": "gate_a",
+      "profile": "a"
+    },
+    {
+      "database": "gate_b",
+      "profile": "b"
+    }
+  ],
+  "history_phase": null,
+  "phases": [
+    {
+      "phase": "profile_a",
+      "machines": 5,
+      "minutes": 30
+    },
+    {
+      "phase": "profile_b",
+      "machines": 3,
+      "minutes": 30
+    }
+  ],
+  "ceiling_machine_minutes": 240,
+  "catalog_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "checker": "riffdb-history-oracle/v2"
+}

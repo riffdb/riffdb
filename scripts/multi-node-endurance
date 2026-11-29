@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The multi-node endurance orchestrator and validator (ADR-0386, ADR-0385
+# decisions 2 to 5, 10, 17, and 18). Every argument goes to the
+# `multi-node-endurance` binary; `--help` lists its commands.
+#
+#   ./scripts/multi-node-endurance self-test --work <dir>
+#   ./scripts/multi-node-endurance validate --attempt <dir> --ledger <file> --work-packages work_packages.yaml
+#   ./scripts/multi-node-endurance plan --topology <cloud.json> --schedule <schedule.json>
+#
+# `plan` is a dry run and creates nothing. The cloud topology file is
+# operator-local (`multi-node-topology-cloud*.json` is ignored) and is never
+# committed.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+cargo run --quiet --locked -p riffdb-testkit-server --bin multi-node-endurance -- "$@"

@@ -1,0 +1,1881 @@
+//! The local exit gate: from one topology description, a five-node quorum
+//! cluster and a two-node pair start from the candidate's release image in
+//! workstation containers, survive a relayed partition and a kill under a
+//! trivial recorded workload, and produce a receipt the validator classifies
+//! (`shake_down`).
+//!
+//! Every slot is a release container; every peer and client connection goes
+//! through its link's relay. Setup uses only public paths: the loopback
+//! operator bootstrap of the release CLI, then capabilities, the contract,
+//! its query module, and follower registrations through the Rust client.
+//! The primary starts under local acknowledgement for setup (a quorum
+//! primary would hold its own setup writes for followers that do not exist
+//! yet) and restarts under its profile's policy before its followers start.
+//!
+//! The workload is one sequential recorded worker per profile: appends to
+//! three per-key logs on the primary, linearizable reads at the primary,
+//! and causal reads at the followers. Scheduled actions run at their
+//! offsets while the workload fills the time between them, and each
+//! action's witness is a product observation: a severed follower's applied
+//! frontier stalls below the head, a healed or restarted follower serves a
+//! causal read at the head, a killed daemon's exit is observed. The final
+//! checkpoint pages every log from every node at one token.
+
+use super::action::{ActionResult, Outcome, SkipReason, Witness};
+use super::attempt::{Attempt, now_ms};
+use super::budget::Phase;
+use super::catalog::Catalog;
+use super::container::{Container, ContainerSpec, Runtime, directory_bytes, resident_bytes};
+use super::fault::{LocalMechanism, local_mechanism};
+use super::manifest::{Acknowledgement, Candidate, CommitProfile, Manifest, ProfilePolicy};
+use super::observation::{OBSERVATION_SCHEMA, Observation};
+use super::receipt::{Role, Source, StopReason};
+use super::relay::Relays;
+use super::schedule::{Schedule, ScheduledAction};
+use super::topology::{LinkPurpose, ProfileId, Topology, TopologyKind};
+use super::validate::Verdict;
+use super::{ACTION_RESULT_SCHEMA, Loaded, canonical_bytes, load, sha256_hex};
+use crate::history::classify;
+use crate::history::record::{
+    Checkpoint, CheckpointNode, DatabaseProfile, Fault, FaultClass, Language, LogChunk, Profile,
+    Read, ReadPolicy, Record, Recovered, ResultClass, TailEntry, Write,
+};
+use crate::history::recorder::{Recorder, hex, monotonic_ns};
+use riffdb_client_rust::{
+    ApplicationContract, ApplicationUuid, ApplicationValue, AttemptBudget, BearerCredential,
+    CallMetadata, ClientError, NamedQuery, NamedQueryResult, QueryOptions, RiffDbClient,
+    StableApplicationClient, app_v1, generate_capability_id, generate_request_id, v1,
+};
+use riffdb_config::{
+    CanonicalHttpsEndpoint, ProtectedFilePath, TlsClientConfig, TlsServerIdentity,
+};
+use riffdb_errors::ApplicationErrorCode;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read as _};
+use std::net::{SocketAddr, TcpListener};
+use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const AUDIENCE: &str = "riffdb-endurance-gate";
+const ENVIRONMENT: &str = "endurance-gate";
+const LINEAGE: &str = "HistoryAppend";
+const CONTRACT: &str = "contract HistoryAppend version 1 {
+  entity AppendLog {
+    key (organization_id: uuid, log_id: uuid)
+    field length: u64
+  }
+
+  entity AppendElement {
+    key (organization_id: uuid, log_id: uuid, element_id: uuid)
+    field position: u64
+    index by_position (organization_id, log_id, position)
+  }
+
+  aggregate Logs {
+    root AppendLog
+    child AppendElement
+    partition_by organization_id
+    conflict_key (organization_id, log_id)
+  }
+
+  command Append {
+    input idempotency_key: string<128>
+    input organization_id: uuid
+    input log_id: uuid
+    input element_id: uuid
+    idempotency_key idempotency_key
+
+    init_or_mutate AppendLog(organization_id, log_id) as log initialize {
+      length: 0,
+    }
+    create AppendElement(organization_id, log_id, element_id) as element else ElementExists {
+      element_id: element_id
+    }
+    set element.position = log.length + 1
+    set log.length = log.length + 1
+
+    return Appended { length: log.length }
+  }
+}
+";
+const READ_LOG: &str = "query ReadLog(
+    $organization_id: AppendLog.organization_id,
+    $log_id: AppendLog.log_id,
+) {
+    one log from AppendLog
+        where organization_id == $organization_id && log_id == $log_id
+        else Empty
+
+    many tail from AppendElement
+        where organization_id == $organization_id && log_id == $log_id
+        order by position desc
+        take 256
+
+    return Found {
+        log: log { length }
+        tail: tail { element_id position }
+    }
+    outcomes Found | Empty
+}
+";
+const READ_PAGE: &str = "query ReadPage(
+    $organization_id: AppendElement.organization_id,
+    $log_id: AppendElement.log_id,
+    $after: Cursor?,
+) {
+    many elements from AppendElement
+        where organization_id == $organization_id && log_id == $log_id
+        order by position asc
+        take 256 after $after
+
+    return Found { elements: elements { element_id position } }
+    outcomes Found
+}
+";
+const ORGANIZATION: u8 = 0x51;
+const KEYS: u8 = 3;
+const WINDOW: u16 = 256;
+/// The most workload operations one profile runs.
+const MAX_OPERATIONS: u64 = 100_000;
+/// The most pages one checkpoint reads per log.
+const MAX_PAGES: usize = 4096;
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most causal reads one catch-up witness makes.
+const CATCH_UP_ATTEMPTS: u32 = 6;
+/// The time the deadline rule allows for deleting one workstation machine.
+const DELETION_MS: u64 = 60_000;
+
+fn other(detail: impl Into<String>) -> io::Error {
+    io::Error::other(detail.into())
+}
+
+fn client_error(what: &str, error: &ClientError) -> io::Error {
+    other(format!("{what}: {}", error_code(error)))
+}
+
+fn request_id() -> io::Result<Vec<u8>> {
+    Ok(generate_request_id()
+        .map_err(|_| other("request identifier"))?
+        .as_bytes()
+        .to_vec())
+}
+
+/// The typed code of a client failure (SPEC 7.6), as the history records it.
+fn error_code(error: &ClientError) -> &'static str {
+    match error {
+        ClientError::Application(error) => error.code().as_str(),
+        ClientError::Public(error) => error
+            .application_code_hint()
+            .unwrap_or_else(|| ApplicationErrorCode::from_public_kind(error.kind()))
+            .as_str(),
+        ClientError::Tls(_) | ClientError::IdentifierGeneration(_) => classify::NOT_SUBMITTED,
+        ClientError::ConnectionFailure
+        | ClientError::DetailsFree(_)
+        | ClientError::Protocol(_)
+        | ClientError::OutcomeUnknown(_) => ApplicationErrorCode::OutcomeUnknown.as_str(),
+    }
+}
+
+fn uuid_text(bytes: &[u8]) -> String {
+    let h = hex(bytes);
+    if h.len() != 32 {
+        return h;
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+fn protected(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+fn random_hex32() -> io::Result<String> {
+    let mut bytes = [0_u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex(&bytes))
+}
+
+fn free_port() -> io::Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// What the gate needs from its caller.
+#[derive(Clone, Debug)]
+pub struct GateConfig {
+    /// The repository root (for the Dockerfile and copy helper).
+    pub repository: PathBuf,
+    /// The directory holding the release `riffdb`, `riffdbd`, and
+    /// `riffdb-driverd`.
+    pub binaries: PathBuf,
+    /// The directory of the gate's fixture documents.
+    pub fixtures: PathBuf,
+    /// An empty working directory.
+    pub work: PathBuf,
+    /// The source tree the candidate was built from.
+    pub source: Source,
+}
+
+/// The candidate's binding: each binary's digest, and the artifact digest
+/// over them in name order.
+///
+/// # Errors
+///
+/// Fails if a binary cannot be read or its version not reported.
+pub fn candidate(binaries: &Path) -> io::Result<Candidate> {
+    let mut digests = BTreeMap::new();
+    for name in super::container::BINARIES {
+        let bytes = fs::read(binaries.join(name))?;
+        digests.insert(name.to_owned(), sha256_hex(&bytes));
+    }
+    let mut artifact = String::new();
+    for (name, digest) in &digests {
+        artifact.push_str(&format!("{digest}  {name}\n"));
+    }
+    let output = Command::new(binaries.join("riffdb"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = text
+        .split_whitespace()
+        .nth(1)
+        .filter(|v| {
+            v.len() <= 32
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        })
+        .ok_or_else(|| other("the candidate does not report its version"))?
+        .to_owned();
+    Ok(Candidate {
+        version,
+        artifact_sha256: sha256_hex(artifact.as_bytes()),
+        binaries: digests,
+    })
+}
+
+/// The frozen documents of a gate run, bound to the candidate.
+pub struct Documents {
+    /// The local topology.
+    pub topology: Topology,
+    /// The manifest, bound to the candidate and catalog.
+    pub manifest: Manifest,
+    /// The catalog.
+    pub catalog: Catalog,
+    /// The schedule, bound to the manifest and catalog.
+    pub schedule: Schedule,
+}
+
+/// Loads the gate's fixture documents and binds them to `candidate`.
+///
+/// # Errors
+///
+/// Fails if a fixture is unreadable or the topology is not local.
+pub fn documents(fixtures: &Path, candidate: Candidate) -> io::Result<Documents> {
+    let topology: Topology = load(&fixtures.join("multi-node-topology-local-v1.json"))?.document;
+    if topology.kind != TopologyKind::Local || !topology.structural_findings(false).is_empty() {
+        return Err(other("the gate needs a well-formed local topology"));
+    }
+    let catalog: Loaded<Catalog> = super::parse(&canonical_bytes(
+        &load::<Catalog>(&fixtures.join("exit-gate-catalog-v1.json"))?.document,
+    )?)?;
+    let mut manifest: Manifest = load(&fixtures.join("exit-gate-manifest-v1.json"))?.document;
+    manifest.release_candidate = candidate;
+    manifest.catalog_sha256 = catalog.sha256.clone();
+    manifest.topology.shape_sha256 = topology.shape_sha256();
+    let manifest_sha = sha256_hex(&canonical_bytes(&manifest)?);
+    let mut schedule: Schedule = load(&fixtures.join("exit-gate-schedule-v1.json"))?.document;
+    schedule.manifest_sha256 = manifest_sha;
+    schedule.catalog_sha256 = catalog.sha256.clone();
+    Ok(Documents {
+        topology,
+        manifest,
+        catalog: catalog.document,
+        schedule,
+    })
+}
+
+/// One slot's daemon.
+struct Node {
+    slot: String,
+    machine: String,
+    port: u16,
+    root: PathBuf,
+    follower: bool,
+    container: Option<Container>,
+    restarts: u32,
+    hold: [u8; 16],
+}
+
+impl Node {
+    fn spec(&self, image: &str, secrets: &Path, run: &str) -> ContainerSpec {
+        ContainerSpec {
+            name: format!("test-{run}-{}", self.slot),
+            image: image.into(),
+            config: self.root.join("config"),
+            secrets: secrets.to_path_buf(),
+            data: self.root.join("data"),
+            follower: self.follower,
+        }
+    }
+}
+
+/// The lineage a follower attaches to.
+#[derive(Clone)]
+struct Lineage {
+    database_id: Vec<u8>,
+    incarnation: u64,
+    epoch: u64,
+}
+
+/// The workload's counts and exact maxima, for observations.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    writes_ok: u64,
+    writes_failed: u64,
+    reads_ok: u64,
+    reads_failed: u64,
+    write_max_us: u64,
+    read_max_us: u64,
+}
+
+/// One profile's running cluster.
+struct Cluster {
+    profile: ProfileId,
+    policy: ProfilePolicy,
+    database: String,
+    run: String,
+    image: String,
+    secrets: PathBuf,
+    nodes: BTreeMap<String, Node>,
+    relays: Relays,
+    client_links: BTreeMap<String, SocketAddr>,
+    peer_links: BTreeMap<(String, String), (String, SocketAddr)>,
+    operator: CallMetadata,
+    caller: CallMetadata,
+    module: [u8; 32],
+    recorder: Recorder,
+    head: u64,
+    next_element: u64,
+    counts: Counts,
+    open_faults: BTreeMap<String, String>,
+    severed: BTreeSet<String>,
+}
+
+fn tls_config(secrets: &Path, address: SocketAddr) -> io::Result<TlsClientConfig> {
+    TlsClientConfig::new(
+        CanonicalHttpsEndpoint::parse(&format!("https://{address}"))
+            .map_err(|_| other("endpoint"))?,
+        ProtectedFilePath::new(secrets.join("client-ca.pem")).map_err(|_| other("trust root"))?,
+        TlsServerIdentity::parse("127.0.0.1").map_err(|_| other("server identity"))?,
+        Duration::from_secs(5),
+        RPC_TIMEOUT,
+        NonZeroU32::MIN,
+        NonZeroU32::MIN,
+    )
+    .map_err(|_| other("client configuration"))
+}
+
+impl Cluster {
+    fn node(&self, slot: &str) -> io::Result<&Node> {
+        self.nodes.get(slot).ok_or_else(|| other("an unknown slot"))
+    }
+
+    fn client_address(&self, slot: &str) -> io::Result<SocketAddr> {
+        self.client_links
+            .get(slot)
+            .copied()
+            .ok_or_else(|| other("a slot without a client link"))
+    }
+
+    async fn client(&self, slot: &str) -> io::Result<RiffDbClient> {
+        let config = tls_config(&self.secrets, self.client_address(slot)?)?;
+        RiffDbClient::connect_verified_tls(&config)
+            .await
+            .map_err(|e| client_error("connect", &e))
+    }
+
+    async fn application_client(&self, slot: &str) -> io::Result<StableApplicationClient> {
+        let config = tls_config(&self.secrets, self.client_address(slot)?)?;
+        StableApplicationClient::connect_verified_tls(&config)
+            .await
+            .map_err(|e| client_error("connect", &e))
+    }
+
+    fn config_document(
+        &self,
+        node: &Node,
+        lineage: Option<&Lineage>,
+        setup: bool,
+    ) -> io::Result<String> {
+        let mut doc = format!(
+            r#"[server]
+database = "/var/lib/riffdb/data/riffdb.redb"
+environment = "{ENVIRONMENT}"
+audience = "{AUDIENCE}"
+capability_keys = "/run/secrets/capability.keys"
+idempotency_keys = "/run/secrets/idempotency.keys"
+"#
+        );
+        if self.policy.commit_profile == CommitProfile::Hardened {
+            doc.push_str("redb_commit_profile = \"hardened\"\n");
+        }
+        doc.push_str(&format!(
+            r#"
+[server.application_listener]
+mode = "direct_tls"
+listen = "127.0.0.1:{port}"
+public_endpoint = "https://127.0.0.1:{port}"
+certificate_chain = "/run/secrets/tls/server.pem"
+private_key = "/run/secrets/tls/server.key"
+
+[maintenance]
+backup_root = "/var/lib/riffdb/data/backups"
+projections_root = "/var/lib/riffdb/data/projections"
+"#,
+            port = node.port
+        ));
+        if !node.follower && !setup && self.policy.commit_acknowledgement == Acknowledgement::Quorum
+        {
+            doc.push_str(&format!(
+                r#"
+[server.replication]
+commit_acknowledgement = "quorum"
+quorum_ack_followers = {}
+quorum_ack_timeout_ms = 5000
+"#,
+                self.policy.quorum_ack_followers
+            ));
+        }
+        if node.follower {
+            let lineage = lineage.ok_or_else(|| other("a follower needs its source lineage"))?;
+            let (_, relay) = self
+                .peer_links
+                .get(&(node.slot.clone(), self.policy.primary.clone()))
+                .ok_or_else(|| other("a follower without a peer link to its primary"))?;
+            doc.push_str(&format!(
+                r#"
+[server.replication_source]
+endpoint = "https://{relay}"
+trust_root = "/run/secrets/tls/ca.pem"
+server_name = "127.0.0.1"
+credential_file = "/run/secrets/replication.token"
+database = "default"
+database_id = "{id}"
+history_incarnation = {incarnation}
+leadership_epoch = {epoch}
+hold_id = "{hold}"
+"#,
+                id = uuid_text(&lineage.database_id),
+                incarnation = lineage.incarnation,
+                epoch = lineage.epoch,
+                hold = hex(&node.hold),
+            ));
+        }
+        Ok(doc)
+    }
+
+    fn write_config(&self, slot: &str, lineage: Option<&Lineage>, setup: bool) -> io::Result<()> {
+        let node = self.node(slot)?;
+        let doc = self.config_document(node, lineage, setup)?;
+        fs::write(node.root.join("config/riffdbd.toml"), doc)
+    }
+
+    fn start(&mut self, slot: &str, runtime: &Runtime, attempt: &mut Attempt) -> io::Result<()> {
+        let node = self
+            .nodes
+            .get(slot)
+            .ok_or_else(|| other("an unknown slot"))?;
+        attempt.machine_created(&node.machine)?;
+        let spec = node.spec(&self.image, &self.secrets, &self.run);
+        let container = Container::start(runtime, spec)?;
+        let node = self
+            .nodes
+            .get_mut(slot)
+            .ok_or_else(|| other("an unknown slot"))?;
+        if node.container.is_some() {
+            return Err(other("the slot is already running"));
+        }
+        node.container = Some(container);
+        let role = if node.follower {
+            Role::Follower
+        } else {
+            Role::Primary
+        };
+        attempt.role(slot, role);
+        Ok(())
+    }
+
+    fn stop(&mut self, slot: &str, runtime: &Runtime, attempt: &mut Attempt) -> io::Result<()> {
+        let node = self
+            .nodes
+            .get_mut(slot)
+            .ok_or_else(|| other("an unknown slot"))?;
+        if let Some(container) = node.container.take() {
+            container.stop(runtime)?;
+            attempt.role(slot, Role::Down);
+        }
+        Ok(())
+    }
+
+    async fn health(&self, slot: &str) -> io::Result<v1::AuthenticatedHealth> {
+        let mut client = self.client(slot).await?;
+        let response = client
+            .health(
+                v1::HealthRequest {
+                    request_id: Some(request_id()?),
+                },
+                &self.operator,
+            )
+            .await
+            .map_err(|e| client_error("health", &e))?;
+        match response.result {
+            Some(v1::health_response::Result::Authenticated(health)) => Ok(health),
+            _ => Err(other("health answered without authentication")),
+        }
+    }
+
+    /// The slot's applied application frontier.
+    async fn applied(&self, slot: &str) -> io::Result<u64> {
+        let health = self.health(slot).await?;
+        let replication = health
+            .components
+            .iter()
+            .find_map(|c| c.replication.as_ref())
+            .ok_or_else(|| other("health has no replication component"))?;
+        let position = replication
+            .applied_frontier
+            .as_ref()
+            .and_then(|f| f.application.as_ref())
+            .and_then(|p| p.position.as_ref());
+        Ok(match position {
+            Some(v1::frontier_position::Position::AppliedThrough(sequence)) => *sequence,
+            _ => 0,
+        })
+    }
+
+    fn append_request(
+        &self,
+        element: [u8; 16],
+        log: u8,
+        key: &str,
+    ) -> io::Result<v1::ExecuteCommandRequest> {
+        let mut fields = [
+            ("element_id", v1::value::Kind::UuidValue(element.to_vec())),
+            ("idempotency_key", v1::value::Kind::StringValue(key.into())),
+            ("log_id", v1::value::Kind::UuidValue(vec![log; 16])),
+            (
+                "organization_id",
+                v1::value::Kind::UuidValue(vec![ORGANIZATION; 16]),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, kind)| v1::ValueField {
+            name: name.into(),
+            field_id: None,
+            value: Some(v1::Value { kind: Some(kind) }),
+        })
+        .collect::<Vec<_>>();
+        fields.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(v1::ExecuteCommandRequest {
+            request_id: request_id()?,
+            command_name: "Append".into(),
+            expected_contract_version: Some(1),
+            input: Some(v1::Value {
+                kind: Some(v1::value::Kind::RecordValue(v1::ValueRecord { fields })),
+            }),
+        })
+    }
+
+    /// One recorded append at the primary.
+    async fn write(&mut self) -> io::Result<()> {
+        if self.next_element >= MAX_OPERATIONS {
+            return Ok(());
+        }
+        let index = self.next_element;
+        self.next_element += 1;
+        let log = u8::try_from(index % u64::from(KEYS)).unwrap_or(0);
+        let mut element = [0xe0_u8; 16];
+        element[0] = if self.profile == ProfileId::A {
+            0xa0
+        } else {
+            0xb0
+        };
+        element[8..16].copy_from_slice(&index.to_be_bytes());
+        let key = format!("gate-{}-{index}", self.database);
+        let input_digest = sha256_hex(format!("{log}|{}|{key}", hex(&element)).as_bytes());
+        let request = self.append_request(element, log, &key)?;
+        let primary = self.policy.primary.clone();
+        let mut client = self.client(&primary).await?;
+        let started = Instant::now();
+        let invoke = monotonic_ns();
+        let result = client.execute(request, &self.caller).await;
+        let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let database = self.database.clone();
+        self.recorder.finish(|returned| {
+            let mut write = Write {
+                op: format!("w{index}"),
+                attempt: 0,
+                invoke_ns: invoke,
+                return_ns: returned,
+                node: primary.clone(),
+                database,
+                key: format!("log-{log:02x}"),
+                element: hex(&element),
+                idempotency_key: key.clone(),
+                input_digest,
+                result: ResultClass::Ok,
+                error: None,
+                commit_sequence: None,
+                incarnation: None,
+                contract_version: None,
+                replayed: false,
+                outcome_digest: None,
+                position: None,
+            };
+            match &result {
+                Ok(response) => {
+                    write.commit_sequence = Some(response.commit_sequence);
+                    write.incarnation = Some(response.history_incarnation);
+                    write.contract_version = Some(response.contract_version);
+                    write.replayed = response.status
+                        == v1::execute_command_response::CompletionStatus::Replayed as i32;
+                    write.outcome_digest = Some(sha256_hex(
+                        format!("{}|{:?}", response.outcome_type, response.outcome).as_bytes(),
+                    ));
+                    write.position = appended_length(response);
+                }
+                Err(error) => {
+                    let code = error_code(error);
+                    write.result = classify::class_of(code).unwrap_or(ResultClass::Unknown);
+                    write.error = Some(code.into());
+                }
+            }
+            Record::Write(write)
+        })?;
+        self.counts.write_max_us = self.counts.write_max_us.max(elapsed);
+        match result {
+            Ok(response) => {
+                self.counts.writes_ok += 1;
+                self.head = self.head.max(response.commit_sequence);
+            }
+            Err(_) => self.counts.writes_failed += 1,
+        }
+        Ok(())
+    }
+
+    /// One recorded read of `log` at `slot` under `policy`; returns whether
+    /// it succeeded.
+    async fn read(&mut self, slot: &str, policy: ReadPolicy, log: u8) -> io::Result<bool> {
+        let token = (policy == ReadPolicy::Causal).then_some(self.head);
+        let options = match policy {
+            ReadPolicy::Primary => QueryOptions::new().at_least_admission_head(),
+            ReadPolicy::Causal => QueryOptions::new().read_after_commit(self.head),
+            ReadPolicy::Available | ReadPolicy::Bounded => QueryOptions::new(),
+        };
+        let query = log_query(log, options, self.module, "ReadLog")?;
+        let mut client = self.application_client(slot).await?;
+        let started = Instant::now();
+        let invoke = monotonic_ns();
+        let result = client.execute_named_query(query, &self.caller).await;
+        let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let op = format!("r{}", self.counts.reads_ok + self.counts.reads_failed);
+        let database = self.database.clone();
+        let shape = result.as_ref().ok().map(read_shape).transpose()?;
+        self.recorder.finish(|returned| {
+            let mut read = Read {
+                op,
+                attempt: 0,
+                invoke_ns: invoke,
+                return_ns: returned,
+                node: slot.into(),
+                database,
+                key: format!("log-{log:02x}"),
+                policy,
+                token_sequence: token,
+                result: ResultClass::Ok,
+                error: None,
+                snapshot: None,
+                contract_version: None,
+                length: None,
+                window: WINDOW,
+                tail: Vec::new(),
+            };
+            match (&result, shape) {
+                (Ok(result), Some((length, tail))) => {
+                    read.snapshot = Some(result.application_head);
+                    read.contract_version = Some(result.identity.contract_version);
+                    read.length = Some(length);
+                    read.tail = tail;
+                }
+                (Err(error), _) => {
+                    read.result = ResultClass::Failed;
+                    read.error = Some(
+                        error
+                            .semantic_error()
+                            .map_or(ApplicationErrorCode::OutcomeUnknown, |e| e.code())
+                            .as_str()
+                            .into(),
+                    );
+                }
+                (Ok(_), None) => {
+                    read.result = ResultClass::Failed;
+                    read.error = Some(ApplicationErrorCode::OutcomeUnknown.as_str().into());
+                }
+            }
+            Record::Read(read)
+        })?;
+        self.counts.read_max_us = self.counts.read_max_us.max(elapsed);
+        if result.is_ok() {
+            self.counts.reads_ok += 1;
+        } else {
+            self.counts.reads_failed += 1;
+        }
+        Ok(result.is_ok())
+    }
+
+    /// Running followers whose link to the primary is not severed.
+    fn reachable_followers(&self) -> Vec<String> {
+        self.nodes
+            .values()
+            .filter(|n| n.follower && n.container.is_some())
+            .filter(|n| {
+                self.peer_links
+                    .get(&(n.slot.clone(), self.policy.primary.clone()))
+                    .is_none_or(|(link, _)| !self.severed.contains(link))
+            })
+            .map(|n| n.slot.clone())
+            .collect()
+    }
+
+    /// One workload step: an append, then a linearizable read at the
+    /// primary or a causal read at a reachable follower.
+    async fn step(&mut self) -> io::Result<()> {
+        let primary_up = self
+            .nodes
+            .get(&self.policy.primary)
+            .is_some_and(|n| n.container.is_some());
+        if !primary_up {
+            return Ok(());
+        }
+        self.write().await?;
+        let index = self.next_element;
+        let log = u8::try_from(index % u64::from(KEYS)).unwrap_or(0);
+        let followers = self.reachable_followers();
+        if index.is_multiple_of(2) || followers.is_empty() || self.head == 0 {
+            let primary = self.policy.primary.clone();
+            self.read(&primary, ReadPolicy::Primary, log).await?;
+        } else {
+            let slot = followers[usize::try_from(index).unwrap_or(0) % followers.len()].clone();
+            self.read(&slot, ReadPolicy::Causal, log).await?;
+        }
+        Ok(())
+    }
+
+    fn fault(&mut self, id: &str, target: &str, class: FaultClass) -> io::Result<()> {
+        self.open_faults.insert(target.into(), id.into());
+        self.recorder.record(&Record::Fault(Fault {
+            id: id.into(),
+            class,
+            injected_ns: monotonic_ns(),
+        }))
+    }
+
+    fn recovered(&mut self, target: &str) -> io::Result<()> {
+        if let Some(id) = self.open_faults.remove(target) {
+            self.recorder.finish(|now| {
+                Record::Recovered(Recovered {
+                    id,
+                    recovered_ns: now,
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The follower whose link to the primary `link` is, if any.
+    fn follower_of_link(&self, link: &str) -> Option<String> {
+        self.peer_links
+            .iter()
+            .find(|((from, to), (id, _))| id == link && *to == self.policy.primary && from != to)
+            .map(|((from, _), _)| from.clone())
+    }
+
+    async fn stalled(&mut self, follower: &str) -> io::Result<Option<String>> {
+        for _ in 0..3 {
+            self.write().await?;
+        }
+        let applied = self.applied(follower).await?;
+        Ok((applied < self.head)
+            .then(|| "the follower's applied frontier stalled below the primary head".to_owned()))
+    }
+
+    async fn caught_up(&mut self, follower: &str) -> io::Result<Option<String>> {
+        if self.head == 0 {
+            self.write().await?;
+        }
+        // A reconnecting follower may need more than one server-side
+        // freshness wait; each attempt is a recorded read, and the number of
+        // attempts is bounded.
+        for _ in 0..CATCH_UP_ATTEMPTS {
+            if self.read(follower, ReadPolicy::Causal, 0).await? {
+                return Ok(Some(
+                    "a causal read at the follower reached the primary head".to_owned(),
+                ));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs one scheduled action and returns its result.
+    #[allow(clippy::too_many_lines, reason = "one arm per closed action kind")]
+    async fn execute(
+        &mut self,
+        scheduled: &ScheduledAction,
+        runtime: &Runtime,
+        attempt: &mut Attempt,
+    ) -> io::Result<ActionResult> {
+        let started_ms = now_ms();
+        let before = Some(self.head);
+        let mut outcome = Outcome::Ok;
+        let mut skipped = None;
+        let mut witness = None;
+        let mut evidence = String::new();
+        match local_mechanism(&scheduled.action) {
+            LocalMechanism::Sever(links) => {
+                let ids = links.iter().map(String::as_str).collect::<Vec<_>>();
+                let cut = self.relays.partition(&ids)?;
+                evidence.push_str(&format!("cut {cut}"));
+                for link in &links {
+                    self.severed.insert(link.clone());
+                    self.fault(&scheduled.id, link, FaultClass::Other)?;
+                }
+                let followers = links
+                    .iter()
+                    .filter_map(|l| self.follower_of_link(l))
+                    .collect::<Vec<_>>();
+                let mut all = !followers.is_empty();
+                for follower in followers {
+                    all &= self.stalled(&follower).await?.is_some();
+                }
+                witness = all.then(|| {
+                    "each severed follower's applied frontier stalled below the primary head"
+                        .to_owned()
+                });
+            }
+            LocalMechanism::Heal(link) => {
+                self.relays.link(&link)?.heal();
+                self.severed.remove(&link);
+                if let Some(follower) = self.follower_of_link(&link) {
+                    witness = self.caught_up(&follower).await?;
+                }
+                // The fault window closes once recovery is observed.
+                self.recovered(&link)?;
+            }
+            LocalMechanism::HealAll => {
+                self.relays.heal_all();
+                let links = std::mem::take(&mut self.severed);
+                let mut all = true;
+                for follower in self.reachable_followers() {
+                    all &= self.caught_up(&follower).await?.is_some();
+                }
+                for link in &links {
+                    self.recovered(link)?;
+                }
+                witness = all.then(|| "every follower served a causal read at the head".to_owned());
+            }
+            LocalMechanism::Delay(link, millis) => {
+                self.relays.link(&link)?.delay(millis)?;
+                self.fault(&scheduled.id, &link, FaultClass::Other)?;
+                if let Some(follower) = self.follower_of_link(&link) {
+                    witness = self
+                        .stalled(&follower)
+                        .await?
+                        .map(|_| "the delayed follower trailed the primary head".to_owned());
+                }
+            }
+            LocalMechanism::Signal(slot, signal) => {
+                let primary = slot == self.policy.primary;
+                match signal {
+                    "KILL" => {
+                        let node = self
+                            .nodes
+                            .get_mut(&slot)
+                            .ok_or_else(|| other("an unknown slot"))?;
+                        let container = node
+                            .container
+                            .take()
+                            .ok_or_else(|| other("the slot is not running"))?;
+                        let class = if primary {
+                            FaultClass::Restart
+                        } else {
+                            FaultClass::Other
+                        };
+                        self.fault(&scheduled.id, &slot, class)?;
+                        let exit = container.kill(runtime)?;
+                        attempt.role(&slot, Role::Down);
+                        evidence.push_str(&format!("exit {}", exit.status));
+                        witness = (!exit.status.success())
+                            .then(|| "the daemon's exit on SIGKILL was observed".to_owned());
+                    }
+                    "STOP" => {
+                        runtime.signal(
+                            &self
+                                .node(&slot)?
+                                .spec(&self.image, &self.secrets, &self.run)
+                                .name,
+                            "STOP",
+                        )?;
+                        self.fault(&scheduled.id, &slot, FaultClass::Other)?;
+                        witness = Some("the runtime stopped the daemon".to_owned());
+                    }
+                    _ => {
+                        runtime.signal(
+                            &self
+                                .node(&slot)?
+                                .spec(&self.image, &self.secrets, &self.run)
+                                .name,
+                            "CONT",
+                        )?;
+                        witness = self
+                            .health(&slot)
+                            .await
+                            .ok()
+                            .map(|_| "the resumed daemon answered health".to_owned());
+                        self.recovered(&slot)?;
+                    }
+                }
+            }
+            LocalMechanism::StallAsStop(slot, seconds) => {
+                let name = self
+                    .node(&slot)?
+                    .spec(&self.image, &self.secrets, &self.run)
+                    .name;
+                runtime.signal(&name, "STOP")?;
+                self.fault(&scheduled.id, &slot, FaultClass::Other)?;
+                // The stall's length is the fault itself.
+                tokio::time::sleep(Duration::from_secs(u64::from(seconds))).await;
+                runtime.signal(&name, "CONT")?;
+                witness = self
+                    .health(&slot)
+                    .await
+                    .ok()
+                    .map(|_| "the stalled daemon answered health after resuming".to_owned());
+                self.recovered(&slot)?;
+            }
+            LocalMechanism::Restart(slot) => {
+                let node = self
+                    .nodes
+                    .get_mut(&slot)
+                    .ok_or_else(|| other("an unknown slot"))?;
+                node.restarts += 1;
+                let follower = node.follower;
+                self.start(&slot, runtime, attempt)?;
+                witness = if follower {
+                    self.caught_up(&slot).await?
+                } else {
+                    let before = self.counts.writes_ok;
+                    self.write().await?;
+                    (self.counts.writes_ok > before)
+                        .then(|| "the restarted primary acknowledged a write".to_owned())
+                };
+                self.recovered(&slot)?;
+            }
+            LocalMechanism::Skip(reason) => {
+                outcome = Outcome::Skipped;
+                skipped = Some(reason);
+            }
+        }
+        if witness.is_none() && outcome == Outcome::Ok {
+            evidence.push_str(" unwitnessed");
+        }
+        Ok(ActionResult {
+            schema: ACTION_RESULT_SCHEMA.into(),
+            action: scheduled.id.clone(),
+            scenario: scheduled.scenario.clone(),
+            kind: scheduled.action.kind().into(),
+            slot: scheduled.action.slot().map(str::to_owned),
+            links: scheduled
+                .action
+                .links()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            started_ms,
+            finished_ms: now_ms().max(started_ms),
+            outcome,
+            skipped: skipped
+                .filter(|_| outcome == Outcome::Skipped)
+                .or((outcome == Outcome::Skipped).then_some(SkipReason::Other)),
+            evidence_sha256: sha256_hex(format!("{}|{evidence}", scheduled.id).as_bytes()),
+            before,
+            after: Some(self.head),
+            witness: witness.map(|observation| Witness {
+                observation,
+                observed_ms: now_ms(),
+            }),
+        })
+    }
+
+    async fn observe(&self, runtime: &Runtime, attempt: &mut Attempt) -> io::Result<()> {
+        for node in self.nodes.values() {
+            let running = node.container.is_some();
+            let name = node.spec(&self.image, &self.secrets, &self.run).name;
+            let rss_bytes = if running {
+                runtime.pid(&name).ok().and_then(resident_bytes)
+            } else {
+                None
+            };
+            let applied_sequence = if running {
+                self.applied(&node.slot).await.ok()
+            } else {
+                None
+            };
+            let data = node.root.join("data");
+            attempt.observe(&Observation {
+                schema: OBSERVATION_SCHEMA.into(),
+                slot: node.slot.clone(),
+                at_ms: now_ms(),
+                running,
+                rss_bytes,
+                data_bytes: directory_bytes(&data, 100_000),
+                backup_bytes: directory_bytes(&data.join("backups"), 100_000),
+                applied_sequence,
+                restarts: node.restarts,
+                writes_ok: self.counts.writes_ok,
+                writes_failed: self.counts.writes_failed,
+                reads_ok: self.counts.reads_ok,
+                reads_failed: self.counts.reads_failed,
+                write_max_us: self.counts.write_max_us,
+                read_max_us: self.counts.read_max_us,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The final quiescent checkpoint: every log paged from every running
+    /// node at the head.
+    async fn checkpoint(&mut self) -> io::Result<()> {
+        let started = monotonic_ns();
+        let mut logs = Vec::new();
+        let mut nodes = Vec::new();
+        let slots = self
+            .nodes
+            .values()
+            .filter(|n| n.container.is_some())
+            .map(|n| n.slot.clone())
+            .collect::<Vec<_>>();
+        for slot in &slots {
+            let mut client = self.application_client(slot).await?;
+            let mut digest = String::new();
+            let mut applied = self.head;
+            for log in 0..KEYS {
+                let (head, elements) =
+                    full_log(&mut client, &self.caller, self.module, log, self.head).await?;
+                applied = head;
+                digest.push_str(&format!("{log}:{}\n", elements.join(",")));
+                logs.push((slot.clone(), log, elements));
+            }
+            nodes.push(CheckpointNode {
+                node: slot.clone(),
+                applied_sequence: applied,
+                content_digest: sha256_hex(digest.as_bytes()),
+                projections: Vec::new(),
+            });
+        }
+        let database = self.database.clone();
+        self.recorder.finish(|reached| {
+            Record::Checkpoint(Checkpoint {
+                id: format!("final-{}", self.database),
+                database,
+                started_ns: started,
+                reached_ns: reached,
+                bound_ns: 60_000_000_000,
+                final_checkpoint: true,
+                nodes,
+            })
+        })?;
+        for (slot, log, elements) in logs {
+            self.recorder.record(&Record::Log(LogChunk {
+                checkpoint: format!("final-{}", self.database),
+                node: slot,
+                database: self.database.clone(),
+                key: format!("log-{log:02x}"),
+                offset: 0,
+                length: elements.len() as u64,
+                elements,
+            }))?;
+        }
+        self.recorder.flush()
+    }
+}
+
+fn appended_length(response: &v1::ExecuteCommandResponse) -> Option<u64> {
+    let Some(v1::value::Kind::RecordValue(record)) = response.outcome.as_ref()?.kind.as_ref()
+    else {
+        return None;
+    };
+    record
+        .fields
+        .iter()
+        .find(|f| f.name == "length")
+        .and_then(|f| match f.value.as_ref()?.kind.as_ref()? {
+            v1::value::Kind::U64Value(length) => Some(*length),
+            _ => None,
+        })
+}
+
+fn log_query(
+    log: u8,
+    options: QueryOptions,
+    module: [u8; 32],
+    name: &str,
+) -> io::Result<NamedQuery> {
+    NamedQuery::new(
+        ApplicationContract::Active,
+        name,
+        Some(module),
+        BTreeMap::from([
+            (
+                "organization_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes([ORGANIZATION; 16])),
+            ),
+            (
+                "log_id".into(),
+                ApplicationValue::Uuid(ApplicationUuid::from_bytes([log; 16])),
+            ),
+        ]),
+        None,
+    )
+    .map_err(|_| other("query"))?
+    // One submission: an SDK retry must not hide an attempt from the history.
+    .with_options(
+        options.with_maximum_attempts(AttemptBudget::new(1).ok_or_else(|| other("budget"))?),
+    )
+    .map_err(|_| other("query options"))
+}
+
+fn element_of(record: &riffdb_client_rust::ApplicationRecord) -> io::Result<(u64, String)> {
+    let (Some(ApplicationValue::Uuid(element)), Some(ApplicationValue::U64(position))) = (
+        record.fields.get("element_id"),
+        record.fields.get("position"),
+    ) else {
+        return Err(other("an element record has an unexpected shape"));
+    };
+    Ok((*position, hex(element.as_bytes())))
+}
+
+fn read_shape(result: &NamedQueryResult) -> io::Result<(u64, Vec<TailEntry>)> {
+    if result.outcome == "Empty" {
+        return Ok((0, Vec::new()));
+    }
+    let length = match result
+        .fields
+        .get("log")
+        .and_then(|f| f.records.first())
+        .and_then(|r| r.fields.get("length"))
+    {
+        Some(ApplicationValue::U64(length)) => *length,
+        _ => return Err(other("a log read has an unexpected shape")),
+    };
+    let mut tail = Vec::new();
+    for record in result
+        .fields
+        .get("tail")
+        .map_or(&[][..], |f| &f.records[..])
+    {
+        let (position, element) = element_of(record)?;
+        tail.push(TailEntry { position, element });
+    }
+    tail.reverse();
+    Ok((length, tail))
+}
+
+async fn full_log(
+    client: &mut StableApplicationClient,
+    caller: &CallMetadata,
+    module: [u8; 32],
+    log: u8,
+    token: u64,
+) -> io::Result<(u64, Vec<String>)> {
+    let mut elements = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut head;
+    for _ in 0..MAX_PAGES {
+        let mut options = QueryOptions::new().read_after_commit(token);
+        if let Some(cursor) = cursor.take() {
+            options = options.after(cursor);
+        }
+        let page = client
+            .execute_named_query(log_query(log, options, module, "ReadPage")?, caller)
+            .await
+            .map_err(|_| other("a checkpoint page read failed"))?;
+        head = page.application_head;
+        for record in page
+            .fields
+            .get("elements")
+            .map_or(&[][..], |f| &f.records[..])
+        {
+            elements.push(element_of(record)?.1);
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok((head, elements)),
+        }
+    }
+    Err(other("a checkpoint log exceeds its page bound"))
+}
+
+/// Runs one CLI subcommand of the release `riffdb` and returns stdout.
+fn cli(binaries: &Path, args: &[&str]) -> io::Result<String> {
+    let output = Command::new(binaries.join("riffdb"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(other(format!(
+            "riffdb {} failed",
+            args.first().copied().unwrap_or("")
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Writes the profile's shared secrets: digest keys and TLS material.
+fn secrets(binaries: &Path, dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    protected(
+        &dir.join("capability.keys"),
+        format!("riffdb-capability-digest-keys-v1\n1:{}\n", random_hex32()?).as_bytes(),
+    )?;
+    protected(
+        &dir.join("idempotency.keys"),
+        format!("riffdb-idempotency-digest-keys-v1\n1:{}\n", random_hex32()?).as_bytes(),
+    )?;
+    let tls = dir.join("tls");
+    let tls_text = tls.to_string_lossy().into_owned();
+    cli(
+        binaries,
+        &[
+            "tls",
+            "issue",
+            "--out-dir",
+            &tls_text,
+            "--san-ip",
+            "127.0.0.1",
+            "--san-dns",
+            "localhost",
+        ],
+    )?;
+    fs::set_permissions(&tls, fs::Permissions::from_mode(0o755))?;
+    fs::set_permissions(tls.join("ca.pem"), fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(tls.join("server.pem"), fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(tls.join("server.key"), fs::Permissions::from_mode(0o600))?;
+    protected(&dir.join("client-ca.pem"), &fs::read(tls.join("ca.pem"))?)
+}
+
+fn metadata(token: &str) -> io::Result<CallMetadata> {
+    Ok(CallMetadata::authenticated(
+        BearerCredential::new(token.trim()).map_err(|_| other("bearer credential"))?,
+    ))
+}
+
+async fn create_capability(
+    client: &mut RiffDbClient,
+    operator: &CallMetadata,
+    principal: &str,
+    grant: v1::CapabilityGrant,
+) -> io::Result<String> {
+    let response = client
+        .create_capability(
+            v1::CreateCapabilityRequest {
+                request_id: request_id()?,
+                mode: v1::CapabilityCreateMode::Normal as i32,
+                capability_id: generate_capability_id()
+                    .map_err(|_| other("capability identifier"))?
+                    .as_bytes()
+                    .to_vec(),
+                principal_id: principal.into(),
+                actor_kind: v1::ActorKind::Service as i32,
+                requested_lifetime_seconds: 86_400,
+                audiences: vec![AUDIENCE.into()],
+                grant: Some(grant),
+            },
+            operator,
+        )
+        .await
+        .map_err(|e| client_error("create capability", &e))?;
+    let Some(v1::create_capability_response::Result::Normal(normal)) = response.result else {
+        return Err(other("capability creation was not normal"));
+    };
+    let Some(v1::normal_create_capability_result::Result::Created(created)) = normal.result else {
+        return Err(other("the capability was not created"));
+    };
+    Ok(created.token)
+}
+
+fn global_grant(
+    permissions: Vec<v1::capability_permission::Permission>,
+    field_visibility: Vec<v1::EntityFieldVisibility>,
+) -> v1::CapabilityGrant {
+    v1::CapabilityGrant {
+        tenant_scope: Some(v1::TenantScope {
+            scope: Some(v1::tenant_scope::Scope::Global(v1::Unit {})),
+        }),
+        partition_scope: Some(v1::PartitionScope {
+            scope: Some(v1::partition_scope::Scope::All(v1::Unit {})),
+        }),
+        permissions: permissions
+            .into_iter()
+            .map(|permission| v1::CapabilityPermission {
+                permission: Some(permission),
+            })
+            .collect(),
+        field_visibility,
+        max_scan_rows: 1000,
+        ..Default::default()
+    }
+}
+
+async fn deploy(client: &mut RiffDbClient, operator: &CallMetadata) -> io::Result<[u8; 32]> {
+    let deployed = client
+        .deploy_contract(
+            v1::DeployContractRequest {
+                request_id: request_id()?,
+                source: CONTRACT.into(),
+                ..Default::default()
+            },
+            operator,
+        )
+        .await
+        .map_err(|e| client_error("deploy contract", &e))?;
+    let Some(v1::deploy_contract_response::Result::Activated(contract)) = deployed.result else {
+        return Err(other("the contract was not activated"));
+    };
+    let module = client
+        .deploy_query_module(
+            app_v1::DeployQueryModuleRequest {
+                request_id: request_id()?,
+                contract: Some(app_v1::ContractSelector {
+                    lineage: LINEAGE.into(),
+                    version: 1,
+                    bundle_hash: contract.bundle_hash,
+                }),
+                module_name: "logs".into(),
+                module_version: 1,
+                queries: ["ReadLog", "ReadPage"]
+                    .into_iter()
+                    .zip([READ_LOG, READ_PAGE])
+                    .map(|(name, source)| app_v1::NamedQuerySource {
+                        name: name.into(),
+                        source: source.into(),
+                    })
+                    .collect(),
+                expected_active: Some(
+                    app_v1::deploy_query_module_request::ExpectedActive::AbsentActive(true),
+                ),
+            },
+            operator,
+        )
+        .await
+        .map_err(|e| client_error("deploy query module", &e))?;
+    if module.outcome != app_v1::QueryModuleDeploymentOutcome::Activated as i32 {
+        return Err(other("the query module was not activated"));
+    }
+    module
+        .module
+        .and_then(|m| m.module_hash.try_into().ok())
+        .ok_or_else(|| other("the query module has no hash"))
+}
+
+async fn application_caller(
+    client: &mut RiffDbClient,
+    operator: &CallMetadata,
+    module: [u8; 32],
+) -> io::Result<CallMetadata> {
+    use v1::capability_permission::Permission as P;
+    let bundle = riffdb_contract_compiler::compile_contract_source(CONTRACT)
+        .map_err(|_| other("the gate contract does not compile"))?;
+    let mut permissions = vec![P::InvokeCommand(v1::LineageScopedStableId {
+        contract_lineage: LINEAGE.into(),
+        stable_id: bundle.commands()[0].command_id().get(),
+    })];
+    let mut field_visibility = Vec::new();
+    for entity in bundle.schema().entities() {
+        permissions.push(P::ReadEntity(v1::LineageScopedStableId {
+            contract_lineage: LINEAGE.into(),
+            stable_id: entity.id().get(),
+        }));
+        field_visibility.push(v1::EntityFieldVisibility {
+            contract_lineage: LINEAGE.into(),
+            entity_type_id: entity.id().get(),
+            field_ids: entity
+                .record()
+                .fields()
+                .iter()
+                .map(|f| f.id().get())
+                .collect(),
+            secret_field_ids: vec![],
+        });
+    }
+    for query in ["ReadLog", "ReadPage"] {
+        permissions.push(P::ExecuteNamedQuery(v1::NamedQueryPermission {
+            contract_lineage: LINEAGE.into(),
+            query_module_hash: module.to_vec(),
+            query_name: query.into(),
+        }));
+    }
+    permissions.push(P::ApplicationRoleIdentity(vec![0x67; 32]));
+    let token = create_capability(
+        client,
+        operator,
+        "endurance-worker",
+        global_grant(permissions, field_visibility),
+    )
+    .await?;
+    metadata(&token)
+}
+
+/// Builds, sets up, and starts one profile's cluster.
+#[allow(clippy::too_many_arguments, reason = "one profile's whole context")]
+async fn bring_up(
+    profile: ProfileId,
+    database: &str,
+    documents: &Documents,
+    config: &GateConfig,
+    runtime: &Runtime,
+    image: &str,
+    run: &str,
+    attempt: &mut Attempt,
+) -> io::Result<Cluster> {
+    let policy = documents
+        .manifest
+        .profile(profile)
+        .ok_or_else(|| other("the manifest lacks the profile"))?
+        .clone();
+    let root = config.work.join(format!(
+        "profile-{}",
+        if profile == ProfileId::A { "a" } else { "b" }
+    ));
+    let secrets_dir = root.join("secrets");
+    secrets(&config.binaries, &secrets_dir)?;
+    let mut nodes = BTreeMap::new();
+    for (index, slot) in documents
+        .topology
+        .profile_slots(profile)
+        .into_iter()
+        .enumerate()
+    {
+        let node_root = root.join(&slot.slot);
+        for sub in ["config", "data"] {
+            fs::create_dir_all(node_root.join(sub))?;
+        }
+        let mut hold = [0x70_u8; 16];
+        hold[15] = u8::try_from(index + 1).unwrap_or(0xff);
+        nodes.insert(
+            slot.slot.clone(),
+            Node {
+                slot: slot.slot.clone(),
+                machine: slot.machine.clone(),
+                port: free_port()?,
+                root: node_root,
+                follower: slot.slot != policy.primary,
+                container: None,
+                restarts: 0,
+                hold,
+            },
+        );
+    }
+    let mut relays = Relays::default();
+    let mut client_links = BTreeMap::new();
+    let mut peer_links = BTreeMap::new();
+    for link in &documents.topology.links {
+        let Some(target) = nodes.get(&link.to) else {
+            continue;
+        };
+        let address = relays.add(&link.link, SocketAddr::from(([127, 0, 0, 1], target.port)))?;
+        match link.purpose {
+            LinkPurpose::Client => {
+                client_links.insert(link.to.clone(), address);
+            }
+            LinkPurpose::Peer => {
+                peer_links.insert(
+                    (link.from.clone(), link.to.clone()),
+                    (link.link.clone(), address),
+                );
+            }
+        }
+    }
+    let history = attempt
+        .history_dir()
+        .join(format!("gate-{}.jsonl", database.replace('_', "-")));
+    let recorder = Recorder::create(&history, &format!("gate-{database}"), Language::Rust)?;
+    recorder.record(&Record::Profile(DatabaseProfile {
+        database: database.into(),
+        profile: if profile == ProfileId::A {
+            Profile::A
+        } else {
+            Profile::B
+        },
+    }))?;
+    let mut cluster = Cluster {
+        profile,
+        policy: policy.clone(),
+        database: database.into(),
+        run: run.into(),
+        image: image.into(),
+        secrets: secrets_dir.clone(),
+        nodes,
+        relays,
+        client_links,
+        peer_links,
+        operator: CallMetadata::default(),
+        caller: CallMetadata::default(),
+        module: [0; 32],
+        recorder,
+        head: 0,
+        next_element: 0,
+        counts: Counts::default(),
+        open_faults: BTreeMap::new(),
+        severed: BTreeSet::new(),
+    };
+    // Setup on the primary under local acknowledgement.
+    let primary = policy.primary.clone();
+    cluster.write_config(&primary, None, true)?;
+    cluster.start(&primary, runtime, attempt)?;
+    let port = cluster.node(&primary)?.port;
+    let credential = root.join("operator.credential");
+    let output = cli(
+        &config.binaries,
+        &[
+            "--output",
+            "json",
+            "--endpoint",
+            &format!("https://127.0.0.1:{port}"),
+            "--tls-trust-root",
+            &secrets_dir.join("client-ca.pem").to_string_lossy(),
+            "capability",
+            "bootstrap",
+            "--operator",
+            "--audience",
+            AUDIENCE,
+            "--lifetime-seconds",
+            "86400",
+            "--bearer-output",
+            &credential.to_string_lossy(),
+        ],
+    )?;
+    if !output.contains("\"created\"") {
+        return Err(other("the operator bootstrap did not create a credential"));
+    }
+    cluster.operator = metadata(&fs::read_to_string(&credential)?)?;
+    let mut client = cluster.client(&primary).await?;
+    let replication = create_capability(
+        &mut client,
+        &cluster.operator,
+        "endurance-replicator",
+        global_grant(
+            vec![v1::capability_permission::Permission::ReplicateChangelog(
+                v1::Unit {},
+            )],
+            Vec::new(),
+        ),
+    )
+    .await?;
+    protected(
+        &secrets_dir.join("replication.token"),
+        replication.as_bytes(),
+    )?;
+    cluster.module = deploy(&mut client, &cluster.operator).await?;
+    cluster.caller = application_caller(&mut client, &cluster.operator, cluster.module).await?;
+    let health = cluster.health(&primary).await?;
+    let lineage = Lineage {
+        database_id: health
+            .database_lineage
+            .as_ref()
+            .map(|l| l.database_id.clone())
+            .ok_or_else(|| other("health names no database lineage"))?,
+        incarnation: health.history_incarnation,
+        epoch: health
+            .database_lineage
+            .as_ref()
+            .map_or(1, |l| l.leadership_epoch),
+    };
+    let followers = cluster
+        .nodes
+        .values()
+        .filter(|n| n.follower)
+        .map(|n| (n.slot.clone(), n.hold))
+        .collect::<Vec<_>>();
+    for (_, hold) in &followers {
+        let response = client
+            .register_follower(
+                v1::RegisterFollowerRequest {
+                    request_id: request_id()?,
+                    target: Some(v1::ReplicationFollowerTarget {
+                        database_id: lineage.database_id.clone(),
+                        history_incarnation: lineage.incarnation,
+                        leadership_epoch: lineage.epoch,
+                        hold_id: hold.to_vec(),
+                    }),
+                    hold_budget_sequences: 1_000_000,
+                    expires_at_application_sequence: None,
+                },
+                &cluster.operator,
+            )
+            .await
+            .map_err(|e| client_error("register follower", &e))?;
+        if !matches!(
+            response.result,
+            Some(v1::register_follower_response::Result::Receipt(_))
+        ) {
+            return Err(other("the follower registration was refused"));
+        }
+    }
+    drop(client);
+    // The primary restarts under its profile's policy, then its followers
+    // start from it.
+    cluster.stop(&primary, runtime, attempt)?;
+    cluster.write_config(&primary, None, false)?;
+    cluster.start(&primary, runtime, attempt)?;
+    for (slot, _) in &followers {
+        cluster.write_config(slot, Some(&lineage), false)?;
+        cluster.start(slot, runtime, attempt)?;
+    }
+    // Every follower has attached: each serves a causal read at the head.
+    cluster.write().await?;
+    for (slot, _) in &followers {
+        if cluster.caught_up(slot).await?.is_none() {
+            return Err(other("a follower did not attach to its primary"));
+        }
+    }
+    Ok(cluster)
+}
+
+/// Runs one profile: bring-up, the workload with its scheduled actions,
+/// the measured minimum, the final checkpoint, and teardown.
+#[allow(clippy::too_many_arguments, reason = "one profile's whole context")]
+async fn run_profile(
+    profile: ProfileId,
+    phase: Phase,
+    database: &str,
+    documents: &Documents,
+    config: &GateConfig,
+    runtime: &Runtime,
+    image: &str,
+    run: &str,
+    attempt: &mut Attempt,
+    release: &[String],
+) -> io::Result<()> {
+    attempt.phase_started(phase);
+    let result = drive(
+        profile, phase, database, documents, config, runtime, image, run, attempt,
+    )
+    .await;
+    let (cluster, outcome) = match result {
+        Ok(cluster) => (Some(cluster), Ok(())),
+        Err((cluster, error)) => (cluster, Err(error)),
+    };
+    if let Some(mut cluster) = cluster {
+        let slots = cluster.nodes.keys().cloned().collect::<Vec<_>>();
+        for slot in slots {
+            let _ = cluster.stop(&slot, runtime, attempt);
+        }
+    }
+    for machine in release {
+        attempt.machine_deleted(machine);
+    }
+    attempt.phase_ended(phase);
+    outcome
+}
+
+type Driven = Result<Box<Cluster>, (Option<Box<Cluster>>, io::Error)>;
+
+#[allow(clippy::too_many_arguments, reason = "one profile's whole context")]
+async fn drive(
+    profile: ProfileId,
+    phase: Phase,
+    database: &str,
+    documents: &Documents,
+    config: &GateConfig,
+    runtime: &Runtime,
+    image: &str,
+    run: &str,
+    attempt: &mut Attempt,
+) -> Driven {
+    let mut cluster = match bring_up(
+        profile, database, documents, config, runtime, image, run, attempt,
+    )
+    .await
+    {
+        Ok(cluster) => cluster,
+        Err(error) => return Err((None, error)),
+    };
+    match workload(&mut cluster, profile, phase, documents, runtime, attempt).await {
+        Ok(()) => Ok(Box::new(cluster)),
+        Err(error) => Err((Some(Box::new(cluster)), error)),
+    }
+}
+
+async fn workload(
+    cluster: &mut Cluster,
+    profile: ProfileId,
+    phase: Phase,
+    documents: &Documents,
+    runtime: &Runtime,
+    attempt: &mut Attempt,
+) -> io::Result<()> {
+    let started = Instant::now();
+    let measured_minimum = Duration::from_secs(u64::from(cluster.policy.measured_minutes) * 60);
+    cluster.observe(runtime, attempt).await?;
+    let actions = documents
+        .schedule
+        .actions
+        .iter()
+        .filter(|a| a.phase == phase)
+        .cloned()
+        .collect::<Vec<_>>();
+    for action in &actions {
+        let due = Duration::from_secs(u64::from(action.at_second));
+        while started.elapsed() < due {
+            if attempt.must_tear_down(DELETION_MS) {
+                attempt.stop(StopReason::Deadline, phase);
+                return Ok(());
+            }
+            cluster.step().await?;
+        }
+        let result = cluster.execute(action, runtime, attempt).await?;
+        attempt.action(&result)?;
+        cluster.observe(runtime, attempt).await?;
+    }
+    while started.elapsed() < measured_minimum {
+        if attempt.must_tear_down(DELETION_MS) {
+            attempt.stop(StopReason::Deadline, phase);
+            return Ok(());
+        }
+        cluster.step().await?;
+    }
+    attempt.measured(profile, started.elapsed().as_secs());
+    cluster.checkpoint().await?;
+    cluster.observe(runtime, attempt).await
+}
+
+/// Runs the local exit gate and returns the validator's verdict on its
+/// receipt.
+///
+/// # Errors
+///
+/// Fails if the gate cannot be set up, or the validator rejects its receipt.
+pub fn run(config: &GateConfig) -> io::Result<Verdict> {
+    let runtime = Runtime::podman()?;
+    let documents = documents(&config.fixtures, candidate(&config.binaries)?)?;
+    fs::create_dir_all(&config.work)?;
+    let ledger = config.work.join("ledger.json");
+    let mut attempt = Attempt::begin(
+        &config.work.join("attempt"),
+        &ledger,
+        &documents.manifest,
+        &documents.catalog,
+        &documents.schedule,
+        &documents.topology,
+        None,
+    )?;
+    attempt.preflight(super::host::observe_local()?);
+    let run = documents.manifest.release_candidate.artifact_sha256[..8].to_owned();
+    let image = format!("localhost/endurance-gate:{run}");
+    runtime.build_image(
+        &config.repository,
+        &config.binaries,
+        &config.work.join("image"),
+        &image,
+    )?;
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let load = documents
+        .topology
+        .machines
+        .iter()
+        .find(|m| m.role == super::topology::MachineRole::Load)
+        .map(|m| m.machine.clone())
+        .ok_or_else(|| other("the topology has no load machine"))?;
+    attempt.machine_created(&load)?;
+    // Machines whose last slot is in profile A are released after it.
+    let machines_of = |profile: ProfileId| {
+        documents
+            .topology
+            .profile_slots(profile)
+            .into_iter()
+            .map(|s| s.machine.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let (a_machines, b_machines) = (machines_of(ProfileId::A), machines_of(ProfileId::B));
+    let release_a = a_machines
+        .difference(&b_machines)
+        .filter(|m| **m != load)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut release_b = b_machines.into_iter().collect::<Vec<_>>();
+    release_b.extend(a_machines.into_iter().filter(|m| *m != load));
+    release_b.push(load.clone());
+    let databases = documents
+        .manifest
+        .databases
+        .iter()
+        .map(|d| (d.profile, d.database.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut failure = None;
+    for (profile, phase, release) in [
+        (ProfileId::A, Phase::ProfileA, release_a),
+        (ProfileId::B, Phase::ProfileB, release_b),
+    ] {
+        if attempt.stopped().is_some() {
+            break;
+        }
+        let Some(database) = databases.get(&profile) else {
+            failure = Some(other("the manifest binds no database to a profile"));
+            break;
+        };
+        let outcome = tokio.block_on(run_profile(
+            profile,
+            phase,
+            database,
+            &documents,
+            config,
+            &runtime,
+            &image,
+            &run,
+            &mut attempt,
+            &release,
+        ));
+        if let Err(error) = outcome {
+            attempt.stop(StopReason::Infrastructure, phase);
+            failure = Some(error);
+            break;
+        }
+    }
+    for machine in attempt.live_machines() {
+        attempt.machine_deleted(&machine);
+    }
+    runtime.remove_image(&image);
+    let postflight = super::host::observe_local().ok();
+    let verdict = attempt.seal(config.source.clone(), postflight, &BTreeSet::new(), None);
+    match (failure, verdict) {
+        (Some(error), Ok(verdict)) => Err(other(format!(
+            "the gate stopped early ({error}); the receipt is classified {:?}",
+            verdict.class
+        ))),
+        (_, verdict) => verdict,
+    }
+}

@@ -1,0 +1,289 @@
+{
+  "schema": "riffdb.multi-node-endurance-topology/v1",
+  "kind": "local",
+  "machines": [
+    {
+      "machine": "m1",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "data_disk": {
+        "disk": "d1",
+        "size_gib": 250,
+        "class": "workstation_directory",
+        "device_mapper": false
+      }
+    },
+    {
+      "machine": "m2",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "data_disk": {
+        "disk": "d2",
+        "size_gib": 250,
+        "class": "workstation_directory",
+        "device_mapper": false
+      }
+    },
+    {
+      "machine": "m3",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "data_disk": {
+        "disk": "d3",
+        "size_gib": 250,
+        "class": "workstation_directory",
+        "device_mapper": false
+      }
+    },
+    {
+      "machine": "m4",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "data_disk": {
+        "disk": "d4",
+        "size_gib": 250,
+        "class": "workstation_directory",
+        "device_mapper": false
+      }
+    },
+    {
+      "machine": "m5",
+      "role": "load",
+      "shape": {
+        "vcpu": 8,
+        "memory_gib": 32
+      },
+      "data_disk": {
+        "disk": "d5",
+        "size_gib": 250,
+        "class": "workstation_directory",
+        "device_mapper": false
+      }
+    }
+  ],
+  "slots": [
+    {
+      "slot": "a1",
+      "profile": "a",
+      "machine": "m1"
+    },
+    {
+      "slot": "a2",
+      "profile": "a",
+      "machine": "m2"
+    },
+    {
+      "slot": "a3",
+      "profile": "a",
+      "machine": "m3"
+    },
+    {
+      "slot": "a4",
+      "profile": "a",
+      "machine": "m4"
+    },
+    {
+      "slot": "a5",
+      "profile": "a",
+      "machine": "m5"
+    },
+    {
+      "slot": "b1",
+      "profile": "b",
+      "machine": "m1"
+    },
+    {
+      "slot": "b2",
+      "profile": "b",
+      "machine": "m2"
+    }
+  ],
+  "links": [
+    {
+      "link": "load-a1",
+      "from": "load",
+      "to": "a1",
+      "purpose": "client"
+    },
+    {
+      "link": "a1-a2",
+      "from": "a1",
+      "to": "a2",
+      "purpose": "peer"
+    },
+    {
+      "link": "a1-a3",
+      "from": "a1",
+      "to": "a3",
+      "purpose": "peer"
+    },
+    {
+      "link": "a1-a4",
+      "from": "a1",
+      "to": "a4",
+      "purpose": "peer"
+    },
+    {
+      "link": "a1-a5",
+      "from": "a1",
+      "to": "a5",
+      "purpose": "peer"
+    },
+    {
+      "link": "load-a2",
+      "from": "load",
+      "to": "a2",
+      "purpose": "client"
+    },
+    {
+      "link": "a2-a1",
+      "from": "a2",
+      "to": "a1",
+      "purpose": "peer"
+    },
+    {
+      "link": "a2-a3",
+      "from": "a2",
+      "to": "a3",
+      "purpose": "peer"
+    },
+    {
+      "link": "a2-a4",
+      "from": "a2",
+      "to": "a4",
+      "purpose": "peer"
+    },
+    {
+      "link": "a2-a5",
+      "from": "a2",
+      "to": "a5",
+      "purpose": "peer"
+    },
+    {
+      "link": "load-a3",
+      "from": "load",
+      "to": "a3",
+      "purpose": "client"
+    },
+    {
+      "link": "a3-a1",
+      "from": "a3",
+      "to": "a1",
+      "purpose": "peer"
+    },
+    {
+      "link": "a3-a2",
+      "from": "a3",
+      "to": "a2",
+      "purpose": "peer"
+    },
+    {
+      "link": "a3-a4",
+      "from": "a3",
+      "to": "a4",
+      "purpose": "peer"
+    },
+    {
+      "link": "a3-a5",
+      "from": "a3",
+      "to": "a5",
+      "purpose": "peer"
+    },
+    {
+      "link": "load-a4",
+      "from": "load",
+      "to": "a4",
+      "purpose": "client"
+    },
+    {
+      "link": "a4-a1",
+      "from": "a4",
+      "to": "a1",
+      "purpose": "peer"
+    },
+    {
+      "link": "a4-a2",
+      "from": "a4",
+      "to": "a2",
+      "purpose": "peer"
+    },
+    {
+      "link": "a4-a3",
+      "from": "a4",
+      "to": "a3",
+      "purpose": "peer"
+    },
+    {
+      "link": "a4-a5",
+      "from": "a4",
+      "to": "a5",
+      "purpose": "peer"
+    },
+    {
+      "link": "load-a5",
+      "from": "load",
+      "to": "a5",
+      "purpose": "client"
+    },
+    {
+      "link": "a5-a1",
+      "from": "a5",
+      "to": "a1",
+      "purpose": "peer"
+    },
+    {
+      "link": "a5-a2",
+      "from": "a5",
+      "to": "a2",
+      "purpose": "peer"
+    },
+    {
+      "link": "a5-a3",
+      "from": "a5",
+      "to": "a3",
+      "purpose": "peer"
+    },
+    {
+      "link": "a5-a4",
+      "from": "a5",
+      "to": "a4",
+      "purpose": "peer"
+    },
+    {
+      "link": "load-b1",
+      "from": "load",
+      "to": "b1",
+      "purpose": "client"
+    },
+    {
+      "link": "b1-b2",
+      "from": "b1",
+      "to": "b2",
+      "purpose": "peer"
+    },
+    {
+      "link": "load-b2",
+      "from": "load",
+      "to": "b2",
+      "purpose": "client"
+    },
+    {
+      "link": "b2-b1",
+      "from": "b2",
+      "to": "b1",
+      "purpose": "peer"
+    }
+  ]
+}

@@ -1,0 +1,239 @@
+//! Action results: one bounded line per executed action, carrying an
+//! evidence digest, numeric frontiers, and the witness that proves the fault
+//! reached its path. Exit status alone is never evidence.
+
+use super::catalog::Catalog;
+use super::{ACTION_RESULT_SCHEMA, Finding, FindingCode, MAX_TEXT, is_identifier, is_sha256_hex};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read as _, Write as _};
+use std::path::Path;
+
+/// The longest action-result line.
+pub const MAX_LINE: usize = 4096;
+/// The most action results one attempt may hold.
+pub const MAX_RESULTS: usize = super::schedule::MAX_ACTIONS + 1024;
+
+/// How an action ended.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// It ran and its observation was recorded.
+    Ok,
+    /// It did not run.
+    Skipped,
+    /// It ran and failed.
+    Failed,
+}
+
+/// Why an action was skipped.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// A prerequisite package of its scenario is not closed.
+    PrerequisiteOpen,
+    /// The placement cannot carry it (a clock step on a container).
+    UnsupportedPlacement,
+    /// Anything else.
+    Other,
+}
+
+/// The observation proving the fault reached its path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Witness {
+    /// What was observed, bounded and redaction-safe.
+    pub observation: String,
+    /// When, in Unix milliseconds.
+    pub observed_ms: u64,
+}
+
+/// One action's result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionResult {
+    /// [`ACTION_RESULT_SCHEMA`].
+    pub schema: String,
+    /// The action's identifier.
+    pub action: String,
+    /// The scenario it served, if any.
+    pub scenario: Option<String>,
+    /// The action's kind.
+    pub kind: String,
+    /// The targeted slot, if any.
+    pub slot: Option<String>,
+    /// The links it named.
+    pub links: Vec<String>,
+    /// When it started, Unix milliseconds.
+    pub started_ms: u64,
+    /// When it finished, Unix milliseconds.
+    pub finished_ms: u64,
+    /// How it ended.
+    pub outcome: Outcome,
+    /// Why it was skipped.
+    pub skipped: Option<SkipReason>,
+    /// SHA-256 of the bounded evidence observed.
+    pub evidence_sha256: String,
+    /// The relevant frontier before the action.
+    pub before: Option<u64>,
+    /// The relevant frontier after it.
+    pub after: Option<u64>,
+    /// Its witness.
+    pub witness: Option<Witness>,
+}
+
+impl ActionResult {
+    /// Structural findings for one line.
+    #[must_use]
+    pub fn findings(&self) -> Vec<Finding> {
+        let ok = self.schema == ACTION_RESULT_SCHEMA
+            && is_identifier(&self.action)
+            && is_identifier(&self.kind)
+            && self.slot.as_deref().is_none_or(is_identifier)
+            && self.links.len() <= super::schedule::MAX_PARTITION_LINKS
+            && self.links.iter().all(|l| is_identifier(l))
+            && self.finished_ms >= self.started_ms
+            && is_sha256_hex(&self.evidence_sha256)
+            && (self.outcome == Outcome::Skipped) == self.skipped.is_some()
+            && self
+                .witness
+                .as_ref()
+                .is_none_or(|w| !w.observation.is_empty() && w.observation.len() <= MAX_TEXT);
+        if ok {
+            Vec::new()
+        } else {
+            vec![Finding::new(
+                FindingCode::Malformed,
+                format!("action result {:.64} is malformed", self.action),
+            )]
+        }
+    }
+}
+
+/// Appends action results, one line each, synced.
+pub struct ActionLog {
+    out: File,
+    count: usize,
+}
+
+impl ActionLog {
+    /// Creates a new action-result file.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the file exists or cannot be created.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let out = File::options().write(true).create_new(true).open(path)?;
+        Ok(Self { out, count: 0 })
+    }
+
+    /// Appends one result.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the result is malformed, oversized, past the bound, or
+    /// cannot be written.
+    pub fn append(&mut self, result: &ActionResult) -> io::Result<()> {
+        if !result.findings().is_empty() || self.count >= MAX_RESULTS {
+            return Err(super::invalid("malformed or excess action result"));
+        }
+        let mut line = serde_json::to_vec(result).map_err(io::Error::other)?;
+        if line.len() > MAX_LINE {
+            return Err(super::invalid("action result line exceeds its bound"));
+        }
+        line.push(b'\n');
+        self.out.write_all(&line)?;
+        self.out.sync_data()?;
+        self.count += 1;
+        Ok(())
+    }
+}
+
+/// Every result in an action-result file and the file's digest.
+///
+/// # Errors
+///
+/// Fails if the file is unreadable, a line is oversized or malformed, or the
+/// file holds too many lines.
+pub fn read(path: &Path) -> io::Result<(Vec<ActionResult>, String)> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut digest = Sha256::new();
+    let mut results = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        if line.len() > MAX_LINE || !line.ends_with(b"\n") || results.len() >= MAX_RESULTS {
+            return Err(super::invalid("action result line exceeds its bound"));
+        }
+        digest.update(&line);
+        let result: ActionResult = serde_json::from_slice(&line[..line.len() - 1])
+            .map_err(|_| super::invalid("action result does not parse"))?;
+        results.push(result);
+    }
+    Ok((results, crate::history::recorder::hex(&digest.finalize())))
+}
+
+/// One scenario's coverage, derived from action results.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Coverage {
+    /// The scenario.
+    pub id: String,
+    /// Actions that ran.
+    pub runs: u32,
+    /// Actions that ran with their witness recorded.
+    pub witnessed: u32,
+    /// Actions skipped for an open prerequisite.
+    pub skipped_prerequisite: u32,
+    /// Actions skipped for any other reason, or failed.
+    pub skipped_other: u32,
+}
+
+/// Each catalog scenario's coverage, in catalog order.
+#[must_use]
+pub fn coverage(catalog: &Catalog, results: &[ActionResult]) -> Vec<Coverage> {
+    let mut by_id: BTreeMap<&str, Coverage> = catalog
+        .scenarios
+        .iter()
+        .map(|s| {
+            (
+                s.id.as_str(),
+                Coverage {
+                    id: s.id.clone(),
+                    ..Coverage::default()
+                },
+            )
+        })
+        .collect();
+    for result in results {
+        let Some(entry) = result.scenario.as_deref().and_then(|id| by_id.get_mut(id)) else {
+            continue;
+        };
+        match (result.outcome, result.skipped) {
+            (Outcome::Ok, _) => {
+                entry.runs += 1;
+                if result.witness.is_some() {
+                    entry.witnessed += 1;
+                }
+            }
+            (Outcome::Skipped, Some(SkipReason::PrerequisiteOpen)) => {
+                entry.skipped_prerequisite += 1;
+            }
+            (Outcome::Skipped | Outcome::Failed, _) => entry.skipped_other += 1,
+        }
+    }
+    catalog
+        .scenarios
+        .iter()
+        .filter_map(|s| by_id.remove(s.id.as_str()))
+        .collect()
+}

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# req: END-019, END-026
+# The multi-node endurance battery check (ADR-0386 decisions 2 to 6,
+# ADR-0385 decisions 17 and 18):
+#
+#   1. the validator self-test derives every failure class it plants;
+#   2. no committed file is a cloud topology description, or a topology,
+#      receipt, or evidence document carrying a zone, address, project, or
+#      resource name;
+#   3. every committed evidence document passes the disclosure scan
+#      (slots and specifications only);
+#   4. the operator-local cloud topology pattern stays ignored.
+#
+# `--self-test` proves step 2 refuses a planted cloud topology.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+binary() {
+  cargo build --quiet --locked -p riffdb-testkit-server --bin multi-node-endurance
+  printf '%s\n' "${CARGO_TARGET_DIR:-$root/target}/debug/multi-node-endurance"
+}
+
+committed_files() {
+  # Every tracked topology-shaped document, and everything under the
+  # endurance fixtures and evidence.
+  git ls-files -z -- \
+    'fixtures/endurance/*.json' \
+    'release/evidence/multi-node-endurance/**' \
+    '*topology*.json' \
+    | tr '\0' '\n' | sort -u
+}
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+bin="$(binary)"
+
+if [[ "${1:-}" == "--self-test" ]]; then
+  cat >"$work/multi-node-topology-cloud-planted.json" <<'JSON'
+{"schema":"riffdb.multi-node-endurance-topology/v1","kind":"cloud","machines":[],"slots":[],"links":[]}
+JSON
+  if "$bin" check-committed "$work/multi-node-topology-cloud-planted.json" >/dev/null; then
+    echo "check-multi-node-endurance: a planted cloud topology passed" >&2
+    exit 1
+  fi
+  printf '%s\n' '{"kind":"local","note":"zones/zone-a/instances/test1"}' >"$work/evidence.json"
+  if "$bin" check-evidence "$work/evidence.json" >/dev/null; then
+    echo "check-multi-node-endurance: a planted resource name passed" >&2
+    exit 1
+  fi
+  if ! git check-ignore -q --no-index "fixtures/endurance/multi-node-topology-cloud-v1.json"; then
+    echo "check-multi-node-endurance: the cloud topology pattern is not ignored" >&2
+    exit 1
+  fi
+  echo "check-multi-node-endurance self-test: ok"
+  exit 0
+fi
+
+"$bin" self-test --work "$work/self-test" >"$work/self-test.log" || {
+  grep -v '^ok ' "$work/self-test.log" >&2
+  exit 1
+}
+tail -n 1 "$work/self-test.log"
+
+mapfile -t files < <(committed_files)
+if ((${#files[@]} > 0)); then
+  "$bin" check-committed "${files[@]}"
+fi
+mapfile -t evidence < <(git ls-files -- 'release/evidence/multi-node-endurance/**')
+if ((${#evidence[@]} > 0)); then
+  "$bin" check-evidence "${evidence[@]}"
+fi
+if ! git check-ignore -q --no-index "fixtures/endurance/multi-node-topology-cloud-v1.json"; then
+  echo "check-multi-node-endurance: the cloud topology pattern is not ignored" >&2
+  exit 1
+fi
+echo "check-multi-node-endurance: ${#files[@]} committed documents clean"

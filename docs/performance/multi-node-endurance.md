@@ -1002,8 +1002,41 @@ replication, so it contributes seeded schedules and nothing else here. The
 existing fault script is single-node and its "network interrupt" is a process
 stop.
 
-To build: multi-machine orchestration, phase deadlines, teardown, ledger, and
-role tracking; a per-link relay that severs, delays, and forms non-transitive
-partitions; the device-mapper storage stall and the clock step; the
-pre-phase 0.2.5 driver; the `orderdesk` application and the TicketDesk
-additions; the scenario catalog and set; the receipt and its validator.
+Built by WP-971 (`riffdb_testkit_server::endurance`, driven by
+`./scripts/multi-node-endurance`): the topology, manifest, catalog,
+schedule, action-result, observation, ledger, provider-summary, host-validity,
+and receipt documents; attempt registration before any machine, phase and
+cumulative deadlines with automatic teardown, and role tracking; the per-link
+relay that severs, delays, and forms non-transitive partitions; signals, and
+on separate machines the device-mapper stall of the data disk and the clock
+step with time synchronisation disabled; provider-record binding from a
+Compute Engine export; and the validator, which derives the class itself and
+checks the history through the checker under the manifest's
+database-to-profile binding (`Manifest::checker_config`). Its self-test plants
+every failure class. `./scripts/check-multi-node-endurance` (in the full
+battery) runs that self-test and refuses a committed cloud topology or an
+evidence document naming anything but slots and specifications;
+`multi-node-topology-cloud*.json` is ignored.
+
+`./scripts/check-multi-node-endurance-local` is the local exit gate: from
+`fixtures/endurance/multi-node-topology-local-v1.json`, a five-node profile A
+cluster (quorum acknowledgement, one follower) and a two-node hardened
+profile B pair start from the candidate's release image in workstation
+containers, every peer and client connection through its link's relay. A
+relayed partition and a kill run in each profile under a sequential recorded
+workload, the final checkpoint pages every log from every node, and the
+receipt must classify `shake_down`. It needs podman and release binaries and
+creates no cloud resource.
+
+Cloud execution is plan-only in this release: `multi-node-endurance plan`
+prints the provisioning, fault, and teardown steps for an operator-local cloud
+topology (generic `test<N>` resource names only) and runs nothing. The first
+run of those steps on separate machines is WP-975's calibration.
+
+The local gate has no control plane: until ADR-0387's control plane lands,
+profile A runs without voters or automatic failover, its followers are
+registered followers, and the kill targets a follower in profile A and the
+primary in profile B (a restart, not a failover).
+
+Still to build: the history phase driver; the `orderdesk` application and the
+TicketDesk additions; the scenario set.

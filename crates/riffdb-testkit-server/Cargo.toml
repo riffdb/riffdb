@@ -12,11 +12,19 @@ default = []
 [dependencies]
 riffdb-errors = { path = "../riffdb-errors", version = "0.2.5", default-features = false }
 riffdb-testkit = { path = "../riffdb-testkit", version = "0.2.5", default-features = false }
+# The multi-node endurance exit gate drives release containers through the
+# public Rust client only (ADR-0386 decision 5's interface-safety test).
+riffdb-client-rust = { path = "../riffdb-client-rust", version = "0.2.5", default-features = false }
+riffdb-config = { path = "../riffdb-config", version = "0.2.5", default-features = false }
+riffdb-contract-compiler = { path = "../riffdb-contract-compiler", version = "0.2.5" }
+tokio = { version = "=1.54.1", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
 # The endurance history recorder reads CLOCK_MONOTONIC, the one clock every
 # language recorder on the load machine shares (ADR-0385 decision 12).
 rustix = { version = "=1.1.4", default-features = false, features = ["std", "time"] }
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+# Endurance evidence binds every document by SHA-256 (ADR-0385 decision 18).
+sha2 = { version = "=0.11.1", default-features = false }
 
 [dev-dependencies]
 base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
@@ -53,6 +61,14 @@ riffdb-server = { path = "../riffdb-server", version = "0.2.5", default-features
 prost = { version = "=0.14.4", default-features = false, features = ["std"] }
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
 tonic = { version = "=0.14.9", default-features = false, features = ["channel", "tls-ring"] }
+
+[[test]]
+name = "multi_node_endurance"
+path = "../../tests/multi_node_endurance.rs"
+
+[[test]]
+name = "multi_node_endurance_harness"
+path = "../../tests/multi_node_endurance_harness.rs"
 
 [[test]]
 name = "endurance_history"

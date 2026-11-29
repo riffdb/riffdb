@@ -1,0 +1,272 @@
+#![forbid(unsafe_code)]
+// req: END-013, END-019
+//! The multi-node endurance validator at its public boundary: a receipt and
+//! its bound documents in, a classification out.
+//!
+//! One complete qualifying campaign attempt is built from the ADR-0386
+//! topology shape, a frozen manifest, a catalog and schedule, witnessed
+//! action results, the ledger, provider records, host validity, and a clean
+//! recorded history. Each self-test case plants one failure class of
+//! ADR-0385 decisions 9, 17, and 18 or ADR-0386 decisions 2 to 6 and states
+//! the class or rejection the validator must derive.
+
+use riffdb_testkit::scratch::ScratchDir;
+use riffdb_testkit_server::endurance::budget::{
+    CAMPAIGN_CEILING_MINUTES, CAMPAIGN_PHASES, Lifetime, MINUTE_MS, Phase, deadline_ms,
+    planned_machine_minutes, teardown_due, used_machine_ms,
+};
+use riffdb_testkit_server::endurance::disclosure::{DisclosureClass, classify_text, scan};
+use riffdb_testkit_server::endurance::selftest::{self, Bundle, Expect, T0};
+use riffdb_testkit_server::endurance::topology::check_committed;
+use riffdb_testkit_server::endurance::validate::Classification;
+use riffdb_testkit_server::endurance::{FindingCode, canonical_bytes};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+fn run_cases(root: &Path, requirement: Option<&str>) -> usize {
+    let cases = selftest::cases();
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    for (index, case) in cases.iter().enumerate() {
+        if requirement.is_some_and(|r| r != case.requirement) {
+            continue;
+        }
+        ran += 1;
+        let result = selftest::run_case(case, root, index).expect("the case runs");
+        if let Some(mismatch) = result.mismatch {
+            failures.push(format!("{}: {mismatch}", case.name));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "self-test mismatches:\n{}",
+        failures.join("\n")
+    );
+    ran
+}
+
+#[test]
+fn multi_node_endurance_validator_rejects_every_failure_class() {
+    let scratch = ScratchDir::new("multi-node-endurance-classes").expect("scratch");
+    let ran = run_cases(scratch.path(), None);
+    assert_eq!(ran, selftest::cases().len());
+    // The named classes of END-019 are among the cases.
+    let names = selftest::cases()
+        .iter()
+        .map(|c| c.name)
+        .collect::<BTreeSet<_>>();
+    for required in [
+        "missing catalog ID: a scenario absent from the run",
+        "unwitnessed scenario",
+        "oracle violation inside a host-invalid window",
+        "unregistered attempt",
+        "clean campaign attempt",
+    ] {
+        assert!(names.contains(required), "no case {required}");
+    }
+    // Every class of decision 17 except shake_down is derived by some case;
+    // shake_down is proven by the local exit gate's receipt.
+    let derived = selftest::cases()
+        .iter()
+        .filter_map(|c| match c.expect {
+            Expect::Class(class, _) => Some(class),
+            Expect::Rejected(_) => None,
+        })
+        .collect::<BTreeSet<_>>();
+    for class in [
+        Classification::Qualifying,
+        Classification::Partial,
+        Classification::Failed,
+        Classification::InvalidHost,
+        Classification::Interrupted,
+        Classification::OverBudget,
+    ] {
+        assert!(derived.contains(&class), "no case derives {class:?}");
+    }
+}
+
+#[test]
+fn multi_node_endurance_validator_classifies_a_shake_down_as_never_qualifying() {
+    let scratch = ScratchDir::new("multi-node-endurance-shake-down").expect("scratch");
+    let mut bundle = Bundle::campaign();
+    bundle.manifest.kind = riffdb_testkit_server::endurance::manifest::AttemptKind::ShakeDown;
+    bundle.receipt.kind = bundle.manifest.kind;
+    bundle.ledger.entries[0].kind = bundle.manifest.kind;
+    bundle.topology.kind = riffdb_testkit_server::endurance::topology::TopologyKind::Local;
+    let verdict = bundle
+        .verdict(scratch.path(), Some((Classification::ShakeDown, None)))
+        .expect("validates");
+    assert_eq!(
+        verdict.class,
+        Some(Classification::ShakeDown),
+        "{:?}",
+        verdict.findings
+    );
+    assert!(!verdict.qualifying());
+    // A shake-down with an oracle violation is still failed (decision 17).
+    let mut bundle = Bundle::campaign();
+    bundle.manifest.kind = riffdb_testkit_server::endurance::manifest::AttemptKind::ShakeDown;
+    bundle.receipt.kind = bundle.manifest.kind;
+    bundle.ledger.entries[0].kind = bundle.manifest.kind;
+    bundle.topology.kind = riffdb_testkit_server::endurance::topology::TopologyKind::Local;
+    for record in &mut bundle.history[0] {
+        if let riffdb_testkit_server::history::record::Record::Log(log) = record {
+            log.elements.pop();
+            log.length -= 1;
+        }
+    }
+    let verdict = bundle
+        .verdict(
+            &scratch.path().join("failed"),
+            Some((Classification::Failed, None)),
+        )
+        .expect("validates");
+    assert_eq!(
+        verdict.class,
+        Some(Classification::Failed),
+        "{:?}",
+        verdict.findings
+    );
+}
+
+// req: END-025
+#[test]
+fn multi_node_endurance_validator_enforces_attempt_budget_and_teardown() {
+    // The frozen table fits the ceiling with the stated 1.25 machine-hours
+    // of margin.
+    assert_eq!(planned_machine_minutes(&CAMPAIGN_PHASES), 8805);
+    assert_eq!(CAMPAIGN_CEILING_MINUTES, 148 * 60);
+    // The pre-measurement deadline is cumulative from the attempt's start.
+    let pre = CAMPAIGN_PHASES[0];
+    assert_eq!(pre.phase, Phase::PreMeasurement);
+    assert_eq!(deadline_ms(&pre, T0, T0 + 7_000_000), T0 + 180 * MINUTE_MS);
+    let close_out = CAMPAIGN_PHASES[5];
+    assert_eq!(
+        deadline_ms(&close_out, T0, T0 + 1000),
+        T0 + 1000 + 15 * MINUTE_MS
+    );
+    // Teardown starts when used machine time plus deletion time reaches
+    // the ceiling, not after.
+    let live = vec![
+        Lifetime {
+            created_ms: T0,
+            deleted_ms: None,
+        };
+        5
+    ];
+    let ceiling_ms = CAMPAIGN_CEILING_MINUTES * MINUTE_MS;
+    let deletion = 5 * MINUTE_MS;
+    let due_at = T0 + (ceiling_ms - 5 * deletion) / 5;
+    assert!(!teardown_due(
+        &live,
+        due_at - 1000,
+        deletion,
+        CAMPAIGN_CEILING_MINUTES
+    ));
+    assert!(teardown_due(
+        &live,
+        due_at,
+        deletion,
+        CAMPAIGN_CEILING_MINUTES
+    ));
+    // A machine without a deletion record keeps counting.
+    assert_eq!(used_machine_ms(&live[..1], T0 + 1000), 1000);
+
+    let scratch = ScratchDir::new("multi-node-endurance-budget").expect("scratch");
+    let ran = run_cases(scratch.path(), Some("END-025"));
+    assert!(ran >= 6, "the END-025 cases ran: {ran}");
+}
+
+// req: END-026
+#[test]
+fn multi_node_endurance_rejects_a_committed_cloud_topology() {
+    let shape = selftest::campaign_topology();
+    let local = {
+        let mut local = shape.clone();
+        local.kind = riffdb_testkit_server::endurance::topology::TopologyKind::Local;
+        local
+    };
+    let local_bytes = canonical_bytes(&local).expect("serializes");
+    assert!(
+        check_committed(
+            "fixtures/endurance/multi-node-topology-local-v1.json",
+            &local_bytes
+        )
+        .is_empty()
+    );
+    // The shape of a cloud topology, without placement, is a cloud kind.
+    let cloud_bytes = canonical_bytes(&shape).expect("serializes");
+    let findings = check_committed("fixtures/endurance/anything.json", &cloud_bytes);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.code == FindingCode::CommittedCloudTopology)
+    );
+    // A local description carrying a zone, an address, or a resource name.
+    for (key, value) in [
+        ("zone", "us-central1-a"),
+        ("address", "192.0.2.10"),
+        ("resource", "test1"),
+    ] {
+        let mut value_json: serde_json::Value =
+            serde_json::from_slice(&local_bytes).expect("parses");
+        value_json["machines"][0][key] = serde_json::Value::String(value.into());
+        let bytes = serde_json::to_vec(&value_json).expect("serializes");
+        let findings = check_committed("docs/multi-node-topology-local.json", &bytes);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.code == FindingCode::CommittedCloudTopology),
+            "{key}: {findings:?}"
+        );
+    }
+    // A file named like a cloud topology fails whatever it holds.
+    assert!(!check_committed("multi-node-topology-cloud.json", &local_bytes).is_empty());
+    // An unrelated JSON document is not a topology.
+    assert!(check_committed("fixtures/other.json", br#"{"a": 1}"#).is_empty());
+}
+
+// req: END-018
+#[test]
+fn multi_node_endurance_evidence_names_slots_only() {
+    // Slot names and specifications pass.
+    let shape = serde_json::to_value(selftest::campaign_topology().shape()).expect("value");
+    let mut without_kind = shape.clone();
+    without_kind["kind"] = serde_json::Value::String("local".into());
+    assert!(scan(&without_kind).is_empty(), "{:?}", scan(&without_kind));
+    for text in [
+        "a1",
+        "b2",
+        "m5",
+        "8 vCPU, AMD EPYC 9B14",
+        "250 GiB",
+        "riffdbd-ready",
+    ] {
+        assert_eq!(classify_text(text), None, "{text}");
+    }
+    for (text, class) in [
+        ("192.0.2.10", DisclosureClass::Address),
+        ("2001:db8::1", DisclosureClass::Address),
+        ("https://example.com/x", DisclosureClass::Address),
+        ("bench.example.com", DisclosureClass::Hostname),
+        ("test3", DisclosureClass::ResourceName),
+        ("us-central1-a", DisclosureClass::Zone),
+        ("projects/some-project", DisclosureClass::ProjectOrAccount),
+        ("Bearer abc", DisclosureClass::Credential),
+        ("--config", DisclosureClass::ProcessArguments),
+        ("line one\nline two", DisclosureClass::RawLog),
+        ("/home/operator", DisclosureClass::HomePath),
+    ] {
+        assert_eq!(classify_text(text), Some(class), "{text}");
+    }
+    let scratch = ScratchDir::new("multi-node-endurance-disclosure").expect("scratch");
+    let ran = run_cases(scratch.path(), Some("END-018"));
+    assert!(ran >= 9, "the END-018 cases ran: {ran}");
+}
+
+#[test]
+fn multi_node_endurance_validator_rejects_a_different_campaign() {
+    let scratch = ScratchDir::new("multi-node-endurance-campaign").expect("scratch");
+    let ran = run_cases(scratch.path(), Some("END-013"));
+    assert!(ran >= 9, "the END-013 cases ran: {ran}");
+}
