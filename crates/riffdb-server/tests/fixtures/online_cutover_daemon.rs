@@ -62,8 +62,11 @@ fn main() -> std::process::ExitCode {
         let tail_paused_once = Arc::new(AtomicBool::new(false));
         let snapshot_paused_once = Arc::new(AtomicBool::new(false));
         let held_guard = Arc::new(Mutex::new(None));
-        let park_at = std::env::var("RIFFDB_CUTOVER_PARK_AT").ok();
-        let parked_once = AtomicBool::new(false);
+        // A comma-separated list of proposal edges, each parked once.
+        let park_at: Vec<String> = std::env::var("RIFFDB_CUTOVER_PARK_AT")
+            .map(|points| points.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
+        let parked_once = Mutex::new(std::collections::BTreeSet::<String>::new());
 
         assert!(install_online_cutover_probe(move |point, gate| {
             match point {
@@ -116,8 +119,11 @@ fn main() -> std::process::ExitCode {
                 | Point::WithdrawalCommitted => {
                     let name = format!("{point:?}");
                     write_marker(&dir, &format!("reached.{name}"));
-                    if park_at.as_deref() == Some(name.as_str())
-                        && !parked_once.swap(true, Ordering::AcqRel)
+                    if park_at.contains(&name)
+                        && parked_once
+                            .lock()
+                            .expect("parked edges lock")
+                            .insert(name.clone())
                     {
                         wait_for_marker(&dir, &format!("release.{name}"), Duration::from_secs(120));
                     }

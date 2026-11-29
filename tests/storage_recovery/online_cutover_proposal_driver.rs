@@ -16,6 +16,9 @@ struct ParkedProposal {
     client: RiffDbClient,
     app_meta: CallMetadata,
     operation_id: ContractMigrationOperationId,
+    /// With [`ParkedProposal::start_fenceable`]: the fence capability, the
+    /// registered follower target and its registration generation.
+    fence: Option<(CallMetadata, v1::ReplicationFollowerTarget, u64)>,
 }
 
 /// Where the driver parks: the proposal edges of the fixture daemon, or the
@@ -46,12 +49,23 @@ const ROWS: u64 = 12;
 
 impl ParkedProposal {
     async fn start(label: &str, seed: u8, park: ParkAt) -> Self {
+        Self::start_inner(label, seed, &[park], false).await
+    }
+
+    /// As [`Self::start`], parked at each of `parks` in turn, with a follower
+    /// registered and a fence capability made before the migration starts.
+    async fn start_fenceable(label: &str, seed: u8, parks: &[ParkAt]) -> Self {
+        Self::start_inner(label, seed, parks, true).await
+    }
+
+    async fn start_inner(label: &str, seed: u8, parks: &[ParkAt], fenceable: bool) -> Self {
+        let park = parks[0];
         let fixture = ClusterFixture::new(label);
         let barrier_dir = fixture.root.path().join("cutover-barriers");
         fs::create_dir_all(&barrier_dir).expect("create barrier dir");
         let mut boot = fixture.start("primary", None);
         fixture.stop(&mut boot);
-        let (_lineage, admin_meta) = fixture.seed_primary_bootstrap();
+        let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
 
         let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
         let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
@@ -66,10 +80,24 @@ impl ParkedProposal {
         .expect("plan");
         let mig_bytes = plan.canonical_migration_bundle().to_vec();
 
-        let envs: Vec<(&str, &str)> = match park {
-            ParkAt::BeforeProposal => vec![("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL", "1")],
-            ParkAt::Edge(point) => vec![("RIFFDB_CUTOVER_PARK_AT", point)],
-        };
+        let edges = parks
+            .iter()
+            .filter_map(|park| match park {
+                ParkAt::Edge(point) => Some(*point),
+                ParkAt::BeforeProposal => None,
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut envs: Vec<(&str, &str)> = Vec::new();
+        if parks
+            .iter()
+            .any(|park| matches!(park, ParkAt::BeforeProposal))
+        {
+            envs.push(("RIFFDB_CUTOVER_PAUSE_AFTER_TAIL", "1"));
+        }
+        if !edges.is_empty() {
+            envs.push(("RIFFDB_CUTOVER_PARK_AT", edges.as_str()));
+        }
         let primary = fixture.start_cutover_fixture(&barrier_dir, &envs);
         let mut client = fixture.client("primary").await;
         deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
@@ -85,6 +113,36 @@ impl ParkedProposal {
         for id in 1..=ROWS {
             exec_save_row(&mut client, &app_meta, Some(1), id, (id * 3) as i64).await;
         }
+        let fence = if fenceable {
+            let fence_meta =
+                super::promotion_mid_backfill::create_fence_capability(&mut client, &admin_meta)
+                    .await;
+            let target = v1::ReplicationFollowerTarget {
+                database_id: lineage.database_id().as_bytes().to_vec(),
+                history_incarnation: lineage.history_incarnation(),
+                leadership_epoch: lineage.leadership_epoch().get(),
+                hold_id: [7_u8; 16].to_vec(),
+            };
+            let Some(v1::register_follower_response::Result::Receipt(registered)) = client
+                .register_follower(
+                    v1::RegisterFollowerRequest {
+                        request_id: next_request_id(),
+                        target: Some(target.clone()),
+                        hold_budget_sequences: 4096,
+                        expires_at_application_sequence: None,
+                    },
+                    &admin_meta,
+                )
+                .await
+                .expect("register follower")
+                .result
+            else {
+                panic!("follower registration receipt");
+            };
+            Some((fence_meta, target, registered.registration_generation))
+        } else {
+            None
+        };
         let operation_id = operation_id(seed.wrapping_add(1));
         let apply = client
             .apply_contract_migration(
@@ -114,6 +172,7 @@ impl ParkedProposal {
             client,
             app_meta,
             operation_id,
+            fence,
         }
     }
 
@@ -340,4 +399,274 @@ async fn while_proposed_reads_and_status_answer_and_a_write_parks_until_the_succ
         "the parked write landed on the generation that survived"
     );
     parked.stop();
+}
+
+async fn control_while_proposed(
+    parked: &mut ParkedProposal,
+    abort: bool,
+) -> v1::ContractMigrationOperation {
+    let mut control = parked.fixture.client("primary").await;
+    let meta = parked.app_meta.clone();
+    let operation = parked.operation_id.as_bytes().to_vec();
+    let call = tokio::spawn(async move {
+        if abort {
+            match control
+                .abort_contract_migration(
+                    v1::AbortContractMigrationRequest {
+                        request_id: next_request_id(),
+                        operation_id: operation,
+                    },
+                    &meta,
+                )
+                .await
+                .expect("abort while proposed")
+                .result
+            {
+                Some(v1::abort_contract_migration_response::Result::Found(found)) => found,
+                other => panic!("abort answered {other:?}"),
+            }
+        } else {
+            match control
+                .pause_contract_migration(
+                    v1::PauseContractMigrationRequest {
+                        request_id: next_request_id(),
+                        operation_id: operation,
+                    },
+                    &meta,
+                )
+                .await
+                .expect("pause while proposed")
+                .result
+            {
+                Some(v1::pause_contract_migration_response::Result::Found(found)) => found,
+                other => panic!("pause answered {other:?}"),
+            }
+        }
+    });
+    // The control found the receipt Proposed and asked the driver to
+    // withdraw before the driver decides.
+    wait_for_barrier_file(&parked.barrier_dir, "reached.WithdrawalRequested").await;
+    release_barrier_file(
+        &parked.barrier_dir,
+        &ParkAt::Edge("ProposalDurable").release(),
+    );
+    let answered = call.await.expect("control task");
+    assert!(
+        parked
+            .barrier_dir
+            .join("reached.WithdrawalCommitted")
+            .exists(),
+        "the driver committed the withdrawal before the control answered"
+    );
+    assert!(
+        !parked
+            .barrier_dir
+            .join("reached.ActivatingDurable")
+            .exists(),
+        "a withdrawn attempt never activates"
+    );
+    answered
+}
+
+// Pause of a Proposed attempt is a withdrawal committed by the driver, then
+// the pause; the stage is kept, and resume proposes again and completes.
+// req: CQA-005, MIG-022, MIG-023, MIG-024
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_while_proposed_withdraws_keeps_the_stage_and_resume_proposes_again() {
+    let mut parked =
+        ParkedProposal::start("proposal-pause", 0x80, ParkAt::Edge("ProposalDurable")).await;
+    // A write that parks on the open proposal is answered by the predecessor
+    // once the withdrawal releases it: the predecessor never closed.
+    let parked_write = {
+        let mut client = parked.client.clone();
+        let meta = parked.app_meta.clone();
+        tokio::spawn(async move {
+            exec_save_row(&mut client, &meta, Some(1), ROWS + 1, 5).await;
+        })
+    };
+    let paused = control_while_proposed(&mut parked, false).await;
+    parked_write
+        .await
+        .expect("the parked write is answered by the predecessor");
+    assert_eq!(
+        read_row_i64_fields(&mut parked.client, &parked.app_meta, ROWS + 1, &[2]).await,
+        Some(vec![5]),
+        "the parked write committed on the predecessor"
+    );
+    assert_eq!(
+        paused.online_phase,
+        v1::OnlineContractMigrationPhase::Paused as i32,
+        "{paused:?}"
+    );
+    assert_eq!(
+        active_contract_version(&mut parked.client, &parked.app_meta).await,
+        1,
+        "the predecessor still serves"
+    );
+    parked.stop();
+    let receipt = parked.receipt();
+    assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::Paused);
+    assert_eq!(receipt.proposal_attempts(), 1);
+    assert_eq!(
+        receipt.last_withdrawal(),
+        Some(riffdb_storage_api::OnlineMigrationWithdrawalReasonV1::Paused)
+    );
+    assert!(parked.stage_exists(), "the withdrawal kept the stage");
+    assert!(!parked.sidecar_exists(), "the drained sidecar is gone");
+    let backup = receipt.backup_name().cloned();
+    match riffdb_storage_redb::read_online_migration_sync_event_fixture(
+        &parked.fixture.database("primary"),
+        parked.operation_id,
+    )
+    .expect("read sync row")
+    .expect("sync row")
+    {
+        riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare) => {
+            assert_eq!(prepare.withdrawn_attempt(), NonZeroU64::new(1));
+        }
+        other => panic!("the withdrawal rewrites the Prepare, found {other:?}"),
+    }
+
+    parked.primary = parked.fixture.start("primary", None);
+    parked.client = parked.fixture.client("primary").await;
+    let resumed = parked
+        .client
+        .resume_contract_migration(
+            v1::ResumeContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: parked.operation_id.as_bytes().to_vec(),
+            },
+            &parked.app_meta,
+        )
+        .await
+        .expect("resume");
+    assert!(matches!(
+        resumed.result,
+        Some(v1::resume_contract_migration_response::Result::Found(_))
+    ));
+    let terminal =
+        wait_for_migration_terminal(&mut parked.client, &parked.app_meta, parked.operation_id)
+            .await;
+    assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
+    parked.assert_successor_serves().await;
+    parked.stop();
+    let receipt = parked.receipt();
+    assert_eq!(receipt.proposal_attempts(), 2, "the resume proposed again");
+    assert_eq!(receipt.backup_name().cloned(), backup, "no new snapshot");
+}
+
+// Abort of a Proposed attempt is a withdrawal committed by the driver, then
+// the abort, which discards the stage.
+// req: CQA-005, MIG-024
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abort_while_proposed_withdraws_and_then_discards() {
+    let mut parked =
+        ParkedProposal::start("proposal-abort", 0x90, ParkAt::Edge("ProposalDurable")).await;
+    let aborted = control_while_proposed(&mut parked, true).await;
+    assert_eq!(
+        aborted.online_phase,
+        v1::OnlineContractMigrationPhase::Aborted as i32,
+        "{aborted:?}"
+    );
+    assert_eq!(
+        aborted.failure,
+        v1::ContractMigrationFailureClass::OperatorAborted as i32
+    );
+    assert_eq!(
+        active_contract_version(&mut parked.client, &parked.app_meta).await,
+        1
+    );
+    parked.stop();
+    let receipt = parked.receipt();
+    assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::Aborted);
+    assert_eq!(
+        receipt.last_withdrawal(),
+        Some(riffdb_storage_api::OnlineMigrationWithdrawalReasonV1::Aborted)
+    );
+    assert!(!parked.stage_exists(), "abort discards the stage");
+    assert!(!parked.sidecar_exists());
+}
+
+// A primary fence is a control the open proposal admits, and it commits past
+// `P`. The driver then finds the predecessor's tail moved and does not
+// activate `C`, which would discard the fence. A fenced primary commits no
+// withdrawal either, so the attempt ends where it stands: the receipt stays
+// `Proposed` with the stage unpublished, and the parked write is answered by
+// the fenced predecessor.
+// req: MIG-022, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fence_committed_while_proposed_ends_the_attempt_instead_of_activating() {
+    let mut parked =
+        ParkedProposal::start_fenceable("proposal-fence", 0xa0, &[ParkAt::Edge("ProposalDurable")])
+            .await;
+    let (fence_meta, target, registration_generation) =
+        parked.fence.clone().expect("fenceable start");
+    let fenced = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        parked.client.fence_replication_primary(
+            v1::FenceReplicationPrimaryRequest {
+                request_id: next_request_id(),
+                operation_id: next_request_id(),
+                target: Some(target),
+                registration_generation,
+            },
+            &fence_meta,
+        ),
+    )
+    .await
+    .expect("the fence parked on the open proposal")
+    .expect("the fence commits while proposed");
+    assert!(matches!(
+        fenced.result,
+        Some(v1::fence_replication_primary_response::Result::Receipt(_))
+    ));
+    let parked_write = {
+        let mut client = parked.client.clone();
+        let meta = parked.app_meta.clone();
+        tokio::spawn(async move {
+            client
+                .execute(
+                    v1::ExecuteCommandRequest {
+                        request_id: next_request_id(),
+                        command_name: "SaveRow".into(),
+                        expected_contract_version: Some(1),
+                        input: Some(record_val(vec![
+                            ("idempotency_key", str_val("after-the-fence")),
+                            ("id", u64_val(ROWS + 1)),
+                            ("value", i64_val(1)),
+                        ])),
+                    },
+                    &meta,
+                )
+                .await
+                .is_ok()
+        })
+    };
+    release_barrier_file(
+        &parked.barrier_dir,
+        &ParkAt::Edge("ProposalDurable").release(),
+    );
+    assert!(
+        !parked_write.await.expect("the parked write is answered"),
+        "the fenced predecessor refuses the parked write"
+    );
+    assert!(
+        !parked
+            .barrier_dir
+            .join("reached.ActivatingDurable")
+            .exists(),
+        "an attempt the predecessor moved past never activates"
+    );
+    let _ = parked
+        .primary
+        .kill(RPC_TIMEOUT)
+        .expect("kill the parked daemon");
+    let receipt = parked.receipt();
+    assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::Proposed);
+    assert_eq!(receipt.proposal_attempts(), 1);
+    assert_eq!(receipt.last_withdrawal(), None);
+    assert!(parked.stage_exists(), "the unpublished stage is kept");
 }

@@ -31,6 +31,11 @@ enum KeepV1Reason {
     Deferred,
     Paused,
     Terminal,
+    /// The predecessor moved past `P` and refused the withdrawal: a fenced
+    /// primary commits nothing after its fence but fence and hold receipts,
+    /// so the receipt stays `Proposed` with the stage unpublished. Start-up
+    /// resolution, or the promoted follower discarding its marker, ends it.
+    Fenced,
 }
 
 /// What the proposal came to while the predecessor was still serving.
@@ -109,7 +114,17 @@ async fn activate_on_quiesced_predecessor(
     let cause = match decision {
         ActivationDecision::Activated => return Ok(CutoverSwap::Activated),
         ActivationDecision::Withdraw(cause) => cause,
-        ActivationDecision::Ended => CutoverWithdrawalCause::Superseded,
+        ActivationDecision::Ended => {
+            let cause = CutoverWithdrawalCause::Superseded;
+            return Ok(
+                match withdraw(maintenance, predecessor_ports, operation_id, cause).await {
+                    Ok(()) => CutoverSwap::Withdrawn(cause),
+                    // Nothing activated, and nothing past the fence may
+                    // commit: end the attempt where it stands.
+                    Err(()) => CutoverSwap::KeepV1(KeepV1Reason::Fenced),
+                },
+            );
+        }
     };
     withdraw(maintenance, predecessor_ports, operation_id, cause).await?;
     Ok(CutoverSwap::Withdrawn(cause))
@@ -160,7 +175,9 @@ async fn finish_swap(
             let _ = maintenance.finish_migration(operation_id);
         }
         CutoverSwap::Withdrawn(_)
-        | CutoverSwap::KeepV1(KeepV1Reason::Deferred | KeepV1Reason::Paused) => {}
+        | CutoverSwap::KeepV1(
+            KeepV1Reason::Deferred | KeepV1Reason::Paused | KeepV1Reason::Fenced,
+        ) => {}
     }
     Ok(())
 }
@@ -610,9 +627,9 @@ pub(crate) async fn execute_single_db_online_cutover(
         }
         CutoverSwap::Activated
         | CutoverSwap::Withdrawn(_)
-        | CutoverSwap::KeepV1(KeepV1Reason::Paused | KeepV1Reason::Terminal) => {
-            Ok((next_graph, next_routing, None))
-        }
+        | CutoverSwap::KeepV1(
+            KeepV1Reason::Paused | KeepV1Reason::Terminal | KeepV1Reason::Fenced,
+        ) => Ok((next_graph, next_routing, None)),
     }
 }
 
@@ -1072,7 +1089,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
         ))),
         CutoverSwap::Activated
         | CutoverSwap::Withdrawn(_)
-        | CutoverSwap::KeepV1(KeepV1Reason::Paused | KeepV1Reason::Terminal) => Ok(None),
+        | CutoverSwap::KeepV1(
+            KeepV1Reason::Paused | KeepV1Reason::Terminal | KeepV1Reason::Fenced,
+        ) => Ok(None),
     }
 }
 
