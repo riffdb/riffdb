@@ -808,12 +808,6 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             composed.position(),
         )
     };
-    #[cfg(feature = "test-fixtures")]
-    crate::online_cutover_probe::observe(
-        crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalDurable,
-        None,
-    );
-
     Ok(OnlineCutoverStageOutcome::Proposed(Box::new(
         crate::online_cutover_proposal::ProposedOnlineCutover {
             operation_id,

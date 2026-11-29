@@ -62,11 +62,19 @@ fn main() -> std::process::ExitCode {
         let tail_paused_once = Arc::new(AtomicBool::new(false));
         let snapshot_paused_once = Arc::new(AtomicBool::new(false));
         let held_guard = Arc::new(Mutex::new(None));
-        // A comma-separated list of proposal edges, each parked once.
+        // A comma-separated list of proposal edges. `Edge` parks the edge's
+        // first occurrence and `Edge@n` its n-th; each is released by
+        // `release.<entry>`.
         let park_at: Vec<String> = std::env::var("RIFFDB_CUTOVER_PARK_AT")
-            .map(|points| points.split(',').map(str::to_owned).collect())
+            .map(|points| {
+                points
+                    .split(',')
+                    .filter(|point| !point.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
             .unwrap_or_default();
-        let parked_once = Mutex::new(std::collections::BTreeSet::<String>::new());
+        let occurrences = Mutex::new(std::collections::BTreeMap::<String, u32>::new());
 
         assert!(install_online_cutover_probe(move |point, gate| {
             match point {
@@ -120,14 +128,27 @@ fn main() -> std::process::ExitCode {
                 | Point::WithdrawalRequested
                 | Point::WithdrawalCommitted => {
                     let name = format!("{point:?}");
+                    let occurrence = {
+                        let mut seen = occurrences.lock().expect("edge occurrences lock");
+                        let count = seen.entry(name.clone()).or_insert(0);
+                        *count += 1;
+                        *count
+                    };
                     write_marker(&dir, &format!("reached.{name}"));
-                    if park_at.contains(&name)
-                        && parked_once
-                            .lock()
-                            .expect("parked edges lock")
-                            .insert(name.clone())
-                    {
-                        wait_for_marker(&dir, &format!("release.{name}"), Duration::from_secs(120));
+                    let numbered = format!("{name}@{occurrence}");
+                    let entry = if park_at.contains(&numbered) {
+                        Some(numbered)
+                    } else if occurrence == 1 && park_at.contains(&name) {
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    if let Some(entry) = entry {
+                        wait_for_marker(
+                            &dir,
+                            &format!("release.{entry}"),
+                            Duration::from_secs(120),
+                        );
                     }
                 }
                 // Parks until the test kills the process: the backup is

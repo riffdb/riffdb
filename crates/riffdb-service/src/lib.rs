@@ -54,6 +54,7 @@ mod promotion;
 mod promotion_operations;
 mod promotion_receipt_operations;
 mod promotion_retry;
+mod proposal_audit;
 mod query_discovery_operations;
 mod read_retry;
 mod reimport;
@@ -98,6 +99,10 @@ pub use promotion::*;
 pub use promotion_operations::*;
 pub use promotion_receipt_operations::*;
 pub use promotion_retry::SourcePromotionRetryService;
+pub use proposal_audit::{
+    ProposalAuditDiversion, ProposalAuditDiverted, ProposalAuditPort, ProposalAuditRoute,
+    ProposalAuditTicket,
+};
 pub use reimport::*;
 pub use replication_administration::*;
 pub use response::*;

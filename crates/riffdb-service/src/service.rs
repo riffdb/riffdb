@@ -241,6 +241,7 @@ pub struct ServiceProviders {
     pub(crate) saga_coordinator: Option<Arc<dyn crate::SagaCoordinationPort>>,
     pub(crate) application_head_notification:
         Option<Arc<dyn crate::ApplicationHeadNotificationPort>>,
+    pub(crate) proposal_audit: Option<Arc<dyn crate::ProposalAuditPort>>,
 }
 
 impl ServiceProviders {
@@ -315,6 +316,7 @@ impl ServiceProviders {
             resource_admission: None,
             saga_coordinator: None,
             application_head_notification: None,
+            proposal_audit: None,
         }
     }
 
@@ -514,6 +516,14 @@ impl ServiceProviders {
         saga_coordinator: Arc<dyn crate::SagaCoordinationPort>,
     ) -> Self {
         self.saga_coordinator = Some(saga_coordinator);
+        self
+    }
+
+    /// Installs the routing of stream audits around an open contract cutover
+    /// proposal (`ADR-0380` decision 6).
+    #[must_use]
+    pub fn with_proposal_audit(mut self, port: Arc<dyn crate::ProposalAuditPort>) -> Self {
+        self.proposal_audit = Some(port);
         self
     }
 

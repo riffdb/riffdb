@@ -316,6 +316,10 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                     .cutover_quorum
                     .as_ref()
                     .map(|quorum| quorum.subscribe_held()),
+                held_stream: self
+                    .cutover_quorum
+                    .as_ref()
+                    .map(|quorum| quorum.track_held_stream()),
                 held_sent: false,
                 permit,
             }) as Box<dyn ReplicationItemSource>)
@@ -366,6 +370,10 @@ struct PublishedFrames {
     /// The held notice (`ADR-0380` decision 10): once announced the stream
     /// sends it, ships no further frame and ends.
     held: Option<tokio::sync::watch::Receiver<Option<riffdb_service::CutoverAttemptV1>>>,
+    /// Counted open until the stream ends, so the swap waits for the notice
+    /// to be handed to the transport.
+    #[expect(dead_code, reason = "RAII guard: dropping it ends the stream's count")]
+    held_stream: Option<crate::cutover_quorum::HeldStreamGuard>,
     held_sent: bool,
     permit: Arc<OwnedSemaphorePermit>,
 }

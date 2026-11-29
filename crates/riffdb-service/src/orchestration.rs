@@ -2065,6 +2065,9 @@ impl RiffDbServiceInner {
         control: &RequestControl,
         input: ServiceAuditInput,
     ) -> Result<(), AuditAppendFailure> {
+        let Some(_ticket) = self.route_proposal_audit(control, &input).await? else {
+            return Ok(());
+        };
         let permit = wait_with_control(
             control,
             self.providers.deadline_scheduler.as_ref(),
@@ -2086,6 +2089,50 @@ impl RiffDbServiceInner {
             .submit(Box::new(input))
             .map_err(|_| AuditAppendFailure::subsystem())?;
         self.await_audit_receipt(receipt).await
+    }
+
+    /// Routes a stream audit around an open contract cutover proposal
+    /// (`ADR-0380` decision 6): `None` when it was written ahead into the
+    /// proposal sidecar and synced, so nothing reaches the coordinator;
+    /// otherwise the ticket that keeps it counted until the coordinator
+    /// answers it. A refused intent is refused retryably and never fails
+    /// readiness.
+    async fn route_proposal_audit(
+        &self,
+        control: &RequestControl,
+        input: &ServiceAuditInput,
+    ) -> Result<Option<crate::ProposalAuditTicket>, AuditAppendFailure> {
+        let Some(port) = self.providers.proposal_audit.as_ref() else {
+            return Ok(Some(crate::ProposalAuditTicket::none()));
+        };
+        if !crate::proposal_audit::is_stream_audit(
+            *riffdb_commit::AdministrationAuditInputView::operation(input),
+        ) {
+            return Ok(Some(crate::ProposalAuditTicket::none()));
+        }
+        for _ in 0..crate::proposal_audit::MAX_PROPOSAL_AUDIT_ROUTES {
+            let diversion = match port.route(input) {
+                crate::ProposalAuditRoute::Coordinator(ticket) => return Ok(Some(ticket)),
+                crate::ProposalAuditRoute::Divert(diversion) => diversion,
+            };
+            match wait_with_control(
+                control,
+                self.providers.deadline_scheduler.as_ref(),
+                diversion,
+            )
+            .await
+            {
+                Ok(crate::ProposalAuditDiverted::Synced) => return Ok(None),
+                Ok(crate::ProposalAuditDiverted::Thawed) => {}
+                Ok(crate::ProposalAuditDiverted::Refused) => {
+                    return Err(AuditAppendFailure::proposal_refused());
+                }
+                Err(ControlledWaitError::Cancelled | ControlledWaitError::DeadlineExceeded) => {
+                    return Err(AuditAppendFailure::request_scoped());
+                }
+            }
+        }
+        Err(AuditAppendFailure::proposal_refused())
     }
 
     async fn append_prepared_audit_pair(
@@ -2304,7 +2351,9 @@ impl RiffDbServiceInner {
                     );
                 }
             }
-            AuditFailureCause::RequestConflict | AuditFailureCause::MatchingStart => {}
+            AuditFailureCause::RequestConflict
+            | AuditFailureCause::MatchingStart
+            | AuditFailureCause::ProposalRefused => {}
         }
     }
 }
@@ -2333,6 +2382,15 @@ impl AuditAppendFailure {
         }
     }
 
+    /// An open cutover proposal's sidecar refused a stream audit (a full
+    /// log): retryable for the request, never a readiness failure
+    /// (`ADR-0380` decision 6).
+    pub(crate) const fn proposal_refused() -> Self {
+        Self {
+            cause: AuditFailureCause::ProposalRefused,
+        }
+    }
+
     pub(crate) const fn request_conflict() -> Self {
         Self {
             cause: AuditFailureCause::RequestConflict,
@@ -2358,6 +2416,9 @@ pub(crate) enum AuditFailureCause {
     /// appended. A request conflict for every non-replaying operation; never
     /// stops readiness.
     MatchingStart,
+    /// An open cutover proposal's sidecar refused a stream audit; the request
+    /// is refused retryably and readiness never stops (`ADR-0380` decision 6).
+    ProposalRefused,
 }
 
 /// Consecutive request-scoped audit failures before permanent readiness stop.

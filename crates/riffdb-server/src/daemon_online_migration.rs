@@ -65,6 +65,7 @@ async fn settle_on_live_predecessor(
     signal: &Arc<CutoverProposalSignal>,
     coordinator_seal: Option<riffdb_commit::CoordinatorCutoverSealHandle>,
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    audits: &crate::proposal_audit::ProposalAuditDiversion,
     stage_outcome: OnlineCutoverStageOutcome,
 ) -> Result<Settled, ()> {
     let proposed = match stage_outcome {
@@ -112,7 +113,7 @@ async fn settle_on_live_predecessor(
             };
             if let Some(cause) = cause {
                 quorum.set_proposal(None);
-                withdraw(maintenance, predecessor_ports, operation_id, cause).await?;
+                withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await?;
                 return Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)));
             }
             Some(binding)
@@ -140,6 +141,14 @@ async fn settle_on_live_predecessor(
             // ships no further frame.
             if let (Some(quorum), Some(binding)) = (&cutover_quorum, binding) {
                 quorum.announce_held(binding.attempt);
+                // Every open stream sends the notice and ends before the
+                // transport shuts for the swap, within a bounded share of
+                // the swap budget.
+                let _ = tokio::time::timeout(
+                    crate::cutover_quorum::HELD_NOTICE_DELIVERY_BUDGET,
+                    quorum.wait_held_delivered(),
+                )
+                .await;
             }
             return Ok(Settled::Activating(activating));
         }
@@ -147,7 +156,7 @@ async fn settle_on_live_predecessor(
         ActivationDecision::Ended => {
             let cause = CutoverWithdrawalCause::Superseded;
             return Ok(Settled::Ended(
-                match withdraw(maintenance, predecessor_ports, operation_id, cause).await {
+                match withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await {
                     Ok(()) => CutoverSwap::Withdrawn(cause),
                     // Nothing activated, and nothing past the fence may
                     // commit: end the attempt where it stands.
@@ -156,7 +165,7 @@ async fn settle_on_live_predecessor(
             ));
         }
     };
-    withdraw(maintenance, predecessor_ports, operation_id, cause).await?;
+    withdraw(maintenance, predecessor_ports, audits, operation_id, cause).await?;
     Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)))
 }
 
@@ -186,14 +195,20 @@ fn proposal_binding(
     })
 }
 
+/// Withdraws the attempt on the live predecessor. The audit log is closed
+/// first, so the withdrawal's drain reads every intent and nothing is
+/// appended after it (`ADR-0380` decision 6).
 async fn withdraw(
     maintenance: &MaintenanceController,
     predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
+    audits: &crate::proposal_audit::ProposalAuditDiversion,
     operation_id: riffdb_types::ContractMigrationOperationId,
     cause: CutoverWithdrawalCause,
 ) -> Result<(), ()> {
     let storage = maintenance.storage();
+    let audits = audits.clone();
     let _ = tokio::task::spawn_blocking(move || {
+        audits.close_log();
         withdraw_proposed_cutover(&storage, &predecessor_ports, operation_id, cause)
     })
     .await
@@ -456,19 +471,27 @@ pub(crate) async fn execute_single_db_online_cutover(
     cutover_route.gate().begin_proposal();
     let _ = graph.begin_cutover_idle_drain();
     let holds = graph.writer_holds();
+    let audits = graph.proposal_audit();
+    let mut audit_freeze = None;
     let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
         crate::online_cutover_probe::OnlineCutoverTestPoint::HoldBegunBeforeDrain,
         Some(cutover_route.gate()),
     );
+    // Decision 6: once the admitted writes (a consumer pull's terminal audit
+    // among them) have drained, stream audits are written ahead, and those
+    // already routed to the coordinator are answered before P is read.
     if tokio::time::timeout(drain_budget, async {
         cutover_route.gate().wait_for_in_flight_drain().await;
         holds.hold().await;
+        audit_freeze = Some(audits.freeze());
+        audits.drain_in_flight().await;
     })
     .await
     .is_err()
     {
+        drop(audit_freeze);
         holds.resume();
         let _ = graph.end_cutover_idle_drain();
         cutover_route.gate().release_hold();
@@ -496,14 +519,24 @@ pub(crate) async fn execute_single_db_online_cutover(
     // while the predecessor keeps serving reads.
     let signal = maintenance.begin_cutover_proposal(operation_id);
     let _freeze = graph.cutover_quorum().map(|quorum| quorum.begin_freeze());
+    let opening_audits = audits.clone();
     let stage_outcome = match tokio::task::spawn_blocking(move || {
-        propose_online_stage_under_cutover_hold(
+        let outcome = propose_online_stage_under_cutover_hold(
             &storage,
             &v1_shared_ports,
             prepared,
             commit_profile,
             convergence_deadline,
-        )
+        );
+        if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
+            opening_audits.open_log(&storage, proposed.operation_id);
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalDurable,
+                None,
+            );
+        }
+        outcome
     })
     .await
     {
@@ -528,6 +561,7 @@ pub(crate) async fn execute_single_db_online_cutover(
         &signal,
         graph.coordinator_cutover_seal(),
         graph.cutover_quorum(),
+        &audits,
         stage_outcome,
     )
     .await
@@ -536,6 +570,9 @@ pub(crate) async fn execute_single_db_online_cutover(
         Ok(Settled::Ended(swap)) => {
             maintenance.end_cutover_proposal(operation_id);
             finish_swap(maintenance, graph.shared_read_ports(), operation_id, swap).await?;
+            // The withdrawal drained the intents: later audits go to the
+            // coordinator, after them.
+            drop(audit_freeze);
             holds.resume();
             let _ = graph.end_cutover_idle_drain();
             cutover_route.gate().release_hold();
@@ -698,6 +735,9 @@ pub(crate) async fn execute_single_db_online_cutover(
         }
     };
 
+    // The predecessor is closed: the intents it wrote ahead commit on the
+    // successor after C, and nothing more is appended.
+    audits.close_log();
     if let Err(err) = finish_swap(
         maintenance,
         next_graph.shared_read_ports(),
@@ -711,6 +751,7 @@ pub(crate) async fn execute_single_db_online_cutover(
             .fail_hold(riffdb_errors::PublicError::storage_unavailable());
         return Err(err);
     }
+    drop(audit_freeze);
 
     // 7. Install the successor's routes and release the parked callers.
     cutover_route.install_and_release(next_graph.active_generation_routes());
@@ -893,6 +934,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
     );
     cutover_route.gate().begin_proposal();
     let _ = live_graph.begin_cutover_idle_drain();
+    let audits = live_graph.proposal_audit();
+    let mut audit_freeze = None;
     let hold_started = std::time::Instant::now();
     #[cfg(feature = "test-fixtures")]
     crate::online_cutover_probe::observe(
@@ -902,6 +945,8 @@ pub(crate) async fn execute_multi_db_online_cutover(
     let drained = tokio::time::timeout(drain_budget, async {
         cutover_route.gate().wait_for_in_flight_drain().await;
         holds.hold().await;
+        audit_freeze = Some(audits.freeze());
+        audits.drain_in_flight().await;
     })
     .await
     .is_ok();
@@ -915,14 +960,24 @@ pub(crate) async fn execute_multi_db_online_cutover(
         let _freeze = live_graph
             .cutover_quorum()
             .map(|quorum| quorum.begin_freeze());
+        let opening_audits = audits.clone();
         let stage_outcome = match tokio::task::spawn_blocking(move || {
-            propose_online_stage_under_cutover_hold(
+            let outcome = propose_online_stage_under_cutover_hold(
                 &storage,
                 &v1_shared_ports,
                 prepared,
                 commit_profile,
                 convergence_deadline,
-            )
+            );
+            if let Ok(OnlineCutoverStageOutcome::Proposed(proposed)) = &outcome {
+                opening_audits.open_log(&storage, proposed.operation_id);
+                #[cfg(feature = "test-fixtures")]
+                crate::online_cutover_probe::observe(
+                    crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalDurable,
+                    None,
+                );
+            }
+            outcome
         })
         .await
         {
@@ -941,6 +996,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
             &signal,
             live_graph.coordinator_cutover_seal(),
             live_graph.cutover_quorum(),
+            &audits,
             stage_outcome,
         )
         .await
@@ -967,6 +1023,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         // The attempt ended before the swap: the predecessor never closed, so
         // the writers resume and the parked callers go on to it.
         Err(swap) => {
+            drop(audit_freeze);
             holds.resume();
             let _ = live_graph.end_cutover_idle_drain();
             cutover_route.gate().release_hold();
@@ -1131,6 +1188,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
         }
     };
 
+    audits.close_log();
     if let Err(err) = finish_swap(
         &maintenance,
         next_graph.shared_read_ports(),
@@ -1144,6 +1202,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
             .fail_hold(riffdb_errors::PublicError::storage_unavailable());
         return Err(err);
     }
+    drop(audit_freeze);
     let next_active = next_graph.active_generation_routes();
     if let Some(hibernatable) = generation.hibernatable.as_ref() {
         hibernatable.install_active(next_active.clone());

@@ -79,6 +79,7 @@ mod projection_read_source;
 mod projection_worker;
 mod promotion_admission;
 mod promotion_receipt_finding;
+mod proposal_audit;
 mod read_adapters;
 #[cfg(test)]
 mod real_storage_support;

@@ -638,6 +638,11 @@ impl ProductionGraphBuilder {
         let authorization_clock = clocks.authorization();
         let admission_clock = clocks.admission();
         let administration_clock = clocks.administration();
+        // `ADR-0380` decision 6: stream audits are written ahead into an open
+        // proposal's sidecar, stamped by the coordinator's clock.
+        let proposal_audit = crate::proposal_audit::ProposalAuditDiversion::new(Arc::new(
+            administration_clock.clone(),
+        ));
         let consumer_clock: Arc<dyn EventConsumerClock> = Arc::new(administration_clock.clone());
         let live_query_clock: Arc<dyn riffdb_service::LiveQueryClock> =
             Arc::new(administration_clock.clone());
@@ -1071,7 +1076,8 @@ impl ProductionGraphBuilder {
         let providers = providers
             .with_application_export(application_export)
             .with_application_reimport(application_reimport)
-            .with_saga_coordinator(saga_coordinator);
+            .with_saga_coordinator(saga_coordinator)
+            .with_proposal_audit(Arc::new(proposal_audit.clone()));
         let providers = if limits.has_admission_governor() {
             providers.with_resource_admission(Arc::new(
                 crate::config::ServerDatabaseResourceGovernor::new(
@@ -1483,6 +1489,7 @@ impl ProductionGraphBuilder {
             blocking: Some(blocking),
             quiesced_for_cutover: None,
             cutover_quorum,
+            proposal_audit,
         })
     }
 }
@@ -1578,6 +1585,9 @@ pub(crate) struct RunningProductionGraph {
     /// (`ADR-0380` decisions 1, 2 and 10); `None` when the cutover is held
     /// at once (local acknowledgement or no replication source).
     cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    /// The write-ahead routing of stream audits while a proposal is open
+    /// (`ADR-0380` decision 6).
+    proposal_audit: crate::proposal_audit::ProposalAuditDiversion,
 }
 
 struct QuiescedCutoverState {
@@ -1753,6 +1763,12 @@ impl RunningProductionGraph {
         self.coordinator
             .as_ref()
             .map(RunningCommandCoordinator::cutover_seal_handle)
+    }
+
+    /// The write-ahead routing of this generation's stream audits
+    /// (`ADR-0380` decision 6).
+    pub(crate) fn proposal_audit(&self) -> crate::proposal_audit::ProposalAuditDiversion {
+        self.proposal_audit.clone()
     }
 
     pub(crate) fn writer_holds(&self) -> crate::writer_hold::GenerationWriterHolds {

@@ -14,8 +14,9 @@ pub enum OnlineCutoverTestPoint {
     HoldBegunBeforeDrain,
     /// Immediately after `propose_online_stage_under_cutover_hold` captures `final_point`.
     AfterFinalTailCapture,
-    /// After the receipt is durably `Proposed` (sidecar synced), before the
-    /// driver decides between activation and withdrawal. No gate.
+    /// After the receipt is durably `Proposed` (sidecar synced) and its
+    /// write-ahead audit log is open, before the driver decides between
+    /// activation and withdrawal. No gate.
     ProposalDurable,
     /// A quorum proposal's wait for `Held(C)` ended (held, deadline, refusal
     /// or an operator's request), before it withdraws or activates. No gate.

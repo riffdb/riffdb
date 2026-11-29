@@ -51,6 +51,8 @@ struct ScriptedFollower {
     channel: tonic::transport::Channel,
     token: String,
     history: Arc<std::sync::Mutex<ChangelogHistoryStateV3>>,
+    /// Every `cutover_held` notice received, in order.
+    held: Arc<std::sync::Mutex<Vec<v1::CutoverAttempt>>>,
 }
 
 /// One open stream, drained in the background while it is held.
@@ -89,7 +91,18 @@ impl ScriptedFollower {
             channel,
             token,
             history: Arc::new(std::sync::Mutex::new(history)),
+            held: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    /// The follower's applied tail.
+    fn tail(&self) -> ChangelogHistoryPointV3 {
+        self.history.lock().expect("history").tail()
+    }
+
+    /// The held notices received so far.
+    fn held(&self) -> Vec<v1::CutoverAttempt> {
+        self.held.lock().expect("held notices").clone()
     }
 
     /// Opens the follower's stream with `reports`, again whenever it is
@@ -101,6 +114,7 @@ impl ScriptedFollower {
         let token = self.token.clone();
         let channel = self.channel.clone();
         let history = Arc::clone(&self.history);
+        let held = Arc::clone(&self.held);
         let reader = tokio::spawn(async move {
             loop {
                 let state = *history.lock().expect("history");
@@ -162,6 +176,11 @@ impl ScriptedFollower {
                     let mut stream = response.into_inner();
                     while let Ok(Some(response)) = stream.message().await {
                         assert_eq!(response.replication_protocol, 2, "protocol revision 2");
+                        if let Some(v1::stream_changelog_response::Item::CutoverHeld(attempt)) =
+                            &response.item
+                        {
+                            held.lock().expect("held notices").push(attempt.clone());
+                        }
                         if let Some(v1::stream_changelog_response::Item::Frame(bytes)) =
                             response.item
                         {
@@ -199,7 +218,7 @@ struct QuorumProposal {
 }
 
 impl QuorumProposal {
-    async fn start(label: &str, seed: u8) -> Self {
+    async fn start(label: &str, seed: u8, park_at: &[&str]) -> Self {
         let fixture = ClusterFixture::new(label);
         let barrier_dir = fixture.root.path().join("cutover-barriers");
         fs::create_dir_all(&barrier_dir).expect("create barrier dir");
@@ -310,7 +329,9 @@ impl QuorumProposal {
         ));
         fs::write(fixture.config("primary"), document).expect("write config");
 
-        let primary = fixture.start_cutover_fixture(&barrier_dir, &[]);
+        let park = park_at.join(",");
+        let primary = fixture
+            .start_cutover_fixture(&barrier_dir, &[("RIFFDB_CUTOVER_PARK_AT", park.as_str())]);
         let mut client = fixture.client("primary").await;
         let follower = ScriptedFollower::connect(&fixture, token, history).await;
         let operation_id = operation_id(seed.wrapping_add(1));
@@ -423,6 +444,23 @@ impl QuorumProposal {
         fs::remove_file(self.barrier_dir.join(name)).expect("consume the edge marker");
     }
 
+    /// Releases the parked edge `entry` (`Edge` or `Edge@n`).
+    fn release(&self, entry: &str) {
+        release_barrier_file(&self.barrier_dir, &format!("release.{entry}"));
+    }
+
+    /// Waits until the follower has applied every frame through `point`.
+    async fn wait_follower_at(&self, point: ChangelogHistoryPointV3) {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        while self.follower.tail() != point {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the follower never reached P"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Waits until the stage has converged on the predecessor's tail.
     async fn wait_converged(&self) {
         let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
@@ -445,12 +483,27 @@ impl QuorumProposal {
 
 // A quorum primary proposes only once its follower reports the stage ready,
 // and withdraws an attempt not prepared by its deadline and one the follower
-// refused, then proposes again; it serves the predecessor throughout.
-// req: CQA-003, CQA-005, MIG-023, REP-006
+// refused, then proposes again; it serves the predecessor throughout. The
+// next attempt, prepared at P, is held: the primary activates it, sends the
+// held notice on the open stream, swaps and serves the successor, and the
+// stream audits admitted while it was proposed commit after C, once each.
+// req: CQA-003, CQA-005, CQA-006, MIG-022, MIG-023, REP-006
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_refused_attempts() {
-    let mut cluster = QuorumProposal::start("quorum-proposal", 0x91).await;
+    // Each proposal parks once it is durable, so the test reads it before
+    // its deadline starts.
+    let mut cluster = QuorumProposal::start(
+        "quorum-proposal",
+        0x91,
+        &[
+            "ProposalDurable@1",
+            "ProposalDurable@2",
+            "ProposalDurable@3",
+            "ActivatingDurable",
+        ],
+    )
+    .await;
     let operation = cluster.operation_id;
 
     // Attached without a readiness report: the converged stage is not
@@ -478,6 +531,7 @@ async fn a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_ref
         1,
         "a proposed cutover is not served"
     );
+    cluster.release("ProposalDurable@1");
     cluster.take_edge("WithdrawalCommitted").await;
     let receipt = cluster.receipt();
     assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::CatchingUp);
@@ -500,6 +554,7 @@ async fn a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_ref
     cluster.take_edge("ProposalDurable").await;
     let (second, _) = cluster.proposal();
     assert_eq!(second.attempt, 2);
+    cluster.release("ProposalDurable@2");
     cluster.take_edge("WithdrawalCommitted").await;
     assert_eq!(
         cluster.receipt().last_withdrawal(),
@@ -511,16 +566,279 @@ async fn a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_ref
     // follower renews readiness on every open, as a real one reconnects.
     let renewed = cluster.follower.open(ready.clone());
     cluster.take_edge("ProposalDurable").await;
-    let (third, _) = cluster.proposal();
+    let (third, predecessor) = cluster.proposal();
     assert_eq!(third.attempt, 3);
     assert_eq!(
         active_contract_version(&mut cluster.client, &cluster.app_meta).await,
         1,
         "nothing is served under the successor before the quorum prepared it"
     );
+
+    // The follower applies every frame through P, then opens again reporting
+    // the attempt prepared. Its open is audited while the proposal is open:
+    // the audit is written ahead into the sidecar instead of committing
+    // after P, so the attempt is held.
+    cluster.wait_follower_at(predecessor).await;
     drop(renewed);
+    let prepared = cluster.follower.open(Reports {
+        prepared: Some(third.clone()),
+        ..ready.clone()
+    });
+    cluster.release("ProposalDurable@3");
+    cluster.take_edge("ActivatingDurable").await;
+    assert_eq!(
+        cluster.receipt().current_phase(),
+        OnlineMigrationPhaseV1::Activating
+    );
+    let intents = OnlineMigrationProposalSidecarV1::decode_recovering(
+        &fs::read(cluster.operation_directory().join("online-proposal-v1"))
+            .expect("read the proposal sidecar"),
+    )
+    .expect("decode the proposal sidecar")
+    .sidecar
+    .intents()
+    .to_vec();
+    assert!(
+        intents.iter().any(|intent| {
+            intent.intent().operation() == riffdb_types::ServiceOperationV1::StreamChangelog
+                && intent.intent().phase() == riffdb_types::ServiceAuditPhaseV1::Started
+        }),
+        "the prepared open's audit was written ahead: {intents:?}"
+    );
+    assert!(
+        cluster.follower.held().is_empty(),
+        "no held notice before Activating is durable"
+    );
+    cluster.release("ActivatingDurable");
+
+    // The open stream receives the held notice for exactly this attempt,
+    // and the primary swaps and serves the successor.
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while cluster.follower.held().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no held notice on the open stream: phase {:?}",
+            cluster.receipt().current_phase()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cluster.follower.held()[0], third);
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while cluster.receipt().current_phase() != OnlineMigrationPhaseV1::Complete {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the activated cutover never completed: {:?}",
+            cluster.receipt().current_phase()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active_contract_version(&mut cluster.client, &cluster.app_meta).await,
+        2,
+        "the held cutover is served"
+    );
+    assert!(
+        !cluster
+            .operation_directory()
+            .join("online-proposal-v1")
+            .exists(),
+        "the intents were drained on the successor"
+    );
+    drop(prepared);
+    cluster.fixture.stop(&mut cluster.primary);
+
+    // Every intent committed on the successor, after C, exactly once: the
+    // store already holds each identity, so appending it again records
+    // nothing.
+    use riffdb_storage_api::ServiceAuditAppendRepository as _;
+    let mut ports = open_primary_ports(&cluster.fixture.database("primary"));
+    for intent in &intents {
+        assert!(
+            !matches!(
+                ports.append_service_audit(intent.intent()).expect("append"),
+                riffdb_storage_api::ServiceAuditAppendResult::Appended(_)
+            ),
+            "intent {:?} was committed on the successor",
+            intent.identity()
+        );
+    }
+}
+
+impl QuorumProposal {
+    /// The intents the operation's sidecar holds now.
+    fn intents(&self) -> Vec<riffdb_storage_api::ProposalAuditIntentV1> {
+        fs::read(self.operation_directory().join("online-proposal-v1"))
+            .ok()
+            .and_then(|bytes| OnlineMigrationProposalSidecarV1::decode_recovering(&bytes).ok())
+            .map(|decoded| decoded.sidecar.intents().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Waits until the sidecar holds a written-ahead open of the follower.
+    async fn wait_for_written_ahead_open(&self) -> Vec<riffdb_storage_api::ProposalAuditIntentV1> {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        loop {
+            let intents = self.intents();
+            if intents.iter().any(|intent| {
+                intent.intent().operation() == riffdb_types::ServiceOperationV1::StreamChangelog
+                    && intent.intent().phase() == riffdb_types::ServiceAuditPhaseV1::Succeeded
+            }) {
+                return intents;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no stream open was written ahead"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Restarts the killed primary with no parked edge.
+    async fn restart(&mut self) {
+        self.primary = self.fixture.start_cutover_fixture(&self.barrier_dir, &[]);
+        self.client = self.fixture.client("primary").await;
+    }
+
+    /// Stops the primary and proves every intent committed exactly once: the
+    /// store already holds each identity, so appending it again records
+    /// nothing.
+    fn stop_and_assert_committed(&mut self, intents: &[riffdb_storage_api::ProposalAuditIntentV1]) {
+        use riffdb_storage_api::ServiceAuditAppendRepository as _;
+        self.fixture.stop(&mut self.primary);
+        let mut ports = open_primary_ports(&self.fixture.database("primary"));
+        for intent in intents {
+            assert!(
+                !matches!(
+                    ports.append_service_audit(intent.intent()).expect("append"),
+                    riffdb_storage_api::ServiceAuditAppendResult::Appended(_)
+                ),
+                "intent {:?} was committed",
+                intent.identity()
+            );
+        }
+    }
+}
+
+// A primary killed while Proposed, with a stream open written ahead into its
+// sidecar, restarts past P, withdraws the attempt and commits the intent once
+// after the withdrawal record.
+// req: CQA-006, CQA-008, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_killed_while_proposed_commits_its_written_ahead_audits_after_the_withdrawal() {
+    let mut cluster =
+        QuorumProposal::start("quorum-audit-proposed", 0xa1, &["ProposalWaitEnded"]).await;
+    let ready = Reports {
+        stage_ready: Some(cluster.operation_id),
+        ..Reports::default()
+    };
+    let readiness = cluster.follower.open(ready.clone());
+    cluster.take_edge("ProposalDurable").await;
+    // A second open while the attempt waits: its audit is written ahead.
+    let reopened = cluster.follower.open(ready);
+    let intents = cluster.wait_for_written_ahead_open().await;
+    cluster.take_edge("ProposalWaitEnded").await;
+    assert_eq!(
+        cluster.receipt().current_phase(),
+        OnlineMigrationPhaseV1::Proposed
+    );
+    drop(readiness);
+    drop(reopened);
     let _ = cluster
         .primary
         .kill(RPC_TIMEOUT)
-        .expect("stop the primary with a proposal open");
+        .expect("kill while proposed");
+    let intents_at_kill = cluster.intents();
+    assert!(intents_at_kill.len() >= intents.len());
+
+    cluster.restart().await;
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    // Start-up reconciles after readiness: the withdrawal commits, then the
+    // intents, then the sidecar goes.
+    while cluster.receipt().current_phase() == OnlineMigrationPhaseV1::Proposed
+        || !cluster.intents().is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the restart never withdrew the attempt and drained its intents"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let receipt = cluster.receipt();
+    assert_eq!(receipt.current_phase(), OnlineMigrationPhaseV1::CatchingUp);
+    assert_eq!(
+        receipt.last_withdrawal(),
+        Some(OnlineMigrationWithdrawalReasonV1::Restart)
+    );
+    assert!(
+        cluster.intents().is_empty(),
+        "the restart drained the sidecar"
+    );
+    assert_eq!(
+        active_contract_version(&mut cluster.client, &cluster.app_meta).await,
+        1
+    );
+    cluster.stop_and_assert_committed(&intents_at_kill);
+}
+
+// A primary killed after Activating is durable, with a stream open written
+// ahead into its sidecar, restarts on the successor and commits the intent
+// once after C.
+// req: CQA-006, CQA-008, MIG-022, MIG-023
+#[cfg(feature = "test-fixtures")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_primary_killed_while_activating_commits_its_written_ahead_audits_after_c() {
+    let mut cluster = QuorumProposal::start(
+        "quorum-audit-activating",
+        0xb1,
+        &["ProposalDurable@1", "ActivatingDurable"],
+    )
+    .await;
+    let ready = Reports {
+        stage_ready: Some(cluster.operation_id),
+        ..Reports::default()
+    };
+    let readiness = cluster.follower.open(ready.clone());
+    cluster.take_edge("ProposalDurable").await;
+    let (attempt, predecessor) = cluster.proposal();
+    cluster.wait_follower_at(predecessor).await;
+    drop(readiness);
+    let prepared = cluster.follower.open(Reports {
+        prepared: Some(attempt),
+        ..ready
+    });
+    cluster.release("ProposalDurable@1");
+    cluster.take_edge("ActivatingDurable").await;
+    let intents = cluster.wait_for_written_ahead_open().await;
+    drop(prepared);
+    let _ = cluster
+        .primary
+        .kill(RPC_TIMEOUT)
+        .expect("kill while activating");
+    assert_eq!(
+        cluster.receipt().current_phase(),
+        OnlineMigrationPhaseV1::Activating
+    );
+    let intents_at_kill = cluster.intents();
+    assert!(intents_at_kill.len() >= intents.len());
+
+    cluster.restart().await;
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    while cluster.receipt().current_phase() != OnlineMigrationPhaseV1::Complete {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the activated cutover never completed after the restart: {:?}",
+            cluster.receipt().current_phase()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active_contract_version(&mut cluster.client, &cluster.app_meta).await,
+        2
+    );
+    assert!(
+        cluster.intents().is_empty(),
+        "the successor drained the sidecar"
+    );
+    cluster.stop_and_assert_committed(&intents_at_kill);
 }

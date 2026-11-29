@@ -192,6 +192,9 @@ pub(crate) struct CutoverQuorum {
     freezes: std::sync::atomic::AtomicUsize,
     changed: tokio::sync::watch::Sender<u64>,
     held: tokio::sync::watch::Sender<Option<CutoverAttemptV1>>,
+    /// Streams watching for the held notice that have not ended yet; a
+    /// stream ends right after it hands the notice to its transport.
+    held_streams: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
 impl std::fmt::Debug for CutoverQuorum {
@@ -221,6 +224,7 @@ impl CutoverQuorum {
             freezes: std::sync::atomic::AtomicUsize::new(0),
             changed: tokio::sync::watch::channel(0).0,
             held: tokio::sync::watch::channel(None).0,
+            held_streams: Arc::new(tokio::sync::watch::channel(0).0),
         })
     }
 
@@ -514,7 +518,38 @@ impl CutoverQuorum {
     pub(crate) fn subscribe_held(&self) -> tokio::sync::watch::Receiver<Option<CutoverAttemptV1>> {
         self.held.subscribe()
     }
+
+    /// Counts one open stream until the guard drops, so the swap can wait for
+    /// every stream to have handed the held notice to its transport before
+    /// the transport shuts (`ADR-0380` decision 10).
+    pub(crate) fn track_held_stream(&self) -> HeldStreamGuard {
+        self.held_streams
+            .send_modify(|open| *open = open.saturating_add(1));
+        HeldStreamGuard(Arc::clone(&self.held_streams))
+    }
+
+    /// Waits until every stream open when the held notice was announced has
+    /// ended. Each ends right after it sends the notice; the caller bounds
+    /// the wait.
+    pub(crate) async fn wait_held_delivered(&self) {
+        let mut open = self.held_streams.subscribe();
+        let _ = open.wait_for(|open| *open == 0).await;
+    }
 }
+
+/// One open stream that watches for the held notice.
+pub(crate) struct HeldStreamGuard(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Drop for HeldStreamGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
+/// The longest the swap waits for open streams to send the held notice
+/// before it shuts the transport; a stream that misses it learns the cutover
+/// on its next open (`ADR-0380` decision 10). Part of the swap budget.
+pub(crate) const HELD_NOTICE_DELIVERY_BUDGET: Duration = Duration::from_millis(250);
 
 /// An open proposal freeze; dropping it ends the freeze and the proposal's
 /// status counts.

@@ -179,6 +179,19 @@ pub(crate) fn prepare_administration_audit(
     .map_err(AdministrationAuditExecutionError::InvalidInput)
 }
 
+/// Checks `input` into the append intent the coordinator would write for it,
+/// stamped once from `clock`, without submitting anything (`ADR-0380`
+/// decision 6). A stream audit admitted while a contract cutover proposal is
+/// open becomes a write-ahead intent in the proposal sidecar instead of
+/// reaching the coordinator; it carries the timestamp the coordinator would
+/// have sampled.
+pub fn prepare_write_ahead_audit_intent(
+    clock: &dyn AdministrationClock,
+    input: &dyn AdministrationAuditInputView,
+) -> Result<ServiceAuditAppendIntentV1, AdministrationAuditExecutionError> {
+    prepare_administration_audit(clock, input)
+}
+
 pub(crate) fn prepare_command_terminal_audit(
     clock: &dyn AdministrationClock,
     started: &dyn AdministrationAuditInputView,

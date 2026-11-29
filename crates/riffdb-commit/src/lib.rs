@@ -61,6 +61,7 @@ pub use audit_executor::{
     PrimaryFenceReceipt, QueryModuleDeploymentReceipt, ReactiveModulePublicationReceipt,
     ReadOnlyExecutionReceipt, ReplicationAdministrationReceipt,
     ReplicationRegistrationMaintenanceReceipt, RunningCommandCoordinator,
+    prepare_write_ahead_audit_intent,
 };
 pub use clock::{
     AdministrationClock, AdministrationClockError, AdmissionClock, AdmissionClockError,
