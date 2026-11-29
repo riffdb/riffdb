@@ -125,6 +125,13 @@ pub(crate) enum OperationalEvent<'a> {
     /// A retired promotion's external receipt is absent and unacknowledged
     /// (`ADR-0379` decision 11). The primary stays ready.
     PromotionReceiptMissing,
+    /// A control-plane follower's source refused it as behind an epoch step
+    /// for `attempts` consecutive reconnects. It keeps retrying at the
+    /// bounded backoff; its replication health is degraded until it applies
+    /// a frame again.
+    FollowerBehindEpochStep {
+        attempts: u32,
+    },
     Lifecycle(Lifecycle),
     ReloadUnavailable,
     ReloadRejected {
@@ -272,6 +279,12 @@ impl OperationalEvent<'_> {
             Self::PromotionReceiptMissing => (
                 "RDB-LOG-0307",
                 "the external receipt of this primary's retired promotion is missing; the primary stays ready",
+                Component::Replication,
+                Level::WARN,
+            ),
+            Self::FollowerBehindEpochStep { .. } => (
+                "RDB-LOG-0308",
+                "the replication source keeps refusing this follower as behind its epoch step; the follower keeps retrying",
                 Component::Replication,
                 Level::WARN,
             ),
@@ -450,6 +463,9 @@ impl OperationalEvent<'_> {
             }
             Self::PromotionReceiptMissing => {
                 json!({"reason": "promotion_receipt_missing", "fix": "restore_the_promotion_receipt_or_acknowledge_its_loss"})
+            }
+            Self::FollowerBehindEpochStep { attempts } => {
+                json!({"reason": "source_refuses_follower_behind_epoch_step", "attempts": attempts, "retry": true, "fix": "check_that_the_source_is_the_current_designated_primary_and_reachable"})
             }
             Self::RetentionRefused { site, kind } => {
                 json!({"diagnostic": crate::retention_worker::format_retention_refusal(*site, *kind)})

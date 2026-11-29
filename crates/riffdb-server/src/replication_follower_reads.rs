@@ -14,7 +14,7 @@ use riffdb_storage_api::{
 use riffdb_storage_redb::RedbOwnedSnapshot;
 use riffdb_types::{CapabilityId, CapabilityTokenDigest, CommitSequence};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::watch;
 
 /// Immutable semantic reads and checked catalog from one completed follower prefix.
@@ -61,8 +61,16 @@ impl std::fmt::Debug for FollowerReadView {
 pub struct FollowerReadSnapshots {
     receiver: watch::Receiver<Option<Arc<FollowerReadView>>>,
     durable: watch::Receiver<Option<ChangelogHistoryStateV3>>,
+    source_stalled: Arc<AtomicBool>,
 }
 impl FollowerReadSnapshots {
+    /// Whether the receiver has reported its source stalled: under a control
+    /// plane, a follower whose source has refused it as behind an epoch step
+    /// for a bounded number of reconnects. Its source head is then unknown,
+    /// so its replication health is degraded until a frame arrives.
+    pub fn source_stalled(&self) -> bool {
+        self.source_stalled.load(Ordering::Acquire)
+    }
     /// Pins the latest completed prefix, or refuses after withdrawal.
     pub fn latest(&self) -> Result<Arc<FollowerReadView>, StorageError> {
         self.receiver.borrow().clone().ok_or_else(unavailable)
@@ -206,6 +214,7 @@ pub(super) struct Publication {
     projections: Option<ProjectionPublication>,
     sender: watch::Sender<Option<Arc<FollowerReadView>>>,
     durable: watch::Sender<Option<ChangelogHistoryStateV3>>,
+    source_stalled: Arc<AtomicBool>,
 }
 
 /// Records the follower's durable history as each frame becomes durable,
@@ -234,13 +243,20 @@ impl Publication {
             sender,
             durable,
             projections: None,
+            source_stalled: Arc::new(AtomicBool::new(false)),
         }
     }
     pub(super) fn readers(&self) -> FollowerReadSnapshots {
         FollowerReadSnapshots {
             receiver: self.sender.subscribe(),
             durable: self.durable.subscribe(),
+            source_stalled: Arc::clone(&self.source_stalled),
         }
+    }
+    /// Sets whether the source is reported stalled; true only when this
+    /// call reported a stall that was not already reported.
+    pub(super) fn set_source_stalled(&self, stalled: bool) -> bool {
+        self.source_stalled.swap(stalled, Ordering::AcqRel) != stalled && stalled
     }
     pub(super) fn durable_recorder(&self) -> DurableHistoryRecorder {
         DurableHistoryRecorder(self.durable.clone())

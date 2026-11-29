@@ -5,6 +5,10 @@ use tokio::task::JoinHandle;
 
 const INITIAL_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+/// Consecutive behind-a-step refusals after which a control-plane follower
+/// reports its source stalled. With the doubling backoff this is about one
+/// minute of refusals; the follower keeps retrying at the bounded backoff.
+pub(crate) const STALL_REPORT_ATTEMPTS: u32 = 8;
 
 /// Owns a validated continuous receiver until its actual storage work ends.
 /// This task is not application readiness and never constructs a primary writer.
@@ -113,6 +117,7 @@ async fn run(
     let mut stopped = StopSignal::observed(stopped);
     let initial_retry = INITIAL_RETRY;
     let mut retry = initial_retry;
+    let mut refused_behind_a_step = 0_u32;
     let outcome = loop {
         if stopped.requested() {
             break Ok(());
@@ -125,12 +130,16 @@ async fn run(
         match result {
             Ok(Some(_)) => {
                 retry = initial_retry;
+                refused_behind_a_step = 0;
+                receiver.report_source_stall(false);
                 continue;
             }
             Ok(None) => {
                 // A healthy source can close at its idle/lifetime limit. Reset
                 // failure backoff so prior silence does not delay new commits.
                 retry = initial_retry;
+                refused_behind_a_step = 0;
+                receiver.report_source_stall(false);
                 if receiver.has_pending_cutover() || receiver.take_immediate_ack_flush() {
                     continue;
                 }
@@ -145,7 +154,15 @@ async fn run(
             // behind a designation): it reconnects at the bounded backoff and
             // resumes, as a Raft follower behind a term does. Only a foreign
             // lineage is terminal.
-            Err(error) if receiver.behind_a_step(error) && receiver.owner.is_some() => {}
+            // After a bounded number of refusals it reports the stall once
+            // (degraded replication health and one operational event) and
+            // keeps retrying.
+            Err(error) if receiver.behind_a_step(error) && receiver.owner.is_some() => {
+                refused_behind_a_step = refused_behind_a_step.saturating_add(1);
+                if refused_behind_a_step >= STALL_REPORT_ATTEMPTS {
+                    receiver.report_source_stall(true);
+                }
+            }
             Err(error) => break Err(error),
         }
         // EOF is also paced: an idle or repeatedly closing source cannot cause

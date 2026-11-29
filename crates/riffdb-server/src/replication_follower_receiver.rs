@@ -264,6 +264,20 @@ impl FollowerReceiver {
             && error == Failure::Source(riffdb_service::ReplicationStreamErrorV3::StaleEpoch)
     }
 
+    /// Reports, or clears, a source that keeps refusing this follower as
+    /// behind its epoch step. A newly reported stall degrades the replication
+    /// health component and writes one operational event; repeated reports
+    /// of the same stall write nothing.
+    pub(crate) fn report_source_stall(&self, stalled: bool) {
+        if self.reads.set_source_stalled(stalled) {
+            crate::operational_logging::emit(
+                crate::operational_logging::OperationalEvent::FollowerBehindEpochStep {
+                    attempts: worker::STALL_REPORT_ATTEMPTS,
+                },
+            );
+        }
+    }
+
     /// Whether this receiver runs under a configured control plane.
     pub(crate) fn under_control_plane(&self) -> bool {
         self.vote.is_some()

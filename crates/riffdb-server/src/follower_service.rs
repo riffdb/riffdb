@@ -572,7 +572,10 @@ impl FollowerOperationalStatus {
                         HealthComponentStatus::Degraded
                     },
                 ),
-                ComponentHealth::replication(follower_replication_statistics(&view)?),
+                ComponentHealth::replication(follower_replication_statistics(
+                    &view,
+                    source.source_stalled(),
+                )?),
             ])
             .and_then(|snapshot| {
                 // ADR-0203: the member is present in authenticated health. A
@@ -605,18 +608,29 @@ impl FollowerOperationalStatus {
                 None,
                 count,
             )
-            .with_replication(follower_replication_statistics(&view)?))
+            .with_replication(follower_replication_statistics(
+                &view,
+                reads.source_stalled(),
+            )?))
         });
         Self { health, statistics }
     }
 }
-fn follower_replication_statistics(
+/// A follower whose source stalled it (`source_stalled`) reports its source
+/// head unknown: the source refuses it, so its lag cannot be measured and its
+/// replication component is degraded (hazard (b) of WP-983).
+pub(crate) fn follower_replication_statistics(
     view: &crate::replication_bootstrap::FollowerReadView,
+    source_stalled: bool,
 ) -> Result<riffdb_service::ReplicationStatistics, OperationalStatusError> {
     riffdb_service::ReplicationStatistics::follower(
         view.history().tail().frontier(),
         view.acknowledged().map(|point| point.frontier()),
-        view.source_head().map(|head| head.frontier()),
+        if source_stalled {
+            None
+        } else {
+            view.source_head().map(|head| head.frontier())
+        },
     )
     .map_err(|_| OperationalStatusError::Integrity)
 }

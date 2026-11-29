@@ -305,6 +305,22 @@ closed and the previous contract keeps serving. See
 [follower administration](FOLLOWER-ADMINISTRATION.md) for when a cutover counts
 as acknowledged under quorum commit durability.
 
+## A control-plane follower keeps being refused as behind an epoch step
+
+Under a control plane, a follower whose source refuses its stream as behind
+the source's epoch step reconnects at the bounded replication backoff (250 ms
+doubling to 30 s), as a Raft follower behind a term does. After eight
+consecutive refusals, about a minute, it reports the stall: `RDB-LOG-0308`
+(`replication`, warning, `"the replication source keeps refusing this follower
+as behind its epoch step; the follower keeps retrying"`, reason
+`source_refuses_follower_behind_epoch_step`) is logged once for the stall,
+and the follower's `replication` health component reads `degraded` with its
+source head unknown. The follower keeps retrying; the first frame it applies
+clears the report. A stall that persists usually means the configured source
+is not the current designated primary or cannot be reached; check the
+cluster's control-plane status and the follower's `[server.replication_source]`
+source.
+
 ## A promoted primary reports a missing promotion receipt
 
 `RDB-LOG-0307` (`replication`, warning, `"the external receipt of this

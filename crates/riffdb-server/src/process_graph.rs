@@ -7,6 +7,8 @@
 
 #[path = "follower_service.rs"]
 mod follower;
+#[cfg(test)]
+pub(crate) use follower::follower_replication_statistics;
 pub(crate) use follower::{FollowerDemotionReplayEvidence, RunningFollowerService};
 
 use std::error::Error;

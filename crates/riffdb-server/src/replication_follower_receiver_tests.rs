@@ -970,5 +970,148 @@ async fn a_receiver_follows_an_applied_step_but_never_another_lineage() {
     receiver.close().await.unwrap();
 }
 
+/// A source that refuses every open with `StaleEpoch` while `refusing` is
+/// set, signalling each open, then serves and parks at its tail.
+struct StallingPeer {
+    peer: FinitePeer,
+    refusing: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+    called: tokio::sync::Notify,
+    waiting: tokio::sync::Notify,
+}
+impl ReplicationSourcePort for StallingPeer {
+    fn open(
+        &self,
+        request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.called.notify_one();
+            if self.refusing.load(Ordering::SeqCst) {
+                return Err(Failure::Source(
+                    riffdb_service::ReplicationStreamErrorV3::StaleEpoch,
+                ));
+            }
+            if request.after_sequence == self.peer.history().tail().sequence().get() {
+                self.waiting.notify_one();
+                return std::future::pending().await;
+            }
+            self.peer.open(request).await
+        })
+    }
+}
+
+/// Counts operational events carrying one event code.
+#[derive(Clone, Default)]
+struct EventCodeCounter(Arc<std::sync::atomic::AtomicUsize>, &'static str);
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCodeCounter {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Code<'a>(&'a str, bool);
+        impl tracing::field::Visit for Code<'_> {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "event_code" && value == self.0 {
+                    self.1 = true;
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut code = Code(self.1, false);
+        event.record(&mut code);
+        if code.1 {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Hazard (b): a control-plane follower whose source keeps refusing it as
+/// behind an epoch step keeps its bounded retry, and after
+/// `STALL_REPORT_ATTEMPTS` refusals reports the stall: its replication health
+/// is degraded (its source head reads unknown) and exactly one RDB-LOG-0308
+/// event is written however long the stall lasts. Once the source serves it
+/// again the report clears.
+// req: CPC-027, REP-003
+#[tokio::test(start_paused = true)]
+async fn a_follower_stalled_behind_a_step_reports_once_and_keeps_retrying() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let counter = EventCodeCounter(Arc::default(), "RDB-LOG-0308");
+    let _events =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(counter.clone()));
+    let (fixture, build) = fixture().await;
+    let mut receiver = build
+        .publish_and_follow(fixture.path.clone())
+        .await
+        .unwrap();
+    let epoch = fixture
+        .manifest
+        .fence()
+        .history()
+        .lineage()
+        .leadership_epoch();
+    let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+    vote.publish(epoch);
+    receiver.set_control_vote(Some(vote));
+    let reads = receiver.prepare_readers().await.unwrap();
+    let peer = Arc::new(StallingPeer {
+        peer: fixture.peer,
+        refusing: true.into(),
+        calls: 0.into(),
+        called: tokio::sync::Notify::new(),
+        waiting: tokio::sync::Notify::new(),
+    });
+    let mut worker = super::worker::RunningFollowerReceiver::start(receiver, peer.clone()).unwrap();
+    let attempts = usize::try_from(super::worker::STALL_REPORT_ATTEMPTS).unwrap();
+    let mut seen = 0;
+    // Each open is observed in turn; the paused clock runs the backoff.
+    while seen < attempts + 4 {
+        tokio::select! {
+            () = peer.called.notified() => {}
+            result = worker.finished() => panic!("the follower stopped: {result:?}"),
+        }
+        seen = peer.calls.load(Ordering::SeqCst);
+        if seen + 1 == attempts {
+            assert!(
+                !reads.source_stalled(),
+                "fewer than the bounded number of refusals reports nothing"
+            );
+            assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        }
+        if seen > attempts {
+            assert!(
+                reads.source_stalled(),
+                "after {attempts} refusals the stall is reported"
+            );
+        }
+    }
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        1,
+        "one deduplicated event however long the stall lasts"
+    );
+    let view = reads.latest().unwrap();
+    let statistics =
+        crate::process_graph::follower_replication_statistics(&view, reads.source_stalled())
+            .unwrap();
+    assert_eq!(
+        riffdb_service::ComponentHealth::replication(statistics).status(),
+        riffdb_service::HealthComponentStatus::Degraded,
+        "a stalled follower's replication health is degraded"
+    );
+    peer.refusing.store(false, Ordering::SeqCst);
+    tokio::select! {
+        () = peer.waiting.notified() => {}
+        result = worker.finished() => panic!("the follower stopped: {result:?}"),
+    }
+    assert!(
+        !reads.source_stalled(),
+        "the report clears once the source serves the follower"
+    );
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    worker.shutdown().await.unwrap();
+}
+
 #[path = "replication_follower_drain_tests.rs"]
 mod drain;
