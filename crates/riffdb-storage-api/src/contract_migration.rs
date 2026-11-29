@@ -734,6 +734,10 @@ pub enum ContractMigrationReceiptFailureV1 {
     PublishedValidationFailed,
     /// Automatic rollback could not be proven complete.
     RollbackFailed,
+    /// The operator aborted the online migration (ADR-0388). Derived on read
+    /// from an aborted online receipt and never stored: every durable encoder
+    /// refuses it as an invalid shape.
+    OperatorAborted,
 }
 
 /// One checked phase transition and optional terminal failure.

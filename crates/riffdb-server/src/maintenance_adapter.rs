@@ -1949,14 +1949,44 @@ pub(crate) fn online_receipt_to_compat_v1(
             T::phase(P::ValidatingPublished),
             T::phase(P::Succeeded),
         ],
-        O::FailedClosed | O::Aborted => {
+        O::FailedClosed => {
             let failure = online
                 .failure()
                 .unwrap_or(ContractMigrationReceiptFailureV1::InvalidPredecessor);
             vec![T::phase(P::Accepted), T::failed(P::FailedClosed, failure)]
         }
+        // Only an operator abort records `Aborted`, and it stores no class
+        // (ADR-0388 decisions 2 and 3). A stored class beside it is outside
+        // the closed shape and fails closed.
+        O::Aborted => {
+            if online.failure().is_some() {
+                return Err(riffdb_storage_api::StorageValueError::InvalidShape);
+            }
+            vec![
+                T::phase(P::Accepted),
+                T::failed(
+                    P::FailedClosed,
+                    ContractMigrationReceiptFailureV1::OperatorAborted,
+                ),
+            ]
+        }
     };
-    let include_backup = !matches!(online.current_phase(), O::FailedClosed | O::Aborted);
+    // A fail-closed receipt reports no backup. An aborted one names the
+    // retained `pre-migration-<operation-id>` backup when the operation
+    // published it, but no stage, because abort deletes the stage (decision 4).
+    let (backup_name, backup_manifest, stage_identity) = match online.current_phase() {
+        O::FailedClosed => (None, None, None),
+        O::Aborted => (
+            online.backup_name().cloned(),
+            online.backup_manifest().cloned(),
+            None,
+        ),
+        _ => (
+            online.backup_name().cloned(),
+            online.backup_manifest().cloned(),
+            online.stage_identity(),
+        ),
+    };
     ContractMigrationReceiptV1::from_canonical_parts_for_operation(
         ContractMigrationOperationKindV1::Apply,
         online.database_id(),
@@ -1965,23 +1995,27 @@ pub(crate) fn online_receipt_to_compat_v1(
         online.artifacts(),
         online.operation_artifacts(),
         online.admission().clone(),
-        if include_backup {
-            online.backup_name().cloned()
-        } else {
-            None
-        },
-        if include_backup {
-            online.backup_manifest().cloned()
-        } else {
-            None
-        },
-        if include_backup {
-            online.stage_identity()
-        } else {
-            None
-        },
+        backup_name,
+        backup_manifest,
+        stage_identity,
         transitions,
     )
+}
+
+/// Reports one stored online receipt through the exact read path of
+/// `GetContractMigrationOperation`, with the lineage its migration bundle
+/// would supply. Fixture builds only (ADR-0388 decision 5).
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn report_online_receipt_fixture(
+    online: &riffdb_storage_api::OnlineContractMigrationReceiptV1,
+    lineage: riffdb_types::ContractLineage,
+) -> Option<ContractMigrationOperationObservation> {
+    let status = status::MigrationStatus {
+        receipt: online_receipt_to_compat_v1(online).ok()?,
+        online: Some(online.clone()),
+        lineage,
+    };
+    observation_from_status(&status).ok()
 }
 
 fn contract_migration_start_result(
@@ -2143,6 +2177,9 @@ const fn migration_observation_failure(
         }
         ContractMigrationReceiptFailureV1::RollbackFailed => {
             ContractMigrationObservationFailure::RollbackFailed
+        }
+        ContractMigrationReceiptFailureV1::OperatorAborted => {
+            ContractMigrationObservationFailure::OperatorAborted
         }
     }
 }

@@ -139,6 +139,18 @@ pub mod test_fixtures {
         crate::control_plane_host::fixture::install_from_environment(observe)
     }
 
+    /// Reports one stored online contract-migration receipt exactly as
+    /// `GetContractMigrationOperation` reads it, with the lineage its
+    /// migration bundle would supply (ADR-0388). `None` when the receipt
+    /// cannot be reported.
+    #[must_use]
+    pub fn report_online_contract_migration_receipt(
+        online: &riffdb_storage_api::OnlineContractMigrationReceiptV1,
+        lineage: riffdb_types::ContractLineage,
+    ) -> Option<riffdb_service::ContractMigrationOperationObservation> {
+        crate::maintenance_adapter::report_online_receipt_fixture(online, lineage)
+    }
+
     use std::process::ExitCode;
 
     /// Runs the full daemon with exactly one explicitly injected abort point.

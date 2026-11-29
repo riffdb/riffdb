@@ -558,6 +558,16 @@ pending `abort` is never withdrawn or downgraded by a later `pause` or
 released only once the receipt is terminal, so a new migration is refused
 until an abort has actually been recorded.
 
+An aborted operation ends with phase `FAILED_CLOSED`, online phase `ABORTED`
+and failure class `OPERATOR_ABORTED` (`operator_aborted` in CLI output), which
+no other outcome reports. When the operation had already published its
+`pre-migration-<operation-id>` backup, the receipt names that retained backup
+and its manifest hash, so `riffdb migrate status`, `riffdb migration status`
+and the operation `riffdb migrate abort` returns all show which backup the
+abort kept. An abort that lands before the backup is published names no
+backup. The class is derived when the receipt is read and is never stored, so
+an operation aborted by an earlier build reads the same way.
+
 Direct manifest-driven callers can also invoke the low-level administration
 verbs explicitly:
 
@@ -580,14 +590,19 @@ riffdb --database ticketdesk \
 
 riffdb --database ticketdesk \
   --credential-file "$HOME/.config/riffdb/migration.credential" \
-  migration status "$apply_operation_uuidv7"
+  migration status --operation-id "$apply_operation_uuidv7"
 ```
 
 Add `--offline` to `migrate up`, `migration apply`, `application deploy`, or
 `push --migrate` only when an explicit drained offline window is desired.
 
 Responses contain only the closed phase/failure classes, bounded row and lag
-counters, exact artifact hashes, and protected backup identity. They never
+counters, exact artifact hashes, and protected backup identity. The closed
+failure classes, as the CLI prints them, are `artifact_mismatch`,
+`invalid_predecessor`, `pending_admission`, `capacity_exhausted`,
+`disk_unavailable`, `stage_corrupt`, `publication_uncertain`,
+`published_validation_failed`, `rollback_failed` and `operator_aborted`; gRPC
+reports the matching `CONTRACT_MIGRATION_FAILURE_CLASS_*` value. They never
 contain row values, credentials, absolute paths, or internal error sources.
 Same operation ID with different input fails before staging. A successful
 repeat apply resolves as `already_applied` only when the permanent migration

@@ -7356,6 +7356,8 @@ pub enum ContractMigrationObservationFailure {
     PublishedValidationFailed,
     /// Recovery of the retained backup failed.
     RollbackFailed,
+    /// The operator aborted the online migration (ADR-0388).
+    OperatorAborted,
 }
 
 /// Non-durable public view of the four-phase online migration lifecycle (`ADR-0352`, `MIG-024`).

@@ -521,7 +521,7 @@ pub(super) fn encode_migration_receipt(
     output.u8(u8::try_from(receipt.transitions().len()).map_err(|_| limit_exceeded())?)?;
     for transition in receipt.transitions() {
         output.u8(migration_phase_tag(transition.receipt_phase()))?;
-        output.u8(transition.failure().map_or(0, migration_failure_tag))?;
+        output.u8(transition.failure().map_or(Ok(0), migration_failure_tag)?)?;
     }
     let mut bytes = output.finish();
     let checksum = Sha256::digest(&bytes);
@@ -757,9 +757,11 @@ const fn migration_phase_from_tag(tag: u8) -> Option<ContractMigrationReceiptPha
     }
 }
 
-const fn migration_failure_tag(failure: ContractMigrationReceiptFailureV1) -> u8 {
+/// Encodes a stored failure class. `OperatorAborted` is derived on read and
+/// never stored, so it is refused as an invalid shape (ADR-0388 decision 2).
+fn migration_failure_tag(failure: ContractMigrationReceiptFailureV1) -> Result<u8, StorageError> {
     use ContractMigrationReceiptFailureV1 as F;
-    match failure {
+    Ok(match failure {
         F::ArtifactMismatch => 1,
         F::InvalidPredecessor => 2,
         F::PendingAdmission => 3,
@@ -769,7 +771,8 @@ const fn migration_failure_tag(failure: ContractMigrationReceiptFailureV1) -> u8
         F::PublicationUncertain => 7,
         F::PublishedValidationFailed => 8,
         F::RollbackFailed => 9,
-    }
+        F::OperatorAborted => return Err(value_error(StorageValueError::InvalidShape)),
+    })
 }
 
 const fn migration_failure_from_tag(tag: u8) -> Option<ContractMigrationReceiptFailureV1> {

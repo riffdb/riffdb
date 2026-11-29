@@ -971,7 +971,7 @@ impl OnlineContractMigrationReceiptV1 {
             None => out.push(0),
             Some(failure) => {
                 out.push(1);
-                out.push(encode_failure(failure));
+                out.push(encode_failure(failure)?);
             }
         }
         match &self.failure_finding_code {
@@ -1344,8 +1344,12 @@ const fn decode_actor_kind(tag: u8) -> Result<ActorKind, StorageValueError> {
     }
 }
 
-const fn encode_failure(failure: ContractMigrationReceiptFailureV1) -> u8 {
-    match failure {
+/// Encodes a stored failure class. `OperatorAborted` is derived on read and
+/// never stored, so it is refused as an invalid shape (ADR-0388 decision 2).
+const fn encode_failure(
+    failure: ContractMigrationReceiptFailureV1,
+) -> Result<u8, StorageValueError> {
+    Ok(match failure {
         ContractMigrationReceiptFailureV1::ArtifactMismatch => 1,
         ContractMigrationReceiptFailureV1::InvalidPredecessor => 2,
         ContractMigrationReceiptFailureV1::PendingAdmission => 3,
@@ -1355,7 +1359,10 @@ const fn encode_failure(failure: ContractMigrationReceiptFailureV1) -> u8 {
         ContractMigrationReceiptFailureV1::PublicationUncertain => 7,
         ContractMigrationReceiptFailureV1::PublishedValidationFailed => 8,
         ContractMigrationReceiptFailureV1::RollbackFailed => 9,
-    }
+        ContractMigrationReceiptFailureV1::OperatorAborted => {
+            return Err(StorageValueError::InvalidShape);
+        }
+    })
 }
 
 const fn decode_failure(tag: u8) -> Result<ContractMigrationReceiptFailureV1, StorageValueError> {

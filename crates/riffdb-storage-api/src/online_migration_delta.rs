@@ -294,7 +294,7 @@ impl OnlineMigrationReplicationEventV1 {
                     None => out.push(0),
                     Some(reason) => {
                         out.push(1);
-                        out.push(encode_failure(reason));
+                        out.push(encode_failure(reason)?);
                     }
                 }
             }

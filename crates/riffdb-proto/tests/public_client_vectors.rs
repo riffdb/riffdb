@@ -1194,6 +1194,11 @@ fn expected_enum_values() -> BTreeSet<String> {
             "CONTRACT_MIGRATION_FAILURE_CLASS_ROLLBACK_FAILED",
         ),
         (
+            "riffdb.v1.ContractMigrationFailureClass",
+            10,
+            "CONTRACT_MIGRATION_FAILURE_CLASS_OPERATOR_ABORTED",
+        ),
+        (
             "riffdb.v1.ContractMigrationOperationKind",
             0,
             "CONTRACT_MIGRATION_OPERATION_KIND_UNSPECIFIED",

@@ -10,18 +10,19 @@ use riffdb_catalog::validate_catalog_history;
 use riffdb_storage_api::{
     AuditPrincipalV1, BackupBuildMetadataV1, ContractMigrationAdmissionV1,
     ContractMigrationArtifactFileV1, ContractMigrationArtifactsV1,
-    ContractMigrationOperationArtifactsV1, ContractMigrationReceiptPhaseV1,
-    ContractMigrationReceiptTransitionV1, ContractMigrationReceiptV1, DatabaseIdentityProbe,
-    DatabaseIdentityProbePort, DatabaseInitializationResult, EvidencePageLimit,
-    HistoricalEvidenceCursor, HistoricalEvidencePage, OfflineBackupRetirementEvidenceV2,
-    OfflineMaintenanceAdmissionV1, OfflineMaintenanceReceiptCreateResultV1,
-    OfflineMaintenanceReceiptCreateResultV2, OfflineMaintenanceReceiptFailureV1,
-    OfflineMaintenanceReceiptPersistencePort, OfflineMaintenanceReceiptPhaseV1,
-    OfflineMaintenanceReceiptTransitionV1, OfflineMaintenanceReceiptV1,
-    OfflineMaintenanceReceiptV2, OfflineRestoreOverwritePolicyV1,
+    ContractMigrationOperationArtifactsV1, ContractMigrationReceiptFailureV1,
+    ContractMigrationReceiptPhaseV1, ContractMigrationReceiptTransitionV1,
+    ContractMigrationReceiptV1, DatabaseIdentityProbe, DatabaseIdentityProbePort,
+    DatabaseInitializationResult, EvidencePageLimit, HistoricalEvidenceCursor,
+    HistoricalEvidencePage, OfflineBackupRetirementEvidenceV2, OfflineMaintenanceAdmissionV1,
+    OfflineMaintenanceReceiptCreateResultV1, OfflineMaintenanceReceiptCreateResultV2,
+    OfflineMaintenanceReceiptFailureV1, OfflineMaintenanceReceiptPersistencePort,
+    OfflineMaintenanceReceiptPhaseV1, OfflineMaintenanceReceiptTransitionV1,
+    OfflineMaintenanceReceiptV1, OfflineMaintenanceReceiptV2, OfflineRestoreOverwritePolicyV1,
+    OnlineContractMigrationReceiptV1, OnlineMigrationAbortV1, OnlineMigrationReplicationEventV1,
     ReadableCapabilityDigestInventory, ReadableDigestKey, ReadableIdempotencyDigestInventory,
-    StartupValidationInputs, StorageErrorKind, StructuralEvidenceCursor, StructuralEvidenceOpen,
-    StructuralEvidencePage, StructuralEvidenceSession,
+    StartupValidationInputs, StorageErrorKind, StorageValueError, StructuralEvidenceCursor,
+    StructuralEvidenceOpen, StructuralEvidencePage, StructuralEvidenceSession,
 };
 use riffdb_storage_redb::{
     RedbMaintenanceFailpoint, RedbMaintenanceStorage, RedbMaintenanceTestController, RedbStore,
@@ -387,6 +388,106 @@ fn migration_artifacts_and_receipt_are_immutable_restart_evidence() {
             .read_contract_migration_artifacts(operation)
             .expect("artifacts"),
         (candidate.to_vec(), migration.to_vec())
+    );
+}
+
+// `OperatorAborted` exists only in the receipt derived on read (ADR-0388
+// decision 2). Every durable encoder that can carry a failure class refuses
+// it as an invalid shape, and the bytes already stored stay as they were.
+// req: OAB-005
+#[test]
+fn operator_aborted_is_refused_by_every_durable_failure_encoder() {
+    // The stored migration receipt.
+    let root = TestRoot::new("operator-aborted-refusal");
+    let database = root.join("database.redb");
+    let backup_root = root.join("backups");
+    let candidate = b"canonical-candidate";
+    let migration = b"canonical-migration";
+    let operation = migration_operation_id(0x4A);
+    let accepted = accepted_migration_receipt(0x4A, candidate, migration);
+    let (storage, _) = RedbMaintenanceStorage::open(&database, &backup_root).expect("maintenance");
+    storage
+        .accept_contract_migration(&accepted, candidate, migration)
+        .expect("durable acceptance");
+    let derived_only = accepted
+        .fail(
+            ContractMigrationReceiptPhaseV1::FailedClosed,
+            ContractMigrationReceiptFailureV1::OperatorAborted,
+        )
+        .expect("the derived receipt shape is representable in memory");
+    let refused = storage
+        .replace_contract_migration_receipt(&accepted, &derived_only)
+        .expect_err("the stored migration receipt encoder refuses OperatorAborted");
+    assert_eq!(refused.kind(), StorageErrorKind::CorruptData);
+    assert_eq!(
+        storage
+            .read_contract_migration_receipt(operation)
+            .expect("read")
+            .expect("receipt"),
+        accepted,
+        "the refused write left the stored receipt unchanged"
+    );
+    // Every class that is stored still writes.
+    let failed = accepted
+        .fail(
+            ContractMigrationReceiptPhaseV1::FailedClosed,
+            ContractMigrationReceiptFailureV1::InvalidPredecessor,
+        )
+        .expect("failed receipt");
+    storage
+        .replace_contract_migration_receipt(&accepted, &failed)
+        .expect("a stored class still writes");
+    drop(storage);
+
+    // The online receipt (`RDBOMRV1`).
+    let online = OnlineContractMigrationReceiptV1::accept(
+        database_id(),
+        operation,
+        accepted.input_hash(),
+        accepted.artifacts(),
+        accepted.operation_artifacts(),
+        accepted.admission().clone(),
+    );
+    let online_aborted_class = online
+        .clone()
+        .mark_failed_closed(ContractMigrationReceiptFailureV1::OperatorAborted, None)
+        .expect("the in-memory transition is shape-checked by the encoder");
+    assert_eq!(
+        online_aborted_class.encode_canonical(),
+        Err(StorageValueError::InvalidShape),
+        "the online receipt encoder refuses OperatorAborted"
+    );
+    let operator_abort = online.clone().mark_aborted().expect("operator abort");
+    let encoded = operator_abort
+        .encode_canonical()
+        .expect("an operator abort stores no class");
+    assert_eq!(
+        OnlineContractMigrationReceiptV1::decode_canonical(&encoded)
+            .expect("decode")
+            .failure(),
+        None
+    );
+
+    // The replicated abort payload (`OnlineMigrationAbortV1`).
+    let refused_payload = OnlineMigrationReplicationEventV1::Abort(OnlineMigrationAbortV1::new(
+        database_id(),
+        operation,
+        Some(ContractMigrationReceiptFailureV1::OperatorAborted),
+    ));
+    assert_eq!(
+        refused_payload.encode_canonical(),
+        Err(StorageValueError::InvalidShape),
+        "the replicated abort payload refuses OperatorAborted"
+    );
+    let operator_abort_payload = OnlineMigrationReplicationEventV1::Abort(
+        OnlineMigrationAbortV1::new(database_id(), operation, None),
+    );
+    let encoded = operator_abort_payload
+        .encode_canonical()
+        .expect("an operator abort replicates no class");
+    assert_eq!(
+        OnlineMigrationReplicationEventV1::decode_canonical(&encoded).expect("decode"),
+        operator_abort_payload
     );
 }
 

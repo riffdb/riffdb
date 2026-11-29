@@ -68,10 +68,10 @@ use riffdb_storage_redb::{
 use riffdb_testkit::scratch::ScratchDir;
 use riffdb_testkit_server::process::{ChildProcessController, ChildProcessSpec};
 use riffdb_types::{
-    ActorId, ActorKind, ApprovalId, Audience, CapabilityId, ContractMigrationOperationId,
-    DatabaseId, DigestKeyId, EntityKeyBuilder, EntityTypeId, Environment, RequestId,
-    ServiceAuditTargetV1, ServiceAuditTargetsV1, ServiceIngressKindV1, TenantScope, Timestamp,
-    hash_contract_migration_input,
+    ActorId, ActorKind, ApprovalId, Audience, BackupNameV1, CapabilityId,
+    ContractMigrationOperationId, DatabaseId, DigestKeyId, EntityKeyBuilder, EntityTypeId,
+    Environment, RequestId, ServiceAuditTargetV1, ServiceAuditTargetsV1, ServiceIngressKindV1,
+    TenantScope, Timestamp, hash_contract_migration_input,
 };
 
 const CAPABILITY_KEYS: &[u8] = b"riffdb-capability-digest-keys-v1\n1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
@@ -1738,7 +1738,7 @@ async fn pause_that_outlives_the_worker_stop_wait_still_pauses_and_resume_comple
     parked.fixture.stop(&mut parked.primary);
 }
 
-// req: MIG-021, MIG-024
+// req: MIG-021, MIG-024, OAB-001
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_receipt_is_terminal() {
@@ -1877,15 +1877,21 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
         v1::ContractMigrationPhase::FailedClosed as i32,
         "an aborted online migration is terminal: {aborted:?}"
     );
+    // The operator's stop is reported as such, never as a predecessor
+    // validation failure (ADR-0388).
     assert_eq!(
         aborted.failure,
-        v1::ContractMigrationFailureClass::InvalidPredecessor as i32,
-        "{aborted:?}"
+        v1::ContractMigrationFailureClass::OperatorAborted as i32,
+        "an operator abort reports OPERATOR_ABORTED: {aborted:?}"
     );
-    assert!(
-        aborted.backup_name.is_empty() && aborted.backup_manifest_hash.is_empty(),
-        "an aborted online migration publishes no backup: {aborted:?}"
+    // The worker parked in the stage copy, after it published the
+    // pre-migration backup, so the receipt names the backup the abort keeps.
+    let retained_backup = format!("pre-migration-{}", parked.operation_id);
+    assert_eq!(
+        aborted.backup_name, retained_backup,
+        "an aborted receipt names the retained backup: {aborted:?}"
     );
+    assert_eq!(aborted.backup_manifest_hash.len(), 32, "{aborted:?}");
     assert_eq!(
         active_contract_version(&mut parked.client, &parked.app_meta).await,
         1
@@ -1920,6 +1926,151 @@ async fn abort_that_outlives_the_worker_stop_wait_keeps_the_claim_until_the_rece
         wait_for_migration_terminal(&mut parked.client, &parked.app_meta, operation_id(0xB8)).await;
     assert_eq!(terminal.phase, v1::ContractMigrationPhase::Succeeded as i32);
     parked.fixture.stop(&mut parked.primary);
+
+    // The backup the receipt names still exists, intact, with the manifest
+    // hash the receipt reported.
+    let (maintenance, _) = RedbMaintenanceStorage::open(
+        parked.fixture.database("primary"),
+        parked.fixture.backups("primary"),
+    )
+    .expect("open maintenance");
+    let name = BackupNameV1::new(retained_backup).expect("backup name");
+    maintenance
+        .preflight_backup_format(&name)
+        .expect("the aborted migration's pre-migration backup still exists");
+    let stored = maintenance
+        .read_online_contract_migration_receipt(parked.operation_id)
+        .expect("read online receipt")
+        .expect("online receipt");
+    assert_eq!(stored.current_phase(), OnlineMigrationPhaseV1::Aborted);
+    assert_eq!(
+        stored.failure(),
+        None,
+        "the stored receipt records no class"
+    );
+    let manifest = stored.backup_manifest().expect("stored backup manifest");
+    assert_eq!(
+        manifest.manifest_checksum().as_bytes(),
+        aborted.backup_manifest_hash.as_slice()
+    );
+}
+
+// req: OAB-002
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abort_before_the_backup_is_published_reports_operator_aborted_without_a_backup() {
+    let fixture = ClusterFixture::new("online-abort-before-backup");
+    let mut boot = fixture.start("primary", None);
+    fixture.stop(&mut boot);
+    let (lineage, admin_meta) = fixture.seed_primary_bootstrap();
+
+    let v1_bundle = compile_contract_source(GATE_A_V1).expect("compile v1");
+    let v2_bundle = compile_contract_successor(GATE_A_V2, &v1_bundle).expect("compile v2");
+    let migration =
+        compile_migration_source(GATE_A_MIGRATION, &v1_bundle, &v2_bundle).expect("compile mig");
+    let cand_bytes = v2_bundle.canonical_bytes().to_vec();
+    let plan = ValidatedMigrationPlan::from_artifacts(
+        ValidatedContractBundle::from_compiler_bundle(v1_bundle.clone()).expect("validate v1"),
+        ValidatedContractBundle::from_compiler_bundle(v2_bundle.clone()).expect("validate v2"),
+        migration,
+    )
+    .expect("plan");
+    let mig_bytes = plan.canonical_migration_bundle().to_vec();
+
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    deploy_contract_source(&mut client, &admin_meta, GATE_A_V1).await;
+    let app_meta = create_union_capability(
+        &mut client,
+        &admin_meta,
+        GATE_A_LINEAGE,
+        &v1_bundle,
+        &v2_bundle,
+        0xC1,
+    )
+    .await;
+    exec_save_row(&mut client, &app_meta, Some(1), 1, 3).await;
+    fixture.stop(&mut primary);
+
+    // The operation was accepted and paused before its Snapshotting published
+    // the pre-migration backup: the receipt holds no backup, and start-up
+    // keeps such a Paused receipt as it is.
+    let op_id = operation_id(0xC2);
+    {
+        let (maintenance, _) =
+            RedbMaintenanceStorage::open(fixture.database("primary"), fixture.backups("primary"))
+                .expect("open maintenance");
+        let receipt =
+            build_online_receipt(lineage.database_id(), op_id, &plan, &cand_bytes, &mig_bytes);
+        maintenance
+            .accept_online_contract_migration(&receipt, &cand_bytes, &mig_bytes)
+            .expect("accept online migration");
+        let paused = RedbOnlineMigrationController::pause(&maintenance, op_id)
+            .expect("pause before the backup");
+        assert!(paused.backup_name().is_none());
+    }
+
+    let mut primary = fixture.start("primary", None);
+    let mut client = fixture.client("primary").await;
+    let abort = client
+        .abort_contract_migration(
+            v1::AbortContractMigrationRequest {
+                request_id: next_request_id(),
+                operation_id: op_id.as_bytes().to_vec(),
+            },
+            &app_meta,
+        )
+        .await
+        .expect("operator abort over the daemon");
+    assert!(
+        matches!(
+            abort.result,
+            Some(v1::abort_contract_migration_response::Result::Found(_))
+        ),
+        "{abort:?}"
+    );
+    let observed = client
+        .get_contract_migration_operation(
+            v1::GetContractMigrationOperationRequest {
+                request_id: next_request_id(),
+                operation_id: op_id.as_bytes().to_vec(),
+            },
+            &app_meta,
+        )
+        .await
+        .expect("GetContractMigrationOperation after the abort");
+    let Some(v1::get_contract_migration_operation_response::Result::Found(aborted)) =
+        observed.result
+    else {
+        panic!("the aborted migration receipt must remain observable");
+    };
+    assert_eq!(
+        aborted.phase,
+        v1::ContractMigrationPhase::FailedClosed as i32,
+        "{aborted:?}"
+    );
+    assert_eq!(
+        aborted.online_phase,
+        v1::OnlineContractMigrationPhase::Aborted as i32,
+        "{aborted:?}"
+    );
+    assert_eq!(
+        aborted.failure,
+        v1::ContractMigrationFailureClass::OperatorAborted as i32,
+        "an operator abort reports OPERATOR_ABORTED: {aborted:?}"
+    );
+    assert!(
+        aborted.backup_name.is_empty() && aborted.backup_manifest_hash.is_empty(),
+        "an abort before the backup was published names no backup: {aborted:?}"
+    );
+    assert_eq!(active_contract_version(&mut client, &app_meta).await, 1);
+    fixture.stop(&mut primary);
+    assert!(
+        !fixture
+            .backups("primary")
+            .join(format!("pre-migration-{op_id}"))
+            .exists(),
+        "no pre-migration backup was ever published"
+    );
 }
 
 #[cfg(feature = "test-fixtures")]

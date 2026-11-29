@@ -344,6 +344,18 @@ are not part of the `v0.2.5` artifacts.
   authenticated health, and restores the previous binaries and reports the
   refusal when the new daemon refuses the store. See
   `docs/upgrade-removal.md`.
+- **An operator abort of an online contract migration is reported as
+  `OPERATOR_ABORTED` (ADR-0388).** `riffdb.v1.ContractMigrationFailureClass`
+  gains `CONTRACT_MIGRATION_FAILURE_CLASS_OPERATOR_ABORTED = 10`, and the CLI
+  prints it as `operator_aborted`. An aborted operation used to report
+  `INVALID_PREDECESSOR` and no backup; it now reports `OPERATOR_ABORTED` and,
+  when the operation published one, the retained
+  `pre-migration-<operation-id>` backup and its manifest hash. The class is
+  derived when a receipt is read and is never stored: no stored byte, durable
+  format or changelog payload changes, and operations aborted by an earlier
+  build read the same way. Breaking for clients built before this change: they
+  receive the unrecognised enum value 10 for an aborted operation. See
+  `docs/contracts/MIGRATIONS.md`.
 
 ## Product Binaries
 

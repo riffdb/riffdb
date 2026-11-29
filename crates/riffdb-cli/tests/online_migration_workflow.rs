@@ -1190,6 +1190,225 @@ async fn online_migration_cli_controls_offline_flag_and_unified_push_deploy() ->
     Ok(())
 }
 
+// An operator abort is reported as `operator_aborted`, with the
+// `pre-migration-<operation-id>` backup it keeps, by `riffdb migration status`
+// (ADR-0388). The daemon parks its online worker inside the Snapshotting stage
+// copy, after the backup is published, so the abort lands deterministically.
+// req: OAB-003
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_migration_status_reports_operator_aborted_and_the_retained_backup() -> TestResult<()> {
+    let work = tempfile::Builder::new()
+        .prefix("riffdb-online-mig-abort-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let riffdb = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
+    let cutover_daemon = resolve_online_cutover_fixture_daemon(work.path())?;
+
+    let server_port = reserve_loopback_port()?;
+    let certs = TlsMaterial::copy_from_fixtures(work.path())?;
+    let server_config = write_multi_db_server_config(work.path(), server_port, &certs)?;
+    let barriers = work.path().join("cutover-barriers");
+    fs::create_dir_all(&barriers)?;
+    let mut server = DaemonProcess::spawn_with_env(
+        &cutover_daemon,
+        &server_config,
+        &[
+            ("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR", path_str(&barriers)?),
+            ("RIFFDB_CUTOVER_PAUSE_IN_SNAPSHOT", "1"),
+        ],
+    )?;
+    server.wait_ready()?;
+
+    let endpoint = format!("https://127.0.0.1:{server_port}");
+    let op_cred = work.path().join("operator-default.credential");
+    bootstrap_operator_with_migration(
+        &riffdb,
+        work.path(),
+        &endpoint,
+        &certs.ca_pem,
+        "default",
+        LINEAGE,
+        &op_cred,
+    )?;
+
+    let app_dir = work.path().join("app");
+    for dir in [
+        "riffdb/queries",
+        "riffdb/reactive",
+        "riffdb/migrations",
+        "riffdb/parents",
+        "generated",
+    ] {
+        fs::create_dir_all(app_dir.join(dir))?;
+    }
+    write_project_toml(&app_dir, server_port, &op_cred, &certs.ca_pem)?;
+    stage_app_version(
+        &app_dir,
+        1,
+        V1_CONTRACT,
+        None,
+        ("GetTicket", QUERY_GET_V1),
+        QUERY_LIST_V1,
+        &reactive_module_source(1),
+        &["CreateTicket"],
+    )?;
+    let app_cred = work.path().join("app.credential");
+    let push = run_cli_json(
+        &riffdb,
+        &app_dir,
+        &[
+            "push",
+            "--provision-role",
+            APP_ROLE,
+            "--credential-output",
+            path_str(&app_cred)?,
+        ],
+    )?;
+    assert_eq!(push["ok"], true);
+    stage_app_version(
+        &app_dir,
+        2,
+        V2_CONTRACT,
+        Some(("0001_v2", V1_TO_V2_MIGRATION)),
+        ("GetTicket", QUERY_GET_V2),
+        QUERY_LIST_V1,
+        &reactive_module_source(2),
+        &["CreateTicket"],
+    )?;
+    let lock = run_admin_cli_json(
+        &riffdb,
+        &app_dir,
+        &endpoint,
+        &certs.ca_pem,
+        &op_cred,
+        &["application", "lock", "--write"],
+    )?;
+    assert_eq!(lock["ok"], true);
+
+    let detach = run_cli_json(&riffdb, &app_dir, &["migrate", "up", "--detach"])?;
+    assert_eq!(detach["ok"], true);
+    let operation_id = detach["result"]["migration_operation_id"]
+        .as_str()
+        .ok_or_else(|| err("missing migration_operation_id"))?
+        .to_owned();
+    wait_for_barrier(&barriers, "reached.SnapshotStageCopy")?;
+
+    // The worker is parked, so the abort is recorded as pending and is
+    // honoured once the worker runs again; the CLI reports the unconfirmed
+    // stop as an error.
+    let pending_abort = run_cli(
+        &riffdb,
+        &app_dir,
+        &["migrate", "abort", "--operation-id", &operation_id],
+    )?;
+    assert!(
+        !pending_abort.status.success(),
+        "an abort cannot be confirmed while the worker is parked: {}",
+        String::from_utf8_lossy(&pending_abort.stdout)
+    );
+    release_barrier(&barriers, "release.SnapshotStageCopy")?;
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    let status = loop {
+        let status = run_admin_cli_json(
+            &riffdb,
+            &app_dir,
+            &endpoint,
+            &certs.ca_pem,
+            &op_cred,
+            &["migration", "status", "--operation-id", &operation_id],
+        )?;
+        if status["result"]["online_phase"] == "aborted" {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            return Err(err(format!("the abort was never honoured: {status}")));
+        }
+        thread::yield_now();
+    };
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["result"]["migration_operation_id"], operation_id);
+    assert_eq!(status["result"]["phase"], "failed_closed", "{status}");
+    assert_eq!(
+        status["result"]["failure"], "operator_aborted",
+        "an operator abort is reported as operator_aborted: {status}"
+    );
+    assert_eq!(
+        status["result"]["backup_name"],
+        format!("pre-migration-{operation_id}"),
+        "the receipt names the backup the abort keeps: {status}"
+    );
+    assert!(
+        status["result"]["backup_manifest_hash"]
+            .as_str()
+            .is_some_and(|hash| hash.len() == 64),
+        "{status}"
+    );
+    assert!(
+        work.path()
+            .join("backups-default")
+            .join(format!("pre-migration-{operation_id}"))
+            .is_dir(),
+        "the retained backup still exists"
+    );
+
+    server.stop()?;
+    Ok(())
+}
+
+/// Resolves the real daemon with fixture-only online cutover barriers.
+fn resolve_online_cutover_fixture_daemon(work: &Path) -> TestResult<PathBuf> {
+    const NAME: &str = "riffdbd-online-cutover-fixture";
+    let riffdb = PathBuf::from(env!("CARGO_BIN_EXE_riffdb"));
+    let profile_dir = riffdb
+        .parent()
+        .ok_or_else(|| err("CARGO_BIN_EXE_riffdb has no parent"))?;
+    let shared = profile_dir.join(NAME);
+    if shared.is_file() {
+        return Ok(shared);
+    }
+    let isolated_target = work.join("riffdbd-fixture-target");
+    let status = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args([
+            "build",
+            "--locked",
+            "--quiet",
+            "-p",
+            "riffdb-server",
+            "--features",
+            "test-fixtures",
+            "--bin",
+            NAME,
+            "--target-dir",
+        ])
+        .arg(&isolated_target)
+        .status()?;
+    if !status.success() {
+        return Err(err(format!("failed to build {NAME}")));
+    }
+    Ok(isolated_target.join("debug").join(NAME))
+}
+
+fn wait_for_barrier(dir: &Path, name: &str) -> TestResult<()> {
+    let target = dir.join(name);
+    let deadline = Instant::now() + START_TIMEOUT;
+    while !target.exists() {
+        if Instant::now() >= deadline {
+            return Err(err(format!("timed out waiting for barrier {name}")));
+        }
+        thread::yield_now();
+    }
+    Ok(())
+}
+
+fn release_barrier(dir: &Path, name: &str) -> TestResult<()> {
+    let pending = dir.join(format!("{name}.pending"));
+    fs::write(&pending, b"1")?;
+    fs::rename(pending, dir.join(name))?;
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "test helper asserts exact deployed query module, reactive module, and role credential together"
@@ -1691,9 +1910,14 @@ struct DaemonProcess {
 
 impl DaemonProcess {
     fn spawn(binary: &Path, config: &Path) -> io::Result<Self> {
+        Self::spawn_with_env(binary, config, &[])
+    }
+
+    fn spawn_with_env(binary: &Path, config: &Path, envs: &[(&str, &str)]) -> io::Result<Self> {
         let mut child = Command::new(binary)
             .arg("--config")
             .arg(config)
+            .envs(envs.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

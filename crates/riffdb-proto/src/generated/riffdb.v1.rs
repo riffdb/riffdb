@@ -2418,6 +2418,7 @@ pub enum ContractMigrationFailureClass {
     PublicationUncertain = 7,
     PublishedValidationFailed = 8,
     RollbackFailed = 9,
+    OperatorAborted = 10,
 }
 impl ContractMigrationFailureClass {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -2448,6 +2449,7 @@ impl ContractMigrationFailureClass {
                 "CONTRACT_MIGRATION_FAILURE_CLASS_PUBLISHED_VALIDATION_FAILED"
             }
             Self::RollbackFailed => "CONTRACT_MIGRATION_FAILURE_CLASS_ROLLBACK_FAILED",
+            Self::OperatorAborted => "CONTRACT_MIGRATION_FAILURE_CLASS_OPERATOR_ABORTED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -2478,6 +2480,9 @@ impl ContractMigrationFailureClass {
             }
             "CONTRACT_MIGRATION_FAILURE_CLASS_ROLLBACK_FAILED" => {
                 Some(Self::RollbackFailed)
+            }
+            "CONTRACT_MIGRATION_FAILURE_CLASS_OPERATOR_ABORTED" => {
+                Some(Self::OperatorAborted)
             }
             _ => None,
         }

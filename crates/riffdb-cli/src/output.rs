@@ -3496,6 +3496,7 @@ impl<'a> MigrationOperationDto<'a> {
                 Some("published_validation_failed")
             }
             v1::ContractMigrationFailureClass::RollbackFailed => Some("rollback_failed"),
+            v1::ContractMigrationFailureClass::OperatorAborted => Some("operator_aborted"),
         };
         let failed = matches!(phase, "failed_closed" | "failed_rolled_back");
         let hashes = [
