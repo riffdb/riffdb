@@ -552,13 +552,15 @@ pub(crate) fn freeze_for_designation(
     evidence: &riffdb_storage_api::DesignationFenceEvidenceV1,
     database_id: riffdb_types::DatabaseId,
 ) -> Result<FrozenReports, DesignationRefusal> {
-    verify_designation(evidence, database_id)?;
+    let checked = verify_designation(evidence, database_id).and_then(|()| {
+        let vote = vote_cell().ok_or(DesignationRefusal::NotDesignated)?;
+        freeze_reports(&vote, &GRAPH, evidence.epoch())
+    });
     #[cfg(feature = "test-fixtures")]
-    if fixture::second_check_fails() {
-        return Err(DesignationRefusal::NotDesignated);
+    if let Err(refusal) = &checked {
+        fixture::observe(&format!("second-check-refused\t{refusal:?}"));
     }
-    let vote = vote_cell().ok_or(DesignationRefusal::NotDesignated)?;
-    freeze_reports(&vote, &GRAPH, evidence.epoch())
+    checked
 }
 
 /// The registration holds `membership` records for its voters, in node-id
@@ -1421,18 +1423,6 @@ pub(crate) mod fixture {
 
     static CUT_REPORTED: AtomicBool = AtomicBool::new(false);
     static PUBLICATION_REPORTED: AtomicBool = AtomicBool::new(false);
-    static SECOND_CHECK_REPORTED: AtomicBool = AtomicBool::new(false);
-
-    /// The test's failure of a designee's second check (ADR-0405 decision
-    /// 3): while the file named by `RIFFDB_TEST_SECOND_CHECK_FAIL` exists,
-    /// the check after the drain refuses as if the vote had moved on.
-    /// Reports `second-check-failed` once per episode.
-    pub(crate) fn second_check_fails() -> bool {
-        let fails = held("RIFFDB_TEST_SECOND_CHECK_FAIL");
-        report_once(&SECOND_CHECK_REPORTED, fails, "second-check-failed");
-        fails
-    }
-
     /// The test's cut of this node's control traffic: while the file named by
     /// `RIFFDB_TEST_CONTROL_CUT` exists, every control RPC this node sends
     /// fails as unreachable and every one it receives is refused as

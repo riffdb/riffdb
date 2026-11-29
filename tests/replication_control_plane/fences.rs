@@ -609,86 +609,187 @@ async fn a_startup_promotion_retry_under_a_control_plane_is_refused_before_drain
     assert_eq!(follower, lineage, "an intact follower of the old lineage");
 }
 
-/// ADR-0405 decision 3 over real daemons: a `Fork` designee whose second
-/// check fails after the drain (the fixture refuses it as if the vote had
-/// moved on) fails closed with its follower intact. It stays running, its
-/// follower graph restarts over its unchanged store and its plane reports
-/// that store's frontier again on the old incarnation, and its store holds
-/// no promotion.
+/// Reads both survivors' lines until `wanted` accepts one, returning the
+/// node and the line; every line passes through `each` first. A failure
+/// line, an exit or the deadline fails the test with `waiting`.
+fn await_line(
+    voters: &Voters,
+    deadline: Instant,
+    waiting: &str,
+    mut each: impl FnMut(u64, &str),
+    wanted: impl Fn(u64, &str) -> bool,
+) -> (u64, String) {
+    loop {
+        assert!(Instant::now() < deadline, "{waiting}");
+        for id in [2, 3] {
+            match seen(voters.node(id), Duration::from_millis(100)) {
+                Seen::Line(line) => {
+                    assert!(
+                        !line.starts_with("riffdbd-test-failure-v1")
+                            && !line.starts_with("riffdbd-test-abort-v1")
+                            && !line.ends_with("\tfailed"),
+                        "node {id}: {line}"
+                    );
+                    each(id, &line);
+                    if wanted(id, &line) {
+                        return (id, line);
+                    }
+                }
+                Seen::Exited => panic!("node {id} exited while {waiting}"),
+                Seen::Quiet => {}
+            }
+        }
+    }
+}
+
+/// ADR-0405 decision 3 over real daemons, with the vote really moving: the
+/// primary dies, a survivor is designated by `Fork` and takes its follower
+/// offline, and the fixture holds it there while it, still the leader,
+/// transfers leadership to the other survivor, so its persisted vote moves
+/// above the designation's epoch. Released, its second check refuses as
+/// `VoteMoved` and the attempt fails closed with its follower restarted over
+/// the unchanged store. A failed designee steps down like a failed Raft
+/// candidate and a later term designates a survivor again: it promotes, its
+/// store holds exactly one Promotion with RPO 0 beside the attempt closed
+/// before `CutoverPending`, and a write commits under the new designation.
+/// Before the fix the restarted follower's promotion owner was never
+/// served, so the later designation waited on it for good.
 // req: CPC-028, REP-005
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_designee_whose_second_check_fails_stays_an_attached_follower() {
+    use riffdb_storage_api::{ReplicationPromotionFailureV1, ReplicationPromotionStepV1};
     let deadline = Instant::now() + 6 * GROUP_TIMEOUT;
     let mut voters = Voters::prepare(54).await;
-    let fail = [
-        hold_path(&voters, "second-check-2"),
-        hold_path(&voters, "second-check-3"),
+    let (hold, hold_text) = hold_path(&voters, "offline.hold");
+    let edge_hold = format!("live-offline:{hold_text}");
+    let transfers = [
+        hold_path(&voters, "transfer-2"),
+        hold_path(&voters, "transfer-3"),
     ];
-    for (path, _) in &fail {
-        std::fs::write(path, b"").unwrap();
-    }
+    std::fs::write(&hold, b"").unwrap();
     voters
         .form_each(
             &[],
             [
-                &[("RIFFDB_TEST_SECOND_CHECK_FAIL", fail[0].1.as_str())],
-                &[("RIFFDB_TEST_SECOND_CHECK_FAIL", fail[1].1.as_str())],
+                &[
+                    ("RIFFDB_TEST_EDGE_HOLD", edge_hold.as_str()),
+                    ("RIFFDB_TEST_TRANSFER", transfers[0].1.as_str()),
+                ],
+                &[
+                    ("RIFFDB_TEST_EDGE_HOLD", edge_hold.as_str()),
+                    ("RIFFDB_TEST_TRANSFER", transfers[1].1.as_str()),
+                ],
             ],
             deadline,
         )
         .await;
     let acknowledged = released_on(&voters, 1, 0x76, deadline).await;
     assert!(!acknowledged.replayed);
-    let old = voters.lineage.history_incarnation();
     voters.kill(1);
 
-    // A survivor is designated, drains, and fails its second check.
-    let failed = 'failed: loop {
-        assert!(
-            Instant::now() < deadline,
-            "no designee failed its second check"
-        );
-        for id in [2, 3] {
-            match seen(voters.node(id), Duration::from_millis(100)) {
-                Seen::Line(line) if line == format!("{OBSERVED}\tsecond-check-failed") => {
-                    break 'failed id;
-                }
-                Seen::Line(line) => assert!(
-                    !line.starts_with("riffdbd-test-failure-v1")
-                        && !(line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
-                            && line.ends_with("\tDesignated")),
-                    "node {id}: {line}"
-                ),
-                Seen::Exited => panic!("node {id} exited"),
-                Seen::Quiet => {}
-            }
+    // A survivor is designated and holds with its follower taken offline;
+    // its vote then maps to exactly the designation's epoch.
+    let mut votes = [0_u64; 2];
+    let record = |votes: &mut [u64; 2], id: u64, line: &str| {
+        if line.starts_with(&format!("{OBSERVED}\tvoted\t")) {
+            votes[usize::try_from(id - 2).unwrap()] = last_number(line);
         }
     };
-    // The graph was taken offline before the check; the plane reports again
-    // only from the restarted follower graph, still on the old incarnation.
-    let report = report_of(&voters, failed, deadline).await;
-    assert_eq!(report.history_incarnation, old, "still a follower");
-    assert!(
-        !matches!(
-            seen(voters.node(failed), Duration::from_millis(100)),
-            Seen::Exited
-        ),
-        "the failed designee keeps running"
+    let (held, _) = await_line(
+        &voters,
+        deadline,
+        "no designee took its follower offline",
+        |id, line| {
+            record(&mut votes, id, line);
+            assert!(
+                !(line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+                    && line.ends_with("\tDesignated")),
+                "node {id} promoted through the hold: {line}"
+            );
+        },
+        |_, line| line == format!("{OBSERVED}\tedge-held\tlive-offline"),
+    );
+    let index = usize::try_from(held - 2).unwrap();
+    let designated = votes[index];
+    let other = 5 - held;
+
+    // Still the leader, it hands leadership to the other survivor, and its
+    // persisted vote moves above the designation's epoch.
+    std::fs::write(&transfers[index].0, other.to_string()).unwrap();
+    await_line(
+        &voters,
+        deadline,
+        "the held designee's vote never moved",
+        |id, line| {
+            assert_ne!(
+                line,
+                format!("{OBSERVED}\ttransfer-failed"),
+                "node {id} could not transfer"
+            );
+        },
+        |id, line| {
+            id == held
+                && line.starts_with(&format!("{OBSERVED}\tvoted\t"))
+                && last_number(line) > designated
+        },
+    );
+    std::fs::remove_file(&transfers[index].0).unwrap();
+
+    // Released, its second check refuses on the moved vote, for real.
+    std::fs::remove_file(&hold).unwrap();
+    let (_, refused) = await_line(
+        &voters,
+        deadline,
+        "the held designee's second check never ran",
+        |id, line| {
+            assert!(
+                !(line.starts_with(&format!("{OBSERVED}\tdesignation\t"))
+                    && line.ends_with("\tDesignated")),
+                "node {id} promoted before the held check: {line}"
+            );
+        },
+        |id, line| id == held && line.starts_with(&format!("{OBSERVED}\tsecond-check-refused\t")),
+    );
+    assert_eq!(
+        refused,
+        format!("{OBSERVED}\tsecond-check-refused\tVoteMoved"),
+        "the second check refuses on the moved vote"
     );
 
-    // A later designation promoting once the check passes did not happen
-    // within the deadline in the real-daemon run; it is recorded open in the
-    // WP-983 closure rather than asserted here.
-    for (path, _) in &fail {
-        std::fs::remove_file(path).unwrap();
-    }
-    voters.stop(5 - failed);
-    voters.stop(failed);
-    // The failed attempt committed no Promotion: the store is still an
-    // intact follower of the old incarnation.
-    let follower = super::oracle::follower(&voters.fixture.database(name(failed)))
-        .durable_history()
-        .unwrap()
-        .lineage();
-    assert_eq!(follower.history_incarnation(), old, "an intact follower");
+    // The failed designee stepped down; a later term designates a survivor,
+    // which promotes and admits a write at the designated epoch (released
+    // only once a follower re-attaches, WP-984's).
+    let (designee, _) = await_designee(&voters, None, deadline);
+    unreleased_on(&voters, designee, 0x77, deadline).await;
+    voters.stop(5 - designee);
+    voters.stop(designee);
+
+    // The held designee's attempt closed before `CutoverPending`, so its
+    // store stayed an attached follower; whichever survivor was designated
+    // later holds exactly one Promotion, and the write committed under it.
+    let owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
+        voters.fixture.database(name(held)),
+        voters
+            .fixture
+            .root()
+            .join(format!("{}-backups", name(held))),
+    )
+    .unwrap();
+    let receipts = owner.promotion_receipts().unwrap();
+    let closed = receipts
+        .receipts()
+        .iter()
+        .filter(|receipt| {
+            receipt.steps().last()
+                == Some(&ReplicationPromotionStepV1::FailedClosed(
+                    ReplicationPromotionFailureV1::FenceInvalid,
+                ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(closed.len(), 1, "one attempt failed closed");
+    assert!(closed[0].selection().is_none(), "closed before Selected");
+    drop(owner);
+    let lineage = assert_promoted_once(&voters, designee);
+    assert!(lineage.leadership_epoch().get() > designated);
+    assert!(application_head(&voters, designee) > acknowledged.commit_sequence);
 }

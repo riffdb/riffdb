@@ -1382,6 +1382,13 @@ pub(super) async fn complete_single_db_demotion_and_supervise(
                         )));
                     }
                     Ok(false) => {
+                        // A designation promotion that failed closed after
+                        // taking the follower offline restarted it with a
+                        // new promotion owner (ADR-0405 decision 3); later
+                        // triggers reach that owner's receiver.
+                        if let Some(restored) = single_slot[0].promotion_receiver.take() {
+                            promotion_receiver = restored;
+                        }
                         if let Some(f) = single_slot[0].follower.as_ref() {
                             cutover_route.install_and_release(f.active_generation_routes());
                         } else {

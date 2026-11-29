@@ -2571,7 +2571,36 @@ async fn run_multi_database_server(
                                     graphs[database_index].routing.clone(), event_sender.clone(),
                                 ));
                             },
-                            Ok(false) => {},
+                            Ok(false) => {
+                                // A designation promotion that failed closed
+                                // after taking the follower offline restarted
+                                // it with a new promotion owner (ADR-0405
+                                // decision 3). Its triggers and runtime are
+                                // monitored as a demotion's follower is, or a
+                                // later designation of this node would wait
+                                // on an owner nothing serves.
+                                if let Some(mut promo_rx) = graphs[database_index].promotion_receiver.take() {
+                                    let sender = event_sender.clone();
+                                    monitors.push(tokio::spawn(async move {
+                                        while let Some(trigger) = promo_rx.recv().await {
+                                            if sender
+                                                .send(MultiDatabaseEvent::Promotion {
+                                                    database_index,
+                                                    trigger,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }));
+                                    monitors.push(spawn_multi_runtime_monitor(
+                                        database_index, graphs[database_index].generation,
+                                        graphs[database_index].routing.clone(), event_sender.clone(),
+                                    ));
+                                }
+                            },
                             Err(_) => quarantine_multi_database_generation(database_index, &routes, &hosted_mcp, &hosted_http, &mut graphs).await?,
                         }
                         continue;
