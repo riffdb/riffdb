@@ -140,6 +140,12 @@ pub(super) fn prepare_role(
             return Err(DaemonError::MaintenanceDriver);
         }
         crate::promotion_receipt_finding::observe(joined.receipt());
+        // `ADR-0380` decision 16: an `Activating` cutover is resolved before
+        // the predecessor is opened as a source. The promoted open below
+        // keeps the store open past the ordinary resolution, so it is
+        // resolved here, once the retired ledger is joined and before the
+        // open, which then opens the successor.
+        super::online_migration::resolve_activating_cutover_at_startup(&owner, profile)?;
         let started = crate::startup::promotion::open_retired_promoted_redb_startup(
             &owner,
             record,
@@ -164,6 +170,13 @@ pub(super) fn prepare_role(
                 promoted: Some(started),
             },
         )));
+    }
+    // An unretired promotion is reconciled by opening the store it promoted.
+    // A primary that proposed a cutover retired its promotion before it
+    // served (`ADR-0379`), so an `Activating` cutover beside an unretired
+    // one is contradictory, and start-up refuses before any open.
+    if needs_reconciliation {
+        super::online_migration::refuse_activating_cutover_beside_unretired_promotion(&owner)?;
     }
     let promoted = match record {
         Some(record) => {

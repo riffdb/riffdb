@@ -214,12 +214,57 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
                 .claim_resumed_online_migration(receipt.database_id(), receipt.operation_id());
             Ok(None)
         }
+        riffdb_storage_api::OnlineMigrationPhaseV1::Activating => {
+            // The successor is open but could not complete the receipt yet
+            // (its locator index is still being built, or it refused the
+            // intents' write). Completion is retried, bounded, off the
+            // start-up path (`ADR-0380` decision 10).
+            tokio::spawn(complete_activating_after_reopen(
+                maintenance.clone(),
+                shared_ports,
+                build,
+            ));
+            Ok(None)
+        }
         riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
         | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
-        | riffdb_storage_api::OnlineMigrationPhaseV1::Activating
         | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
         | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
         | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => Ok(None),
+    }
+}
+
+/// Retries the start-up completion of an `Activating` receipt on the opened
+/// successor with a bounded backoff: at most
+/// `ACTIVATING_COMPLETION_ATTEMPTS` attempts, each wait doubling from 10 ms
+/// to at most one second. It stops at the first phase other than
+/// `Activating` or at any error; a receipt still `Activating` afterwards is
+/// completed by the next start.
+pub(crate) async fn complete_activating_after_reopen(
+    maintenance: MaintenanceController,
+    shared_ports: riffdb_storage_redb::RedbSharedPorts,
+    build: riffdb_storage_api::BackupBuildMetadataV1,
+) {
+    const ACTIVATING_COMPLETION_ATTEMPTS: u32 = 64;
+    let mut wait = std::time::Duration::from_millis(10);
+    for _ in 0..ACTIVATING_COMPLETION_ATTEMPTS {
+        tokio::time::sleep(wait).await;
+        wait = wait
+            .saturating_mul(2)
+            .min(std::time::Duration::from_secs(1));
+        let maintenance = maintenance.clone();
+        let ports = shared_ports.clone();
+        let build = build.clone();
+        let reconciled = tokio::task::spawn_blocking(move || {
+            maintenance.reconcile_online_migration_after_reopen(&ports, &build)
+        })
+        .await;
+        match reconciled {
+            Ok(Ok(Some(receipt)))
+                if receipt.current_phase()
+                    == riffdb_storage_api::OnlineMigrationPhaseV1::Activating => {}
+            _ => return,
+        }
     }
 }
 
@@ -1072,4 +1117,22 @@ pub(crate) fn resolve_activating_cutover_at_startup(
             Err(DaemonError::UnheldCutoverAwaitingDesignee)
         }
     }
+}
+
+/// Refuses start-up when an `Activating` cutover stands beside a promotion
+/// that is still to be reconciled by opening the store it promoted
+/// (`ADR-0380` decision 16).
+pub(crate) fn refuse_activating_cutover_beside_unretired_promotion(
+    maintenance: &riffdb_storage_redb::RedbMaintenanceStorage,
+) -> Result<(), DaemonError> {
+    let activating = maintenance
+        .active_online_contract_migration_receipt()
+        .map_err(DaemonError::MaintenanceStorage)?
+        .is_some_and(|receipt| {
+            receipt.current_phase() == riffdb_storage_api::OnlineMigrationPhaseV1::Activating
+        });
+    if activating {
+        return Err(DaemonError::ActivatingCutoverBesideUnretiredPromotion);
+    }
+    Ok(())
 }

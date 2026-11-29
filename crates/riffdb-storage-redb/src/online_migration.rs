@@ -315,7 +315,17 @@ impl RedbOnlineMigrationController {
             // database is the successor. Its intents commit before the
             // receipt completes; with none left it completes here.
             OnlineMigrationPhaseV1::Activating => {
-                let active = shared_ports.read_active_catalog()?;
+                // A successor opened without its locator index (a promoted
+                // primary's restored-source open builds it in the background)
+                // cannot read its catalog yet; the receipt stays Activating
+                // and the caller tries again once the index is built.
+                let active = match shared_ports.read_active_catalog() {
+                    Ok(active) => active,
+                    Err(error) if error.kind() == StorageErrorKind::Unavailable => {
+                        return Ok(Some(receipt));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if !active
                     .is_some_and(|active| active.bundle_hash() == receipt.artifacts().candidate())
                 {

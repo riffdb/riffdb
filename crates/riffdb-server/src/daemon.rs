@@ -2349,9 +2349,15 @@ async fn run_multi_database_server(
                             receipt.operation_id(),
                         );
                     }
+                    riffdb_storage_api::OnlineMigrationPhaseV1::Activating => {
+                        tokio::spawn(online_migration::complete_activating_after_reopen(
+                            maintenance.clone(),
+                            shared_ports,
+                            build,
+                        ));
+                    }
                     riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
                     | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
-                    | riffdb_storage_api::OnlineMigrationPhaseV1::Activating
                     | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
                     | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
                     | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => {}
@@ -7695,6 +7701,10 @@ pub(crate) enum DaemonError {
     /// The store holds an `Activating` cutover this node may not commit
     /// itself; it serves nothing until `C` arrives (`ADR-0380` decision 16).
     UnheldCutoverAwaitingDesignee,
+    /// The store holds an `Activating` cutover beside an unretired promotion,
+    /// whose reconciliation would open the predecessor before the cutover is
+    /// resolved (`ADR-0380` decision 16); the node refuses to start.
+    ActivatingCutoverBesideUnretiredPromotion,
     RecoveryHostStart(RecoveryHostStartError),
     RecoveryHostShutdown(RecoveryHostShutdownError),
     RestoreRetryHostStart(RestoreRetryHostStartError),
@@ -7760,6 +7770,9 @@ impl DaemonError {
             }
             Self::MaintenanceDriver => "maintenance_driver",
             Self::UnheldCutoverAwaitingDesignee => "unheld_cutover_awaiting_designee",
+            Self::ActivatingCutoverBesideUnretiredPromotion => {
+                "activating_cutover_beside_unretired_promotion"
+            }
             Self::RecoveryHostStart(_) => "recovery_host_start",
             Self::RecoveryHostShutdown(_) => "recovery_host_shutdown",
             Self::RestoreRetryHostStart(_) => "restore_retry_host_start",
@@ -7876,6 +7889,7 @@ impl Error for DaemonError {
             | Self::BuildInfo
             | Self::MaintenanceDriver
             | Self::UnheldCutoverAwaitingDesignee
+            | Self::ActivatingCutoverBesideUnretiredPromotion
             | Self::ShutdownReaderPanicked
             | Self::ShutdownInput
             | Self::NotificationShutdown

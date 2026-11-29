@@ -30,6 +30,16 @@ impl ClusterFixture {
     /// The follower as the cutover fixture daemon whose migration backfill
     /// makes no progress until `release.FollowerBackfill` is published.
     fn start_backfill_held_follower(&self, hold_dir: &Path) -> ChildProcessController {
+        self.start_backfill_held_follower_with(hold_dir, &[])
+    }
+
+    /// As [`Self::start_backfill_held_follower`], with extra fixture
+    /// environment (cutover barriers and proposal edges to park at).
+    fn start_backfill_held_follower_with(
+        &self,
+        hold_dir: &Path,
+        extra: &[(&str, &std::ffi::OsStr)],
+    ) -> ChildProcessController {
         let mut spec = ChildProcessSpec::new(env!("CARGO_BIN_EXE_riffdbd-online-cutover-fixture"))
             .expect("cutover fixture bin")
             .clear_environment()
@@ -61,11 +71,17 @@ impl ClusterFixture {
                 .env("RIFFDB_FOLLOWER_BACKFILL_SLICE_BUSY", "99")
                 .expect("busy slice env");
         }
+        for (name, value) in extra {
+            spec = spec.env(name, value).expect("fixture env");
+        }
         let process = ChildProcessController::spawn(&spec).expect("spawn held follower");
         let ready = process
-            .wait_for_readiness("riffdbd-ready-v1\t", STARTUP_TIMEOUT)
+            .wait_for_readiness("riffdbd-", STARTUP_TIMEOUT)
             .expect("held follower ready");
-        assert!(ready.starts_with("riffdbd-ready-v1\t"));
+        assert!(
+            ready.starts_with("riffdbd-ready-v1\t"),
+            "the held follower failed to start: {ready}"
+        );
         process
     }
 
@@ -766,6 +782,77 @@ async fn an_online_migration_on_a_promoted_primary_ends_terminal_and_survives_re
         again.disposition
     );
     exec_save_row(&mut restarted, &cluster.app, Some(version), 7_004, 41).await;
+    drop(restarted);
+    cluster.fixture.stop(&mut cluster.follower);
+    cluster.fixture.stop(&mut cluster.primary);
+}
+
+// A primary that was promoted takes a promoted start-up path, which opens
+// its store as a source. Killed while its cutover is `Activating`, it must
+// resolve the cutover before that open (`ADR-0380` decision 16): the stage
+// is committed and renamed over the closed predecessor, and the promoted
+// open then opens the successor, which completes the migration.
+// req: MIG-022, CQA-008, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promoted_primary_killed_while_activating_restarts_on_the_successor() {
+    let mut cluster =
+        MidBackfillCluster::start_with("promoted-activating-kill", None, "", false).await;
+    let fence_operation = cluster.fence_primary().await;
+    cluster
+        .promote_follower(&fence_operation, false)
+        .await
+        .expect("promote the caught-up follower");
+    // The promoted primary restarts parked at the durable Activating edge.
+    cluster.fixture.stop(&mut cluster.follower);
+    let barrier_dir = cluster
+        .fixture
+        .root
+        .path()
+        .join("promoted-cutover-barriers");
+    fs::create_dir_all(&barrier_dir).expect("create barrier dir");
+    cluster.follower = cluster.fixture.start_backfill_held_follower_with(
+        &cluster.hold_dir,
+        &[
+            ("RIFFDB_ONLINE_CUTOVER_BARRIER_DIR", barrier_dir.as_os_str()),
+            (
+                "RIFFDB_CUTOVER_PARK_AT",
+                std::ffi::OsStr::new("ActivatingDurable"),
+            ),
+        ],
+    );
+    let mut promoted = cluster.fixture.client("follower").await;
+    let accepted = promoted
+        .apply_contract_migration(
+            apply_request(&cluster.artifacts, cluster.operation),
+            &cluster.app,
+        )
+        .await
+        .expect("online migration accepted on the promoted primary");
+    assert_eq!(
+        accepted.disposition,
+        v1::ContractMigrationStartDisposition::Accepted as i32
+    );
+    wait_for_barrier_file(&barrier_dir, "reached.ActivatingDurable").await;
+    drop(promoted);
+    let _ = cluster
+        .follower
+        .kill(RPC_TIMEOUT)
+        .expect("kill the promoted primary while activating");
+
+    cluster.follower = cluster
+        .fixture
+        .start_backfill_held_follower(&cluster.hold_dir);
+    assert_eq!(
+        cluster.terminal_online_phase_on("follower").await,
+        v1::OnlineContractMigrationPhase::Complete as i32,
+        "the restarted promoted primary completes the held cutover"
+    );
+    let mut restarted = cluster.fixture.client("follower").await;
+    assert_eq!(
+        active_contract_version(&mut restarted, &cluster.app).await,
+        2
+    );
+    exec_save_row(&mut restarted, &cluster.app, Some(2), 7_005, 51).await;
     drop(restarted);
     cluster.fixture.stop(&mut cluster.follower);
     cluster.fixture.stop(&mut cluster.primary);
