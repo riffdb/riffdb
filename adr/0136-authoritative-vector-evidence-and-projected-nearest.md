@@ -368,7 +368,7 @@ vectors and evidence, not graph bytes. A follower may serve a vector query only
 at a locally proven projection and policy frontier satisfying the same rules;
 otherwise it returns typed freshness/lifecycle refusal.
 
-### Amendment 1: a lineage with no vector transition is healthy (proposed 2026-11-29)
+### Amendment 1: a lineage with no vector transition is healthy (accepted 2026-11-29; exact text accepted in session at 57fb80aed)
 
 Decision 8 makes `VectorStaleness` `Unavailable` when "the observer/evidence/
 index state is missing". The first vector entity transition writes the

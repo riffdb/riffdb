@@ -1,11 +1,11 @@
 ---
 adr: "0409"
 title: Generated Saga Facades Match the Saga Client Runtime
-status: proposed
+status: accepted
 tier: surface
 date: 2026-11-29
-accepted: null
-acceptance: null
+accepted: 2026-11-29
+acceptance: 'maintainer, in session, 2026-11-29: exact text accepted as it stands at 57fb80aed'
 requires: [ADR-0334, ADR-0106, ADR-0148, ADR-0399]
 amends: []
 supersedes: []
