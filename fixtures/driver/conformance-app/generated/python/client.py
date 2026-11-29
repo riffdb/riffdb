@@ -3,13 +3,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Final, Literal, TypeAlias
 from uuid import UUID
 
 from riffdb_application import (
-AsyncApplicationTransport, AttemptBudget, CommandBatchOptions,
+AsyncApplicationTransport, AttemptBudget, CommandBatchOptions, InvalidInput,
+SagaInstanceView, SagaStartResult, decode_saga_start, decode_saga_view, saga_operation_input, saga_wait_millis,
 CommandBatchProgress, CommandBatchResult, Money, QueryOptions, RiffDate,
 SyncApplicationTransport, Timestamp, TypedCommandResult, TypedQueryResult, WorkflowSuccessorRevision,
 )
@@ -22,8 +24,8 @@ def _compact_tag(value: object, tag: str, keys: frozenset[str]) -> dict[str, obj
 
 CONTRACT_LINEAGE: Final[str] = "DriverConformance"
 CONTRACT_VERSION: Final[int] = 1
-CONTRACT_BUNDLE_HASH: Final[str] = "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5"
-QUERY_MODULE_HASH: Final[str] = "39253faf1b58ecb3f4523059b8c13b09590b58041e9bf1d95ba960f16c4672e9"
+CONTRACT_BUNDLE_HASH: Final[str] = "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277"
+QUERY_MODULE_HASH: Final[str] = "73f732e49d6f6d7b5f39b9e3cd838f9395e0cf0b396430d9d43e09f8754589ac"
 
 class AccountState(StrEnum):
     OPEN = "Open"
@@ -35,6 +37,13 @@ class Item:
     item_id: UUID
     created_at: Timestamp
     token_digest: str
+    organization_id: UUID
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Slot:
+    held: Annotated[int, "i64"]
+    slot_id: UUID
+    capacity: Annotated[int, "i64"]
     organization_id: UUID
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -62,7 +71,7 @@ class BudgetAccount:
     credit_limit: Annotated[int, "i64"]
     organization_id: UUID
 
-ITEM_PAGE_QUERY_PLAN_HASH: Final[str] = "81a92abdb8a9c89863242cbb042c9aae854ccc7644b2c06d8522b457d9fc6f7d"
+ITEM_PAGE_QUERY_PLAN_HASH: Final[str] = "ced2d0bd943cd7cbe8e2122f14ec3003908192509b61c927eeb787622347718f"
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ItemPageParams:
@@ -105,7 +114,7 @@ class ItemPageNotFound:
 
 ItemPageResult: TypeAlias = ItemPageFound | ItemPageNotFound
 
-ITEM_SECRET_QUERY_PLAN_HASH: Final[str] = "2d644ee1fba20a7e25b0f0c63c4faf68cbca3e7bb17394ad7fc5ddec9ce6a868"
+ITEM_SECRET_QUERY_PLAN_HASH: Final[str] = "072a38bb091e2d488d32c76fe93e2c6784a78582ab29389a579caee9ddf2bf17"
 ITEM_SECRET_SECRET_OUTPUTS: Final[tuple[tuple[str, str, str], ...]] = (
     ("ItemSecret", "Item", "token_digest"),
 )
@@ -149,7 +158,7 @@ class ItemSecretNotFound:
 
 ItemSecretResult: TypeAlias = ItemSecretFound | ItemSecretNotFound
 
-ITEMS_BY_IDS_QUERY_PLAN_HASH: Final[str] = "7fea581fe181bdbeaa0e4d0e7371280d8f93ae3316a029576c5afe9e1ee46b53"
+ITEMS_BY_IDS_QUERY_PLAN_HASH: Final[str] = "cc5dae79eba9c5684504250b2e22c56dad8e612130cc9445ada0de7812cc15f1"
 ITEMS_BY_IDS_ITEM_IDS_MAX_ITEMS: Final[int] = 2
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -176,7 +185,7 @@ class ItemsByIdsFound:
 
 ItemsByIdsResult: TypeAlias = ItemsByIdsFound
 
-ITEMS_BY_TITLES_QUERY_PLAN_HASH: Final[str] = "9354682b73e972ac8db866be81815f4bb8480db4f1c3ae7fed8b4ebdf4afb005"
+ITEMS_BY_TITLES_QUERY_PLAN_HASH: Final[str] = "c0d6efd58656f77f84116632e875f7704cf7f7490b2b5fddd40343d34613221c"
 ITEMS_BY_TITLES_TITLES_MAX_ITEMS: Final[int] = 2
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -204,7 +213,7 @@ class ItemsByTitlesFound:
 
 ItemsByTitlesResult: TypeAlias = ItemsByTitlesFound
 
-SEARCH_ITEMS_QUERY_PLAN_HASH: Final[str] = "8c13d03f3923c5685c36989c0b8af8b3e7b88ecc98ce7804aed932c062e2b36d"
+SEARCH_ITEMS_QUERY_PLAN_HASH: Final[str] = "a3739ee193c9ebb307870b1803e9c3e46ccdbe744a6e3dc9afb5f0eaa1dac2ef"
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SearchItemsParams:
@@ -239,7 +248,7 @@ class SearchItemsFound:
 
 SearchItemsResult: TypeAlias = SearchItemsFound
 
-WIDE_NOTES_PAGE_QUERY_PLAN_HASH: Final[str] = "a3caeb51494222280c521e196dcef695f5c7efc29803c590e05a9ddd2aa67649"
+WIDE_NOTES_PAGE_QUERY_PLAN_HASH: Final[str] = "25b49a4f1b03a8bd7a6fc810a425f99c7f1e642afac4e62d3b950b606f267f72"
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WideNotesPageParams:
@@ -300,7 +309,7 @@ class ConsumeTokenInput:
     request_id: UUID
     organization_id: UUID
 
-CONSUME_TOKEN_PLAN_HASH: Final[str] = "cf7b9a888d92187468a367474b6da8ea4173ad94a8ec6d0567b9922a9e2f583b"
+CONSUME_TOKEN_PLAN_HASH: Final[str] = "1885f4e47856328cf268d7e8f3b96c93ff8f0cd4725a07a033b928cd1ccf7c20"
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ConsumeTokenTokenExpired:
     outcome: Literal["TokenExpired"] = field(default="TokenExpired", init=False)
@@ -358,7 +367,7 @@ class CreateItemInput:
     idempotency_key: str = field(default_factory=lambda: str(__import__("uuid").uuid4()))
     organization_id: UUID
 
-CREATE_ITEM_PLAN_HASH: Final[str] = "1864a0fb9a8ca3f70f973fc26aaca832d3dfe7e08155d49cfbd4b4f0f1422a1c"
+CREATE_ITEM_PLAN_HASH: Final[str] = "983452b25786f0192468f80e4cf261a63cf0c3d76ce0c7242205286859026ef4"
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CreateItemCreated:
     outcome: Literal["Created"] = field(default="Created", init=False)
@@ -383,6 +392,37 @@ class CreateItemItemExists:
 CreateItemOutcome: TypeAlias = CreateItemCreated | CreateItemItemExists
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class HoldSlotInput:
+    slot_id: UUID
+    quantity: Annotated[int, "i64"]
+    idempotency_key: str = field(default_factory=lambda: str(__import__("uuid").uuid4()))
+    organization_id: UUID
+
+HOLD_SLOT_PLAN_HASH: Final[str] = "5eb021f242103d0e60625a664296e954f357ccc5e9e57a5205e03ba588b34de8"
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HoldSlotSlotHeld:
+    quantity: Annotated[int, "i64"]
+    outcome: Literal["SlotHeld"] = field(default="SlotHeld", init=False)
+
+    def is_slot_held(self) -> bool:
+        return True
+
+    def is_slot_missing(self) -> bool:
+        return False
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HoldSlotSlotMissing:
+    outcome: Literal["SlotMissing"] = field(default="SlotMissing", init=False)
+
+    def is_slot_held(self) -> bool:
+        return False
+
+    def is_slot_missing(self) -> bool:
+        return True
+
+HoldSlotOutcome: TypeAlias = HoldSlotSlotHeld | HoldSlotSlotMissing
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class IssueTokenInput:
     value: str
     token_id: UUID
@@ -391,7 +431,7 @@ class IssueTokenInput:
     request_id: UUID
     organization_id: UUID
 
-ISSUE_TOKEN_PLAN_HASH: Final[str] = "2eb03e208680cdd828843ef4d4d90291a66fc54000659eee6e51f7ff51bd40cb"
+ISSUE_TOKEN_PLAN_HASH: Final[str] = "0a19e51f16007aac6f37a7b0ca12fd9ada0ebb561d1bb9348482522cf69e60f9"
 @dataclass(frozen=True, slots=True, kw_only=True)
 class IssueTokenTokenIssued:
     token_id: UUID
@@ -424,7 +464,7 @@ class OpenBudgetAccountInput:
     credit_limit: Annotated[int, "i64"]
     organization_id: UUID
 
-OPEN_BUDGET_ACCOUNT_PLAN_HASH: Final[str] = "aa67f5acb4f82c2315258e59f4bfcce254059688f92b64ed972549ba3afc82f2"
+OPEN_BUDGET_ACCOUNT_PLAN_HASH: Final[str] = "3a4bd13ca7f74871c382afb7ca88db7e0d3673c8a98acbce264b49d960685ca8"
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OpenBudgetAccountAccountExists:
     outcome: Literal["AccountExists"] = field(default="AccountExists", init=False)
@@ -449,13 +489,75 @@ class OpenBudgetAccountAccountOpened:
 OpenBudgetAccountOutcome: TypeAlias = OpenBudgetAccountAccountExists | OpenBudgetAccountAccountOpened
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class OpenSlotInput:
+    slot_id: UUID
+    capacity: Annotated[int, "i64"]
+    request_id: str = field(default_factory=lambda: str(__import__("uuid").uuid4()))
+    organization_id: UUID
+
+OPEN_SLOT_PLAN_HASH: Final[str] = "12a198291917682b646656e9f0e4691d22db25ad11bcee64b612d0fbd51c7fdf"
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OpenSlotSlotExists:
+    outcome: Literal["SlotExists"] = field(default="SlotExists", init=False)
+
+    def is_slot_exists(self) -> bool:
+        return True
+
+    def is_slot_opened(self) -> bool:
+        return False
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OpenSlotSlotOpened:
+    held: Annotated[int, "i64"]
+    outcome: Literal["SlotOpened"] = field(default="SlotOpened", init=False)
+
+    def is_slot_exists(self) -> bool:
+        return False
+
+    def is_slot_opened(self) -> bool:
+        return True
+
+OpenSlotOutcome: TypeAlias = OpenSlotSlotExists | OpenSlotSlotOpened
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RaiseCreditLimitInput:
+    account_id: UUID
+    request_id: str = field(default_factory=lambda: str(__import__("uuid").uuid4()))
+    credit_limit: Annotated[int, "i64"]
+    organization_id: UUID
+
+RAISE_CREDIT_LIMIT_PLAN_HASH: Final[str] = "1cb9eefd91ae162c1ea70363385a74aed74bd29df7a392fc67476cc6aad62fa3"
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RaiseCreditLimitAccountMissing:
+    outcome: Literal["AccountMissing"] = field(default="AccountMissing", init=False)
+
+    def is_account_missing(self) -> bool:
+        return True
+
+    def is_credit_limit_raised(self) -> bool:
+        return False
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RaiseCreditLimitCreditLimitRaised:
+    credit_limit: Annotated[int, "i64"]
+    outcome: Literal["CreditLimitRaised"] = field(default="CreditLimitRaised", init=False)
+
+    def is_account_missing(self) -> bool:
+        return False
+
+    def is_credit_limit_raised(self) -> bool:
+        return True
+
+RaiseCreditLimitOutcome: TypeAlias = RaiseCreditLimitAccountMissing | RaiseCreditLimitCreditLimitRaised
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RecordSpendInput:
     amount: Annotated[int, "i64"]
     account_id: UUID
     request_id: str = field(default_factory=lambda: str(__import__("uuid").uuid4()))
     organization_id: UUID
 
-RECORD_SPEND_PLAN_HASH: Final[str] = "b0f4aa269a14707ae484f088826c59f795e737b4c21046d83824b0610154b401"
+RECORD_SPEND_PLAN_HASH: Final[str] = "628f957a7bd9cacfa4cef5d2ca33ee1f752ac6f750e7f10c41d57064492c8da3"
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RecordSpendSpendRecorded:
     spent: Annotated[int, "i64"]
@@ -480,6 +582,37 @@ class RecordSpendAccountMissing:
 RecordSpendOutcome: TypeAlias = RecordSpendSpendRecorded | RecordSpendAccountMissing
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ReleaseSlotInput:
+    slot_id: UUID
+    quantity: Annotated[int, "i64"]
+    idempotency_key: str = field(default_factory=lambda: str(__import__("uuid").uuid4()))
+    organization_id: UUID
+
+RELEASE_SLOT_PLAN_HASH: Final[str] = "4e6829369ea75241302fce7ed1a9c8f606aedebd4ce747e1eb0883c074e497ab"
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReleaseSlotSlotMissing:
+    outcome: Literal["SlotMissing"] = field(default="SlotMissing", init=False)
+
+    def is_slot_missing(self) -> bool:
+        return True
+
+    def is_slot_released(self) -> bool:
+        return False
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReleaseSlotSlotReleased:
+    held: Annotated[int, "i64"]
+    outcome: Literal["SlotReleased"] = field(default="SlotReleased", init=False)
+
+    def is_slot_missing(self) -> bool:
+        return False
+
+    def is_slot_released(self) -> bool:
+        return True
+
+ReleaseSlotOutcome: TypeAlias = ReleaseSlotSlotMissing | ReleaseSlotSlotReleased
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ReviseBudgetNoteInput:
     note: str
     account_id: UUID
@@ -487,7 +620,7 @@ class ReviseBudgetNoteInput:
     organization_id: UUID
     expected_revision: Annotated[int, "u64"]
 
-REVISE_BUDGET_NOTE_PLAN_HASH: Final[str] = "1c7fb9a58c33416846bc425dc11de8e436a94427845d412a251e7a291b874e1b"
+REVISE_BUDGET_NOTE_PLAN_HASH: Final[str] = "ce764d20ebb936b1fa86c1cc3ccb57eecfd5b14755dea83dc121878c8d283cb0"
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReviseBudgetNoteNoteRevised:
     note: str
@@ -563,7 +696,7 @@ class WriteWideNoteInput:
     request_id: str = field(default_factory=lambda: str(__import__("uuid").uuid4()))
     organization_id: UUID
 
-WRITE_WIDE_NOTE_PLAN_HASH: Final[str] = "33574572e78ebc1c122acc502e804dc882ffc0541e25f31216bb56faa8a30894"
+WRITE_WIDE_NOTE_PLAN_HASH: Final[str] = "5a56b6bc775a9ad7fa1d1e6ef9b2e38fccbbfe145815c108a311dfc4e920e3a3"
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WriteWideNoteNoteExists:
     outcome: Literal["NoteExists"] = field(default="NoteExists", init=False)
@@ -882,6 +1015,27 @@ class DriverConformanceClient:
     ) -> CommandBatchResult[CreateItemOutcome]:
         return self._transport._command_batch(inputs, options, self.create_item, progress)
 
+    def hold_slot(self, input: HoldSlotInput) -> TypedCommandResult[HoldSlotOutcome]:
+        raw = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="HoldSlot", plan_hash=HOLD_SLOT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "SlotHeld": HoldSlotSlotHeld,
+            "SlotMissing": HoldSlotSlotMissing,
+        }
+        result: TypedCommandResult[HoldSlotOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    def hold_slot_batch(
+        self, inputs: Sequence[HoldSlotInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[HoldSlotOutcome]:
+        return self._transport._command_batch(inputs, options, self.hold_slot, progress)
+
     def issue_token(self, input: IssueTokenInput) -> TypedCommandResult[IssueTokenOutcome]:
         raw = self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
@@ -924,6 +1078,48 @@ class DriverConformanceClient:
     ) -> CommandBatchResult[OpenBudgetAccountOutcome]:
         return self._transport._command_batch(inputs, options, self.open_budget_account, progress)
 
+    def open_slot(self, input: OpenSlotInput) -> TypedCommandResult[OpenSlotOutcome]:
+        raw = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="OpenSlot", plan_hash=OPEN_SLOT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "SlotExists": OpenSlotSlotExists,
+            "SlotOpened": OpenSlotSlotOpened,
+        }
+        result: TypedCommandResult[OpenSlotOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    def open_slot_batch(
+        self, inputs: Sequence[OpenSlotInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[OpenSlotOutcome]:
+        return self._transport._command_batch(inputs, options, self.open_slot, progress)
+
+    def raise_credit_limit(self, input: RaiseCreditLimitInput) -> TypedCommandResult[RaiseCreditLimitOutcome]:
+        raw = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="RaiseCreditLimit", plan_hash=RAISE_CREDIT_LIMIT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "AccountMissing": RaiseCreditLimitAccountMissing,
+            "CreditLimitRaised": RaiseCreditLimitCreditLimitRaised,
+        }
+        result: TypedCommandResult[RaiseCreditLimitOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    def raise_credit_limit_batch(
+        self, inputs: Sequence[RaiseCreditLimitInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[RaiseCreditLimitOutcome]:
+        return self._transport._command_batch(inputs, options, self.raise_credit_limit, progress)
+
     def record_spend(self, input: RecordSpendInput) -> TypedCommandResult[RecordSpendOutcome]:
         raw = self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
@@ -944,6 +1140,27 @@ class DriverConformanceClient:
         progress: Callable[[CommandBatchProgress], None] | None = None,
     ) -> CommandBatchResult[RecordSpendOutcome]:
         return self._transport._command_batch(inputs, options, self.record_spend, progress)
+
+    def release_slot(self, input: ReleaseSlotInput) -> TypedCommandResult[ReleaseSlotOutcome]:
+        raw = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="ReleaseSlot", plan_hash=RELEASE_SLOT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "SlotMissing": ReleaseSlotSlotMissing,
+            "SlotReleased": ReleaseSlotSlotReleased,
+        }
+        result: TypedCommandResult[ReleaseSlotOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    def release_slot_batch(
+        self, inputs: Sequence[ReleaseSlotInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[ReleaseSlotOutcome]:
+        return self._transport._command_batch(inputs, options, self.release_slot, progress)
 
     def revise_budget_note(self, input: ReviseBudgetNoteInput) -> TypedCommandResult[ReviseBudgetNoteOutcome]:
         raw = self._transport._execute_command(
@@ -994,6 +1211,61 @@ class DriverConformanceClient:
         progress: Callable[[CommandBatchProgress], None] | None = None,
     ) -> CommandBatchResult[WriteWideNoteOutcome]:
         return self._transport._command_batch(inputs, options, self.write_wide_note, progress)
+
+    def start_book_slot(self, input: BookSlotInput, wait: timedelta | None = None) -> SagaStartResult:
+        """Starts or replays one saga under its saga identity; `wait` is at most 30 s."""
+        if not input.idempotency_key:
+            raise InvalidInput("saga start requires an idempotency key")
+        encoded = encode_record(input)
+        encoded["__saga_op"] = {"kind": "string", "value": "start"}
+        if wait is not None:
+            encoded["__await_millis"] = {"kind": "u64", "value": saga_wait_millis(wait)}
+        result = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=encoded, attempts=self._command_attempts,
+        )
+        return decode_saga_start(result.outcome)
+
+    def get_book_slot(self, saga_id: str) -> SagaInstanceView | None:
+        """Reads one saga; None means no visible instance has this identity."""
+        request = saga_operation_input("get", saga_id)
+        result = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
+
+    def await_book_slot(self, saga_id: str, wait: timedelta) -> SagaInstanceView | None:
+        """Awaits one saga for at most `wait` (at most 30 s)."""
+        request = saga_operation_input("await", saga_id, wait)
+        result = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
+
+    def cancel_book_slot(self, saga_id: str) -> SagaInstanceView | None:
+        """Requests cancellation and compensation; repeating it is its recovery."""
+        request = saga_operation_input("cancel", saga_id)
+        result = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
+
+    def resume_book_slot(self, saga_id: str) -> SagaInstanceView | None:
+        """Resumes one blocked saga under the caller's authority."""
+        request = saga_operation_input("resume", saga_id)
+        result = self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
 
 class AsyncDriverConformanceClient:
     def __init__(self, transport: AsyncApplicationTransport, command_attempts: AttemptBudget = AttemptBudget(3), *, read_after_commit: int | None = None, track_causal_writes: bool = True) -> None:
@@ -1290,6 +1562,27 @@ class AsyncDriverConformanceClient:
     ) -> CommandBatchResult[CreateItemOutcome]:
         return await self._transport._command_batch(inputs, options, self.create_item, progress)
 
+    async def hold_slot(self, input: HoldSlotInput) -> TypedCommandResult[HoldSlotOutcome]:
+        raw = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="HoldSlot", plan_hash=HOLD_SLOT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "SlotHeld": HoldSlotSlotHeld,
+            "SlotMissing": HoldSlotSlotMissing,
+        }
+        result: TypedCommandResult[HoldSlotOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    async def hold_slot_batch(
+        self, inputs: Sequence[HoldSlotInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[HoldSlotOutcome]:
+        return await self._transport._command_batch(inputs, options, self.hold_slot, progress)
+
     async def issue_token(self, input: IssueTokenInput) -> TypedCommandResult[IssueTokenOutcome]:
         raw = await self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
@@ -1332,6 +1625,48 @@ class AsyncDriverConformanceClient:
     ) -> CommandBatchResult[OpenBudgetAccountOutcome]:
         return await self._transport._command_batch(inputs, options, self.open_budget_account, progress)
 
+    async def open_slot(self, input: OpenSlotInput) -> TypedCommandResult[OpenSlotOutcome]:
+        raw = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="OpenSlot", plan_hash=OPEN_SLOT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "SlotExists": OpenSlotSlotExists,
+            "SlotOpened": OpenSlotSlotOpened,
+        }
+        result: TypedCommandResult[OpenSlotOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    async def open_slot_batch(
+        self, inputs: Sequence[OpenSlotInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[OpenSlotOutcome]:
+        return await self._transport._command_batch(inputs, options, self.open_slot, progress)
+
+    async def raise_credit_limit(self, input: RaiseCreditLimitInput) -> TypedCommandResult[RaiseCreditLimitOutcome]:
+        raw = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="RaiseCreditLimit", plan_hash=RAISE_CREDIT_LIMIT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "AccountMissing": RaiseCreditLimitAccountMissing,
+            "CreditLimitRaised": RaiseCreditLimitCreditLimitRaised,
+        }
+        result: TypedCommandResult[RaiseCreditLimitOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    async def raise_credit_limit_batch(
+        self, inputs: Sequence[RaiseCreditLimitInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[RaiseCreditLimitOutcome]:
+        return await self._transport._command_batch(inputs, options, self.raise_credit_limit, progress)
+
     async def record_spend(self, input: RecordSpendInput) -> TypedCommandResult[RecordSpendOutcome]:
         raw = await self._transport._execute_command(
             contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
@@ -1352,6 +1687,27 @@ class AsyncDriverConformanceClient:
         progress: Callable[[CommandBatchProgress], None] | None = None,
     ) -> CommandBatchResult[RecordSpendOutcome]:
         return await self._transport._command_batch(inputs, options, self.record_spend, progress)
+
+    async def release_slot(self, input: ReleaseSlotInput) -> TypedCommandResult[ReleaseSlotOutcome]:
+        raw = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="ReleaseSlot", plan_hash=RELEASE_SLOT_PLAN_HASH,
+            input=encode_record(input), attempts=self._command_attempts,
+        )
+        outcomes = {
+            "SlotMissing": ReleaseSlotSlotMissing,
+            "SlotReleased": ReleaseSlotSlotReleased,
+        }
+        result: TypedCommandResult[ReleaseSlotOutcome] = raw._map_outcome(lambda value: decode_variant(outcomes, value))
+        if self._track_causal_writes and result.commit_sequence is not None and result.commit_sequence > 0:
+            self._read_after_commit = result.commit_sequence if self._read_after_commit is None or result.commit_sequence > self._read_after_commit else self._read_after_commit
+        return result
+
+    async def release_slot_batch(
+        self, inputs: Sequence[ReleaseSlotInput], options: CommandBatchOptions,
+        progress: Callable[[CommandBatchProgress], None] | None = None,
+    ) -> CommandBatchResult[ReleaseSlotOutcome]:
+        return await self._transport._command_batch(inputs, options, self.release_slot, progress)
 
     async def revise_budget_note(self, input: ReviseBudgetNoteInput) -> TypedCommandResult[ReviseBudgetNoteOutcome]:
         raw = await self._transport._execute_command(
@@ -1402,3 +1758,72 @@ class AsyncDriverConformanceClient:
         progress: Callable[[CommandBatchProgress], None] | None = None,
     ) -> CommandBatchResult[WriteWideNoteOutcome]:
         return await self._transport._command_batch(inputs, options, self.write_wide_note, progress)
+
+    async def start_book_slot(self, input: BookSlotInput, wait: timedelta | None = None) -> SagaStartResult:
+        """Starts or replays one saga under its saga identity; `wait` is at most 30 s."""
+        if not input.idempotency_key:
+            raise InvalidInput("saga start requires an idempotency key")
+        encoded = encode_record(input)
+        encoded["__saga_op"] = {"kind": "string", "value": "start"}
+        if wait is not None:
+            encoded["__await_millis"] = {"kind": "u64", "value": saga_wait_millis(wait)}
+        result = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=encoded, attempts=self._command_attempts,
+        )
+        return decode_saga_start(result.outcome)
+
+    async def get_book_slot(self, saga_id: str) -> SagaInstanceView | None:
+        """Reads one saga; None means no visible instance has this identity."""
+        request = saga_operation_input("get", saga_id)
+        result = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
+
+    async def await_book_slot(self, saga_id: str, wait: timedelta) -> SagaInstanceView | None:
+        """Awaits one saga for at most `wait` (at most 30 s)."""
+        request = saga_operation_input("await", saga_id, wait)
+        result = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
+
+    async def cancel_book_slot(self, saga_id: str) -> SagaInstanceView | None:
+        """Requests cancellation and compensation; repeating it is its recovery."""
+        request = saga_operation_input("cancel", saga_id)
+        result = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
+
+    async def resume_book_slot(self, saga_id: str) -> SagaInstanceView | None:
+        """Resumes one blocked saga under the caller's authority."""
+        request = saga_operation_input("resume", saga_id)
+        result = await self._transport._execute_command(
+            contract_lineage=CONTRACT_LINEAGE, contract_version=CONTRACT_VERSION,
+            command_name="BookSlot", plan_hash=BOOK_SLOT_SAGA_PLAN_HASH,
+            input=request, attempts=self._command_attempts,
+        )
+        return decode_saga_view(result.outcome)
+
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BookSlotInput:
+    amount: Annotated[int, "i64"]
+    saga_id: UUID
+    slot_id: UUID
+    quantity: Annotated[int, "i64"]
+    account_id: UUID
+    idempotency_key: str
+    organization_id: UUID
+
+BOOK_SLOT_SAGA_PLAN_HASH: Final[str] = "7acf61313c79ed36dd1eea3d95cc64915dd0e47a4bdbbca847b4d4791ac8c114"

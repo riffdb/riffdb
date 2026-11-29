@@ -1,5 +1,5 @@
 {
-  "application_manifest_hash": "3b37b6f3366bfe0cf4cc80df60f6f83c502a871c9d010f4a83655b937478f4d5",
+  "application_manifest_hash": "11b8938eae0d15e00877f0a269b35907381af1839e4276610974a0d70813ddd7",
   "commands": [
     {
       "annotations": {
@@ -8,7 +8,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
       "description": "Execute the exact ConsumeToken compiled command from contract DriverConformance.",
       "idempotency_input": "request_id",
       "input_schema": {
@@ -326,32 +326,32 @@
         "title": "Command driverconformance/consumetoken"
       },
       "mcp_identity": {
-        "command_id": 4,
+        "command_id": 7,
         "composed_output": {
           "schema_hash": "901ce73b50aafb278036f91694269073c25b787c3b059e1d77382790eb49d1d0",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
-          "command_id": 4,
+          "command_id": 7,
           "key": "command_input",
           "schema_hash": "8e1b30fd142aa7784b791be63c2d908c60fbe1711e8c0bfdd325c0844c0fdf7a",
-          "schema_id": "riffdb.generated-schema/command-input/4/v1"
+          "schema_id": "riffdb.generated-schema/command-input/7/v1"
         },
         "operation_envelope": {
           "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
           "schema_id": "riffdb.command-operation-envelope/v1"
         },
         "outcome_schema": {
-          "command_id": 4,
+          "command_id": 7,
           "key": "command_outcome_union",
           "schema_hash": "69ffc672fe8491d3fda0c1da29239fa50a53937cebed5a612f9644212823e45d",
-          "schema_id": "riffdb.generated-schema/command-outcome-union/4/v1"
+          "schema_id": "riffdb.generated-schema/command-outcome-union/7/v1"
         },
         "tool_name": "riffdb_cmd_driverconformance_consumetoken"
       },
       "name": "driver_conformance_consume_token",
       "operation_name": "ConsumeToken",
-      "plan_hash": "cf7b9a888d92187468a367474b6da8ea4173ad94a8ec6d0567b9922a9e2f583b",
+      "plan_hash": "1885f4e47856328cf268d7e8f3b96c93ff8f0cd4725a07a033b928cd1ccf7c20",
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
@@ -434,7 +434,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
       "description": "Execute the exact CreateItem compiled command from contract DriverConformance.",
       "idempotency_input": "idempotency_key",
       "input_schema": {
@@ -706,32 +706,32 @@
         "title": "Command driverconformance/createitem"
       },
       "mcp_identity": {
-        "command_id": 1,
+        "command_id": 3,
         "composed_output": {
           "schema_hash": "ffefdf75c7f5e4ed9e77c1c303f1b9a74526b44728d52ecc376ccdaea71aae7b",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
-          "command_id": 1,
+          "command_id": 3,
           "key": "command_input",
           "schema_hash": "33c283a54ac1d32d647a8c42f87f13664ee03c62f25e058c74c8757ce682e46b",
-          "schema_id": "riffdb.generated-schema/command-input/1/v1"
+          "schema_id": "riffdb.generated-schema/command-input/3/v1"
         },
         "operation_envelope": {
           "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
           "schema_id": "riffdb.command-operation-envelope/v1"
         },
         "outcome_schema": {
-          "command_id": 1,
+          "command_id": 3,
           "key": "command_outcome_union",
           "schema_hash": "7bd724f291d9aaee280bf46f33fee80127cc2330a9fd27b8b013adff36e0e474",
-          "schema_id": "riffdb.generated-schema/command-outcome-union/1/v1"
+          "schema_id": "riffdb.generated-schema/command-outcome-union/3/v1"
         },
         "tool_name": "riffdb_cmd_driverconformance_createitem"
       },
       "name": "driver_conformance_create_item",
       "operation_name": "CreateItem",
-      "plan_hash": "1864a0fb9a8ca3f70f973fc26aaca832d3dfe7e08155d49cfbd4b4f0f1422a1c",
+      "plan_hash": "983452b25786f0192468f80e4cf261a63cf0c3d76ce0c7242205286859026ef4",
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
@@ -777,7 +777,343 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
+      "description": "Execute the exact HoldSlot compiled command from contract DriverConformance.",
+      "idempotency_input": "idempotency_key",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "type": "string"
+          },
+          "organization_id": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "integer"
+          },
+          "slot_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot_id",
+          "quantity",
+          "idempotency_key",
+          "organization_id"
+        ],
+        "type": "object"
+      },
+      "mcp_descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Executes RiffDB command driverconformance/holdslot (inputs: idempotency_key, organization_id, quantity, slot_id; outcomes: SlotHeld, SlotMissing).",
+        "inputSchema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "idempotency_key": {
+              "minLength": 1,
+              "type": "string",
+              "x-riffdb-maxUtf8Bytes": 128,
+              "x-riffdb-minUtf8Bytes": 1
+            },
+            "organization_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "quantity": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "slot_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "slot_id",
+            "quantity",
+            "idempotency_key",
+            "organization_id"
+          ],
+          "type": "object"
+        },
+        "name": "riffdb_cmd_driverconformance_holdslot",
+        "outputSchema": {
+          "$defs": {
+            "outcome": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "quantity": {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775808,
+                      "type": "integer"
+                    },
+                    "type": {
+                      "const": "SlotHeld"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "quantity"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "SlotMissing"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "committed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "replayed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "type": "null"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "type": "null"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "type": "null"
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "type": "null"
+                },
+                "status": {
+                  "const": "executed_read_only"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            }
+          ],
+          "type": "object"
+        },
+        "title": "Command driverconformance/holdslot"
+      },
+      "mcp_identity": {
+        "command_id": 1,
+        "composed_output": {
+          "schema_hash": "ae1445a6cb0e80d491dadfc96e4a4c67bb0df43270d2022c67574535e7f323ab",
+          "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
+        },
+        "input_schema": {
+          "command_id": 1,
+          "key": "command_input",
+          "schema_hash": "a4ca9426c62d65206ca1099def1dcbdb185ad656a9677ef3e1f3b54374f81226",
+          "schema_id": "riffdb.generated-schema/command-input/1/v1"
+        },
+        "operation_envelope": {
+          "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
+          "schema_id": "riffdb.command-operation-envelope/v1"
+        },
+        "outcome_schema": {
+          "command_id": 1,
+          "key": "command_outcome_union",
+          "schema_hash": "e9821f383567f0420d56994b942f12a38c8b5b920965338f295c1fb4fe7befe0",
+          "schema_id": "riffdb.generated-schema/command-outcome-union/1/v1"
+        },
+        "tool_name": "riffdb_cmd_driverconformance_holdslot"
+      },
+      "name": "driver_conformance_hold_slot",
+      "operation_name": "HoldSlot",
+      "plan_hash": "5eb021f242103d0e60625a664296e954f357ccc5e9e57a5205e03ba588b34de8",
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outcome": {
+                "const": "SlotHeld",
+                "type": "string"
+              },
+              "quantity": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "quantity",
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outcome": {
+                "const": "SlotMissing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      },
+      "title": "Run HoldSlot"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
       "description": "Execute the exact IssueToken compiled command from contract DriverConformance.",
       "idempotency_input": "request_id",
       "input_schema": {
@@ -1095,32 +1431,32 @@
         "title": "Command driverconformance/issuetoken"
       },
       "mcp_identity": {
-        "command_id": 2,
+        "command_id": 4,
         "composed_output": {
           "schema_hash": "c9ca89eacae5d6f27ffc480af2baedf0ea1e12ac7ae5d826de88a060aba69f12",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
-          "command_id": 2,
+          "command_id": 4,
           "key": "command_input",
           "schema_hash": "4188a0527076c6180668d5b271d0ad2f8982f503f3acedac7f7677caf6dc8b9a",
-          "schema_id": "riffdb.generated-schema/command-input/2/v1"
+          "schema_id": "riffdb.generated-schema/command-input/4/v1"
         },
         "operation_envelope": {
           "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
           "schema_id": "riffdb.command-operation-envelope/v1"
         },
         "outcome_schema": {
-          "command_id": 2,
+          "command_id": 4,
           "key": "command_outcome_union",
           "schema_hash": "9a7ab3ba3906af026580c7d38c4c40384cc1fda96af463a4972af5f8bbbecb86",
-          "schema_id": "riffdb.generated-schema/command-outcome-union/2/v1"
+          "schema_id": "riffdb.generated-schema/command-outcome-union/4/v1"
         },
         "tool_name": "riffdb_cmd_driverconformance_issuetoken"
       },
       "name": "driver_conformance_issue_token",
       "operation_name": "IssueToken",
-      "plan_hash": "2eb03e208680cdd828843ef4d4d90291a66fc54000659eee6e51f7ff51bd40cb",
+      "plan_hash": "0a19e51f16007aac6f37a7b0ca12fd9ada0ebb561d1bb9348482522cf69e60f9",
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
@@ -1170,7 +1506,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
       "description": "Execute the exact OpenBudgetAccount compiled command from contract DriverConformance.",
       "idempotency_input": "request_id",
       "input_schema": {
@@ -1444,32 +1780,32 @@
         "title": "Command driverconformance/openbudgetaccount"
       },
       "mcp_identity": {
-        "command_id": 7,
+        "command_id": 11,
         "composed_output": {
           "schema_hash": "eb801862877aa9b867ca273cb4afb1d1717f6324bbd51c3aa942947bd7ba581d",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
-          "command_id": 7,
+          "command_id": 11,
           "key": "command_input",
           "schema_hash": "9025bf8f2a02df4a0465808fb951f63575d7dd751c786acad9808d92ac38e2f7",
-          "schema_id": "riffdb.generated-schema/command-input/7/v1"
+          "schema_id": "riffdb.generated-schema/command-input/11/v1"
         },
         "operation_envelope": {
           "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
           "schema_id": "riffdb.command-operation-envelope/v1"
         },
         "outcome_schema": {
-          "command_id": 7,
+          "command_id": 11,
           "key": "command_outcome_union",
           "schema_hash": "d2a99283d3d17b696e2c1cb3f43557f758d4ce1f1dcb70083893eb8100d4f991",
-          "schema_id": "riffdb.generated-schema/command-outcome-union/7/v1"
+          "schema_id": "riffdb.generated-schema/command-outcome-union/11/v1"
         },
         "tool_name": "riffdb_cmd_driverconformance_openbudgetaccount"
       },
       "name": "driver_conformance_open_budget_account",
       "operation_name": "OpenBudgetAccount",
-      "plan_hash": "aa67f5acb4f82c2315258e59f4bfcce254059688f92b64ed972549ba3afc82f2",
+      "plan_hash": "3a4bd13ca7f74871c382afb7ca88db7e0d3673c8a98acbce264b49d960685ca8",
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
@@ -1515,7 +1851,679 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
+      "description": "Execute the exact OpenSlot compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "capacity": {
+            "type": "integer"
+          },
+          "organization_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "slot_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot_id",
+          "capacity",
+          "request_id",
+          "organization_id"
+        ],
+        "type": "object"
+      },
+      "mcp_descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Executes RiffDB command driverconformance/openslot (inputs: capacity, organization_id, request_id, slot_id; outcomes: SlotExists, SlotOpened).",
+        "inputSchema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "capacity": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "organization_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "request_id": {
+              "minLength": 1,
+              "type": "string",
+              "x-riffdb-maxUtf8Bytes": 128,
+              "x-riffdb-minUtf8Bytes": 1
+            },
+            "slot_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "slot_id",
+            "capacity",
+            "request_id",
+            "organization_id"
+          ],
+          "type": "object"
+        },
+        "name": "riffdb_cmd_driverconformance_openslot",
+        "outputSchema": {
+          "$defs": {
+            "outcome": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "SlotExists"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "held": {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775808,
+                      "type": "integer"
+                    },
+                    "type": {
+                      "const": "SlotOpened"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "held"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "committed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "replayed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "type": "null"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "type": "null"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "type": "null"
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "type": "null"
+                },
+                "status": {
+                  "const": "executed_read_only"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            }
+          ],
+          "type": "object"
+        },
+        "title": "Command driverconformance/openslot"
+      },
+      "mcp_identity": {
+        "command_id": 2,
+        "composed_output": {
+          "schema_hash": "20c73099b4a4486080caf0717181f928a9b98fe984b8a279048344c86d731c56",
+          "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
+        },
+        "input_schema": {
+          "command_id": 2,
+          "key": "command_input",
+          "schema_hash": "b98583a83458964555b2b4493d98a35fab81bbc81287d5656ada1f531672d27b",
+          "schema_id": "riffdb.generated-schema/command-input/2/v1"
+        },
+        "operation_envelope": {
+          "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
+          "schema_id": "riffdb.command-operation-envelope/v1"
+        },
+        "outcome_schema": {
+          "command_id": 2,
+          "key": "command_outcome_union",
+          "schema_hash": "36c671aab7d74f7f9399864254eba14898366a099c8a36ba9210cf41b58afc89",
+          "schema_id": "riffdb.generated-schema/command-outcome-union/2/v1"
+        },
+        "tool_name": "riffdb_cmd_driverconformance_openslot"
+      },
+      "name": "driver_conformance_open_slot",
+      "operation_name": "OpenSlot",
+      "plan_hash": "12a198291917682b646656e9f0e4691d22db25ad11bcee64b612d0fbd51c7fdf",
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outcome": {
+                "const": "SlotExists",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "held": {
+                "type": "integer"
+              },
+              "outcome": {
+                "const": "SlotOpened",
+                "type": "string"
+              }
+            },
+            "required": [
+              "held",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      },
+      "title": "Run OpenSlot"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
+      "description": "Execute the exact RaiseCreditLimit compiled command from contract DriverConformance.",
+      "idempotency_input": "request_id",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "account_id": {
+            "type": "string"
+          },
+          "credit_limit": {
+            "type": "integer"
+          },
+          "organization_id": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id",
+          "request_id",
+          "credit_limit",
+          "organization_id"
+        ],
+        "type": "object"
+      },
+      "mcp_descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Executes RiffDB command driverconformance/raisecreditlimit (inputs: account_id, credit_limit, organization_id, request_id; outcomes: AccountMissing, CreditLimitRaised).",
+        "inputSchema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "account_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "credit_limit": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "organization_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "request_id": {
+              "minLength": 1,
+              "type": "string",
+              "x-riffdb-maxUtf8Bytes": 128,
+              "x-riffdb-minUtf8Bytes": 1
+            }
+          },
+          "required": [
+            "account_id",
+            "request_id",
+            "credit_limit",
+            "organization_id"
+          ],
+          "type": "object"
+        },
+        "name": "riffdb_cmd_driverconformance_raisecreditlimit",
+        "outputSchema": {
+          "$defs": {
+            "outcome": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "AccountMissing"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "credit_limit": {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775808,
+                      "type": "integer"
+                    },
+                    "type": {
+                      "const": "CreditLimitRaised"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "credit_limit"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "committed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "replayed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "type": "null"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "type": "null"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "type": "null"
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "type": "null"
+                },
+                "status": {
+                  "const": "executed_read_only"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            }
+          ],
+          "type": "object"
+        },
+        "title": "Command driverconformance/raisecreditlimit"
+      },
+      "mcp_identity": {
+        "command_id": 9,
+        "composed_output": {
+          "schema_hash": "ada1b245ef251d0af3ecc47998496bf093dc9a4d9a872cf1a02719c80b58e1c6",
+          "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
+        },
+        "input_schema": {
+          "command_id": 9,
+          "key": "command_input",
+          "schema_hash": "c1ab2f309a6a9fcdfb722ba36eb4ab1cb318a274ede7ef05ee24119bd6d142f5",
+          "schema_id": "riffdb.generated-schema/command-input/9/v1"
+        },
+        "operation_envelope": {
+          "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
+          "schema_id": "riffdb.command-operation-envelope/v1"
+        },
+        "outcome_schema": {
+          "command_id": 9,
+          "key": "command_outcome_union",
+          "schema_hash": "2e3631e431d8e1c6bff46e73a3b5f75d5a51df5f5bbebce04d09e8ea24063244",
+          "schema_id": "riffdb.generated-schema/command-outcome-union/9/v1"
+        },
+        "tool_name": "riffdb_cmd_driverconformance_raisecreditlimit"
+      },
+      "name": "driver_conformance_raise_credit_limit",
+      "operation_name": "RaiseCreditLimit",
+      "plan_hash": "1cb9eefd91ae162c1ea70363385a74aed74bd29df7a392fc67476cc6aad62fa3",
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outcome": {
+                "const": "AccountMissing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "credit_limit": {
+                "type": "integer"
+              },
+              "outcome": {
+                "const": "CreditLimitRaised",
+                "type": "string"
+              }
+            },
+            "required": [
+              "credit_limit",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      },
+      "title": "Run RaiseCreditLimit"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
       "description": "Execute the exact RecordSpend compiled command from contract DriverConformance.",
       "idempotency_input": "request_id",
       "input_schema": {
@@ -1780,32 +2788,32 @@
         "title": "Command driverconformance/recordspend"
       },
       "mcp_identity": {
-        "command_id": 3,
+        "command_id": 5,
         "composed_output": {
           "schema_hash": "c5e30b219659dfa9c9e5018d29d30fc190fd1204536500a373904d9dcfb5fceb",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
-          "command_id": 3,
+          "command_id": 5,
           "key": "command_input",
           "schema_hash": "8cc9300ab34aa7bf6555fc74d21610845ddbb93da7c50817545acd6ab3fa9804",
-          "schema_id": "riffdb.generated-schema/command-input/3/v1"
+          "schema_id": "riffdb.generated-schema/command-input/5/v1"
         },
         "operation_envelope": {
           "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
           "schema_id": "riffdb.command-operation-envelope/v1"
         },
         "outcome_schema": {
-          "command_id": 3,
+          "command_id": 5,
           "key": "command_outcome_union",
           "schema_hash": "2f8b676b7ae206425d8e1c6544e300a4b1aa5fc81c3c01d5df19b0025e420e5c",
-          "schema_id": "riffdb.generated-schema/command-outcome-union/3/v1"
+          "schema_id": "riffdb.generated-schema/command-outcome-union/5/v1"
         },
         "tool_name": "riffdb_cmd_driverconformance_recordspend"
       },
       "name": "driver_conformance_record_spend",
       "operation_name": "RecordSpend",
-      "plan_hash": "b0f4aa269a14707ae484f088826c59f795e737b4c21046d83824b0610154b401",
+      "plan_hash": "628f957a7bd9cacfa4cef5d2ca33ee1f752ac6f750e7f10c41d57064492c8da3",
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
@@ -1851,7 +2859,343 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
+      "description": "Execute the exact ReleaseSlot compiled command from contract DriverConformance.",
+      "idempotency_input": "idempotency_key",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "idempotency_key": {
+            "type": "string"
+          },
+          "organization_id": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "integer"
+          },
+          "slot_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "slot_id",
+          "quantity",
+          "idempotency_key",
+          "organization_id"
+        ],
+        "type": "object"
+      },
+      "mcp_descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Executes RiffDB command driverconformance/releaseslot (inputs: idempotency_key, organization_id, quantity, slot_id; outcomes: SlotMissing, SlotReleased).",
+        "inputSchema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "idempotency_key": {
+              "minLength": 1,
+              "type": "string",
+              "x-riffdb-maxUtf8Bytes": 128,
+              "x-riffdb-minUtf8Bytes": 1
+            },
+            "organization_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            },
+            "quantity": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "slot_id": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "slot_id",
+            "quantity",
+            "idempotency_key",
+            "organization_id"
+          ],
+          "type": "object"
+        },
+        "name": "riffdb_cmd_driverconformance_releaseslot",
+        "outputSchema": {
+          "$defs": {
+            "outcome": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "type": {
+                      "const": "SlotMissing"
+                    }
+                  },
+                  "required": [
+                    "type"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "held": {
+                      "maximum": 9223372036854775807,
+                      "minimum": -9223372036854775808,
+                      "type": "integer"
+                    },
+                    "type": {
+                      "const": "SlotReleased"
+                    }
+                  },
+                  "required": [
+                    "type",
+                    "held"
+                  ],
+                  "type": "object"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "committed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "replayed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "type": "null"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "type": "null"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "type": "null"
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "type": "null"
+                },
+                "status": {
+                  "const": "executed_read_only"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            }
+          ],
+          "type": "object"
+        },
+        "title": "Command driverconformance/releaseslot"
+      },
+      "mcp_identity": {
+        "command_id": 6,
+        "composed_output": {
+          "schema_hash": "4172a06e4a0670d81f35b916ae39ca37bf183ee1633b07ffbcbb7cbabc4a710e",
+          "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
+        },
+        "input_schema": {
+          "command_id": 6,
+          "key": "command_input",
+          "schema_hash": "a4ca9426c62d65206ca1099def1dcbdb185ad656a9677ef3e1f3b54374f81226",
+          "schema_id": "riffdb.generated-schema/command-input/6/v1"
+        },
+        "operation_envelope": {
+          "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
+          "schema_id": "riffdb.command-operation-envelope/v1"
+        },
+        "outcome_schema": {
+          "command_id": 6,
+          "key": "command_outcome_union",
+          "schema_hash": "3c7e3a353826191ae36e1d57e8a7151c684947df6e899dd29f29a497f624d50e",
+          "schema_id": "riffdb.generated-schema/command-outcome-union/6/v1"
+        },
+        "tool_name": "riffdb_cmd_driverconformance_releaseslot"
+      },
+      "name": "driver_conformance_release_slot",
+      "operation_name": "ReleaseSlot",
+      "plan_hash": "4e6829369ea75241302fce7ed1a9c8f606aedebd4ce747e1eb0883c074e497ab",
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "outcome": {
+                "const": "SlotMissing",
+                "type": "string"
+              }
+            },
+            "required": [
+              "outcome"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "held": {
+                "type": "integer"
+              },
+              "outcome": {
+                "const": "SlotReleased",
+                "type": "string"
+              }
+            },
+            "required": [
+              "held",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      },
+      "title": "Run ReleaseSlot"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
       "description": "Execute the exact ReviseBudgetNote compiled command from contract DriverConformance.",
       "idempotency_input": "request_id",
       "input_schema": {
@@ -2148,32 +3492,32 @@
         "title": "Command driverconformance/revisebudgetnote"
       },
       "mcp_identity": {
-        "command_id": 6,
+        "command_id": 10,
         "composed_output": {
           "schema_hash": "bcd8285269ce95ce4460236af228f4ee46c347b06c79de6ed7c096c243cd28ba",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
-          "command_id": 6,
+          "command_id": 10,
           "key": "command_input",
           "schema_hash": "fc3743eba7cca3aa87713ec1ae432ba264cc5e92e34670fbe53425f131267603",
-          "schema_id": "riffdb.generated-schema/command-input/6/v1"
+          "schema_id": "riffdb.generated-schema/command-input/10/v1"
         },
         "operation_envelope": {
           "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
           "schema_id": "riffdb.command-operation-envelope/v1"
         },
         "outcome_schema": {
-          "command_id": 6,
+          "command_id": 10,
           "key": "command_outcome_union",
           "schema_hash": "99701170666d7f6b0d2f9bd36f68df0ee0bc556219ae44f52db9151719bb356e",
-          "schema_id": "riffdb.generated-schema/command-outcome-union/6/v1"
+          "schema_id": "riffdb.generated-schema/command-outcome-union/10/v1"
         },
         "tool_name": "riffdb_cmd_driverconformance_revisebudgetnote"
       },
       "name": "driver_conformance_revise_budget_note",
       "operation_name": "ReviseBudgetNote",
-      "plan_hash": "1c7fb9a58c33416846bc425dc11de8e436a94427845d412a251e7a291b874e1b",
+      "plan_hash": "ce764d20ebb936b1fa86c1cc3ccb57eecfd5b14755dea83dc121878c8d283cb0",
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
@@ -2245,7 +3589,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "contract_bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
       "description": "Execute the exact WriteWideNote compiled command from contract DriverConformance.",
       "idempotency_input": "request_id",
       "input_schema": {
@@ -2521,32 +3865,32 @@
         "title": "Command driverconformance/writewidenote"
       },
       "mcp_identity": {
-        "command_id": 5,
+        "command_id": 8,
         "composed_output": {
           "schema_hash": "cb6232af05459c5d9c223fbf766beee98d91ac8b2f83d23d24b1e98c66bc2096",
           "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
         },
         "input_schema": {
-          "command_id": 5,
+          "command_id": 8,
           "key": "command_input",
           "schema_hash": "cfdf1eedc674a360ac92478fa1e7394aa9fb1a0fabdc701d824565f010be0305",
-          "schema_id": "riffdb.generated-schema/command-input/5/v1"
+          "schema_id": "riffdb.generated-schema/command-input/8/v1"
         },
         "operation_envelope": {
           "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
           "schema_id": "riffdb.command-operation-envelope/v1"
         },
         "outcome_schema": {
-          "command_id": 5,
+          "command_id": 8,
           "key": "command_outcome_union",
           "schema_hash": "cdfb3f80445eceb25ee035597cc1513ca4a9dadb2b1b22e3b8364700ee6b3cb9",
-          "schema_id": "riffdb.generated-schema/command-outcome-union/5/v1"
+          "schema_id": "riffdb.generated-schema/command-outcome-union/8/v1"
         },
         "tool_name": "riffdb_cmd_driverconformance_writewidenote"
       },
       "name": "driver_conformance_write_wide_note",
       "operation_name": "WriteWideNote",
-      "plan_hash": "33574572e78ebc1c122acc502e804dc882ffc0541e25f31216bb56faa8a30894",
+      "plan_hash": "5a56b6bc775a9ad7fa1d1e6ef9b2e38fccbbfe145815c108a311dfc4e920e3a3",
       "result_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "oneOf": [
@@ -2584,6 +3928,530 @@
         "type": "object"
       },
       "title": "Run WriteWideNote"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false
+      },
+      "contract_bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
+      "description": "Execute the exact BookSlot compiled saga from contract DriverConformance.",
+      "idempotency_input": null,
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "__await_millis": {
+            "maximum": 30000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "__saga_op": {
+            "enum": [
+              "start",
+              "get",
+              "await",
+              "cancel",
+              "resume"
+            ],
+            "type": "string"
+          },
+          "account_id": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "integer"
+          },
+          "idempotency_key": {
+            "type": "string"
+          },
+          "organization_id": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "integer"
+          },
+          "saga_id": {
+            "type": "string"
+          },
+          "slot_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "amount",
+          "slot_id",
+          "quantity",
+          "account_id",
+          "idempotency_key",
+          "organization_id"
+        ],
+        "type": "object"
+      },
+      "mcp_descriptor": {
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": false
+        },
+        "description": "Executes RiffDB command driver/conformance_book_slot (inputs: __await_millis, __saga_op, account_id, amount, idempotency_key, organization_id, quantity, saga_id, slot_id; outcomes: declared).",
+        "inputSchema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "__await_millis": {
+              "maximum": 30000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "__saga_op": {
+              "enum": [
+                "start",
+                "get",
+                "await",
+                "cancel",
+                "resume"
+              ],
+              "type": "string"
+            },
+            "account_id": {
+              "type": "string"
+            },
+            "amount": {
+              "type": "integer"
+            },
+            "idempotency_key": {
+              "type": "string"
+            },
+            "organization_id": {
+              "type": "string"
+            },
+            "quantity": {
+              "type": "integer"
+            },
+            "saga_id": {
+              "type": "string"
+            },
+            "slot_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "amount",
+            "slot_id",
+            "quantity",
+            "account_id",
+            "idempotency_key",
+            "organization_id"
+          ],
+          "type": "object"
+        },
+        "name": "riffdb_cmd_driver_conformance_book_slot",
+        "outputSchema": {
+          "$defs": {
+            "outcome": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cancel_requested": {
+                      "type": "boolean"
+                    },
+                    "current_step_index": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "diagnostic_reason": {
+                      "anyOf": [
+                        {
+                          "maxLength": 128,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "disposition": {
+                      "maxLength": 32,
+                      "type": "string"
+                    },
+                    "execution_role": {
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "fencing_token": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "outcome": {
+                      "const": "SagaStatus",
+                      "type": "string"
+                    },
+                    "retry_count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "revision": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "saga_id": {
+                      "maxLength": 64,
+                      "type": "string"
+                    },
+                    "saga_name": {
+                      "maxLength": 128,
+                      "type": "string"
+                    },
+                    "status": {
+                      "maxLength": 64,
+                      "type": "string"
+                    },
+                    "step_count": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "step_ledger_json": {
+                      "maxLength": 65536,
+                      "type": "string"
+                    },
+                    "terminal_outcome_json": {
+                      "maxLength": 65536,
+                      "type": "string"
+                    },
+                    "terminal_outcome_name": {
+                      "anyOf": [
+                        {
+                          "maxLength": 128,
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "outcome",
+                    "saga_id",
+                    "saga_name",
+                    "execution_role",
+                    "status",
+                    "disposition",
+                    "revision",
+                    "fencing_token",
+                    "current_step_index",
+                    "cancel_requested",
+                    "retry_count",
+                    "step_count",
+                    "terminal_outcome_name",
+                    "diagnostic_reason",
+                    "step_ledger_json",
+                    "terminal_outcome_json"
+                  ],
+                  "type": "object"
+                }
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "committed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]*$",
+                  "type": "string",
+                  "x-riffdb-integerType": "u64"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "enum": [
+                    "sync",
+                    "group"
+                  ],
+                  "type": "string"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "maxLength": 1745,
+                  "pattern": "^riffdb://outcome/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/(?:[A-Za-z0-9._~-]|%[0-9A-F]{2})+/[1-9][0-9]*/riffdb_cmd_[a-z][a-z0-9_]*_[a-z][a-z0-9_]*/[A-Za-z0-9_-]{50}$",
+                  "type": "string",
+                  "x-riffdb-maxUtf8Bytes": 1745
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "pattern": "^riffdb://provenance/[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+                  "type": "string"
+                },
+                "status": {
+                  "const": "replayed"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "commit_sequence": {
+                  "type": "null"
+                },
+                "contract_version": {
+                  "maximum": 18446744073709551615,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "durability_mode": {
+                  "type": "null"
+                },
+                "outcome": {
+                  "$ref": "#/$defs/outcome"
+                },
+                "outcome_uri": {
+                  "type": "null"
+                },
+                "plan_hash": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "provenance_uri": {
+                  "type": "null"
+                },
+                "status": {
+                  "const": "executed_read_only"
+                }
+              },
+              "required": [
+                "status",
+                "commit_sequence",
+                "contract_version",
+                "plan_hash",
+                "outcome",
+                "provenance_uri",
+                "durability_mode",
+                "outcome_uri"
+              ],
+              "type": "object"
+            }
+          ],
+          "type": "object"
+        },
+        "title": "Command driver/conformance_book_slot"
+      },
+      "mcp_identity": {
+        "command_id": 1000001,
+        "composed_output": {
+          "schema_hash": "3738aca5ac7b11253b35d413a6d778dd5f62d6dfb8712fc0ab60471e2a1df50a",
+          "schema_id": "riffdb.command-operation-envelope/v1+compiler-outcome"
+        },
+        "input_schema": {
+          "command_id": 1000001,
+          "key": "command_input",
+          "schema_hash": "3b3428c3fcfab219bf8d741fb1f0e733a6d7ceabd316ac8c5e46a3d7260849ac",
+          "schema_id": "riffdb.generated-schema/command-input/1000001/v1"
+        },
+        "operation_envelope": {
+          "schema_hash": "1f83b878c052f53c6eb733b67cd7926fb7ea3729f1d469e0fd9aa8a13f6b44d2",
+          "schema_id": "riffdb.command-operation-envelope/v1"
+        },
+        "outcome_schema": {
+          "command_id": 1000001,
+          "key": "command_outcome_union",
+          "schema_hash": "92c27368bd734579a1e460a317b44f313b8fde51345891876a7606f0e1b9eff2",
+          "schema_id": "riffdb.generated-schema/command-outcome-union/1000001/v1"
+        },
+        "tool_name": "riffdb_cmd_driver_conformance_book_slot"
+      },
+      "name": "driver_conformance_book_slot",
+      "operation_name": "BookSlot",
+      "plan_hash": "7acf61313c79ed36dd1eea3d95cc64915dd0e47a4bdbbca847b4d4791ac8c114",
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "cancel_requested": {
+                "type": "boolean"
+              },
+              "current_step_index": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "diagnostic_reason": {
+                "anyOf": [
+                  {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "disposition": {
+                "maxLength": 32,
+                "type": "string"
+              },
+              "execution_role": {
+                "maxLength": 128,
+                "type": "string"
+              },
+              "fencing_token": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outcome": {
+                "const": "SagaStatus",
+                "type": "string"
+              },
+              "retry_count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "revision": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "saga_id": {
+                "maxLength": 64,
+                "type": "string"
+              },
+              "saga_name": {
+                "maxLength": 128,
+                "type": "string"
+              },
+              "status": {
+                "maxLength": 64,
+                "type": "string"
+              },
+              "step_count": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "step_ledger_json": {
+                "maxLength": 65536,
+                "type": "string"
+              },
+              "terminal_outcome_json": {
+                "maxLength": 65536,
+                "type": "string"
+              },
+              "terminal_outcome_name": {
+                "anyOf": [
+                  {
+                    "maxLength": 128,
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "outcome",
+              "saga_id",
+              "saga_name",
+              "execution_role",
+              "status",
+              "disposition",
+              "revision",
+              "fencing_token",
+              "current_step_index",
+              "cancel_requested",
+              "retry_count",
+              "step_count",
+              "terminal_outcome_name",
+              "diagnostic_reason",
+              "step_ledger_json",
+              "terminal_outcome_json"
+            ],
+            "type": "object"
+          }
+        ],
+        "type": "object"
+      },
+      "title": "Run BookSlot"
     }
   ],
   "predecessor_schema": "riffdb-generated-application-operations/v5",
@@ -2615,7 +4483,7 @@
         ],
         "type": "object"
       },
-      "module_hash": "39253faf1b58ecb3f4523059b8c13b09590b58041e9bf1d95ba960f16c4672e9",
+      "module_hash": "73f732e49d6f6d7b5f39b9e3cd838f9395e0cf0b396430d9d43e09f8754589ac",
       "name": "driver_conformance_item_secret",
       "operation_name": "ItemSecret",
       "result_schema": {
@@ -2777,7 +4645,7 @@
         },
         "title": "Query driver/conformance_item_page"
       },
-      "module_hash": "39253faf1b58ecb3f4523059b8c13b09590b58041e9bf1d95ba960f16c4672e9",
+      "module_hash": "73f732e49d6f6d7b5f39b9e3cd838f9395e0cf0b396430d9d43e09f8754589ac",
       "name": "driver_conformance_item_page",
       "operation_name": "ItemPage",
       "result_schema": {
@@ -2946,7 +4814,7 @@
         },
         "title": "Query driver/conformance_items_by_ids"
       },
-      "module_hash": "39253faf1b58ecb3f4523059b8c13b09590b58041e9bf1d95ba960f16c4672e9",
+      "module_hash": "73f732e49d6f6d7b5f39b9e3cd838f9395e0cf0b396430d9d43e09f8754589ac",
       "name": "driver_conformance_items_by_ids",
       "operation_name": "ItemsByIds",
       "result_schema": {
@@ -3162,7 +5030,7 @@
         },
         "title": "Query driver/conformance_items_by_titles"
       },
-      "module_hash": "39253faf1b58ecb3f4523059b8c13b09590b58041e9bf1d95ba960f16c4672e9",
+      "module_hash": "73f732e49d6f6d7b5f39b9e3cd838f9395e0cf0b396430d9d43e09f8754589ac",
       "name": "driver_conformance_items_by_titles",
       "operation_name": "ItemsByTitles",
       "result_schema": {
@@ -3393,7 +5261,7 @@
         },
         "title": "Query driver/conformance_search_items"
       },
-      "module_hash": "39253faf1b58ecb3f4523059b8c13b09590b58041e9bf1d95ba960f16c4672e9",
+      "module_hash": "73f732e49d6f6d7b5f39b9e3cd838f9395e0cf0b396430d9d43e09f8754589ac",
       "name": "driver_conformance_search_items",
       "operation_name": "SearchItems",
       "result_schema": {
@@ -3661,7 +5529,7 @@
         },
         "title": "Query driver/conformance_wide_notes_page"
       },
-      "module_hash": "39253faf1b58ecb3f4523059b8c13b09590b58041e9bf1d95ba960f16c4672e9",
+      "module_hash": "73f732e49d6f6d7b5f39b9e3cd838f9395e0cf0b396430d9d43e09f8754589ac",
       "name": "driver_conformance_wide_notes_page",
       "operation_name": "WideNotesPage",
       "result_schema": {

@@ -2,15 +2,15 @@
   "commands": [
     {
       "name": "IssueToken",
-      "plan_hash": "2eb03e208680cdd828843ef4d4d90291a66fc54000659eee6e51f7ff51bd40cb"
+      "plan_hash": "0a19e51f16007aac6f37a7b0ca12fd9ada0ebb561d1bb9348482522cf69e60f9"
     },
     {
       "name": "ConsumeToken",
-      "plan_hash": "cf7b9a888d92187468a367474b6da8ea4173ad94a8ec6d0567b9922a9e2f583b"
+      "plan_hash": "1885f4e47856328cf268d7e8f3b96c93ff8f0cd4725a07a033b928cd1ccf7c20"
     }
   ],
   "contract": {
-    "bundle_hash": "57f29c42b72650e5f5490ee973ae7c40fd746e3e4e3f0a5c282d45a2775f3de5",
+    "bundle_hash": "1929aa643ebb597f476351881199351629e5633832e4ff36e758d46332bf1277",
     "lineage": "DriverConformance",
     "version": 1
   },
@@ -29,8 +29,8 @@
     "runner_source_hashes": {
       "go": "1ec6303b6883a1a36ec4e031516fb12d97554460df6896d215c72a06c28ec2b8",
       "python": "d4182509b9a5771b42380e4a64e305d66ab2ef63f69190b6bfccccb309314d65",
-      "rust": "0fc10132db98ec6d2da1cd81fc804f49a54302be2d5bf72d2b2f33655cdb73b2",
-      "typescript": "a7a0d761415b8fe9ecf79dbf3fcee9877bfcc99872d214edceb6d3c7664448dd"
+      "rust": "3c65daca6c65c2a191ab3e49db9b3dd4c85a43bf25982f75f32d4994895354bb",
+      "typescript": "4cb2e8408f0eae711c81394d086fd86afe174526c47d3051144ae2c427bb157a"
     },
     "workspace": "temporary_directory_outside_repository"
   },
@@ -38,27 +38,27 @@
     {
       "kind": "go",
       "path": "fixtures/driver/conformance-app/generated/go/client.go",
-      "sha256": "9878aa2cd8f98f71bd76f7c29c10d3142d58b4e99b7dc620bfab922e1843130f"
+      "sha256": "794cd281d3bf46fe889025a8233830ec499a3afb8ab8aec990f009a621383383"
     },
     {
       "kind": "mcp",
       "path": "fixtures/driver/conformance-app/generated/mcp/tools.json",
-      "sha256": "97bd7b10f0e5a8b342735a54193d2a94c578eb090f750e055a113eb544bdf865"
+      "sha256": "6e20b735d99d32601c11a99e1a4b693ec4c4fd6fb1bc751e2bf92c298009e546"
     },
     {
       "kind": "python",
       "path": "fixtures/driver/conformance-app/generated/python/client.py",
-      "sha256": "e9bc215a4662e1319eca9658ae9156443797afb80b68fc7bb9b62846191f99c8"
+      "sha256": "cb137f192ef9912fb3e14319ca45dbbcd01e1cdea5b7c227cffc104ee42736c3"
     },
     {
       "kind": "rust",
       "path": "fixtures/driver/conformance-app/generated/rust/client.rs",
-      "sha256": "356d2a4e270f9edce8f71c0a3d15f434dc402c8734c68409e92faaca959ce902"
+      "sha256": "457d9147bbc774ad5679191f7b1bedd7cc721c04ddd67d2c6bfaf968ed76be24"
     },
     {
       "kind": "typescript",
       "path": "fixtures/driver/conformance-app/generated/typescript/client.ts",
-      "sha256": "d1b72c043b6592f9aaaadff67f725d421847d6d87736d4b52406743cbc85c3c2"
+      "sha256": "77d3f7ac3ebdd866c3613e762090497da9277403f863b10a5e763d6781776bc7"
     }
   ],
   "observation": {
@@ -67,7 +67,7 @@
     "schema": "riffdb.driver-conformance-observation/v1"
   },
   "role": {
-    "definition_hash": "e9099af120029f66436b41ab8866f14ad011c99932964582b29d59536cc55e04",
+    "definition_hash": "90faf284a2dbd1a8efa85aad272a975f20d7f6fe6d8c29adfc4928067d13433a",
     "name": "DriverConformanceApplication",
     "secret_outputs": [
       {
@@ -81,7 +81,7 @@
   "schema": "riffdb.unary-delete-preimage-external-acceptance/v1",
   "source_lock": {
     "path": "fixtures/driver/conformance-app/riffdb.application.lock.json",
-    "sha256": "777f896c54c4483943d2995fd25241420466441e5a8428b28247004f3da30cbd"
+    "sha256": "2cec9185af39d143a6017d557d075a56405be905d27918a6e0b0a9fbadf8801a"
   },
   "status": "passed",
   "verified_semantics": {

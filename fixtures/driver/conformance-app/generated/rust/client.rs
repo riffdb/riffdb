@@ -5,11 +5,11 @@ use riffdb_client_rust::{ApplicationCardinality, ApplicationClientError, Applica
 pub use riffdb_client_rust::QueryOptions;
 use riffdb_client_rust::v1::value::Kind as WireKind;
 
-pub const QUERY_MODULE_HASH: [u8; 32] = [0x39, 0x25, 0x3f, 0xaf, 0x1b, 0x58, 0xec, 0xb3, 0xf4, 0x52, 0x30, 0x59, 0xb8, 0xc1, 0x3b, 0x09, 0x59, 0x0b, 0x58, 0x04, 0x1e, 0x9b, 0xf1, 0xd9, 0x5b, 0xa9, 0x60, 0xf1, 0x6c, 0x46, 0x72, 0xe9];
+pub const QUERY_MODULE_HASH: [u8; 32] = [0x73, 0xf7, 0x32, 0xe4, 0x9d, 0x6f, 0x6d, 0x7b, 0x5f, 0x39, 0xb9, 0xe3, 0xcd, 0x83, 0x8f, 0x93, 0x95, 0xe0, 0xcf, 0x0b, 0x39, 0x64, 0x30, 0xd9, 0xd4, 0x3e, 0x09, 0xf8, 0x75, 0x45, 0x89, 0xac];
 pub const CONTRACT_LINEAGE: &str = "DriverConformance";
 pub const CONTRACT_VERSION: u64 = 1;
 
-pub const CONTRACT_BUNDLE_HASH: [u8; 32] = [0x57, 0xf2, 0x9c, 0x42, 0xb7, 0x26, 0x50, 0xe5, 0xf5, 0x49, 0x0e, 0xe9, 0x73, 0xae, 0x7c, 0x40, 0xfd, 0x74, 0x6e, 0x3e, 0x4e, 0x3f, 0x0a, 0x5c, 0x28, 0x2d, 0x45, 0xa2, 0x77, 0x5f, 0x3d, 0xe5];
+pub const CONTRACT_BUNDLE_HASH: [u8; 32] = [0x19, 0x29, 0xaa, 0x64, 0x3e, 0xbb, 0x59, 0x7f, 0x47, 0x63, 0x51, 0x88, 0x11, 0x99, 0x35, 0x16, 0x29, 0xe5, 0x63, 0x38, 0x32, 0xe4, 0xff, 0x36, 0xe7, 0x58, 0xd4, 0x63, 0x32, 0xbf, 0x12, 0x77];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecimalValue {
@@ -170,7 +170,7 @@ impl ItemPageResult {
     }
 }
 
-pub const ITEM_PAGE_QUERY_PLAN_HASH: [u8; 32] = [0x81, 0xa9, 0x2a, 0xbd, 0xb8, 0xa9, 0xc8, 0x98, 0x63, 0x24, 0x2c, 0xbb, 0x04, 0x2c, 0x9a, 0xae, 0x85, 0x4c, 0xcc, 0x76, 0x44, 0xb2, 0xc0, 0x6d, 0x85, 0x22, 0xb4, 0x57, 0xd9, 0xfc, 0x6f, 0x7d];
+pub const ITEM_PAGE_QUERY_PLAN_HASH: [u8; 32] = [0xce, 0xd2, 0xd0, 0xbd, 0x94, 0x3c, 0xd7, 0xcb, 0xe8, 0xe2, 0x12, 0x2f, 0x14, 0xec, 0x30, 0x03, 0x90, 0x81, 0x92, 0x50, 0x9b, 0x61, 0xc9, 0x27, 0xee, 0xb7, 0x87, 0x62, 0x23, 0x47, 0x71, 0x8f];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemPageQuery(pub ItemPageParams);
 impl GeneratedQuery for ItemPageQuery {
@@ -321,7 +321,7 @@ impl ItemSecretResult {
     }
 }
 
-pub const ITEM_SECRET_QUERY_PLAN_HASH: [u8; 32] = [0x2d, 0x64, 0x4e, 0xe1, 0xfb, 0xa2, 0x0a, 0x7e, 0x25, 0xb0, 0xf0, 0xc6, 0x3c, 0x4f, 0xaf, 0x68, 0xcb, 0xca, 0x3e, 0x7b, 0xb1, 0x73, 0x94, 0xad, 0x7f, 0xc5, 0xdd, 0xec, 0x9c, 0xe6, 0xa8, 0x68];
+pub const ITEM_SECRET_QUERY_PLAN_HASH: [u8; 32] = [0x07, 0x2a, 0x38, 0xbb, 0x09, 0x1e, 0x2d, 0x48, 0x8d, 0x32, 0xc7, 0x6f, 0xe9, 0x3e, 0x2c, 0x67, 0x84, 0xa7, 0x85, 0x82, 0xab, 0x29, 0x38, 0x9a, 0x57, 0x9c, 0xae, 0xe9, 0xdd, 0xf2, 0xbf, 0x17];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemSecretQuery(pub ItemSecretParams);
 impl GeneratedQuery for ItemSecretQuery {
@@ -425,7 +425,7 @@ impl ItemsByIdsResult {
     }
 }
 
-pub const ITEMS_BY_IDS_QUERY_PLAN_HASH: [u8; 32] = [0x7f, 0xea, 0x58, 0x1f, 0xe1, 0x81, 0xbd, 0xbe, 0xaa, 0x0e, 0x4d, 0x0e, 0x73, 0x71, 0x28, 0x0d, 0x8f, 0x93, 0xae, 0x33, 0x16, 0xa0, 0x29, 0x57, 0x6c, 0x5a, 0xfe, 0x9e, 0x1e, 0xe4, 0x6b, 0x53];
+pub const ITEMS_BY_IDS_QUERY_PLAN_HASH: [u8; 32] = [0xcc, 0x5d, 0xae, 0x79, 0xeb, 0xa9, 0xc5, 0x68, 0x45, 0x04, 0x25, 0x0b, 0x2e, 0x22, 0xc5, 0x6d, 0xad, 0x8e, 0x61, 0x21, 0x30, 0xcc, 0x94, 0x45, 0xad, 0xa0, 0xde, 0x78, 0x12, 0xcc, 0x15, 0xf1];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemsByIdsQuery(pub ItemsByIdsParams);
 impl GeneratedQuery for ItemsByIdsQuery {
@@ -526,7 +526,7 @@ impl ItemsByTitlesResult {
     }
 }
 
-pub const ITEMS_BY_TITLES_QUERY_PLAN_HASH: [u8; 32] = [0x93, 0x54, 0x68, 0x2b, 0x73, 0xe9, 0x72, 0xac, 0x8d, 0xb8, 0x66, 0xbe, 0x81, 0x81, 0x5f, 0x4b, 0xb8, 0x48, 0x0d, 0xb4, 0xf1, 0xc3, 0xae, 0x7f, 0xed, 0x8b, 0x4e, 0xbd, 0xf4, 0xaf, 0xb0, 0x05];
+pub const ITEMS_BY_TITLES_QUERY_PLAN_HASH: [u8; 32] = [0xc0, 0xd6, 0xef, 0xd5, 0x86, 0x56, 0xf7, 0x7f, 0x84, 0x11, 0x66, 0x32, 0xe8, 0x75, 0xf7, 0x70, 0x4c, 0xf7, 0xf7, 0x49, 0x0b, 0x2b, 0x5f, 0xdd, 0xd4, 0x03, 0x43, 0xd3, 0x46, 0x13, 0x22, 0x1c];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ItemsByTitlesQuery(pub ItemsByTitlesParams);
 impl GeneratedQuery for ItemsByTitlesQuery {
@@ -635,7 +635,7 @@ impl SearchItemsResult {
     }
 }
 
-pub const SEARCH_ITEMS_QUERY_PLAN_HASH: [u8; 32] = [0x8c, 0x13, 0xd0, 0x3f, 0x39, 0x23, 0xc5, 0x68, 0x5c, 0x36, 0x98, 0x9c, 0x0b, 0x8a, 0xf8, 0xb3, 0xe7, 0xb8, 0x8e, 0xcc, 0x98, 0xce, 0x78, 0x04, 0xae, 0xd9, 0x32, 0xc0, 0x62, 0xe2, 0xb3, 0x6d];
+pub const SEARCH_ITEMS_QUERY_PLAN_HASH: [u8; 32] = [0xa3, 0x73, 0x9e, 0xe1, 0x93, 0xc9, 0xeb, 0xb3, 0x07, 0x87, 0x0b, 0x18, 0x03, 0xe9, 0xc3, 0xe4, 0x6c, 0xcd, 0xbe, 0x74, 0x4a, 0x6e, 0x3d, 0xc9, 0xaf, 0xb5, 0xf0, 0xea, 0xa1, 0xda, 0xc2, 0xef];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchItemsQuery(pub SearchItemsParams);
 impl GeneratedQuery for SearchItemsQuery {
@@ -780,7 +780,7 @@ impl WideNotesPageResult {
     }
 }
 
-pub const WIDE_NOTES_PAGE_QUERY_PLAN_HASH: [u8; 32] = [0xa3, 0xca, 0xeb, 0x51, 0x49, 0x42, 0x22, 0x28, 0x0c, 0x52, 0x1e, 0x19, 0x6d, 0xce, 0xf6, 0x95, 0xf5, 0xc7, 0xef, 0xc2, 0x98, 0x03, 0xc5, 0x90, 0xe0, 0x5a, 0x9d, 0xdd, 0x2a, 0xa6, 0x76, 0x49];
+pub const WIDE_NOTES_PAGE_QUERY_PLAN_HASH: [u8; 32] = [0x25, 0xb4, 0x9a, 0x4f, 0x1b, 0x03, 0xa8, 0xbd, 0x7a, 0x6f, 0xc8, 0x10, 0xa4, 0x25, 0xf9, 0x9c, 0x7f, 0x1e, 0x64, 0x2a, 0xfa, 0xc4, 0xe6, 0x2d, 0x3b, 0x95, 0x0b, 0x60, 0x6f, 0x26, 0x7f, 0x72];
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WideNotesPageQuery(pub WideNotesPageParams);
 impl GeneratedQuery for WideNotesPageQuery {
@@ -877,6 +877,36 @@ fn decode_item_entity(value: v1::Value) -> Result<Item, GeneratedCommandError> {
         created_at: decode_wire_timestamp(take_wire_field(&mut fields, 3)?)?,
         token_digest: decode_wire_string(take_wire_field(&mut fields, 4)?)?,
         organization_id: decode_wire_uuid(take_wire_field(&mut fields, 5)?)?,
+    };
+    if !fields.is_empty() { return Err(GeneratedCommandError::InvalidOutcomeShape); }
+    Ok(entity)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Slot {
+    pub held: i64,
+    pub slot_id: String,
+    pub capacity: i64,
+    pub organization_id: String,
+}
+
+fn encode_slot_entity(value: &Slot) -> Result<v1::Value, GeneratedCommandError> {
+    let fields = vec![
+        v1::ValueField { field_id: Some(1), name: String::new(), value: Some(wire_i64(value.held)) },
+        v1::ValueField { field_id: Some(2), name: String::new(), value: Some(wire_uuid(&value.slot_id)?) },
+        v1::ValueField { field_id: Some(3), name: String::new(), value: Some(wire_i64(value.capacity)) },
+        v1::ValueField { field_id: Some(4), name: String::new(), value: Some(wire_uuid(&value.organization_id)?) },
+    ];
+    Ok(v1::Value { kind: Some(WireKind::RecordValue(v1::ValueRecord { fields })) })
+}
+
+fn decode_slot_entity(value: v1::Value) -> Result<Slot, GeneratedCommandError> {
+    let mut fields = wire_record_fields(value)?;
+    let entity = Slot {
+        held: decode_wire_i64(take_wire_field(&mut fields, 1)?)?,
+        slot_id: decode_wire_uuid(take_wire_field(&mut fields, 2)?)?,
+        capacity: decode_wire_i64(take_wire_field(&mut fields, 3)?)?,
+        organization_id: decode_wire_uuid(take_wire_field(&mut fields, 4)?)?,
     };
     if !fields.is_empty() { return Err(GeneratedCommandError::InvalidOutcomeShape); }
     Ok(entity)
@@ -1031,7 +1061,7 @@ impl std::fmt::Debug for ConsumeTokenOutcome {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { formatter.write_str("ConsumeTokenOutcome([REDACTED])") }
 }
 
-const CONSUME_TOKEN_PLAN_HASH: [u8; 32] = [0xcf, 0x7b, 0x9a, 0x88, 0x8d, 0x92, 0x18, 0x74, 0x68, 0xa3, 0x67, 0x47, 0x4b, 0x6d, 0xa8, 0xea, 0x41, 0x73, 0xad, 0x94, 0xa8, 0xec, 0x6d, 0x05, 0x67, 0xb9, 0x92, 0x2a, 0x9e, 0x2f, 0x58, 0x3b];
+const CONSUME_TOKEN_PLAN_HASH: [u8; 32] = [0x18, 0x85, 0xf4, 0xe4, 0x78, 0x56, 0x32, 0x8c, 0xf2, 0x68, 0xd7, 0xe8, 0xf3, 0xb9, 0x6c, 0x93, 0xff, 0x8f, 0x0c, 0xd4, 0x72, 0x5a, 0x07, 0xa0, 0x33, 0xb9, 0x28, 0xcd, 0x1c, 0xcf, 0x7c, 0x20];
 impl GeneratedCommand for ConsumeTokenInput {
     type Outcome = ConsumeTokenOutcome;
 
@@ -1107,7 +1137,7 @@ impl CreateItemOutcome {
     }
 }
 
-const CREATE_ITEM_PLAN_HASH: [u8; 32] = [0x18, 0x64, 0xa0, 0xfb, 0x9a, 0x8c, 0xa3, 0xf7, 0x0f, 0x97, 0x3f, 0xc2, 0x6a, 0xac, 0xa8, 0x32, 0xd3, 0xdf, 0xe7, 0xe0, 0x81, 0x55, 0xd4, 0x9c, 0xfb, 0xd4, 0xb4, 0xf0, 0xf1, 0x42, 0x2a, 0x1c];
+const CREATE_ITEM_PLAN_HASH: [u8; 32] = [0x98, 0x34, 0x52, 0xb2, 0x57, 0x86, 0xf0, 0x19, 0x24, 0x68, 0xf8, 0x0e, 0x4c, 0xf2, 0x61, 0xa6, 0x3c, 0xf0, 0xc3, 0xd7, 0x6c, 0xe0, 0xc7, 0x24, 0x22, 0x05, 0x28, 0x68, 0x59, 0x02, 0x6e, 0xf4];
 impl GeneratedCommand for CreateItemInput {
     type Outcome = CreateItemOutcome;
 
@@ -1150,6 +1180,77 @@ impl GeneratedCommand for CreateItemInput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HoldSlotInput {
+    pub slot_id: String,
+    pub quantity: i64,
+    pub idempotency_key: String,
+    pub organization_id: String,
+}
+
+#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HoldSlotOutcome {
+    SlotHeld {
+        quantity: i64,
+    },
+
+    SlotMissing,
+}
+
+#[allow(dead_code)]
+impl HoldSlotOutcome {
+    #[must_use]
+    pub const fn is_slot_held(&self) -> bool {
+        matches!(self, Self::SlotHeld { .. })
+    }
+    #[must_use]
+    pub const fn is_slot_missing(&self) -> bool {
+        matches!(self, Self::SlotMissing)
+    }
+}
+
+const HOLD_SLOT_PLAN_HASH: [u8; 32] = [0x5e, 0xb0, 0x21, 0xf2, 0x42, 0x10, 0x3d, 0x0e, 0x60, 0x62, 0x5a, 0x66, 0x42, 0x96, 0xe9, 0x54, 0xf3, 0x57, 0xcc, 0xc5, 0xe9, 0xe5, 0x7a, 0x52, 0x05, 0xe0, 0x3b, 0xa5, 0x88, 0xb3, 0x4d, 0xe8];
+impl GeneratedCommand for HoldSlotInput {
+    type Outcome = HoldSlotOutcome;
+
+    fn idempotent_command(&self) -> Result<IdempotentCommand, GeneratedCommandError> {
+
+        let fields = vec![
+            wire_named_field("slot_id", wire_uuid(&self.slot_id)?),
+            wire_named_field("quantity", wire_i64(self.quantity)),
+            wire_named_field("idempotency_key", wire_string(Clone::clone(&self.idempotency_key))),
+            wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
+        ];
+        IdempotentCommand::new("HoldSlot", Some(CONTRACT_VERSION), wire_record(fields)).map_err(Into::into)
+    }
+
+    fn outcome_request(&self, request_id: riffdb_client_rust::RequestId) -> Result<v1::GetOutcomeRequest, GeneratedCommandError> {
+        Ok(v1::GetOutcomeRequest {
+            request_id: request_id.into_bytes().to_vec(),
+            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+            command_name: "HoldSlot".to_owned(),
+            idempotency_key: self.idempotency_key.clone(),
+            outcome_uri: None,
+        })
+    }
+
+    fn decode_outcome(&self, response: &v1::ExecuteCommandResponse) -> Result<Self::Outcome, GeneratedCommandError> {
+        let mut fields = wire_outcome_fields(response, &HOLD_SLOT_PLAN_HASH)?;
+        match response.outcome_type.as_str() {
+            "SlotHeld" => {
+                let outcome = Self::Outcome::SlotHeld {
+                    quantity: decode_wire_i64(take_wire_field(&mut fields, 1)?)?,
+                };
+                if !fields.is_empty() { return Err(GeneratedCommandError::InvalidOutcomeShape); }
+                Ok(outcome)
+            },
+            "SlotMissing" => if fields.is_empty() { Ok(Self::Outcome::SlotMissing) } else { Err(GeneratedCommandError::InvalidOutcomeShape) },
+            _ => Err(GeneratedCommandError::InvalidOutcomeShape),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IssueTokenInput {
     pub value: String,
     pub token_id: String,
@@ -1182,7 +1283,7 @@ impl IssueTokenOutcome {
     }
 }
 
-const ISSUE_TOKEN_PLAN_HASH: [u8; 32] = [0x2e, 0xb0, 0x3e, 0x20, 0x86, 0x80, 0xcd, 0xd8, 0x28, 0x84, 0x3e, 0xf4, 0xd4, 0xd9, 0x02, 0x91, 0xa6, 0x6f, 0xc5, 0x40, 0x00, 0x65, 0x9e, 0xee, 0x6e, 0x51, 0xf7, 0xff, 0x51, 0xbd, 0x40, 0xcb];
+const ISSUE_TOKEN_PLAN_HASH: [u8; 32] = [0x0a, 0x19, 0xe5, 0x1f, 0x16, 0x00, 0x7a, 0xac, 0x6f, 0x37, 0xa7, 0xb0, 0xca, 0x12, 0xfd, 0x9a, 0xda, 0x0e, 0xbb, 0x56, 0x1d, 0x1b, 0xb9, 0x34, 0x84, 0x82, 0x52, 0x2c, 0xf6, 0x9e, 0x60, 0xf9];
 impl GeneratedCommand for IssueTokenInput {
     type Outcome = IssueTokenOutcome;
 
@@ -1257,7 +1358,7 @@ impl OpenBudgetAccountOutcome {
     }
 }
 
-const OPEN_BUDGET_ACCOUNT_PLAN_HASH: [u8; 32] = [0xaa, 0x67, 0xf5, 0xac, 0xb4, 0xf8, 0x2c, 0x23, 0x15, 0x25, 0x8e, 0x59, 0xf4, 0xbf, 0xcc, 0xe2, 0x54, 0x05, 0x96, 0x88, 0xf9, 0x2b, 0x64, 0xed, 0x97, 0x25, 0x49, 0xba, 0x3a, 0xfc, 0x82, 0xf2];
+const OPEN_BUDGET_ACCOUNT_PLAN_HASH: [u8; 32] = [0x3a, 0x4b, 0xd1, 0x3c, 0xa7, 0xf7, 0x48, 0x71, 0xc3, 0x82, 0xaf, 0xb7, 0xca, 0x88, 0xdb, 0x7e, 0x0d, 0x36, 0x73, 0xc8, 0xa9, 0x8a, 0xcb, 0xce, 0x26, 0x4b, 0x49, 0xd9, 0x60, 0x68, 0x5c, 0xa8];
 impl GeneratedCommand for OpenBudgetAccountInput {
     type Outcome = OpenBudgetAccountOutcome;
 
@@ -1300,6 +1401,148 @@ impl GeneratedCommand for OpenBudgetAccountInput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenSlotInput {
+    pub slot_id: String,
+    pub capacity: i64,
+    pub request_id: String,
+    pub organization_id: String,
+}
+
+#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OpenSlotOutcome {
+    SlotExists,
+
+    SlotOpened {
+        held: i64,
+    },
+}
+
+#[allow(dead_code)]
+impl OpenSlotOutcome {
+    #[must_use]
+    pub const fn is_slot_exists(&self) -> bool {
+        matches!(self, Self::SlotExists)
+    }
+    #[must_use]
+    pub const fn is_slot_opened(&self) -> bool {
+        matches!(self, Self::SlotOpened { .. })
+    }
+}
+
+const OPEN_SLOT_PLAN_HASH: [u8; 32] = [0x12, 0xa1, 0x98, 0x29, 0x19, 0x17, 0x68, 0x2b, 0x64, 0x66, 0x56, 0xe9, 0xf0, 0xe4, 0x69, 0x1d, 0x22, 0xdb, 0x25, 0xad, 0x11, 0xbc, 0xee, 0x64, 0xb6, 0x12, 0xd0, 0xfb, 0xd5, 0x1c, 0x7f, 0xdf];
+impl GeneratedCommand for OpenSlotInput {
+    type Outcome = OpenSlotOutcome;
+
+    fn idempotent_command(&self) -> Result<IdempotentCommand, GeneratedCommandError> {
+
+        let fields = vec![
+            wire_named_field("slot_id", wire_uuid(&self.slot_id)?),
+            wire_named_field("capacity", wire_i64(self.capacity)),
+            wire_named_field("request_id", wire_string(Clone::clone(&self.request_id))),
+            wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
+        ];
+        IdempotentCommand::new("OpenSlot", Some(CONTRACT_VERSION), wire_record(fields)).map_err(Into::into)
+    }
+
+    fn outcome_request(&self, request_id: riffdb_client_rust::RequestId) -> Result<v1::GetOutcomeRequest, GeneratedCommandError> {
+        Ok(v1::GetOutcomeRequest {
+            request_id: request_id.into_bytes().to_vec(),
+            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+            command_name: "OpenSlot".to_owned(),
+            idempotency_key: self.request_id.clone(),
+            outcome_uri: None,
+        })
+    }
+
+    fn decode_outcome(&self, response: &v1::ExecuteCommandResponse) -> Result<Self::Outcome, GeneratedCommandError> {
+        let mut fields = wire_outcome_fields(response, &OPEN_SLOT_PLAN_HASH)?;
+        match response.outcome_type.as_str() {
+            "SlotExists" => if fields.is_empty() { Ok(Self::Outcome::SlotExists) } else { Err(GeneratedCommandError::InvalidOutcomeShape) },
+            "SlotOpened" => {
+                let outcome = Self::Outcome::SlotOpened {
+                    held: decode_wire_i64(take_wire_field(&mut fields, 1)?)?,
+                };
+                if !fields.is_empty() { return Err(GeneratedCommandError::InvalidOutcomeShape); }
+                Ok(outcome)
+            },
+            _ => Err(GeneratedCommandError::InvalidOutcomeShape),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RaiseCreditLimitInput {
+    pub account_id: String,
+    pub request_id: String,
+    pub credit_limit: i64,
+    pub organization_id: String,
+}
+
+#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RaiseCreditLimitOutcome {
+    AccountMissing,
+
+    CreditLimitRaised {
+        credit_limit: i64,
+    },
+}
+
+#[allow(dead_code)]
+impl RaiseCreditLimitOutcome {
+    #[must_use]
+    pub const fn is_account_missing(&self) -> bool {
+        matches!(self, Self::AccountMissing)
+    }
+    #[must_use]
+    pub const fn is_credit_limit_raised(&self) -> bool {
+        matches!(self, Self::CreditLimitRaised { .. })
+    }
+}
+
+const RAISE_CREDIT_LIMIT_PLAN_HASH: [u8; 32] = [0x1c, 0xb9, 0xee, 0xfd, 0x91, 0xae, 0x16, 0x2c, 0x1e, 0xa7, 0x03, 0x63, 0x38, 0x5a, 0x74, 0xae, 0xd7, 0x4b, 0xd2, 0x9d, 0xf7, 0xa3, 0x92, 0xfc, 0x67, 0x47, 0x6c, 0xc6, 0xaa, 0xd6, 0x2f, 0xa3];
+impl GeneratedCommand for RaiseCreditLimitInput {
+    type Outcome = RaiseCreditLimitOutcome;
+
+    fn idempotent_command(&self) -> Result<IdempotentCommand, GeneratedCommandError> {
+
+        let fields = vec![
+            wire_named_field("account_id", wire_uuid(&self.account_id)?),
+            wire_named_field("request_id", wire_string(Clone::clone(&self.request_id))),
+            wire_named_field("credit_limit", wire_i64(self.credit_limit)),
+            wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
+        ];
+        IdempotentCommand::new("RaiseCreditLimit", Some(CONTRACT_VERSION), wire_record(fields)).map_err(Into::into)
+    }
+
+    fn outcome_request(&self, request_id: riffdb_client_rust::RequestId) -> Result<v1::GetOutcomeRequest, GeneratedCommandError> {
+        Ok(v1::GetOutcomeRequest {
+            request_id: request_id.into_bytes().to_vec(),
+            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+            command_name: "RaiseCreditLimit".to_owned(),
+            idempotency_key: self.request_id.clone(),
+            outcome_uri: None,
+        })
+    }
+
+    fn decode_outcome(&self, response: &v1::ExecuteCommandResponse) -> Result<Self::Outcome, GeneratedCommandError> {
+        let mut fields = wire_outcome_fields(response, &RAISE_CREDIT_LIMIT_PLAN_HASH)?;
+        match response.outcome_type.as_str() {
+            "AccountMissing" => if fields.is_empty() { Ok(Self::Outcome::AccountMissing) } else { Err(GeneratedCommandError::InvalidOutcomeShape) },
+            "CreditLimitRaised" => {
+                let outcome = Self::Outcome::CreditLimitRaised {
+                    credit_limit: decode_wire_i64(take_wire_field(&mut fields, 1)?)?,
+                };
+                if !fields.is_empty() { return Err(GeneratedCommandError::InvalidOutcomeShape); }
+                Ok(outcome)
+            },
+            _ => Err(GeneratedCommandError::InvalidOutcomeShape),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecordSpendInput {
     pub amount: i64,
     pub account_id: String,
@@ -1329,7 +1572,7 @@ impl RecordSpendOutcome {
     }
 }
 
-const RECORD_SPEND_PLAN_HASH: [u8; 32] = [0xb0, 0xf4, 0xaa, 0x26, 0x9a, 0x14, 0x70, 0x7a, 0xe4, 0x84, 0xf0, 0x88, 0x82, 0x6c, 0x59, 0xf7, 0x95, 0xe7, 0x37, 0xb4, 0xc2, 0x10, 0x46, 0xd8, 0x38, 0x24, 0xb0, 0x61, 0x01, 0x54, 0xb4, 0x01];
+const RECORD_SPEND_PLAN_HASH: [u8; 32] = [0x62, 0x8f, 0x95, 0x7a, 0x7b, 0xd9, 0xca, 0xcf, 0xa4, 0xce, 0xf5, 0xd2, 0xca, 0x33, 0xee, 0x1f, 0x75, 0x2a, 0xc6, 0xf7, 0x50, 0xe7, 0xf1, 0x0c, 0x41, 0xd5, 0x70, 0x64, 0x49, 0x2c, 0x8d, 0xa3];
 impl GeneratedCommand for RecordSpendInput {
     type Outcome = RecordSpendOutcome;
 
@@ -1365,6 +1608,77 @@ impl GeneratedCommand for RecordSpendInput {
                 Ok(outcome)
             },
             "AccountMissing" => if fields.is_empty() { Ok(Self::Outcome::AccountMissing) } else { Err(GeneratedCommandError::InvalidOutcomeShape) },
+            _ => Err(GeneratedCommandError::InvalidOutcomeShape),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReleaseSlotInput {
+    pub slot_id: String,
+    pub quantity: i64,
+    pub idempotency_key: String,
+    pub organization_id: String,
+}
+
+#[allow(clippy::enum_variant_names, clippy::large_enum_variant)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReleaseSlotOutcome {
+    SlotMissing,
+
+    SlotReleased {
+        held: i64,
+    },
+}
+
+#[allow(dead_code)]
+impl ReleaseSlotOutcome {
+    #[must_use]
+    pub const fn is_slot_missing(&self) -> bool {
+        matches!(self, Self::SlotMissing)
+    }
+    #[must_use]
+    pub const fn is_slot_released(&self) -> bool {
+        matches!(self, Self::SlotReleased { .. })
+    }
+}
+
+const RELEASE_SLOT_PLAN_HASH: [u8; 32] = [0x4e, 0x68, 0x29, 0x36, 0x9e, 0xa7, 0x52, 0x41, 0x30, 0x2f, 0xce, 0x7e, 0xd1, 0xa9, 0xc8, 0xf6, 0x06, 0xae, 0xde, 0xbd, 0x4c, 0xe7, 0x47, 0xe1, 0xeb, 0x08, 0x83, 0xc0, 0x74, 0xe4, 0x97, 0xab];
+impl GeneratedCommand for ReleaseSlotInput {
+    type Outcome = ReleaseSlotOutcome;
+
+    fn idempotent_command(&self) -> Result<IdempotentCommand, GeneratedCommandError> {
+
+        let fields = vec![
+            wire_named_field("slot_id", wire_uuid(&self.slot_id)?),
+            wire_named_field("quantity", wire_i64(self.quantity)),
+            wire_named_field("idempotency_key", wire_string(Clone::clone(&self.idempotency_key))),
+            wire_named_field("organization_id", wire_uuid(&self.organization_id)?),
+        ];
+        IdempotentCommand::new("ReleaseSlot", Some(CONTRACT_VERSION), wire_record(fields)).map_err(Into::into)
+    }
+
+    fn outcome_request(&self, request_id: riffdb_client_rust::RequestId) -> Result<v1::GetOutcomeRequest, GeneratedCommandError> {
+        Ok(v1::GetOutcomeRequest {
+            request_id: request_id.into_bytes().to_vec(),
+            contract_lineage: CONTRACT_LINEAGE.to_owned(),
+            command_name: "ReleaseSlot".to_owned(),
+            idempotency_key: self.idempotency_key.clone(),
+            outcome_uri: None,
+        })
+    }
+
+    fn decode_outcome(&self, response: &v1::ExecuteCommandResponse) -> Result<Self::Outcome, GeneratedCommandError> {
+        let mut fields = wire_outcome_fields(response, &RELEASE_SLOT_PLAN_HASH)?;
+        match response.outcome_type.as_str() {
+            "SlotMissing" => if fields.is_empty() { Ok(Self::Outcome::SlotMissing) } else { Err(GeneratedCommandError::InvalidOutcomeShape) },
+            "SlotReleased" => {
+                let outcome = Self::Outcome::SlotReleased {
+                    held: decode_wire_i64(take_wire_field(&mut fields, 1)?)?,
+                };
+                if !fields.is_empty() { return Err(GeneratedCommandError::InvalidOutcomeShape); }
+                Ok(outcome)
+            },
             _ => Err(GeneratedCommandError::InvalidOutcomeShape),
         }
     }
@@ -1413,7 +1727,7 @@ impl ReviseBudgetNoteOutcome {
     }
 }
 
-const REVISE_BUDGET_NOTE_PLAN_HASH: [u8; 32] = [0x1c, 0x7f, 0xb9, 0xa5, 0x8c, 0x33, 0x41, 0x68, 0x46, 0xbc, 0x42, 0x5d, 0xc1, 0x1d, 0xe8, 0xe4, 0x36, 0xa9, 0x44, 0x27, 0x84, 0x5d, 0x41, 0x2a, 0x25, 0x1e, 0x7a, 0x29, 0x1b, 0x87, 0x4e, 0x1b];
+const REVISE_BUDGET_NOTE_PLAN_HASH: [u8; 32] = [0xce, 0x76, 0x4d, 0x20, 0xeb, 0xb9, 0x36, 0xb1, 0xfa, 0x86, 0xc1, 0xcc, 0x3c, 0xcb, 0x57, 0xee, 0xcf, 0xd5, 0xb1, 0x47, 0x55, 0xde, 0xa8, 0x3d, 0xc1, 0x21, 0x87, 0x8c, 0x8d, 0x28, 0x3c, 0xb0];
 impl GeneratedCommand for ReviseBudgetNoteInput {
     type Outcome = ReviseBudgetNoteOutcome;
 
@@ -1495,7 +1809,7 @@ impl WriteWideNoteOutcome {
     }
 }
 
-const WRITE_WIDE_NOTE_PLAN_HASH: [u8; 32] = [0x33, 0x57, 0x45, 0x72, 0xe7, 0x8e, 0xbc, 0x1c, 0x12, 0x2a, 0xcc, 0x50, 0x2e, 0x80, 0x4d, 0xc8, 0x82, 0xff, 0xc0, 0x54, 0x1e, 0x25, 0xf3, 0x12, 0x16, 0xbb, 0x56, 0xfa, 0xa8, 0xa3, 0x08, 0x94];
+const WRITE_WIDE_NOTE_PLAN_HASH: [u8; 32] = [0x5a, 0x56, 0xb6, 0xbc, 0x77, 0x5a, 0x9a, 0xd7, 0xfa, 0x1d, 0x1e, 0x6e, 0xf9, 0xb2, 0xe3, 0x8f, 0xcc, 0xbb, 0xfe, 0x14, 0x58, 0x15, 0xc1, 0x08, 0xa3, 0x11, 0xdf, 0xc4, 0xe9, 0x20, 0xe3, 0xa3];
 impl GeneratedCommand for WriteWideNoteInput {
     type Outcome = WriteWideNoteOutcome;
 
@@ -1856,6 +2170,47 @@ impl DriverConformanceClient {
         self.client.execute_generated_command_batch_with_progress(inputs, options, self.command_attempts, &self.metadata, progress).await
     }
 
+    pub async fn hold_slot(&mut self, mut input: HoldSlotInput) -> Result<TypedCommandResult<HoldSlotOutcome>, ApplicationClientError> {
+        if input.idempotency_key.is_empty() {
+            let request_id = riffdb_client_rust::generate_request_id().map_err(|_| ApplicationClientError::InvalidInput)?;
+            input.idempotency_key = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+        }
+        let result: TypedCommandResult<HoldSlotOutcome> = self.client.execute_generated_command(&input, self.command_attempts, &self.metadata).await?;
+        if self.track_causal_writes
+            && let Some(commit_sequence) = result.commit_sequence
+            && commit_sequence > 0
+            && self.read_after_commit.is_none_or(|current| commit_sequence > current)
+        {
+            self.read_after_commit = Some(commit_sequence);
+        }
+        Ok(result)
+    }
+
+    pub async fn hold_slot_batch(&self, mut inputs: Vec<HoldSlotInput>, options: GeneratedBatchOptions) -> Result<GeneratedBatchResult<HoldSlotOutcome>, GeneratedBatchError> {
+        for input in &mut inputs {
+            if input.idempotency_key.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.idempotency_key = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch(inputs, options, self.command_attempts, &self.metadata).await
+    }
+
+    pub async fn hold_slot_batch_with_progress<F>(&self, mut inputs: Vec<HoldSlotInput>, options: GeneratedBatchOptions, progress: F) -> Result<GeneratedBatchResult<HoldSlotOutcome>, GeneratedBatchError>
+    where
+        F: FnMut(GeneratedBatchProgress),
+    {
+        for input in &mut inputs {
+            if input.idempotency_key.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.idempotency_key = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch_with_progress(inputs, options, self.command_attempts, &self.metadata, progress).await
+    }
+
     pub async fn issue_token(&mut self, input: IssueTokenInput) -> Result<TypedCommandResult<IssueTokenOutcome>, ApplicationClientError> {
         let result: TypedCommandResult<IssueTokenOutcome> = self.client.execute_generated_command(&input, self.command_attempts, &self.metadata).await?;
         if self.track_causal_writes
@@ -1920,6 +2275,88 @@ impl DriverConformanceClient {
         self.client.execute_generated_command_batch_with_progress(inputs, options, self.command_attempts, &self.metadata, progress).await
     }
 
+    pub async fn open_slot(&mut self, mut input: OpenSlotInput) -> Result<TypedCommandResult<OpenSlotOutcome>, ApplicationClientError> {
+        if input.request_id.is_empty() {
+            let request_id = riffdb_client_rust::generate_request_id().map_err(|_| ApplicationClientError::InvalidInput)?;
+            input.request_id = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+        }
+        let result: TypedCommandResult<OpenSlotOutcome> = self.client.execute_generated_command(&input, self.command_attempts, &self.metadata).await?;
+        if self.track_causal_writes
+            && let Some(commit_sequence) = result.commit_sequence
+            && commit_sequence > 0
+            && self.read_after_commit.is_none_or(|current| commit_sequence > current)
+        {
+            self.read_after_commit = Some(commit_sequence);
+        }
+        Ok(result)
+    }
+
+    pub async fn open_slot_batch(&self, mut inputs: Vec<OpenSlotInput>, options: GeneratedBatchOptions) -> Result<GeneratedBatchResult<OpenSlotOutcome>, GeneratedBatchError> {
+        for input in &mut inputs {
+            if input.request_id.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.request_id = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch(inputs, options, self.command_attempts, &self.metadata).await
+    }
+
+    pub async fn open_slot_batch_with_progress<F>(&self, mut inputs: Vec<OpenSlotInput>, options: GeneratedBatchOptions, progress: F) -> Result<GeneratedBatchResult<OpenSlotOutcome>, GeneratedBatchError>
+    where
+        F: FnMut(GeneratedBatchProgress),
+    {
+        for input in &mut inputs {
+            if input.request_id.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.request_id = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch_with_progress(inputs, options, self.command_attempts, &self.metadata, progress).await
+    }
+
+    pub async fn raise_credit_limit(&mut self, mut input: RaiseCreditLimitInput) -> Result<TypedCommandResult<RaiseCreditLimitOutcome>, ApplicationClientError> {
+        if input.request_id.is_empty() {
+            let request_id = riffdb_client_rust::generate_request_id().map_err(|_| ApplicationClientError::InvalidInput)?;
+            input.request_id = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+        }
+        let result: TypedCommandResult<RaiseCreditLimitOutcome> = self.client.execute_generated_command(&input, self.command_attempts, &self.metadata).await?;
+        if self.track_causal_writes
+            && let Some(commit_sequence) = result.commit_sequence
+            && commit_sequence > 0
+            && self.read_after_commit.is_none_or(|current| commit_sequence > current)
+        {
+            self.read_after_commit = Some(commit_sequence);
+        }
+        Ok(result)
+    }
+
+    pub async fn raise_credit_limit_batch(&self, mut inputs: Vec<RaiseCreditLimitInput>, options: GeneratedBatchOptions) -> Result<GeneratedBatchResult<RaiseCreditLimitOutcome>, GeneratedBatchError> {
+        for input in &mut inputs {
+            if input.request_id.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.request_id = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch(inputs, options, self.command_attempts, &self.metadata).await
+    }
+
+    pub async fn raise_credit_limit_batch_with_progress<F>(&self, mut inputs: Vec<RaiseCreditLimitInput>, options: GeneratedBatchOptions, progress: F) -> Result<GeneratedBatchResult<RaiseCreditLimitOutcome>, GeneratedBatchError>
+    where
+        F: FnMut(GeneratedBatchProgress),
+    {
+        for input in &mut inputs {
+            if input.request_id.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.request_id = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch_with_progress(inputs, options, self.command_attempts, &self.metadata, progress).await
+    }
+
     pub async fn record_spend(&mut self, mut input: RecordSpendInput) -> Result<TypedCommandResult<RecordSpendOutcome>, ApplicationClientError> {
         if input.request_id.is_empty() {
             let request_id = riffdb_client_rust::generate_request_id().map_err(|_| ApplicationClientError::InvalidInput)?;
@@ -1956,6 +2393,47 @@ impl DriverConformanceClient {
                 && let Ok(request_id) = riffdb_client_rust::generate_request_id()
             {
                 input.request_id = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch_with_progress(inputs, options, self.command_attempts, &self.metadata, progress).await
+    }
+
+    pub async fn release_slot(&mut self, mut input: ReleaseSlotInput) -> Result<TypedCommandResult<ReleaseSlotOutcome>, ApplicationClientError> {
+        if input.idempotency_key.is_empty() {
+            let request_id = riffdb_client_rust::generate_request_id().map_err(|_| ApplicationClientError::InvalidInput)?;
+            input.idempotency_key = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+        }
+        let result: TypedCommandResult<ReleaseSlotOutcome> = self.client.execute_generated_command(&input, self.command_attempts, &self.metadata).await?;
+        if self.track_causal_writes
+            && let Some(commit_sequence) = result.commit_sequence
+            && commit_sequence > 0
+            && self.read_after_commit.is_none_or(|current| commit_sequence > current)
+        {
+            self.read_after_commit = Some(commit_sequence);
+        }
+        Ok(result)
+    }
+
+    pub async fn release_slot_batch(&self, mut inputs: Vec<ReleaseSlotInput>, options: GeneratedBatchOptions) -> Result<GeneratedBatchResult<ReleaseSlotOutcome>, GeneratedBatchError> {
+        for input in &mut inputs {
+            if input.idempotency_key.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.idempotency_key = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
+            }
+        }
+        self.client.execute_generated_command_batch(inputs, options, self.command_attempts, &self.metadata).await
+    }
+
+    pub async fn release_slot_batch_with_progress<F>(&self, mut inputs: Vec<ReleaseSlotInput>, options: GeneratedBatchOptions, progress: F) -> Result<GeneratedBatchResult<ReleaseSlotOutcome>, GeneratedBatchError>
+    where
+        F: FnMut(GeneratedBatchProgress),
+    {
+        for input in &mut inputs {
+            if input.idempotency_key.is_empty()
+                && let Ok(request_id) = riffdb_client_rust::generate_request_id()
+            {
+                input.idempotency_key = ApplicationUuid::from_bytes(request_id.into_bytes()).into_string();
             }
         }
         self.client.execute_generated_command_batch_with_progress(inputs, options, self.command_attempts, &self.metadata, progress).await
@@ -2149,4 +2627,64 @@ fn decode_wire_money(value: v1::Value, expected_currency: &str) -> Result<MoneyV
     let amount = value.amount.ok_or(GeneratedCommandError::InvalidOutcomeShape)?;
     if value.currency != expected_currency || amount.scale != 2 || amount.precision != Some(38) { return Err(GeneratedCommandError::InvalidOutcomeShape); }
     Ok(MoneyValue { currency: value.currency, amount: DecimalValue { coefficient_twos_complement: amount.coefficient_twos_complement, scale: amount.scale, precision: amount.precision } })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BookSlotInput {
+    pub amount: i64,
+    pub saga_id: String,
+    pub slot_id: String,
+    pub quantity: i64,
+    pub account_id: String,
+    pub idempotency_key: String,
+    pub organization_id: String,
+}
+
+pub const BOOK_SLOT_SAGA_PLAN_HASH: [u8; 32] = [0x7a, 0xcf, 0x61, 0x31, 0x3c, 0x79, 0xed, 0x36, 0xdd, 0x1e, 0xea, 0x3d, 0x95, 0xcc, 0x64, 0x91, 0x5d, 0xd0, 0xe4, 0x7a, 0x4b, 0xdb, 0xbc, 0xa8, 0x47, 0xb4, 0xd4, 0x79, 0x1a, 0xc8, 0xc1, 0x14];
+
+fn encode_book_slot_saga_input(input: &BookSlotInput) -> Result<v1::Value, GeneratedCommandError> {
+    Ok(wire_record(vec![
+        wire_named_field("amount", wire_i64(input.amount)),
+        wire_named_field("saga_id", wire_uuid(&input.saga_id)?),
+        wire_named_field("slot_id", wire_uuid(&input.slot_id)?),
+        wire_named_field("quantity", wire_i64(input.quantity)),
+        wire_named_field("account_id", wire_uuid(&input.account_id)?),
+        wire_named_field("idempotency_key", wire_string(Clone::clone(&input.idempotency_key))),
+        wire_named_field("organization_id", wire_uuid(&input.organization_id)?),
+    ]))
+}
+
+#[allow(dead_code)]
+impl DriverConformanceClient {
+    /// Starts or replays one `BookSlot` saga under its saga identity; `wait` is at most 30 s.
+    pub async fn start_book_slot(&mut self, input: &BookSlotInput, wait: Option<std::time::Duration>) -> Result<riffdb_client_rust::ClientStartSagaResult, ApplicationClientError> {
+        if input.idempotency_key.is_empty() {
+            return Err(ApplicationClientError::InvalidInput);
+        }
+        let record = encode_book_slot_saga_input(input).map_err(|_| ApplicationClientError::InvalidInput)?;
+        let ApplicationValue::Record(fields) = riffdb_client_rust::raise_value(record).map_err(|_| ApplicationClientError::InvalidInput)? else {
+            return Err(ApplicationClientError::InvalidInput);
+        };
+        self.client.start_saga("BookSlot", None, fields, wait, self.command_attempts, &self.metadata).await
+    }
+
+    /// Reads one `BookSlot` saga; `None` means no visible instance has this identity.
+    pub async fn get_book_slot(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
+        self.client.get_saga(Some("BookSlot"), saga_id, self.command_attempts, &self.metadata).await
+    }
+
+    /// Awaits one `BookSlot` saga for at most `wait` (at most 30 s).
+    pub async fn await_book_slot(&mut self, saga_id: &str, wait: std::time::Duration) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
+        self.client.await_saga(Some("BookSlot"), saga_id, wait, self.command_attempts, &self.metadata).await
+    }
+
+    /// Requests cancellation and compensation of one `BookSlot` saga; repeating it under the same identity is its recovery.
+    pub async fn cancel_book_slot(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
+        self.client.cancel_saga(Some("BookSlot"), saga_id, self.command_attempts, &self.metadata).await
+    }
+
+    /// Resumes one blocked `BookSlot` saga under the caller's authority.
+    pub async fn resume_book_slot(&mut self, saga_id: &str) -> Result<Option<riffdb_client_rust::ClientSagaInstanceView>, ApplicationClientError> {
+        self.client.resume_saga(Some("BookSlot"), saga_id, self.command_attempts, &self.metadata).await
+    }
 }
