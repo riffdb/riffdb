@@ -42363,7 +42363,7 @@ work_packages:
       check-container-startup).
 - id: WP-1002
   name: Generated saga facades compile and match the saga client runtime in four languages
-  status: planned
+  status: done
   tier: surface
   depends_on: []
   objective: After acceptance of ADR-0409, rewrite the Rust, Go, TypeScript and Python saga
@@ -42417,3 +42417,45 @@ work_packages:
     interface_safety: No generated saga facade can send an idempotency key to cancel, an unbounded wait, or a hint the Rust client does not send, or surface a status or outcome ADR-0334 does not define.
     scale: Each operation is one bounded request for one saga identity; the view is bounded by ADR-0334's step and ledger caps.
   human_review_triggers: *id001
+  closure:
+    status: complete
+    completed_at: '2026-11-29'
+    requirements_satisfied: [DRV-001, GEN-004, GEN-005]
+    evidence: >-
+      RED: with the BookSlot saga added to the conformance application and the old templates,
+      cargo check of the riffdb-testkit-server example driver_conformance_remote_client failed
+      with 13 errors in the generated Rust saga facade (4 E0061, 5 E0308, 4 E0277), and
+      ./scripts/check-sdk-runtimes exited 101 at that step after its TypeScript (runtime check,
+      unit suite, tsc --strict on the generated client), Go and Rust client steps passed. GREEN:
+      the example compiles; check-sdk-runtimes passes in full, including tsc --strict on the
+      generated TypeScript client with the local clients/typescript/runtime tsc, go build of the
+      Go runner, mypy --strict on the generated Python client and the new saga corpus cells; and
+      ./scripts/driver-conformance --all-languages --remote passes against a real daemon. Its
+      Rust cell (tests/driver_conformance_remote_client.rs) starts BookSlot, replays the start,
+      awaits it to completed, reads it, gets the absent view for an unknown identity and has
+      a 30 001 ms wait refused before sending; in the revoked pass a renewal capability moves
+      two parked sagas to blocked_authority, cancels one to compensated (one compensate ledger
+      entry), repeats the cancel with the same revision, and resumes the other to completed.
+      Service tests a_named_saga_operation_command_form_is_refused_as_invalid_input and
+      await_millis_is_saga_input_and_never_a_wait pass with the 14 other saga worker tests.
+      The shared saga corpus (fixtures/driver/conformance-app/saga-corpus-v1.json) gives
+      identical classes in the Rust client, Go runtime, Python runtime and generated TypeScript
+      facade. ./scripts/check-generated passes (33 generators). ./scripts/acceptance (WP-1002 range) ran fmt, clippy, nextest over the touched and dependent crates (6187 tests, all passed), check-generated, check-sdk-runtimes and its self-test, handbook check, check-shipped-binary-features, downstream-adapter-check, file-size, panic-allowance and production-print guards, 22 of 23 steps passing; check-named-artifacts fails on adr/0384 naming scripts/build-previous-binaries, which this package does not touch. A first --wp run failed two generator tests that asserted the old saga shape (fixed in 6f3ee7cca); check-allowed-paths --wp reads allowed_paths at the merge-base and flags crates/riffdb-query-module/tests/tokenized_text_module.rs until the widening commit e6f03a400 lands first. check-adr-obligations passes (337 of 337 proven).
+    decisions_taken:
+    - The cancel-to-compensated and blocked_authority cells run in the revoked pass. A saga
+      parked blocked_retryable keeps its pending forward step, and cancel drops a pending step
+      only on a blocked_authority saga, so cancel of a saga whose charge the invariant keeps
+      rejecting never compensates; after revocation both parked sagas reach blocked_authority
+      deterministically.
+    - scripts/driver-conformance (outside allowed_paths, minor widening) binds a renewal
+      credential for the application role before revocation and checks the Rust saga cells;
+      scripts/generate-unary-delete-preimage-capability (minor widening) lists the three new
+      conformance commands, and its receipt fixture is regenerated.
+    - The GEN-005 saga entries are a saga drift corpus inside the conformance application, not
+      rows of fixtures/driver/corpus-v2.json. That corpus is generated from the operation
+      registry, and saga operations are ExecuteCommand calls with no registry row; each
+      binding's cell decodes the shared cases with its real saga decoder and wait check.
+    - Go start now sends __saga_op start, so the Rust client classifies every saga operation
+      as never offered to command-outcome recovery; RiffDbClient::start_saga sends the named
+      form with __saga_op instead of __saga_start__<Name>.
+    - The MCP saga tool schema is unchanged (ADR-0409 decision 8).
