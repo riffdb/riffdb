@@ -38411,7 +38411,18 @@ work_packages:
       the TypeScript self-test failed on the "#123#" element; all GREEN now.
       complete_check_memory_does_not_grow_with_history_length was RED at 23,636 KiB peak RSS
       for 50,000 appends to one key against 65,924 KiB for 200,000, and is GREEN at 12,968
-      KiB against 13,992 KiB (debug); release, 250,000 against 1,000,000 appends: 12,148 KiB against 13,428 KiB.
+      KiB against 13,992 KiB (debug); release, 250,000 against 1,000,000 appends: 12,148 KiB
+      against 13,428 KiB. A second review round found three more gaps, each now a planted
+      case in review.rs and RED at 4b5e71479 (both modes passed every one): an unknown write
+      read at snapshot 3, at or below the frontier, then missed by a primary read on the new
+      primary; RDB-COMMAND-0102 in a fault-free window, RDB-PROJECTION-0103 on a causal read in
+      a fault-free window, and RDB-INTERNAL-0001 inside a restart window; and a history that
+      declares the profile A database as profile B to excuse a lost write. All GREEN: the
+      first fails StaleRead in both modes, the errors UnexpectedError, and the lie
+      ProfileMismatch plus LostAcknowledgedWrite. A freshness refusal on a follower causal read
+      inside the restart window is accepted. The memory test adds a read-heavy shape, 256
+      appends then reads of the whole window: debug 2,000 against 8,000 reads, 8,544 KiB
+      against 8,956 KiB, with appends 13,140 KiB against 13,268 KiB; release 11,816 KiB against 12,696 KiB for 250,000 against 1,000,000 appends, and 7,884 KiB against 9,108 KiB for 8,000 against 32,000 reads.
       every_language_recorder_writes_the_shared_format_on_the_shared_clock runs the go, node
       and python3 self-tests and fails closed if a toolchain is absent. ./scripts/acceptance
       --wp WP-972: all steps pass except the known handbook failure (tsc missing) and the
@@ -38430,23 +38441,40 @@ work_packages:
         precedes any request byte (Rust ClientError::Tls and IdentifierGeneration).
         ClientError::ConnectionFailure stays unknown, because the client also reports an
         unclassified transport status after submission that way (session.rs).
-      - Decision 16's "expected in which scenarios" is read as a fixed set of refusals the
-        workload provokes on purpose (classify::expected_without_fault); any other error
-        outside an observed fault window plus 60 s is UnexpectedError.
+      - The error table names the scenario each code is expected in (classify::expectation),
+        and an error anywhere else is UnexpectedError. Expected nowhere, fault windows
+        included, are InternalDefect, ProtocolInvalid, CommandExecutionFailed, every other
+        ContactOperator code, and InvalidRequest, QueryInvalid, ResponseTooLarge and
+        ProjectedSourceRequired, which the workload never provokes. PrimaryFenced also
+        recovers by ContactOperator, but the coordinator scoped it to after a fence, so it is
+        the one ContactOperator code expected, on writes and probes after a fence. FollowerMode
+        is expected on writes and probes to a node other than the current primary (the node of
+        the latest acknowledged write or accepted probe); FreshnessUnsatisfied on causal or
+        bounded reads at a non-primary node during a fault window plus 60 s; InputInvalid and
+        IdempotencyKeyReuse on writes; HistoryPruned and SnapshotRetired on reads after a
+        prune; ContractMismatch, CursorInvalid, QueryUnavailable and ModuleUnavailable once a
+        migration is prepared; HistoryIncarnationMismatch after a restore or promotion; the
+        transient codes, OutcomeUnknown, authorization refusals and client.not_submitted during
+        a fault window plus 60 s. Fault records carry no node, so a fault window stands in for
+        a follower fault or lag window.
       - '"Shared by the four languages" is read as one checker-side histogram over every
         language''s recorded intervals: log-linear, 128 sub-buckets per octave, 1 us to 120 s,
         exact maximum, and an out-of-range sample is a violation. Every attempt is sampled,
         whatever its result.'
-      - Each history declares every database's profile (a profile record). A loss is
-        accepted only when a profile B fence is matched by its promotion receipt, keyed by
+      - The checker takes each database's profile from Config::profiles, the frozen run
+        manifest's binding (ADR-0385 decision 19); a history's profile record is only a
+        cross-check, and a disagreeing or unbound declaration is ProfileMismatch. A database
+        with operations and no binding is malformed. A loss is accepted only when a profile B fence is matched by its promotion receipt, keyed by
         database and fenced incarnation; a fence without a promotion, a fence or promotion
         outside profile B, and a profile A receipt with non-zero RPO are violations. An
         unknown write read and then absent is excused only if every read that saw it ran
         above the follower frontier, before the fence.
       - Each accepted promotion starts a lineage. Real-time and snapshot order are checked
-        within a lineage, and surviving writes carry into the next. The continuous mode
-        forgets only each key's positions after its last acknowledged write at or below the
-        frontier.
+        within a lineage. Surviving writes carry into the next, and so does the longest
+        length any read observed at a snapshot at or below the ending fence's follower
+        frontier. The continuous mode forgets only each key's positions after its last
+        acknowledged write or longest read at or below the frontier, and floors the new
+        lineage's primary reads with what survives.
       - An idempotency key's canonical input is the one whose attempt committed, else the
         first submitted. A replay flag must agree with the attempts before it (OUT-001).
       - In the real run, the final logs come from paged named queries read after the
@@ -38464,13 +38492,17 @@ work_packages:
         response.
       - The Go recorder reads the clock through //go:linkname to runtime.nanotime, which the
         Go toolchain allows today but could restrict.
-      - Sort budgets use an estimate of each fact's heap size, not an allocator measure; the
-        memory test guards the bound empirically. Metadata (faults, checkpoints, fences,
+      - Sort budgets estimate each fact's heap size, counting every allocation rounded to a
+        16-byte granule plus a 16-byte header, not an allocator measure; the memory test
+        guards the bound empirically for appends and full-window reads. Metadata (faults, checkpoints, fences,
         promotions) is capped at 100,000 each and held in memory.
       - The expected-error set and the not-submitted mapping are the oracle's reading of
         decision 16 and SPEC 7.6; WP-973's Go, TypeScript, and Python workers must map their
         own pre-submission failures the same way.
-      - No CLI wraps the checker; WP-974's campaign validator calls the library.
+      - No CLI wraps the checker; WP-974's campaign validator calls the library and must
+        pass the frozen run manifest's database-to-profile binding in Config::profiles.
+      - The current primary is inferred from acknowledged writes and accepted probes, so a
+        FollowerMode refusal before a database's first acknowledged write is unexpected.
 - id: WP-973
   name: Campaign workload, saga example application, and TicketDesk additions
   tier: guarantee
