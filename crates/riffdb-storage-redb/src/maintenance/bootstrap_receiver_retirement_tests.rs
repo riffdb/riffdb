@@ -78,6 +78,51 @@ fn receiver_retirement_preserves_live_bytes_and_exclusion_through_exact_retry() 
         .unwrap();
 }
 
+/// ADR-0403 decision 1: a receiver bootstrapped before its source stepped
+/// its epoch applies the step, and its attached scratch then retires. The
+/// step continues the bootstrap fence's lineage (same database, incarnation
+/// and catalog at a later epoch), so it is the same history the fence
+/// attached. Before the fix retirement required the fence's exact lineage,
+/// refused the stepped follower as corrupt, and the follower's runtime
+/// stopped with its database offline (the WP-983 leadership-blip run).
+// req: CPC-027
+#[test]
+fn receiver_retirement_after_an_applied_epoch_step_retires_the_scratch() {
+    use crate::store::changelog_source_control::epoch_step::canonical_receipt;
+    let scope = crate::test_path::ScopedDirectory::new("receiver-retirement-step");
+    let (repository, manifest) = fixture(&scope);
+    let mut applier = physical_applier(&scope.join("live.redb"));
+    let before = applier.durable_history().unwrap();
+    assert_eq!(before.tail(), manifest.fence().history().tail());
+    let lineage = before.lineage();
+    let to = lineage.leadership_epoch().checked_next().unwrap();
+    let step =
+        StoredEpochStepAdministrationV1::at_anchor(lineage, before.tail(), to, [0x5a; 32]).unwrap();
+    let frame = ChangelogFrameV3::new(
+        ChangelogFrameBindingV3::new(
+            lineage.database_id(),
+            lineage.history_incarnation(),
+            to.get(),
+            lineage.catalog_digest(),
+            before.tail().history_hash(),
+        )
+        .unwrap(),
+        vec![canonical_receipt(&step).unwrap()],
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    applier.apply_frame(&frame).unwrap();
+    let stepped = applier.durable_history().unwrap();
+    assert_eq!(stepped.lineage().leadership_epoch(), to);
+    assert!(lineage.continues_into(stepped.lineage()));
+    applier.retire_bootstrap_scratch(&repository).unwrap();
+    assert!(!scope.join("receiver/candidate").exists());
+    assert!(!scope.join("receiver/transfer").exists());
+    assert_eq!(applier.durable_history().unwrap(), stepped);
+    applier.close().unwrap();
+}
+
 #[test]
 fn receiver_retirement_preflights_both_inventories_and_locks_before_unlink() {
     for location in ["candidate", "transfer"] {

@@ -30,7 +30,12 @@ impl RedbBootstrapReceiverRepository {
         let transfer = self.inner.directory.child_directory(OsStr::new(TRANSFER))?;
         if let Some(manifest) = manifest {
             let fence = manifest.fence().history();
-            if history.lineage() != fence.lineage()
+            // The live history is the fence's or continues it: the same
+            // database, incarnation and catalog, at the fence's epoch or one
+            // it applied a step to (ADR-0403 decision 1). A follower
+            // bootstrapped before its source stepped attaches on the stepped
+            // chain.
+            if !fence.lineage().continues_into(history.lineage())
                 || history.tail().sequence() < fence.tail().sequence()
                 || (history.tail().sequence() == fence.tail().sequence()
                     && history.tail() != fence.tail())
