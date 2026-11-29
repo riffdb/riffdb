@@ -37519,6 +37519,203 @@ work_packages:
     - CTX-005
     - CTX-007
 - id: WP-958
+  closure:
+    status: complete
+    completed_at: '2026-11-29'
+    requirements_satisfied: [CQA-004, CQA-005, CQA-006, CQA-007, CQA-008]
+    requirements_partial:
+    - id: CQA-003
+      proven: >-
+        On the primary, over real daemons with a scripted protocol-2 follower
+        (quorum_proposal::a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_refused_attempts):
+        nothing is served under the successor while an attempt is proposed, withdrawn at its
+        deadline or refused, and the successor is served only after the follower reported the
+        attempt prepared at P and the primary recorded Activating and sent the held notice.
+      open: >-
+        Followers: a real follower's prepare, its prepared and refused reports, and its commit
+        of C from its marker on the held notice, so that no follower answers under the successor
+        early (WP-959).
+      owner: WP-959
+    - id: CQA-009
+      proven: >-
+        Measured locally and enforced in code. The ignored matrix test
+        write_park::measure_cutover_write_park_and_swap drives a real primary and follower
+        through 16 local-acknowledgement cutovers under a continuous Group-durability writer;
+        scripts/check-cutover-write-park-evidence --measure records the result in
+        release/evidence/wp-958/cutover-write-park.json (AMD Ryzen 9 7950X, 32 logical CPUs,
+        125 GiB, consumer NVMe, test profile). Measured: parked writes p50 700 ms, p99 and max
+        752 ms, none failed; swap (hold to release) p50 579 ms, max 627 ms; readiness lag at
+        most 126 sequences and 449,321 bytes. Bounds by the recorded rule (largest measured
+        value times 2, rounded up, never below 32 sequences or 8 MiB; the swap budget adds the
+        250 ms held-notice budget): READINESS_LAG_BOUND_SEQUENCES 256,
+        READINESS_LAG_BOUND_BYTES 8 MiB (the floor, new byte bound), PROPOSAL_SWAP_BUDGET
+        1,550 ms, proposal deadline 1,450 ms. The default --check, run by ci-all and
+        path-triggered from governance/tiers.yaml, re-derives the bounds from the committed
+        runs and refuses compiled constants that differ.
+      open: >-
+        The requirement asks for the values measured on both bench profiles and recorded with
+        their evidence in ADR-0380. The bench N1 and E2 profiles are listed as pending in the
+        evidence file, and ADR-0380 does not yet carry the values: recording them is an edit to
+        accepted guarantee text that needs human acceptance (the proposed amendment text is in
+        the WP-958 report). When the bench profiles are added, the rule re-derives the bounds
+        across all profiles and the check forces the constants to follow.
+      owner: the ADR-0380 bench work
+    - id: MIG-022
+      proven: >-
+        Every live online cutover on a primary runs through Proposed and Activating with the
+        writers held, P rechecked before Activating, and a stage-preserving withdrawal and
+        retry; restarts in either phase resolve.
+      open: >-
+        Activation at a real follower quorum end to end (WP-959).
+      owner: WP-959
+    - id: MIG-023
+      proven: >-
+        The primary gates a proposal on follower stage-readiness reports against its published
+        head and epoch, withdraws on a prepare refusal, and sends the held notice (response
+        item 8, protocol revision 2) on every open stream once Activating is durable.
+      open: >-
+        Followers reporting readiness, preparing and acting on the held notice (WP-959); how a
+        follower receives an offline cutover (WP-955).
+      owner: WP-959, WP-955
+    - id: MIG-024
+      proven: >-
+        Status, the CLI JSON and the CLI progress line report PROPOSED and ACTIVATING, the
+        ready, prepared and required follower counts, the attempts and the last withdrawal.
+      open: >-
+        Nothing further for the proposal surface; the requirement's other clauses belong to
+        their own packages.
+      owner: none for WP-958
+    - id: REP-003
+      proven: >-
+        StreamChangelog revision 2 carries the follower's stage-ready, prepared and refused
+        reports and the cutover_held notice.
+      open: >-
+        A follower producing those reports (WP-959); revision refusal at the handshake (WP-960).
+      owner: WP-959, WP-960
+    - id: REP-004
+      proven: >-
+        Readiness is a sequence lag bound, never wall-clock time.
+      open: >-
+        The bench-profile measurement of the bound (CQA-009); the workstation value is 256
+        sequences and 8 MiB.
+      owner: the ADR-0380 bench work
+    - id: REP-005
+      proven: >-
+        A promoted primary restarted in Proposed withdraws and completes, and one restarted in
+        Activating resolves before its store opens; an Activating receipt beside an unretired
+        promotion refuses start-up.
+      open: >-
+        Promotion from a prepared marker and held-cutover loss acceptance (WP-959).
+      owner: WP-959
+    - id: REP-006
+      proven: >-
+        Under quorum acknowledgement the primary activates only once min(K + 1, |S|) counting
+        followers prepared the attempt.
+      open: >-
+        Control-plane counting sets (WP-983) and real follower prepare (WP-959).
+      owner: WP-983, WP-959
+    - id: REP-010
+      proven: >-
+        The protocol revision 2 messages and their frozen descriptors and vectors.
+      open: >-
+        Refusing another revision at the handshake on both sides (WP-960).
+      owner: WP-960
+    evidence: >-
+      Commits a41c28dd9 to 92a8dbe7f. The write-ahead stream audit (bbc97cca6): while a
+      proposal is open, stream-open and stream-terminal audits are diverted into the proposal
+      sidecar and synced before the stream is answered, and they commit after the withdrawal
+      or after C, once each by identity. RED with the port not installed: the extended
+      scripted-follower test failed with "ActivatingDurable never reached ... phase
+      CatchingUp, attempts 6", and the two crash tests (killed in Proposed, killed in
+      Activating) failed with "no stream open was written ahead" and "the follower never
+      reached P", because each audited open committed after P and ended the attempt.
+      GREEN for all three. Before the held-stream delivery wait, the test failed with "no held
+      notice on the open stream: phase Complete". Status (2686b8179, fixtures 47681c0a5):
+      PROPOSED = 9, ACTIVATING = 10, fields 18 to 22. RED: a Proposed receipt reported
+      online_phase 5 (CuttingOver). GREEN: PROPOSED with (ready, prepared, required) =
+      (1, 0, 1), attempts 3 and PREPARE_REFUSED, then ACTIVATING with (1, 1). Restart fixes
+      (a4b80996a): a promoted primary killed while Proposed stalled in phase 9 (RED) and now
+      withdraws with RESTART, proposes again and completes; a primary killed between its
+      withdrawal and the intents commit left them in the sidecar (RED: "start-up never
+      committed the withdrawn attempt's intents") and start-up now commits them. The
+      online_migration_cutover_matrix target passes 45/45, and the riffdb-server lib passes
+      815. Acknowledgement freeze (bf4c9838d): a registered follower's stream open passed the
+      freeze check and committed its hold-row acknowledgement after a paced rest, so one
+      admitted just before a proposal froze the hold rows committed after P and ended the
+      attempt. That was the Activating crash-test flake ("the follower passed P ... tail
+      sequence 49, P sequence 48" in a full-target run). RED:
+      quorum_proposal::an_acknowledgement_admitted_before_the_freeze_commits_before_p failed
+      with tail sequence 52 against P 51. GREEN after admission and the freeze became mutually
+      exclusive and the freeze drains admitted acknowledgements before P is read; the full
+      online_migration_cutover_matrix target then passed 46/46 ten times in a row under
+      --test-threads 4. Write-park measurement and bounds: d86140f48 (evidence fixture) and
+      92a8dbe7f; the matrix target passes 46 with the measurement ignored. Fixture approvals under delegated coordinator authority: the raw-recipe digest
+      renewal for store.rs in source_usage_architecture_tests.rs (no table recipe changed),
+      and fixtures commit 27dc31a8e, subject to check-generated staying current.
+    decisions_taken:
+      - A withdrawal superseded by a membership change is recorded with reason MembershipChange
+        (CutoverWithdrawalCause::Superseded).
+      - An audited read counts as a Write for the gate, and so does ExecuteCommand, so both park
+        while a proposal is open.
+      - The store lease is the coordinator's writer lock for the Activating write.
+      - A fence that lands after the tail check is refused, and the client retries.
+      - CutoverHeld ends the stream. After the notice the source ships no frame, and the stream
+        closes until WP-959 gives the follower something to do with it.
+      - The write-ahead audit freeze applies on every proposing primary, not only quorum-ack ones
+        (a superset of CutoverQuorum::frozen()). It starts after the gate's in-flight drain, so a
+        consumer pull released by CutoverDrain commits its terminal audit before P.
+      - A sidecar refusal (a full log, 4,096 intents or 4 MiB) is
+        AuditFailureCause::ProposalRefused. It is retryable and does not count toward the
+        readiness trip.
+      - The swap waits at most 250 ms (HELD_NOTICE_DELIVERY_BUDGET) for open streams to deliver
+        the held notice before the transport closes.
+      - Status counts come from the serving generation's CutoverQuorum, published to the
+        MaintenanceController, against the source's published head. Attempts and the last
+        withdrawal come from the receipt.
+      - A follower acknowledgement is admitted only while no proposal freeze is open, and a
+        freeze waits for the acknowledgements admitted before it to commit before P is read,
+        inside the drain budget (CutoverQuorum::admit_acknowledgement, drain_acknowledgements).
+      - Readiness is bounded in bytes as well as sequences (ADR-0380 decision 2's 8 MiB). The
+        byte lag is summed over the changelog frames between the follower's acknowledged
+        position and the head, and a follower beyond either bound is not ready.
+      - The swap budget is the measured local-acknowledgement swap with margin plus the 250 ms
+        held-notice delivery budget, because a local-acknowledgement swap sends no held notice.
+      - The measurement uses one continuous writer. With two or more in the test profile,
+        catch-up of the stage did not converge within three deferred passes in some runs, and
+        the cutover never started. By ADR-0352 decision 1.3 that keeps v1 serving, so it is not
+        a failure of the gate.
+      - A start-up withdrawal refused with Unavailable (a restored-source open still building its
+        locator index) is retried off the start-up path with the Activating completion's backoff
+        and shutdown cancel, then resumes catch-up through the driver's apply trigger.
+    hazards:
+      - Release limit. Until WP-959 lands, followers never report a stage ready or prepared, so a
+        quorum-acknowledgement primary with registered followers never proposes. Its online
+        migration waits in CatchingUp while v1 serves. This fails closed, and MIGRATIONS.md and
+        the release notes state it.
+      - A store that refuses the start-up commit of a withdrawn attempt's leftover intents
+        (Unavailable) keeps them. The next proposal refuses to start over them until a later
+        start-up commits them.
+      - The bounds come from one workstation in the debug test profile, so they are
+        conservative for release builds but are not yet bench evidence. ADR-0380 does not yet
+        record them (CQA-009 stays partial).
+      - Under two or more continuous writers in the test profile, the stage's catch-up did not
+        converge, and the cutover deferred until writes eased. That is the designed behaviour,
+        but the measurement does not cover a cutover under that load.
+      - The tsc and Node steps of check-generated fail on this host for a reason outside this
+        package.
+    follow_ups:
+      - WP-983 wiring. PersistedVote::MapsTo(epoch) with a real report lock; the proposing-epoch
+        source from the control plane; control_plane_host::SETTINGS for the quorum policy; and
+        CutoverCountingSets for the control plane (PendingControlPlaneCountingSets counts nothing
+        today).
+      - WP-959 handoff. Ship C's frame together with the follower's prepare; the follower's
+        readiness, prepared and refused reports on revision 2; acting on the cutover_held notice
+        (commit C from the marker); decision 13 for Activating; and end-to-end quorum activation
+        over real followers, which also completes CQA-003's follower half.
+      - The ADR-0380 bench work. Run scripts/check-cutover-write-park-evidence --measure
+        --profile on the bench N1 and E2 profiles (release builds), merge the profiles into the
+        evidence, let --check re-derive the constants, and record the values and evidence in
+        ADR-0380 once a human accepts the amendment text (CQA-009).
   name: Service-layer write park gate and the primary cutover proposal
   tier: guarantee
   depends_on: [WP-953]
