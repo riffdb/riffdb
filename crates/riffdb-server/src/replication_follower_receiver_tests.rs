@@ -889,6 +889,111 @@ async fn a_control_plane_follower_behind_a_step_reconnects_and_only_a_foreign_li
     }
 }
 
+/// A stream that fails its first read with `refusal`: the source refused
+/// the follower after the open succeeded.
+struct RefusedStream(riffdb_service::ReplicationStreamErrorV3);
+impl ReplicationItemSource for RefusedStream {
+    fn next_item(&mut self) -> ReplicationFuture<'_, Option<ReplicationItem>> {
+        let refusal = self.0;
+        Box::pin(async move { Err(Failure::Source(refusal)) })
+    }
+}
+
+/// A source whose first `refusals` streams open and then fail their first
+/// read with `refusal`, then serves, parking at its tail.
+struct RefusingStreamPeer {
+    peer: FinitePeer,
+    calls: std::sync::atomic::AtomicUsize,
+    refusals: usize,
+    refusal: riffdb_service::ReplicationStreamErrorV3,
+    waiting: tokio::sync::Notify,
+}
+impl ReplicationSourcePort for RefusingStreamPeer {
+    fn open(
+        &self,
+        request: ReplicationRequest,
+    ) -> ReplicationFuture<'_, Box<dyn ReplicationItemSource>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) < self.refusals {
+                return Ok(Box::new(RefusedStream(self.refusal)) as Box<dyn ReplicationItemSource>);
+            }
+            if request.after_sequence == self.peer.history().tail().sequence().get() {
+                self.waiting.notify_one();
+                return std::future::pending().await;
+            }
+            self.peer.open(request).await
+        })
+    }
+}
+
+/// The source refusing a stream it already opened as stale-epoch (its
+/// leadership moved to a later term, or it stepped its epoch) is, under a
+/// control plane, the same follower behind a step as a refused open: the
+/// follower keeps its store and reconnects. Without a control plane the
+/// refusal stays terminal. Before the fix a mid-stream refusal dropped the
+/// store's writer and stopped the follower runtime, so its database left
+/// service and its control plane went unreachable (the WP-983 leadership-blip
+/// defect).
+// req: CPC-027, REP-003
+#[tokio::test(start_paused = true)]
+async fn a_control_plane_follower_refused_mid_stream_as_stale_epoch_reconnects() {
+    use riffdb_service::ReplicationStreamErrorV3 as Refusal;
+    for controlled in [true, false] {
+        let (fixture, build) = fixture().await;
+        let mut receiver = build
+            .publish_and_follow(fixture.path.clone())
+            .await
+            .unwrap();
+        if controlled {
+            let epoch = fixture
+                .manifest
+                .fence()
+                .history()
+                .lineage()
+                .leadership_epoch();
+            let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
+            vote.publish(epoch);
+            receiver.set_control_vote(Some(vote));
+        }
+        let peer = Arc::new(RefusingStreamPeer {
+            peer: fixture.peer,
+            calls: 0.into(),
+            refusals: 3,
+            refusal: Refusal::StaleEpoch,
+            waiting: tokio::sync::Notify::new(),
+        });
+        let mut worker =
+            super::worker::RunningFollowerReceiver::start(receiver, peer.clone()).unwrap();
+        if !controlled {
+            assert_eq!(
+                worker.finished().await,
+                Err(Failure::Source(Refusal::StaleEpoch))
+            );
+            assert_eq!(peer.calls.load(Ordering::SeqCst), 1, "no retry");
+            assert_eq!(fixture.jobs.capacity.available_permits(), 1);
+            continue;
+        }
+        // Bounded on the paused clock: the backoff totals under a minute.
+        tokio::select! {
+            () = peer.waiting.notified() => {}
+            result = worker.finished() => {
+                panic!("the follower stopped after a mid-stream refusal: {result:?}")
+            }
+            () = tokio::time::sleep(Duration::from_secs(600)) => {
+                panic!("the follower never reached the tail after a mid-stream refusal")
+            }
+        }
+        assert!(peer.calls.load(Ordering::SeqCst) > 3, "it reconnected");
+        worker.shutdown().await.unwrap();
+        assert_eq!(fixture.jobs.capacity.available_permits(), 1);
+        let checked = crate::startup::open_redb_follower_startup(&fixture.path, inputs()).unwrap();
+        assert_eq!(
+            checked.applier.durable_history().unwrap(),
+            peer.peer.history()
+        );
+    }
+}
+
 #[tokio::test]
 async fn dropping_follower_worker_requests_stop_and_preserves_drain_custody() {
     let (fixture, build) = fixture().await;

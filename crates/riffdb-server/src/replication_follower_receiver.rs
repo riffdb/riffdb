@@ -626,8 +626,12 @@ impl FollowerReceiver {
             Ok(item) => item,
             Err(error) => {
                 // A failed network read has performed no local apply. Keep
-                // the exact durable writer only for the closed transient class.
-                if transient(error) {
+                // the exact durable writer only for the closed transient
+                // class and, under a control plane, a source's stale-epoch
+                // refusal mid-stream: the source moved to a later epoch or
+                // term, and this follower reconnects as one behind a step
+                // does at open (CPC-027).
+                if transient(error) || self.behind_a_step(error) {
                     self.owner = Some(owner);
                     publication_attempt.complete();
                 }
