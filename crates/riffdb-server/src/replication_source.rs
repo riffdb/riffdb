@@ -59,7 +59,7 @@ fn read_frame_batch(
 }
 // A stream ends only at its idle or lifetime limit, a failure or a refusal;
 // followers acknowledge on the open stream (ADR-0413 decision 3).
-const IDLE_LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const IDLE_LIMIT: Duration = Duration::from_secs(30);
 const LIFETIME_LIMIT: Duration = Duration::from_secs(15 * 60);
 
 async fn bounded_read<T: Send + 'static>(
@@ -80,9 +80,20 @@ pub(crate) struct PublishedReplicationSource {
     publications: ReplicationPublishedSnapshots,
     capacity: Arc<Semaphore>,
     bootstrap: BootstrapSourceJobs,
+    cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
 }
 
 impl PublishedReplicationSource {
+    /// Records the cutover reports of registered follower opens and sends
+    /// the held notice on open streams (`ADR-0380` decisions 2, 8 and 10).
+    pub(crate) fn with_cutover_quorum(
+        mut self,
+        cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
+    ) -> Self {
+        self.cutover_quorum = cutover_quorum;
+        self
+    }
+
     pub(crate) fn with_coordinator(
         mut self,
         coordinator: riffdb_commit::ControlPlaneExecutor,
@@ -99,6 +110,7 @@ impl PublishedReplicationSource {
             publications,
             bootstrap,
             capacity: Arc::new(Semaphore::new(MAX_STREAMS)),
+            cutover_quorum: None,
         }
     }
 
@@ -237,10 +249,35 @@ impl ReplicationSourcePort for PublishedReplicationSource {
             if let riffdb_service::ReplicationPhase::Follower { hold_id } = request.phase {
                 let id = riffdb_storage_api::ReplicationSourceHoldIdV1::new(hold_id)
                     .ok_or_else(invalid)?;
-                self.bootstrap
-                    .acknowledge_follower(id, lineage, after, publications.clone())
-                    .await
-                    .map_err(bootstrap::storage_failure)?;
+                // During a cutover proposal hold rows do not advance: the
+                // open is validated read-only against the stored hold
+                // (`ADR-0380` decisions 5 and 8).
+                if self
+                    .cutover_quorum
+                    .as_ref()
+                    .is_some_and(|quorum| quorum.frozen())
+                {
+                    self.bootstrap
+                        .validate_follower_open(id, lineage, after)
+                        .await
+                        .map_err(bootstrap::storage_failure)?;
+                } else {
+                    self.bootstrap
+                        .acknowledge_follower(id, lineage, after, publications.clone())
+                        .await
+                        .map_err(bootstrap::storage_failure)?;
+                }
+                // Only a registered follower's acknowledged open reports,
+                // under the stream's epoch (`ADR-0380` decisions 1 and 2).
+                if let Some(quorum) = &self.cutover_quorum {
+                    quorum.record(
+                        hold_id,
+                        request.leadership_epoch,
+                        after,
+                        request.cutover_reports,
+                        std::time::Instant::now(),
+                    );
+                }
                 acknowledged_hold = Some(id);
             }
             if let riffdb_service::ReplicationPhase::Attach { manifest } = &request.phase {
@@ -265,6 +302,7 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 lineage,
                 request: request.clone(),
                 publications: publications.clone(),
+                cutover_quorum: self.cutover_quorum.clone(),
                 permit: Arc::clone(&permit),
             });
             Ok(Box::new(PublishedFrames {
@@ -274,6 +312,11 @@ impl ReplicationSourcePort for PublishedReplicationSource {
                 expires,
                 idle_limit: IDLE_LIMIT,
                 acknowledgements,
+                held: self
+                    .cutover_quorum
+                    .as_ref()
+                    .map(|quorum| quorum.subscribe_held()),
+                held_sent: false,
                 permit,
             }) as Box<dyn ReplicationItemSource>)
         })
@@ -320,21 +363,39 @@ struct PublishedFrames {
     expires: tokio::time::Instant,
     idle_limit: Duration,
     acknowledgements: Option<PublishedAcknowledgements>,
+    /// The held notice (`ADR-0380` decision 10): once announced the stream
+    /// sends it, ships no further frame and ends.
+    held: Option<tokio::sync::watch::Receiver<Option<riffdb_service::CutoverAttemptV1>>>,
+    held_sent: bool,
     permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl PublishedFrames {
+    fn held_notice(&mut self) -> Option<riffdb_service::CutoverAttemptV1> {
+        if self.held_sent {
+            return None;
+        }
+        let held = (*self.held.as_mut()?.borrow_and_update())?;
+        self.held_sent = true;
+        Some(held)
+    }
 }
 
 /// One acknowledging stream's half (ADR-0413 decision 2). Each acknowledgement
 /// takes the path an acknowledging open takes: the open's handshake checks of
 /// the point against the current publication (the typed foreign-lineage,
 /// stale-epoch, pruned and invalid-position refusals), then
-/// `acknowledge_follower` with ADR-0296's proof and pacing. It shares the
-/// stream's capacity permit and can name no other hold or lineage.
+/// `acknowledge_follower` with ADR-0296's proof and pacing, or, while a
+/// cutover proposal is frozen, the read-only validation against the stored
+/// hold (`ADR-0380` decisions 5 and 8). It shares the stream's capacity permit
+/// and can name no other hold or lineage.
 struct PublishedAcknowledgements {
     jobs: BootstrapSourceJobs,
     hold: riffdb_storage_api::ReplicationSourceHoldIdV1,
     lineage: ChangelogLineageV3,
     request: ReplicationRequest,
     publications: ReplicationPublishedSnapshots,
+    cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
@@ -353,10 +414,33 @@ impl riffdb_service::ReplicationAcknowledgementSink for PublishedAcknowledgement
             .await
             .map_err(|_| ReplicationFailure::Unavailable)?
             .map_err(ReplicationFailure::Source)?;
-            self.jobs
-                .acknowledge_follower(self.hold, self.lineage, point, self.publications.clone())
-                .await
-                .map_err(bootstrap::storage_failure)
+            if self
+                .cutover_quorum
+                .as_ref()
+                .is_some_and(|quorum| quorum.frozen())
+            {
+                self.jobs
+                    .validate_follower_open(self.hold, self.lineage, point)
+                    .await
+                    .map_err(bootstrap::storage_failure)?;
+            } else {
+                self.jobs
+                    .acknowledge_follower(self.hold, self.lineage, point, self.publications.clone())
+                    .await
+                    .map_err(bootstrap::storage_failure)?;
+            }
+            // The acknowledged position and liveness of the hold's latest
+            // open report; its cutover reports are the open's (`ADR-0380`
+            // decision 2).
+            if let Some(quorum) = &self.cutover_quorum {
+                quorum.renew(
+                    *self.hold.as_bytes(),
+                    self.request.leadership_epoch,
+                    point,
+                    std::time::Instant::now(),
+                );
+            }
+            Ok(())
         })
     }
 }
@@ -373,7 +457,10 @@ impl ReplicationItemSource for PublishedFrames {
     fn next_item(&mut self) -> ReplicationFuture<'_, Option<riffdb_service::ReplicationItem>> {
         Box::pin(async move {
             loop {
-                if tokio::time::Instant::now() >= self.expires {
+                if let Some(held) = self.held_notice() {
+                    return Ok(Some(riffdb_service::ReplicationItem::CutoverHeld(held)));
+                }
+                if self.held_sent || tokio::time::Instant::now() >= self.expires {
                     return Ok(None);
                 }
                 let newer = self
@@ -436,9 +523,26 @@ impl ReplicationItemSource for PublishedFrames {
                 let deadline = self
                     .expires
                     .min(tokio::time::Instant::now() + self.idle_limit);
-                let pin = match tokio::time::timeout_at(deadline, self.publications.changed()).await
-                {
-                    Ok(result) => result.map_err(ReplicationFailure::Source)?,
+                let held = self.held.as_mut();
+                let publications = &mut self.publications;
+                let changed = async move {
+                    match held {
+                        Some(held) => tokio::select! {
+                            pin = publications.changed() => Ok(pin),
+                            notice = held.changed() => Err(notice.is_err()),
+                        },
+                        None => Ok(publications.changed().await),
+                    }
+                };
+                let pin = match tokio::time::timeout_at(deadline, changed).await {
+                    // The held notice changed: the loop sends it.
+                    Ok(Err(false)) => continue,
+                    // The notice channel closed with its graph: stop watching.
+                    Ok(Err(true)) => {
+                        self.held = None;
+                        continue;
+                    }
+                    Ok(Ok(result)) => result.map_err(ReplicationFailure::Source)?,
                     Err(_) => return Ok(None),
                 };
                 let mut cursor = self.cursor.take().ok_or(ReplicationFailure::Unavailable)?;

@@ -52,15 +52,19 @@ enum Settled {
 
 /// Settles the proposal on the live predecessor. Under local
 /// acknowledgement, or without replication, `Held(C)` is immediate (decision
-/// 13); the attempt is then activated in the critical section of
-/// [`activate_held_cutover`], unless an operator's pause or abort reached it
-/// first or the predecessor committed past `P`. Either of those is a
-/// withdrawal committed on the predecessor, which keeps serving.
+/// 13). Under quorum acknowledgement the proposal waits, with writes parked,
+/// for the followers' prepared reports until its deadline (decisions 1, 11
+/// and 12); a deadline or a refusal withdraws it. A held attempt is then
+/// activated in the critical section of [`activate_held_cutover`], unless an
+/// operator's pause or abort reached it first or the predecessor committed
+/// past `P`. Either of those is a withdrawal committed on the predecessor,
+/// which keeps serving.
 async fn settle_on_live_predecessor(
     maintenance: &MaintenanceController,
     predecessor_ports: riffdb_storage_redb::RedbSharedPorts,
     signal: &Arc<CutoverProposalSignal>,
     coordinator_seal: Option<riffdb_commit::CoordinatorCutoverSealHandle>,
+    cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
     stage_outcome: OnlineCutoverStageOutcome,
 ) -> Result<Settled, ()> {
     let proposed = match stage_outcome {
@@ -77,6 +81,44 @@ async fn settle_on_live_predecessor(
     };
     let operation_id = proposed.operation_id;
     let coordinator_seal = coordinator_seal.ok_or(())?;
+    let binding = match &cutover_quorum {
+        Some(quorum) => {
+            let binding = proposal_binding(&predecessor_ports, &proposed)?;
+            quorum.set_proposal(Some(binding));
+            let deadline = tokio::time::Instant::now()
+                + crate::cutover_quorum::proposal_deadline(quorum.policy().quorum_ack_timeout);
+            let waited = quorum
+                .wait_held(
+                    &binding,
+                    deadline,
+                    || signal.requested().is_some(),
+                    signal.notified(),
+                )
+                .await;
+            #[cfg(feature = "test-fixtures")]
+            crate::online_cutover_probe::observe(
+                crate::online_cutover_probe::OnlineCutoverTestPoint::ProposalWaitEnded,
+                None,
+            );
+            let cause = match waited {
+                crate::cutover_quorum::ProposalWait::Held
+                | crate::cutover_quorum::ProposalWait::Interrupted => None,
+                crate::cutover_quorum::ProposalWait::Deadline => {
+                    Some(CutoverWithdrawalCause::Deadline)
+                }
+                crate::cutover_quorum::ProposalWait::Refused => {
+                    Some(CutoverWithdrawalCause::PrepareRefused)
+                }
+            };
+            if let Some(cause) = cause {
+                quorum.set_proposal(None);
+                withdraw(maintenance, predecessor_ports, operation_id, cause).await?;
+                return Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)));
+            }
+            Some(binding)
+        }
+        None => None,
+    };
     let storage = maintenance.storage();
     let ports = predecessor_ports.clone();
     let activation_signal = Arc::clone(signal);
@@ -87,8 +129,18 @@ async fn settle_on_live_predecessor(
     })
     .await
     .map_err(|_| ())??;
+    if let Some(quorum) = &cutover_quorum
+        && !matches!(decision, ActivationDecision::Activating(_))
+    {
+        quorum.set_proposal(None);
+    }
     let cause = match decision {
         ActivationDecision::Activating(activating) => {
+            // Decision 10: every open stream receives the held notice and
+            // ships no further frame.
+            if let (Some(quorum), Some(binding)) = (&cutover_quorum, binding) {
+                quorum.announce_held(binding.attempt);
+            }
             return Ok(Settled::Activating(activating));
         }
         ActivationDecision::Withdraw(cause) => cause,
@@ -106,6 +158,32 @@ async fn settle_on_live_predecessor(
     };
     withdraw(maintenance, predecessor_ports, operation_id, cause).await?;
     Ok(Settled::Ended(CutoverSwap::Withdrawn(cause)))
+}
+
+/// The attempt the followers' reports must name: `C` at `P` under the
+/// primary's current epoch.
+fn proposal_binding(
+    predecessor_ports: &riffdb_storage_redb::RedbSharedPorts,
+    proposed: &crate::online_cutover_proposal::ProposedOnlineCutover,
+) -> Result<crate::cutover_quorum::ProposalBinding, ()> {
+    let epoch = predecessor_ports
+        .observe_replication_source_progress_for_voters_v3(None)
+        .map_err(|_| ())?
+        .history()
+        .lineage()
+        .leadership_epoch()
+        .get();
+    Ok(crate::cutover_quorum::ProposalBinding {
+        attempt: riffdb_service::CutoverAttemptV1 {
+            operation_id: proposed.operation_id,
+            attempt: proposed.attempt,
+            cutover_sequence: std::num::NonZeroU64::new(proposed.cutover.sequence().get())
+                .ok_or(())?,
+            cutover_history_hash: proposed.cutover.history_hash(),
+        },
+        predecessor: proposed.predecessor,
+        epoch,
+    })
 }
 
 async fn withdraw(
@@ -199,12 +277,15 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
         | riffdb_storage_api::OnlineMigrationPhaseV1::CatchingUp => {
             let _ = maintenance
                 .claim_resumed_online_migration(receipt.database_id(), receipt.operation_id());
-            let worker = RunningOnlineMigrationWorker::spawn(
+            let worker = RunningOnlineMigrationWorker::spawn_after_delay(
                 storage,
                 shared_ports,
                 receipt.operation_id(),
                 config.redb_commit_profile(),
                 build,
+                0,
+                std::time::Duration::ZERO,
+                graph.cutover_quorum(),
             );
             maintenance.register_online_worker(worker.sync_handle());
             Ok(ReconciledOnlineMigration {
@@ -321,6 +402,7 @@ fn spawn_online_migration_after_delay(
         build,
         deferred_attempts,
         retry_delay,
+        graph.cutover_quorum(),
     );
     maintenance.register_online_worker(worker.sync_handle());
     Ok(worker)
@@ -413,6 +495,7 @@ pub(crate) async fn execute_single_db_online_cutover(
     // 2. Replay the final <= 32 delta commits, compose C at P and propose it
     // while the predecessor keeps serving reads.
     let signal = maintenance.begin_cutover_proposal(operation_id);
+    let _freeze = graph.cutover_quorum().map(|quorum| quorum.begin_freeze());
     let stage_outcome = match tokio::task::spawn_blocking(move || {
         propose_online_stage_under_cutover_hold(
             &storage,
@@ -444,6 +527,7 @@ pub(crate) async fn execute_single_db_online_cutover(
         graph.shared_read_ports(),
         &signal,
         graph.coordinator_cutover_seal(),
+        graph.cutover_quorum(),
         stage_outcome,
     )
     .await
@@ -828,6 +912,9 @@ pub(crate) async fn execute_multi_db_online_cutover(
         let convergence_deadline =
             enforce_convergence_budget.then(|| hold_started + CUTOVER_CONVERGENCE_BUDGET);
         let signal = maintenance.begin_cutover_proposal(operation_id);
+        let _freeze = live_graph
+            .cutover_quorum()
+            .map(|quorum| quorum.begin_freeze());
         let stage_outcome = match tokio::task::spawn_blocking(move || {
             propose_online_stage_under_cutover_hold(
                 &storage,
@@ -853,6 +940,7 @@ pub(crate) async fn execute_multi_db_online_cutover(
             predecessor_ports.clone(),
             &signal,
             live_graph.coordinator_cutover_seal(),
+            live_graph.cutover_quorum(),
             stage_outcome,
         )
         .await

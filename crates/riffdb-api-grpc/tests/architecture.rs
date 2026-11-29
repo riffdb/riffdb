@@ -422,7 +422,8 @@ fn operator_campaigns_maintenance_and_migration_are_additive_and_never_an_mcp_su
     let migration_registry = server
         .split("pub enum GrpcContractMigrationOperation")
         .nth(1)
-        .and_then(|tail| tail.split("pub enum GrpcApplicationExportOperation").next())
+        // The enum body only: its cutover hold classes follow it.
+        .and_then(|tail| tail.split("\n}\n").next())
         .expect("closed process-local migration registry");
     for variant in ["Check", "Apply", "GetOperation", "Pause", "Resume", "Abort"] {
         assert_eq!(

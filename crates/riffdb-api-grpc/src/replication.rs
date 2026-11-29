@@ -310,6 +310,7 @@ fn handshake(
             .map_err(|_| invalid())?,
     )
     .map_err(|_| invalid())?;
+    let cutover_reports = crate::replication_cutover::decode_reports(&message)?;
     let (phase, position) = match (
         message.after,
         message.bootstrap,
@@ -368,6 +369,7 @@ fn handshake(
         .transpose()?
         .unwrap_or((0, [0; 32], DualFrontier::INITIAL));
     Ok(ReplicationRequest {
+        cutover_reports,
         database_id,
         history_incarnation: message.history_incarnation,
         leadership_epoch: message.leadership_epoch,
@@ -442,8 +444,13 @@ fn encode_item(item: ReplicationItem) -> Result<v1::StreamChangelogResponse, Rep
         }
         ReplicationItem::BootstrapManifest(bytes) => (Item::BootstrapManifest(bytes), None),
         ReplicationItem::BootstrapPage(bytes) => (Item::BootstrapPage(bytes), None),
+        ReplicationItem::CutoverHeld(attempt) => (
+            Item::CutoverHeld(crate::replication_cutover::encode_attempt(attempt)),
+            None,
+        ),
     };
     Ok(v1::StreamChangelogResponse {
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         item: Some(item),
         source_head,
     })
@@ -468,6 +475,7 @@ fn refusal(error: ReplicationFailure) -> v1::StreamChangelogResponse {
         },
     };
     v1::StreamChangelogResponse {
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         item: Some(v1::stream_changelog_response::Item::Refusal(code.into())),
         source_head: None,
     }

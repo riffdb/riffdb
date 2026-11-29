@@ -112,7 +112,7 @@ impl ReplicationWireClient {
                 )
             }
         };
-        let open = v1::StreamChangelogRequest {
+        let mut open = v1::StreamChangelogRequest {
             request_id: request_id.into_bytes().to_vec(),
             database_id: input.database_id.into_bytes().to_vec(),
             history_incarnation: input.history_incarnation,
@@ -126,7 +126,10 @@ impl ReplicationWireClient {
             attachment,
             follower_hold_id,
             fence_evidence,
+            ..Default::default()
         };
+        // ADR-0380 decisions 2 and 8: the cutover reports ride on the open.
+        crate::replication_cutover::encode_reports(&input.cutover_reports, &mut open);
         // ADR-0413 decision 2: the open, then the latest acknowledgement each
         // time the transport takes one. A watch keeps at most one waiting and
         // coalesces the rest; dropping the sender half-closes the stream.
@@ -254,6 +257,9 @@ impl ReplicationItemSource for WireItems {
                 }
                 Some(Wire::BootstrapManifest(bytes)) => Item::BootstrapManifest(bytes),
                 Some(Wire::BootstrapPage(bytes)) => Item::BootstrapPage(bytes),
+                Some(Wire::CutoverHeld(attempt)) => {
+                    Item::CutoverHeld(crate::replication_cutover::decode_attempt(&attempt)?)
+                }
                 Some(Wire::Refusal(code)) => return Err(refusal(code)),
                 None => {
                     return Err(Failure::Source(

@@ -72,6 +72,46 @@ message StreamChangelogRequest {
   // decision 4, ADR-0399): the retired catalog-version field stays reserved.
   reserved 14;
   reserved "max_catalog_version";
+  // ADR-0380 decision 2: the follower's migration stage for this operation
+  // (16 bytes) has finished backfill and replayed every receipt through its
+  // acknowledged position. Empty means not ready. Readiness is never
+  // evidence that a cutover is held.
+  bytes stage_ready_operation_id = 15;
+  // ADR-0380 decision 8: the follower is exactly at the cutover's
+  // predecessor and durably holds a prepared marker for this attempt. A
+  // marker is not an acknowledgement.
+  CutoverAttempt prepared_cutover = 16;
+  // ADR-0380 decision 18: the replication protocol revision; 2 in this
+  // release.
+  uint32 replication_protocol = 17;
+  // ADR-0380 decision 8: the follower refused to prepare this attempt.
+  CutoverPrepareRefusal prepare_refused = 18;
+}
+
+// One proposal attempt of a contract cutover C, bound to its operation, and
+// C's position and history hash (ADR-0380 decisions 1 and 8).
+message CutoverAttempt {
+  bytes operation_id = 1;
+  uint64 attempt = 2;
+  uint64 cutover_sequence = 3;
+  bytes cutover_history_hash = 4;
+}
+
+// Why a follower refused to prepare a proposed cutover (ADR-0380 decision 8).
+enum CutoverPrepareRefusalClass {
+  CUTOVER_PREPARE_REFUSAL_CLASS_UNSPECIFIED = 0;
+  // The trial application of C on the follower's stage failed.
+  CUTOVER_PREPARE_REFUSAL_CLASS_TRIAL_FAILED = 1;
+  // The follower's persisted vote maps above the stream's epoch.
+  CUTOVER_PREPARE_REFUSAL_CLASS_VOTE_ABOVE_STREAM_EPOCH = 2;
+  // The follower's store is not at the cutover's predecessor.
+  CUTOVER_PREPARE_REFUSAL_CLASS_NOT_AT_PREDECESSOR = 3;
+}
+
+message CutoverPrepareRefusal {
+  bytes operation_id = 1;
+  uint64 attempt = 2;
+  CutoverPrepareRefusalClass refusal_class = 3;
 }
 
 // A follower's acknowledgement of one durable point on the stream's lineage,
@@ -129,12 +169,18 @@ message StreamChangelogResponse {
     bytes bootstrap_page = 4;
     // Exactly one evidence item then EOF; no frames or pages on this phase.
     ReplicationFenceEvidence fence_evidence = 6;
+    // ADR-0380 decision 10: the primary holds this cutover and is activating
+    // it. No frame follows on this stream.
+    CutoverAttempt cutover_held = 8;
   }
   // Optional only on a frame. Durable V3 frame bytes are unchanged.
   ReplicationSourceHead source_head = 5;
   // Retired catalog-version negotiation (ADR-0384 decision 4, ADR-0399).
   reserved 7;
   reserved "negotiated_catalog_version";
+  // ADR-0380 decision 18: the source's replication protocol revision, 2 in
+  // this release, on every response.
+  uint32 replication_protocol = 9;
 }
 
 // Exact operator-selected registration. No field is an authorization capability.

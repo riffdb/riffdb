@@ -394,6 +394,7 @@ async fn verify_successor_attachment_proof(
     .await
     .map_err(|_| PrimaryDemotionPortError::SelectionConflict)?;
     let request = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: source_cfg.lineage.database_id(),
         history_incarnation: source_cfg.lineage.history_incarnation(),
         leadership_epoch: source_cfg.lineage.leadership_epoch().get(),

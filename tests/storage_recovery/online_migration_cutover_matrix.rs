@@ -375,6 +375,10 @@ mod rebuilt_projection;
 #[path = "online_cutover_proposal_driver.rs"]
 mod proposal_driver;
 
+#[cfg(feature = "test-fixtures")]
+#[path = "online_cutover_quorum_proposal.rs"]
+mod quorum_proposal;
+
 static NEXT_REQ_SEQ: AtomicU64 = AtomicU64::new(100);
 
 fn next_request_id() -> Vec<u8> {

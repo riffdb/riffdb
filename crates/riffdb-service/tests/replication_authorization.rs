@@ -338,6 +338,7 @@ fn source() -> (
 
 fn request() -> ReplicationRequest {
     ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: database(1),
         history_incarnation: 1,
         leadership_epoch: 1,

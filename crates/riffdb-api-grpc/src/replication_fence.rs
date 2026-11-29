@@ -71,6 +71,7 @@ pub(crate) fn encode(value: &Evidence) -> Result<v1::ReplicationFenceEvidence, F
 }
 fn validate(value: &v1::ReplicationFenceEvidence) -> Result<(), Failure> {
     riffdb_proto::validate_public_message(&v1::StreamChangelogResponse {
+        replication_protocol: riffdb_service::REPLICATION_PROTOCOL_REVISION,
         item: Some(v1::stream_changelog_response::Item::FenceEvidence(
             value.clone(),
         )),

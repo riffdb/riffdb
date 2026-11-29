@@ -88,6 +88,34 @@ impl BootstrapSourceJobs {
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
+    /// Validates a follower's open read-only, for the cutover freeze
+    /// (`ADR-0380` decision 8): hold rows do not advance.
+    pub(crate) async fn validate_follower_open(
+        &self,
+        id: HoldId,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: ChangelogHistoryPointV3,
+    ) -> Result<(), Refusal> {
+        let backend = self.backend.clone();
+        let permit = Arc::clone(&self.capacity)
+            .try_acquire_owned()
+            .map_err(|_| unavailable())?;
+        let admitted = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match &backend {
+                SourceBackend::Direct(ports) => {
+                    Ok(ports.validate_replication_follower_open_v3(id, lineage, acknowledged)?)
+                }
+                SourceBackend::Repository(repository) => {
+                    repository.validate_follower_open(id, lineage, acknowledged)
+                }
+            }
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        if admitted { Ok(()) } else { Err(unavailable()) }
+    }
+
     pub(crate) fn is_follower_already_acknowledged(
         &self,
         id: HoldId,

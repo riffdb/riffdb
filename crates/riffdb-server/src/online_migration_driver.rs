@@ -87,6 +87,7 @@ pub(crate) fn drive_online_migration_to_convergence(
     cancel: &AtomicBool,
     sync_handle: &OnlineWorkerSyncHandle,
     deferred_attempts: u8,
+    cutover_quorum: Option<&crate::cutover_quorum::CutoverQuorum>,
 ) -> Result<OnlineMigrationBackgroundOutcome, ()> {
     let (mut receipt, candidate_bytes, migration_bytes) = {
         let slot = maintenance_storage.read().map_err(|_| ())?;
@@ -551,6 +552,17 @@ pub(crate) fn drive_online_migration_to_convergence(
                         lag_commits,
                         false,
                     )?;
+                    // `ADR-0380` decision 2: under quorum acknowledgement the
+                    // primary proposes only once enough followers are ready
+                    // inside the lag bound; until then the stage keeps
+                    // catching up, open.
+                    if let Some(quorum) = cutover_quorum
+                        && !proposal_ready(quorum, shared_ports, operation_id)
+                    {
+                        sync_handle
+                            .wait_retry_delay(crate::cutover_quorum::READINESS_RECHECK, cancel);
+                        continue;
+                    }
                     drop(projections);
                     drop(stage);
                     return Ok(OnlineMigrationBackgroundOutcome::ReadyForCutover(Box::new(
@@ -767,7 +779,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
 
     // ADR-0380 decision 7: compose C at P, sync the sidecar, then make the
     // receipt Proposed. Nothing is committed on the stage or the database.
-    let (attempt, predecessor) = {
+    let (attempt, predecessor, cutover) = {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
         let slot = maintenance_storage.read().map_err(|_| ())?;
         let maintenance = slot.ordinary_ref().map_err(|_| ())?;
@@ -793,6 +805,7 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
         (
             proposed.proposal_attempt().ok_or(())?,
             composed.predecessor(),
+            composed.position(),
         )
     };
     #[cfg(feature = "test-fixtures")]
@@ -808,8 +821,29 @@ pub(crate) fn propose_online_stage_under_cutover_hold(
             required_projections,
             attempt,
             predecessor,
+            cutover,
         },
     )))
+}
+
+/// Whether enough followers are ready for `operation_id` against the
+/// primary's published head and epoch (`ADR-0380` decision 2).
+fn proposal_ready(
+    quorum: &crate::cutover_quorum::CutoverQuorum,
+    shared_ports: &RedbSharedPorts,
+    operation_id: ContractMigrationOperationId,
+) -> bool {
+    shared_ports
+        .observe_replication_source_progress_for_voters_v3(None)
+        .is_ok_and(|progress| {
+            let history = progress.history();
+            quorum.ready(
+                operation_id,
+                history.tail(),
+                history.lineage().leadership_epoch().get(),
+                Instant::now(),
+            )
+        })
 }
 
 pub(crate) fn reconstruct_online_plan(
@@ -1162,45 +1196,14 @@ pub(crate) struct RunningOnlineMigrationWorker {
 }
 
 impl RunningOnlineMigrationWorker {
-    pub(crate) fn spawn(
-        maintenance_storage: SharedMaintenanceStorage,
-        shared_ports: RedbSharedPorts,
-        operation_id: ContractMigrationOperationId,
-        commit_profile: RedbCommitProfile,
-        build: BackupBuildMetadataV1,
-    ) -> Self {
-        Self::spawn_with_deferred_attempts(
-            maintenance_storage,
-            shared_ports,
-            operation_id,
-            commit_profile,
-            build,
-            0,
-        )
-    }
-
-    pub(crate) fn spawn_with_deferred_attempts(
-        maintenance_storage: SharedMaintenanceStorage,
-        shared_ports: RedbSharedPorts,
-        operation_id: ContractMigrationOperationId,
-        commit_profile: RedbCommitProfile,
-        build: BackupBuildMetadataV1,
-        deferred_attempts: u8,
-    ) -> Self {
-        Self::spawn_after_delay(
-            maintenance_storage,
-            shared_ports,
-            operation_id,
-            commit_profile,
-            build,
-            deferred_attempts,
-            Duration::ZERO,
-        )
-    }
-
     /// Spawns the worker after `retry_delay`, the backoff after a withdrawn
     /// proposal (`ADR-0380` decision 12). A stop request or cancellation ends
-    /// the wait early.
+    /// the wait early. Under quorum acknowledgement the converged stage waits
+    /// for the followers' readiness in `cutover_quorum` (decision 2).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the worker binds maintenance storage, shared ports, operation identity, commit profile, build metadata, deferral count, retry delay and the cutover quorum"
+    )]
     pub(crate) fn spawn_after_delay(
         maintenance_storage: SharedMaintenanceStorage,
         shared_ports: RedbSharedPorts,
@@ -1209,6 +1212,7 @@ impl RunningOnlineMigrationWorker {
         build: BackupBuildMetadataV1,
         deferred_attempts: u8,
         retry_delay: Duration,
+        cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
@@ -1230,6 +1234,7 @@ impl RunningOnlineMigrationWorker {
                 &worker_cancel,
                 &worker_sync,
                 deferred_attempts,
+                cutover_quorum.as_deref(),
             )
         });
         Self {

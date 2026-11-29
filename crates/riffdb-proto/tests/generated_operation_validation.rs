@@ -184,8 +184,10 @@ fn generated_inventory_covers_every_registry_operation_in_tag_order() {
             "riffdb.v1.StreamChangelogResponse"
         )
     );
-    // ADR-0413: the bidirectional request is one open or one acknowledgement.
-    assert_eq!((stream.request_fields, stream.response_fields), (2, 6));
+    // ADR-0413: the bidirectional request is one open or one acknowledgement;
+    // the response gains the held notice and the protocol revision (ADR-0380
+    // decisions 10 and 18).
+    assert_eq!((stream.request_fields, stream.response_fields), (2, 8));
     assert_eq!(
         (stream.request_bytes, stream.response_bytes),
         (1024, 32 * 1024 * 1024 + 1024)

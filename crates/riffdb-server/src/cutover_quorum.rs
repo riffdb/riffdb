@@ -1,0 +1,545 @@
+//! The primary's side of the contract cutover quorum (`ADR-0380` decisions 1,
+//! 2, 10, 11 and 12, `MIG-023`, `REP-006`).
+//!
+//! Followers report on each registered stream open: stage readiness for an
+//! operation, a prepared attempt, or a refusal to prepare one. The source
+//! records the latest report of each registered follower here; the proposal
+//! driver reads it to decide readiness before it proposes and `Held(C)`
+//! while a proposal waits, and the status read reports the counts.
+//!
+//! Who counts is a [`CutoverCountingSets`]. Without an ADR-0387 control
+//! plane the counting set is the registered followers
+//! ([`RegisteredFollowerCountingSets`]). Under a control plane the counting
+//! sets are the voter configurations in effect at the primary's epoch; WP-959
+//! supplies them, and until it does [`PendingControlPlaneCountingSets`]
+//! reports none, so a quorum primary under a control plane never proposes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use riffdb_service::{CutoverAttemptV1, CutoverStreamReportsV1};
+use riffdb_storage_api::ChangelogHistoryPointV3;
+use riffdb_types::ContractMigrationOperationId;
+
+/// The readiness lag bound, in changelog sequences between the primary's head
+/// and the follower's acknowledged position (`ADR-0380` decision 2). Lag is
+/// measured in sequences, never wall-clock time (`REP-004`). 64 is the
+/// decision's starting point; the bench work records the measured value
+/// (`CQA-009`).
+pub(crate) const READINESS_LAG_BOUND_SEQUENCES: u64 = 64;
+
+/// How often a converged stage rechecks readiness while it keeps catching up.
+pub(crate) const READINESS_RECHECK: Duration = Duration::from_millis(200);
+
+/// The measured swap budget subtracted from the park ceiling for the
+/// proposal deadline (`ADR-0380` decision 11). Provisional until the bench
+/// work records the measured value (`CQA-009`).
+pub(crate) const PROPOSAL_SWAP_BUDGET: Duration = Duration::from_millis(1_000);
+
+/// At most this many members are tracked; a full table evicts its stalest
+/// report first. Registrations are bounded far below it in practice.
+const MAX_TRACKED_MEMBERS: usize = 256;
+
+/// The proposal deadline: the park ceiling minus the swap budget, and at most
+/// the quorum acknowledgement timeout (`ADR-0380` decision 11).
+#[must_use]
+pub(crate) fn proposal_deadline(quorum_ack_timeout: Duration) -> Duration {
+    Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
+        .saturating_sub(PROPOSAL_SWAP_BUDGET)
+        .min(quorum_ack_timeout)
+}
+
+/// The activation threshold of a counting set of `size` members under the
+/// acknowledgement count `k`: `min(K + 1, |S|)` (`ADR-0380` decision 1).
+#[must_use]
+pub(crate) fn activation_threshold(k: NonZeroU32, size: usize) -> usize {
+    usize::try_from(k.get())
+        .unwrap_or(usize::MAX)
+        .saturating_add(1)
+        .min(size)
+}
+
+/// One counting set: its size and, when it names its members, who they
+/// are. A set that does not name them admits every registered reporter (the
+/// registered followers rule: only a registered follower's open reports).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CountingSet {
+    pub(crate) size: usize,
+    pub(crate) members: Option<BTreeSet<[u8; 16]>>,
+}
+
+impl CountingSet {
+    fn admits(&self, member: &[u8; 16]) -> bool {
+        self.members
+            .as_ref()
+            .is_none_or(|members| members.contains(member))
+    }
+}
+
+/// The counting sets in effect at the primary's epoch, each without the
+/// primary; learners never count. WP-959 implements this for an ADR-0387
+/// control plane.
+pub(crate) trait CutoverCountingSets: Send + Sync {
+    /// The counting sets now, or `None` when they cannot be known (fail
+    /// closed: nothing is ready and nothing is held).
+    fn counting_sets(&self) -> Option<Vec<CountingSet>>;
+}
+
+/// Without a control plane: the registered followers, restricted to the
+/// configured quorum voters when a voter list is configured, as quorum
+/// releases count them.
+pub(crate) struct RegisteredFollowerCountingSets {
+    ports: riffdb_storage_redb::RedbSharedPorts,
+    voters: Option<crate::control_plane_host::VoterPopulation>,
+}
+
+impl RegisteredFollowerCountingSets {
+    pub(crate) fn new(
+        ports: riffdb_storage_redb::RedbSharedPorts,
+        voters: Option<crate::control_plane_host::VoterPopulation>,
+    ) -> Self {
+        Self { ports, voters }
+    }
+}
+
+impl CutoverCountingSets for RegisteredFollowerCountingSets {
+    fn counting_sets(&self) -> Option<Vec<CountingSet>> {
+        let voters = self.voters.as_ref().map(|population| population());
+        let progress = self
+            .ports
+            .observe_replication_source_progress_for_voters_v3(voters.as_deref())
+            .ok()?;
+        Some(vec![CountingSet {
+            size: usize::try_from(progress.follower_count()).ok()?,
+            members: voters.as_ref().map(|voters| {
+                voters
+                    .iter()
+                    .map(|voter| *voter.as_bytes())
+                    .collect::<BTreeSet<_>>()
+            }),
+        }])
+    }
+}
+
+/// Under an ADR-0387 control plane, until WP-959 supplies the voter
+/// configurations: no counting set is known, so nothing is ready or held.
+pub(crate) struct PendingControlPlaneCountingSets;
+
+impl CutoverCountingSets for PendingControlPlaneCountingSets {
+    fn counting_sets(&self) -> Option<Vec<CountingSet>> {
+        None
+    }
+}
+
+/// The quorum policy of the primary's epoch: `K` and the voter restriction,
+/// read from the control plane's applied voters when one is configured.
+#[derive(Clone)]
+pub(crate) struct CutoverQuorumPolicy {
+    pub(crate) k: NonZeroU32,
+    pub(crate) quorum_ack_timeout: Duration,
+    pub(crate) voters: Option<crate::control_plane_host::VoterPopulation>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MemberReport {
+    epoch: u64,
+    acknowledged: ChangelogHistoryPointV3,
+    at: Instant,
+    reports: CutoverStreamReportsV1,
+}
+
+/// What a waiting proposal found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeldState {
+    /// Every counting set has its threshold of prepared members.
+    Held,
+    /// Not yet held.
+    Waiting,
+    /// A counting member refused to prepare this attempt.
+    Refused,
+}
+
+/// Readiness and preparation counts for the status read (`ADR-0380`
+/// decision 17).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CutoverQuorumCounts {
+    pub(crate) stage_ready: u32,
+    pub(crate) prepared: u32,
+    pub(crate) required: u32,
+}
+
+/// A proposal attempt as the primary composed it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProposalBinding {
+    pub(crate) attempt: CutoverAttemptV1,
+    /// `P`, the predecessor tail `C` is bound to.
+    pub(crate) predecessor: ChangelogHistoryPointV3,
+    /// The primary's leadership epoch the reports must name.
+    pub(crate) epoch: u64,
+}
+
+/// The per-database report table, the held notice and their wake-ups.
+pub(crate) struct CutoverQuorum {
+    policy: CutoverQuorumPolicy,
+    report_lifetime: Duration,
+    counting: Box<dyn CutoverCountingSets>,
+    members: Mutex<BTreeMap<[u8; 16], MemberReport>>,
+    proposal: Mutex<Option<ProposalBinding>>,
+    /// Open freezes: while above zero, follower opens advance no hold row.
+    freezes: std::sync::atomic::AtomicUsize,
+    changed: tokio::sync::watch::Sender<u64>,
+    held: tokio::sync::watch::Sender<Option<CutoverAttemptV1>>,
+}
+
+impl std::fmt::Debug for CutoverQuorum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CutoverQuorum")
+            .field("k", &self.policy.k)
+            .field("quorum_ack_timeout", &self.policy.quorum_ack_timeout)
+            .field("voters_restricted", &self.policy.voters.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CutoverQuorum {
+    /// A quorum primary's table. A report lives for `report_lifetime`, twice
+    /// the source's stream idle limit (`ADR-0380` decision 2).
+    pub(crate) fn new(
+        policy: CutoverQuorumPolicy,
+        report_lifetime: Duration,
+        counting: Box<dyn CutoverCountingSets>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            policy,
+            report_lifetime,
+            counting,
+            members: Mutex::new(BTreeMap::new()),
+            proposal: Mutex::new(None),
+            freezes: std::sync::atomic::AtomicUsize::new(0),
+            changed: tokio::sync::watch::channel(0).0,
+            held: tokio::sync::watch::channel(None).0,
+        })
+    }
+
+    /// The counting sets of this process's configuration.
+    pub(crate) fn counting_sets_for(
+        ports: riffdb_storage_redb::RedbSharedPorts,
+        voters: Option<crate::control_plane_host::VoterPopulation>,
+    ) -> Box<dyn CutoverCountingSets> {
+        if crate::control_plane_host::configured() {
+            Box::new(PendingControlPlaneCountingSets)
+        } else {
+            Box::new(RegisteredFollowerCountingSets::new(ports, voters))
+        }
+    }
+
+    pub(crate) const fn policy(&self) -> &CutoverQuorumPolicy {
+        &self.policy
+    }
+
+    /// Records the latest open of a registered follower. Every open replaces
+    /// the member's previous report, so an open without a readiness report
+    /// leaves readiness.
+    pub(crate) fn record(
+        &self,
+        hold: [u8; 16],
+        epoch: u64,
+        acknowledged: ChangelogHistoryPointV3,
+        reports: CutoverStreamReportsV1,
+        now: Instant,
+    ) {
+        if self
+            .policy
+            .voters
+            .as_ref()
+            .is_some_and(|population| !population().iter().any(|voter| *voter.as_bytes() == hold))
+        {
+            return;
+        }
+        {
+            let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            if !members.contains_key(&hold) && members.len() >= MAX_TRACKED_MEMBERS {
+                let stalest = members
+                    .iter()
+                    .min_by_key(|(_, report)| report.at)
+                    .map(|(hold, _)| *hold);
+                if let Some(stalest) = stalest {
+                    members.remove(&stalest);
+                }
+            }
+            members.insert(
+                hold,
+                MemberReport {
+                    epoch,
+                    acknowledged,
+                    at: now,
+                    reports,
+                },
+            );
+        }
+        self.changed.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Renews the hold's latest open report with an acknowledgement on its
+    /// open stream (`ADR-0413` decision 2): the acknowledged position
+    /// advances and the report lives on, under the same epoch. The cutover
+    /// reports stay those of the latest open, which alone carries them; a
+    /// follower whose reports change opens again. A hold with no report, a
+    /// report under another epoch, or an older point changes nothing.
+    pub(crate) fn renew(
+        &self,
+        hold: [u8; 16],
+        epoch: u64,
+        acknowledged: ChangelogHistoryPointV3,
+        now: Instant,
+    ) {
+        {
+            let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(report) = members.get_mut(&hold) else {
+                return;
+            };
+            if report.epoch != epoch
+                || acknowledged.sequence() < report.acknowledged.sequence()
+            {
+                return;
+            }
+            report.acknowledged = acknowledged;
+            report.at = now;
+        }
+        self.changed.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    fn live_reports(&self, now: Instant) -> Vec<([u8; 16], MemberReport)> {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, report)| now.saturating_duration_since(report.at) <= self.report_lifetime)
+            .map(|(hold, report)| (*hold, *report))
+            .collect()
+    }
+
+    fn is_ready(
+        report: &MemberReport,
+        operation: ContractMigrationOperationId,
+        head: ChangelogHistoryPointV3,
+        epoch: u64,
+    ) -> bool {
+        report.epoch == epoch
+            && report.reports.stage_ready == Some(operation)
+            && head
+                .sequence()
+                .get()
+                .saturating_sub(report.acknowledged.sequence().get())
+                <= READINESS_LAG_BOUND_SEQUENCES
+    }
+
+    /// Whether every counting set has its threshold of members ready for
+    /// `operation` inside the lag bound of `head` (`ADR-0380` decision 2).
+    /// Readiness is never evidence for `Held`.
+    pub(crate) fn ready(
+        &self,
+        operation: ContractMigrationOperationId,
+        head: ChangelogHistoryPointV3,
+        epoch: u64,
+        now: Instant,
+    ) -> bool {
+        let Some(sets) = self.counting.counting_sets() else {
+            return false;
+        };
+        let reports = self.live_reports(now);
+        sets.iter().all(|set| {
+            reports
+                .iter()
+                .filter(|(hold, report)| {
+                    set.admits(hold) && Self::is_ready(report, operation, head, epoch)
+                })
+                .count()
+                >= activation_threshold(self.policy.k, set.size)
+        })
+    }
+
+    fn is_prepared(report: &MemberReport, binding: &ProposalBinding) -> bool {
+        report.epoch == binding.epoch
+            && report.acknowledged == binding.predecessor
+            && report.reports.prepared == Some(binding.attempt)
+    }
+
+    fn refused(report: &MemberReport, binding: &ProposalBinding) -> bool {
+        report.reports.refused.is_some_and(|refused| {
+            refused.operation_id == binding.attempt.operation_id
+                && refused.attempt == binding.attempt.attempt
+        })
+    }
+
+    /// `Held(C)` for `binding` (`ADR-0380` decision 1): in every counting
+    /// set, the threshold of distinct members are prepared for this attempt
+    /// at `P` under the primary's epoch. A member that has applied `C`
+    /// reports on the successor's lineage, which only exists once the
+    /// cutover is held, so before activation only prepared reports count.
+    pub(crate) fn held_state(&self, binding: &ProposalBinding, now: Instant) -> HeldState {
+        let Some(sets) = self.counting.counting_sets() else {
+            return HeldState::Waiting;
+        };
+        let reports = self.live_reports(now);
+        if reports.iter().any(|(hold, report)| {
+            sets.iter().any(|set| set.admits(hold)) && Self::refused(report, binding)
+        }) {
+            return HeldState::Refused;
+        }
+        let held = sets.iter().all(|set| {
+            reports
+                .iter()
+                .filter(|(hold, report)| set.admits(hold) && Self::is_prepared(report, binding))
+                .count()
+                >= activation_threshold(self.policy.k, set.size)
+        });
+        if held {
+            HeldState::Held
+        } else {
+            HeldState::Waiting
+        }
+    }
+
+    /// Waits for `Held(C)`, a refusal, `deadline` or `interrupted`, whichever
+    /// comes first. Each wake re-evaluates the table, so nothing is missed.
+    pub(crate) async fn wait_held(
+        &self,
+        binding: &ProposalBinding,
+        deadline: tokio::time::Instant,
+        interrupted: impl Fn() -> bool,
+        interrupt: &tokio::sync::Notify,
+    ) -> ProposalWait {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let _ = changed.borrow_and_update();
+            if interrupted() {
+                return ProposalWait::Interrupted;
+            }
+            match self.held_state(binding, Instant::now()) {
+                HeldState::Held => return ProposalWait::Held,
+                HeldState::Refused => return ProposalWait::Refused,
+                HeldState::Waiting => {}
+            }
+            tokio::select! {
+                changed = changed.changed() => {
+                    if changed.is_err() {
+                        return ProposalWait::Deadline;
+                    }
+                }
+                () = interrupt.notified() => {}
+                () = tokio::time::sleep_until(deadline) => return ProposalWait::Deadline,
+            }
+        }
+    }
+
+    /// Freezes hold rows from before `P` is read until the attempt ends
+    /// (`ADR-0380` decisions 5 and 8); the guard ends the freeze.
+    pub(crate) fn begin_freeze(self: &Arc<Self>) -> CutoverFreeze {
+        self.freezes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        CutoverFreeze(Arc::clone(self))
+    }
+
+    /// Whether a proposal freeze is open.
+    pub(crate) fn frozen(&self) -> bool {
+        self.freezes.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    /// Publishes the attempt the primary is proposing, for the status counts.
+    pub(crate) fn set_proposal(&self, binding: Option<ProposalBinding>) {
+        *self.proposal.lock().unwrap_or_else(PoisonError::into_inner) = binding;
+    }
+
+    /// The counts the status read reports for `operation` (`ADR-0380`
+    /// decision 17): ready and prepared members of the counting sets, and the
+    /// threshold the largest set needs.
+    #[cfg(test)]
+    pub(crate) fn counts(
+        &self,
+        operation: ContractMigrationOperationId,
+        head: Option<ChangelogHistoryPointV3>,
+        now: Instant,
+    ) -> CutoverQuorumCounts {
+        let Some(sets) = self.counting.counting_sets() else {
+            return CutoverQuorumCounts::default();
+        };
+        let reports = self.live_reports(now);
+        let counted = |hold: &[u8; 16]| sets.iter().any(|set| set.admits(hold));
+        let proposal = *self.proposal.lock().unwrap_or_else(PoisonError::into_inner);
+        let stage_ready = head.map_or(0, |head| {
+            reports
+                .iter()
+                .filter(|(hold, report)| {
+                    counted(hold) && Self::is_ready(report, operation, head, report.epoch)
+                })
+                .count()
+        });
+        let prepared = proposal
+            .filter(|binding| binding.attempt.operation_id == operation)
+            .map_or(0, |binding| {
+                reports
+                    .iter()
+                    .filter(|(hold, report)| counted(hold) && Self::is_prepared(report, &binding))
+                    .count()
+            });
+        let required = sets
+            .iter()
+            .map(|set| activation_threshold(self.policy.k, set.size))
+            .max()
+            .unwrap_or(0);
+        let clamp = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        CutoverQuorumCounts {
+            stage_ready: clamp(stage_ready),
+            prepared: clamp(prepared),
+            required: clamp(required),
+        }
+    }
+
+    /// Announces that the primary holds `attempt` and is activating it: every
+    /// open stream sends the held notice and ships no further frame
+    /// (`ADR-0380` decision 10).
+    pub(crate) fn announce_held(&self, attempt: CutoverAttemptV1) {
+        self.held.send_replace(Some(attempt));
+    }
+
+    /// The held notice, watched by every open stream.
+    pub(crate) fn subscribe_held(&self) -> tokio::sync::watch::Receiver<Option<CutoverAttemptV1>> {
+        self.held.subscribe()
+    }
+}
+
+/// An open proposal freeze; dropping it ends the freeze and the proposal's
+/// status counts.
+#[must_use = "the freeze ends when the guard drops"]
+pub(crate) struct CutoverFreeze(Arc<CutoverQuorum>);
+
+impl Drop for CutoverFreeze {
+    fn drop(&mut self) {
+        self.0.set_proposal(None);
+        self.0
+            .freezes
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How a proposal's wait for `Held(C)` ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ProposalWait {
+    Held,
+    Refused,
+    Deadline,
+    /// An operator's pause or abort.
+    Interrupted,
+}
+
+#[cfg(test)]
+#[path = "cutover_quorum_tests.rs"]
+mod tests;

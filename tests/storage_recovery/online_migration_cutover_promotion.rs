@@ -9,7 +9,6 @@
 use super::*;
 
 const FOLLOWER_HOLD: [u8; 16] = [1; 16];
-const QUORUM_ACK_TIMEOUT_MS: u64 = 1_000;
 
 struct MidBackfillCluster {
     fixture: ClusterFixture,
@@ -167,12 +166,6 @@ pub(super) async fn create_fence_capability(
     CallMetadata::authenticated(BearerCredential::new(&created.token).expect("bearer"))
 }
 
-fn quorum_section() -> String {
-    format!(
-        "\n[server.replication]\ncommit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = {QUORUM_ACK_TIMEOUT_MS}\n"
-    )
-}
-
 fn apply_request(
     artifacts: &[Vec<u8>; 3],
     operation: ContractMigrationOperationId,
@@ -189,11 +182,15 @@ fn apply_request(
 }
 
 impl MidBackfillCluster {
-    /// A quorum-acknowledging primary (one follower required) that has cut
-    /// over to contract v2, and its one registered follower still on v1 with
-    /// that cutover frame pending behind a held backfill.
+    /// A locally acknowledging primary that has cut over to contract v2, and
+    /// its one registered follower still on v1 with that cutover frame
+    /// pending behind a held backfill. Under quorum acknowledgement no such
+    /// state exists: the primary proposes only once its followers' stages are
+    /// ready (`ADR-0380` decision 2), which
+    /// `quorum_proposal::a_quorum_primary_proposes_on_readiness_and_withdraws_unprepared_and_refused_attempts`
+    /// proves.
     async fn start(label: &str) -> Self {
-        Self::start_with(label, Some(&quorum_section()), "", true).await
+        Self::start_with(label, None, "", true).await
     }
 
     /// `primary_replication` restarts the primary with that replication section
@@ -451,64 +448,6 @@ impl MidBackfillCluster {
             .filter(|record| record["event_code"] == "RDB-LOG-0306")
             .collect()
     }
-}
-
-// A cutover is committed by the primary's background driver, after the quorum
-// wait of the request that started the migration. Its success is an outcome:
-// under quorum acknowledgement it must not be reported while no follower holds
-// the cutover, because a failover would then lose a reported cutover.
-// req: MIG-023, REP-003
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn quorum_primary_withholds_cutover_success_until_a_follower_has_applied_it() {
-    let mut cluster = MidBackfillCluster::start("cutover-success-needs-quorum").await;
-    let mut follower = cluster.fixture.client("follower").await;
-    assert_eq!(
-        active_contract_version(&mut follower, &cluster.app).await,
-        1,
-        "the follower still holds the cutover behind its backfill"
-    );
-    assert_eq!(
-        cluster.operation_on("primary").await,
-        Err(Some(PublicErrorKind::OutcomeUnknown)),
-        "a cutover no follower has applied must not be reported as succeeded"
-    );
-
-    // Once the follower finishes its backfill it applies the pending cutover
-    // and acknowledges it, and the same poll reports the outcome.
-    release_barrier_file(&cluster.hold_dir, "release.FollowerBackfill");
-    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
-    let succeeded = loop {
-        match cluster.operation_on("primary").await {
-            Ok(Some(operation)) => break operation,
-            Ok(None) => panic!("the migration operation disappeared"),
-            Err(kind) => assert_eq!(kind, Some(PublicErrorKind::OutcomeUnknown)),
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the cutover outcome was never released after the follower caught up"
-        );
-    };
-    assert_eq!(
-        succeeded.phase,
-        v1::ContractMigrationPhase::Succeeded as i32
-    );
-    assert_eq!(
-        active_contract_version(&mut follower, &cluster.app).await,
-        2,
-        "the released outcome implies a follower that applied the cutover"
-    );
-    assert_eq!(
-        cluster.fixture.follower_stage_files("follower"),
-        Vec::<String>::new(),
-        "a completed follower cutover leaves no stage behind"
-    );
-    drop(follower);
-    cluster.fixture.stop(&mut cluster.follower);
-    cluster.fixture.stop(&mut cluster.primary);
-    assert!(
-        cluster.abandoned_migration_events().is_empty(),
-        "a follower that completed its cutover abandoned nothing"
-    );
 }
 
 // A follower promoted while it holds a cutover behind unfinished backfill

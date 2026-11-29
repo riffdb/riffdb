@@ -31,6 +31,7 @@ mod consumer_token;
 mod control_plane_host;
 mod cursor;
 pub mod cutover_hold_gate;
+mod cutover_quorum;
 mod cutover_report_lock;
 mod daemon;
 mod data_directory;

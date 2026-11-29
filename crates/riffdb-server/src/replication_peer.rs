@@ -129,6 +129,7 @@ impl VerifiedReplicationPeer {
         let target = request.target();
         let catalog = riffdb_storage_redb::replication_catalog_digest();
         let input = ReplicationRequest {
+            cutover_reports: Default::default(),
             database_id: target.database_id(),
             history_incarnation: target.history_incarnation(),
             leadership_epoch: target.leadership_epoch().get(),

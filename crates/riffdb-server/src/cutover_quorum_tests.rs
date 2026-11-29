@@ -1,0 +1,253 @@
+use super::*;
+use riffdb_service::{CutoverPrepareRefusalClassV1, CutoverPrepareRefusalV1};
+use riffdb_storage_api::ChangelogTransactionSequence;
+use riffdb_types::DualFrontier;
+use std::num::NonZeroU64;
+
+struct Fixed(Option<Vec<CountingSet>>);
+
+impl CutoverCountingSets for Fixed {
+    fn counting_sets(&self) -> Option<Vec<CountingSet>> {
+        self.0.clone()
+    }
+}
+
+fn point(sequence: u64, seed: u8) -> ChangelogHistoryPointV3 {
+    ChangelogHistoryPointV3::new(
+        ChangelogTransactionSequence::new(sequence).unwrap(),
+        [seed; 32],
+        DualFrontier::INITIAL,
+    )
+}
+
+fn operation() -> ContractMigrationOperationId {
+    ContractMigrationOperationId::from_unix_milliseconds_and_random(1_785_000_000_000, [3; 10])
+        .unwrap()
+}
+
+fn table(k: u32, sets: Option<Vec<CountingSet>>) -> Arc<CutoverQuorum> {
+    CutoverQuorum::new(
+        CutoverQuorumPolicy {
+            k: NonZeroU32::new(k).unwrap(),
+            quorum_ack_timeout: Duration::from_secs(5),
+            voters: None,
+        },
+        Duration::from_secs(60),
+        Box::new(Fixed(sets)),
+    )
+}
+
+fn any_registered(size: usize) -> Option<Vec<CountingSet>> {
+    Some(vec![CountingSet {
+        size,
+        members: None,
+    }])
+}
+
+fn attempt_binding(attempt: u64) -> ProposalBinding {
+    ProposalBinding {
+        attempt: CutoverAttemptV1 {
+            operation_id: operation(),
+            attempt: NonZeroU64::new(attempt).unwrap(),
+            cutover_sequence: NonZeroU64::new(101).unwrap(),
+            cutover_history_hash: [9; 32],
+        },
+        predecessor: point(100, 1),
+        epoch: 4,
+    }
+}
+
+fn ready() -> CutoverStreamReportsV1 {
+    CutoverStreamReportsV1 {
+        stage_ready: Some(operation()),
+        ..CutoverStreamReportsV1::NONE
+    }
+}
+
+fn prepared(binding: &ProposalBinding) -> CutoverStreamReportsV1 {
+    CutoverStreamReportsV1 {
+        stage_ready: Some(operation()),
+        prepared: Some(binding.attempt),
+        refused: None,
+    }
+}
+
+// req: MIG-023, REP-006
+#[test]
+fn the_activation_threshold_is_k_plus_one_or_the_whole_set() {
+    let k = |k| NonZeroU32::new(k).unwrap();
+    assert_eq!(activation_threshold(k(1), 1), 1);
+    assert_eq!(activation_threshold(k(1), 2), 2);
+    assert_eq!(activation_threshold(k(1), 3), 2);
+    assert_eq!(activation_threshold(k(2), 5), 3);
+    assert_eq!(activation_threshold(k(15), 4), 4);
+}
+
+// req: MIG-023
+#[test]
+fn readiness_needs_the_threshold_inside_the_lag_bound_and_is_renewed_by_each_open() {
+    let quorum = table(1, any_registered(3));
+    let now = Instant::now();
+    let head = point(200, 7);
+    quorum.record([1; 16], 4, point(200 - 64, 1), ready(), now);
+    assert!(!quorum.ready(operation(), head, 4, now), "one of two");
+    // A follower beyond the lag bound does not count.
+    quorum.record([2; 16], 4, point(200 - 65, 1), ready(), now);
+    assert!(!quorum.ready(operation(), head, 4, now), "lagging");
+    quorum.record([2; 16], 4, point(199, 1), ready(), now);
+    assert!(quorum.ready(operation(), head, 4, now));
+    // Another epoch's report does not count.
+    assert!(!quorum.ready(operation(), head, 5, now));
+    // An open without the report leaves readiness.
+    quorum.record([2; 16], 4, point(199, 1), CutoverStreamReportsV1::NONE, now);
+    assert!(!quorum.ready(operation(), head, 4, now));
+    // A report lives for its lifetime only.
+    quorum.record([2; 16], 4, point(199, 1), ready(), now);
+    assert!(!quorum.ready(operation(), head, 4, now + Duration::from_secs(61)));
+    // Unknown counting sets are never ready (fail closed).
+    let unknown = table(1, None);
+    unknown.record([1; 16], 4, point(199, 1), ready(), now);
+    assert!(!unknown.ready(operation(), head, 4, now));
+}
+
+// req: MIG-023, REP-006, CQA-003
+#[test]
+fn held_needs_prepared_members_at_p_for_this_attempt_and_readiness_never_counts() {
+    let quorum = table(1, any_registered(2));
+    let now = Instant::now();
+    let binding = attempt_binding(2);
+    quorum.record([1; 16], 4, binding.predecessor, ready(), now);
+    quorum.record([2; 16], 4, binding.predecessor, ready(), now);
+    assert_eq!(
+        quorum.held_state(&binding, now),
+        HeldState::Waiting,
+        "readiness is not evidence for Held"
+    );
+    quorum.record([1; 16], 4, binding.predecessor, prepared(&binding), now);
+    assert_eq!(quorum.held_state(&binding, now), HeldState::Waiting);
+    // A report of an earlier attempt, a position other than P, or another
+    // epoch does not count.
+    quorum.record(
+        [2; 16],
+        4,
+        binding.predecessor,
+        prepared(&attempt_binding(1)),
+        now,
+    );
+    assert_eq!(quorum.held_state(&binding, now), HeldState::Waiting);
+    quorum.record([2; 16], 4, point(99, 1), prepared(&binding), now);
+    assert_eq!(quorum.held_state(&binding, now), HeldState::Waiting);
+    quorum.record([2; 16], 3, binding.predecessor, prepared(&binding), now);
+    assert_eq!(quorum.held_state(&binding, now), HeldState::Waiting);
+    quorum.record([2; 16], 4, binding.predecessor, prepared(&binding), now);
+    assert_eq!(quorum.held_state(&binding, now), HeldState::Held);
+    let counts = quorum.counts(operation(), Some(binding.predecessor), now);
+    assert_eq!(counts.required, 2);
+    assert_eq!(counts.stage_ready, 2);
+    assert_eq!(counts.prepared, 0, "no proposal published yet");
+    quorum.set_proposal(Some(binding));
+    assert_eq!(
+        quorum
+            .counts(operation(), Some(binding.predecessor), now)
+            .prepared,
+        2
+    );
+}
+
+// req: MIG-023
+#[test]
+fn a_refusal_of_this_attempt_ends_the_wait_and_every_set_must_hold() {
+    let quorum = table(
+        1,
+        Some(vec![
+            CountingSet {
+                size: 2,
+                members: Some([[1; 16], [2; 16]].into_iter().collect()),
+            },
+            CountingSet {
+                size: 2,
+                members: Some([[3; 16], [4; 16]].into_iter().collect()),
+            },
+        ]),
+    );
+    let now = Instant::now();
+    let binding = attempt_binding(1);
+    for member in [[1; 16], [2; 16], [3; 16]] {
+        quorum.record(member, 4, binding.predecessor, prepared(&binding), now);
+    }
+    assert_eq!(
+        quorum.held_state(&binding, now),
+        HeldState::Waiting,
+        "the second set has one of two"
+    );
+    quorum.record([4; 16], 4, binding.predecessor, prepared(&binding), now);
+    assert_eq!(quorum.held_state(&binding, now), HeldState::Held);
+    quorum.record(
+        [4; 16],
+        4,
+        binding.predecessor,
+        CutoverStreamReportsV1 {
+            refused: Some(CutoverPrepareRefusalV1 {
+                operation_id: operation(),
+                attempt: binding.attempt.attempt,
+                class: CutoverPrepareRefusalClassV1::TrialFailed,
+            }),
+            ..CutoverStreamReportsV1::NONE
+        },
+        now,
+    );
+    assert_eq!(quorum.held_state(&binding, now), HeldState::Refused);
+    // A member outside every set changes nothing.
+    let outside = table(
+        1,
+        Some(vec![CountingSet {
+            size: 1,
+            members: Some([[1; 16]].into_iter().collect()),
+        }]),
+    );
+    outside.record([9; 16], 4, binding.predecessor, prepared(&binding), now);
+    assert_eq!(outside.held_state(&binding, now), HeldState::Waiting);
+}
+
+#[test]
+fn the_proposal_deadline_is_the_park_ceiling_less_the_swap_budget_and_at_most_the_quorum_timeout() {
+    assert_eq!(
+        proposal_deadline(Duration::from_secs(30)),
+        Duration::from_millis(riffdb_storage_api::CUTOVER_HOLD_MAX_DURATION_MS)
+            - PROPOSAL_SWAP_BUDGET
+    );
+    assert_eq!(
+        proposal_deadline(Duration::from_millis(500)),
+        Duration::from_millis(500)
+    );
+}
+
+// req: MIG-023
+#[tokio::test(start_paused = true)]
+async fn the_wait_wakes_on_each_report_and_ends_at_the_deadline() {
+    let quorum = table(1, any_registered(1));
+    let binding = attempt_binding(1);
+    let notify = tokio::sync::Notify::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let waiting = quorum.wait_held(&binding, deadline, || false, &notify);
+    tokio::pin!(waiting);
+    assert!(
+        futures_util::FutureExt::now_or_never(waiting.as_mut()).is_none(),
+        "nothing is prepared yet"
+    );
+    quorum.record(
+        [1; 16],
+        4,
+        binding.predecessor,
+        prepared(&binding),
+        Instant::now(),
+    );
+    assert_eq!(waiting.await, ProposalWait::Held);
+    let unprepared = table(1, any_registered(1));
+    assert_eq!(
+        unprepared
+            .wait_held(&binding, deadline, || false, &notify)
+            .await,
+        ProposalWait::Deadline
+    );
+}

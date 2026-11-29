@@ -160,6 +160,20 @@ impl RedbBootstrapRepository {
     }
 
     #[doc(hidden)]
+    pub fn validate_follower_open(
+        &self,
+        id: HoldId,
+        lineage: riffdb_storage_api::ChangelogLineageV3,
+        acknowledged: ChangelogHistoryPointV3,
+    ) -> Result<bool, Refusal> {
+        self.inner.verify()?;
+        Ok(self
+            .inner
+            .ports
+            .validate_replication_follower_open_v3(id, lineage, acknowledged)?)
+    }
+
+    #[doc(hidden)]
     pub fn is_follower_already_acknowledged(
         &self,
         id: HoldId,

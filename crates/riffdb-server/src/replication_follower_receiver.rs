@@ -695,7 +695,9 @@ impl FollowerReceiver {
             }
         };
         let Some(ReplicationItem::Frame(bytes)) = item else {
-            if item.is_some() {
+            // A held notice (`ADR-0380` decision 10) ends the stream like a
+            // clean end; acting on it is the prepared follower's (WP-959).
+            if item.is_some() && !matches!(item, Some(ReplicationItem::CutoverHeld(_))) {
                 return Err(storage(corrupt()));
             }
             if !self.vote_admits_lineage() {
@@ -1029,6 +1031,7 @@ impl FollowerReceiver {
         };
         let mut reports_position = true;
         let mut request = ReplicationRequest {
+            cutover_reports: Default::default(),
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
             leadership_epoch: lineage.leadership_epoch().get(),

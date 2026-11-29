@@ -16,6 +16,7 @@ fn attachment() -> ReplicationRequest {
     let history = manifest.fence().history();
     let lineage = history.lineage();
     ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: lineage.database_id(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),

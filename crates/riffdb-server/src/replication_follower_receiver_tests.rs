@@ -616,6 +616,7 @@ async fn continuous_receiver_cancelled_blocking_apply_retains_the_sole_writer_un
         .peer
         .source
         .open(ReplicationRequest {
+            cutover_reports: Default::default(),
             database_id: lineage.database_id(),
             history_incarnation: lineage.history_incarnation(),
             leadership_epoch: lineage.leadership_epoch().get(),

@@ -142,6 +142,7 @@ async fn replication_tls_real_source_transfers_complete_bootstrap_and_attaches_e
     .unwrap();
     assert_eq!(format!("{peer:?}"), "VerifiedReplicationPeer([redacted])");
     let request = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id,
         history_incarnation: history.lineage().history_incarnation(),
         leadership_epoch: history.lineage().leadership_epoch().get(),
@@ -552,6 +553,7 @@ async fn replication_peer_rejects_invalid_trust_before_sending_any_credential() 
     .unwrap();
     let denied = peer
         .open(ReplicationRequest {
+            cutover_reports: Default::default(),
             database_id: database_id(),
             history_incarnation: 7,
             leadership_epoch: 11,

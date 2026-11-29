@@ -42,6 +42,8 @@ pub(crate) struct ProposedOnlineCutover {
     pub(crate) attempt: NonZeroU64,
     /// `P`, the predecessor tail `C` is bound to.
     pub(crate) predecessor: ChangelogHistoryPointV3,
+    /// `C`'s position and history hash.
+    pub(crate) cutover: ChangelogHistoryPointV3,
 }
 
 /// Why the driver withdraws a `Proposed` attempt.
@@ -58,6 +60,13 @@ pub(crate) enum CutoverWithdrawalCause {
     /// as a membership change, the only such writer the proposal admits;
     /// the driver proposes again after the retry delay.
     Superseded,
+    /// The proposal was not held by its deadline (`ADR-0380` decisions 11
+    /// and 12); the driver proposes again after the retry delay.
+    Deadline,
+    /// A counting follower refused to prepare the attempt (`ADR-0380`
+    /// decisions 8 and 12); the driver proposes again once enough followers
+    /// are ready.
+    PrepareRefused,
 }
 
 impl CutoverWithdrawalCause {
@@ -66,12 +75,14 @@ impl CutoverWithdrawalCause {
             Self::Pause => OnlineMigrationWithdrawalReasonV1::Paused,
             Self::Abort => OnlineMigrationWithdrawalReasonV1::Aborted,
             Self::Superseded => OnlineMigrationWithdrawalReasonV1::MembershipChange,
+            Self::Deadline => OnlineMigrationWithdrawalReasonV1::Deadline,
+            Self::PrepareRefused => OnlineMigrationWithdrawalReasonV1::PrepareRefused,
         }
     }
 
     const fn rank(self) -> u8 {
         match self {
-            Self::Superseded => 0,
+            Self::Superseded | Self::Deadline | Self::PrepareRefused => 0,
             Self::Pause => 1,
             Self::Abort => 2,
         }
@@ -82,7 +93,7 @@ impl CutoverWithdrawalCause {
     pub(crate) const fn retries(self) -> bool {
         match self {
             Self::Pause | Self::Abort => false,
-            Self::Superseded => true,
+            Self::Superseded | Self::Deadline | Self::PrepareRefused => true,
         }
     }
 }
@@ -93,6 +104,8 @@ impl CutoverWithdrawalCause {
 pub(crate) struct CutoverProposalSignal {
     operation_id: ContractMigrationOperationId,
     requested: Mutex<Option<CutoverWithdrawalCause>>,
+    /// Wakes a proposal waiting for `Held(C)` when a request arrives.
+    notify: tokio::sync::Notify,
 }
 
 impl CutoverProposalSignal {
@@ -100,6 +113,7 @@ impl CutoverProposalSignal {
         Arc::new(Self {
             operation_id,
             requested: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
         })
     }
 
@@ -117,6 +131,14 @@ impl CutoverProposalSignal {
         if slot.is_none_or(|current| current.rank() < cause.rank()) {
             *slot = Some(cause);
         }
+        drop(slot);
+        // A stored permit: a waiter that registers after this still wakes.
+        self.notify.notify_one();
+    }
+
+    /// The wake-up a proposal waiting for `Held(C)` listens on.
+    pub(crate) const fn notified(&self) -> &tokio::sync::Notify {
+        &self.notify
     }
 
     pub(crate) fn requested(&self) -> Option<CutoverWithdrawalCause> {
@@ -175,6 +197,7 @@ pub(crate) fn activate_held_cutover(
         required_projections,
         attempt,
         predecessor,
+        cutover: _,
     } = proposed;
     let sealed = {
         let _receipt_guard = maintenance_storage.lock_online_receipt().map_err(|_| ())?;
@@ -339,7 +362,9 @@ pub(crate) fn withdraw_proposed_cutover(
         )
         .map_err(|_| ())?;
         let after = match cause {
-            CutoverWithdrawalCause::Superseded => maintenance
+            CutoverWithdrawalCause::Superseded
+            | CutoverWithdrawalCause::Deadline
+            | CutoverWithdrawalCause::PrepareRefused => maintenance
                 .read_online_contract_migration_receipt(operation_id)
                 .map_err(|_| ())?
                 .ok_or(())?,

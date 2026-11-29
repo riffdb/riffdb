@@ -250,7 +250,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
         Err(PublicWireError::MalformedEncoding)
     );
     let mut unknown = follower.encode_to_vec();
-    unknown.extend_from_slice(&[0x7a, 1, 1]); // field 15 remains unknown; 13 is fence evidence, 14 is reserved
+    unknown.extend_from_slice(&[0x9a, 0x01, 1, 1]); // field 19 remains unknown; 13 is fence evidence, 14 is reserved, 15 to 18 are the cutover reports
     assert_eq!(
         decode_public_message::<v1::StreamChangelogRequest>(&unknown).unwrap(),
         follower
@@ -272,6 +272,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
     }
     for code in 1..=10 {
         let response = v1::StreamChangelogResponse {
+            replication_protocol: 2,
             source_head: None,
             item: Some(v1::stream_changelog_response::Item::Refusal(code)),
         };
@@ -284,6 +285,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
     for code in [0, 11, -1] {
         assert!(
             validate_public_message(&v1::StreamChangelogResponse {
+                replication_protocol: 2,
                 source_head: None,
                 item: Some(v1::stream_changelog_response::Item::Refusal(code)),
             })
@@ -291,6 +293,7 @@ fn replication_wire_binds_the_complete_position_and_refuses_malformed_or_oversiz
         );
     }
     let oversized = v1::StreamChangelogResponse {
+        replication_protocol: 2,
         source_head: None,
         item: Some(v1::stream_changelog_response::Item::Frame(vec![
             0;
@@ -316,6 +319,7 @@ fn replication_source_head_is_optional_bounded_and_only_valid_with_a_frame() {
         administration_frontier: position(2),
     };
     let original = v1::StreamChangelogResponse {
+        replication_protocol: 2,
         item: Some(v1::stream_changelog_response::Item::Frame(vec![1, 2, 3])),
         source_head: Some(head),
     };
@@ -388,6 +392,7 @@ fn replication_source_head_is_optional_bounded_and_only_valid_with_a_frame() {
     assert!(decode_public_message::<v1::StreamChangelogResponse>(&encoded).is_err());
 
     let maximum_frame = v1::StreamChangelogResponse {
+        replication_protocol: 2,
         item: Some(v1::stream_changelog_response::Item::Frame(vec![
             7;
             32 * 1024
@@ -2898,6 +2903,7 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
         }
     }
     let manifest = v1::StreamChangelogResponse {
+        replication_protocol: 2,
         source_head: None,
         item: Some(v1::stream_changelog_response::Item::BootstrapManifest(
             vec![1; 512],
@@ -2905,6 +2911,7 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
     };
     assert!(validate_public_message(&manifest).is_ok());
     let page = v1::StreamChangelogResponse {
+        replication_protocol: 2,
         source_head: None,
         item: Some(v1::stream_changelog_response::Item::BootstrapPage(
             vec![1; 32 * 1024 * 1024 + 512],
@@ -2918,6 +2925,7 @@ fn bootstrap_replication_uses_the_same_rpc_with_bounded_manifest_page_and_attach
     ] {
         assert!(
             validate_public_message(&v1::StreamChangelogResponse {
+                replication_protocol: 2,
                 source_head: None,
                 item: Some(item),
             })
@@ -2994,6 +3002,7 @@ fn fence_evidence_phase_checks_selection_and_complete_wire_bounds() {
         minimum_resume: Some(point),
     };
     let response = v1::StreamChangelogResponse {
+        replication_protocol: 2,
         item: Some(v1::stream_changelog_response::Item::FenceEvidence(
             evidence.clone(),
         )),

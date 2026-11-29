@@ -41,6 +41,7 @@ async fn receiver_connection_recovers_exact_durable_pages_and_requires_source_eo
     publisher.observe_published_snapshot_v3(pin);
     let peer = PublishedReplicationSource::new(publications, jobs);
     let request = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: history.lineage().database_id(),
         phase: ReplicationPhase::Bootstrap {
             hold_id: [0x65; 16],
@@ -196,6 +197,7 @@ fn wire_fixture() -> (Manifest, Vec<u8>, ReplicationRequest) {
     );
     let lineage = manifest.fence().history().lineage();
     let request = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: lineage.database_id(),
         history_incarnation: lineage.history_incarnation(),
         leadership_epoch: lineage.leadership_epoch().get(),

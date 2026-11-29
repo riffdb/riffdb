@@ -17,6 +17,9 @@ pub enum OnlineCutoverTestPoint {
     /// After the receipt is durably `Proposed` (sidecar synced), before the
     /// driver decides between activation and withdrawal. No gate.
     ProposalDurable,
+    /// A quorum proposal's wait for `Held(C)` ended (held, deadline, refusal
+    /// or an operator's request), before it withdraws or activates. No gate.
+    ProposalWaitEnded,
     /// Inside the `Activating` critical section: the tail equals `P`, the
     /// store flag and the coordinator backstop are set, and `Activating` is
     /// not written yet; the gate still admits controls. No gate.

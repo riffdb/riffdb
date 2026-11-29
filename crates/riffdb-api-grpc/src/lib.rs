@@ -66,6 +66,7 @@ pub use server::*;
 #[cfg(all(feature = "client", feature = "server"))]
 mod replication_client;
 #[cfg(feature = "server")]
+mod replication_cutover;
 mod replication_fence;
 #[cfg(feature = "server")]
 mod replication_progress;

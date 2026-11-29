@@ -11,10 +11,16 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 pub use riffdb_errors::ReplicationStreamErrorV3;
 use riffdb_types::{DatabaseId, DualFrontier};
+#[path = "replication_cutover.rs"]
+mod cutover;
 #[path = "replication_progress.rs"]
 mod progress;
 #[path = "replication_request.rs"]
 mod request;
+pub use cutover::{
+    CutoverAttemptV1, CutoverPrepareRefusalClassV1, CutoverPrepareRefusalV1,
+    CutoverStreamReportsV1, REPLICATION_PROTOCOL_REVISION,
+};
 pub use progress::{ReplicationFrame, ReplicationSourceHead};
 #[path = "replication_statistics.rs"]
 mod statistics;
@@ -49,6 +55,9 @@ pub struct ReplicationRequest {
     pub maximum_frame_bytes: u64,
     /// Peer maximum transitions; never overrides the production ceiling.
     pub maximum_transitions: u64,
+    /// Contract cutover reports (`ADR-0380` decisions 2 and 8), admissible
+    /// only on a registered follower's acknowledged open.
+    pub cutover_reports: CutoverStreamReportsV1,
 }
 
 /// API-neutral phase selection. Manifest bytes use the accepted external V1
@@ -95,6 +104,9 @@ pub enum ReplicationItem {
     BootstrapManifest(Vec<u8>),
     /// Complete bounded bootstrap page.
     BootstrapPage(Vec<u8>),
+    /// The source holds this cutover and is activating it (`ADR-0380`
+    /// decision 10); no frame follows on the stream.
+    CutoverHeld(CutoverAttemptV1),
 }
 impl std::fmt::Debug for ReplicationItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -112,6 +124,7 @@ impl ReplicationItem {
         }
         let (bytes, limit) = match self {
             Self::FenceEvidence(_) => return false,
+            Self::CutoverHeld(_) => return true,
             Self::Frame(bytes) => (bytes.as_ref(), 32 * 1024 * 1024),
             Self::BootstrapManifest(bytes) => (bytes.as_slice(), 512),
             Self::BootstrapPage(bytes) => (bytes.as_slice(), 32 * 1024 * 1024 + 512),
@@ -389,6 +402,8 @@ enum Emission {
     FenceEvidence(PrimaryFenceRequestV1, ChangelogHistoryPointV3),
     FenceEnd,
     Tail,
+    /// A held notice was emitted; only the end of the stream follows.
+    HeldEnd,
     Manifest,
     Pages(u32),
 }
@@ -408,6 +423,11 @@ impl Emission {
             }
             (Self::FenceEnd, None) => true,
             (Self::Tail, None | Some(ReplicationItem::Frame(_))) => true,
+            (Self::Tail, Some(ReplicationItem::CutoverHeld(_))) => {
+                *self = Self::HeldEnd;
+                true
+            }
+            (Self::HeldEnd, None) => true,
             (Self::Manifest, Some(ReplicationItem::BootstrapManifest(_))) => {
                 *self = Self::Pages(0);
                 true

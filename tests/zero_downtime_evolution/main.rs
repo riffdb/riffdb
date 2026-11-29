@@ -984,6 +984,7 @@ async fn test_stream_changelog_refuses_a_non_v3_catalog() -> TestResult<()> {
                 attachment: None,
                 follower_hold_id: Vec::new(),
                 fence_evidence: None,
+                ..Default::default()
             });
             req.metadata_mut().insert("authorization", auth);
             req.metadata_mut()

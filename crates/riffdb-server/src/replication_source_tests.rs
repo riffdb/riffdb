@@ -36,6 +36,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
     let source = PublishedReplicationSource::new(publications, jobs);
     let id = [0x62; 16];
     let request = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: history.lineage().database_id(),
         phase: ReplicationPhase::Bootstrap {
             hold_id: id,
@@ -334,6 +335,7 @@ async fn production_source_bootstrap_resumes_exact_pages_and_attaches_to_retaine
             lineage: request_lineage(&request).unwrap(),
             request,
             publications: source.publications.clone(),
+            cutover_quorum: None,
             permit: Arc::new(
                 Arc::new(tokio::sync::Semaphore::new(1))
                     .try_acquire_owned()

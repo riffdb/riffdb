@@ -422,6 +422,7 @@ pub(super) async fn open_managed_with_maintenance(
         }
     }
     let request = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: source.lineage.database_id(),
         history_incarnation: source.lineage.history_incarnation(),
         leadership_epoch: source.lineage.leadership_epoch().get(),
@@ -475,6 +476,7 @@ async fn try_repoint_follower_across_switchover(
         return Ok(false);
     }
     let tail_req = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: source.lineage.database_id(),
         history_incarnation: source.lineage.history_incarnation(),
         leadership_epoch: source.lineage.leadership_epoch().get(),

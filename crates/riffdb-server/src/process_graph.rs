@@ -797,8 +797,32 @@ impl ProductionGraphBuilder {
             });
             stepper
         });
-        let replication_source = replication_source
-            .map(|source| source.with_coordinator(coordinator.control_plane_executor()));
+        // `ADR-0380`: under quorum acknowledgement a contract cutover is
+        // proposed only once enough followers are ready and activated only
+        // once it is held; the source records the followers' reports.
+        let cutover_quorum = match replication_quorum.commit_acknowledgement {
+            crate::config::CommitAcknowledgementMode::Quorum {
+                required_followers,
+                timeout,
+            } if replication_source.is_some() => Some(crate::cutover_quorum::CutoverQuorum::new(
+                crate::cutover_quorum::CutoverQuorumPolicy {
+                    k: required_followers,
+                    quorum_ack_timeout: timeout,
+                    voters: configured_voter_ids.clone(),
+                },
+                crate::replication_source::IDLE_LIMIT.saturating_mul(2),
+                crate::cutover_quorum::CutoverQuorum::counting_sets_for(
+                    storage.shared_read_ports(),
+                    configured_voter_ids.clone(),
+                ),
+            )),
+            _ => None,
+        };
+        let replication_source = replication_source.map(|source| {
+            source
+                .with_coordinator(coordinator.control_plane_executor())
+                .with_cutover_quorum(cutover_quorum.clone())
+        });
         let empty_projection_registry = ProjectionSchemaRegistry::new(Vec::new())
             .expect("the empty checked projection registry is valid");
         let projection_notifier = ProjectionNotifier::from_registry(&empty_projection_registry);
@@ -1458,6 +1482,7 @@ impl ProductionGraphBuilder {
             coordinator: Some(coordinator),
             blocking: Some(blocking),
             quiesced_for_cutover: None,
+            cutover_quorum,
         })
     }
 }
@@ -1549,6 +1574,10 @@ pub(crate) struct RunningProductionGraph {
     coordinator: Option<RunningCommandCoordinator>,
     blocking: Option<BlockingPortDriver>,
     quiesced_for_cutover: Option<QuiescedCutoverState>,
+    /// The contract cutover quorum of a quorum-acknowledging primary
+    /// (`ADR-0380` decisions 1, 2 and 10); `None` when the cutover is held
+    /// at once (local acknowledgement or no replication source).
+    cutover_quorum: Option<Arc<crate::cutover_quorum::CutoverQuorum>>,
 }
 
 struct QuiescedCutoverState {
@@ -1704,6 +1733,12 @@ impl RunningProductionGraph {
     /// Cloneable pure-read shared handle over the live redb database.
     pub(crate) fn shared_read_ports(&self) -> riffdb_storage_redb::RedbSharedPorts {
         self.storage.shared_read_ports()
+    }
+
+    /// The contract cutover quorum, when this generation is a
+    /// quorum-acknowledging primary (`ADR-0380`).
+    pub(crate) fn cutover_quorum(&self) -> Option<Arc<crate::cutover_quorum::CutoverQuorum>> {
+        self.cutover_quorum.clone()
     }
 
     /// The hold points of this generation's writers outside the cutover gate

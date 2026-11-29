@@ -1144,6 +1144,26 @@ fn expected_enum_values() -> BTreeSet<String> {
             "CONTRACT_MIGRATION_APPLY_CONFIRMATION_ALLOW_APPLY_CONTRACT_MIGRATION",
         ),
         (
+            "riffdb.v1.CutoverPrepareRefusalClass",
+            0,
+            "CUTOVER_PREPARE_REFUSAL_CLASS_UNSPECIFIED",
+        ),
+        (
+            "riffdb.v1.CutoverPrepareRefusalClass",
+            1,
+            "CUTOVER_PREPARE_REFUSAL_CLASS_TRIAL_FAILED",
+        ),
+        (
+            "riffdb.v1.CutoverPrepareRefusalClass",
+            2,
+            "CUTOVER_PREPARE_REFUSAL_CLASS_VOTE_ABOVE_STREAM_EPOCH",
+        ),
+        (
+            "riffdb.v1.CutoverPrepareRefusalClass",
+            3,
+            "CUTOVER_PREPARE_REFUSAL_CLASS_NOT_AT_PREDECESSOR",
+        ),
+        (
             "riffdb.v1.ContractMigrationFailureClass",
             0,
             "CONTRACT_MIGRATION_FAILURE_CLASS_UNSPECIFIED",

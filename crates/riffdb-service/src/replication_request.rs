@@ -23,6 +23,12 @@ impl ReplicationRequest {
             return Err(invalid());
         }
         let epoch = LeadershipEpochV1::new(self.leadership_epoch).ok_or_else(invalid)?;
+        if !self
+            .cutover_reports
+            .admissible_on(matches!(self.phase, ReplicationPhase::Follower { .. }))
+        {
+            return Err(invalid());
+        }
         let hold = match &self.phase {
             ReplicationPhase::FenceEvidence { request } if self.after_sequence != 0 => {
                 let target = request.target();

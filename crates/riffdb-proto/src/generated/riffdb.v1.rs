@@ -6377,6 +6377,34 @@ pub struct StreamChangelogRequest {
     pub follower_hold_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, optional, tag = "13")]
     pub fence_evidence: ::core::option::Option<ReplicationFenceEvidenceRequest>,
+    #[prost(bytes = "vec", tag = "15")]
+    pub stage_ready_operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "16")]
+    pub prepared_cutover: ::core::option::Option<CutoverAttempt>,
+    #[prost(uint32, tag = "17")]
+    pub replication_protocol: u32,
+    #[prost(message, optional, tag = "18")]
+    pub prepare_refused: ::core::option::Option<CutoverPrepareRefusal>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CutoverAttempt {
+    #[prost(bytes = "vec", tag = "1")]
+    pub operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub attempt: u64,
+    #[prost(uint64, tag = "3")]
+    pub cutover_sequence: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub cutover_history_hash: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CutoverPrepareRefusal {
+    #[prost(bytes = "vec", tag = "1")]
+    pub operation_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub attempt: u64,
+    #[prost(enumeration = "CutoverPrepareRefusalClass", tag = "3")]
+    pub refusal_class: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReplicationAcknowledgement {
@@ -6411,7 +6439,9 @@ pub struct ReplicationSourceHead {
 pub struct StreamChangelogResponse {
     #[prost(message, optional, tag = "5")]
     pub source_head: ::core::option::Option<ReplicationSourceHead>,
-    #[prost(oneof = "stream_changelog_response::Item", tags = "1, 2, 3, 4, 6")]
+    #[prost(uint32, tag = "9")]
+    pub replication_protocol: u32,
+    #[prost(oneof = "stream_changelog_response::Item", tags = "1, 2, 3, 4, 6, 8")]
     pub item: ::core::option::Option<stream_changelog_response::Item>,
 }
 /// Nested message and enum types in `StreamChangelogResponse`.
@@ -6428,6 +6458,8 @@ pub mod stream_changelog_response {
         BootstrapPage(::prost::alloc::vec::Vec<u8>),
         #[prost(message, tag = "6")]
         FenceEvidence(super::ReplicationFenceEvidence),
+        #[prost(message, tag = "8")]
+        CutoverHeld(super::CutoverAttempt),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -6639,6 +6671,44 @@ pub mod demote_primary_to_follower_response {
         Receipt(super::DemotedPrimaryReceipt),
         #[prost(enumeration = "super::PrimaryFenceRefusal", tag = "2")]
         Refusal(i32),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CutoverPrepareRefusalClass {
+    Unspecified = 0,
+    TrialFailed = 1,
+    VoteAboveStreamEpoch = 2,
+    NotAtPredecessor = 3,
+}
+impl CutoverPrepareRefusalClass {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CUTOVER_PREPARE_REFUSAL_CLASS_UNSPECIFIED",
+            Self::TrialFailed => "CUTOVER_PREPARE_REFUSAL_CLASS_TRIAL_FAILED",
+            Self::VoteAboveStreamEpoch => {
+                "CUTOVER_PREPARE_REFUSAL_CLASS_VOTE_ABOVE_STREAM_EPOCH"
+            }
+            Self::NotAtPredecessor => "CUTOVER_PREPARE_REFUSAL_CLASS_NOT_AT_PREDECESSOR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CUTOVER_PREPARE_REFUSAL_CLASS_UNSPECIFIED" => Some(Self::Unspecified),
+            "CUTOVER_PREPARE_REFUSAL_CLASS_TRIAL_FAILED" => Some(Self::TrialFailed),
+            "CUTOVER_PREPARE_REFUSAL_CLASS_VOTE_ABOVE_STREAM_EPOCH" => {
+                Some(Self::VoteAboveStreamEpoch)
+            }
+            "CUTOVER_PREPARE_REFUSAL_CLASS_NOT_AT_PREDECESSOR" => {
+                Some(Self::NotAtPredecessor)
+            }
+            _ => None,
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

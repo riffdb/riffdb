@@ -94,6 +94,7 @@ async fn managed_receiver(eof: bool) {
         ),
     );
     let request = ReplicationRequest {
+        cutover_reports: Default::default(),
         database_id: history.lineage().database_id(),
         history_incarnation: history.lineage().history_incarnation(),
         leadership_epoch: history.lineage().leadership_epoch().get(),
