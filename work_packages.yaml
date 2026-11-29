@@ -38547,7 +38547,21 @@ work_packages:
   closure:
     status: complete
     completed_at: '2026-11-28'
-    requirements_satisfied: [END-005, END-007, END-025, END-026, END-013, END-018, END-019]
+    requirements_satisfied: [END-025, END-026, END-013, END-018, END-019]
+    requirements_partial:
+      END-005: >-
+        Proven here, the closed fault manifest (catalog and schedule with drift rejection,
+        witnessed action results) and the harness that runs a recorded workload against it.
+        Open, mixed reads, writes, workflows, events, live queries, hot and cold keys,
+        tenants, and all four language clients, owned by WP-973 (workload) and WP-974
+        (scenario set); the history-phase steps (promotion, rebootstrap, retirement, prune
+        and recycle) need the control plane, owned by WP-983 and WP-985.
+      END-007: >-
+        Proven here, the bounded redaction-safe observation record (RSS, database and backup
+        bytes, applied sequence, restarts, error counts, exact latency maxima, throughput
+        counts). Open, generation, watermark and tombstone, queue, consumer, projection, and
+        conformance observations, owned by WP-973 and WP-974, with the qualifying evidence
+        recorded by WP-975, which also claims END-007.
     evidence: >-
       riffdb_testkit_server::endurance (6545113ee, cb8978c5c, 95b4a4904) is the harness: versioned topology,
       manifest, catalog, schedule, action-result, observation, ledger, provider-summary,
