@@ -20,7 +20,7 @@ fn main() {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "operation\t{}\t{:?}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{}\t{}",
+            "operation\t{}\t{:?}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{:?}\t{}\t{}\t{}\t{:?}",
             entry.operation.tag(),
             entry.operation,
             entry.proto_request,
@@ -33,6 +33,7 @@ fn main() {
             entry.audiences.len(),
             bounds,
             mappings,
+            entry.cutover_hold,
         );
     }
     for entry in MAINTENANCE_OPERATIONS {

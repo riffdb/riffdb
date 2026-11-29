@@ -6,7 +6,9 @@
 //! no validation or I/O. Offline generators consume the inventory and emit
 //! adapters into their owning crates.
 
-use riffdb_types::{CapabilityPermissionKindV1, ServiceIngressKindV1, ServiceOperationV1};
+use riffdb_types::{
+    CapabilityPermissionKindV1, CutoverHoldClassV1, ServiceIngressKindV1, ServiceOperationV1,
+};
 
 /// Registry schema version. Advance only with a reviewed generator change.
 pub const OPERATION_REGISTRY_VERSION: u32 = 1;
@@ -117,6 +119,9 @@ pub struct OperationDeclaration {
     pub audiences: &'static [OperationAudience],
     /// Closed message-root mappings; field expansion is descriptor-driven.
     pub field_map: &'static [FieldMapping],
+    /// How the operation meets an open cutover proposal (`ADR-0380`
+    /// decision 3); generated into `ServiceOperationV1::cutover_hold_class`.
+    pub cutover_hold: CutoverHoldClassV1,
 }
 
 const ALL_INGRESS: &[ServiceIngressKindV1] = &ServiceIngressKindV1::ALL;
@@ -190,7 +195,8 @@ const ROOT_FIELD_MAP: &[FieldMapping] = &[
 macro_rules! declaration_with_types_and_bounds {
     ($operation:ident, $package:literal, $request:literal, $response:literal,
      $dto_request:expr, $dto_result:expr, $bounds:ident,
-     $permission:ident, $idempotency:ident, $redaction:ident, $audience:ident) => {
+     $permission:ident, $idempotency:ident, $redaction:ident, $audience:ident,
+     $hold:ident) => {
         OperationDeclaration {
             operation: ServiceOperationV1::$operation,
             proto_request: concat!($package, ".", $request),
@@ -204,6 +210,7 @@ macro_rules! declaration_with_types_and_bounds {
             output_redaction: OutputRedactionClass::$redaction,
             audiences: $audience,
             field_map: ROOT_FIELD_MAP,
+            cutover_hold: CutoverHoldClassV1::$hold,
         }
     };
 }
@@ -211,7 +218,8 @@ macro_rules! declaration_with_types_and_bounds {
 macro_rules! declaration_with_types {
     ($operation:ident, $package:literal, $request:literal, $response:literal,
      $dto_request:expr, $dto_result:expr,
-     $permission:ident, $idempotency:ident, $redaction:ident, $audience:ident) => {
+     $permission:ident, $idempotency:ident, $redaction:ident, $audience:ident,
+     $hold:ident) => {
         declaration_with_types_and_bounds!(
             $operation,
             $package,
@@ -223,14 +231,16 @@ macro_rules! declaration_with_types {
             $permission,
             $idempotency,
             $redaction,
-            $audience
+            $audience,
+            $hold
         )
     };
 }
 
 macro_rules! declaration {
     ($operation:ident, $package:literal, $request:literal, $response:literal,
-     $permission:ident, $idempotency:ident, $redaction:ident, $audience:ident) => {
+     $permission:ident, $idempotency:ident, $redaction:ident, $audience:ident,
+     $hold:ident) => {
         declaration_with_types!(
             $operation,
             $package,
@@ -241,7 +251,8 @@ macro_rules! declaration {
             $permission,
             $idempotency,
             $redaction,
-            $audience
+            $audience,
+            $hold
         )
     };
 }
@@ -258,7 +269,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ValidateContract,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         ExplainCommand,
@@ -268,7 +280,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ExplainCommand,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         DeployContract,
@@ -278,7 +291,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         DeployContract,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         GetActiveContract,
@@ -288,7 +302,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadContract,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         GetContractVersion,
@@ -298,7 +313,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadContract,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration_with_types_and_bounds!(
         ExecuteCommand,
@@ -311,7 +327,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InvokeCommand,
         IdempotentMutation,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         ResolveCommandOutcome,
@@ -323,7 +340,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InvokeCommand,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         GetEntity,
@@ -333,7 +351,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadEntity,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         ScanIndex,
@@ -343,7 +362,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ScanIndex,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         QueryProjection,
@@ -353,7 +373,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         QueryProjection,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         GetProjectionStatus,
@@ -363,7 +384,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadProjectionStatus,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         GetCommit,
@@ -373,7 +395,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadCommit,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration!(
         ScanCommits,
@@ -383,7 +406,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ScanCommits,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         SubscribeToCommits,
@@ -395,7 +419,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         SubscribeCommits,
         StreamingRead,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration!(
         TraceProvenance,
@@ -405,7 +430,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadProvenance,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         GetHealth,
@@ -417,7 +443,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadHealth,
         ReadOnly,
         ServiceRedacted,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Read
     ),
     declaration_with_types!(
         GetStatistics,
@@ -429,7 +456,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadStatistics,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         CreateCapability,
@@ -441,7 +469,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         CreateCapability,
         IdempotentMutation,
         Secret,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         RevokeCapability,
@@ -451,7 +480,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         RevokeCapability,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         ListPendingOutboxDeliveries,
@@ -461,7 +491,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InspectOutbox,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         DiscoverCommandTools,
@@ -471,7 +502,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadContract,
         ReadOnly,
         ServiceRedacted,
-        AGENT_AUDIENCE
+        AGENT_AUDIENCE,
+        Read
     ),
     declaration!(
         DiscoverResources,
@@ -481,7 +513,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadContract,
         ReadOnly,
         ServiceRedacted,
-        AGENT_AUDIENCE
+        AGENT_AUDIENCE,
+        Read
     ),
     declaration_with_types!(
         DescribeContract,
@@ -493,7 +526,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ReadContract,
         ReadOnly,
         ServiceRedacted,
-        AGENT_AUDIENCE
+        AGENT_AUDIENCE,
+        Read
     ),
     declaration_with_types!(
         CheckQuery,
@@ -505,7 +539,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         CheckAdHocQuery,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration_with_types!(
         ExplainQuery,
@@ -517,7 +552,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ExplainAdHocQuery,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration_with_types!(
         ExecuteQuery,
@@ -529,7 +565,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ExecuteAdHocQuery,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         DeployQueryModule,
@@ -539,7 +576,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         DeployContract,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types_and_bounds!(
         ApplyContractMigration,
@@ -552,7 +590,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         MigrateContract,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         DescribeEvent,
@@ -562,7 +601,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeEventStream,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         ReplayEvents,
@@ -572,7 +612,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeEventStream,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration!(
         TailEvents,
@@ -582,7 +623,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeEventStream,
         StreamingRead,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration!(
         ExecuteProjectedQuery,
@@ -592,7 +634,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ExecuteNamedQuery,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         DeployReactiveModule,
@@ -602,7 +645,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         DeployContract,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         ConsumeEventStream,
@@ -612,7 +656,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeEventStream,
         StreamingRead,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         AcknowledgeEventStream,
@@ -624,7 +669,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeEventStream,
         IdempotentMutation,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         NegativeAcknowledgeEventStream,
@@ -636,7 +682,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeEventStream,
         IdempotentMutation,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         SeekEventStreamConsumer,
@@ -648,7 +695,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         SeekEventStreamConsumer,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         RetireEventStreamConsumer,
@@ -660,7 +708,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         SeekEventStreamConsumer,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         GetEventStreamConsumerStatus,
@@ -672,7 +721,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeEventStream,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         WatchNamedQuery,
@@ -684,7 +734,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         WatchNamedQuery,
         StreamingRead,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Read
     ),
     declaration!(
         ConsumeContextualSubscription,
@@ -694,7 +745,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeContextualSubscription,
         StreamingRead,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         AcknowledgeContextualSubscription,
@@ -706,7 +758,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeContextualSubscription,
         IdempotentMutation,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         NegativeAcknowledgeContextualSubscription,
@@ -718,7 +771,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeContextualSubscription,
         IdempotentMutation,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         GetContextualSubscriptionStatus,
@@ -730,7 +784,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeContextualSubscription,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types_and_bounds!(
         ExecuteContextualReaction,
@@ -743,7 +798,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         ConsumeContextualSubscription,
         IdempotentMutation,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         GetReactiveWakeup,
@@ -755,7 +811,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         WatchNamedQuery,
         ReadOnly,
         ServiceRedacted,
-        APP_AUDIENCE
+        APP_AUDIENCE,
+        Write
     ),
     declaration_with_types_and_bounds!(
         StartApplicationInstallation,
@@ -768,7 +825,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         GetApplicationInstallation,
@@ -778,7 +836,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         StartApplicationExport,
@@ -790,7 +849,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         GetApplicationExportPage,
@@ -802,7 +862,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         GetApplicationExport,
@@ -814,7 +875,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         CancelApplicationExport,
@@ -826,7 +888,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         StartApplicationReimport,
@@ -838,7 +901,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types_and_bounds!(
         ApplyApplicationReimportPage,
@@ -851,7 +915,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         GetApplicationReimport,
@@ -863,7 +928,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration_with_types!(
         CancelApplicationReimport,
@@ -875,7 +941,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InstallApplication,
         IdempotentMutation,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Write
     ),
     declaration!(
         InspectVectorState,
@@ -885,7 +952,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
         InspectVectorState,
         ReadOnly,
         OperatorProtected,
-        OPERATOR_AUDIENCE
+        OPERATOR_AUDIENCE,
+        Read
     ),
     OperationDeclaration {
         ingress: &[
@@ -900,7 +968,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             AdministerCapabilities,
             IdempotentMutation,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Write
         )
     },
     OperationDeclaration {
@@ -916,7 +985,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             AdministerCapabilities,
             IdempotentMutation,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Write
         )
     },
     OperationDeclaration {
@@ -932,7 +1002,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             FenceReplicationPrimary,
             IdempotentMutation,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Control
         )
     },
     OperationDeclaration {
@@ -951,7 +1022,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             ReplicateChangelog,
             StreamingRead,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Control
         )
     },
     OperationDeclaration {
@@ -967,7 +1039,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             AdministerCapabilities,
             IdempotentMutation,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Control
         )
     },
     // Input-bound outcome recovery: the request is the original command
@@ -989,7 +1062,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             InvokeCommand,
             ReadOnly,
             ServiceRedacted,
-            APP_AUDIENCE
+            APP_AUDIENCE,
+            Write
         )
     },
     // Operator abandon of one stuck saga (`ADR-0381` decision 9): the
@@ -1011,7 +1085,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             ExecuteSaga,
             IdempotentMutation,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Write
         )
     },
     // Operator acknowledgement of a retired promotion's lost external receipt
@@ -1031,7 +1106,8 @@ pub const OPERATIONS: [OperationDeclaration; 65] = [
             AdministerCapabilities,
             IdempotentMutation,
             OperatorProtected,
-            OPERATOR_AUDIENCE
+            OPERATOR_AUDIENCE,
+            Write
         )
     },
 ];
@@ -1385,6 +1461,57 @@ mod tests {
                 .map(|mapping| mapping.proto_path)
                 .collect::<BTreeSet<_>>();
             assert_eq!(paths.len(), entry.field_map.len());
+        }
+    }
+
+    // req: MIG-022
+    #[test]
+    fn every_operation_has_its_declared_cutover_hold_class_generated_and_no_mutation_passes() {
+        for entry in OPERATIONS {
+            assert_eq!(
+                entry.operation.cutover_hold_class(),
+                entry.cutover_hold,
+                "generated class of {:?} is stale; run scripts/generate-operation-adapters",
+                entry.operation
+            );
+            if entry.idempotency == IdempotencyClass::IdempotentMutation {
+                assert_ne!(
+                    entry.cutover_hold,
+                    CutoverHoldClassV1::Read,
+                    "{:?} mutates and must not pass an open proposal",
+                    entry.operation
+                );
+            }
+        }
+        // ADR-0380 decisions 4 and 17: the primary fence and the replication
+        // stream never park; writes and quorum-audited reads always do.
+        for (operation, class) in [
+            (
+                ServiceOperationV1::FenceReplicationPrimary,
+                CutoverHoldClassV1::Control,
+            ),
+            (
+                ServiceOperationV1::StreamChangelog,
+                CutoverHoldClassV1::Control,
+            ),
+            (
+                ServiceOperationV1::ExecuteCommand,
+                CutoverHoldClassV1::Write,
+            ),
+            (ServiceOperationV1::GetCommit, CutoverHoldClassV1::Write),
+            (ServiceOperationV1::GetStatistics, CutoverHoldClassV1::Write),
+            (
+                ServiceOperationV1::AcknowledgeEventStream,
+                CutoverHoldClassV1::Write,
+            ),
+            (ServiceOperationV1::GetEntity, CutoverHoldClassV1::Read),
+            (
+                ServiceOperationV1::GetActiveContract,
+                CutoverHoldClassV1::Read,
+            ),
+            (ServiceOperationV1::GetHealth, CutoverHoldClassV1::Read),
+        ] {
+            assert_eq!(operation.cutover_hold_class(), class, "{operation:?}");
         }
     }
 }

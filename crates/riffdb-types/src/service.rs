@@ -149,6 +149,27 @@ pub enum ServiceOperationV1 {
     AcknowledgePromotionReceiptLoss,
 }
 
+/// How an operation meets an open contract cutover proposal at the
+/// `CutoverHoldGate` (`ADR-0380` decisions 3, 4 and 17).
+///
+/// The class is declared once per operation in the operation registry and
+/// generated into [`ServiceOperationV1::cutover_hold_class`]; no request,
+/// credential or configuration chooses it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum CutoverHoldClassV1 {
+    /// A write, or an audited operation whose answer waits for the quorum
+    /// today: it parks while a proposal is open and during the swap.
+    Write,
+    /// A read that commits nothing: it passes while a proposal is open and
+    /// parks only for the local swap, when reads close.
+    Read,
+    /// A control that must answer without parking while a proposal is open
+    /// (status, pause, resume, abort, primary fence, replication streams).
+    Control,
+}
+
+include!("generated/service_operation_cutover_hold.rs");
+
 impl ServiceOperationV1 {
     /// Every accepted v1 service operation, in tag order.
     pub const ALL: [Self; 65] = [
