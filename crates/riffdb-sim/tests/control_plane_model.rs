@@ -21,7 +21,11 @@
 //!   history (ADR-0403 decision 9), which a lagging voter changes only by
 //!   applying the step;
 //! - no suffix truncation of a node joining a promoted history removes a
-//!   released commit.
+//!   released commit;
+//! - reports rank by (lineage epoch, sequence), so a voter holding a longer
+//!   unreleased suffix of an older epoch is never designated over a released
+//!   commit of a later one (a fixed state; ranking by sequence alone is its
+//!   negative control).
 //!
 //! A follower behind an epoch step acknowledges a write of its older epoch
 //! on the stepped chain (0b8debc36): the source admits an acknowledgement
@@ -104,6 +108,9 @@ enum Variant {
     /// A node joining a promoted history truncates to its own latest
     /// boundary rather than to its common prefix with the designee.
     TruncatesToBoundary,
+    /// The leader ranks reports by sequence alone, ignoring their lineage
+    /// epoch.
+    RanksBySequence,
 }
 
 /// Where the designee of a `Fork` designation crashes and restarts.
@@ -345,10 +352,17 @@ impl World {
         if reporters.len() < 2 {
             return None;
         }
+        let rank = |tail: (u64, u64)| {
+            if self.variant == Variant::RanksBySequence {
+                (tail.1, tail.0)
+            } else {
+                tail
+            }
+        };
         let best = reporters
             .iter()
             .map(|&id| self.nodes[id].tail())
-            .max()
+            .max_by_key(|&tail| rank(tail))
             .expect("reports");
         let (latest_epoch, latest, latest_kind) = *self.designations.last().expect("seeded");
         let top = reporters
@@ -663,6 +677,46 @@ fn continue_with_a_lagging_voter(variant: Variant) {
     }
 }
 
+/// Lineage ranking over a fixed state (no interleaving to explore): node 1
+/// promoted at epoch 3 by `Fork` and released `x1`; node 2, which never
+/// joined the promoted history, holds a longer epoch-2 suffix the deposed
+/// primary sent it but never released. The leader of epoch 4 ranks by
+/// (lineage epoch, sequence) and designates node 1, continuing it; ranking
+/// by sequence would designate node 2, which lacks `x1`.
+fn designate_over_a_stale_lineage_suffix(variant: Variant) -> (usize, Designation) {
+    let entry = |epoch, seq, writer, kind| Entry {
+        epoch,
+        seq,
+        writer,
+        kind,
+    };
+    let mut world = World::new(variant);
+    let genesis = world.nodes[0].log[0];
+    let w1 = entry(2, 2, 0, Kind::Write);
+    let x1 = entry(3, 4, 1, Kind::Write);
+    world.nodes[0].alive = false;
+    world.nodes[1].log = vec![genesis, w1, entry(3, 3, 1, Kind::Promotion), x1];
+    world.nodes[1].lineage = 3;
+    world.nodes[2].log = vec![
+        genesis,
+        w1,
+        entry(2, 3, 0, Kind::Write),
+        entry(2, 4, 0, Kind::Write),
+        entry(2, 5, 0, Kind::Write),
+    ];
+    for node in &mut world.nodes[1..] {
+        node.vote = 4;
+    }
+    world.released = vec![w1, x1];
+    world.writers.insert(3, 1);
+    world.designations.push((3, 1, Designation::Fork));
+    world.promotions.insert(3, 1);
+    world.check_lineages();
+    let designated = world.designate(4).expect("two reporters");
+    world.finish();
+    designated
+}
+
 fn explore(model: fn()) {
     shuttle::check_random_with_seed(model, SEED, BUDGET);
 }
@@ -719,6 +773,30 @@ fn a_continued_primary_steps_while_a_voter_lags() {
     assert!(
         STEPPED_WITH_LOWER_EPOCH_ACK.load(Ordering::Relaxed) > 0,
         "no run stepped while a lagging voter acknowledged an older receipt"
+    );
+}
+
+#[test]
+fn a_stale_lineage_suffix_is_never_designated_over_a_released_commit() {
+    assert_eq!(
+        designate_over_a_stale_lineage_suffix(Variant::Correct),
+        (1, Designation::Continue)
+    );
+}
+
+#[test]
+fn a_ranking_by_sequence_alone_is_caught() {
+    let payload = std::panic::catch_unwind(|| {
+        designate_over_a_stale_lineage_suffix(Variant::RanksBySequence)
+    })
+    .expect_err("the broken ranking is caught");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.contains("designee 2 at 4 lacks released"),
+        "caught by another check: {message}"
     );
 }
 
