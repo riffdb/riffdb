@@ -1700,7 +1700,13 @@ fn control_contract_migration(
         }
         (
             ContractMigrationControlAction::Pause,
-            O::Paused | O::Complete | O::FailedClosed | O::Aborted | O::CuttingOver,
+            O::Paused
+            | O::Complete
+            | O::FailedClosed
+            | O::Aborted
+            | O::CuttingOver
+            | O::Proposed
+            | O::Activating,
         ) => {}
         (ContractMigrationControlAction::Resume, O::Paused) => {
             controller
@@ -1753,7 +1759,10 @@ fn control_contract_migration(
                 return Err(ContractMigrationControlPortError::Unavailable);
             }
         }
-        (ContractMigrationControlAction::Resume, O::CuttingOver | O::Complete) => {}
+        (
+            ContractMigrationControlAction::Resume,
+            O::CuttingOver | O::Proposed | O::Activating | O::Complete,
+        ) => {}
         (ContractMigrationControlAction::Resume, O::FailedClosed | O::Aborted) => {
             return Err(ContractMigrationControlPortError::InvalidState);
         }
@@ -1814,7 +1823,12 @@ fn control_contract_migration(
         }
         (
             ContractMigrationControlAction::Abort,
-            O::Aborted | O::Complete | O::FailedClosed | O::CuttingOver,
+            O::Aborted
+            | O::Complete
+            | O::FailedClosed
+            | O::CuttingOver
+            | O::Proposed
+            | O::Activating,
         ) => {}
     }
 
@@ -1930,7 +1944,9 @@ pub(crate) fn online_receipt_to_compat_v1(
             T::phase(P::RebuildingProjections),
             T::phase(P::ValidatingStage),
         ],
-        O::CuttingOver => vec![
+        // The proposal phases report as the final phase until status names
+        // them (ADR-0380 decision 17).
+        O::CuttingOver | O::Proposed | O::Activating => vec![
             T::phase(P::Accepted),
             T::phase(P::Draining),
             T::phase(P::Preflight),
@@ -2094,7 +2110,11 @@ fn observation_from_status(
             O::Backfilling => OnlineContractMigrationObservationPhase::Backfilling,
             O::Paused => OnlineContractMigrationObservationPhase::Paused,
             O::CatchingUp => OnlineContractMigrationObservationPhase::CatchingUp,
-            O::CuttingOver => OnlineContractMigrationObservationPhase::CuttingOver,
+            // The proposal phases are the final phase until status names them
+            // (ADR-0380 decision 17).
+            O::CuttingOver | O::Proposed | O::Activating => {
+                OnlineContractMigrationObservationPhase::CuttingOver
+            }
             O::Complete => OnlineContractMigrationObservationPhase::Complete,
             O::FailedClosed => OnlineContractMigrationObservationPhase::FailedClosed,
             O::Aborted => OnlineContractMigrationObservationPhase::Aborted,

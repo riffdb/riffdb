@@ -618,6 +618,72 @@ impl RedbSharedPorts {
         access.commit()
     }
 
+    /// Commits the withdrawal of cutover attempt `attempt` (`ADR-0380`
+    /// decision 12): the operation's retained `Prepare` sync row is rewritten
+    /// as sync event format 2, the same `Prepare` with `withdrawn_attempt`, in
+    /// its own `ContractMigrationBatch` transaction. Returns `false`, writing
+    /// nothing, when the row already names this attempt or a later one. Any
+    /// other row (none, `Cutover` or `Abort`) refuses.
+    pub fn emit_online_migration_withdrawal_v3(
+        &self,
+        operation_id: riffdb_types::ContractMigrationOperationId,
+        attempt: std::num::NonZeroU64,
+    ) -> Result<bool, StorageError> {
+        let sync_key = crate::keys::encode_online_migration_sync_key(operation_id);
+        let access = self.operational().begin_attributed_write(
+            riffdb_storage_api::ChangelogAttributionV3::ContractMigrationBatch,
+        )?;
+        let transaction = access.transaction()?;
+        let prepare = {
+            let table = transaction
+                .open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL)
+                .map_err(crate::error::table_error)?;
+            let existing = table
+                .get(sync_key.as_slice())
+                .map_err(crate::error::precommit_storage_error)?
+                .ok_or_else(|| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+            match riffdb_storage_api::OnlineMigrationReplicationEventV1::decode_canonical(
+                existing.value(),
+            ) {
+                Ok(riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(prepare))
+                    if prepare.operation_id() == operation_id =>
+                {
+                    prepare
+                }
+                Ok(_) => {
+                    return Err(StorageError::new(
+                        StorageErrorKind::InvariantViolation,
+                        None,
+                    ));
+                }
+                Err(_) => return Err(StorageError::new(StorageErrorKind::CorruptData, None)),
+            }
+        };
+        if prepare
+            .withdrawn_attempt()
+            .is_some_and(|withdrawn| withdrawn >= attempt)
+        {
+            return Ok(false);
+        }
+        let encoded = riffdb_storage_api::OnlineMigrationReplicationEventV1::Prepare(
+            prepare
+                .with_withdrawn_attempt(attempt)
+                .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?,
+        )
+        .encode_canonical()
+        .map_err(|_| StorageError::new(StorageErrorKind::LimitExceeded, None))?;
+        transaction
+            .open_table(crate::layout::CONTRACT_MIGRATION_JOURNAL)
+            .map_err(crate::error::table_error)?
+            .insert(sync_key.as_slice(), encoded.as_slice())
+            .map_err(crate::error::precommit_storage_error)?;
+        access.commit()?;
+        crate::migration_stage::cutover_stage::cutover_edge(
+            crate::migration_stage::cutover_stage::CutoverEdge::WithdrawalCommitted,
+        );
+        Ok(true)
+    }
+
     pub(crate) fn shared_redb(&self) -> &Arc<SharedRedb> {
         &self.0
     }

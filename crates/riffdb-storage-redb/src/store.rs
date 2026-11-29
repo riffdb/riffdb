@@ -4777,6 +4777,36 @@ impl RedbWriteAccess {
         }
         Ok(())
     }
+
+    /// Seals this direct write's exact receipt and aborts it (`ADR-0380`
+    /// decision 7): the receipt and the history it would reach are returned
+    /// and nothing becomes durable.
+    pub(crate) fn compose_and_abort(
+        mut self,
+    ) -> Result<
+        (
+            riffdb_storage_api::AuthoritativeTransactionV3,
+            riffdb_storage_api::ChangelogHistoryStateV3,
+        ),
+        StorageError,
+    > {
+        if !matches!(
+            self.ownership.as_ref(),
+            Some(RedbWriteOwnership::Direct { .. })
+        ) || self.direct_changelog_attribution.is_none()
+        {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let transaction = self
+            .transaction
+            .take()
+            .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+        let composed = transaction.compose_and_abort();
+        if let Some(runtime) = self.journal_checkpoint.take() {
+            self.shared.restore_journal_runtime(runtime)?;
+        }
+        composed
+    }
 }
 
 impl Drop for RedbWriteAccess {

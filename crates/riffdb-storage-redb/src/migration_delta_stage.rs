@@ -278,29 +278,9 @@ impl RedbContractMigrationStage {
         &self,
         required_projections: &[ProjectionId],
     ) -> Result<StoredContractMigrationJournalV2, MigrationStageError> {
-        let (expected_hold, expected_anchor) =
-            self.online_anchor.ok_or(MigrationStageError::Integrity)?;
         let access = self.ports.begin_stage_local_write().map_err(stage_error)?;
         let transaction = access.transaction().map_err(stage_error)?;
-        let journal_v2 = read_journal_v2_raw(transaction, self.context.operation_id)
-            .map_err(stage_error)?
-            .ok_or(MigrationStageError::Integrity)?;
-        if journal_v2.step() != ContractMigrationJournalStepV1::ReadyForCutover
-            || journal_v2.artifacts() != self.context.artifacts
-            || journal_v2.source_hold_id() != Some(expected_hold)
-            || journal_v2.witness().anchor_v3_point() != Some(expected_anchor)
-            || (journal_v2.required_projections() != required_projections
-                && !journal_v2.required_projections().is_empty())
-        {
-            return Err(MigrationStageError::Integrity);
-        }
-        verify_raw_write_table_counts(
-            transaction,
-            journal_v2.witness().live_entity_count(),
-            journal_v2.witness().secondary_index_count(),
-            journal_v2.witness().retired_entity_count(),
-            journal_v2.witness().stage_v3_point(),
-        )?;
+        let journal_v2 = self.ready_online_journal_v2(transaction, required_projections)?;
         let key = encode_contract_migration_journal_v2_key(self.context.operation_id);
         transaction
             .open_table(CONTRACT_MIGRATION_JOURNAL)
@@ -321,77 +301,15 @@ impl RedbContractMigrationStage {
         required_projections: &[ProjectionId],
         cutover_receipt: &riffdb_storage_api::AuthoritativeTransactionV3,
     ) -> Result<ChangelogHistoryPointV3, MigrationStageError> {
-        if self.ports.is_source_mode()
-            || cutover_receipt.attribution()
-                != riffdb_storage_api::ChangelogAttributionV3::ContractMigrationCutover
-        {
+        if self.ports.is_source_mode() {
             return Err(MigrationStageError::Integrity);
         }
-        let (expected_hold, expected_anchor) =
-            self.online_anchor.ok_or(MigrationStageError::Integrity)?;
-        let access = self.ports.begin_stage_local_write().map_err(stage_error)?;
-        let transaction = access.transaction().map_err(stage_error)?;
-        let journal_v2 = read_journal_v2_raw(transaction, self.context.operation_id)
+        let predecessor = self
+            .stage_v3_history()
             .map_err(stage_error)?
-            .ok_or(MigrationStageError::Integrity)?;
-        if journal_v2.step() != ContractMigrationJournalStepV1::ReadyForCutover
-            || journal_v2.artifacts() != self.context.artifacts
-            || journal_v2.source_hold_id() != Some(expected_hold)
-            || journal_v2.witness().anchor_v3_point() != Some(expected_anchor)
-            || (journal_v2.required_projections() != required_projections
-                && !journal_v2.required_projections().is_empty())
-        {
-            return Err(MigrationStageError::Integrity);
-        }
-        verify_raw_write_table_counts(
-            transaction,
-            journal_v2.witness().live_entity_count(),
-            journal_v2.witness().secondary_index_count(),
-            journal_v2.witness().retired_entity_count(),
-            journal_v2.witness().stage_v3_point(),
-        )?;
-
-        let mut history = transaction
-            .read_checkpoint_roots()
-            .map_err(stage_error)?
-            .ok_or(MigrationStageError::Integrity)?;
-        let (lineage, applied, acknowledged) =
-            read_follower_state_in_write(transaction.raw_write())?
-                .ok_or(MigrationStageError::Integrity)?;
-        if history.lineage() != lineage || history.tail() != applied {
-            return Err(MigrationStageError::Integrity);
-        }
-
-        let key_v2 = encode_contract_migration_journal_v2_key(self.context.operation_id);
-        transaction
-            .open_table(CONTRACT_MIGRATION_JOURNAL)
-            .map_err(|_| MigrationStageError::Integrity)?
-            .remove(key_v2.as_slice())
-            .map_err(|_| MigrationStageError::Integrity)?;
-
-        let tables = table_inventory(transaction.raw_write()).map_err(stage_error)?;
-        for mutation in cutover_receipt.mutations() {
-            if !tables.contains(mutation.namespace().table()) {
-                return Err(MigrationStageError::Integrity);
-            }
-            check_predecessor(transaction.raw_write(), mutation).map_err(stage_error)?;
-        }
-        for mutation in cutover_receipt.mutations() {
-            apply_mutation(transaction.raw_write(), mutation).map_err(stage_error)?;
-        }
-
-        history = history
-            .advance(cutover_receipt)
-            .map_err(|_| MigrationStageError::Integrity)?;
-        stage_follower_roots_in_write(transaction.raw_write(), history, lineage, acknowledged)?;
-        if transaction.read_checkpoint_roots().map_err(stage_error)? != Some(history) {
-            return Err(MigrationStageError::Integrity);
-        }
-
-        access
-            .commit_for(RedbTestOperation::ContractMigrationCutover)
-            .map_err(stage_error)?;
-        Ok(history.tail())
+            .ok_or(MigrationStageError::Integrity)?
+            .tail();
+        self.apply_cutover_on_stage(required_projections, cutover_receipt, predecessor, true)
     }
 }
 
@@ -1560,6 +1478,9 @@ fn discard_follower_stage_path(stage_path: &Path) -> Result<(), StorageError> {
     // base file: alone it is inert, and a discard cut here is finished by the
     // next discard or sweep of this stage.
     remove_file_if_present(&follower_cutover_intent_path(stage_path))?;
+    // A discarded stage is no longer at `P`, so its prepared marker goes too
+    // (`ADR-0380` decision 12).
+    remove_file_if_present(&super::cutover_stage::prepared_marker_path(stage_path))?;
     for owned in crate::store::owned_store_files(stage_path) {
         match std::fs::remove_file(&owned) {
             Ok(()) => {}
@@ -1693,7 +1614,7 @@ fn insert_chain_head(
     Ok(())
 }
 
-fn read_follower_state_in_write(
+pub(super) fn read_follower_state_in_write(
     write: &redb::WriteTransaction,
 ) -> Result<
     Option<(
@@ -1721,7 +1642,7 @@ fn read_follower_state_in_write(
     Ok(state.attached_state())
 }
 
-fn stage_follower_roots_in_write(
+pub(super) fn stage_follower_roots_in_write(
     write: &redb::WriteTransaction,
     history: ChangelogHistoryStateV3,
     lineage: ChangelogLineageV3,

@@ -709,10 +709,12 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         "05b2eda86750f2148460f2e0623b7998bcaab172deec9283ff455ddc1451845e",
     ),
     (
-        // Renewed for WP-978 (ADR-0399): a capture under any catalog but V3
-        // is refused as corrupt before a write; no table recipe changed.
+        // Renewed for WP-953 (ADR-0380 decision 7): receipt sealing moved
+        // into a free function over the same transaction, still opening only
+        // META, and the new compose path seals then aborts that transaction,
+        // so it commits nothing; no table recipe changed.
         "changelog_v3_write.rs",
-        "aeb96613b1ae5761deb3a71ff19aed0b6c98fdb927e118a072c892fbe7c418f3",
+        "9e4631a8c551c03c4167172c6922cfe70e3656eb8a3ff487c3acb8be9e3ad413",
     ),
     (
         // Renewed for WP-998 (ADR-0399): `BYTE_TABLES` is now compiled only
@@ -751,9 +753,11 @@ const REVIEWED_RECIPE_FILES: &[(&str, &str)] = &[
         // and `SharedRedb` gains the evidence outlet and its drain accessor;
         // no table recipe changed. Renewed again for WP-1000: the
         // legacy-journal refusal becomes `pub(crate)` so backup reuses it;
-        // no table recipe changed.
+        // no table recipe changed. Renewed for WP-953 (ADR-0380 decision 7):
+        // a direct write may seal its receipt and abort, restoring the
+        // journal checkpoint; it opens no table and commits nothing.
         "store.rs",
-        "0b1664f705fcce8bd18d405b94dbbb80367718c9f025ad49b9ff966068f07344",
+        "a42e2b0f9437b5b924a0a98eb92cefddf8b9238e038b9a31d139475f44dd6575",
     ),
     (
         // Renewed for WP-978 (ADR-0399): `SourceCreation::LegacyFixture`,

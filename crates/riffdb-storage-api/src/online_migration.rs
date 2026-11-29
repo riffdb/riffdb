@@ -27,12 +27,19 @@ use crate::{
 mod delta;
 pub use delta::*;
 
+#[path = "online_migration_cutover.rs"]
+mod cutover;
+pub use cutover::*;
+
 const JOURNAL_V2_MAGIC: [u8; 8] = *b"RDBMGJV2";
 const JOURNAL_V2_FORMAT_VERSION: u16 = 1;
 const MAX_JOURNAL_V2_BYTES: usize = 512 * 1_024;
 
 const ONLINE_RECEIPT_V1_MAGIC: [u8; 8] = *b"RDBOMRV1";
+/// Format 1 receipts are read only when terminal (ADR-0380 decision 19,
+/// ADR-0399); every receipt this binary writes is format 2.
 const ONLINE_RECEIPT_V1_FORMAT_VERSION: u16 = 1;
+const ONLINE_RECEIPT_V2_FORMAT_VERSION: u16 = 2;
 const MAX_ONLINE_RECEIPT_V1_BYTES: usize = 64 * 1_024;
 const MAX_FINDING_CODE_BYTES: usize = 64;
 
@@ -55,6 +62,12 @@ pub enum OnlineMigrationPhaseV1 {
     FailedClosed,
     /// Operator-aborted cleanly with zero disruption to live `v1` state.
     Aborted,
+    /// A composed cutover is proposed to the followers and not yet held
+    /// (`ADR-0380` decision 7). Stored only by receipt format 2.
+    Proposed,
+    /// The proposed cutover is held and the primary is activating it
+    /// (`ADR-0380` decision 10). Stored only by receipt format 2.
+    Activating,
 }
 
 impl OnlineMigrationPhaseV1 {
@@ -74,6 +87,8 @@ impl OnlineMigrationPhaseV1 {
             Self::Complete => 6,
             Self::FailedClosed => 7,
             Self::Aborted => 8,
+            Self::Proposed => 9,
+            Self::Activating => 10,
         }
     }
 
@@ -87,6 +102,51 @@ impl OnlineMigrationPhaseV1 {
             6 => Ok(Self::Complete),
             7 => Ok(Self::FailedClosed),
             8 => Ok(Self::Aborted),
+            9 => Ok(Self::Proposed),
+            10 => Ok(Self::Activating),
+            _ => Err(StorageValueError::InvalidShape),
+        }
+    }
+}
+
+/// Why the last proposed cutover attempt was withdrawn (`ADR-0380`
+/// decisions 5, 12, 13 and 16). Stored only by receipt format 2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnlineMigrationWithdrawalReasonV1 {
+    /// The proposal was not held by its deadline.
+    Deadline,
+    /// A follower refused to prepare the composed cutover.
+    PrepareRefused,
+    /// An operator paused the migration while it was proposed.
+    Paused,
+    /// An operator aborted the migration while it was proposed.
+    Aborted,
+    /// A membership command needed the proposal withdrawn.
+    MembershipChange,
+    /// The primary restarted, or shut down gracefully, while proposed.
+    Restart,
+}
+
+impl OnlineMigrationWithdrawalReasonV1 {
+    const fn to_tag(self) -> u8 {
+        match self {
+            Self::Deadline => 1,
+            Self::PrepareRefused => 2,
+            Self::Paused => 3,
+            Self::Aborted => 4,
+            Self::MembershipChange => 5,
+            Self::Restart => 6,
+        }
+    }
+
+    const fn from_tag(tag: u8) -> Result<Self, StorageValueError> {
+        match tag {
+            1 => Ok(Self::Deadline),
+            2 => Ok(Self::PrepareRefused),
+            3 => Ok(Self::Paused),
+            4 => Ok(Self::Aborted),
+            5 => Ok(Self::MembershipChange),
+            6 => Ok(Self::Restart),
             _ => Err(StorageValueError::InvalidShape),
         }
     }
@@ -628,7 +688,12 @@ impl StoredContractMigrationJournalV2 {
 }
 
 /// External crash-resumable operation receipt persisted under `.maintenance/online_migrations/` (`ADR-0352`).
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Receipt format 2 (`ADR-0380` decision 18) adds the proposal phases, the
+/// count of proposal attempts and the last withdrawal reason. A format 1
+/// receipt decodes only when terminal and re-encodes byte for byte; equality
+/// ignores the stored format.
+#[derive(Clone, Debug)]
 pub struct OnlineContractMigrationReceiptV1 {
     database_id: DatabaseId,
     operation_id: ContractMigrationOperationId,
@@ -651,7 +716,40 @@ pub struct OnlineContractMigrationReceiptV1 {
     failure: Option<ContractMigrationReceiptFailureV1>,
     failure_finding_code: Option<String>,
     cutover_administration_sequence: Option<AdministrationSequence>,
+    proposal_attempts: u64,
+    last_withdrawal: Option<OnlineMigrationWithdrawalReasonV1>,
+    format_version: u16,
 }
+
+impl PartialEq for OnlineContractMigrationReceiptV1 {
+    fn eq(&self, other: &Self) -> bool {
+        self.database_id == other.database_id
+            && self.operation_id == other.operation_id
+            && self.input_hash == other.input_hash
+            && self.artifacts == other.artifacts
+            && self.operation_artifacts == other.operation_artifacts
+            && self.admission == other.admission
+            && self.source_hold_id == other.source_hold_id
+            && self.anchor_lineage == other.anchor_lineage
+            && self.anchor_v3_point == other.anchor_v3_point
+            && self.backup_name == other.backup_name
+            && self.backup_manifest == other.backup_manifest
+            && self.stage_identity == other.stage_identity
+            && self.phase == other.phase
+            && self.checked_rows == other.checked_rows
+            && self.changed_rows == other.changed_rows
+            && self.delta_commits_applied == other.delta_commits_applied
+            && self.lag_commits == other.lag_commits
+            && self.catch_up_lagging == other.catch_up_lagging
+            && self.failure == other.failure
+            && self.failure_finding_code == other.failure_finding_code
+            && self.cutover_administration_sequence == other.cutover_administration_sequence
+            && self.proposal_attempts == other.proposal_attempts
+            && self.last_withdrawal == other.last_withdrawal
+    }
+}
+
+impl Eq for OnlineContractMigrationReceiptV1 {}
 
 impl OnlineContractMigrationReceiptV1 {
     /// Deterministic `ReplicationSourceHoldIdV1` derived from `operation_id`.
@@ -708,6 +806,9 @@ impl OnlineContractMigrationReceiptV1 {
             failure: None,
             failure_finding_code: None,
             cutover_administration_sequence: None,
+            proposal_attempts: 0,
+            last_withdrawal: None,
+            format_version: ONLINE_RECEIPT_V2_FORMAT_VERSION,
         }
     }
 
@@ -834,12 +935,57 @@ impl OnlineContractMigrationReceiptV1 {
         Ok(self)
     }
 
+    /// Proposes the next cutover attempt from `CatchingUp` or `CuttingOver`
+    /// (`ADR-0380` decision 7): the phase becomes `Proposed` and the attempt
+    /// count advances by one, so two attempts never share a number.
+    pub fn propose(mut self) -> Result<Self, StorageValueError> {
+        if !matches!(
+            self.phase,
+            OnlineMigrationPhaseV1::CatchingUp | OnlineMigrationPhaseV1::CuttingOver
+        ) || self.stage_identity.is_none()
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.proposal_attempts = self
+            .proposal_attempts
+            .checked_add(1)
+            .ok_or(StorageValueError::SizeOverflow)?;
+        self.phase = OnlineMigrationPhaseV1::Proposed;
+        Ok(self)
+    }
+
+    /// Withdraws the proposed attempt (`ADR-0380` decision 12): `Proposed`
+    /// returns to `CatchingUp`, keeping the attempt count and the stage.
+    pub fn withdraw(
+        mut self,
+        reason: OnlineMigrationWithdrawalReasonV1,
+    ) -> Result<Self, StorageValueError> {
+        if self.phase != OnlineMigrationPhaseV1::Proposed {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.phase = OnlineMigrationPhaseV1::CatchingUp;
+        self.last_withdrawal = Some(reason);
+        Ok(self)
+    }
+
+    /// Moves a held proposal to `Activating` (`ADR-0380` decision 10). Only a
+    /// `Proposed` receipt activates, and nothing withdraws after this.
+    pub fn activate(mut self) -> Result<Self, StorageValueError> {
+        if self.phase != OnlineMigrationPhaseV1::Proposed {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.phase = OnlineMigrationPhaseV1::Activating;
+        Ok(self)
+    }
+
     /// Marks the migration terminal `Complete` with its assigned `AdministrationSequence`.
+    ///
+    /// A `Proposed` receipt never completes: its cutover is not held.
     pub fn mark_complete(
         mut self,
         sequence: AdministrationSequence,
     ) -> Result<Self, StorageValueError> {
-        if self.phase.is_terminal() {
+        if self.phase.is_terminal() || self.phase == OnlineMigrationPhaseV1::Proposed {
             return Err(StorageValueError::InvalidShape);
         }
         self.phase = OnlineMigrationPhaseV1::Complete;
@@ -857,7 +1003,9 @@ impl OnlineContractMigrationReceiptV1 {
     ) -> Result<Self, StorageValueError> {
         // An operator abort is the `Aborted` phase, never a stored class
         // (ADR-0388).
-        if self.phase.is_terminal() || failure == ContractMigrationReceiptFailureV1::OperatorAborted
+        if self.phase.is_terminal()
+            || self.is_proposing()
+            || failure == ContractMigrationReceiptFailureV1::OperatorAborted
         {
             return Err(StorageValueError::InvalidShape);
         }
@@ -882,8 +1030,11 @@ impl OnlineContractMigrationReceiptV1 {
     }
 
     /// Marks the migration terminal `Aborted` by operator request.
+    ///
+    /// A `Proposed` receipt is withdrawn first, and an `Activating` one never
+    /// aborts (`ADR-0380` decisions 12 and 17).
     pub fn mark_aborted(mut self) -> Result<Self, StorageValueError> {
-        if self.phase.is_terminal() {
+        if self.phase.is_terminal() || self.is_proposing() {
             return Err(StorageValueError::InvalidShape);
         }
         self.phase = OnlineMigrationPhaseV1::Aborted;
@@ -903,6 +1054,7 @@ impl OnlineContractMigrationReceiptV1 {
         backup_manifest: OfflineBackupManifestIdentityV1,
     ) -> Result<Self, StorageValueError> {
         if self.phase.is_terminal()
+            || self.is_proposing()
             || self.backup_name.is_some()
             || self.backup_manifest.is_some()
             || backup_manifest.database_id() != self.database_id
@@ -920,7 +1072,17 @@ impl OnlineContractMigrationReceiptV1 {
     pub fn encode_canonical(&self) -> Result<Vec<u8>, StorageValueError> {
         let mut out = Vec::with_capacity(512);
         out.extend_from_slice(&ONLINE_RECEIPT_V1_MAGIC);
-        out.extend_from_slice(&ONLINE_RECEIPT_V1_FORMAT_VERSION.to_be_bytes());
+        let legacy = self.format_version == ONLINE_RECEIPT_V1_FORMAT_VERSION;
+        // A format 1 receipt is terminal and never rewritten; it re-encodes
+        // only as it was read and cannot carry format 2 state.
+        if legacy
+            && (!self.phase.is_terminal()
+                || self.proposal_attempts != 0
+                || self.last_withdrawal.is_some())
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        out.extend_from_slice(&self.format_version.to_be_bytes());
         out.extend_from_slice(self.database_id.as_bytes());
         out.extend_from_slice(self.operation_id.as_bytes());
         out.extend_from_slice(self.input_hash.as_bytes());
@@ -1022,6 +1184,13 @@ impl OnlineContractMigrationReceiptV1 {
         out.extend_from_slice(&self.delta_commits_applied.to_be_bytes());
         out.extend_from_slice(&self.lag_commits.to_be_bytes());
         out.push(u8::from(self.catch_up_lagging));
+        if !legacy {
+            out.extend_from_slice(&self.proposal_attempts.to_be_bytes());
+            out.push(
+                self.last_withdrawal
+                    .map_or(0, OnlineMigrationWithdrawalReasonV1::to_tag),
+            );
+        }
         if out.len() + 4 > MAX_ONLINE_RECEIPT_V1_BYTES {
             return Err(StorageValueError::LimitExceeded);
         }
@@ -1045,7 +1214,10 @@ impl OnlineContractMigrationReceiptV1 {
         if reader.read_fixed::<8>()? != ONLINE_RECEIPT_V1_MAGIC {
             return Err(StorageValueError::InvalidShape);
         }
-        if reader.read_u16()? != ONLINE_RECEIPT_V1_FORMAT_VERSION {
+        let format_version = reader.read_u16()?;
+        if format_version != ONLINE_RECEIPT_V1_FORMAT_VERSION
+            && format_version != ONLINE_RECEIPT_V2_FORMAT_VERSION
+        {
             return Err(StorageValueError::InvalidShape);
         }
         let database_id = DatabaseId::from_bytes(reader.read_fixed::<16>()?)
@@ -1192,13 +1364,40 @@ impl OnlineContractMigrationReceiptV1 {
             1 => true,
             _ => return Err(StorageValueError::InvalidShape),
         };
+        let (proposal_attempts, last_withdrawal) =
+            if format_version == ONLINE_RECEIPT_V2_FORMAT_VERSION {
+                let attempts = reader.read_u64()?;
+                let withdrawal = match reader.read_u8()? {
+                    0 => None,
+                    tag => Some(OnlineMigrationWithdrawalReasonV1::from_tag(tag)?),
+                };
+                (attempts, withdrawal)
+            } else {
+                // ADR-0380 decision 19 with ADR-0399: an earlier build's
+                // receipt is read only when terminal; an in-flight one, or
+                // one naming a proposal phase, is refused.
+                if !phase.is_terminal() {
+                    return Err(StorageValueError::InvalidShape);
+                }
+                (0, None)
+            };
         reader.finish()?;
         if matches!(
             phase,
             OnlineMigrationPhaseV1::Backfilling
                 | OnlineMigrationPhaseV1::CatchingUp
                 | OnlineMigrationPhaseV1::CuttingOver
+                | OnlineMigrationPhaseV1::Proposed
+                | OnlineMigrationPhaseV1::Activating
         ) && stage_identity.is_none()
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        if (matches!(
+            phase,
+            OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating
+        ) && proposal_attempts == 0)
+            || (last_withdrawal.is_some() && proposal_attempts == 0)
         {
             return Err(StorageValueError::InvalidShape);
         }
@@ -1224,6 +1423,9 @@ impl OnlineContractMigrationReceiptV1 {
             failure,
             failure_finding_code,
             cutover_administration_sequence,
+            proposal_attempts,
+            last_withdrawal,
+            format_version,
         })
     }
 
@@ -1332,6 +1534,33 @@ impl OnlineContractMigrationReceiptV1 {
     #[must_use]
     pub const fn cutover_administration_sequence(&self) -> Option<AdministrationSequence> {
         self.cutover_administration_sequence
+    }
+    /// Returns how many cutover attempts this operation has proposed.
+    #[must_use]
+    pub const fn proposal_attempts(&self) -> u64 {
+        self.proposal_attempts
+    }
+    /// Returns the current or last proposed attempt, once one was proposed.
+    #[must_use]
+    pub const fn proposal_attempt(&self) -> Option<NonZeroU64> {
+        NonZeroU64::new(self.proposal_attempts)
+    }
+    /// Returns why the last proposed attempt was withdrawn, if one was.
+    #[must_use]
+    pub const fn last_withdrawal(&self) -> Option<OnlineMigrationWithdrawalReasonV1> {
+        self.last_withdrawal
+    }
+    /// Returns the stored receipt format: 1 only for a terminal receipt
+    /// decoded from an earlier build, otherwise 2.
+    #[must_use]
+    pub const fn format_version(&self) -> u16 {
+        self.format_version
+    }
+    const fn is_proposing(&self) -> bool {
+        matches!(
+            self.phase,
+            OnlineMigrationPhaseV1::Proposed | OnlineMigrationPhaseV1::Activating
+        )
     }
 }
 

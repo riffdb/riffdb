@@ -361,41 +361,8 @@ impl CapturedImmediateWrite {
             },
         ));
         if !mutations.is_empty() {
-            let history = self
-                .history
-                .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
-            let frontier = {
-                let meta = self.transaction.open_table(META).map_err(table_error)?;
-                let application = meta
-                    .get(META_APPLICATION_SEQUENCE)
-                    .map_err(precommit_storage_error)?
-                    .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-                let administration = meta
-                    .get(META_ADMINISTRATION_SEQUENCE)
-                    .map_err(precommit_storage_error)?
-                    .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
-                decode_physical_frontier(application.value(), administration.value())?
-            };
-            let binding = AuthoritativeTransactionBindingV3 {
-                database_id: history.lineage().database_id(),
-                history_incarnation: history.lineage().history_incarnation(),
-                predecessor: Some(history.tail().sequence()),
-                sequence: history
-                    .expected_allocator()
-                    .allocate_one()
-                    .map_err(value_error)?
-                    .0,
-                predecessor_frontier: history.tail().frontier(),
-                covered_frontier: frontier,
-                prior_history_hash: history.tail().history_hash(),
-            };
-            let receipt = AuthoritativeTransactionV3::new_for_catalog(
-                binding,
-                self.source,
-                mutations,
-                history.lineage().catalog_digest(),
-            )
-            .map_err(value_error)?;
+            let (receipt, history) =
+                seal_receipt(&self.transaction, self.history, self.source, mutations)?;
             #[cfg(test)]
             crash_edge("mutations");
             PreparedHistoryAdvance::from_captured_predecessor(
@@ -411,6 +378,30 @@ impl CapturedImmediateWrite {
             source_usage,
             locator_predecessor,
         })
+    }
+
+    /// Seals the exact receipt `finish` would commit and stages its history
+    /// advance, so every root check runs, then aborts the transaction
+    /// (`ADR-0380` decision 7). Returns the receipt and the history it
+    /// reaches; nothing becomes durable.
+    pub(crate) fn compose_and_abort(
+        self,
+    ) -> Result<(AuthoritativeTransactionV3, ChangelogHistoryStateV3), StorageError> {
+        let mutations = self.capture.finish()?;
+        if mutations.is_empty() {
+            return Err(storage_error(StorageErrorKind::InvariantViolation));
+        }
+        let (receipt, history) =
+            seal_receipt(&self.transaction, self.history, self.source, mutations)?;
+        let advance = PreparedHistoryAdvance::from_captured_predecessor(
+            &self.transaction,
+            history,
+            &receipt,
+        )?;
+        let successor = advance.successor();
+        advance.stage(&self.transaction)?;
+        self.transaction.abort().map_err(precommit_storage_error)?;
+        Ok((receipt, successor))
     }
 
     pub(crate) fn abort(self) -> Result<(), redb::StorageError> {
@@ -501,6 +492,48 @@ impl CapturedImmediateWrite {
         crate::journal::apply_mutation(&self.transaction, mutation)
             .map_err(|_| self.capture.refuse(StorageErrorKind::CorruptData))
     }
+}
+
+fn seal_receipt(
+    transaction: &WriteTransaction,
+    history: Option<ChangelogHistoryStateV3>,
+    source: ChangelogAttributionV3,
+    mutations: Vec<AuthoritativeMutationV3>,
+) -> Result<(AuthoritativeTransactionV3, ChangelogHistoryStateV3), StorageError> {
+    let history = history.ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))?;
+    let frontier = {
+        let meta = transaction.open_table(META).map_err(table_error)?;
+        let application = meta
+            .get(META_APPLICATION_SEQUENCE)
+            .map_err(precommit_storage_error)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        let administration = meta
+            .get(META_ADMINISTRATION_SEQUENCE)
+            .map_err(precommit_storage_error)?
+            .ok_or_else(|| storage_error(StorageErrorKind::CorruptData))?;
+        decode_physical_frontier(application.value(), administration.value())?
+    };
+    let binding = AuthoritativeTransactionBindingV3 {
+        database_id: history.lineage().database_id(),
+        history_incarnation: history.lineage().history_incarnation(),
+        predecessor: Some(history.tail().sequence()),
+        sequence: history
+            .expected_allocator()
+            .allocate_one()
+            .map_err(value_error)?
+            .0,
+        predecessor_frontier: history.tail().frontier(),
+        covered_frontier: frontier,
+        prior_history_hash: history.tail().history_hash(),
+    };
+    let receipt = AuthoritativeTransactionV3::new_for_catalog(
+        binding,
+        source,
+        mutations,
+        history.lineage().catalog_digest(),
+    )
+    .map_err(value_error)?;
+    Ok((receipt, history))
 }
 
 /// Shared non-recursive history writes within an existing Immediate transaction.

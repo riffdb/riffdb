@@ -49,6 +49,8 @@ pub(crate) fn reconcile_and_spawn_online_migration_if_active(
             Ok(None)
         }
         riffdb_storage_api::OnlineMigrationPhaseV1::CuttingOver
+        | riffdb_storage_api::OnlineMigrationPhaseV1::Proposed
+        | riffdb_storage_api::OnlineMigrationPhaseV1::Activating
         | riffdb_storage_api::OnlineMigrationPhaseV1::Complete
         | riffdb_storage_api::OnlineMigrationPhaseV1::FailedClosed
         | riffdb_storage_api::OnlineMigrationPhaseV1::Aborted => Ok(None),

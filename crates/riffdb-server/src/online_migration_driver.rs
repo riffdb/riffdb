@@ -1027,7 +1027,12 @@ fn honor_stop_request(
             .current_phase();
         match (reason, phase) {
             (_, phase) if phase.is_terminal() => Ok(phase),
-            (_, OnlineMigrationPhaseV1::CuttingOver) => Err(()),
+            (
+                _,
+                OnlineMigrationPhaseV1::CuttingOver
+                | OnlineMigrationPhaseV1::Proposed
+                | OnlineMigrationPhaseV1::Activating,
+            ) => Err(()),
             (OnlineWorkerStopReason::Pause, OnlineMigrationPhaseV1::Paused) => Ok(phase),
             (OnlineWorkerStopReason::Pause, _) => {
                 RedbOnlineMigrationController::pause(maintenance, operation_id)

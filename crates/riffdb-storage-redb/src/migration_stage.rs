@@ -60,6 +60,12 @@ use crate::store::{RedbOperationalPorts, RedbStore};
 mod history;
 use history::{capture_v3_history, hash_v3_prefix};
 
+#[path = "migration_cutover_stage.rs"]
+pub(crate) mod cutover_stage;
+pub use cutover_stage::{
+    discard_follower_prepared_marker, follower_prepared_marker_path, read_follower_prepared_marker,
+};
+
 #[path = "migration_delta_stage.rs"]
 pub(crate) mod delta_stage;
 pub use delta_stage::{
@@ -1742,342 +1748,355 @@ impl MigrationStagePort for RedbContractMigrationStage {
             )
             .map_err(stage_error)?;
         let transaction = access.transaction().map_err(stage_error)?;
-        let (
-            journal_database_id,
-            journal_operation_id,
-            journal_input_hash,
-            journal_artifacts,
-            journal_cursor,
-            journal_checked_rows,
-            journal_changed_rows,
-            journal_batch_count,
-            journal_frozen_frontier,
-            journal_v1_prev_hash,
-            online_journal_v2,
-        ) = if let Some(journal_v2) = pre_cleared_online_v2 {
-            (
-                journal_v2.database_id(),
-                journal_v2.operation_id(),
-                journal_v2.input_hash(),
-                journal_v2.artifacts(),
-                journal_v2.cursor().clone(),
-                journal_v2.checked_rows(),
-                journal_v2.changed_rows(),
-                journal_v2.batch_count(),
-                journal_v2.frozen_application_frontier(),
-                None,
-                Some(journal_v2),
-            )
-        } else {
-            let journal = read_journal_write(transaction, self.context.operation_id)
-                .map_err(stage_error)?
-                .ok_or(MigrationStageError::Integrity)?;
-            if journal.step() != ContractMigrationJournalStepV1::ReadyForCutover
-                || journal.artifacts() != self.context.artifacts
-                || journal.required_projections() != cutover.required_projections()
-                    && !journal.required_projections().is_empty()
-            {
-                return Err(MigrationStageError::Integrity);
-            }
-            (
-                journal.database_id(),
-                journal.operation_id(),
-                journal.input_hash(),
-                journal.artifacts(),
-                journal.cursor().clone(),
-                journal.checked_rows(),
-                journal.changed_rows(),
-                journal.batch_count(),
-                journal.frozen_application_frontier(),
-                Some(journal.journal_hash()),
-                None,
-            )
-        };
-        let allocator = read_administration_allocator(transaction).map_err(stage_error)?;
-        let allocation = allocator
-            .allocate_one()
-            .map_err(|_| MigrationStageError::SequenceExhausted)?;
-        let sequence = allocation.assigned();
-        let active = read_active_write(transaction).map_err(stage_error)?;
-        if active.bundle_hash() != cutover.parent() {
-            return Err(MigrationStageError::Integrity);
-        }
-        let persisted_floor = {
-            let retirements = transaction
-                .open_table(CONTRACT_WRITE_RETIREMENTS)
-                .map_err(|_| MigrationStageError::Integrity)?;
-            read_serving_floor_from_table(&retirements, cutover.candidate().lineage())
-                .map_err(stage_error)?
-        };
-        let current_floor = if active.lineage() == cutover.candidate().lineage() {
-            persisted_floor.map_or(active.contract_version(), |(version, _)| version)
-        } else {
-            cutover.candidate().contract_version()
-        };
-        let max_window_span = u64::try_from(riffdb_storage_api::MAX_ACTIVE_SERVING_VERSIONS)
-            .unwrap_or(8)
-            .saturating_sub(1);
-        let window_min = riffdb_types::ContractVersion::new(
-            cutover
-                .candidate()
-                .contract_version()
-                .get()
-                .saturating_sub(max_window_span)
-                .max(1),
-        )
-        .unwrap_or(cutover.candidate().contract_version());
-        let new_floor = if active.lineage() == cutover.candidate().lineage()
-            && cutover.preserves_serving_floor()
-            && current_floor <= cutover.candidate().contract_version()
-        {
-            current_floor.max(window_min)
-        } else {
-            cutover.candidate().contract_version()
-        };
-        {
-            let saga_format = crate::saga::saga_row_format_from_meta(
-                &transaction
-                    .open_table(crate::layout::META)
-                    .map_err(|_| MigrationStageError::Integrity)?,
-            )
-            .map_err(stage_error)?;
-            let campaigns = transaction
-                .open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
-                .map_err(|_| MigrationStageError::Integrity)?;
-            if active.lineage() != cutover.candidate().lineage() {
-                if crate::saga::has_non_terminal_saga_for_contract_bundle(
-                    &campaigns,
-                    saga_format,
-                    cutover.parent(),
-                )
-                .map_err(stage_error)?
-                {
-                    return Err(MigrationStageError::Integrity);
-                }
-            } else if new_floor > current_floor
-                && crate::saga::has_non_terminal_saga_before_version(
-                    &campaigns,
-                    saga_format,
-                    self.context.backup_manifest.database_id(),
-                    cutover.candidate().lineage(),
-                    new_floor,
-                )
-                .map_err(stage_error)?
-            {
-                return Err(MigrationStageError::Integrity);
-            }
-        }
-
-        let bundle_key = encode_contract_bundle_key(
-            cutover.candidate().lineage(),
-            cutover.candidate().contract_version(),
-        )
-        .map_err(|_| MigrationStageError::Integrity)?;
-        let encoded_bundle = encode_contract_bundle_v1(cutover.candidate()).map_err(stage_error)?;
-        let floor_bundle_hash = if new_floor == cutover.candidate().contract_version() {
-            cutover.candidate().bundle_hash()
-        } else if new_floor == active.contract_version() {
-            active.bundle_hash()
-        } else {
-            let bundles = transaction
-                .open_table(CONTRACT_BUNDLES)
-                .map_err(|_| MigrationStageError::Integrity)?;
-            read_contract_bundle_from_table(&bundles, cutover.candidate().lineage(), new_floor)
-                .map_err(stage_error)?
-                .ok_or(MigrationStageError::Integrity)?
-                .bundle_hash()
-        };
-        let floor_key = encode_catalog_serving_floor_key(cutover.candidate().lineage())
-            .map_err(|_| MigrationStageError::Integrity)?;
-        let floor_value = encode_catalog_serving_floor_value(
-            cutover.candidate().lineage(),
-            new_floor,
-            floor_bundle_hash,
-        );
-        let mut bundles = transaction
-            .open_table(CONTRACT_BUNDLES)
-            .map_err(|_| MigrationStageError::Integrity)?;
-        if let Some(existing) = bundles
-            .insert(bundle_key.as_slice(), encoded_bundle.as_bytes())
-            .map_err(|_| MigrationStageError::Integrity)?
-            && existing.value() != encoded_bundle.as_bytes()
-        {
-            return Err(MigrationStageError::Integrity);
-        }
-        drop(bundles);
-
-        let successor = ActiveCatalogPointerV1::from_bundle(cutover.candidate());
-        let encoded_active = encode_active_catalog_pointer_v1(&successor).map_err(stage_error)?;
-        let mut active_table = transaction
-            .open_table(CATALOG_ACTIVE)
-            .map_err(|_| MigrationStageError::Integrity)?;
-        active_table
-            .insert(CATALOG_ACTIVE_KEY.as_slice(), encoded_active.as_bytes())
-            .map_err(|_| MigrationStageError::Integrity)?;
-        drop(active_table);
-
-        let retirement = StoredContractWriteRetirementV1::new(
-            self.context.artifacts,
-            self.context.operation_id,
-            sequence,
-        );
-        let encoded_retirement =
-            riffdb_storage_api::proto_codec::encode_contract_write_retirement_v1(retirement)
-                .map_err(|_| MigrationStageError::Integrity)?;
-        let mut retirements = transaction
-            .open_table(CONTRACT_WRITE_RETIREMENTS)
-            .map_err(|_| MigrationStageError::Integrity)?;
-        if retirements
-            .insert(
-                encode_contract_write_retirement_key(cutover.parent()).as_slice(),
-                encoded_retirement.as_bytes(),
-            )
-            .map_err(|_| MigrationStageError::Integrity)?
-            .is_some()
-        {
-            return Err(MigrationStageError::Integrity);
-        }
-        if new_floor < cutover.candidate().contract_version() || persisted_floor.is_some() {
-            retirements
-                .insert(floor_key.as_slice(), floor_value.as_slice())
-                .map_err(|_| MigrationStageError::Integrity)?;
-        }
-        drop(retirements);
-
-        let cutover_predecessor_frontier = if online_journal_v2.is_some() {
-            journal_frozen_frontier
-        } else {
-            self.context.backup_manifest.included_application_frontier()
-        };
-        let record = StoredContractMigrationRecordV1::new(
-            self.context.backup_manifest.database_id(),
-            self.context.operation_id,
-            self.context.input_hash,
-            self.context.artifacts,
-            self.context.operation_artifacts,
-            self.context.backup_name.clone(),
-            self.context.backup_manifest.manifest_checksum().clone(),
-            self.context.principal.clone(),
-            self.context.approval_id.clone(),
-            cutover_predecessor_frontier,
-            journal_frozen_frontier,
-            journal_checked_rows,
-            journal_changed_rows,
-            journal_batch_count,
-            cutover.validation_digest(),
-            sequence,
-        )
-        .map_err(|_| MigrationStageError::Integrity)?;
-        let encoded_record =
-            riffdb_storage_api::proto_codec::encode_contract_migration_record_v1(&record)
-                .map_err(|_| MigrationStageError::Integrity)?;
-        let encoded_migration_bundle = if cutover.canonical_migration_bundle().is_empty() {
-            None
-        } else {
-            Some((
-                encode_contract_migration_bundle_key(cutover.migration()),
-                encode_contract_migration_bundle_value(
-                    cutover.migration(),
-                    cutover.canonical_migration_bundle(),
-                )
-                .map_err(|_| MigrationStageError::Integrity)?,
-            ))
-        };
-        let mut migrations = transaction
-            .open_table(CONTRACT_MIGRATIONS)
-            .map_err(|_| MigrationStageError::Integrity)?;
-        if migrations
-            .insert(
-                encode_contract_migration_operation_key(self.context.operation_id).as_slice(),
-                encoded_record.as_bytes(),
-            )
-            .map_err(|_| MigrationStageError::Integrity)?
-            .is_some()
-        {
-            return Err(MigrationStageError::Integrity);
-        }
-        if let Some((bundle_key, bundle_value)) = encoded_migration_bundle
-            && let Some(existing) = migrations
-                .insert(bundle_key.as_slice(), bundle_value.as_slice())
-                .map_err(|_| MigrationStageError::Integrity)?
-            && existing.value() != bundle_value.as_slice()
-        {
-            return Err(MigrationStageError::Integrity);
-        }
-        drop(migrations);
-
-        let targets = ServiceAuditTargetsV1::new([
-            ServiceAuditTargetV1::ContractLineage(cutover.candidate().lineage().clone()),
-            ServiceAuditTargetV1::ContractVersion {
-                lineage: cutover.candidate().lineage().clone(),
-                version: cutover.candidate().contract_version(),
-            },
-        ])
-        .map_err(|_| MigrationStageError::Integrity)?;
-        let intent = ServiceAuditAppendIntentV1::new(
-            self.context.request_id,
-            self.context.timestamp,
-            ServiceOperationV1::ApplyContractMigration,
-            ServiceAuditPhaseV1::Succeeded,
-            self.context.principal.clone(),
-            self.context.ingress,
-            targets,
-            self.context.approval_id.clone(),
-            ServiceAuditLinkV1::ControlPlane {
-                administration_sequence: sequence,
-            },
-        )
-        .map_err(|_| MigrationStageError::Integrity)?;
-        let audit = riffdb_storage_api::StoredServiceAuditRecordV1::from_intent(sequence, &intent);
-        append_audit_record(
-            transaction,
-            &StoredAdministrationAuditRecordV1::Service(audit),
-        )
-        .map_err(stage_error)?;
-
-        let complete = StoredContractMigrationJournalV1::new(
-            journal_database_id,
-            journal_operation_id,
-            journal_input_hash,
-            journal_artifacts,
-            ContractMigrationJournalStepV1::Complete,
-            journal_cursor.clone(),
-            journal_checked_rows,
-            journal_changed_rows,
-            journal_batch_count,
-            journal_frozen_frontier,
-            cutover.required_projections().to_vec(),
-            journal_v1_prev_hash,
-        )
-        .map_err(|_| MigrationStageError::Integrity)?;
-        write_journal(transaction, &complete).map_err(stage_error)?;
-        if let Some(prior_v2) = online_journal_v2 {
-            let cutover_sync = riffdb_storage_api::OnlineMigrationReplicationEventV1::Cutover(
-                riffdb_storage_api::ContractMigrationCutoverV1::new(
-                    prior_v2.database_id(),
-                    prior_v2.operation_id(),
-                    prior_v2.artifacts(),
-                    sequence,
-                    prior_v2.frozen_application_frontier(),
-                ),
-            );
-            let encoded_sync = cutover_sync
-                .encode_canonical()
-                .map_err(|_| MigrationStageError::Integrity)?;
-            let sync_key = crate::keys::encode_online_migration_sync_key(prior_v2.operation_id());
-            transaction
-                .open_table(CONTRACT_MIGRATION_JOURNAL)
-                .map_err(|_| MigrationStageError::Integrity)?
-                .insert(sync_key.as_slice(), encoded_sync.as_slice())
-                .map_err(|_| MigrationStageError::Integrity)?;
-        }
-        write_administration_allocator(transaction, allocator, allocation.next())
-            .map_err(stage_error)?;
+        let sequence =
+            write_cutover_records(&self.context, transaction, &cutover, pre_cleared_online_v2)?;
         access
             .commit_for(RedbTestOperation::ContractMigrationCutover)
             .map_err(stage_error)?;
         Ok(MigrationCutoverApplied::new(sequence))
     }
+}
+
+/// Writes the `ContractMigrationCutover` records of one finalization into
+/// `transaction` and returns the administration sequence they take. The
+/// caller either commits them (`finalize_migration`) or seals and aborts
+/// them (`compose_cutover`, `ADR-0380` decision 7), so both build the same
+/// bytes.
+fn write_cutover_records(
+    context: &RedbContractMigrationContext,
+    transaction: &crate::store::OperationalWriteTransaction,
+    cutover: &MigrationCutover,
+    pre_cleared_online_v2: Option<StoredContractMigrationJournalV2>,
+) -> Result<riffdb_types::AdministrationSequence, MigrationStageError> {
+    let (
+        journal_database_id,
+        journal_operation_id,
+        journal_input_hash,
+        journal_artifacts,
+        journal_cursor,
+        journal_checked_rows,
+        journal_changed_rows,
+        journal_batch_count,
+        journal_frozen_frontier,
+        journal_v1_prev_hash,
+        online_journal_v2,
+    ) = if let Some(journal_v2) = pre_cleared_online_v2 {
+        (
+            journal_v2.database_id(),
+            journal_v2.operation_id(),
+            journal_v2.input_hash(),
+            journal_v2.artifacts(),
+            journal_v2.cursor().clone(),
+            journal_v2.checked_rows(),
+            journal_v2.changed_rows(),
+            journal_v2.batch_count(),
+            journal_v2.frozen_application_frontier(),
+            None,
+            Some(journal_v2),
+        )
+    } else {
+        let journal = read_journal_write(transaction, context.operation_id)
+            .map_err(stage_error)?
+            .ok_or(MigrationStageError::Integrity)?;
+        if journal.step() != ContractMigrationJournalStepV1::ReadyForCutover
+            || journal.artifacts() != context.artifacts
+            || journal.required_projections() != cutover.required_projections()
+                && !journal.required_projections().is_empty()
+        {
+            return Err(MigrationStageError::Integrity);
+        }
+        (
+            journal.database_id(),
+            journal.operation_id(),
+            journal.input_hash(),
+            journal.artifacts(),
+            journal.cursor().clone(),
+            journal.checked_rows(),
+            journal.changed_rows(),
+            journal.batch_count(),
+            journal.frozen_application_frontier(),
+            Some(journal.journal_hash()),
+            None,
+        )
+    };
+    let allocator = read_administration_allocator(transaction).map_err(stage_error)?;
+    let allocation = allocator
+        .allocate_one()
+        .map_err(|_| MigrationStageError::SequenceExhausted)?;
+    let sequence = allocation.assigned();
+    let active = read_active_write(transaction).map_err(stage_error)?;
+    if active.bundle_hash() != cutover.parent() {
+        return Err(MigrationStageError::Integrity);
+    }
+    let persisted_floor = {
+        let retirements = transaction
+            .open_table(CONTRACT_WRITE_RETIREMENTS)
+            .map_err(|_| MigrationStageError::Integrity)?;
+        read_serving_floor_from_table(&retirements, cutover.candidate().lineage())
+            .map_err(stage_error)?
+    };
+    let current_floor = if active.lineage() == cutover.candidate().lineage() {
+        persisted_floor.map_or(active.contract_version(), |(version, _)| version)
+    } else {
+        cutover.candidate().contract_version()
+    };
+    let max_window_span = u64::try_from(riffdb_storage_api::MAX_ACTIVE_SERVING_VERSIONS)
+        .unwrap_or(8)
+        .saturating_sub(1);
+    let window_min = riffdb_types::ContractVersion::new(
+        cutover
+            .candidate()
+            .contract_version()
+            .get()
+            .saturating_sub(max_window_span)
+            .max(1),
+    )
+    .unwrap_or(cutover.candidate().contract_version());
+    let new_floor = if active.lineage() == cutover.candidate().lineage()
+        && cutover.preserves_serving_floor()
+        && current_floor <= cutover.candidate().contract_version()
+    {
+        current_floor.max(window_min)
+    } else {
+        cutover.candidate().contract_version()
+    };
+    {
+        let saga_format = crate::saga::saga_row_format_from_meta(
+            &transaction
+                .open_table(crate::layout::META)
+                .map_err(|_| MigrationStageError::Integrity)?,
+        )
+        .map_err(stage_error)?;
+        let campaigns = transaction
+            .open_table(crate::layout::APPLICATION_INSTALLATION_CAMPAIGNS)
+            .map_err(|_| MigrationStageError::Integrity)?;
+        if active.lineage() != cutover.candidate().lineage() {
+            if crate::saga::has_non_terminal_saga_for_contract_bundle(
+                &campaigns,
+                saga_format,
+                cutover.parent(),
+            )
+            .map_err(stage_error)?
+            {
+                return Err(MigrationStageError::Integrity);
+            }
+        } else if new_floor > current_floor
+            && crate::saga::has_non_terminal_saga_before_version(
+                &campaigns,
+                saga_format,
+                context.backup_manifest.database_id(),
+                cutover.candidate().lineage(),
+                new_floor,
+            )
+            .map_err(stage_error)?
+        {
+            return Err(MigrationStageError::Integrity);
+        }
+    }
+
+    let bundle_key = encode_contract_bundle_key(
+        cutover.candidate().lineage(),
+        cutover.candidate().contract_version(),
+    )
+    .map_err(|_| MigrationStageError::Integrity)?;
+    let encoded_bundle = encode_contract_bundle_v1(cutover.candidate()).map_err(stage_error)?;
+    let floor_bundle_hash = if new_floor == cutover.candidate().contract_version() {
+        cutover.candidate().bundle_hash()
+    } else if new_floor == active.contract_version() {
+        active.bundle_hash()
+    } else {
+        let bundles = transaction
+            .open_table(CONTRACT_BUNDLES)
+            .map_err(|_| MigrationStageError::Integrity)?;
+        read_contract_bundle_from_table(&bundles, cutover.candidate().lineage(), new_floor)
+            .map_err(stage_error)?
+            .ok_or(MigrationStageError::Integrity)?
+            .bundle_hash()
+    };
+    let floor_key = encode_catalog_serving_floor_key(cutover.candidate().lineage())
+        .map_err(|_| MigrationStageError::Integrity)?;
+    let floor_value = encode_catalog_serving_floor_value(
+        cutover.candidate().lineage(),
+        new_floor,
+        floor_bundle_hash,
+    );
+    let mut bundles = transaction
+        .open_table(CONTRACT_BUNDLES)
+        .map_err(|_| MigrationStageError::Integrity)?;
+    if let Some(existing) = bundles
+        .insert(bundle_key.as_slice(), encoded_bundle.as_bytes())
+        .map_err(|_| MigrationStageError::Integrity)?
+        && existing.value() != encoded_bundle.as_bytes()
+    {
+        return Err(MigrationStageError::Integrity);
+    }
+    drop(bundles);
+
+    let successor = ActiveCatalogPointerV1::from_bundle(cutover.candidate());
+    let encoded_active = encode_active_catalog_pointer_v1(&successor).map_err(stage_error)?;
+    let mut active_table = transaction
+        .open_table(CATALOG_ACTIVE)
+        .map_err(|_| MigrationStageError::Integrity)?;
+    active_table
+        .insert(CATALOG_ACTIVE_KEY.as_slice(), encoded_active.as_bytes())
+        .map_err(|_| MigrationStageError::Integrity)?;
+    drop(active_table);
+
+    let retirement =
+        StoredContractWriteRetirementV1::new(context.artifacts, context.operation_id, sequence);
+    let encoded_retirement =
+        riffdb_storage_api::proto_codec::encode_contract_write_retirement_v1(retirement)
+            .map_err(|_| MigrationStageError::Integrity)?;
+    let mut retirements = transaction
+        .open_table(CONTRACT_WRITE_RETIREMENTS)
+        .map_err(|_| MigrationStageError::Integrity)?;
+    if retirements
+        .insert(
+            encode_contract_write_retirement_key(cutover.parent()).as_slice(),
+            encoded_retirement.as_bytes(),
+        )
+        .map_err(|_| MigrationStageError::Integrity)?
+        .is_some()
+    {
+        return Err(MigrationStageError::Integrity);
+    }
+    if new_floor < cutover.candidate().contract_version() || persisted_floor.is_some() {
+        retirements
+            .insert(floor_key.as_slice(), floor_value.as_slice())
+            .map_err(|_| MigrationStageError::Integrity)?;
+    }
+    drop(retirements);
+
+    let cutover_predecessor_frontier = if online_journal_v2.is_some() {
+        journal_frozen_frontier
+    } else {
+        context.backup_manifest.included_application_frontier()
+    };
+    let record = StoredContractMigrationRecordV1::new(
+        context.backup_manifest.database_id(),
+        context.operation_id,
+        context.input_hash,
+        context.artifacts,
+        context.operation_artifacts,
+        context.backup_name.clone(),
+        context.backup_manifest.manifest_checksum().clone(),
+        context.principal.clone(),
+        context.approval_id.clone(),
+        cutover_predecessor_frontier,
+        journal_frozen_frontier,
+        journal_checked_rows,
+        journal_changed_rows,
+        journal_batch_count,
+        cutover.validation_digest(),
+        sequence,
+    )
+    .map_err(|_| MigrationStageError::Integrity)?;
+    let encoded_record =
+        riffdb_storage_api::proto_codec::encode_contract_migration_record_v1(&record)
+            .map_err(|_| MigrationStageError::Integrity)?;
+    let encoded_migration_bundle = if cutover.canonical_migration_bundle().is_empty() {
+        None
+    } else {
+        Some((
+            encode_contract_migration_bundle_key(cutover.migration()),
+            encode_contract_migration_bundle_value(
+                cutover.migration(),
+                cutover.canonical_migration_bundle(),
+            )
+            .map_err(|_| MigrationStageError::Integrity)?,
+        ))
+    };
+    let mut migrations = transaction
+        .open_table(CONTRACT_MIGRATIONS)
+        .map_err(|_| MigrationStageError::Integrity)?;
+    if migrations
+        .insert(
+            encode_contract_migration_operation_key(context.operation_id).as_slice(),
+            encoded_record.as_bytes(),
+        )
+        .map_err(|_| MigrationStageError::Integrity)?
+        .is_some()
+    {
+        return Err(MigrationStageError::Integrity);
+    }
+    if let Some((bundle_key, bundle_value)) = encoded_migration_bundle
+        && let Some(existing) = migrations
+            .insert(bundle_key.as_slice(), bundle_value.as_slice())
+            .map_err(|_| MigrationStageError::Integrity)?
+        && existing.value() != bundle_value.as_slice()
+    {
+        return Err(MigrationStageError::Integrity);
+    }
+    drop(migrations);
+
+    let targets = ServiceAuditTargetsV1::new([
+        ServiceAuditTargetV1::ContractLineage(cutover.candidate().lineage().clone()),
+        ServiceAuditTargetV1::ContractVersion {
+            lineage: cutover.candidate().lineage().clone(),
+            version: cutover.candidate().contract_version(),
+        },
+    ])
+    .map_err(|_| MigrationStageError::Integrity)?;
+    let intent = ServiceAuditAppendIntentV1::new(
+        context.request_id,
+        context.timestamp,
+        ServiceOperationV1::ApplyContractMigration,
+        ServiceAuditPhaseV1::Succeeded,
+        context.principal.clone(),
+        context.ingress,
+        targets,
+        context.approval_id.clone(),
+        ServiceAuditLinkV1::ControlPlane {
+            administration_sequence: sequence,
+        },
+    )
+    .map_err(|_| MigrationStageError::Integrity)?;
+    let audit = riffdb_storage_api::StoredServiceAuditRecordV1::from_intent(sequence, &intent);
+    append_audit_record(
+        transaction,
+        &StoredAdministrationAuditRecordV1::Service(audit),
+    )
+    .map_err(stage_error)?;
+
+    let complete = StoredContractMigrationJournalV1::new(
+        journal_database_id,
+        journal_operation_id,
+        journal_input_hash,
+        journal_artifacts,
+        ContractMigrationJournalStepV1::Complete,
+        journal_cursor.clone(),
+        journal_checked_rows,
+        journal_changed_rows,
+        journal_batch_count,
+        journal_frozen_frontier,
+        cutover.required_projections().to_vec(),
+        journal_v1_prev_hash,
+    )
+    .map_err(|_| MigrationStageError::Integrity)?;
+    write_journal(transaction, &complete).map_err(stage_error)?;
+    if let Some(prior_v2) = online_journal_v2 {
+        let cutover_sync = riffdb_storage_api::OnlineMigrationReplicationEventV1::Cutover(
+            riffdb_storage_api::ContractMigrationCutoverV1::new(
+                prior_v2.database_id(),
+                prior_v2.operation_id(),
+                prior_v2.artifacts(),
+                sequence,
+                prior_v2.frozen_application_frontier(),
+            ),
+        );
+        let encoded_sync = cutover_sync
+            .encode_canonical()
+            .map_err(|_| MigrationStageError::Integrity)?;
+        let sync_key = crate::keys::encode_online_migration_sync_key(prior_v2.operation_id());
+        transaction
+            .open_table(CONTRACT_MIGRATION_JOURNAL)
+            .map_err(|_| MigrationStageError::Integrity)?
+            .insert(sync_key.as_slice(), encoded_sync.as_slice())
+            .map_err(|_| MigrationStageError::Integrity)?;
+    }
+    write_administration_allocator(transaction, allocator, allocation.next())
+        .map_err(stage_error)?;
+    Ok(sequence)
 }
 
 /// Returns the exact exclusive lower bound `key` as an inclusive start key.

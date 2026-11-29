@@ -147,7 +147,9 @@ pub use reactive_module::*;
 pub use records::*;
 pub use replication_administration::*;
 pub use replication_primary_admission::*;
-pub use replication_primary_fence_evidence::PrimaryFenceSourceEvidenceV1;
+pub use replication_primary_fence_evidence::{
+    PrimaryFenceSourceEvidenceV1, PrimaryFenceSourceEvidenceV2,
+};
 pub use replication_promotion::*;
 pub use retention::*;
 pub use saga::*;

@@ -10,6 +10,7 @@ use riffdb_storage_api::{
 pub(super) const ONLINE_MIGRATIONS_DIRECTORY_NAME: &str = "online_migrations";
 pub(super) const ONLINE_MIGRATION_RECEIPT_FILE_NAME: &str = "online-receipt-v1";
 const ONLINE_MIGRATION_RECEIPT_TEMP_FILE_NAME: &str = ".online-receipt-v1.tmp";
+const ONLINE_MIGRATION_PROPOSAL_SIDECAR_FILE_NAME: &str = "online-proposal-v1";
 pub(super) const MAX_ONLINE_MIGRATION_RECEIPT_BYTES: u64 = 16 * 1024;
 /// Default bounded I/O chunk size when materializing an online migration stage.
 pub const DEFAULT_ONLINE_STAGE_COPY_CHUNK_BYTES: usize = 256 * 1024;
@@ -544,6 +545,17 @@ impl RedbMaintenanceStorage {
         operation_id: ContractMigrationOperationId,
     ) -> Result<PathBuf, StorageError> {
         self.contract_migration_stage_path(operation_id)
+    }
+
+    /// Returns the path of the operation's proposal sidecar (`RDBOMXV1`,
+    /// `ADR-0380` decisions 6 and 7), beside its receipt.
+    #[must_use]
+    pub fn online_contract_migration_proposal_sidecar_path(
+        &self,
+        operation_id: ContractMigrationOperationId,
+    ) -> PathBuf {
+        self.online_migration_operation_directory(operation_id)
+            .join(ONLINE_MIGRATION_PROPOSAL_SIDECAR_FILE_NAME)
     }
 
     /// Atomically publishes a closed, validated online contract migration stage

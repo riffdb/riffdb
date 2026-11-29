@@ -366,6 +366,35 @@ pub(super) fn link_from_proto(
     })
 }
 
+/// Encodes one service-audit record in the revision its content selects:
+/// a saga target writes V5, hosted HTTP ingress V4, a replication follower
+/// target V3, and everything else V2. This is the selection the redb
+/// administration audit writer applies.
+pub fn encode_service_audit_record_current(
+    value: &StoredServiceAuditRecordV1,
+) -> Result<CanonicalStoredEnvelopeV1, DurableCodecError> {
+    if value
+        .targets()
+        .as_slice()
+        .iter()
+        .any(super::is_saga_audit_target)
+    {
+        // Saga targets exist only on catalog V3 stores (`ADR-0381`).
+        super::encode_service_audit_record_v5(value)
+    } else if value.ingress() == ServiceIngressKindV1::RestHttp {
+        super::encode_service_audit_record_v4(value)
+    } else if value.targets().as_slice().iter().any(|target| {
+        matches!(
+            target,
+            riffdb_types::ServiceAuditTargetV1::ReplicationFollower(_)
+        )
+    }) {
+        super::encode_service_audit_record_v3(value)
+    } else {
+        encode_service_audit_record_v2(value)
+    }
+}
+
 /// Encodes one current durable API-neutral service-audit record.
 pub fn encode_service_audit_record_v2(
     value: &StoredServiceAuditRecordV1,

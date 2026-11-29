@@ -194,3 +194,66 @@ impl std::fmt::Debug for PrimaryFenceSourceEvidenceV1 {
         f.write_str("PrimaryFenceSourceEvidenceV1([redacted])")
     }
 }
+
+/// Direct primary fence evidence revision 2 (`ADR-0380` decision 15): the
+/// revision 1 evidence unchanged, plus the fenced primary's latest held
+/// cutover in the separate `RDBOMHV1` envelope. Revision 1 bytes are not
+/// revised; the envelope travels beside them.
+#[derive(Clone, Eq, PartialEq)]
+pub struct PrimaryFenceSourceEvidenceV2 {
+    evidence: PrimaryFenceSourceEvidenceV1,
+    latest_held_cutover: Option<crate::HeldCutoverV1>,
+}
+
+impl PrimaryFenceSourceEvidenceV2 {
+    /// Adds the latest held cutover, which must belong to the fenced
+    /// primary's database and lie within its history.
+    pub fn new(
+        evidence: PrimaryFenceSourceEvidenceV1,
+        latest_held_cutover: Option<crate::HeldCutoverV1>,
+    ) -> Result<Self, StorageValueError> {
+        if let Some(held) = latest_held_cutover {
+            let history = evidence.source_history();
+            if held.database_id() != history.lineage().database_id()
+                || !held.cutover().precedes_or_equals(history.tail())
+            {
+                return Err(StorageValueError::IdentityMismatch);
+            }
+        }
+        Ok(Self {
+            evidence,
+            latest_held_cutover,
+        })
+    }
+
+    /// Decodes the `RDBOMHV1` envelope sent beside revision 1 evidence.
+    pub fn from_held_cutover_envelope(
+        evidence: PrimaryFenceSourceEvidenceV1,
+        envelope: &[u8],
+    ) -> Result<Self, StorageValueError> {
+        Self::new(evidence, crate::decode_held_cutover_envelope_v1(envelope)?)
+    }
+
+    /// Encodes the `RDBOMHV1` envelope of the latest held cutover.
+    pub fn encode_held_cutover_envelope(&self) -> Result<Vec<u8>, StorageValueError> {
+        crate::encode_held_cutover_envelope_v1(self.latest_held_cutover.as_ref())
+    }
+
+    /// Borrows the revision 1 evidence.
+    #[must_use]
+    pub const fn evidence(&self) -> &PrimaryFenceSourceEvidenceV1 {
+        &self.evidence
+    }
+
+    /// Returns the fenced primary's latest held cutover, if it held one.
+    #[must_use]
+    pub const fn latest_held_cutover(&self) -> Option<crate::HeldCutoverV1> {
+        self.latest_held_cutover
+    }
+}
+
+impl std::fmt::Debug for PrimaryFenceSourceEvidenceV2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrimaryFenceSourceEvidenceV2([redacted])")
+    }
+}

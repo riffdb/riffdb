@@ -73,6 +73,14 @@ impl StageLocalWriteAccess {
             .ok_or_else(|| storage_error(StorageErrorKind::InvariantViolation))
     }
 
+    /// Aborts the transaction; nothing it staged becomes durable.
+    pub(crate) fn abort(mut self) -> Result<(), StorageError> {
+        if let Some(StageLocalWriteTransaction(transaction)) = self.transaction.take() {
+            transaction.abort().map_err(precommit_storage_error)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit_for(mut self, operation: RedbTestOperation) -> Result<(), StorageError> {
         let StageLocalWriteTransaction(transaction) = self
             .transaction

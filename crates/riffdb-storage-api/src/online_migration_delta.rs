@@ -2,6 +2,8 @@
 //! (`OnlineMigrationPrepareV1`, `ContractMigrationCutoverV1`, `OnlineMigrationAbortV1`)
 //! for `ADR-0352` (`MIG-022`, `MIG-023`).
 
+use std::num::NonZeroU64;
+
 use riffdb_types::{
     AdministrationSequence, CommitSequence, ContractBundleHash, ContractMigrationInputHash,
     ContractMigrationOperationId, DatabaseId, IndexEntryKey, MigrationBundleHash, ProjectionId,
@@ -41,6 +43,10 @@ pub const MAX_ONLINE_MIGRATION_SYNC_EVENT_BYTES: usize =
 
 const SYNC_EVENT_V1_MAGIC: [u8; 8] = *b"RDBOMSV1";
 const SYNC_EVENT_V1_FORMAT_VERSION: u16 = 1;
+/// Sync event format 2 (`ADR-0380` decisions 12 and 18): a `Prepare` whose
+/// proposed attempt was withdrawn. Prepare, Cutover and Abort rows without a
+/// withdrawal keep their format 1 bytes.
+const SYNC_EVENT_V2_FORMAT_VERSION: u16 = 2;
 
 /// Replicated `Changelog V3` prepare record (`MIG-023`) binding `MigrationBundleV1`,
 /// `candidate_bundle`, and `anchor_v3_point` so attached followers stage in parallel.
@@ -53,6 +59,7 @@ pub struct OnlineMigrationPrepareV1 {
     anchor_v3_point: ChangelogHistoryPointV3,
     candidate_bundle: Vec<u8>,
     migration_bundle: Vec<u8>,
+    withdrawn_attempt: Option<NonZeroU64>,
 }
 
 impl OnlineMigrationPrepareV1 {
@@ -81,7 +88,31 @@ impl OnlineMigrationPrepareV1 {
             anchor_v3_point,
             candidate_bundle,
             migration_bundle,
+            withdrawn_attempt: None,
         })
+    }
+
+    /// Records that cutover attempt `attempt` was withdrawn (`ADR-0380`
+    /// decision 12). Attempts only advance: a later withdrawal names a
+    /// greater attempt than any earlier one.
+    pub fn with_withdrawn_attempt(
+        mut self,
+        attempt: NonZeroU64,
+    ) -> Result<Self, StorageValueError> {
+        if self
+            .withdrawn_attempt
+            .is_some_and(|withdrawn| withdrawn >= attempt)
+        {
+            return Err(StorageValueError::InvalidShape);
+        }
+        self.withdrawn_attempt = Some(attempt);
+        Ok(self)
+    }
+
+    /// Returns the last withdrawn cutover attempt, if any was withdrawn.
+    #[must_use]
+    pub const fn withdrawn_attempt(&self) -> Option<NonZeroU64> {
+        self.withdrawn_attempt
     }
 
     /// Returns the database identity.
@@ -261,7 +292,18 @@ impl OnlineMigrationReplicationEventV1 {
     pub fn encode_canonical(&self) -> Result<Vec<u8>, StorageValueError> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(&SYNC_EVENT_V1_MAGIC);
-        out.extend_from_slice(&SYNC_EVENT_V1_FORMAT_VERSION.to_be_bytes());
+        let withdrawn = match self {
+            Self::Prepare(prepare) => prepare.withdrawn_attempt,
+            Self::Cutover(_) | Self::Abort(_) => None,
+        };
+        out.extend_from_slice(
+            &(if withdrawn.is_some() {
+                SYNC_EVENT_V2_FORMAT_VERSION
+            } else {
+                SYNC_EVENT_V1_FORMAT_VERSION
+            })
+            .to_be_bytes(),
+        );
         match self {
             Self::Prepare(prepare) => {
                 out.push(1);
@@ -274,6 +316,9 @@ impl OnlineMigrationReplicationEventV1 {
                 write_opt_v3_point(&mut out, Some(prepare.anchor_v3_point));
                 write_bytes(&mut out, &prepare.candidate_bundle)?;
                 write_bytes(&mut out, &prepare.migration_bundle)?;
+                if let Some(attempt) = prepare.withdrawn_attempt {
+                    out.extend_from_slice(&attempt.get().to_be_bytes());
+                }
             }
             Self::Cutover(cutover) => {
                 out.push(2);
@@ -327,10 +372,17 @@ impl OnlineMigrationReplicationEventV1 {
         if reader.read_fixed::<8>()? != SYNC_EVENT_V1_MAGIC {
             return Err(StorageValueError::InvalidShape);
         }
-        if reader.read_u16()? != SYNC_EVENT_V1_FORMAT_VERSION {
+        let format_version = reader.read_u16()?;
+        if format_version != SYNC_EVENT_V1_FORMAT_VERSION
+            && format_version != SYNC_EVENT_V2_FORMAT_VERSION
+        {
             return Err(StorageValueError::InvalidShape);
         }
         let tag = reader.read_u8()?;
+        // Format 2 is only a withdrawn `Prepare`.
+        if format_version == SYNC_EVENT_V2_FORMAT_VERSION && tag != 1 {
+            return Err(StorageValueError::InvalidShape);
+        }
         let database_id = DatabaseId::from_bytes(reader.read_fixed::<16>()?)
             .map_err(|_| StorageValueError::InvalidShape)?;
         let operation_id = ContractMigrationOperationId::from_bytes(reader.read_fixed::<16>()?)
@@ -348,7 +400,7 @@ impl OnlineMigrationReplicationEventV1 {
                     .ok_or(StorageValueError::InvalidShape)?;
                 let candidate_bundle = reader.read_vec(MAX_ONLINE_MIGRATION_SYNC_BUNDLE_BYTES)?;
                 let migration_bundle = reader.read_vec(MAX_ONLINE_MIGRATION_SYNC_BUNDLE_BYTES)?;
-                Self::Prepare(OnlineMigrationPrepareV1::new(
+                let prepare = OnlineMigrationPrepareV1::new(
                     database_id,
                     operation_id,
                     input_hash,
@@ -356,7 +408,14 @@ impl OnlineMigrationReplicationEventV1 {
                     anchor_v3_point,
                     candidate_bundle,
                     migration_bundle,
-                )?)
+                )?;
+                if format_version == SYNC_EVENT_V2_FORMAT_VERSION {
+                    let attempt = NonZeroU64::new(reader.read_u64()?)
+                        .ok_or(StorageValueError::InvalidShape)?;
+                    Self::Prepare(prepare.with_withdrawn_attempt(attempt)?)
+                } else {
+                    Self::Prepare(prepare)
+                }
             }
             2 => {
                 let artifacts = ContractMigrationArtifactsV1::new(

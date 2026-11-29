@@ -122,6 +122,30 @@ impl ServiceAuditAppendIntentV1 {
         })
     }
 
+    /// Recovers the append intent a record was lowered from with
+    /// [`StoredServiceAuditRecordV1::from_intent`], rechecking every append
+    /// rule. A principal-less record never came from an append intent and
+    /// is refused.
+    pub fn from_lowered_record(
+        record: &StoredServiceAuditRecordV1,
+    ) -> Result<Self, StorageValueError> {
+        let principal = record
+            .principal()
+            .cloned()
+            .ok_or(StorageValueError::InvalidShape)?;
+        Self::new(
+            record.request_id(),
+            record.timestamp(),
+            record.operation(),
+            record.phase(),
+            principal,
+            record.ingress(),
+            record.targets().clone(),
+            record.approval_id().cloned(),
+            record.link(),
+        )
+    }
+
     /// Returns the invocation request identity.
     #[must_use]
     pub const fn request_id(&self) -> RequestId {

@@ -564,11 +564,6 @@ borrowed_encode_only!(
     storage::StoredCapabilityAdministrationV1,
     encode_capability_administration_v1
 );
-borrowed_encode_only!(
-    encode_service_audit_record_v2,
-    storage::StoredServiceAuditRecordV1,
-    encode_service_audit_record_v2
-);
 
 borrowed_encode_only!(
     encode_outbox_intent_v1,
@@ -696,26 +691,7 @@ pub(crate) fn encode_administration_audit_record_v1(
             encode_capability_administration_v1(value)
         }
         storage::StoredAdministrationAuditRecordV1::Service(value) => {
-            if value
-                .targets()
-                .as_slice()
-                .iter()
-                .any(storage::is_saga_audit_target)
-            {
-                // Saga targets exist only on catalog V3 stores (`ADR-0381`).
-                storage::encode_service_audit_record_v5(value).map_err(codec_error)
-            } else if value.ingress() == riffdb_types::ServiceIngressKindV1::RestHttp {
-                storage::encode_service_audit_record_v4(value).map_err(codec_error)
-            } else if value.targets().as_slice().iter().any(|target| {
-                matches!(
-                    target,
-                    riffdb_types::ServiceAuditTargetV1::ReplicationFollower(_)
-                )
-            }) {
-                storage::encode_service_audit_record_v3(value).map_err(codec_error)
-            } else {
-                encode_service_audit_record_v2(value)
-            }
+            storage::encode_service_audit_record_current(value).map_err(codec_error)
         }
         storage::StoredAdministrationAuditRecordV1::Retention(value) => {
             storage::encode_retention_administration_v1(value).map_err(codec_error)
