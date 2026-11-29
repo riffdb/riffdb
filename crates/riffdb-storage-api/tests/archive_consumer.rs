@@ -58,6 +58,21 @@ fn frame(
     prior_frame: [u8; 32],
     application: u64,
 ) -> Vec<u8> {
+    frame_of(
+        lineage,
+        before,
+        prior_frame,
+        application,
+        ChangelogAttributionV3::JournaledApplicationGroup,
+    )
+}
+fn frame_of(
+    lineage: ChangelogLineageV3,
+    before: ChangelogHistoryPointV3,
+    prior_frame: [u8; 32],
+    application: u64,
+    attribution: ChangelogAttributionV3,
+) -> Vec<u8> {
     let receipt = AuthoritativeTransactionV3::new(
         AuthoritativeTransactionBindingV3 {
             database_id: lineage.database_id(),
@@ -68,7 +83,7 @@ fn frame(
             covered_frontier: DualFrontier::new(CommitSequence::new(application), None),
             prior_history_hash: before.history_hash(),
         },
-        ChangelogAttributionV3::JournaledApplicationGroup,
+        attribution,
         vec![
             AuthoritativeMutationV3::put(
                 AuthoritativeNamespaceV1::Entities,
@@ -194,6 +209,28 @@ fn archive_rejects_corrupt_foreign_duplicate_and_wrong_chain_before_sink() {
     archive.append(good.clone()).unwrap();
     assert!(archive.append(good).is_err());
     assert_eq!(archive.into_sink().bytes.len(), 1);
+}
+
+/// ADR-0403 decision 6: a promotion or restore anchor is crossed only by a
+/// new backup, never inside a frame, including one at the consumer's own
+/// epoch; it is refused before any sink I/O.
+// req: CPC-027
+#[test]
+fn archive_refuses_a_promotion_or_restore_anchor_inside_a_frame() {
+    for attribution in [
+        ChangelogAttributionV3::Promotion,
+        ChangelogAttributionV3::RestoreAnchor,
+    ] {
+        let mut archive = ArchiveConsumerV1::new(Sink::default(), lineage(), anchor());
+        let bytes = frame_of(lineage(), anchor(), anchor().history_hash(), 1, attribution);
+        assert_eq!(
+            archive.append(bytes),
+            Err(ArchiveConsumerErrorV1::InvalidFrame),
+            "{attribution:?}"
+        );
+        assert_eq!(archive.position(), anchor());
+        assert_eq!(archive.into_sink().attempts, 0, "{attribution:?}");
+    }
 }
 
 #[test]

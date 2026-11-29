@@ -562,6 +562,15 @@ impl RedbFollowerApplier {
                         receipt.mutations(),
                     ),
                 );
+                // ADR-0403 decision 6: a promotion or restore anchor is
+                // crossed only by the anchor advance or a bootstrap, never
+                // inside a frame.
+                if matches!(
+                    receipt.attribution(),
+                    ChangelogAttributionV3::Promotion | ChangelogAttributionV3::RestoreAnchor
+                ) {
+                    return Err(corrupt());
+                }
                 successor = if receipt.attribution() == ChangelogAttributionV3::EpochStep {
                     // The lineage changes only by applying a step that leaves
                     // the lineage epoch, to an epoch not above the frame's

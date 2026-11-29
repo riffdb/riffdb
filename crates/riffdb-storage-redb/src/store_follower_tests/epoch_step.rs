@@ -172,3 +172,53 @@ fn a_follower_refuses_frames_below_its_lineage_and_steps_above_the_frame() {
         assert!(applier.durable_history().unwrap() == at, "arm {arm}");
     }
 }
+
+/// One empty receipt of `attribution` after `history`'s tail.
+fn attributed(
+    history: ChangelogHistoryStateV3,
+    attribution: ChangelogAttributionV3,
+) -> AuthoritativeTransactionV3 {
+    let tail = history.tail();
+    AuthoritativeTransactionV3::new(
+        AuthoritativeTransactionBindingV3 {
+            database_id: history.lineage().database_id(),
+            history_incarnation: history.lineage().history_incarnation(),
+            predecessor: Some(tail.sequence()),
+            sequence: tail.sequence().checked_next().unwrap(),
+            predecessor_frontier: tail.frontier(),
+            covered_frontier: tail.frontier(),
+            prior_history_hash: tail.history_hash(),
+        },
+        attribution,
+        vec![],
+    )
+    .unwrap()
+}
+
+/// ADR-0403 decision 6: a promotion or restore anchor is crossed only by the
+/// anchor advance or a bootstrap, never inside a frame; one in a frame at the
+/// follower's own epoch is refused and writes nothing.
+#[test]
+fn a_follower_refuses_a_promotion_or_restore_anchor_inside_a_frame() {
+    for attribution in [
+        ChangelogAttributionV3::Promotion,
+        ChangelogAttributionV3::RestoreAnchor,
+    ] {
+        let scope = crate::test_path::ScopedDirectory::new("follower-anchor-in-frame");
+        let path = scope.join("db.redb");
+        let history = fixture(&path);
+        let base = history.lineage().leadership_epoch().get();
+        let mut applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+        let bytes = frame_at(history, base, vec![attributed(history, attribution)]);
+        assert!(
+            applier.apply_frame(&bytes).is_err(),
+            "{attribution:?} inside a frame is refused"
+        );
+        drop(applier);
+        let applier = isolated_applier(RedbFollowerStore::open(&path).unwrap());
+        assert!(
+            applier.durable_history().unwrap() == history,
+            "{attribution:?}: nothing was written"
+        );
+    }
+}

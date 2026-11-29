@@ -311,19 +311,22 @@ impl<S> ArchiveConsumerV1<S> {
         if !self.lineage.continues_into(header) {
             return Err(ArchiveConsumerErrorV1::ForeignLineage);
         }
-        if header.leadership_epoch() == self.lineage.leadership_epoch() {
-            // No step can leave this epoch for one not above the header.
-            return Ok(self.lineage);
+        // Every frame is walked, one at the consumer's own epoch included,
+        // so an anchor inside it is refused; no step can leave this epoch
+        // for one not above the header, so such a frame keeps the lineage.
+        let stepping = header.leadership_epoch() != self.lineage.leadership_epoch();
+        if stepping && self.epoch_steps.is_none() {
+            return Err(ArchiveConsumerErrorV1::ForeignLineage);
         }
-        let reader = self
-            .epoch_steps
-            .ok_or(ArchiveConsumerErrorV1::ForeignLineage)?;
         let frame =
             ChangelogFrameV3::decode(bytes).map_err(|_| ArchiveConsumerErrorV1::InvalidFrame)?;
         let mut lineage = self.lineage;
         for receipt in frame.receipts() {
             match receipt.attribution() {
                 ChangelogAttributionV3::EpochStep => {
+                    let Some(reader) = self.epoch_steps.filter(|_| stepping) else {
+                        return Err(ArchiveConsumerErrorV1::InvalidFrame);
+                    };
                     let step = reader(receipt).ok_or(ArchiveConsumerErrorV1::InvalidFrame)?;
                     // The step names the exact position its receipt follows.
                     let binding = receipt.binding();
