@@ -36866,7 +36866,40 @@ work_packages:
   closure:
     status: complete
     completed_at: '2026-11-28'
-    requirements_satisfied: [MIG-022, MIG-023, REP-005, CQA-001, CQA-002]
+    requirements_satisfied: [CQA-001, CQA-002]
+    requirements_partial:
+    - id: MIG-022
+      proven: >-
+        At the storage boundary only. Compose leaves the source stage ready and unchanged,
+        a withdrawn proposal keeps the stage and its sidecar and is proposed again, and only
+        a durably Activating receipt commits the C its sidecar holds for that attempt.
+      open: >-
+        Holding writes behind the CutoverHoldGate while a proposal is open, proposing and
+        withdrawing on the prepare deadline, and releasing parked requests into the
+        surviving generation (WP-958).
+      owner: WP-958
+    - id: MIG-023
+      proven: >-
+        At the storage boundary only. A follower trial-applies C at P and durably writes its
+        prepared marker before it could report prepared, refuses a store not exactly at P or a
+        marker of another lineage or epoch, and commits C from its marker only on a held
+        notice naming that attempt and C.
+      open: >-
+        Readiness reporting and the held count in every counting set, and the commit only
+        while the persisted vote maps to the marker's epoch (WP-959); activation only once
+        held and the notice to followers (WP-958); how a follower receives an offline
+        cutover (WP-955).
+      owner: WP-958, WP-959, WP-955
+    - id: REP-005
+      proven: >-
+        PrimaryFenceSourceEvidenceV2 carries only a held cutover of the fenced primary's
+        database that precedes or equals its fenced tail, beside unchanged V1 evidence.
+      open: >-
+        Promotion consuming V2 evidence, HELD_CUTOVER_LOSS_NOT_ACCEPTED and the named
+        accepted loss, the designee's commit from its marker or sidecar, and
+        unheld_cutover_abandoned (WP-959); a primary restarting in Proposed or Activating
+        (WP-958).
+      owner: WP-959, WP-958
     evidence: >-
       Compose and commit (crates/riffdb-storage-redb/src/migration_cutover_stage.rs).
       RedbContractMigrationStage::compose_cutover builds C with the writes finalize_migration
@@ -36895,8 +36928,9 @@ work_packages:
       Frozen vectors are fixtures/storage/online-migration-receipt-v2-{proposed,withdrawn,
       activating}.hex, online-migration-proposal-sidecar-v1.hex,
       online-migration-prepared-marker-v1.hex, online-migration-stage-format-v1.hex,
-      online-migration-sync-event-v2-withdrawn-prepare.hex and
-      held-cutover-evidence-v1{,-none}.hex.
+      online-migration-sync-event-v2-withdrawn-prepare.hex,
+      online-migration-sync-event-v1-{prepare,cutover,abort}.hex (rows that must keep their
+      bytes) and held-cutover-evidence-v1{,-none}.hex.
       Proofs. CQA-001:
       a_composed_and_withdrawn_cutover_leaves_the_stage_ready_and_commit_applies_the_same_bytes
       (tests/storage_recovery/online_cutover_compose_commit.rs, in the
@@ -36921,6 +36955,36 @@ work_packages:
       revisions, a stage format of protocol revision 1, a format 2 Cutover sync row, damaged
       frames and duplicate intents; RED with no vectors present (NotFound), GREEN after.
       The OAB-004 format 1 vector still decodes and re-encodes byte for byte.
+      Review round (adversarial review, verdict FIX). F1: a sidecar frame's length ran past
+      the end of the file before its bound was checked, so an inflated length on frame 1
+      dropped all three synced intents. Frames now carry a CRC32C over ordinal and length,
+      checked with the length bound before the length is trusted.
+      damage_before_the_final_frame_is_refused_and_never_drops_a_synced_intent flips every
+      byte of every non-final frame five ways and the final frame's header three ways, and
+      requires refusal. RED on the committed decoder ("an inflated first length dropped
+      synced intents"), GREEN after; the sidecar vector is regenerated (no durable write
+      existed). F2: prepare and commit took no live store, so a store past P was accepted.
+      Both now take the follower's RedbFollowerApplier and require its tail to equal P and
+      its lineage the marker's.
+      a_follower_store_past_p_or_on_another_lineage_is_refused_by_prepare_and_commit is RED
+      with the store check removed ("prepare accepted a store past P") and GREEN with it.
+      F3: the marker sat beside the stage, so stale-stage sweeps and discards removed it. It
+      is now .{store}.online-prepared-{operation}-v1 beside the store, and only
+      discard_follower_prepared_marker removes it.
+      a_committed_follower_marker_survives_publication_and_the_startup_sweeps (prepare,
+      commit, publish, interrupted-cutover completion, a sweep with no active Prepare, an
+      explicit stage discard and the reopen) is RED with the old location and GREEN with
+      the new one. F4: commit_refuses_another_attempts_sidecar_a_stale_predecessor_and_a_foreign_stage
+      kills the sidecar-attempt mutant ("committed attempt 1's sidecar under the activating
+      attempt 2") and the stage-ownership mutant. It also covers a C bound to an earlier
+      predecessor, and reconcile_after_reopen refusing a Proposed and an Activating receipt
+      without changing it. prepare_cutover_and_abort_sync_rows_keep_their_format_1_bytes
+      freezes the three format 1 rows. F5:
+      fence_evidence_v2_carries_only_a_held_cutover_of_the_fenced_history (REP-005) builds
+      V2 evidence and kills both the database-identity mutant and the precedes_or_equals
+      mutant. Lows: the prepared marker refuses an epoch other than its lineage's, and its
+      vector is regenerated under the lineage's own epoch. Compose's probe applies the
+      receipt decoded from the sealed bytes.
     decisions_taken:
     - Commit re-validates the ready journal row and P inside its own stage-local write, so a
       stale or foreign C is refused before any mutation.
@@ -36935,15 +36999,31 @@ work_packages:
     - Sync event format 2 is OnlineMigrationPrepareV1 with withdrawn_attempt appended; only a
       withdrawn Prepare is written as format 2, so Prepare, Cutover and Abort rows keep their
       bytes, and the decoder refuses format 2 for any other tag.
-    - The sidecar header carries its own CRC32C; each intent frame is a u32 length, the intent
-      lowered to the current service-audit record with its 1-based ordinal as sequence, and a
-      CRC32C over ordinal and payload. Only a final incomplete, zero-filled or checksum-failing
-      frame is a torn append. The current audit encoder selection moved to storage-api
-      (encode_service_audit_record_current) and the redb writer uses it.
+    - The sidecar header carries its own CRC32C. Each intent frame is a u32 length, a CRC32C
+      over the 1-based ordinal and the length, the intent lowered to the current
+      service-audit record with that ordinal as sequence, and a CRC32C over ordinal and
+      payload. A frame header's checksum and length bound are checked before the length is
+      trusted. A torn append is either a final frame with an intact header whose payload runs
+      past the end of the file, or a tail shorter than a frame header. The second case can
+      hold no synced frame; it is the same truncation class as a cut inside a payload. A
+      damaged whole final frame and a zero-filled tail are refused. After a torn tail an append
+      first truncates the file to valid_len. The current audit encoder selection moved to
+      storage-api (encode_service_audit_record_current) and the redb writer uses it.
     - File placement. The sidecar is online-proposal-v1 beside the receipt in the operation's
-      online_migrations directory; the marker is <stage>.online-prepared-v1 beside the
-      follower stage and is removed whenever that stage is discarded or swept. Both are
-      written to a temporary file, synced, renamed and the directory synced.
+      online_migrations directory. The marker is .{store}.online-prepared-{operation}-v1
+      beside the follower's store, outside every stage prefix. No stage discard, sweep or
+      publication removes it; only discard_follower_prepared_marker does, once the caller
+      knows the successor reopened or a transaction after P other than C arrived. Both
+      files are written to a temporary file, synced, renamed, and the directory synced.
+    - prepare_follower_cutover and commit_prepared_follower_cutover take the live follower
+      store (RedbFollowerApplier). Each requires the stage to be that store's stage for the
+      operation, the store's durable tail to equal P, and the store and stage to follow the
+      marker's lineage. The stage-lineage and store-lineage checks are redundant with each
+      other by design.
+    - propose_cutover and commit_activated_cutover refuse a stage other than the one the
+      receipt staged at the operation's stage path. The check covers operation, input,
+      artifacts, backup manifest (which with the operation derives the stage identity), and
+      source hold and anchor.
     - propose_cutover replaces an earlier sidecar only when it holds no audit intent and names
       no later attempt; withdraw_cutover keeps the stage and the sidecar.
     - The held-cutover envelope is a separate RDBOMHV1 encoding beside unchanged V1 evidence;
@@ -36969,6 +37049,15 @@ work_packages:
       89597a6ed names WP-959. No rank was built here.
     - replication_primary_fence_evidence.rs still carries from_quorum_fence_certificate
       (QuorumFenceCertificateV1), which ADR-0387 removes; nothing here uses it.
+    - WP-958 (from the review). Pause and abort on a Proposed receipt must become a
+      withdrawal; the server treats both as no action today. The follower's withdrawal-frame
+      branch is untested. An append to a sidecar recovered with a torn tail must first
+      truncate it to valid_len.
+    - The apply guard history.tail() != predecessor is an equivalent mutant. Every input
+      that reaches it with a mismatch is refused by the predecessor binding check in
+      PreparedHistoryAdvance::prepare_chained (source) or ChangelogHistoryStateV3::advance
+      (follower), with the same Integrity error. The stale-predecessor case is tested, but
+      removing the guard alone cannot fail a test. It is kept as defence in depth.
 - id: WP-954
   name: Saga compensation under the capability pinned per step, and operator abandon
   tier: guarantee
