@@ -1,6 +1,6 @@
 # Maintenance operations pending requirements
 
-Annex to proposed ADR-0388 and ADR-0389. The text of a record's section of
+Annex to ADR-0388 and ADR-0389, both accepted on 2026-11-22. The text of a record's section of
 this page at the revision the maintainer accepts is part of that record. Until then the
 identifiers below are pending: they are not in `SPEC.md`, in the record's
 `requirements` or in any package's `requirements`. The record keeps no
@@ -42,6 +42,11 @@ claimed by an open package. A later commit marks a record's section
 superseded by `SPEC.md`.
 
 ## ADR-0388 (`OAB`)
+
+> **Superseded by `SPEC.md` (section 4.8).** ADR-0388 was accepted and
+> `OAB-001` to `OAB-005` are in SPEC section 4.8, "Operator-aborted migration
+> failure class (ADR-0388)". WP-986 implements them. This section remains the
+> record's annex as accepted.
 
 Subsection `### Operator-aborted migration failure class (ADR-0388)`; Appendix
 E row `` | `OAB-*` | Operator-aborted contract migration failure class and retained backup | ``.
