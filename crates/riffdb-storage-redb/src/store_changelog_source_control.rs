@@ -764,7 +764,8 @@ impl ReplicationSourceControl {
         );
         if let Err(error) = self
             .eligible_bytes
-            .advance(std::time::Instant::now(), &self.shared.evidence) {
+            .advance(std::time::Instant::now(), &self.shared.evidence)
+        {
             self.retire_online_validation();
             return Err(error);
         }
