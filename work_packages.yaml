@@ -38612,7 +38612,11 @@ work_packages:
       K1, N2, K2 run once and witnessed, and multi-node-endurance validate on that directory
       with --repository reproduces the class, as ./scripts/check-multi-node-endurance now
       checks. ./scripts/check-multi-node-endurance is in ./scripts/ci-all.
-      ./scripts/acceptance --wp WP-971 results are in the closing commit's note.
+      ./scripts/acceptance --wp WP-971 at 44e9c8fdd passes 23 of 26 steps (nextest 1,188 of 1,189);
+      the three failures are the known missing-tsc ones outside this package
+      (zero_downtime_evolution, the handbook's TypeScript recipes, check-generated's TypeScript
+      syntax step). check-requirement-coverage, check-adr-obligations, and
+      check-acceptance-commits pass.
     decisions_taken:
       - The local gate has no control plane (ADR-0387 is unmerged), so profile A runs a
         quorum-acknowledged primary (K = 1) with four registered followers, no voters and no
