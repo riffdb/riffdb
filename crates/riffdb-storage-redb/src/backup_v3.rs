@@ -281,7 +281,11 @@ impl PreparedRestoreAnchor {
                     original_origin,
                     successor_lineage,
                 } => {
-                    if successor_lineage != predecessor.lineage() {
+                    // The anchor's fact names the lineage the previous
+                    // restore created; epoch steps after it raise the
+                    // predecessor's epoch without moving the anchor
+                    // (ADR-0403 decisions 1 and 10).
+                    if !successor_lineage.continues_into(predecessor.lineage()) {
                         return Err(corrupt());
                     }
                     original_origin

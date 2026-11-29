@@ -591,7 +591,13 @@ fn inheritance_cold_origin<'engine>(
     let encoded = read(administration, inheritance::INHERITANCE_CAP)?;
     let (anchor, original, successor, predecessor, sequence) =
         inheritance_anchor_point(&encoded, budget)?;
-    if sequence != administration || successor != lineage || anchor != history.anchor() {
+    // The fact names the lineage its anchor created; the store is at it or
+    // continues it by epoch steps, which move no anchor (ADR-0403 decisions
+    // 1 and 10).
+    if sequence != administration
+        || !successor.continues_into(lineage)
+        || anchor != history.anchor()
+    {
         return Err(value_error(()));
     }
     // The original catalog origin, by its exact canonical digest.
@@ -645,8 +651,10 @@ fn inheritance_cold_origin<'engine>(
         let previous = read(predecessor_administration, inheritance::INHERITANCE_CAP)?;
         let (point, previous_original, previous_successor, _, previous_sequence) =
             inheritance_anchor_point(&previous, budget)?;
+        // The predecessor may have stepped its epoch after its own restore
+        // anchor (ADR-0403 decisions 1 and 10).
         if previous_original != original
-            || previous_successor != predecessor.lineage()
+            || !previous_successor.continues_into(predecessor.lineage())
             || previous_sequence != predecessor_administration
         {
             return Err(value_error(()));

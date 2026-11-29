@@ -38,7 +38,14 @@ impl RestoreReceipt {
             Self::Archived(r) => r.current_phase(),
         }
     }
-    fn matches_anchor(&self, history: ChangelogHistoryStateV3) -> bool {
+    /// `anchor_epoch` is the restore anchor's own epoch: the current
+    /// lineage's, or below it once a `Continue` designation stepped the
+    /// restored store (ADR-0403 decisions 1 and 10).
+    fn matches_anchor(
+        &self,
+        history: ChangelogHistoryStateV3,
+        anchor_epoch: riffdb_types::LeadershipEpochV1,
+    ) -> bool {
         if self.target() != Some(history.lineage().database_id())
             || self.incarnation() != Some(history.lineage().history_incarnation())
         {
@@ -57,10 +64,7 @@ impl RestoreReceipt {
                     && r.selection().is_some_and(|selection| {
                         // The epoch replay reached at the restored stop
                         // (ADR-0403 decision 9), not a later step's.
-                        selection.admits_restored_epoch(
-                            history.anchor().frontier(),
-                            history.lineage().leadership_epoch(),
-                        )
+                        selection.admits_restored_epoch(history.anchor().frontier(), anchor_epoch)
                     })
             }
         }
@@ -131,7 +135,8 @@ impl RedbMaintenanceStorage {
                 crate::history_stub::HistoryResolver::register_beside(&self.database_file, &read);
             (restore_history(&read)?, resolver)
         };
-        let restores = self.restore_chain(attempt, history)?;
+        let (history, anchor_epoch) = history;
+        let restores = self.restore_chain(attempt, history, anchor_epoch)?;
         self.verify_admissible_promotion_files(&file, &marker)?;
         let (file, marker) = self.open_promotion_files()?;
         self.verify_promotion_files(&file, &marker)?;
@@ -143,14 +148,17 @@ impl RedbMaintenanceStorage {
             publication,
         )?;
         let store = crate::startup::validate_reconciled_promotion(store, inputs, cancellation)?;
-        let observed = restore_history(
+        let (observed, observed_epoch) = restore_history(
             &store
                 .shared
                 .database
                 .begin_read()
                 .map_err(transaction_error)?,
         )?;
-        if observed.lineage() != history.lineage() || observed.anchor() != history.anchor() {
+        if observed.lineage() != history.lineage()
+            || observed.anchor() != history.anchor()
+            || observed_epoch != anchor_epoch
+        {
             return Err(corrupt());
         }
         self.verify_promotion_files(&file, &marker)?;
@@ -171,6 +179,7 @@ impl RedbMaintenanceStorage {
         &self,
         attempt: &ReplicationPromotionReceiptV1,
         history: ChangelogHistoryStateV3,
+        anchor_epoch: riffdb_types::LeadershipEpochV1,
     ) -> Result<Vec<RestoreReceipt>, StorageError> {
         let lineage = attempt.selection().ok_or_else(corrupt)?.published_lineage();
         // This role join precedes ordinary startup reconciliation. Preserve its
@@ -234,7 +243,7 @@ impl RedbMaintenanceStorage {
         }
         if chain
             .last()
-            .is_none_or(|receipt| !receipt.matches_anchor(history))
+            .is_none_or(|receipt| !receipt.matches_anchor(history, anchor_epoch))
         {
             return Err(corrupt());
         }
@@ -242,7 +251,10 @@ impl RedbMaintenanceStorage {
     }
 }
 
-fn restore_history(read: &redb::ReadTransaction) -> Result<ChangelogHistoryStateV3, StorageError> {
+/// The current history over a Restore anchor, with the anchor's own epoch.
+fn restore_history(
+    read: &redb::ReadTransaction,
+) -> Result<(ChangelogHistoryStateV3, riffdb_types::LeadershipEpochV1), StorageError> {
     let history =
         crate::changelog_v3_roots::validate_retained_history(read)?.ok_or_else(corrupt)?;
     if crate::follower_lifecycle::is_attached(read)? {
@@ -277,13 +289,13 @@ fn restore_history(read: &redb::ReadTransaction) -> Result<ChangelogHistoryState
     if ChangelogHistoryPointV3::from_receipt(&anchor).map_err(|_| corrupt())? != history.anchor() {
         return Err(corrupt());
     }
-    Ok(history)
+    Ok((history, history.lineage().leadership_epoch()))
 }
 
 fn restore_history_v3(
     read: &redb::ReadTransaction,
     history: ChangelogHistoryStateV3,
-) -> Result<ChangelogHistoryStateV3, StorageError> {
+) -> Result<(ChangelogHistoryStateV3, riffdb_types::LeadershipEpochV1), StorageError> {
     use crate::native_source_fresh::inheritance;
     let administration = history
         .anchor()
@@ -306,8 +318,11 @@ fn restore_history_v3(
     .map_err(|_| corrupt())?;
     let fact = decoded.value();
     let parts = fact.parts();
+    // The anchor's fact names the restored lineage; the store is at it or
+    // continues it by epoch steps after the anchor (ADR-0403 decisions 1 and
+    // 10), which move no anchor.
     if parts.administration_sequence != administration
-        || parts.successor_lineage != history.lineage()
+        || !parts.successor_lineage.continues_into(history.lineage())
     {
         return Err(corrupt());
     }
@@ -317,5 +332,5 @@ fn restore_history_v3(
     if ChangelogHistoryPointV3::from_receipt(&anchor).map_err(|_| corrupt())? != history.anchor() {
         return Err(corrupt());
     }
-    Ok(history)
+    Ok((history, parts.successor_lineage.leadership_epoch()))
 }

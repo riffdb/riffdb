@@ -232,6 +232,60 @@ fn restored_promotion_rechecks_current_source_integrity_before_granting_a_join()
     assert!(owner.reconcile().is_err());
 }
 
+/// ADR-0403 decisions 1 and 10: a restore anchor is a boundary at the
+/// restored epoch, and a later `Continue` designation steps the restored
+/// store above it without moving the anchor. The restored promotion's join
+/// still reconciles on the next start: the anchor's inheritance fact names
+/// the lineage the stepped store continues, not its current epoch.
+// req: CPC-027
+#[test]
+fn a_restored_promotion_reconciles_after_an_epoch_step() {
+    use riffdb_storage_api::{EpochStepOutcomeV1, EpochStepRequestV1};
+    let scope = crate::test_path::ScopedDirectory::new("promotion-restored-stepped");
+    let (_path, mut owner, attempt, _) = restored_promotion_fixture(&scope);
+    let store = reconcile_restored(&mut owner, &attempt).unwrap();
+    let ports = crate::RedbOperationalPorts {
+        shared: store.shared,
+    };
+    let restored = ports
+        .shared_ports()
+        .observe_replication_source_progress_v3()
+        .unwrap()
+        .history();
+    let to = riffdb_types::LeadershipEpochV1::new(restored.lineage().leadership_epoch().get() + 2)
+        .unwrap();
+    let outcome = ports
+        .step_epoch(EpochStepRequestV1 {
+            to_epoch: to,
+            history_incarnation: restored.lineage().history_incarnation(),
+            anchor_sequence: restored.tail().sequence(),
+            anchor_hash: restored.tail().history_hash(),
+            designation_digest: [0x4c; 32],
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, EpochStepOutcomeV1::Stepped(_)),
+        "{outcome:?}"
+    );
+    drop(ports);
+    let store = reconcile_restored(&mut owner, &attempt)
+        .expect("the stepped restored store rejoins its promotion");
+    let ports = crate::RedbOperationalPorts {
+        shared: store.shared,
+    };
+    let reopened = ports
+        .shared_ports()
+        .observe_replication_source_progress_v3()
+        .unwrap()
+        .history();
+    assert_eq!(reopened.lineage().leadership_epoch(), to);
+    assert_eq!(
+        reopened.anchor(),
+        restored.anchor(),
+        "a step moves no anchor"
+    );
+}
+
 fn reconcile_restored(
     owner: &mut RedbMaintenanceStorage,
     attempt: &ReplicationPromotionReceiptV1,

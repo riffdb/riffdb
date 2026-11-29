@@ -1055,3 +1055,68 @@ fn actual_restore_stamp_detaches_an_attached_image_of_the_stores_own_identity() 
         }
     }
 }
+
+/// ADR-0403 decisions 1, 9 and 10: a restored store that a `Continue`
+/// designation stepped above its restore anchor is restored again. The
+/// second restore names the stepped lineage as its predecessor, which the
+/// first restore's inheritance fact continues into, and the result opens
+/// with full validation of both inheritance facts.
+// req: CPC-027
+#[test]
+fn a_restore_of_a_restored_store_after_an_epoch_step_reanchors_and_opens() {
+    use riffdb_storage_api::{EpochStepOutcomeV1, EpochStepRequestV1};
+    let scope = crate::test_path::ScopedDirectory::new("v3-restore-after-step");
+    let path = scope.join("db.redb");
+    fixture(&path);
+    stamp_history_incarnation(&path, 2, restored_instance()).unwrap();
+    let restored = read_history(&Database::open(&path).unwrap());
+    let ports = crate::RedbOperationalPorts {
+        shared: crate::RedbStore::open(&path)
+            .expect("the restored store opens")
+            .shared,
+    };
+    let opened = ports
+        .shared_ports()
+        .observe_replication_source_progress_v3()
+        .unwrap()
+        .history();
+    let to = riffdb_types::LeadershipEpochV1::new(restored.lineage().leadership_epoch().get() + 3)
+        .unwrap();
+    let outcome = ports
+        .step_epoch(EpochStepRequestV1 {
+            to_epoch: to,
+            history_incarnation: opened.lineage().history_incarnation(),
+            anchor_sequence: opened.tail().sequence(),
+            anchor_hash: opened.tail().history_hash(),
+            designation_digest: [0x3c; 32],
+        })
+        .unwrap();
+    assert!(
+        matches!(outcome, EpochStepOutcomeV1::Stepped(_)),
+        "{outcome:?}"
+    );
+    drop(ports);
+    let stepped = read_history(&Database::open(&path).unwrap());
+    assert_eq!(stepped.lineage().leadership_epoch(), to);
+    scrub(&path).expect("the stepped restored store validates offline");
+    stamp_history_incarnation(&path, 3, restored_instance())
+        .expect("a stepped restored store restores again");
+    let again = read_history(&Database::open(&path).unwrap());
+    assert_eq!(again.lineage().history_incarnation(), 3);
+    assert_eq!(again.lineage().leadership_epoch(), to);
+    drop(crate::RedbStore::open(&path).expect("the second restore opens as a source"));
+    scrub(&path).expect("the second restore validates offline");
+}
+
+/// The complete offline validation production startup uses, cold origin
+/// included.
+fn scrub(path: &Path) -> Result<(), StorageError> {
+    crate::RedbOfflineIntegrityScrub::bind(
+        path,
+        riffdb_types::Timestamp::new(1, 0).unwrap(),
+        vec![riffdb_types::DigestKeyId::new(1).unwrap()],
+        vec![riffdb_types::DigestKeyId::new(1).unwrap()],
+    )?
+    .run()
+    .map(drop)
+}
