@@ -12,6 +12,12 @@ fn main() -> std::process::ExitCode {
     }
     if !riffdb_server::test_fixtures::install_promotion_recovery_probe(|point| {
         if std::env::var("RIFFDB_PROMOTION_ABORT").ok().as_deref() == Some(point) {
+            // The test checks that the exit it sees is this abort, at this
+            // edge, and not another failure.
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout, "riffdbd-test-abort-v1\t{point}");
+            let _ = stdout.flush();
             std::process::abort();
         }
     }) {

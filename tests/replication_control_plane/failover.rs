@@ -235,9 +235,15 @@ fn seen(process: &ChildProcessController, slice: Duration) -> Seen {
 }
 
 /// Reads both survivors until one reports its own designation complete
-/// (`Designated`), or, when `exits` is set, until one exits; returns that
-/// node's id and whether it exited.
-pub(super) fn await_designee(voters: &Voters, exits: bool, deadline: Instant) -> (u64, bool) {
+/// (`Designated`), or, when `abort` names a promotion edge, until one exits
+/// after reporting that it aborted at exactly that edge; returns that
+/// node's id and whether it exited. Any other exit fails the test.
+pub(super) fn await_designee(
+    voters: &Voters,
+    abort: Option<&str>,
+    deadline: Instant,
+) -> (u64, bool) {
+    let mut aborted = [false; 2];
     loop {
         assert!(Instant::now() < deadline, "no survivor was designated");
         for id in [2, 3] {
@@ -245,6 +251,14 @@ pub(super) fn await_designee(voters: &Voters, exits: bool, deadline: Instant) ->
                 continue;
             };
             match seen(process, Duration::from_millis(100)) {
+                Seen::Line(line) if line.starts_with("riffdbd-test-abort-v1\t") => {
+                    assert_eq!(
+                        Some(&line["riffdbd-test-abort-v1\t".len()..]),
+                        abort,
+                        "node {id} aborted at another edge"
+                    );
+                    aborted[usize::try_from(id - 2).unwrap()] = true;
+                }
                 Seen::Line(line) => {
                     assert!(
                         !line.starts_with("riffdbd-test-failure-v1")
@@ -258,8 +272,8 @@ pub(super) fn await_designee(voters: &Voters, exits: bool, deadline: Instant) ->
                         return (id, false);
                     }
                 }
-                Seen::Exited if exits => return (id, true),
-                Seen::Exited => panic!("node {id} exited"),
+                Seen::Exited if aborted[usize::try_from(id - 2).unwrap()] => return (id, true),
+                Seen::Exited => panic!("node {id} exited without aborting at {abort:?}"),
                 Seen::Quiet => {}
             }
         }
@@ -400,7 +414,7 @@ async fn a_fork_designee_promotes_after_its_primary_dies() {
     assert!(!acknowledged.replayed);
     voters.kill(1);
 
-    let (designee, _) = await_designee(&voters, false, deadline);
+    let (designee, _) = await_designee(&voters, None, deadline);
     let other = 5 - designee;
     // The earlier write is read back from the new primary: its retry
     // replays the committed outcome.
@@ -498,15 +512,19 @@ async fn a_designee_killed_at(edge: &str) {
         .await;
     let acknowledged = released_on(&voters, 1, 0x74, deadline).await;
     voters.kill(1);
-    let (designee, exited) = await_designee(&voters, true, deadline);
+    let (designee, exited) = await_designee(&voters, Some(edge), deadline);
     assert!(exited, "the designee aborted at {edge}");
-    voters.nodes[usize::try_from(designee - 1).unwrap()]
+    let exit = voters.nodes[usize::try_from(designee - 1).unwrap()]
         .take()
         .unwrap()
         .wait_for_exit(GROUP_TIMEOUT)
         .unwrap();
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(exit.status.signal(), Some(6), "the exit is the abort");
+    }
     voters.start(designee, &[]);
-    let (completed, _) = await_designee(&voters, false, deadline);
+    let (completed, _) = await_designee(&voters, None, deadline);
     assert_eq!(completed, designee, "the same survivor completes");
     let replay = released_on(&voters, designee, 0x74, deadline).await;
     assert!(replay.replayed);
@@ -556,12 +574,22 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
     let acknowledged = released_on(&voters, 1, 0x72, deadline).await;
     assert!(!acknowledged.replayed);
     voters.kill(1);
-    let (designee, _) = await_designee(&voters, false, deadline);
+    let (designee, _) = await_designee(&voters, None, deadline);
     let replay = released_on(&voters, designee, 0x72, deadline).await;
     assert!(replay.replayed, "the designee holds the acknowledged write");
     assert_eq!(replay.commit_sequence, acknowledged.commit_sequence);
 
     // The deposed primary restarts over its store at its old epoch.
+    let deposed = voters.fixture.database(name(1));
+    // Its application commit head: a restart and its maintenance write
+    // changelog transactions, an admitted command an application commit.
+    let deposed_head = || {
+        open_primary(&deposed)
+            .shared_ports()
+            .read_application_frontier()
+            .unwrap()
+    };
+    let before = deposed_head();
     voters.start(1, &[]);
     expect_line(voters.node(1), "riffdbd-ready-v1\t", deadline);
     let mut deposed = TicketDeskClient::new(
@@ -577,15 +605,33 @@ async fn two_of_three_voters_designate_a_new_primary_after_the_primary_dies() {
                 idempotency_key: format!("deposed-probe-{probe:02x}"),
             })
             .await;
+        // Refused at admission, before any commit: unavailable, never an
+        // unknown outcome of a write it made durable.
+        let Err(error) = attempt else {
+            panic!("the deposed primary released probe {probe:02x}: {attempt:?}")
+        };
         assert!(
-            attempt.is_err(),
-            "the deposed primary released probe {probe:02x}: {attempt:?}"
+            matches!(
+                &error,
+                riffdb_client_rust::ApplicationClientError::Client(client)
+                    if client.public_error().is_some_and(|error| {
+                        error.kind() == riffdb_errors::PublicErrorKind::StorageUnavailable
+                    }) || client.application_error().is_some_and(|error| {
+                        error.code() == riffdb_errors::ApplicationErrorCode::StorageUnavailable
+                    })
+            ),
+            "the deposed primary refuses probe {probe:02x} before committing: {error:?}"
         );
     }
     drop(deposed);
     let fresh = released_on(&voters, designee, 0x73, deadline).await;
     assert!(!fresh.replayed, "the designee keeps admitting writes");
     voters.stop(1);
+    assert_eq!(
+        deposed_head(),
+        before,
+        "the deposed primary committed nothing locally"
+    );
     voters.stop(5 - designee);
     voters.stop(designee);
     assert_promoted_once(&voters, designee);
