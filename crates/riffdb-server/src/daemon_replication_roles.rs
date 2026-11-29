@@ -165,103 +165,115 @@ pub(super) fn prepare_role(
             },
         )));
     }
-    let promoted =
-        match record {
-            Some(record) => {
-                let designated = designation::classify(record.attempt(), Some(record.ingress()))?;
-                let selection = record
-                    .attempt()
-                    .selection()
+    let promoted = match record {
+        Some(record) => {
+            let designated = designation::classify(record.attempt(), Some(record.ingress()))?;
+            let selection = record
+                .attempt()
+                .selection()
+                .ok_or(DaemonError::MaintenanceDriver)?;
+            if source.is_some_and(|source| {
+                !designation::names_source(
+                    source,
+                    selection.source_history().lineage(),
+                    record.attempt().request().target().hold_id(),
+                    designated,
+                )
+            }) {
+                return Err(DaemonError::MaintenanceDriver);
+            }
+            let store_instance = read_store_instance(&owner)?;
+            let reconciled = crate::startup::promotion::reconcile_promoted_redb_startup(
+                &mut owner,
+                &record,
+                inputs,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                profile,
+            )
+            .map_err(DaemonError::Startup)?;
+            // A designation promotion records its Primary role, as the
+            // live designation cutover does, in case a crash fell between
+            // the cutover and that write. Offline and operator promotions
+            // record none, so a later restore of their store is not bound
+            // to this store instance.
+            if designated
+                && crate::replication_role_state::load_verified_role_state(path, alias)
+                    .map_err(|_| DaemonError::MaintenanceDriver)?
+                    .is_none()
+            {
+                persist_primary_role(path, alias, store_instance, selection.published_lineage())?;
+            }
+            // Finishes a discard that a crash cut short after the cutover. This
+            // point is reached only by a node starting as the primary this
+            // record promoted: its configured source is absent or is exactly
+            // the source it was promoted away from (checked above). A node
+            // that follows anyone else, including one demoted later, never
+            // gets here, so no stage of a running follower is swept.
+            crate::startup::promotion::discard_abandoned_follower_migration_stages(
+                owner.configured_database_file(),
+            );
+            Some(reconciled)
+        }
+        None if needs_reconciliation => {
+            if !promotions
+                .receipts()
+                .iter()
+                .any(|r| r.phase() == riffdb_storage_api::ReplicationPromotionPhaseV1::Succeeded)
+            {
+                let source = source.ok_or(DaemonError::MaintenanceDriver)?;
+                let request = owner
+                    .pending_promotion_request()
+                    .map_err(|source| {
+                        DaemonError::maintenance_startup(
+                            source,
+                            MaintenanceStartupOrigin::ReceiptReconciliation,
+                        )
+                    })?
                     .ok_or(DaemonError::MaintenanceDriver)?;
+                let control = designation::is_control_plane(&promotions, request)?;
+                if !designation::targets_source(source, request, control) {
+                    return Err(DaemonError::MaintenanceDriver);
+                }
+                if !control {
+                    return Ok(PreparedReplicationRole::Retry(Box::new(
+                        PendingPromotionStartup { owner, request },
+                    )));
+                }
+                designation::recover(&mut owner, request, inputs, profile, path, alias)?
+            } else {
+                let attempt = promotions
+                    .receipts()
+                    .iter()
+                    .find(|r| {
+                        r.phase() == riffdb_storage_api::ReplicationPromotionPhaseV1::Succeeded
+                    })
+                    .ok_or(DaemonError::MaintenanceDriver)?;
+                let designated = designation::classify(attempt, None)?;
+                let selection = attempt.selection().ok_or(DaemonError::MaintenanceDriver)?;
                 if source.is_some_and(|source| {
                     !designation::names_source(
                         source,
                         selection.source_history().lineage(),
-                        record.attempt().request().target().hold_id(),
+                        attempt.request().target().hold_id(),
                         designated,
                     )
                 }) {
                     return Err(DaemonError::MaintenanceDriver);
                 }
-                let store_instance = read_store_instance(&owner)?;
-                let reconciled = crate::startup::promotion::reconcile_promoted_redb_startup(
-                    &mut owner,
-                    &record,
-                    inputs,
-                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    profile,
-                )
-                .map_err(DaemonError::Startup)?;
-                persist_primary_role(path, alias, store_instance, selection.published_lineage())?;
-                // Finishes a discard that a crash cut short after the cutover. This
-                // point is reached only by a node starting as the primary this
-                // record promoted: its configured source is absent or is exactly
-                // the source it was promoted away from (checked above). A node
-                // that follows anyone else, including one demoted later, never
-                // gets here, so no stage of a running follower is swept.
-                crate::startup::promotion::discard_abandoned_follower_migration_stages(
-                    owner.configured_database_file(),
-                );
-                Some(reconciled)
-            }
-            None if needs_reconciliation => {
-                if !promotions.receipts().iter().any(|r| {
-                    r.phase() == riffdb_storage_api::ReplicationPromotionPhaseV1::Succeeded
-                }) {
-                    let source = source.ok_or(DaemonError::MaintenanceDriver)?;
-                    let request = owner
-                        .pending_promotion_request()
-                        .map_err(|source| {
-                            DaemonError::maintenance_startup(
-                                source,
-                                MaintenanceStartupOrigin::ReceiptReconciliation,
-                            )
-                        })?
-                        .ok_or(DaemonError::MaintenanceDriver)?;
-                    let control = designation::is_control_plane(&promotions, request)?;
-                    if !designation::targets_source(source, request, control) {
-                        return Err(DaemonError::MaintenanceDriver);
-                    }
-                    if !control {
-                        return Ok(PreparedReplicationRole::Retry(Box::new(
-                            PendingPromotionStartup { owner, request },
-                        )));
-                    }
-                    designation::recover(&mut owner, request, inputs, profile, path, alias)?
-                } else {
-                    let attempt = promotions
-                        .receipts()
-                        .iter()
-                        .find(|r| {
-                            r.phase() == riffdb_storage_api::ReplicationPromotionPhaseV1::Succeeded
-                        })
-                        .ok_or(DaemonError::MaintenanceDriver)?;
-                    let designated = designation::classify(attempt, None)?;
-                    let selection = attempt.selection().ok_or(DaemonError::MaintenanceDriver)?;
-                    if source.is_some_and(|source| {
-                        !designation::names_source(
-                            source,
-                            selection.source_history().lineage(),
-                            attempt.request().target().hold_id(),
-                            designated,
-                        )
-                    }) {
-                        return Err(DaemonError::MaintenanceDriver);
-                    }
-                    Some(
-                        crate::startup::promotion::reconcile_restored_redb_startup(
-                            &mut owner,
-                            attempt,
-                            inputs,
-                            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                            profile,
-                        )
-                        .map_err(DaemonError::Startup)?,
+                Some(
+                    crate::startup::promotion::reconcile_restored_redb_startup(
+                        &mut owner,
+                        attempt,
+                        inputs,
+                        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        profile,
                     )
-                }
+                    .map_err(DaemonError::Startup)?,
+                )
             }
-            None => None,
-        };
+        }
+        None => None,
+    };
     // None is never permission to ignore a pending or unmatched success receipt.
     // The same exclusive owner validates all ordinary and migration inventory.
     let reconciliation = owner.reconcile_for_startup().map_err(|source| {
