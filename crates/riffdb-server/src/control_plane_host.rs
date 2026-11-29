@@ -1238,6 +1238,30 @@ pub(crate) mod fixture {
         }
     }
 
+    /// The test's hold on lease renewal: while the file named by
+    /// `RIFFDB_TEST_LEASE_HOLD` exists, the lease is not renewed, so it ends
+    /// although heartbeats succeed. The node reports `lease-expired` once
+    /// when the held lease has ended, and renews again once the file is
+    /// removed, the test's explicit release.
+    async fn watch_lease_hold(plane: Arc<ControlPlane>, observe: fn(&str)) {
+        let Some(path) = std::env::var_os("RIFFDB_TEST_LEASE_HOLD").map(PathBuf::from) else {
+            return;
+        };
+        let mut reported = false;
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            let held = path.exists();
+            plane.hold_lease_renewal(held);
+            if !held {
+                reported = false;
+            } else if !reported && plane.held_lease_expired() {
+                observe(&format!("{PREFIX}\tlease-expired"));
+                reported = true;
+            }
+            tick.tick().await;
+        }
+    }
+
     async fn propose(plane: &ControlPlane, proposed: ControlMembershipV1) -> bool {
         // Bounded: the leader's first entry and each earlier change commit
         // within a few heartbeats; each retry waits one tick.
@@ -1319,6 +1343,8 @@ pub(crate) mod fixture {
         };
         let id = plane.node_id().get();
         observe(&format!("{PREFIX}\tstarted\t{id}"));
+        let lease_hold = tokio::spawn(watch_lease_hold(Arc::clone(&plane), observe));
+        let _lease_hold = AbortOnDrop(lease_hold);
         // Each designation attempt's outcome, as the driver records it, also
         // while formation waits for its learners.
         let mut attempts = plane.designation_attempts();

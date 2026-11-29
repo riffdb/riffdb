@@ -200,13 +200,16 @@ pub(crate) async fn run(
         // reads only shrinks the sample (annex 4.3). A failed read records
         // nothing: admission checks read the failing clock past every
         // deadline, and the samples stay usable once reads succeed again.
-        if let Some(reading) = clock.try_now() {
+        let reading = clock.try_now();
+        if let Some(reading) = reading {
             samples.record(reading, TokioInstant::now());
         }
         let decided = {
             let current = metrics.borrow_watched();
             authority(me, &current, &shared.state(), &samples, window)
         };
+        #[cfg(feature = "test-fixtures")]
+        let decided = renewal_hold::cap(decided, reading);
         {
             let writer = slot.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(writer) = writer.as_ref() else {
@@ -226,6 +229,57 @@ pub(crate) async fn run(
         }
     }
     revoke(&slot);
+}
+
+/// A test's hold on lease renewal: while held, the deadline stays at the
+/// first bounded one opened under the hold, so the lease ends although
+/// heartbeats keep succeeding. Built only with the test fixtures.
+#[cfg(feature = "test-fixtures")]
+pub(crate) mod renewal_hold {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use riffdb_commit::AuthorityInstant;
+    use riffdb_types::LeadershipEpochV1;
+
+    static HELD: AtomicBool = AtomicBool::new(false);
+    /// The held deadline in nanoseconds; 0 while none is held.
+    static CAP: AtomicU64 = AtomicU64::new(0);
+    /// Whether a lease-clock reading has passed the held deadline.
+    static EXPIRED: AtomicBool = AtomicBool::new(false);
+
+    /// Holds or releases renewal; a release forgets the held deadline.
+    pub(crate) fn set(held: bool) {
+        HELD.store(held, Ordering::SeqCst);
+        if !held {
+            CAP.store(0, Ordering::SeqCst);
+            EXPIRED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the held lease has ended on the lease clock.
+    pub(crate) fn expired() -> bool {
+        EXPIRED.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn cap(
+        decided: Option<(u64, LeadershipEpochV1, AuthorityInstant)>,
+        reading: Option<AuthorityInstant>,
+    ) -> Option<(u64, LeadershipEpochV1, AuthorityInstant)> {
+        let (term, epoch, deadline) = decided?;
+        if !HELD.load(Ordering::SeqCst) || deadline == AuthorityInstant::UNBOUNDED {
+            return Some((term, epoch, deadline));
+        }
+        let _ = CAP.compare_exchange(0, deadline.as_nanos(), Ordering::SeqCst, Ordering::SeqCst);
+        let held = CAP.load(Ordering::SeqCst);
+        if reading.is_some_and(|now| now.as_nanos() > held) {
+            EXPIRED.store(true, Ordering::SeqCst);
+        }
+        Some((
+            term,
+            epoch,
+            AuthorityInstant::from_nanos(deadline.as_nanos().min(held)),
+        ))
+    }
 }
 
 #[cfg(test)]

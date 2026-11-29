@@ -461,6 +461,22 @@ impl ControlPlane {
         self.binding.members_caught_up()
     }
 
+    /// Holds or releases this process's lease renewal: while held, the
+    /// lease deadline stays at the first one opened under the hold, so the
+    /// lease ends although heartbeats keep succeeding. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    pub fn hold_lease_renewal(&self, held: bool) {
+        crate::raft::renewal_hold::set(held);
+    }
+
+    /// Whether the lease held by [`Self::hold_lease_renewal`] has ended on
+    /// the lease clock. Test-only.
+    #[cfg(feature = "test-fixtures")]
+    #[must_use]
+    pub fn held_lease_expired(&self) -> bool {
+        crate::raft::renewal_hold::expired()
+    }
+
     /// Appends a replication policy on the leader, without the range checks
     /// of the audited `cluster policy` surface. Test-only.
     #[cfg(feature = "test-fixtures")]

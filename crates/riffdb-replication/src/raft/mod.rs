@@ -3,6 +3,8 @@
 //! (ADR-0387 decision 2; `scripts/check-consensus-confinement`).
 
 mod authority;
+#[cfg(feature = "test-fixtures")]
+pub(crate) use authority::renewal_hold;
 mod driver;
 mod inbound;
 mod log_store;

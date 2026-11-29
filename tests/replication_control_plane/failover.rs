@@ -30,6 +30,9 @@ pub(super) struct Voters {
     pub(super) application: riffdb_client_rust::CallMetadata,
     database: String,
     pub(super) nodes: [Option<ChildProcessController>; 3],
+    /// Whether the cluster's policy is quorum acknowledgement with automatic
+    /// failover; otherwise local acknowledgement.
+    quorum: bool,
 }
 
 impl Voters {
@@ -49,6 +52,11 @@ impl Voters {
     /// configured quorum of one, with every follower bootstrapped and a write
     /// acknowledged before the control plane is configured; nothing runs.
     pub(super) async fn prepare(seed: u8) -> Self {
+        Self::prepare_with(seed, true).await
+    }
+
+    /// As [`Self::prepare`], under local acknowledgement unless `quorum`.
+    pub(super) async fn prepare_with(seed: u8, quorum: bool) -> Self {
         let fixture = Fixture::with_peers(&["peer"]);
         let certificates = issue(&fixture);
         let ports = [
@@ -85,11 +93,13 @@ impl Voters {
         }
         drop(client);
         stop(&mut primary);
-        append_replication(
-            &fixture,
-            "primary",
-            "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = 2000\n",
-        );
+        if quorum {
+            append_replication(
+                &fixture,
+                "primary",
+                "commit_acknowledgement = \"quorum\"\nquorum_ack_followers = 1\nquorum_ack_timeout_ms = 2000\n",
+            );
+        }
         // Both followers bootstrap and acknowledge before the plane exists.
         let mut primary = fixture.start("primary", None);
         let mut follower = fixture.start("follower", Some("follower"));
@@ -108,6 +118,7 @@ impl Voters {
             application,
             database,
             nodes: [None, None, None],
+            quorum,
         }
     }
 
@@ -134,7 +145,14 @@ impl Voters {
                 Some((self.database.as_str(), members.as_str())),
                 None,
             )
-            .env("RIFFDB_TEST_CONTROL_POLICY", "quorum:1:auto")
+            .env(
+                "RIFFDB_TEST_CONTROL_POLICY",
+                if self.quorum {
+                    "quorum:1:auto"
+                } else {
+                    "local"
+                },
+            )
             .unwrap()
         } else {
             spec(
@@ -176,7 +194,17 @@ impl Voters {
     /// the seed formed three voters, was designated, and released a write
     /// acknowledged by a follower.
     pub(super) async fn form(&mut self, environment: &[(&str, &str)], deadline: Instant) {
-        self.start(1, &[]);
+        self.form_with(&[], environment, deadline).await;
+    }
+
+    /// As [`Self::form`], starting the seed with `seed`.
+    pub(super) async fn form_with(
+        &mut self,
+        seed: &[(&str, &str)],
+        environment: &[(&str, &str)],
+        deadline: Instant,
+    ) {
+        self.start(1, seed);
         expect_line(self.node(1), "riffdbd-ready-v1\t", deadline);
         self.start(2, environment);
         self.start(3, environment);
@@ -815,20 +843,21 @@ async fn a_restored_designation_promoted_store_follows_the_role_state_rules() {
         v1::OfflineMaintenanceFailureClass::Unspecified as i32
     );
     let restore = fresh_request_id();
-    let started = client
-        .restore_offline_backup(
-            v1::RestoreOfflineBackupRequest {
-                request_id: fresh_request_id(),
-                operation_id: restore.clone(),
-                backup_name: "designated-backup".into(),
-                replacement_confirmation:
-                    v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget
-                        as i32,
-            },
-            &voters.admin,
-        )
-        .await
-        .unwrap();
+    let started =
+        client
+            .restore_offline_backup(
+                v1::RestoreOfflineBackupRequest {
+                    request_id: fresh_request_id(),
+                    operation_id: restore.clone(),
+                    backup_name: "designated-backup".into(),
+                    replacement_confirmation:
+                        v1::OfflineMaintenanceReplacementConfirmation::AllowReplaceNonemptyTarget
+                            as i32,
+                },
+                &voters.admin,
+            )
+            .await
+            .unwrap();
     assert_eq!(
         started.disposition,
         v1::OfflineMaintenanceStartDisposition::Accepted as i32
@@ -878,4 +907,93 @@ async fn a_restored_designation_promoted_store_follows_the_role_state_rules() {
         files_under(voters.fixture.root()),
         "a refused start changes nothing"
     );
+}
+
+/// CPC-005 and CPC-008: a write admitted and made durable while the primary
+/// is leased, whose release comes only after its lease ended, returns
+/// `OutcomeUnknown`; the same key then recovers the committed outcome. The
+/// seed holds its read-index gate (local acknowledgement releases through
+/// it) and its lease renewal by the fixture's explicit file hooks, so the
+/// lease ends although every heartbeat succeeds; each hook reports when it
+/// takes effect.
+// req: CPC-005, CPC-008
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_after_lease_expiry_is_outcome_unknown() {
+    use riffdb_ticketdesk::*;
+    let deadline = Instant::now() + 4 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare_with(47, false).await;
+    let gate = voters.fixture.root().join("gate.hold");
+    let lease = voters.fixture.root().join("lease.hold");
+    let gate_hold = gate.to_str().unwrap().to_owned();
+    let lease_hold = lease.to_str().unwrap().to_owned();
+    voters
+        .form_with(
+            &[
+                ("RIFFDB_TEST_GATE_HOLD", gate_hold.as_str()),
+                ("RIFFDB_TEST_LEASE_HOLD", lease_hold.as_str()),
+            ],
+            &[],
+            deadline,
+        )
+        .await;
+    std::fs::write(&gate, b"").unwrap();
+    std::fs::write(&lease, b"").unwrap();
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(1).unwrap(),
+    );
+    let input = CreateOrganizationInput {
+        name: "lease expiry".into(),
+        organization_id: riffdb_app_baseline_core::format_uuid([0x76; 16]),
+        idempotency_key: "lease-expiry-probe".into(),
+    };
+    let held = input.clone();
+    let write = tokio::spawn(async move { client.create_organization(held).await });
+    // The write is durable and waits for its release at the held gate.
+    expect_line(voters.node(1), &format!("{OBSERVED}\tgate-held"), deadline);
+    // The held lease ends on the lease clock.
+    expect_line(
+        voters.node(1),
+        &format!("{OBSERVED}\tlease-expired"),
+        deadline,
+    );
+    std::fs::remove_file(&gate).unwrap();
+    let released = write.await.unwrap();
+    assert!(
+        matches!(
+            &released,
+            Err(riffdb_client_rust::ApplicationClientError::Client(
+                riffdb_client_rust::ClientError::OutcomeUnknown(_)
+            ))
+        ) || matches!(
+            &released,
+            Err(riffdb_client_rust::ApplicationClientError::Client(client))
+                if client.public_error().map(|public| public.kind())
+                    == Some(riffdb_errors::PublicErrorKind::OutcomeUnknown)
+                    || client.application_error().map(|error| error.code())
+                        == Some(riffdb_errors::ApplicationErrorCode::OutcomeUnknown)
+        ),
+        "a release after the lease ended is OutcomeUnknown: {released:?}"
+    );
+    // Renewal resumes; the same key recovers the committed outcome.
+    std::fs::remove_file(&lease).unwrap();
+    let mut client = TicketDeskClient::new(
+        voters.fixture.application_client_for(name(1)).await,
+        voters.application.clone(),
+        riffdb_client_rust::AttemptBudget::new(2).unwrap(),
+    );
+    let recovered = loop {
+        match client.create_organization(input.clone()).await {
+            Ok(result) => break result,
+            Err(error) => assert!(Instant::now() < deadline, "never recovered: {error:?}"),
+        }
+    };
+    assert!(
+        recovered.replayed,
+        "the same key replays the committed write"
+    );
+    voters.stop(3);
+    voters.stop(2);
+    voters.stop(1);
 }
