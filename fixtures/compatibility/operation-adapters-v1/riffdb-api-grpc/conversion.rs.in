@@ -5428,6 +5428,9 @@ fn contract_migration_operation_to_proto(
         Some(ContractMigrationObservationFailure::RollbackFailed) => {
             v1::ContractMigrationFailureClass::RollbackFailed
         }
+        Some(ContractMigrationObservationFailure::OperatorAborted) => {
+            v1::ContractMigrationFailureClass::OperatorAborted
+        }
     };
     let (
         online_phase,
