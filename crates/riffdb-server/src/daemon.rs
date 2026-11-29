@@ -854,6 +854,7 @@ async fn run_server(
         promoted: mut promoted_startup,
     } = replication_roles::prepare(
         config.database_path(),
+        &default_database_alias,
         config.backup_root(),
         None,
         startup_inputs.clone(),
@@ -1615,6 +1616,7 @@ async fn run_multi_database_server(
             promoted: mut promoted_startup,
         } = match replication_roles::prepare_role(
             database.database_path(),
+            database.alias(),
             database.backup_root(),
             database.follower(),
             startup_inputs.clone(),

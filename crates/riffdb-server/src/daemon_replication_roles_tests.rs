@@ -36,6 +36,7 @@ fn daemon_recovers_committed_promotion_without_reading_old_peer_credentials() {
             drop(owner);
             let mut prepared = prepare(
                 &scope.path().join("candidate/follower.redb"),
+                &DatabaseAlias::default_alias(),
                 &scope.path().join("backups"),
                 follower_configured.then_some(&source),
                 inputs(),
@@ -80,6 +81,7 @@ fn daemon_does_not_resume_old_applier_over_an_unfinished_promotion_attempt() {
     assert!(
         prepare(
             &path,
+            &DatabaseAlias::default_alias(),
             &backups,
             Some(&source),
             inputs(),
@@ -92,6 +94,7 @@ fn daemon_does_not_resume_old_applier_over_an_unfinished_promotion_attempt() {
     drop(owner);
     let PreparedReplicationRole::Retry(mut pending) = prepare_role(
         &path,
+        &DatabaseAlias::default_alias(),
         &backups,
         Some(&source),
         inputs(),
@@ -131,7 +134,17 @@ fn daemon_does_not_resume_old_applier_after_a_selected_attempt_fails_or_is_denie
             drop(owner);
             let path = scope.path().join("candidate/follower.redb");
             let backups = scope.path().join("backups");
-            assert!(prepare(&path, &backups, Some(&source), inputs(), profile).is_err());
+            assert!(
+                prepare(
+                    &path,
+                    &DatabaseAlias::default_alias(),
+                    &backups,
+                    Some(&source),
+                    inputs(),
+                    profile
+                )
+                .is_err()
+            );
             let owner =
                 RedbMaintenanceStorage::open_for_promotion_recovery(&path, &backups).unwrap();
             assert_eq!(owner.promotion_receipts().unwrap(), before);
@@ -161,6 +174,7 @@ fn daemon_refuses_foreign_follower_configuration_before_reconciling_cutover() {
     assert!(
         prepare(
             &path,
+            &DatabaseAlias::default_alias(),
             &backups,
             Some(&source),
             inputs(),
@@ -196,6 +210,7 @@ fn daemon_refuses_committed_promotion_when_external_attempt_is_missing() {
     assert!(
         prepare(
             &scope.path().join("candidate/follower.redb"),
+            &DatabaseAlias::default_alias(),
             &scope.path().join("backups"),
             Some(&source),
             inputs(),
@@ -227,6 +242,7 @@ fn restart_closes_a_designation_attempt_that_never_selected() {
     let backups = scope.path().join("backups");
     let prepared = prepare(
         &path,
+        &DatabaseAlias::default_alias(),
         &backups,
         Some(&source),
         inputs(),
@@ -254,8 +270,10 @@ fn restart_closes_a_designation_attempt_that_never_selected() {
 
 /// ADR-0405 decision 6: a designation attempt at `CutoverPending` is
 /// completed at restart from its frozen record, before any control plane
-/// could serve a report, publishing exactly E with a new incarnation; a
-/// second restart reconciles the same single Promotion.
+/// could serve a report, publishing exactly E with a new incarnation, and
+/// records the node's Primary role state as the live cutover does; a second
+/// restart, configured by that role state with no follower source, comes
+/// back as the primary over the same single Promotion.
 // req: CPC-028
 #[test]
 fn restart_completes_a_designation_at_cutover_pending_exactly_once() {
@@ -282,9 +300,40 @@ fn restart_completes_a_designation_at_cutover_pending_exactly_once() {
             lineage.history_incarnation()
         );
         let mut committed = None;
-        for _ in 0..2 {
-            let mut prepared = prepare(&path, &backups, Some(&source), inputs(), profile)
+        let alias = DatabaseAlias::default_alias();
+        for restart in 0..2 {
+            // The configuration a start reads: a persisted Primary role
+            // state clears the follower source (apply_persisted_role_overrides).
+            let configured =
+                match crate::replication_role_state::load_verified_role_state(&path, &alias)
+                    .unwrap()
+                {
+                    None => Some(&source),
+                    Some(crate::replication_role_state::PersistedReplicationRoleV1::Primary {
+                        ..
+                    }) => None,
+                    Some(_) => panic!("an unexpected role state"),
+                };
+            assert_eq!(
+                configured.is_none(),
+                restart == 1,
+                "the restart that completed the promotion persisted its Primary role"
+            );
+            let mut prepared = prepare(&path, &alias, &backups, configured, inputs(), profile)
                 .expect("a designation at CutoverPending completes at restart");
+            assert!(
+                crate::replication_role_state::load_verified_role_state(&path, &alias).unwrap()
+                    == Some(
+                        crate::replication_role_state::PersistedReplicationRoleV1::Primary {
+                            database_id: crate::replication_role_state::format_uuid_hyphenated(
+                                published.database_id().as_bytes(),
+                            ),
+                            history_incarnation: published.history_incarnation(),
+                            leadership_epoch: published.leadership_epoch().get(),
+                        }
+                    ),
+                "a promotion completed at restart records the Primary role, as the live cutover does"
+            );
             let startup = prepared
                 .promoted
                 .take()
@@ -345,6 +394,7 @@ fn restart_refuses_a_partial_designation_attempt() {
                 matches!(
                     prepare_role(
                         &path,
+                        &DatabaseAlias::default_alias(),
                         &backups,
                         Some(&source),
                         inputs(),

@@ -25,12 +25,13 @@ pub(super) struct PendingPromotionStartup {
 
 pub(crate) fn prepare(
     path: &Path,
+    alias: &DatabaseAlias,
     backup_root: &Path,
     source: Option<&FollowerSourceConfig>,
     inputs: StartupValidationInputs,
     profile: RedbCommitProfile,
 ) -> Result<PreparedMaintenanceStartup, DaemonError> {
-    match prepare_role(path, backup_root, source, inputs, profile)? {
+    match prepare_role(path, alias, backup_root, source, inputs, profile)? {
         PreparedReplicationRole::Ready(prepared) => Ok(*prepared),
         PreparedReplicationRole::Retry(_) => Err(DaemonError::MaintenanceDriver),
     }
@@ -38,6 +39,7 @@ pub(crate) fn prepare(
 
 pub(super) fn prepare_role(
     path: &Path,
+    alias: &DatabaseAlias,
     backup_root: &Path,
     source: Option<&FollowerSourceConfig>,
     inputs: StartupValidationInputs,
@@ -181,6 +183,7 @@ pub(super) fn prepare_role(
                 }) {
                     return Err(DaemonError::MaintenanceDriver);
                 }
+                let store_instance = read_store_instance(&owner)?;
                 let reconciled = crate::startup::promotion::reconcile_promoted_redb_startup(
                     &mut owner,
                     &record,
@@ -189,6 +192,7 @@ pub(super) fn prepare_role(
                     profile,
                 )
                 .map_err(DaemonError::Startup)?;
+                persist_primary_role(path, alias, store_instance, selection.published_lineage())?;
                 // Finishes a discard that a crash cut short after the cutover. This
                 // point is reached only by a node starting as the primary this
                 // record promoted: its configured source is absent or is exactly
@@ -223,7 +227,7 @@ pub(super) fn prepare_role(
                             PendingPromotionStartup { owner, request },
                         )));
                     }
-                    designation::recover(&mut owner, request, inputs, profile)?
+                    designation::recover(&mut owner, request, inputs, profile, path, alias)?
                 } else {
                     let attempt = promotions
                         .receipts()
@@ -273,6 +277,38 @@ pub(super) fn prepare_role(
             promoted,
         },
     )))
+}
+
+fn read_store_instance(
+    owner: &RedbMaintenanceStorage,
+) -> Result<riffdb_types::StoreInstanceId, DaemonError> {
+    owner.read_store_instance_id().map_err(|source| {
+        DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
+    })
+}
+
+/// A promotion completed at restart records the node's Primary role state,
+/// exactly as the live cutover does (`daemon_promotion`), so every later
+/// start opens the store as the primary without its former source.
+fn persist_primary_role(
+    path: &Path,
+    alias: &DatabaseAlias,
+    store_instance: riffdb_types::StoreInstanceId,
+    lineage: riffdb_storage_api::ChangelogLineageV3,
+) -> Result<(), DaemonError> {
+    crate::replication_role_state::persist_role_state(
+        path,
+        alias,
+        store_instance,
+        &crate::replication_role_state::PersistedReplicationRoleV1::Primary {
+            database_id: crate::replication_role_state::format_uuid_hyphenated(
+                lineage.database_id().as_bytes(),
+            ),
+            history_incarnation: lineage.history_incarnation(),
+            leadership_epoch: lineage.leadership_epoch().get(),
+        },
+    )
+    .map_err(|_| DaemonError::MaintenanceDriver)
 }
 
 /// With nothing in the ledger to reconcile, the ordinary start-up path opens

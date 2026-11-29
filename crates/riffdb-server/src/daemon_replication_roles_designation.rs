@@ -112,6 +112,8 @@ pub(super) fn recover(
     request: riffdb_storage_api::ReplicationPromotionRequestV1,
     inputs: StartupValidationInputs,
     profile: RedbCommitProfile,
+    path: &Path,
+    alias: &DatabaseAlias,
 ) -> Result<Option<CheckedRedbStartup>, DaemonError> {
     let failed = |source| {
         DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
@@ -126,7 +128,7 @@ pub(super) fn recover(
     };
     match (attempt.phase(), attempt.selection()) {
         (Phase::CutoverPending, Some(selection)) if selection.is_designated() => {
-            complete(owner, attempt, inputs, profile).map(Some)
+            complete(owner, attempt, inputs, profile, path, alias).map(Some)
         }
         (Phase::Attempted | Phase::Draining | Phase::Offline, None) => {
             let mut closed = attempt;
@@ -145,6 +147,8 @@ fn complete(
     attempt: Receipt,
     inputs: StartupValidationInputs,
     profile: RedbCommitProfile,
+    path: &Path,
+    alias: &DatabaseAlias,
 ) -> Result<CheckedRedbStartup, DaemonError> {
     let failed = |source| {
         DaemonError::maintenance_startup(source, MaintenanceStartupOrigin::ReceiptReconciliation)
@@ -154,6 +158,7 @@ fn complete(
         .promotion_record(attempt, timestamp, ServiceIngressKindV1::ControlPlane)
         .map_err(failed)?;
     owner.apply_promotion_cutover(&record).map_err(failed)?;
+    let store_instance = super::read_store_instance(owner)?;
     let started = crate::startup::promotion::reconcile_promoted_redb_startup(
         owner,
         &record,
@@ -162,6 +167,12 @@ fn complete(
         profile,
     )
     .map_err(DaemonError::Startup)?;
+    let lineage = record
+        .attempt()
+        .selection()
+        .ok_or(DaemonError::MaintenanceDriver)?
+        .published_lineage();
+    super::persist_primary_role(path, alias, store_instance, lineage)?;
     crate::startup::promotion::discard_abandoned_follower_migration_stages(
         owner.configured_database_file(),
     );

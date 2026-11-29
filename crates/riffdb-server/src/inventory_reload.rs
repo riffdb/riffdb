@@ -530,6 +530,7 @@ pub(crate) fn build_provisioned_database_graph(
         promoted: mut promoted_startup,
     } = replication_roles::prepare(
         database.database_path(),
+        database.alias(),
         database.backup_root(),
         None,
         prepared.startup_inputs.clone(),
