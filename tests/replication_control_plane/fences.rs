@@ -456,6 +456,159 @@ async fn a_designee_completed_by_restart_recovery_restarts_as_the_primary() {
     assert!(application_head(&voters, designee) > acknowledged.commit_sequence);
 }
 
+/// ADR-0405 decision 9 over a real daemon: node 2 holds an operator
+/// promotion audited before its control plane was configured, so it starts
+/// into the startup retry. Its exact retry, by the same operator, is refused
+/// before drain with the control-plane remedy, as a fresh one is: the node
+/// never reaches its armed draining edge, the retry is recorded
+/// `Denied(AuthorizationDenied)` with no attempt drained or selected, and
+/// the store is still an attached follower of the old incarnation.
+// req: CPC-028, REP-005
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_promotion_retry_under_a_control_plane_is_refused_before_drain() {
+    use riffdb_storage_api::{
+        ChangelogTransactionSequence, ReplicationPromotionFailureV1, ReplicationPromotionReceiptV1,
+        ReplicationPromotionRequestV1, ReplicationPromotionStepV1, ReplicationSourceHoldIdV1,
+    };
+    use riffdb_types::{
+        ActorId, ActorKind, ReplicationFenceOperationId, ReplicationFollowerAuditTargetV1,
+        ReplicationPromotionOperationId, RequestId,
+    };
+    let deadline = Instant::now() + 2 * GROUP_TIMEOUT;
+    let mut voters = Voters::prepare(55).await;
+    let lineage = voters.lineage;
+    let hold = super::failover::HOLDS[0];
+    let (operation, fence_operation) = (fresh_request_id(), fresh_request_id());
+    let request = ReplicationPromotionRequestV1::new(
+        ReplicationPromotionOperationId::from_bytes(operation.clone().try_into().unwrap()).unwrap(),
+        ReplicationFenceOperationId::from_bytes(fence_operation.clone().try_into().unwrap())
+            .unwrap(),
+        ReplicationFollowerAuditTargetV1::new(
+            lineage.database_id(),
+            lineage.history_incarnation(),
+            lineage.leadership_epoch(),
+            ReplicationSourceHoldIdV1::new(hold).unwrap(),
+        )
+        .unwrap(),
+        ChangelogTransactionSequence::new(1).unwrap(),
+    );
+    // The operator's interrupted attempt, audited before the plane existed.
+    let backups = voters.fixture.root().join(format!("{}-backups", name(2)));
+    let mut owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
+        voters.fixture.database(name(2)),
+        backups.clone(),
+    )
+    .unwrap();
+    let interrupted = ReplicationPromotionReceiptV1::attempted(
+        request,
+        RequestId::from_bytes(fresh_request_id().try_into().unwrap()).unwrap(),
+        riffdb_storage_api::AuditPrincipalV1::new(
+            ActorId::new("interrupted-operator-promotion").unwrap(),
+            ActorKind::Human,
+            super::support::capability_id(1),
+            std::num::NonZeroU64::MIN,
+        ),
+        None,
+        super::support::now(),
+    );
+    owner.persist_promotion_receipt(&interrupted).unwrap();
+    drop(owner);
+
+    // Started under the control plane, armed to abort if it ever drains.
+    voters.start(2, &[("RIFFDB_PROMOTION_ABORT", "draining")]);
+    let tls = voters.fixture.tls_config(name(2));
+    let retry = fresh_request_id();
+    loop {
+        assert!(Instant::now() < deadline, "the retry was never answered");
+        // The node binds its listener only once it is up.
+        let answered = match riffdb_client_rust::RiffDbClient::connect_verified_tls(&tls).await {
+            Ok(mut client) => Some(
+                client
+                    .promote_follower(
+                        v1::PromoteFollowerRequest {
+                            request_id: retry.clone(),
+                            operation_id: operation.clone(),
+                            fence_operation_id: fence_operation.clone(),
+                            target: Some(follower_target(lineage, hold)),
+                            registration_generation: 1,
+                            lossless_switchover: false,
+                        },
+                        &voters.admin,
+                    )
+                    .await,
+            ),
+            Err(_) => None,
+        };
+        match answered {
+            Some(Ok(answer)) => panic!("a promotion under a control plane: {answer:?}"),
+            Some(Err(riffdb_client_rust::ClientError::Public(refused)))
+                if refused.kind() == riffdb_errors::PublicErrorKind::AuthorizationDenied =>
+            {
+                assert_eq!(
+                    refused.operator_remedy(),
+                    Some(riffdb_errors::OperatorRemedyCode::UseControlPlanePromotion),
+                    "the control plane's refusal, not another denial"
+                );
+                break;
+            }
+            // The retry route is not bound yet, or the node went away.
+            _ => match seen(voters.node(2), Duration::from_millis(100)) {
+                Seen::Line(line) => assert!(
+                    !line.starts_with("riffdbd-test-abort-v1\t")
+                        && !line.starts_with("riffdbd-test-failure-v1"),
+                    "node 2 drained an operator promotion under a control plane: {line}"
+                ),
+                Seen::Exited => panic!("node 2 exited"),
+                Seen::Quiet => {}
+            },
+        }
+    }
+    // Still in the startup retry, the node is not ready and takes no
+    // shutdown command; it is killed.
+    voters.kill(2);
+
+    // The retry was denied before drain; no attempt drained or selected.
+    let owner = riffdb_storage_redb::RedbMaintenanceStorage::open_for_promotion_recovery(
+        voters.fixture.database(name(2)),
+        backups,
+    )
+    .unwrap();
+    let receipts = owner.promotion_receipts().unwrap();
+    assert!(
+        receipts
+            .receipts()
+            .iter()
+            .any(
+                |receipt| receipt.request_id().as_bytes().as_slice() == retry.as_slice()
+                    && receipt.steps().last()
+                        == Some(&ReplicationPromotionStepV1::Denied(
+                            ReplicationPromotionFailureV1::AuthorizationDenied
+                        ))
+            ),
+        "the retry is Denied(AuthorizationDenied)"
+    );
+    for receipt in receipts.receipts() {
+        assert!(receipt.selection().is_none(), "never selected");
+        assert!(
+            !receipt.steps().iter().any(|step| matches!(
+                step,
+                ReplicationPromotionStepV1::Phase(
+                    riffdb_storage_api::ReplicationPromotionPhaseV1::Draining
+                )
+            )),
+            "never drained: {:?}",
+            receipt.steps()
+        );
+    }
+    assert!(super::support::current_promotion(&owner).is_none());
+    drop(owner);
+    let follower = super::oracle::follower(&voters.fixture.database(name(2)))
+        .durable_history()
+        .unwrap()
+        .lineage();
+    assert_eq!(follower, lineage, "an intact follower of the old lineage");
+}
+
 /// ADR-0405 decision 3 over real daemons: a `Fork` designee whose second
 /// check fails after the drain (the fixture refuses it as if the vote had
 /// moved on) fails closed with its follower intact. It stays running, its

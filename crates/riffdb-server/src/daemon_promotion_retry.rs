@@ -184,6 +184,34 @@ pub(super) async fn await_retry(
         } = admitted;
         let current = snapshot.read_capability(authorization.principal().capability_id());
         drop(snapshot);
+        // ADR-0405 decision 9: under a control plane a retried operator
+        // promotion that is not a lossless switchover is refused before any
+        // drain, as a fresh one is: no phase is recorded and the follower
+        // is never taken offline for it. The receiver this retry opened is
+        // released, as after any failed retry; the loop opens the next one.
+        if super::promotion::operator_promotion_admitted(
+            crate::control_plane_host::configured(),
+            pending.request.lossless_switchover(),
+        )
+        .is_err()
+        {
+            receiver
+                .close()
+                .await
+                .map_err(DaemonError::MaintenanceStorage)?;
+            jobs.drain()
+                .await
+                .map_err(DaemonError::MaintenanceStorage)?;
+            attempt
+                .advance(Step::Denied(Failure::AuthorizationDenied))
+                .map_err(|_| DaemonError::MaintenanceDriver)?;
+            pending
+                .owner
+                .persist_promotion_receipt(&attempt)
+                .map_err(DaemonError::MaintenanceStorage)?;
+            completion.complete(Err(FollowerPromotionPortError::ControlPlaneOwnsPromotion));
+            continue;
+        }
         let preparation = async {
             phase(&mut pending.owner, &mut attempt, Phase::Draining)?;
             receiver.close().await.map_err(|_| Failure::DrainFailed)?;
