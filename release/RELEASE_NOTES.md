@@ -262,8 +262,8 @@ are not part of the `v0.2.5` artifacts.
     any other answer, such as `follower_mode` or `authorization_denied`,
     reports `outcome_unknown`.
   - Fixed: resuming a stored pending admission stopped the server. Such rows
-    remain in stores written by an earlier admission path and are carried
-    forward by the offline conversion. Its resuming request's `Started`
+    remain in stores written by an earlier admission path. Its resuming
+    request's `Started`
     audit record had never been written, and a resume that arrived just
     after another commit could not be evaluated. The resuming command now
     writes `Started` with its terminal record, success or
@@ -282,8 +282,9 @@ are not part of the `v0.2.5` artifacts.
   **Upgrade step:** upgrade `riffdbd`, then regenerate every application and
   adapter with the new CLI (`riffdb application lock --write`) and redeploy
   the generated files with the new binaries. No data conversion is
-  involved: contract bundles and plan hashes are unchanged and existing
-  database records are read as before; the server only begins writing the
+  involved: contract bundles and plan hashes are unchanged and the records of
+  a database this release opens are read as before (it opens no database of
+  an earlier format; see the breaking entry below); the server only begins writing the
   new audit tag 63 for recovery calls. Regeneration changes the application lock's
   identity, as any regeneration does, so finish an in-flight installation or
   reimport campaign before regenerating; a campaign resumes only under the
@@ -342,8 +343,14 @@ are not part of the `v0.2.5` artifacts.
   `--online`), `riffdb server upgrade-check` and `riffdbd --convert-storage`
   are removed; `cargo riffdb upgrade` only replaces the binaries, verifies
   authenticated health, and restores the previous binaries and reports the
-  refusal when the new daemon refuses the store. See
-  `docs/upgrade-removal.md`.
+  refusal when the new daemon refuses the store. Downgrade is not supported.
+  The catalog V1 and V2 decoders and the epoch-1 and earlier epoch-2 writer
+  identities are retired: they stay reserved with frozen vectors and no writer
+  or runtime reader, and this note is their retirement notice (VER-006). Application export remains the
+  supported way to take data out of an earlier store, with the earlier
+  binary; no release imports an export as an upgrade. Same-format patch
+  releases and rolling restarts with `riffdb follower switchover` open their
+  stores unchanged. See `docs/upgrade-removal.md`.
 - **An operator abort of an online contract migration is reported as
   `OPERATOR_ABORTED` (ADR-0388).** `riffdb.v1.ContractMigrationFailureClass`
   gains `CONTRACT_MIGRATION_FAILURE_CLASS_OPERATOR_ABORTED = 10`, and the CLI
@@ -373,7 +380,9 @@ CLI output, backup manifest, and maintenance receipt formats are versioned.
 This artifact carries `release/durable-format-manifest-v1.json` plus the exact
 compatibility fixture inventory and release-pair table used to generate it.
 The current identity is durable epoch 1, writer 5 (`0.2.5`). Downgrade is unsupported. See
-`docs/compatibility.md`.
+`docs/compatibility.md`. The source tree after `v0.2.5` changes the identity
+and removes every upgrade path described in this section; see "Breaking: no
+upgrade from earlier databases" under "After `0.2.5`".
 
 The manifest distinguishes the redb layout and each maintenance, migration,
 and format-upgrade receipt family rather than treating coincident numeric

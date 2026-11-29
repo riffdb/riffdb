@@ -13,6 +13,16 @@ established.
 
 Evidence: **P** a probe ran it (section 1); **R** read in the source.
 
+Historical. Catalog V3 is now the only catalog a running server creates or
+opens (WP-970, WP-978), and accepted ADR-0399 removed the offline V2-to-V3
+conversion, every upgrade tool and the pinned earlier binaries (WP-998). The
+**pre** class, sections 10 and 15 to 17, and every mention of a conversion,
+cut, dry run, `riffdbd --convert-storage`, `scripts/build-previous-binaries`
+or `previous-binaries-v1.json` record what was planned or built and then
+deleted, not a supported path. This release refuses every earlier store,
+backup and archive with `RDB-FORMAT-0101 unsupported_format` and provides no
+upgrade; see [Upgrade and Removal](../upgrade-removal.md).
+
 ## 1. Probes
 
 All probes ran on a detached copy of `9fe0e0c05` in which
@@ -168,6 +178,8 @@ Named causes established by the probes:
 
 ## 10. Offline cut as built
 
+Historical: this section describes the removed conversion (ADR-0399); nothing in it is a supported path.
+
 | Site | What it does | Class | Ev. |
 |---|---|---|---|
 | `startup/offline_predecessor.rs`, `artifacts.rs` | complete predecessor validation, but only for a store whose marker is epoch 1, writer 4, and only against a byte-exact immutable backup; the current marker is epoch 2, writer 2 | change | R |
@@ -225,6 +237,8 @@ names no catalog at all.
 
 ## 15. Upgrade-path findings (review re-read, 2026-11-21)
 
+Historical: this section describes the removed conversion (ADR-0399); nothing in it is a supported path.
+
 Read at the working tree of 2026-11-21, after an adversarial review of the
 first ADR-0384 draft. All rows are **R**; the open questions are listed after.
 
@@ -255,6 +269,8 @@ v0.2.5's v1 marker decoder accepts an epoch-2 identity before refusing it. The
 extent-scanner question is moot: no journal file survives step (ii).
 
 ## 16. Conversion-intake premise probes (WP-969, 2026-11-24)
+
+Historical: this section describes the removed conversion (ADR-0399); nothing in it is a supported path.
 
 Run against `riffdbd` built from v0.2.5 (`9aff4ad80`) by
 `scripts/build-previous-binaries`, pinned in
@@ -394,6 +410,8 @@ The host implements these premises as follows (WP-969):
   `unshipped` counts application commits plus administration transactions.
 
 ## 17. Marker floor, cut and post-cut steps (WP-976, 2026-11-26)
+
+Historical: this section describes the removed conversion (ADR-0399); nothing in it is a supported path.
 
 `ADR-0384` decision 10 (iv) to (vi), decisions 11 to 13, as amended by
 `ADR-0396`. Run by `tests/storage_recovery/conversion_cut.rs`,

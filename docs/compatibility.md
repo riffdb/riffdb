@@ -517,16 +517,18 @@ fence makes restore rewinds detectable for clients that send optional
 
 ### Primary fencing and promotion
 
-Fresh sources use `AuthoritativeStateCatalogV2` (catalog tag 69/revision 2)
-with explicit Active primary admission. V1 catalog bytes retain their meaning;
-there is no inferred admission state or automatic upgrade. Primary admission,
-immutable fence administration and promotion administration use accepted tags
-76/1, 77/1 and 78/1. Older registry markers require their matching binary.
-Existing changelog V3, backup manifest and command-prefix formats are unchanged.
-
-V2 sources perform complete ordinary startup validation even after CLEAN.
-The V1 certificate does not bind primary admission and cannot skip that work.
-V1 bytes and bounded startup behavior remain unchanged.
+Every store this release creates or opens uses `AuthoritativeStateCatalogV3`
+(catalog tag 69, revision 3) with a `FreshV3` origin and explicit checked
+Active primary admission. Primary admission, immutable fence administration
+and promotion administration (tags 76, 77 and 78) are written as their
+revision-2 records, which bind catalog V3; missing, foreign or contradictory
+catalog identity fails closed. There is no inferred admission state. Catalog
+V1 and V2 declarations and the revision-1 records stay registered with frozen
+vectors as reserved identities, with no writer and no runtime reader: a store
+bound to either catalog is refused as another release's store, and no catalog
+is converted (`ADR-0399`). Existing changelog V3, backup manifest and
+command-prefix formats are unchanged. Startup paths for catalog V3 stores are
+described in [Startup Integrity](operations/STARTUP-INTEGRITY.md).
 
 The existing administrative replication stream uses audit operation `0x3d`:
 durable establishment/initial denial audit, followed by redacted telemetry on

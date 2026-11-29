@@ -98,6 +98,14 @@ idempotency_keys = "/etc/riffdb/idempotency.keys"
 backup_root = "/var/lib/riffdb/backups"
 ```
 
+`server.database` must name a store this release wrote, or a path with no
+store, which the first start initializes as a new catalog V3 database. No
+setting, flag or environment variable selects a storage format or catalog, or
+forces, resets, converts or upgrades a store: a store, backup or archive
+written by another release is refused with `RDB-FORMAT-0101
+unsupported_format` and nothing is changed (see
+[Upgrade and Removal](upgrade-removal.md)).
+
 ### Direct HTTP/JSON application ingress, native mTLS, and automatic certificates
 
 When `--http-listen` (`RIFFDB_HTTP_LISTEN`, `server.http_listen`, or
@@ -1033,6 +1041,13 @@ configured CA and server name. Trust and credential paths cannot overlap databas
 backup, projection, replication scratch or digest-key paths. All source peers are
 checked before local construction starts. Receiver scratch is the reserved
 `<database-path>.riffreceiver` sibling directory.
+
+Follower configuration selects no catalog version: a follower binds catalog V3
+as a constant of the binary, no catalog version is negotiated, and a peer
+offering any other catalog receives the typed `UNSUPPORTED_CATALOG` refusal.
+Replicate only between servers of the same
+durable format; before 1.0 a mixed-version cluster across a format change is
+unsupported.
 
 Startup bootstraps an absent follower or fully validates and reopens an existing
 one. A retained complete transfer permits the existing candidate-publication

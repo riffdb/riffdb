@@ -339,6 +339,15 @@ returns. `./scripts/check-workspace-policy` still fails if default-feature
 `riffdb-server` or `riffdb-cli` enables a first-party `test-fixtures`
 feature.
 
+CI builds no earlier release binary and keeps no allow-list of earlier
+registries (ADR-0399 decision 8). Before 1.0 a release refuses every store of
+another durable format, so compatibility evidence is the current release's
+frozen vectors, and a refusal test writes the frozen marker bytes of each
+earlier identity beside a current store (`fixtures/compatibility/earlier-formats-v1.hex`)
+instead of running an older binary. Do not add a pinned earlier binary,
+conversion, import, dual-format reader or mixed-version test path; each is a
+review trigger of ADR-0399.
+
 The seeded crash corpus (`crates/riffdb-sim/tests/seeded_campaign/corpus.rs`)
 keeps its catalog V2 coordinates as receipts. Catalog V3 creation runs a
 different physical operation stream, so some crash windows moved to different

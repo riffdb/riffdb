@@ -2,6 +2,8 @@
 
 ## Upgrade
 
+### Releases Before 1.0
+
 **This release does not read earlier databases.** 0.3.0 cannot open databases,
 backups or archives written by 0.2.5 or any earlier build, and provides no
 upgrade: it refuses them at startup with `RDB-FORMAT-0101 unsupported_format`
@@ -49,8 +51,11 @@ advanced at open.
   current: reinstall the release that wrote it (the retained identity names
   its format), or a later one. Do not move the data aside or create a new
   database. Restore refuses a newer backup before it stages a copy or
-  replaces the database, but `riffdb backup restore` reports only a failed
-  restore, without the identities or the remedy. A newer release's archive
+  replaces the database. Its terminal receipt records `unsupported_format`
+  with both identities and `action=use_newer_release`, which
+  `riffdb backup operation` (and `riffdb backup restore`, when its answer is
+  already terminal) prints before exiting 1 (see
+  [Backup and Restore](backup-restore.md)). A newer release's archive
   destination carries no decoded identity and is refused with
   `create_new_database`. `cargo riffdb upgrade` restores the previous
   binaries after a refused start; it never downgrades a store.

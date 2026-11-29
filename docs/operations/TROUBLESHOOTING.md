@@ -91,7 +91,9 @@ stop the service, move the data directory and the backup root aside, start
 this release to create a new database, and redeploy the application (see
 [Upgrade and Removal](../upgrade-removal.md)). Never remove a marker, copy a
 marker from another database, or look for a force, reset or convert flag;
-none exists.
+none exists. `cargo riffdb upgrade` only replaces binaries: when the new
+daemon refuses the store, it restores the previous binaries, exits non-zero
+and reports the refusal.
 
 If stderr reports `RDB-FORMAT-0101` with a durable format marker inventory
 that is ambiguous, the store carries this release's markers but not the full

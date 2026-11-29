@@ -115,7 +115,11 @@ For a binary release that keeps the durable format (the same marker pair),
 upgrade follower StatefulSets first, run `riffdb follower
 switchover` to move primary leadership losslessly (`RPO = 0`, preserving
 `history_incarnation`), and then upgrade the former primary StatefulSet—without
-stopping the cluster or wiping persistent volumes.
+stopping the cluster or wiping persistent volumes. A release that changes the
+durable format refuses every earlier store, so it cannot be rolled through a
+running cluster: before 1.0 there is no mixed-version cluster and no upgrade,
+and its deployment starts from new databases (see
+[Upgrade and Removal](../upgrade-removal.md)).
 
 ## Drain
 

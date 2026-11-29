@@ -266,8 +266,8 @@ without wiping their data volume or re-bootstrapping. Uncoordinated crash or
 quorum failover (`riffdb follower failover` or `auto_failover = true`) continues
 to advance `history_incarnation + 1`.
 
-On a catalog V3 store (not yet produced by this release) the two kinds of
-promotion record differently. A lossless switchover writes exactly a start,
+Every store this release opens is catalog V3, and the two kinds of promotion
+record differently. A lossless switchover writes exactly a start,
 its control record and a success, and the control record names the audit fact
 that began the unchanged incarnation. A failover first writes a source
 inheritance fact naming the catalog origin, then the same three records. Both

@@ -194,11 +194,15 @@ unclean reopen increments the recovery counter.
 
 Ordinary restart and checkpoint cycles remain graceful so they write the
 proof-carrying checkpoint and emit shutdown evidence; under ADR-0260 Decision 6,
-both graceful and forced-kill/recovery reopens of `AuthoritativeStateCatalogV2`
-sources take the bounded startup path and must report the closed
+both graceful and forced-kill/recovery reopens of the catalog V2 sources that
+campaign ran on took the bounded startup path and had to report the closed
 `complete_validation` mode (`population_table_walk=none`,
 `transient_index_rebuilds=0`). The retained 72-hour release receipt lives at
-`release/evidence/alpha-endurance-v1.json`.
+`release/evidence/alpha-endurance-v1.json`. It was recorded on catalog V2
+stores before the catalog V3 switch; this release refuses such stores
+(`ADR-0399`), so the receipt is evidence for the build it names, not for
+catalog V3 stores. Startup on catalog V3 stores is described in
+[Startup Integrity](../operations/STARTUP-INTEGRITY.md).
 
 `scripts/endurance-fault` owns the five closed orchestrator-only fault cells and
 serializes them against lifecycle administration with the same protected lock.
