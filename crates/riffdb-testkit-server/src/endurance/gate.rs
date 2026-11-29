@@ -845,17 +845,18 @@ hold_id = "{hold}"
             .map(|((from, _), _)| from.clone())
     }
 
-    /// Whether `follower` stays behind across [`STALL_ROUNDS`] writes: after
-    /// each, its applied frontier is below the head and has not passed the
-    /// frontier it held before the first, while the head advances and every
-    /// other reachable follower catches up to it at the end.
+    /// Whether the severed `follower` stays behind across [`STALL_ROUNDS`]
+    /// writes: after each, the head has advanced past the head at the cut
+    /// and the follower's applied frontier has not passed it (nothing
+    /// written after the cut reaches it), and at the end every other
+    /// reachable follower catches up to the advanced head while the severed
+    /// one still has not passed the cut.
     async fn stalled(&mut self, follower: &str) -> io::Result<Option<String>> {
-        let held = self.applied(follower).await?;
+        let cut = self.head;
         for _ in 0..STALL_ROUNDS {
-            let head = self.head;
             self.write().await?;
             let applied = self.applied(follower).await?;
-            if self.head <= head || applied >= self.head || applied > held {
+            if self.head <= cut || applied > cut {
                 return Ok(None);
             }
         }
@@ -868,14 +869,20 @@ hold_id = "{hold}"
             if self.caught_up(&peer).await?.is_none() {
                 return Ok(None);
             }
-            if self.applied(follower).await? > held {
-                return Ok(None);
-            }
+        }
+        if self.applied(follower).await? > cut {
+            return Ok(None);
         }
         Ok(Some(
-            "the follower stayed behind across a bounded series of reads while the head and its peers advanced"
+            "the severed follower stayed at or below the head at the cut across a bounded series of writes while the head and its peers advanced"
                 .to_owned(),
         ))
+    }
+
+    /// Whether the delayed `follower` trails the head after a write.
+    async fn trailed(&mut self, follower: &str) -> io::Result<bool> {
+        self.write().await?;
+        Ok(self.applied(follower).await? < self.head)
     }
 
     async fn caught_up(&mut self, follower: &str) -> io::Result<Option<String>> {
@@ -957,9 +964,9 @@ hold_id = "{hold}"
                 self.fault(&scheduled.id, &[link.as_str()], FaultClass::Other)?;
                 if let Some(follower) = self.follower_of_link(&link) {
                     witness = self
-                        .stalled(&follower)
+                        .trailed(&follower)
                         .await?
-                        .map(|_| "the delayed follower trailed the primary head".to_owned());
+                        .then(|| "the delayed follower trailed the primary head".to_owned());
                 }
             }
             LocalMechanism::Signal(slot, signal) => {
