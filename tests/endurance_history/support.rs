@@ -5,8 +5,9 @@
 //! linearizable, causal, and available reads, a one-primary probe round, a
 //! successor contract version, consumers, outbox, a saga and its
 //! conservation law, an ANN sample, a retention refusal outside its hold
-//! budget, a prune, a profile B fence and accepted-loss promotion, and a
-//! final quiescent checkpoint with every node's full logs.
+//! budget, a prune, profile declarations, a profile B fence and accepted-loss
+//! promotion, a same-key outcome lookup, and a final quiescent checkpoint
+//! with every node's full logs.
 
 use riffdb_testkit_server::history::record::*;
 use std::fs::File;
@@ -378,6 +379,14 @@ pub(crate) fn clean() -> History {
         }),
     ];
     let mut orchestrator = vec![
+        Record::Profile(DatabaseProfile {
+            database: "default".into(),
+            profile: Profile::A,
+        }),
+        Record::Profile(DatabaseProfile {
+            database: "b".into(),
+            profile: Profile::B,
+        }),
         Record::Consumers(Consumers {
             database: "default".into(),
             names: vec!["c1".into()],
@@ -513,6 +522,17 @@ pub(crate) fn clean() -> History {
         }),
         checkpoint("cp-b", "b", &["b-follower"], 6, 6200, 6300),
         log("cp-b", "b", "b-follower", "kb", &["eb1", "eb3"]),
+        // The unknown-then-retried append's same-key lookup agrees.
+        Record::Lookup(Lookup {
+            node: "primary".into(),
+            database: "default".into(),
+            idempotency_key: "idem-e5".into(),
+            invoke_ns: t(6400),
+            return_ns: t(6410),
+            found: true,
+            commit_sequence: Some(13),
+            outcome_digest: Some(digest("outcome-e5")),
+        }),
     ]);
     History {
         workers: vec![

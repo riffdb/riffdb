@@ -29,6 +29,7 @@ const ORDER_FIELDS: Record<string, string> = {
   fence: "observed_ns",
   promotion: "observed_ns",
   migration: "prepared_ns",
+  lookup: "return_ns",
 };
 
 export type HistoryRecord = { kind: string; [field: string]: unknown };
@@ -43,11 +44,36 @@ export function digest(data: string | Uint8Array): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-/** Serializes with nanosecond bigints as JSON integers. */
-function encode(record: HistoryRecord): string {
-  return JSON.stringify(record, (_key, value) =>
-    typeof value === "bigint" ? `#${value.toString()}#` : value,
-  ).replace(/"#(\d+)#"/g, "$1");
+/**
+ * Serializes with nanosecond bigints as JSON integers. Each value is encoded
+ * by its own type, so no string can ever be mistaken for an integer.
+ */
+function encode(value: unknown): string {
+  if (typeof value === "bigint") {
+    if (value < 0n) {
+      throw new Error("history integers are unsigned");
+    }
+    return value.toString();
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) {
+      throw new Error("history numbers are unsigned safe integers");
+    }
+    return String(value);
+  }
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(encode).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const fields = Object.entries(value as Record<string, unknown>).filter(
+      ([, field]) => field !== undefined,
+    );
+    return `{${fields.map(([key, field]) => `${JSON.stringify(key)}:${encode(field)}`).join(",")}}`;
+  }
+  throw new Error(`a history record cannot hold a ${typeof value}`);
 }
 
 export class Recorder {

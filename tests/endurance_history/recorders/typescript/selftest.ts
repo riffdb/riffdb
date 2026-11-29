@@ -46,7 +46,8 @@ if (path === undefined) {
   throw new Error("usage: selftest.ts <history file>");
 }
 const recorder = new Recorder(path, `${LANG}-selftest`, LANG);
-recorder.finish(write(`${LANG}-w1`, `${LANG}-e1`, "failed", { error: "RDB-COMMAND-0102" }));
+// An element spelled like the encoder's old bigint marker must stay a string.
+recorder.finish(write(`${LANG}-w1`, "#123#", "failed", { error: "RDB-COMMAND-0102" }));
 recorder.finish(
   write(`${LANG}-w2`, `${LANG}-e2`, "ok", {
     commit_sequence: 1,

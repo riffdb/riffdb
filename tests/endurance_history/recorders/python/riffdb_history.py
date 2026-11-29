@@ -34,6 +34,7 @@ _ORDER_FIELDS = {
     "fence": "observed_ns",
     "promotion": "observed_ns",
     "migration": "prepared_ns",
+    "lookup": "return_ns",
 }
 
 

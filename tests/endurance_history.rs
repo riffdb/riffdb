@@ -6,11 +6,19 @@
 //! A clean synthetic campaign history passes both modes; each planted defect
 //! is detected with its named class, including the negative controls (a lost
 //! acknowledged write, a stale read, a dirty read, and a duplicate
-//! application). The four language recorders write files the checker
-//! accepts, on one clock.
+//! application). The adversarial review's counterexamples are detected, and
+//! its correct profile B and retry histories pass. The four language
+//! recorders write files the checker accepts, on one clock, and the complete
+//! check's memory does not grow with history length.
 
 #[path = "endurance_history/support.rs"]
 mod support;
+
+#[path = "endurance_history/review.rs"]
+mod review;
+
+#[path = "endurance_history/memory.rs"]
+mod memory;
 
 use riffdb_testkit::scratch::ScratchDir;
 use riffdb_testkit_server::history::histogram::{LatencyHistogram, MAX_NS, MIN_NS};
@@ -427,7 +435,16 @@ fn defects() -> Vec<Defect> {
             name: "idempotency key accepted a different input",
             class: V::IdempotencyInputNotRefused,
             continuous: true,
-            plant: |h| h.write_mut("w5").input_digest = digest("another input"),
+            plant: |h| {
+                // A retry of a committed key with another input is accepted.
+                let mut reuse = h.write_mut("w1").clone();
+                reuse.attempt = 1;
+                reuse.input_digest = digest("another input");
+                reuse.replayed = true;
+                reuse.invoke_ns = t(1200);
+                reuse.return_ns = t(1210);
+                h.worker("rust-1").push(Record::Write(reuse));
+            },
         },
         Defect {
             name: "two writes share one commit sequence",

@@ -113,6 +113,17 @@ pub enum ViolationClass {
     RetryBudgetExceeded,
     /// One element was recorded by two operations.
     ElementReused,
+    /// An element appears in a key other than the one its write named.
+    ElementInWrongKey,
+    /// A read lacks a write committed at or below its snapshot sequence.
+    ReadSnapshotInconsistent,
+    /// A response's replay flag disagrees with the attempts before it (OUT-001).
+    ReplayFlagInconsistent,
+    /// A typed error the fault-free table does not expect, outside every
+    /// observed fault window plus 60 seconds.
+    UnexpectedError,
+    /// A same-key outcome lookup disagrees with the operation's outcome.
+    OutcomeLookupDisagrees,
 }
 
 /// One violated invariant.

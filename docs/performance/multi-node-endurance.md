@@ -678,12 +678,16 @@ worker writes one JSON-lines file: a header naming the schema
 `riffdb.multi-node-endurance-history/v1`, the worker, its language, and the
 clock `linux-clock-monotonic-ns`, then one record per line in order time
 (return time for an operation). Record kinds are `write` and `read` (per-key
-appends and reads), `probe`, `fault` and `recovered`, `checkpoint` with its
-`log` chunks, `consumers`, `event_intent`, `effect`, `consumer_position`,
-`outbox`, `saga`, `conservation`, `ann`, `replication_refusal`,
-`projection_status`, `fence`, `promotion`, and `migration`. Every field is
-bounded: a line is at most 1 MiB, a name 128 bytes, a read's tail window 256
-entries, a log chunk 4,096 elements, and an unknown field is malformed.
+appends and reads), `lookup` (a same-key outcome lookup), `probe`, `fault`
+and `recovered`, `checkpoint` with its `log` chunks, `profile` (each
+database's profile, A or B), `consumers`, `event_intent`, `effect`,
+`consumer_position`, `outbox`, `saga`, `conservation`, `ann`,
+`replication_refusal`, `projection_status`, `fence`, `promotion`, and
+`migration`. Every field is bounded: a line is at most 1 MiB, a name 128
+bytes, a read's tail window 256 entries, a log chunk 4,096 elements, and an
+unknown field is malformed. A checkpoint records each node's applied
+frontier and a digest of its authoritative content taken from that node,
+independently of the logs it pages.
 
 The Rust recorder is `history::recorder::Recorder`; the Go, TypeScript, and
 Python recorders are in `tests/endurance_history/recorders/`. All four read
@@ -693,25 +697,72 @@ language's self-test and checks its times lie between two Rust clock reads.
 
 The append model makes the check linear. Elements are unique, a write's
 acknowledged outcome names its position, and a read returns its key's length
-and the window of positions ending there. The final quiescent checkpoint's
-logs, which every live node must export identically, are the one order per
-key. `check_complete` streams the files in order time once, then joins facts
-by external sort over scratch files: by idempotency key, by key and position,
-by element, by key and time, by key and commit sequence, by commit sequence,
-and by event. Memory is bounded by the sort's run size, one key's 256-entry
-ring, and one join group, never by history length. `check_continuous` keeps
-only what a sliding window (600 seconds by default) holds per key, element,
-idempotency key, and consumer effect. Anything the window cannot decide, such
-as a lost write or a replica difference, is left to the complete check.
+and the window of positions ending there at one snapshot sequence. The final
+quiescent checkpoint's logs, which every live node must export identically,
+are the one order per key, and every element must sit in the key its write
+named. A read must hold every acknowledged write of its key at or below its
+snapshot, and a causal read every one at or below its token. A response's
+replay flag must agree with the attempts before it (SPEC `OUT-001`): a replay
+needs an earlier attempt that could have stored the outcome, and a repeated
+outcome must be a replay. The canonical input of an idempotency key is the
+one that committed, else the first submitted. A lookup must return the
+acknowledged outcome, find nothing for a failed write, and, for an unknown
+write, agree with whether it is in the final log.
+
+A fence excuses nothing by itself. Only a promotion receipt in a database
+declared profile B accepts the loss of its fence's range, keyed by profile,
+database, and fenced incarnation; a fence without a promotion, a fence or
+promotion outside profile B, and a profile A receipt with a non-zero RPO are
+violations. An unknown write read and then absent is excused only if every
+read that saw it ran on the fenced primary above the follower frontier; one
+seen at or below the frontier must survive. Each accepted promotion starts a
+new lineage: real-time and snapshot order are checked within a lineage, and
+every surviving write carries into the next.
+
+`check_complete` streams the files in order time once, then joins facts by
+external sort over scratch files: by idempotency key, by key and position, by
+element, by key and time, by key and commit sequence, by commit sequence, and
+by event. Each sort holds at most `Config::sort_bytes` (32 MiB by default) of
+estimated fact size before spilling a run; runs merge in a tree of fan-in
+64, so each fact is rewritten once per level. Each join folds its group into
+a fixed summary instead of collecting it, so memory is bounded by the seven
+sort budgets, one key's 256-entry ring, the real-time floor of one latency
+window, and the fault, checkpoint, fence, and promotion metadata, never by
+history length or by one key's or element's share of it. The
+`endurance_history` test checks a history of appends to one hot key in a
+child process: the peak resident set at 200,000 appends stays within 16 MiB
+of that at 50,000 (debug builds), or at 1,000,000 of 250,000 (release). Run
+files are removed as they are merged and when a check ends, on failure too.
+
+`check_continuous` keeps only what a sliding window (600 seconds by default)
+holds per key, element, idempotency key, and consumer effect, and checks
+there the per-key order, real-time order of primary reads, failed and
+misplaced elements, causal tokens and snapshots against the acknowledged
+writes it holds, idempotency and replay flags, lookups, and checkpoint logs
+shorter than a position it saw. An accepted profile B promotion forgets only
+each key's positions after its last acknowledged write at or below the
+follower frontier. Anything the window cannot decide, such as a lost write it
+no longer holds or a replica difference, is left to the complete check.
 
 The result-class table is computed from the public error registry: a code
 whose recovery action is to resolve with the same idempotency key is
 `unknown`, every other registered code is `failed`, and a code outside the
-registry is an untyped error. The latency histogram is log-linear with 128
-sub-buckets per octave from 1 microsecond to 120 seconds (relative error
-below 1/128), keeps the exact maximum, and refuses a sample outside that
-range. Each report lists the first 64 violations, counts every one, and quotes
-up to eight lines of the first violation's records as its counterexample.
+registry is an untyped error. The recorders add one code of their own,
+`client.not_submitted`, `failed`, for a client failure that provably
+happened before any request byte was sent (TLS configuration or handshake,
+request identity generation); any other transport failure leaves the commit
+`unknown`. Outside an observed fault window plus 60 seconds, only the
+refusals the workload provokes on purpose are expected (invalid input, an
+execution failure, a reused idempotency key, follower and fencing refusals,
+a pruned history, an unsatisfied freshness floor, a revoked or denied
+capability, a stale contract or cursor, a retired snapshot); any other error
+there is unexpected. The latency histogram is log-linear with 128 sub-buckets
+per octave from 1 microsecond to 120 seconds (relative error below 1/128),
+keeps the exact maximum, and refuses a sample outside that range. Every
+attempt is a sample, whatever its result. One-primary probe rounds are kept
+per database for one window. Each report lists the first 64 violations,
+counts every one, and quotes up to eight lines of the first violation's
+records as its counterexample.
 
 Items 11 and 15 are judged by the campaign validator from conversion and
 resource observations, not from the client history.

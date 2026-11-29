@@ -507,6 +507,50 @@ pub struct Promotion {
     pub observed_ns: u64,
 }
 
+/// The endurance profile a database runs under (ADR-0385 decisions 3 and 4).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    /// Quorum acknowledgement under a control plane: RPO is zero, so no fence
+    /// or promotion ever excuses a missing acknowledged write.
+    A,
+    /// Local acknowledgement with direct fencing and accepted-loss promotion:
+    /// the only profile with an accepted-loss range.
+    B,
+}
+
+/// The orchestrator's declaration of a database's profile.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseProfile {
+    /// The database name.
+    pub database: String,
+    /// Its profile.
+    pub profile: Profile,
+}
+
+/// A same-key outcome lookup (SPEC 7.6), as the public lookup answered it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lookup {
+    /// The answering node.
+    pub node: String,
+    /// The database name.
+    pub database: String,
+    /// The looked-up idempotency key.
+    pub idempotency_key: String,
+    /// When the lookup was invoked.
+    pub invoke_ns: u64,
+    /// When the lookup returned.
+    pub return_ns: u64,
+    /// Whether a stored outcome was found.
+    pub found: bool,
+    /// The stored outcome's commit sequence, when found.
+    pub commit_sequence: Option<u64>,
+    /// Lowercase hex SHA-256 of the stored outcome, when found.
+    pub outcome_digest: Option<String>,
+}
+
 /// A successor contract version whose required members the durable migration
 /// status showed prepared.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -566,6 +610,10 @@ pub enum Record {
     Promotion(Promotion),
     /// A prepared successor version.
     Migration(Migration),
+    /// A database's declared profile.
+    Profile(DatabaseProfile),
+    /// A same-key outcome lookup.
+    Lookup(Lookup),
 }
 
 impl Record {
@@ -587,7 +635,9 @@ impl Record {
             Self::Fence(r) => Some(r.observed_ns),
             Self::Promotion(r) => Some(r.observed_ns),
             Self::Migration(r) => Some(r.prepared_ns),
+            Self::Lookup(r) => Some(r.return_ns),
             Self::Header(_)
+            | Self::Profile(_)
             | Self::Log(_)
             | Self::Consumers(_)
             | Self::EventIntent(_)
@@ -733,6 +783,21 @@ impl Record {
             }
             Self::Promotion(p) => name(&p.database, "database"),
             Self::Migration(m) => name(&m.database, "database"),
+            Self::Profile(p) => name(&p.database, "database"),
+            Self::Lookup(l) => {
+                name(&l.node, "node")?;
+                name(&l.database, "database")?;
+                name(&l.idempotency_key, "idempotency key")?;
+                interval(l.invoke_ns, l.return_ns)?;
+                if l.found != l.commit_sequence.is_some() || l.found != l.outcome_digest.is_some() {
+                    return Err(
+                        "a lookup's fields disagree with whether it found an outcome".into(),
+                    );
+                }
+                l.outcome_digest
+                    .as_deref()
+                    .map_or(Ok(()), |d| hex_digest(d, "outcome digest"))
+            }
         }
     }
 }

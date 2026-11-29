@@ -1,16 +1,20 @@
 //! The time-ordered checks both modes share.
 //!
 //! These consume records in order time with state bounded by databases,
-//! nodes, consumers, open probe rounds, pending faults, and the latency
-//! windows: the one-primary rule, contract-version monotonicity, the result
-//! table, retries, recovery ceilings, latency, causal tokens, read shape,
-//! consumer checkpoints, retention, projections, sagas, conservation, ANN
-//! scope and recall, checkpoints, and profile B's accepted-loss range.
+//! nodes, consumers, one window of probe rounds per database, pending
+//! faults, and the latency windows: the one-primary rule, contract-version
+//! monotonicity, the result table and which errors a fault-free window
+//! expects, retries, recovery ceilings, latency of every attempt, causal
+//! tokens, read shape, consumer checkpoints, retention, projections, sagas,
+//! conservation, ANN scope and recall, checkpoints, and each fence and
+//! promotion against its database's profile.
 
-use super::classify::{class_of, history_pruned_code};
+use super::classify::{class_of, expected_without_fault, history_pruned_code};
 use super::histogram::{LatencyHistogram, MAX_NS};
 use super::meta::{Config, Meta};
-use super::record::{Ann, Checkpoint, MAX_RETRIES, Read, ReadPolicy, Record, ResultClass, Write};
+use super::record::{
+    Ann, Checkpoint, MAX_RETRIES, Profile, Promotion, Read, ReadPolicy, Record, ResultClass, Write,
+};
 use super::report::{OpRef, Totals, Violation, ViolationClass as V, Violations, WindowReport};
 use super::stream::Located;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -75,6 +79,14 @@ struct PendingRecovery {
     index: usize,
 }
 
+/// One database's open probe rounds, evicted by time: a round older than
+/// the window has long been answered by every node.
+#[derive(Default)]
+struct ProbeRounds {
+    rounds: HashMap<u64, (u32, OpRef)>,
+    opened: VecDeque<(u64, u64)>,
+}
+
 #[derive(Default)]
 struct AnnAggregate {
     hits: u64,
@@ -90,7 +102,7 @@ pub(crate) struct Global {
     pub(crate) totals: Totals,
     windows: BTreeMap<u64, LatencyWindow>,
     highest_incarnation: HashMap<String, (u64, OpRef)>,
-    probe_rounds: BTreeMap<(String, u64), (u32, OpRef)>,
+    probe_rounds: HashMap<String, ProbeRounds>,
     versions: HashMap<(String, String), RealTimeFloor>,
     pending_recoveries: Vec<PendingRecovery>,
     consumer_positions: HashMap<(String, String), (u64, OpRef)>,
@@ -105,7 +117,7 @@ impl Global {
             totals: Totals::default(),
             windows: BTreeMap::new(),
             highest_incarnation: HashMap::new(),
-            probe_rounds: BTreeMap::new(),
+            probe_rounds: HashMap::new(),
             versions: HashMap::new(),
             pending_recoveries: Vec::new(),
             consumer_positions: HashMap::new(),
@@ -128,14 +140,23 @@ impl Global {
             Record::Probe(p) => {
                 self.totals.probes += 1;
                 if let Some(error) = &p.error {
-                    typed(error, None, at, v);
+                    self.error(meta, error, None, p.invoke_ns, p.return_ns, at, v);
                 }
                 self.latency(p.invoke_ns, p.return_ns, None, at, v);
+                let window_ns = self.config.window_ns;
+                let rounds = self.probe_rounds.entry(p.database.clone()).or_default();
+                while let Some(&(opened, round)) = rounds.opened.front() {
+                    if opened.saturating_add(window_ns) >= p.invoke_ns {
+                        break;
+                    }
+                    rounds.opened.pop_front();
+                    rounds.rounds.remove(&round);
+                }
                 if p.accepted {
-                    let entry = self
-                        .probe_rounds
-                        .entry((p.database.clone(), p.round))
-                        .or_insert((0, at));
+                    let entry = rounds.rounds.entry(p.round).or_insert_with(|| {
+                        rounds.opened.push_back((p.return_ns, p.round));
+                        (0, at)
+                    });
                     entry.0 += 1;
                     if entry.0 > 1 {
                         v.push(Violation::new(
@@ -147,9 +168,6 @@ impl Global {
                             &[entry.1, at],
                         ));
                     }
-                }
-                while self.probe_rounds.len() > 4096 {
-                    self.probe_rounds.pop_first();
                 }
             }
             Record::Checkpoint(c) => checkpoint(c, at, v),
@@ -224,6 +242,18 @@ impl Global {
                     ));
                 }
             }
+            Record::Fence(f) => {
+                if meta.profiles.get(&f.database) != Some(&Profile::B) {
+                    v.push(Violation::new(
+                        V::AcceptedLossRangeDiffers,
+                        format!(
+                            "a fence of {} outside profile B, which alone accepts loss",
+                            f.database
+                        ),
+                        &[at],
+                    ));
+                }
+            }
             Record::Promotion(p) => promotion(meta, p, at, v),
             _ => {}
         }
@@ -232,13 +262,14 @@ impl Global {
     fn write(&mut self, meta: &Meta, w: &Write, at: OpRef, v: &mut Violations) {
         self.totals.write_attempts += 1;
         self.attempt(meta, w.attempt, w.invoke_ns, at, v);
+        // Every attempt is a latency sample, whatever its result.
+        self.latency(w.invoke_ns, w.return_ns, Some(true), at, v);
         if let Some(error) = &w.error {
-            typed(error, Some(w.result), at, v);
+            self.error(meta, error, Some(w.result), w.invoke_ns, w.return_ns, at, v);
         }
         if w.result != ResultClass::Ok {
             return;
         }
-        self.latency(w.invoke_ns, w.return_ns, Some(true), at, v);
         let incarnation = w.incarnation.unwrap_or(0);
         match self.highest_incarnation.get(&w.database) {
             Some(&(highest, highest_at)) if incarnation < highest => {
@@ -293,13 +324,13 @@ impl Global {
     fn read(&mut self, meta: &Meta, r: &Read, at: OpRef, v: &mut Violations) {
         self.totals.read_attempts += 1;
         self.attempt(meta, r.attempt, r.invoke_ns, at, v);
+        self.latency(r.invoke_ns, r.return_ns, Some(false), at, v);
         if let Some(error) = &r.error {
-            typed(error, None, at, v);
+            self.error(meta, error, None, r.invoke_ns, r.return_ns, at, v);
         }
         if r.result != ResultClass::Ok {
             return;
         }
-        self.latency(r.invoke_ns, r.return_ns, Some(false), at, v);
         self.version(
             meta,
             &r.database,
@@ -325,6 +356,34 @@ impl Global {
         }
         if let Some(detail) = read_shape(r) {
             v.push(Violation::new(V::NonPrefixRead, detail, &[at]));
+        }
+    }
+
+    /// Checks one typed error: in the closed table, classified as the table
+    /// says, and expected unless a fault window (plus the grace) overlaps
+    /// the operation.
+    #[allow(clippy::too_many_arguments, reason = "one error's context")]
+    fn error(
+        &self,
+        meta: &Meta,
+        error: &str,
+        recorded: Option<ResultClass>,
+        invoke_ns: u64,
+        return_ns: u64,
+        at: OpRef,
+        v: &mut Violations,
+    ) {
+        if !typed(error, recorded, at, v) {
+            return;
+        }
+        if !expected_without_fault(error)
+            && !meta.overlaps_fault(invoke_ns, return_ns, self.config.retry_grace_ns)
+        {
+            v.push(Violation::new(
+                V::UnexpectedError,
+                format!("{error} outside every observed fault window plus 60 s"),
+                &[at],
+            ));
         }
     }
 
@@ -460,30 +519,71 @@ impl Global {
     }
 }
 
-fn promotion(meta: &Meta, p: &super::record::Promotion, at: OpRef, v: &mut Violations) {
-    let Some(loss) = meta
-        .losses
-        .iter()
-        .filter(|loss| loss.database == p.database && loss.fenced_ns <= p.observed_ns)
-        .max_by_key(|loss| loss.fenced_ns)
-    else {
-        return;
-    };
-    let derived = loss.through - loss.after;
-    if derived == 0 || p.applied_sequence != loss.after || p.rpo_sequences != derived {
-        v.push(Violation::new(
+/// Checks a promotion receipt against its database's profile: a profile A
+/// receipt reports RPO zero; a profile B receipt matches a fence and the
+/// range derived from that fence's follower frontier, which is non-zero.
+fn promotion(meta: &Meta, p: &Promotion, at: OpRef, v: &mut Violations) {
+    let fence = meta
+        .promotions
+        .get(&at)
+        .copied()
+        .flatten()
+        .map(|index| &meta.fences[index]);
+    match (meta.profiles.get(&p.database), fence) {
+        (Some(Profile::A), _) => {
+            if p.rpo_sequences != 0 {
+                v.push(Violation::new(
+                    V::AcceptedLossRangeDiffers,
+                    format!(
+                        "a profile A promotion of {} reports RPO {}; quorum acknowledgement \
+                         allows none",
+                        p.database, p.rpo_sequences
+                    ),
+                    &[at],
+                ));
+            }
+        }
+        (Some(Profile::B), Some(fence)) => {
+            let derived = fence.through - fence.after;
+            if derived == 0 || p.applied_sequence != fence.after || p.rpo_sequences != derived {
+                v.push(Violation::new(
+                    V::AcceptedLossRangeDiffers,
+                    format!(
+                        "derived range ({}, {}] of {} sequences; receipt applied {} with RPO {}",
+                        fence.after, fence.through, derived, p.applied_sequence, p.rpo_sequences
+                    ),
+                    &[fence.at, at],
+                ));
+            }
+        }
+        (Some(Profile::B), None) => v.push(Violation::new(
             V::AcceptedLossRangeDiffers,
             format!(
-                "derived range ({}, {}] of {} sequences; receipt applied {} with RPO {}",
-                loss.after, loss.through, derived, p.applied_sequence, p.rpo_sequences
+                "a profile B promotion of {} matches no earlier fence",
+                p.database
             ),
-            &[loss.at, at],
-        ));
+            &[at],
+        )),
+        (None, _) => v.push(Violation::new(
+            V::AcceptedLossRangeDiffers,
+            format!("a promotion of {}, whose profile is undeclared", p.database),
+            &[at],
+        )),
     }
 }
 
 impl Global {
     pub(crate) fn finish(self, meta: &Meta, v: &mut Violations) -> (Totals, Vec<WindowReport>) {
+        for fence in meta.fences.iter().filter(|fence| !fence.promoted) {
+            v.push(Violation::new(
+                V::AcceptedLossRangeDiffers,
+                format!(
+                    "a fence of {} incarnation {} has no promotion receipt and excuses nothing",
+                    fence.database, fence.incarnation
+                ),
+                &[fence.at],
+            ));
+        }
         for pending in &self.pending_recoveries {
             let fault = &meta.faults[pending.index];
             v.push(Violation::new(
@@ -535,14 +635,17 @@ impl Global {
 }
 
 /// Checks a typed error against the closed table and, for a write, the
-/// recorder's class against the table's.
-fn typed(error: &str, recorded: Option<ResultClass>, at: OpRef, v: &mut Violations) {
+/// recorder's class against the table's; `false` for an untyped error.
+fn typed(error: &str, recorded: Option<ResultClass>, at: OpRef, v: &mut Violations) -> bool {
     match (class_of(error), recorded) {
-        (None, _) => v.push(Violation::new(
-            V::UntypedError,
-            format!("{error} is outside the closed result-class table"),
-            &[at],
-        )),
+        (None, _) => {
+            v.push(Violation::new(
+                V::UntypedError,
+                format!("{error} is outside the closed result-class table"),
+                &[at],
+            ));
+            return false;
+        }
         (Some(expected), Some(recorded)) if expected != recorded => v.push(Violation::new(
             V::MisclassifiedError,
             format!("{error} recorded {recorded:?}; the table says {expected:?}"),
@@ -550,6 +653,7 @@ fn typed(error: &str, recorded: Option<ResultClass>, at: OpRef, v: &mut Violatio
         )),
         _ => {}
     }
+    true
 }
 
 /// The shape every read must have: the tail is the last `min(length, window)`

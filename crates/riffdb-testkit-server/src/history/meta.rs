@@ -2,11 +2,17 @@
 //!
 //! The pre-scan reads every file once and keeps only the small records the
 //! later passes consult out of time order: fault windows, checkpoints,
-//! consumers, fences, promotions, migrations, and each database's base
-//! contract version. Their counts are bounded; a history over a bound is
+//! consumers, profiles, fences, promotions, migrations, and each database's
+//! base contract version. Their counts are bounded; a history over a bound is
 //! malformed.
+//!
+//! A fence excuses nothing by itself. A promotion receipt in a profile B
+//! database accepts the loss of its fence's range `(follower_frontier,
+//! primary_head]` of the fenced incarnation, keyed by profile, database, and
+//! incarnation; a profile A fence or promotion excuses no write, because a
+//! quorum-acknowledged write has RPO zero.
 
-use super::record::{FaultClass, Record, ResultClass};
+use super::record::{FaultClass, Profile, Record, ResultClass};
 use super::report::{OpRef, Violation, ViolationClass, Violations};
 use super::stream::Merged;
 use std::collections::{BTreeMap, HashMap};
@@ -19,17 +25,19 @@ pub(crate) const MAX_META: usize = 100_000;
 /// Frozen checker thresholds (ADR-0385 decisions 15 and 16).
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Facts one sort holds in memory before spilling a run.
-    pub run_limit: usize,
+    /// Estimated bytes of facts each of the complete check's seven sorts
+    /// holds in memory before spilling a run.
+    pub sort_bytes: usize,
     /// The continuous mode's sliding window.
     pub window_ns: u64,
     /// The latency reporting window.
     pub latency_window_ns: u64,
     /// The fault-free p99 ceiling.
     pub fault_free_p99_ns: u64,
-    /// The grace after a fault's recovered witness inside which a retry is explained.
+    /// The grace after a fault's recovered witness inside which a retry or
+    /// an error is explained.
     pub retry_grace_ns: u64,
-    /// Recovery ceilings: failover, switchover, restart, restore.
+    /// Automatic failover ceiling.
     pub failover_ns: u64,
     /// Switchover write-pause ceiling.
     pub switchover_ns: u64,
@@ -43,7 +51,7 @@ impl Default for Config {
     fn default() -> Self {
         const S: u64 = 1_000_000_000;
         Self {
-            run_limit: 200_000,
+            sort_bytes: 32 << 20,
             window_ns: 600 * S,
             latency_window_ns: 300 * S,
             fault_free_p99_ns: S,
@@ -92,8 +100,20 @@ pub(crate) struct CheckpointMeta {
     pub(crate) has_outbox: bool,
 }
 
-/// A profile B accepted-loss range: `(follower_frontier, primary_head]` of
-/// the fenced incarnation.
+/// One fence and the promotion receipt that matched it, if any.
+#[derive(Clone, Debug)]
+pub(crate) struct FenceMeta {
+    pub(crate) database: String,
+    pub(crate) incarnation: u64,
+    pub(crate) after: u64,
+    pub(crate) through: u64,
+    pub(crate) fenced_ns: u64,
+    pub(crate) at: OpRef,
+    pub(crate) promoted: bool,
+}
+
+/// An accepted profile B loss: `(after, through]` of the fenced incarnation,
+/// lost at `fenced_ns`, with a new lineage from `promoted_ns`.
 #[derive(Clone, Debug)]
 pub(crate) struct LossRange {
     pub(crate) database: String,
@@ -101,7 +121,29 @@ pub(crate) struct LossRange {
     pub(crate) after: u64,
     pub(crate) through: u64,
     pub(crate) fenced_ns: u64,
-    pub(crate) at: OpRef,
+    pub(crate) promoted_ns: u64,
+}
+
+/// The reads that observed one element outside the order: how many, their
+/// snapshot range, and the latest return.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Observations {
+    count: u64,
+    min_snapshot: u64,
+    max_snapshot: u64,
+    max_ret: u64,
+}
+
+impl Observations {
+    pub(crate) fn add(&mut self, snapshot: u64, ret: u64) {
+        if self.count == 0 {
+            self.min_snapshot = snapshot;
+        }
+        self.count += 1;
+        self.min_snapshot = self.min_snapshot.min(snapshot);
+        self.max_snapshot = self.max_snapshot.max(snapshot);
+        self.max_ret = self.max_ret.max(ret);
+    }
 }
 
 /// The pre-scanned metadata.
@@ -111,6 +153,10 @@ pub(crate) struct Meta {
     pub(crate) checkpoints: HashMap<String, CheckpointMeta>,
     pub(crate) final_checkpoint: HashMap<String, String>,
     pub(crate) consumers: HashMap<String, Vec<String>>,
+    pub(crate) profiles: HashMap<String, Profile>,
+    pub(crate) fences: Vec<FenceMeta>,
+    /// Each promotion record's matched fence, by the promotion's position.
+    pub(crate) promotions: HashMap<OpRef, Option<usize>>,
     pub(crate) losses: Vec<LossRange>,
     pub(crate) migrations: HashMap<String, BTreeMap<u64, u64>>,
     pub(crate) base_version: HashMap<String, u64>,
@@ -210,14 +256,56 @@ impl Meta {
             Record::Consumers(c) => {
                 self.consumers.insert(c.database.clone(), c.names.clone());
             }
-            Record::Fence(f) => self.losses.push(LossRange {
+            Record::Profile(p) => {
+                if let Some(previous) = self.profiles.insert(p.database.clone(), p.profile)
+                    && previous != p.profile
+                {
+                    violations.push(Violation::new(
+                        ViolationClass::MalformedHistory,
+                        format!("database {} is declared under two profiles", p.database),
+                        &[at],
+                    ));
+                }
+            }
+            Record::Fence(f) => self.fences.push(FenceMeta {
                 database: f.database.clone(),
                 incarnation: f.fenced_incarnation,
                 after: f.follower_frontier,
                 through: f.primary_head,
                 fenced_ns: f.observed_ns,
                 at,
+                promoted: false,
             }),
+            Record::Promotion(p) => {
+                // The latest unmatched fence of an older incarnation.
+                let matched = self
+                    .fences
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, f)| {
+                        !f.promoted
+                            && f.database == p.database
+                            && f.fenced_ns <= p.observed_ns
+                            && f.incarnation < p.new_incarnation
+                    })
+                    .map(|(index, _)| index);
+                self.promotions.insert(at, matched);
+                if let Some(index) = matched {
+                    let fence = &mut self.fences[index];
+                    fence.promoted = true;
+                    if self.profiles.get(&p.database) == Some(&Profile::B) {
+                        self.losses.push(LossRange {
+                            database: fence.database.clone(),
+                            incarnation: fence.incarnation,
+                            after: fence.after,
+                            through: fence.through,
+                            fenced_ns: fence.fenced_ns,
+                            promoted_ns: p.observed_ns,
+                        });
+                    }
+                }
+            }
             Record::Migration(m) => {
                 self.migrations
                     .entry(m.database.clone())
@@ -234,7 +322,8 @@ impl Meta {
         }
         if self.faults.len() > MAX_META
             || self.checkpoints.len() > MAX_META
-            || self.losses.len() > MAX_META
+            || self.fences.len() > MAX_META
+            || self.promotions.len() > MAX_META
         {
             violations.push(Violation::new(
                 ViolationClass::MalformedHistory,
@@ -256,18 +345,53 @@ impl Meta {
         })
     }
 
-    /// Whether an unknown write invoked at `invoke_ns` may have been lost to a
-    /// later accepted-loss fence.
-    pub(crate) fn unknown_excused(&self, database: &str, invoke_ns: u64) -> bool {
-        self.losses
+    /// The lineage a record of `database` at `time_ns` belongs to: how many
+    /// accepted promotions returned at or before it.
+    pub(crate) fn lineage(&self, database: &str, time_ns: u64) -> u32 {
+        let count = self
+            .losses
             .iter()
-            .any(|loss| loss.database == database && invoke_ns <= loss.fenced_ns)
+            .filter(|loss| loss.database == database && loss.promoted_ns <= time_ns)
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
+    /// Whether an unknown write invoked at `invoke_ns`, observed by reads
+    /// and then absent, may have been lost to an accepted fence: it was
+    /// invoked before the fence, and every read that observed it ran on the
+    /// old primary before the fence above the follower frontier. A write
+    /// seen at or below the frontier must survive.
+    pub(crate) fn unknown_excused(
+        &self,
+        database: &str,
+        invoke_ns: u64,
+        seen: &Observations,
+    ) -> bool {
+        seen.count > 0
+            && self.losses.iter().any(|loss| {
+                loss.database == database
+                    && invoke_ns <= loss.fenced_ns
+                    && seen.max_ret <= loss.fenced_ns
+                    && loss.after < seen.min_snapshot
+                    && seen.max_snapshot <= loss.through
+            })
     }
 
     /// Whether `invoke_ns` lies in a fault window extended by `grace_ns`.
     pub(crate) fn in_fault_window(&self, invoke_ns: u64, grace_ns: u64) -> bool {
         self.faults.iter().any(|fault| {
             fault.injected_ns <= invoke_ns
+                && fault
+                    .recovered_ns
+                    .is_none_or(|recovered| invoke_ns <= recovered.saturating_add(grace_ns))
+        })
+    }
+
+    /// Whether `[invoke_ns, return_ns]` overlaps a fault window extended by
+    /// `grace_ns`.
+    pub(crate) fn overlaps_fault(&self, invoke_ns: u64, return_ns: u64, grace_ns: u64) -> bool {
+        self.faults.iter().any(|fault| {
+            fault.injected_ns <= return_ns
                 && fault
                     .recovered_ns
                     .is_none_or(|recovered| invoke_ns <= recovered.saturating_add(grace_ns))
