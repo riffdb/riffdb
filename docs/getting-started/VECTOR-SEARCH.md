@@ -140,9 +140,10 @@ not part of backup identity.
 Vector staleness health evaluates stale-entity count alongside optional
 commit-sequence lag and maximum stale age (`VectorStalenessThresholdsV1`).
 A freshly deployed contract with a vector field and no vector entity reports
-the `vector_staleness` health component `healthy`: zero entities means zero
-stale entities, so `riffdb application deploy --provision-role` is not refused
-for it. The first vector write records the authoritative summary; a missing,
+the `vector_staleness` health component `healthy` once the `projection`
+component is also healthy (it reports `degraded` while `projection` is not):
+zero entities means zero stale entities, so `riffdb application deploy
+--provision-role` is not refused for it. The first vector write records the authoritative summary; a missing,
 malformed or inconsistent summary after that reports `unavailable`.
 Projected-vector queries also support opaque `CursorToken` continuations pinned
 to the initial page's snapshot frontier, bounded post-`nearest` inner joins

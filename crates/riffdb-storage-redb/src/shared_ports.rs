@@ -890,27 +890,53 @@ impl VectorObservationRepository for RedbSharedPorts {
         VectorObservationRepository::read_vector_health_observation(&self.operational(), lineage)
     }
 
-    fn vector_partition_observation_exists(
+    fn read_vector_health_observation_with_probe(
         &self,
         lineage: &ContractLineage,
-    ) -> Result<bool, StorageError> {
-        // Partition rows are keyed by the length-prefixed lineage; the
-        // lineage-wide health row begins with a zero length, so it never falls
-        // in this range. One overlay-aware first-key read, never a count.
-        let prefix = crate::keys::encode_vector_observation_lineage_prefix(lineage)
+    ) -> Result<riffdb_storage_api::VectorHealthObservationReadV1, StorageError> {
+        use riffdb_storage_api::VectorHealthObservationReadV1 as Read;
+        // One capture serves both reads, so a first vector write cannot commit
+        // between the absent health row and the probe.
+        let access = self.operational().begin_composite_read()?;
+        let key = crate::keys::encode_vector_health_observation_key(lineage)
             .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
-        let upper = prefix_upper_bound(&prefix);
-        Ok(!self
-            .operational()
-            .begin_composite_read()?
-            .read_range_to(
-                crate::journal::JournalTable::VectorObservations,
-                &prefix,
-                upper.as_deref(),
-                1,
-            )?
-            .is_empty())
+        if let Some(bytes) =
+            access.read_value(crate::journal::JournalTable::VectorObservations, &key)?
+        {
+            let decoded = riffdb_storage_api::decode_vector_health_observation_v1(&bytes)
+                .map_err(crate::error::codec_error)?;
+            return Ok(Read::Present(decoded.into_parts().0));
+        }
+        Ok(
+            if lineage_partition_observation_present(&access, lineage)? {
+                Read::MissingCrossLink
+            } else {
+                Read::Empty
+            },
+        )
     }
+}
+
+/// ADR-0136 Amendment 1 decision 2: whether any partition observation row
+/// exists under `lineage`, by one overlay-aware first-key read, never a count.
+/// Partition rows are keyed by the length-prefixed lineage, so neither the
+/// zero-prefixed health row nor a lineage that is a byte-prefix of this one
+/// falls in the range.
+fn lineage_partition_observation_present(
+    access: &crate::store::RedbReadAccess,
+    lineage: &ContractLineage,
+) -> Result<bool, StorageError> {
+    let prefix = crate::keys::encode_vector_observation_lineage_prefix(lineage)
+        .map_err(|_| StorageError::new(StorageErrorKind::InvariantViolation, None))?;
+    let upper = prefix_upper_bound(&prefix);
+    Ok(!access
+        .read_range_to(
+            crate::journal::JournalTable::VectorObservations,
+            &prefix,
+            upper.as_deref(),
+            1,
+        )?
+        .is_empty())
 }
 
 /// The least key greater than every key starting with `prefix`, or `None`
@@ -1594,6 +1620,94 @@ impl OutboxRepository for RedbSharedPorts {
 
 fn shared_ports_mutation_denied() -> StorageError {
     StorageError::new(StorageErrorKind::InvariantViolation, None)
+}
+
+#[cfg(test)]
+mod vector_probe_tests {
+    use riffdb_storage_api::{ChangelogAttributionV3, VectorObservationTargetV1};
+    use riffdb_types::{
+        AggregateTypeId, ContractLineage, EntityTypeId, FieldId, PartitionKeyBuilder,
+    };
+
+    fn lineage(name: &str) -> ContractLineage {
+        ContractLineage::new(name).unwrap()
+    }
+
+    fn partition_key(lineage: &ContractLineage, field: u32) -> Vec<u8> {
+        crate::keys::encode_vector_observation_key(&VectorObservationTargetV1::new(
+            lineage.clone(),
+            {
+                let mut key = PartitionKeyBuilder::new(AggregateTypeId::first());
+                key.push_str("org-a").unwrap();
+                key.finish().unwrap()
+            },
+            EntityTypeId::new(1).unwrap(),
+            FieldId::new(field).unwrap(),
+        ))
+        .unwrap()
+    }
+
+    fn probe(keys: &[Vec<u8>], probed: &ContractLineage) -> bool {
+        let (_scope, ports, _) = crate::changelog_v3_control_tests::fixture();
+        if !keys.is_empty() {
+            let write = crate::changelog_v3_write::CapturedImmediateWrite::begin(
+                &ports.shared.database,
+                crate::RedbCommitProfile::Standard,
+                ChangelogAttributionV3::OutboxTransition,
+            )
+            .unwrap();
+            {
+                let mut table = write
+                    .open_table(crate::layout::VECTOR_OBSERVATIONS)
+                    .unwrap();
+                for key in keys {
+                    // The probe reads keys only; it never decodes a value.
+                    table.insert(key.as_slice(), b"row".as_slice()).unwrap();
+                }
+            }
+            write.finish().unwrap().commit(&ports.shared).unwrap();
+        }
+        let access = ports
+            .shared_ports()
+            .operational()
+            .begin_composite_read()
+            .unwrap();
+        super::lineage_partition_observation_present(&access, probed).unwrap()
+    }
+
+    // req: VEC-003, VEC-004
+    #[test]
+    fn partition_observation_probe_reads_only_this_lineage_partition_range() {
+        let docs = lineage("Docs");
+        let doc = lineage("Doc");
+        let health = crate::keys::encode_vector_health_observation_key(&docs).unwrap();
+
+        assert!(!probe(&[], &docs), "an empty table has no partition row");
+        assert!(
+            !probe(std::slice::from_ref(&health), &docs),
+            "the lineage's own health row is not a partition row"
+        );
+        assert!(
+            !probe(&[partition_key(&doc, 2)], &docs),
+            "a byte-prefix lineage's partition row is another lineage's"
+        );
+        assert!(
+            !probe(&[partition_key(&docs, 2)], &doc),
+            "a byte-extension lineage's partition row is another lineage's"
+        );
+        assert!(
+            !probe(&[health.clone(), partition_key(&doc, 2)], &docs),
+            "health row plus another lineage's partition row is still none"
+        );
+        assert!(
+            probe(&[partition_key(&docs, 3)], &docs),
+            "a row for a second declared field is a partition row"
+        );
+        assert!(
+            probe(&[health, partition_key(&docs, 2)], &docs),
+            "a partition row beside the health row is found"
+        );
+    }
 }
 
 #[cfg(test)]

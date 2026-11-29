@@ -177,28 +177,42 @@ pub trait VectorObservationRepository {
         lineage: &ContractLineage,
     ) -> Result<Option<VectorHealthObservationV1>, crate::StorageError>;
 
-    /// Whether any partition observation row exists under `lineage`.
+    /// Reads the lineage-wide health observation and, only when it is absent,
+    /// probes for a partition observation row, both from one read capture.
     ///
-    /// ADR-0136 Amendment 1 decision 2: when the lineage health observation is
-    /// absent, health makes this one existence probe. It reads the first key
-    /// of the lineage's partition-observation range only and never counts or
-    /// scans. A row found is a partition observation without its health
-    /// cross-link; none found means no vector transition has committed, which
-    /// is the canonical empty observation.
+    /// ADR-0136 Amendment 1 decision 2: the probe reads the first key of the
+    /// lineage's partition-observation range only and never counts or scans.
+    /// A row found is a partition observation without its health cross-link;
+    /// none found means no vector transition has committed, which is the
+    /// canonical empty observation. One capture means a first vector write
+    /// committing concurrently cannot be seen half-applied.
     ///
     /// The provided implementation cannot prove absence and fails closed, so
     /// a repository that does not implement the probe reports `Unavailable`
     /// health rather than an empty lineage.
-    fn vector_partition_observation_exists(
+    fn read_vector_health_observation_with_probe(
         &self,
         lineage: &ContractLineage,
-    ) -> Result<bool, crate::StorageError> {
+    ) -> Result<VectorHealthObservationReadV1, crate::StorageError> {
         let _ = lineage;
         Err(crate::StorageError::new(
             crate::StorageErrorKind::InvariantViolation,
             None,
         ))
     }
+}
+
+/// One health read of a lineage's vector observation (ADR-0136 Amendment 1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VectorHealthObservationReadV1 {
+    /// The maintained lineage-wide health observation.
+    Present(VectorHealthObservationV1),
+    /// No health observation, and no partition observation row: no vector
+    /// transition has committed, so the observation is the canonical empty one.
+    Empty,
+    /// No health observation, but a partition observation row exists: a
+    /// missing cross-link that health must report unavailable.
+    MissingCrossLink,
 }
 
 /// Pure-read port for one exact partition-ordered authoritative evidence index.

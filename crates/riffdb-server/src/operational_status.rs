@@ -16,7 +16,9 @@ use riffdb_service::{
     OperationalStatusPort, PortAdmissionError, PortCapacityPermit, PortFuture, PortReceipt,
     RequestControl, port_completion_channel,
 };
-use riffdb_storage_api::{CatalogRepository, VectorObservationRepository};
+use riffdb_storage_api::{
+    CatalogRepository, VectorHealthObservationReadV1, VectorObservationRepository,
+};
 
 use crate::columnar_worker::{ColumnarWorkerReadiness, ColumnarWorkerStatus};
 use crate::notifications::{FirstCommitNotificationHub, NotificationStatusError};
@@ -422,25 +424,33 @@ fn vector_staleness_readiness(storage: &SharedRedbOperationalPorts) -> VectorSta
     if specs.is_empty() {
         return VectorStalenessReadiness::NotApplicable;
     }
-    let observation = match VectorObservationRepository::read_vector_health_observation(
-        storage,
+    vector_staleness_from_read(
         active.lineage(),
-    ) {
-        Ok(Some(observation)) => observation,
-        Ok(None) => {
-            return match VectorObservationRepository::vector_partition_observation_exists(
-                storage,
-                active.lineage(),
-            ) {
-                // No vector transition has committed: the canonical empty
-                // observation has no field summary and no breach.
-                Ok(false) => VectorStalenessReadiness::Healthy,
-                Ok(true) | Err(_) => VectorStalenessReadiness::Unavailable,
-            };
+        specs,
+        VectorObservationRepository::read_vector_health_observation_with_probe(
+            storage,
+            active.lineage(),
+        ),
+    )
+}
+
+/// Classifies one captured health read against the active vector specs. Pure,
+/// so every fail-closed branch is testable without a store.
+fn vector_staleness_from_read(
+    lineage: &riffdb_types::ContractLineage,
+    specs: &[riffdb_contract_ir::VectorFieldSpecV1],
+    read: Result<VectorHealthObservationReadV1, riffdb_storage_api::StorageError>,
+) -> VectorStalenessReadiness {
+    let observation = match read {
+        Ok(VectorHealthObservationReadV1::Present(observation)) => observation,
+        // No vector transition has committed: the canonical empty observation
+        // has no field summary and no breach.
+        Ok(VectorHealthObservationReadV1::Empty) => return VectorStalenessReadiness::Healthy,
+        Ok(VectorHealthObservationReadV1::MissingCrossLink) | Err(_) => {
+            return VectorStalenessReadiness::Unavailable;
         }
-        Err(_) => return VectorStalenessReadiness::Unavailable,
     };
-    if observation.lineage() != active.lineage() {
+    if observation.lineage() != lineage {
         return VectorStalenessReadiness::Unavailable;
     }
     // Absent field summaries are canonical zero-partition observations. A
@@ -687,6 +697,71 @@ mod tests {
                 .expect("build metadata"),
         );
         assert_eq!(report.status(), HealthStatus::Ready);
+    }
+
+    // req: VEC-003, VEC-004
+    #[test]
+    fn vector_health_read_classification_fails_closed_except_for_the_empty_lineage() {
+        use riffdb_storage_api::{
+            StorageError, StorageErrorKind, VectorHealthFieldObservationV1,
+            VectorHealthObservationV1,
+        };
+        let lineage = riffdb_types::ContractLineage::new("Docs").unwrap();
+        let classify = |read| vector_staleness_from_read(&lineage, &[], read);
+        assert_eq!(
+            classify(Ok(VectorHealthObservationReadV1::Empty)),
+            VectorStalenessReadiness::Healthy
+        );
+        assert_eq!(
+            classify(Ok(VectorHealthObservationReadV1::MissingCrossLink)),
+            VectorStalenessReadiness::Unavailable
+        );
+        for kind in [
+            StorageErrorKind::InvariantViolation,
+            StorageErrorKind::CorruptData,
+            StorageErrorKind::Unavailable,
+        ] {
+            assert_eq!(
+                classify(Err(StorageError::new(kind, None))),
+                VectorStalenessReadiness::Unavailable,
+                "{kind:?}"
+            );
+        }
+        let revision = riffdb_types::CommitSequence::new(1).unwrap();
+        assert_eq!(
+            classify(Ok(VectorHealthObservationReadV1::Present(
+                VectorHealthObservationV1::empty(lineage.clone(), revision)
+            ))),
+            VectorStalenessReadiness::Healthy
+        );
+        assert_eq!(
+            classify(Ok(VectorHealthObservationReadV1::Present(
+                VectorHealthObservationV1::empty(
+                    riffdb_types::ContractLineage::new("Doc").unwrap(),
+                    revision
+                )
+            ))),
+            VectorStalenessReadiness::Unavailable
+        );
+        let undeclared = VectorHealthObservationV1::from_parts(
+            lineage.clone(),
+            vec![
+                VectorHealthFieldObservationV1::from_parts(
+                    riffdb_types::EntityTypeId::new(1).unwrap(),
+                    riffdb_types::FieldId::new(2).unwrap(),
+                    60,
+                    1,
+                    0,
+                )
+                .unwrap(),
+            ],
+            revision,
+        )
+        .unwrap();
+        assert_eq!(
+            classify(Ok(VectorHealthObservationReadV1::Present(undeclared))),
+            VectorStalenessReadiness::Unavailable
+        );
     }
 
     #[test]

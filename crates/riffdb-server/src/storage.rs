@@ -2534,11 +2534,14 @@ impl VectorObservationRepository for SharedRedbOperationalPorts {
         VectorObservationRepository::read_vector_health_observation(&self.shared, lineage)
     }
 
-    fn vector_partition_observation_exists(
+    fn read_vector_health_observation_with_probe(
         &self,
         lineage: &riffdb_types::ContractLineage,
-    ) -> Result<bool, StorageError> {
-        VectorObservationRepository::vector_partition_observation_exists(&self.shared, lineage)
+    ) -> Result<riffdb_storage_api::VectorHealthObservationReadV1, StorageError> {
+        VectorObservationRepository::read_vector_health_observation_with_probe(
+            &self.shared,
+            lineage,
+        )
     }
 }
 
