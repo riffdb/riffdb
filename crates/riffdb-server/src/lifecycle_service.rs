@@ -3886,16 +3886,29 @@ mod tests {
         /// there. The lease never ends: a primary whose clock runs slow beyond
         /// the bound still believes itself leased.
         fn open(label: &str) -> Self {
+            Self::open_with(
+                label,
+                riffdb_commit::AuthorityInstant::UNBOUNDED,
+                Arc::new(riffdb_commit::MonotonicLeaseClock::new()),
+            )
+        }
+
+        /// As [`Self::open`], with the lease ending at `deadline` on `clock`.
+        fn open_with(
+            label: &str,
+            deadline: riffdb_commit::AuthorityInstant,
+            clock: Arc<dyn riffdb_commit::ControlLeaseClock>,
+        ) -> Self {
             let real = crate::real_storage_support::RealStorage::open(label);
             let authority = Arc::new(riffdb_commit::AdmissionAuthorityCell::closed());
             let writer = authority.try_claim_writer().expect("the only writer");
             let vote = Arc::new(riffdb_commit::ControlVoteCell::new());
             vote.publish(control_epoch(1));
-            writer.open(control_epoch(1), riffdb_commit::AuthorityInstant::UNBOUNDED);
+            writer.open(control_epoch(1), deadline);
             let control = Arc::new(riffdb_commit::ControlAdmission::new(
                 authority,
                 Arc::clone(&vote),
-                Arc::new(riffdb_commit::MonotonicLeaseClock::new()),
+                clock,
                 Some(control_epoch(1)),
             ));
             let service = ProductionApplicationService::new(
@@ -4142,6 +4155,84 @@ mod tests {
             );
         }
         assert_eq!(commits.load(Ordering::Acquire), 2);
+        drop(fixture.real);
+    }
+
+    /// A lease clock that runs at a quarter of the rate of real time, far
+    /// beyond the bound decision 7 assumes. The test sets real time; the
+    /// node reads `real / 4`.
+    struct SlowLeaseClock(std::sync::atomic::AtomicU64);
+
+    impl SlowLeaseClock {
+        const RATE_DIVISOR: u64 = 4;
+
+        fn set_real(&self, nanos: u64) {
+            self.0.store(nanos, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    impl riffdb_commit::ControlLeaseClock for SlowLeaseClock {
+        fn now(&self) -> riffdb_commit::AuthorityInstant {
+            riffdb_commit::AuthorityInstant::from_nanos(
+                self.0.load(std::sync::atomic::Ordering::Acquire) / Self::RATE_DIVISOR,
+            )
+        }
+    }
+
+    /// CPC-005, CPC-008: the same as above with a finite lease and a lease
+    /// clock whose rate error is beyond the bound. Real time has passed the
+    /// lease deadline, so every voter may already have voted for a higher
+    /// term, yet the slow clock still reads the lease as unexpired. Only the
+    /// vote cell fences the node: once the vote reaches it, the write durable
+    /// at that moment answers `OutcomeUnknown` and nothing later commits.
+    /// Deterministic: the clock is set, never slept on.
+    // req: CPC-005, CPC-008
+    #[tokio::test]
+    async fn a_slow_clock_primary_stepped_down_to_a_higher_vote_releases_nothing_durable() {
+        use riffdb_errors::PublicErrorKind;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const LEASE: u64 = 1_000_000_000;
+        let clock = Arc::new(SlowLeaseClock(std::sync::atomic::AtomicU64::new(0)));
+        let fixture = ControlAdmissionFixture::open_with(
+            "control-admission-slow-clock",
+            riffdb_commit::AuthorityInstant::from_nanos(LEASE),
+            Arc::clone(&clock) as Arc<dyn riffdb_commit::ControlLeaseClock>,
+        );
+        let commits = AtomicUsize::new(0);
+        assert_eq!(fixture.write(&commits, || {}).await, Ok(()));
+
+        // Real time is now three leases past the deadline; the slow clock
+        // reads three quarters of a lease, so the node still admits.
+        clock.set_real(3 * LEASE);
+        assert!(
+            riffdb_commit::ControlLeaseClock::now(clock.as_ref()).as_nanos() < LEASE,
+            "the slow clock has not reached the deadline"
+        );
+        assert_eq!(fixture.write(&commits, || {}).await, Ok(()));
+        assert_eq!(commits.load(Ordering::Acquire), 2);
+
+        // A voter, whose own clock is correct, votes for a higher term; the
+        // vote reaches this node's cell between durability and release.
+        let vote = Arc::clone(&fixture.vote);
+        assert_eq!(
+            fixture
+                .write(&commits, move || vote.publish(control_epoch(2)))
+                .await,
+            Err(PublicErrorKind::OutcomeUnknown)
+        );
+        assert_eq!(commits.load(Ordering::Acquire), 3);
+        assert!(
+            riffdb_commit::ControlLeaseClock::now(clock.as_ref()).as_nanos() < LEASE,
+            "the lease still reads unexpired: only the vote fenced the release"
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                fixture.write(&commits, || {}).await,
+                Err(PublicErrorKind::StorageUnavailable)
+            );
+        }
+        assert_eq!(commits.load(Ordering::Acquire), 3);
         drop(fixture.real);
     }
 
