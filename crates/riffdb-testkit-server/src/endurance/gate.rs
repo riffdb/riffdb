@@ -113,7 +113,7 @@ const READ_LOG: &str = "query ReadLog(
     many tail from AppendElement
         where organization_id == $organization_id && log_id == $log_id
         order by position desc
-        take 256
+        take 8
 
     return Found {
         log: log { length }
@@ -138,7 +138,9 @@ const READ_PAGE: &str = "query ReadPage(
 ";
 const ORGANIZATION: u8 = 0x51;
 const KEYS: u8 = 3;
-const WINDOW: u16 = 256;
+/// The tail a read returns and records: small, so the committed history of
+/// a minute of reads stays inside the evidence bound.
+const WINDOW: u16 = 8;
 /// The most workload operations one profile runs.
 const MAX_OPERATIONS: u64 = 100_000;
 /// The most pages one checkpoint reads per log.
