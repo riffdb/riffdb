@@ -38544,6 +38544,100 @@ work_packages:
   human_review_triggers:
   - A fault control is added to a product crate or a failpoint build is used for a qualifying receipt.
   - Evidence would record a hostname, address, account, or home path.
+  closure:
+    status: complete
+    completed_at: '2026-11-28'
+    requirements_satisfied: [END-005, END-007, END-025, END-026, END-013, END-018, END-019]
+    evidence: >-
+      riffdb_testkit_server::endurance (6545113ee, cb8978c5c, 95b4a4904) is the harness: versioned topology,
+      manifest, catalog, schedule, action-result, observation, ledger, provider-summary,
+      host-validity, and receipt documents with drift rejection; attempt registration in the
+      ledger before any machine; phase and cumulative pre-measurement deadlines with automatic
+      teardown (Attempt::must_tear_down); role tracking; the per-link relay; signals; a
+      dry-run cloud plan carrying the device-mapper stall and the clock step with time
+      synchronisation disabled; and Compute Engine provider-record binding. The validator
+      derives the ADR-0385 decision 17 class with its precedence and repeat limit, refuses a
+      claim that differs from the derivation, and re-checks the recorded history through the
+      WP-972 checker with Config::profiles built from the frozen manifest's databases
+      (Manifest::checker_config); the receipt's summary must equal that re-derivation.
+      multi_node_endurance_validator_rejects_every_failure_class runs the 55-case self-test
+      (every decision 9, 17, and 18 class, a missing catalog ID, an unwitnessed scenario, an
+      oracle violation inside a host-invalid window, an unregistered attempt, 148 mh exceeded,
+      a machine without a deletion record, and each disclosure class). It was RED against a
+      null validator that classified everything qualifying (52 of 53 cases then present
+      mismatched, 5 of 6 tests failed) and is GREEN.
+      multi_node_endurance_rejects_a_committed_cloud_topology passed at RED because
+      check_committed was written before the test. The harness tests
+      (tests/multi_node_endurance_harness.rs: relay sever, delay, and non-transitive
+      partition against echo upstreams; the committed exit-gate documents; the dry-run plan
+      with generic names; provider binding; bounded redaction-safe observations) were written
+      after their code; the relay test was shown RED by a sever that cuts nothing (left 0,
+      right 2) and GREEN with the real one. The exit gate, ./scripts/check-multi-node-endurance-local,
+      from fixtures/endurance/multi-node-topology-local-v1.json and the exit-gate manifest,
+      catalog, and schedule, built the release image from the candidate's riffdb, riffdbd,
+      and riffdb-driverd, started profile A (a1 primary, a2 to a5 followers) and profile B
+      (b1 hardened primary, b2 follower) in podman containers with every peer and client link
+      relayed, severed and healed a2-a1 and b2-b1, killed and restarted a3 and b1, ran one
+      measured minute per profile, and checkpointed every log from every node. Its receipt
+      (release/evidence/multi-node-endurance/exit-gate/, source cb8978c5c, clean) is
+      shake_down with no findings; 5,613 recorded operations pass the checker; each of N1,
+      K1, N2, K2 ran twice and was witnessed twice; validate on the attempt directory derives
+      the same class. The first gate run was failed by the checker (both profiles' final
+      checkpoints shared one id, and N1's heal went unwitnessed by a single causal read); the
+      third stopped when a lagging follower refused a checkpoint page with
+      RDB-PROJECTION-0103 (cb8978c5c asks again, bounded). ./scripts/check-multi-node-endurance (self-test, committed-topology and
+      evidence disclosure checks, the ignore pattern) is in ./scripts/ci-all.
+      ./scripts/acceptance --wp WP-971 at 95b4a4904 passes 23 of 26 steps; the three failures
+      are known and outside this package (zero_downtime_evolution's and the handbook's
+      missing tsc, check-generated's TypeScript syntax step). The first acceptance run also
+      caught the new binary missing from the workspace binary inventory, the two scripts'
+      builds unclassified for check-shipped-binary-features, and the architecture test's
+      daemon-target count; 95b4a4904 fixes all three. check-requirement-coverage and
+      check-adr-obligations pass.
+    decisions_taken:
+      - The local gate has no control plane (ADR-0387 is unmerged), so profile A runs a
+        quorum-acknowledged primary (K = 1) with four registered followers, no voters and no
+        automatic failover; the profile A kill targets a follower and the profile B kill the
+        primary, which restarts (a restart, not a failover). The manifest records
+        control_plane false and auto_failover false, so the shape check would refuse it as a
+        campaign.
+      - The primary is set up under local acknowledgement (bootstrap, capabilities, contract,
+        query module, follower registrations) and restarted under its profile's policy before
+        its followers start, because a quorum primary holds its own setup writes for
+        followers that do not exist yet.
+      - Every peer and client connection goes through its link's relay; a sever cuts live
+        connections and refuses new ones. A fault window closes only when recovery is
+        observed (a causal read at the head on the healed or restarted follower, an
+        acknowledged write on the restarted primary), and the catch-up witness makes at most
+        six recorded causal reads.
+      - Every action carries a witness taken from a product observation (applied frontier
+        from authenticated health, a causal read, an observed exit); an action without one
+        leaves its scenario unwitnessed, which is partial.
+      - An oracle violation is failed even for a shake-down, an unclosed prerequisite is
+        partial(prerequisite_open) even if the scenario ran, a preemptible machine is
+        invalid_host outside a shake-down, an attempt registered at or after its first
+        provider creation is unregistered, and a dirty source tree is accepted only for a
+        shake-down.
+      - Cloud execution is plan-only. cloud_plan refuses a topology that is not a complete
+        cloud description or names a resource other than test<N>, and prints the steps.
+    hazards:
+      - The cloud plan's steps (gcloud, dmsetup suspend and resume, timedatectl, systemctl)
+        have never run; WP-975's calibration is their first execution.
+      - The final checkpoint's content digest is taken from served pages at one token, not
+        from each node's own store after stopping it, so it is not independent of the logs.
+      - The interfering-process inventory is recorded as zero on the workstation; host
+        validity there checks boot identity, CPU count, and steal only.
+      - The gate drives profile A and profile B only; the history-phase steps (promotion,
+        rebootstrap, retirement, prune and recycle) need the control plane and WP-973's
+        workload. END-005's workload families, the four language clients, and END-007's
+        generation, watermark, queue, consumer, projection, and conformance observations come
+        from WP-973 and WP-974; this package supplies the closed manifest, the observation
+        record, and the bounded redaction-safe evidence path.
+      - Quorum acknowledgement on the workstation is slow (profile A median write about
+        300 ms against about 20 ms for profile B); WP-975 should measure it on separate
+        machines before setting rates.
+      - Workstation containers share one device, so storage stall on a workstation is a
+        process stop and the clock step is skipped, as the shake-down profile states.
 - id: WP-972
   name: Client history recorder and consistency oracle
   tier: guarantee
