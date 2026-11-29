@@ -1,0 +1,62 @@
+{
+  "schema": "riffdb.multi-node-endurance-provider-summary/v1",
+  "provider": "local",
+  "export_sha256": "346b50e7822e2fc0e3370829b81b5350b3bce18b02450fd208b44ada24489ff7",
+  "machines": [
+    {
+      "machine": "m1",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "provisioning": "local",
+      "created_ms": 1795931155045,
+      "deleted_ms": 1795931296018
+    },
+    {
+      "machine": "m2",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "provisioning": "local",
+      "created_ms": 1795931157970,
+      "deleted_ms": 1795931296018
+    },
+    {
+      "machine": "m3",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "provisioning": "local",
+      "created_ms": 1795931159604,
+      "deleted_ms": 1795931230981
+    },
+    {
+      "machine": "m4",
+      "role": "replica",
+      "shape": {
+        "vcpu": 4,
+        "memory_gib": 16
+      },
+      "provisioning": "local",
+      "created_ms": 1795931160563,
+      "deleted_ms": 1795931230981
+    },
+    {
+      "machine": "m5",
+      "role": "load",
+      "shape": {
+        "vcpu": 8,
+        "memory_gib": 32
+      },
+      "provisioning": "local",
+      "created_ms": 1795931155025,
+      "deleted_ms": 1795931296018
+    }
+  ]
+}

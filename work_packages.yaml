@@ -38563,51 +38563,56 @@ work_packages:
         conformance observations, owned by WP-973 and WP-974, with the qualifying evidence
         recorded by WP-975, which also claims END-007.
     evidence: >-
-      riffdb_testkit_server::endurance (6545113ee, cb8978c5c, 95b4a4904) is the harness: versioned topology,
-      manifest, catalog, schedule, action-result, observation, ledger, provider-summary,
-      host-validity, and receipt documents with drift rejection; attempt registration in the
-      ledger before any machine; phase and cumulative pre-measurement deadlines with automatic
-      teardown (Attempt::must_tear_down); role tracking; the per-link relay; signals; a
-      dry-run cloud plan carrying the device-mapper stall and the clock step with time
-      synchronisation disabled; and Compute Engine provider-record binding. The validator
-      derives the ADR-0385 decision 17 class with its precedence and repeat limit, refuses a
-      claim that differs from the derivation, and re-checks the recorded history through the
-      WP-972 checker with Config::profiles built from the frozen manifest's databases
-      (Manifest::checker_config); the receipt's summary must equal that re-derivation.
-      multi_node_endurance_validator_rejects_every_failure_class runs the 55-case self-test
-      (every decision 9, 17, and 18 class, a missing catalog ID, an unwitnessed scenario, an
-      oracle violation inside a host-invalid window, an unregistered attempt, 148 mh exceeded,
-      a machine without a deletion record, and each disclosure class). It was RED against a
-      null validator that classified everything qualifying (52 of 53 cases then present
-      mismatched, 5 of 6 tests failed) and is GREEN.
-      multi_node_endurance_rejects_a_committed_cloud_topology passed at RED because
-      check_committed was written before the test. The harness tests
-      (tests/multi_node_endurance_harness.rs: relay sever, delay, and non-transitive
-      partition against echo upstreams; the committed exit-gate documents; the dry-run plan
-      with generic names; provider binding; bounded redaction-safe observations) were written
-      after their code; the relay test was shown RED by a sever that cuts nothing (left 0,
-      right 2) and GREEN with the real one. The exit gate, ./scripts/check-multi-node-endurance-local,
-      from fixtures/endurance/multi-node-topology-local-v1.json and the exit-gate manifest,
-      catalog, and schedule, built the release image from the candidate's riffdb, riffdbd,
-      and riffdb-driverd, started profile A (a1 primary, a2 to a5 followers) and profile B
-      (b1 hardened primary, b2 follower) in podman containers with every peer and client link
-      relayed, severed and healed a2-a1 and b2-b1, killed and restarted a3 and b1, ran one
-      measured minute per profile, and checkpointed every log from every node. Its receipt
-      (release/evidence/multi-node-endurance/exit-gate/, source cb8978c5c, clean) is
-      shake_down with no findings; 5,613 recorded operations pass the checker; each of N1,
-      K1, N2, K2 ran twice and was witnessed twice; validate on the attempt directory derives
-      the same class. The first gate run was failed by the checker (both profiles' final
-      checkpoints shared one id, and N1's heal went unwitnessed by a single causal read); the
-      third stopped when a lagging follower refused a checkpoint page with
-      RDB-PROJECTION-0103 (cb8978c5c asks again, bounded). ./scripts/check-multi-node-endurance (self-test, committed-topology and
-      evidence disclosure checks, the ignore pattern) is in ./scripts/ci-all.
-      ./scripts/acceptance --wp WP-971 at 95b4a4904 passes 23 of 26 steps; the three failures
-      are known and outside this package (zero_downtime_evolution's and the handbook's
-      missing tsc, check-generated's TypeScript syntax step). The first acceptance run also
-      caught the new binary missing from the workspace binary inventory, the two scripts'
-      builds unclassified for check-shipped-binary-features, and the architecture test's
-      daemon-target count; 95b4a4904 fixes all three. check-requirement-coverage and
-      check-adr-obligations pass.
+      riffdb_testkit_server::endurance (6545113ee, cb8978c5c, 95b4a4904, and the review fixes in
+      a0a8c7ede, 486bfff8c, 01b47a2f8, and the disclosure follow-up) is the harness: versioned topology, manifest, catalog,
+      schedule, action-result, observation, ledger, provider-summary, host-validity, and
+      receipt documents with drift rejection; attempt registration in the ledger before any
+      machine, freezing the manifest, catalog, and schedule digests; phase and cumulative
+      pre-measurement deadlines with automatic teardown (Attempt::must_tear_down); role
+      tracking; the per-link relay; signals; a plan-only cloud plan (no executor exists)
+      carrying the device-mapper stall and a clock step that disables, steps, and re-enables
+      time synchronisation; and Compute Engine provider-record binding that pairs inserts and
+      deletes into lifetimes and fails on errored or incomplete operations and on undeclared
+      test<N> instances. The validator derives the ADR-0385 decision 17 class with its
+      precedence and repeat limit and trusts no receipt summary. It re-checks the history
+      through the WP-972 checker with Config::profiles from the frozen manifest
+      (Manifest::checker_config). It derives measured durations and the history phase from
+      the history's own records (endurance::evidence, with a step history record), and
+      requires operations and a final checkpoint at the manifest's bound for every manifest
+      database. Every scheduled action needs a result unless a stop precedes it. Runs are
+      counted per scenario (twice in a campaign unless once-only). Witnesses lie in their
+      action's window and phase and are never reused. History faults equal the injecting
+      actions that ran, and a complete history fails on a fault without an observed
+      recovery, whose window then excuses nothing (history::meta). Roles, phases, and the
+      stop must agree with the evidence. The frozen digests must match; the source must be
+      clean; closed packages are read with git show at the receipt's revision; and a
+      campaign's shake-down receipt must resolve and validate. The adversarial review's
+      counterexamples were run RED against 83fad834a: starting from
+      selftest::Bundle::campaign, the baseline (a 5-operation history claiming 24 hours and
+      40,000 history-phase operations, profile B without history), operations u64::MAX, every
+      operation deleted, no role changes, a missing action result, one run of K1, a witness
+      before its action, a reused evidence digest, an unrecovered fault, an unresolvable
+      shake-down digest, a phase cut to 10 minutes, and three new disclosure shapes each
+      qualified with no findings. Each is now a self-test case (92 in all) and GREEN, named
+      in multi_node_endurance_validator_rejects_every_failure_class. The provider, freeze,
+      git, and committed-check counterexamples are boundary tests in
+      tests/multi_node_endurance_harness.rs and the --self-test of
+      ./scripts/check-multi-node-endurance; their RED rests on the review's probes and the
+      code it cited, not on a rerun. The local exit gate, ./scripts/check-multi-node-endurance-local, ran from a
+      clean tree at 01b47a2f80ed11fc7ece1d05f8523f69131f40ca with release binaries built with RIFFDB_GIT_REVISION=01b47a2f8; the gate
+      refuses a daemon whose reported build revision differs. Profile A (a1 primary, a2 to a5
+      followers) and profile B (b1 hardened primary, b2 follower) ran in podman containers
+      with every link relayed; a2-a1 and b2-b1 were severed (each witnessed by the follower
+      staying at or below the head at the cut across three writes while its peers caught up)
+      and healed, a3 and b1 were killed (witnessed by SIGKILL's exit status) and restarted. The
+      gate records an eight-element read tail so the committed history stays inside the 4 MiB
+      evidence bound. Its whole attempt
+      directory and ledger (3.6 MB) are committed in release/evidence/multi-node-endurance/exit-gate/:
+      shake_down with no findings, 5,406 recorded operations passing the checker, each of N1,
+      K1, N2, K2 run once and witnessed, and multi-node-endurance validate on that directory
+      with --repository reproduces the class, as ./scripts/check-multi-node-endurance now
+      checks. ./scripts/check-multi-node-endurance is in ./scripts/ci-all.
+      ./scripts/acceptance --wp WP-971 results are in the closing commit's note.
     decisions_taken:
       - The local gate has no control plane (ADR-0387 is unmerged), so profile A runs a
         quorum-acknowledged primary (K = 1) with four registered followers, no voters and no
@@ -38630,8 +38635,17 @@ work_packages:
       - An oracle violation is failed even for a shake-down, an unclosed prerequisite is
         partial(prerequisite_open) even if the scenario ran, a preemptible machine is
         invalid_host outside a shake-down, an attempt registered at or after its first
-        provider creation is unregistered, and a dirty source tree is accepted only for a
-        shake-down.
+        provider creation is unregistered, and a dirty source tree is refused for every
+        kind, a shake-down included (the review asked that the receipt's revision be the
+        binaries' own).
+      - The history phase is evidenced by a step history record per step (database, step,
+        started and ended on the load machine's clock). History-phase operations are profile
+        A's operations invoked by the last step's end, and the measured window runs from that
+        end (or the first operation) to the last operation. The self-test's manifest demands
+        4 history-phase operations, its own scale, since no campaign minimum is frozen.
+      - Host validity stays the harness's raw counters, re-derived but not cross-checked; a
+        workstation has no independent host record, and the executor that would bind one is
+        not built.
       - Cloud execution is plan-only. cloud_plan refuses a topology that is not a complete
         cloud description or names a resource other than test<N>, and prints the steps.
     hazards:
@@ -38652,6 +38666,11 @@ work_packages:
         machines before setting rates.
       - Workstation containers share one device, so storage stall on a workstation is a
         process stop and the clock step is skipped, as the shake-down profile states.
+      - Re-validating committed evidence reads work_packages.yaml with git show at the
+        receipt's revision, so a shallow clone without that commit cannot reproduce the
+        verdict and the check fails rather than guessing.
+      - The exit-gate schedule runs each scenario once, as a shake-down needs; a campaign
+        schedule must run each twice, which the schedule check enforces.
 - id: WP-972
   name: Client history recorder and consistency oracle
   tier: guarantee

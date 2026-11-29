@@ -1,0 +1,77 @@
+{
+  "schema": "riffdb.multi-node-endurance-manifest/v1",
+  "kind": "shake_down",
+  "release_candidate": {
+    "version": "0.2.5",
+    "artifact_sha256": "98b86093a0d325c0f19d5c43f5bad0c79c39992083047040efa17659352b75fb",
+    "binaries": {
+      "riffdb": "26b0c3749d90f904aa93401b8e8d8f9b60871e8a678e07c8cd97a73809a39584",
+      "riffdb-driverd": "3b7312f60a959c957a7d6dcf4f7e715f9989ddcfe330efc375b3ee4634cafd23",
+      "riffdbd": "71d10bb7a4db66e32783689f439d532d6e2d1d94e4a060ba3886950cc8840506"
+    }
+  },
+  "topology": {
+    "kind": "local",
+    "shape_sha256": "226f5b2b4364ac6871705a3eef0fff9e4457c39abc84b1bf5beeef8d8c41d1ef"
+  },
+  "profiles": [
+    {
+      "profile": "a",
+      "primary": "a1",
+      "voters": [],
+      "followers": [
+        "a2",
+        "a3",
+        "a4",
+        "a5"
+      ],
+      "commit_profile": "standard",
+      "commit_acknowledgement": "quorum",
+      "quorum_ack_followers": 1,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 1
+    },
+    {
+      "profile": "b",
+      "primary": "b1",
+      "voters": [],
+      "followers": [
+        "b2"
+      ],
+      "commit_profile": "hardened",
+      "commit_acknowledgement": "local",
+      "quorum_ack_followers": 0,
+      "auto_failover": false,
+      "control_plane": false,
+      "measured_minutes": 1
+    }
+  ],
+  "databases": [
+    {
+      "database": "gate_a",
+      "profile": "a"
+    },
+    {
+      "database": "gate_b",
+      "profile": "b"
+    }
+  ],
+  "history_phase": null,
+  "phases": [
+    {
+      "phase": "profile_a",
+      "machines": 5,
+      "minutes": 30
+    },
+    {
+      "phase": "profile_b",
+      "machines": 3,
+      "minutes": 30
+    }
+  ],
+  "ceiling_machine_minutes": 240,
+  "catalog_sha256": "7a2e2bfa52261953d1b0873c1a6a637559c5ddbd983acfbd61b0daf449f84f45",
+  "checker": "riffdb-history-oracle/v2",
+  "checkpoint_bound_seconds": 60
+}

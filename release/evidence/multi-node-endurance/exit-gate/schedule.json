@@ -1,0 +1,96 @@
+{
+  "schema": "riffdb.multi-node-endurance-schedule/v1",
+  "manifest_sha256": "17cb1341db4aee8a06516818f3a01f7a334c414ffdf5854277e102dd0282d35b",
+  "catalog_sha256": "7a2e2bfa52261953d1b0873c1a6a637559c5ddbd983acfbd61b0daf449f84f45",
+  "seed": 971,
+  "actions": [
+    {
+      "id": "a1-sever",
+      "phase": "profile_a",
+      "at_second": 10,
+      "scenario": "N1",
+      "run": 1,
+      "action": {
+        "kind": "sever",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "a2-heal",
+      "phase": "profile_a",
+      "at_second": 20,
+      "scenario": "N1",
+      "run": 1,
+      "action": {
+        "kind": "heal",
+        "link": "a2-a1"
+      }
+    },
+    {
+      "id": "a3-kill",
+      "phase": "profile_a",
+      "at_second": 30,
+      "scenario": "K1",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "a4-restart",
+      "phase": "profile_a",
+      "at_second": 35,
+      "scenario": "K1",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "a3"
+      }
+    },
+    {
+      "id": "b1-sever",
+      "phase": "profile_b",
+      "at_second": 10,
+      "scenario": "N2",
+      "run": 1,
+      "action": {
+        "kind": "sever",
+        "link": "b2-b1"
+      }
+    },
+    {
+      "id": "b2-heal",
+      "phase": "profile_b",
+      "at_second": 20,
+      "scenario": "N2",
+      "run": 1,
+      "action": {
+        "kind": "heal",
+        "link": "b2-b1"
+      }
+    },
+    {
+      "id": "b3-kill",
+      "phase": "profile_b",
+      "at_second": 30,
+      "scenario": "K2",
+      "run": 1,
+      "action": {
+        "kind": "kill",
+        "slot": "b1"
+      }
+    },
+    {
+      "id": "b4-restart",
+      "phase": "profile_b",
+      "at_second": 35,
+      "scenario": "K2",
+      "run": 1,
+      "action": {
+        "kind": "restart",
+        "slot": "b1"
+      }
+    }
+  ]
+}

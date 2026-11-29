@@ -1,0 +1,41 @@
+{
+  "schema": "riffdb.multi-node-endurance-catalog/v1",
+  "scenarios": [
+    {
+      "id": "N1",
+      "family": "network",
+      "profile": "a",
+      "timing": "profile A, 10 s to 20 s",
+      "prerequisites": [],
+      "witness": "the severed voter's applied frontier stalls below the head and a causal read at it reaches the head after the heal",
+      "once_only": true
+    },
+    {
+      "id": "K1",
+      "family": "process",
+      "profile": "a",
+      "timing": "profile A, 30 s to 35 s",
+      "prerequisites": [],
+      "witness": "the killed follower's exit is observed and, restarted, it serves a causal read at the head",
+      "once_only": true
+    },
+    {
+      "id": "N2",
+      "family": "network",
+      "profile": "b",
+      "timing": "profile B, 10 s to 20 s",
+      "prerequisites": [],
+      "witness": "the severed follower's applied frontier stalls below the head and a causal read at it reaches the head after the heal",
+      "once_only": true
+    },
+    {
+      "id": "K2",
+      "family": "process",
+      "profile": "b",
+      "timing": "profile B, 30 s to 35 s",
+      "prerequisites": [],
+      "witness": "the killed primary's exit is observed and, restarted, it acknowledges a write",
+      "once_only": true
+    }
+  ]
+}
