@@ -19,7 +19,9 @@
 //!   commit;
 //! - a node's reported epoch is the epoch of the latest boundary in its
 //!   history (ADR-0403 decision 9), which a lagging voter changes only by
-//!   applying the step.
+//!   applying the step;
+//! - no suffix truncation of a node joining a promoted history removes a
+//!   released commit.
 //!
 //! A follower behind an epoch step acknowledges a write of its older epoch
 //! on the stepped chain (0b8debc36): the source admits an acknowledgement
@@ -430,6 +432,34 @@ impl World {
         *self.promotions.entry(epoch).or_default() += 1;
         assert_eq!(self.promotions[&epoch], 1, "one promotion per designation");
         self.record_writer(epoch, designee);
+        self.truncate_to(designee);
+    }
+
+    /// Every other live node joins the promoted history by truncating its
+    /// suffix past the common prefix with the designee (the unreported
+    /// suffix an accepted-loss receipt covers); no truncation may remove a
+    /// released commit.
+    fn truncate_to(&mut self, designee: usize) {
+        let history = self.nodes[designee].log.clone();
+        for id in 0..3 {
+            if id == designee || !self.nodes[id].alive {
+                continue;
+            }
+            let node = &mut self.nodes[id];
+            let common = node
+                .log
+                .iter()
+                .zip(&history)
+                .take_while(|(held, kept)| held == kept)
+                .count();
+            for removed in node.log.drain(common..) {
+                assert!(
+                    !self.released.contains(&removed),
+                    "a truncation removed released {removed:?}"
+                );
+            }
+            node.lineage = Self::boundary(&node.log);
+        }
     }
 
     /// A `Continue` designee steps its own store with admission closed.
